@@ -1,0 +1,31 @@
+
+[project]
+site_name = "anthill API Reference"
+docs_dir = "api_docs"
+site_dir = ".build/api_docs"
+
+[project.plugins.search]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+show_source = true
+show_signature_annotations = true
+members_order = "source"
+
+[project.plugins.api-autonav]
+modules = ["src/anthill"]
+nav_section_title = "API Reference"
+api_root_uri = "reference"
+exclude_private = true
+
+
+# 本地预览
+# uv run --group docs zensical serve
+
+# 生成静态网站
+# uv run --group docs zensical build
+
+# 浏览器访问 http://127.0.0.1:8000/ 即可
