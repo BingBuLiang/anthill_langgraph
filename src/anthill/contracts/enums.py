@@ -1,0 +1,527 @@
+from enum import Enum
+
+
+class CaseStatus(str, Enum):
+    """运行任务生命周期状态。
+
+    负责追踪整个根因分析任务（Case）的全局执行与调度生命周期。
+
+    状态所属实体:
+        运行任务（Case）。
+
+    特别不能混同的事:
+        Case `FAILED` 表示任务执行遭遇不可恢复的异常或框架故障，
+        绝不意味着任何诊断假设为 `FALSE`。
+
+    Attributes:
+        CREATED: 任务已创建但尚未开始执行调度。
+        RUNNING: 任务正在运行/诊断执行中。
+        COMPLETED: 任务已正常执行完毕并产生诊断结论。
+        ABSTAINED: 任务主动弃权（如因证据不足、置信度未达标或预算耗尽而无法得出确定结论）。
+        FAILED: 任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。
+    """
+
+    CREATED = "CREATED"
+    """任务已创建但尚未开始执行调度。"""
+
+    RUNNING = "RUNNING"
+    """任务正在运行/诊断执行中。"""
+
+    COMPLETED = "COMPLETED"
+    """任务已正常执行完毕并产生诊断结论。"""
+
+    ABSTAINED = "ABSTAINED"
+    """任务主动弃权（如因证据不足、置信度未达标或预算耗尽而无法得出确定结论）。"""
+
+    FAILED = "FAILED"
+    """任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。"""
+
+
+class DiagnosisDecision(str, Enum):
+    """General Diagnosis 阶段的结案/继续提议。
+
+    通用诊断智能体在每个诊断周期产出的决策提议，指示是继续推进调查还是申请结案/弃权。
+
+    状态所属实体:
+        General Diagnosis 的结案/继续提议。
+
+    特别不能混同的事:
+        `CONCLUDE` 只是诊断阶段的提议，**不是** `CaseStatus.COMPLETED`；
+        必须经过 Host Gate（宿主门禁/全局裁决）确认后方可真正结案。
+
+    Attributes:
+        CONTINUE: 提议继续深入诊断，需要下一跳动作进一步取证或验证。
+        CONCLUDE: 提议结案（已定位根因或达到可信判断；需 Host Gate 审核确认，
+            不能等同于 CaseStatus.COMPLETED）。
+        ABSTAIN: 提议弃权（当前无法收敛且继续取证已无收益，提请 Host 决定是否中止）。
+    """
+
+    CONTINUE = "CONTINUE"
+    """提议继续深入诊断，需要下一跳动作进一步取证或验证。"""
+
+    CONCLUDE = "CONCLUDE"
+    """提议结案（需经过 Host Gate 审核确认，不能等同于 CaseStatus.COMPLETED）。"""
+
+    ABSTAIN = "ABSTAIN"
+    """提议弃权（当前无法收敛且继续取证已无收益，提请 Host 裁决）。"""
+
+
+class NextAction(str, Enum):
+    """CONTINUE 后的下一跳动作类型。
+
+    当诊断决策提议为 `CONTINUE` 时，明确指定后续要采取的具体调查方向。
+
+    状态所属实体:
+        `CONTINUE` 后下一跳。
+
+    特别不能混同的事:
+        `VERIFY`（验证已有假设）和 `REVISE_SCOPE`（调整/扩大调查范围）要严格区分；
+        系统不自动允许扩域，必须审慎决策以避免搜索空间爆炸。
+
+    Attributes:
+        VERIFY: 对当前候选假设执行确定性验证或反证取证。
+        REASSESS: 基于最新积累的证据，重新评估各假设的置信度与优先级排序。
+        REVISE_SCOPE: 调整或扩展诊断观察的对象范围（严格受控，不自动允许扩域）。
+        NONE: 无进一步动作（通常用于非 CONTINUE 决策或终止状态）。
+    """
+
+    VERIFY = "VERIFY"
+    """对当前候选假设执行确定性验证或反证取证。"""
+
+    REASSESS = "REASSESS"
+    """基于最新积累的证据，重新评估各假设的置信度与优先级排序。"""
+
+    REVISE_SCOPE = "REVISE_SCOPE"
+    """调整或扩展诊断观察的对象范围（需与 VERIFY 严格区分，不自动允许扩域）。"""
+
+    NONE = "NONE"
+    """无进一步动作（通常用于非 CONTINUE 决策或终止状态）。"""
+
+
+class HypothesisStatus(str, Enum):
+    """候选根因假设的生命周期状态。
+
+    负责追踪单个候选故障假设在整个诊断推导过程中的演进状态。
+
+    状态所属实体:
+        候选根因生命周期。
+
+    特别不能混同的事:
+        `REFUTED` 需有决定性反证，绝不是因为存在一个 `UNKNOWN` 证据就判定为证伪。
+
+    Attributes:
+        PROPOSED: 候选假设已提出，待进一步评估或排期验证。
+        ACTIVE: 候选假设处于活跃验证状态，作为当前诊断焦点。
+        DEPRIORITIZED: 候选假设被降级处理（因支持证据弱或有更高优先级假设，但未被证伪）。
+        REFUTED: 候选假设已被决定性反证证伪（必须有决定性反证，不能因 UNKNOWN 判定）。
+        RETIRED: 候选假设已退役不再跟进（例如因诊断域迁移或前提条件不再成立）。
+    """
+
+    PROPOSED = "PROPOSED"
+    """候选假设已提出，待进一步评估或排期验证。"""
+
+    ACTIVE = "ACTIVE"
+    """候选假设处于活跃验证状态，作为当前诊断焦点。"""
+
+    DEPRIORITIZED = "DEPRIORITIZED"
+    """候选假设被降级处理（支持证据弱或有更高优先级假设，但未被证伪）。"""
+
+    REFUTED = "REFUTED"
+    """候选假设已被决定性反证证伪（需有决定性反证，绝不是有一个 UNKNOWN）。"""
+
+    RETIRED = "RETIRED"
+    """候选假设已退役不再跟进（如诊断域迁移或前提条件不再成立）。"""
+
+
+class TruthValue(str, Enum):
+    """单个断言或主张的真值判定。
+
+    负责表示针对单个 Predicate/Claim 进行确定性检查的真值结果。
+
+    状态所属实体:
+        单个 Predicate/Claim 的确定性检查。
+
+    特别不能混同的事:
+        `UNKNOWN` 不等于 `FALSE`（证据不足不代表事实不存在）；
+        `INCONSISTENT` 不等于低概率（表示多源冲突或时序矛盾，不是概率高低）。
+
+    Attributes:
+        TRUE: 确定为真（已有明确充分的肯定证据支持）。
+        FALSE: 确定为假（已有明确充分的否定证据证伪）。
+        UNKNOWN: 证据不足，无法确定真假（注意：UNKNOWN 绝不等于 FALSE）。
+        INCONSISTENT: 证据矛盾/冲突（多源冲突或时序不一致；注意：INCONSISTENT 绝不等于低概率）。
+    """
+
+    TRUE = "TRUE"
+    """确定为真（已有明确充分的肯定证据支持）。"""
+
+    FALSE = "FALSE"
+    """确定为假（已有明确充分的否定证据证伪）。"""
+
+    UNKNOWN = "UNKNOWN"
+    """证据不足，无法确定真假（注意：UNKNOWN 绝不等于 FALSE）。"""
+
+    INCONSISTENT = "INCONSISTENT"
+    """证据冲突或时序不一致（表示存在矛盾，绝不等于低概率）。"""
+
+
+class AssertionPolarity(str, Enum):
+    """原子断言的极性语义。
+
+    表示一个声明断言是正向事实主张还是负向否定主张。
+
+    状态所属实体:
+        原子断言的否定语义。
+
+    特别不能混同的事:
+        否定语义应通过 `NEGATIVE` 极性结合基础谓词来表达，
+        不要额外造一个诸如 `NOT_EXISTS` 之类的谓词。
+
+    Attributes:
+        POSITIVE: 正向肯定断言（主张某事实或关系存在/成立）。
+        NEGATIVE: 负向否定断言（主张某事实或关系不存在/不成立；不要额外造 NOT_EXISTS 谓词）。
+    """
+
+    POSITIVE = "POSITIVE"
+    """正向肯定断言（主张某事实或关系存在/成立）。"""
+
+    NEGATIVE = "NEGATIVE"
+    """负向否定断言（主张某事实不存在/不成立；不要额外造 NOT_EXISTS 谓词）。"""
+
+
+class ObservationStatus(str, Enum):
+    """工具实际执行状态。
+
+    底层数据采集工具或探针执行过程的物理执行结果。
+
+    状态所属实体:
+        工具实际执行。
+
+    特别不能混同的事:
+        超时（`TIMED_OUT`）、未授权（`PERMISSION_DENIED`）或报错都是执行层异常，
+        绝不能等同于网络语义层面的“没有路由”或“对象不存在”。
+
+    Attributes:
+        SUCCEEDED: 工具执行成功，正常产出采集输出。
+        FAILED: 工具执行失败（发生系统、通信或运行时异常）。
+        TIMED_OUT: 工具执行超时（执行层超时，绝不代表“没有路由”或对象不存在）。
+        PERMISSION_DENIED: 权限不足或鉴权被拒（执行层权限问题，绝不代表配置或状态不存在）。
+        UNSUPPORTED: 目标设备或环境不支持该采集能力。
+    """
+
+    SUCCEEDED = "SUCCEEDED"
+    """工具执行成功，正常产出采集输出。"""
+
+    FAILED = "FAILED"
+    """工具执行失败（发生系统、通信或运行时异常）。"""
+
+    TIMED_OUT = "TIMED_OUT"
+    """工具执行超时（超时属于工具执行异常，绝不代表“没有路由”）。"""
+
+    PERMISSION_DENIED = "PERMISSION_DENIED"
+    """权限不足或鉴权被拒（未授权绝不代表目标对象不存在）。"""
+
+    UNSUPPORTED = "UNSUPPORTED"
+    """目标设备或环境不支持该采集能力。"""
+
+
+class EvidenceReadStatus(str, Enum):
+    """面向目标的取证结果状态。
+
+    反映针对某次具体诊断目标所进行的数据读取与证据抽取质量。
+
+    状态所属实体:
+        面向某次目标的取证结果。
+
+    特别不能混同的事:
+        工具底层执行成功（`ObservationStatus.SUCCEEDED`），
+        取证结果也可能因为数据截断或信息不完整而被判定为 `INCOMPLETE`。
+
+    Attributes:
+        ACQUIRED: 证据已完整获取，能充分满足该目标的取证要求。
+        INCOMPLETE: 证据读取不完整（工具成功也可能 INCOMPLETE，如字段缺失或数据截断）。
+        BLOCKED: 取证动作被依赖条件、门禁或策略阻断。
+        UNSUPPORTED: 当前目标或协议不支持所需取证项。
+        UNKNOWN: 取证结果状态未知。
+        ERROR: 取证过程解析或处理发生错误。
+    """
+
+    ACQUIRED = "ACQUIRED"
+    """证据已完整获取，能充分满足该目标的取证要求。"""
+
+    INCOMPLETE = "INCOMPLETE"
+    """证据读取不完整（工具成功也可能 INCOMPLETE，如发生截断或信息缺失）。"""
+
+    BLOCKED = "BLOCKED"
+    """取证动作被依赖条件、门禁或策略阻断。"""
+
+    UNSUPPORTED = "UNSUPPORTED"
+    """当前目标或协议不支持所需取证项。"""
+
+    UNKNOWN = "UNKNOWN"
+    """取证结果状态未知。"""
+
+    ERROR = "ERROR"
+    """取证过程解析或处理发生错误。"""
+
+
+class CoverageCompleteness(str, Enum):
+    """对象域或查询的覆盖完整度。
+
+    表示对某个特定网络对象域、拓扑范围或查询扫描的覆盖程度。
+
+    状态所属实体:
+        某个对象域/查询覆盖。
+
+    特别不能混同的事:
+        局部结果（`PARTIAL`）可作为存在性的正向见证，
+        但负向推导（断言“不存在”）必须要求完全覆盖（`COMPLETE`）的闭域语义。
+
+    Attributes:
+        COMPLETE: 完全覆盖（指定范围内所有相关对象均已完整扫描/采集）。
+        PARTIAL: 部分覆盖（仅采集到局部对象；局部结果可作为正向见证，负向要求闭域）。
+        UNKNOWN: 覆盖完整度未知。
+    """
+
+    COMPLETE = "COMPLETE"
+    """完全覆盖（指定范围内所有相关对象均已完整扫描/采集）。"""
+
+    PARTIAL = "PARTIAL"
+    """部分覆盖（局部结果可作为正向见证，负向推导要求闭域完全覆盖）。"""
+
+    UNKNOWN = "UNKNOWN"
+    """覆盖完整度未知。"""
+
+
+class NegativeProofStatus(str, Enum):
+    """否定推导能力状态。
+
+    指示在当前推理上下文中，是否允许根据“未观察到（Not Observed）”作出否定事实推导。
+
+    状态所属实体:
+        能否根据“未观察到”作否定推导。
+
+    特别不能混同的事:
+        完整度（`CoverageCompleteness`）和闭域推导语义（`NegativeProofStatus`）
+        是不同维度的概念，不是同一个字段。
+
+    Attributes:
+        CLOSED_WORLD: 闭域假定生效（在该域内“未观察到”即可严格推导为“不存在”）。
+        OPEN_WORLD: 开域假定（信息不完全，“未观察到”绝不能直接推导为“不存在”）。
+        UNKNOWN: 否定推导上下文或语义未知（完整度和闭域语义不是一个字段）。
+    """
+
+    CLOSED_WORLD = "CLOSED_WORLD"
+    """闭域假定生效（在该域内“未观察到”即可严格推导为“不存在”）。"""
+
+    OPEN_WORLD = "OPEN_WORLD"
+    """开域假定（信息不完全，“未观察到”绝不能直接推导为“不存在”）。"""
+
+    UNKNOWN = "UNKNOWN"
+    """否定推导上下文或语义未知（完整度和闭域语义不是一个字段）。"""
+
+
+class EvidenceValidity(str, Enum):
+    """证据的时效有效性。
+
+    指示某项 Evidence 在当前选定的推理上下文或时间切片中是否依然有效可用。
+
+    状态所属实体:
+        Evidence 在选定上下文中的有效性。
+
+    特别不能混同的事:
+        旧 Evidence 变为 `INVALID` 后仍完整保留历史以供追溯与审计，
+        只是不适用于当前轮次的诊断推理。
+
+    Attributes:
+        VALID: 证据在当前推理上下文中有效且适用。
+        INVALID: 证据已失效或不适用于当前上下文（旧 Evidence 仍保留历史，只是不适用当前推理）。
+    """
+
+    VALID = "VALID"
+    """证据在当前推理上下文中有效且适用。"""
+
+    INVALID = "INVALID"
+    """证据已失效（旧 Evidence 仍保留历史记录供审计，只是不适用当前推理）。"""
+
+
+class EvidenceOrigin(str, Enum):
+    """证据属性值的数据来源途径。
+
+    追踪证据所承载的值究竟源自何种渠道，以决定其置信度与适用边界。
+
+    状态所属实体:
+        值从哪儿来。
+
+    特别不能混同的事:
+        协议规范或缺省规则所做的默认推导（`DEFAULT_DERIVED`），
+        绝不能被当成网络设备上的显式配置（`EXPLICIT_CONFIG`）。
+
+    Attributes:
+        EXPLICIT_CONFIG: 来自设备或系统的显式配置（如 running-config 明文声明）。
+        OBSERVED_STATE: 来自设备运行时动态观测到的状态（如 RIB/FIB 路由表、动态邻居状态）。
+        DEFAULT_DERIVED: 基于协议规范或缺省规则推导的值（默认推导不能当成显式配置）。
+    """
+
+    EXPLICIT_CONFIG = "EXPLICIT_CONFIG"
+    """来自设备或系统的显式配置（如 running-config 明文声明）。"""
+
+    OBSERVED_STATE = "OBSERVED_STATE"
+    """来自设备运行时动态观测到的状态（如 RIB/FIB 表项、动态会话）。"""
+
+    DEFAULT_DERIVED = "DEFAULT_DERIVED"
+    """基于协议规范推导的默认值（默认推导绝不能当成显式配置）。"""
+
+
+class GoalStatus(str, Enum):
+    """单个验证目标的执行状态。
+
+    负责追踪一个具体验证目标（Verification Goal）的执行进度与收敛结果。
+
+    状态所属实体:
+        一个 Verification Goal 的结果。
+
+    特别不能混同的事:
+        单个验证目标的 `PARTIAL`（部分回答）仅代表该子目标未彻底收敛，
+        绝不是整个 Case 级别的 `ABSTAIN`（弃权）。
+
+    Attributes:
+        PLANNED: 目标已规划，尚未开始执行。
+        IN_PROGRESS: 目标正在执行取证与检查中。
+        ANSWERED: 目标已获得充分证据并给出了明确回答。
+        PARTIAL: 目标仅获得部分答案，未能彻底收敛（注意：PARTIAL 不是 Case 级 ABSTAIN）。
+        BLOCKED: 目标因前置依赖未满足或权限限制而被阻断。
+    """
+
+    PLANNED = "PLANNED"
+    """目标已规划，尚未开始执行。"""
+
+    IN_PROGRESS = "IN_PROGRESS"
+    """目标正在执行取证与检查中。"""
+
+    ANSWERED = "ANSWERED"
+    """目标已获得充分证据并给出了明确回答。"""
+
+    PARTIAL = "PARTIAL"
+    """目标仅获得部分答案（注意：PARTIAL 不是 Case 级 ABSTAIN）。"""
+
+    BLOCKED = "BLOCKED"
+    """目标因前置依赖未满足或权限限制而被阻断。"""
+
+
+class ObjectType(str, Enum):
+    """网络实体对象的类型。
+
+    定义网络拓扑、配置与运行状态模型中各类对象的类型标识。
+
+    状态所属实体:
+        网络实体对象的类型。
+
+    特别不能混同的事:
+        不同对象类型的身份唯一键（Identity Key）定义各不相同，
+        例如 `BGP_ROUTE` 的身份键包含前缀、掩码、VRF、RD 等，
+        与 `VRRP_INSTANCE`（由接口与 VRID 确定）完全不同。
+
+    Attributes:
+        BGP_ROUTE: BGP 路由条目对象（身份键包含 prefix、length、vrf、rd 等）。
+        BGP_PEER: BGP 对等体（邻居）会话对象。
+        ROUTE_MAP_ENTRY: 路由策略节点（Route-Map / Routing Policy 规则项）对象。
+        VRRP_INSTANCE: VRRP 虚拟路由器冗余协议实例对象（身份键不同于 BGP_ROUTE）。
+        INTERFACE: 网络物理或逻辑接口对象。
+    """
+
+    BGP_ROUTE = "BGP_ROUTE"
+    """BGP 路由条目对象（身份键不同于 VRRP_INSTANCE）。"""
+
+    BGP_PEER = "BGP_PEER"
+    """BGP 对等体（邻居）会话对象。"""
+
+    ROUTE_MAP_ENTRY = "ROUTE_MAP_ENTRY"
+    """路由策略节点（Route-Map / Routing Policy 规则项）对象。"""
+
+    VRRP_INSTANCE = "VRRP_INSTANCE"
+    """VRRP 实例对象（身份键由接口和 VRID 确定，不同于 BGP_ROUTE）。"""
+
+    INTERFACE = "INTERFACE"
+    """网络物理或逻辑接口对象。"""
+
+
+class PredicateName(str, Enum):
+    """声明 Checker 要检查的语义谓词类型。
+
+    用于声明断言检查器（Checker）在验证时所要判定的语义关系。
+
+    状态所属实体:
+        声明 Checker 要检查什么。
+
+    特别不能混同的事:
+        在 Registry 中声明某个谓词，仅代表知识模型契约层支持该谓词，
+        并不等于底层已经实现了对应的 Checker 或具备相应的采集 Capability。
+
+    Attributes:
+        EXISTS: 存在性谓词（检查指定实体对象是否存在）。
+        EQUALS: 相等性谓词（检查对象属性是否等于预期值）。
+        IN_SET: 集合归属谓词（检查属性值是否属于指定枚举或集合）。
+        COMPARE: 数值或关系比较谓词（如大于、小于、范围等关系比较）。
+        RELATION_EXISTS: 关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。
+        SET_CONTAINS: 集合包含谓词（检查集合型属性是否包含特定元素）。
+        POLICY_EVALUATES_TO: 策略求值谓词（检查策略对特定输入的判定结果；
+            Registry 声明 ≠ 已实现 Checker/Capability）。
+    """
+
+    EXISTS = "EXISTS"
+    """存在性谓词（检查指定实体对象是否存在）。"""
+
+    EQUALS = "EQUALS"
+    """相等性谓词（检查对象属性是否等于预期值）。"""
+
+    IN_SET = "IN_SET"
+    """集合归属谓词（检查属性值是否属于指定枚举或集合）。"""
+
+    COMPARE = "COMPARE"
+    """数值或关系比较谓词（如大于、小于、范围比较等）。"""
+
+    RELATION_EXISTS = "RELATION_EXISTS"
+    """关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。"""
+
+    SET_CONTAINS = "SET_CONTAINS"
+    """集合包含谓词（检查集合型属性是否包含特定元素）。"""
+
+    POLICY_EVALUATES_TO = "POLICY_EVALUATES_TO"
+    """策略求值谓词（Registry 声明 ≠ 已实现 Checker / Capability）。"""
+
+
+class BudgetResource(str, Enum):
+    """资源预算维度。
+
+    定义诊断与验证过程中受到配额限制与计量管控的各种资源维度。
+
+    状态所属实体:
+        资源维度。
+
+    特别不能混同的事:
+        Token、网络读取、验证步数、扩域次数等各自具有不同的物理成本与边界，
+        绝不能加总成一个无意义的综合整数，必须分别独立计量与管控。
+
+    Attributes:
+        NETWORK_READ: 对网络设备的采集或读取操作次数（网络 I/O 成本）。
+        LLM_CALL: 对大型语言模型（LLM）的单次请求调用次数。
+        LLM_TOKEN: 语言模型调用的 Token 消耗量。
+        VERIFY_STEP: 执行假设验证的独立步骤数。
+        SCOPE_PIVOT: 诊断调查范围发生轴转/扩域的次数（各维度不可加成一个整数）。
+    """
+
+    NETWORK_READ = "NETWORK_READ"
+    """对网络设备的采集或读取操作次数（网络 I/O 成本）。"""
+
+    LLM_CALL = "LLM_CALL"
+    """对大型语言模型（LLM）的单次请求调用次数。"""
+
+    LLM_TOKEN = "LLM_TOKEN"
+    """语言模型调用的 Token 消耗量。"""
+
+    VERIFY_STEP = "VERIFY_STEP"
+    """执行假设验证的独立步骤数。"""
+
+    SCOPE_PIVOT = "SCOPE_PIVOT"
+    """诊断调查范围发生轴转/扩域的次数（Token、网络读取、验证步数不能加成一个整数）。"""
