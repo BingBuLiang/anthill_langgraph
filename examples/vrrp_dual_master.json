@@ -1,0 +1,7 @@
+{
+  "scenario_id": "f9a85af9-427f-5128-aa9b-fcb591d56ef7",
+  "task": {
+    "id": 1,
+    "question": "This question involves two categories of faults: routing faults and port faults. Output format requirements: fault-node;destination-IP;fault-reason for routing faults, or fault-node;fault-port;fault-reason for port faults; use English characters, no extra whitespace or blank lines. Fault reasons must be selected from the question's permitted categories. Huawei firewall in this question is not planned to deploy NAT functionality. Core_SW_01 and Core_SW_02 on the corresponding Vlanif120 VRRP dual-master cause. Limitation: Do not look for faults on Core_SW_02."
+  }
+}
