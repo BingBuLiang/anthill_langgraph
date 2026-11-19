@@ -1,0 +1,97 @@
+# =========================
+# 操作系统与跨平台文件
+# =========================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# =========================
+# Python 编译与字节码
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# =========================
+# 虚拟环境
+# =========================
+.venv/
+venv/
+env/
+ENV/
+
+# =========================
+# 依赖、打包与构建产物
+# =========================
+node_modules/
+build/
+dist/
+wheels/
+sdist/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# =========================
+# 环境变量与敏感密钥
+# =========================
+.env
+.env.*
+!.env.example
+
+# =========================
+# 测试、Linter 与类型检查缓存
+# =========================
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+.pyre/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# =========================
+# Jupyter / 实验数据 (按需保留)
+# =========================
+.ipynb_checkpoints
+
+# =========================
+# 日志与运行临时文件
+# =========================
+*.log
+logs/
+tmp/
+temp/
+
+# =========================
+# IDE 与编辑器配置
+# =========================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Anthill local state
+/.anthill/
+configs/containerlab/**/clab-*/
+.build/
