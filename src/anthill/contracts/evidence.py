@@ -1,0 +1,468 @@
+from pydantic import AwareDatetime, Field
+
+from anthill.contracts.base import StrictModel
+from anthill.contracts.enums import CoverageCompleteness, NegativeProofStatus
+
+
+class VersionAnchor(StrictModel):
+    r"""证据片段所绑定的观测时间与版本锚点。
+
+    **形式化定义**
+
+    设：
+
+    - $\mathcal T$ 为时间轴，$\mathcal T_{\mathrm{aware}}\subseteq\mathcal T$
+      为带明确时区的时间点集合；
+    - $\mathcal V_{cfg}$ 为配置版本标签空间；
+    - $\mathcal V_{state}$ 为运行状态版本标签空间；
+    - $\bot$ 表示“版本未知或未声明”。
+
+    本类是三元组
+
+    \[
+    a=(t,\nu^{cfg},\nu^{state})
+    \in
+    \mathcal T_{\mathrm{aware}}
+    \times(\mathcal V_{cfg}\cup\{\bot\})
+    \times(\mathcal V_{state}\cup\{\bot\}),
+    \]
+
+    其中 $t$ 是观测时间点，$\nu^{cfg}$ 是配置版本标签，
+    $\nu^{state}$ 是运行状态版本标签。
+
+    设计文档中的完整版本锚点为
+
+    \[
+    \mathrm{VersionAnchor}_j
+    =(\tau_j^{start},\tau_j^{end},
+    \nu_j^{cfg},\nu_j^{state},\sigma_j^{version}),
+    \]
+
+    其中 $\sigma_j^{version}$ 表示版本所指向的设备、协议对象或资源范围。
+    本类是其**单时点投影**：只保留一个 `observed_at`，不携带起止时间窗口
+    和显式的资源范围。
+
+    **符号约定**
+
+    | 符号 | 含义 | 对应字段 |
+    | --- | --- | --- |
+    | $t$ | 观测时间点，必须带时区 | `observed_at` |
+    | $\nu^{cfg}$ | 配置版本标签；$\bot$ 表示未知 | `config_epoch` |
+    | $\nu^{state}$ | 运行状态版本标签；$\bot$ 表示未知 | `state_epoch` |
+    | $\bot$ | 未声明或未知，对应 `None` | `None` |
+    | $\tau^{start},\tau^{end}$ | 查询起止时间 | 不在本对象内 |
+    | $\sigma^{version}$ | 版本作用域/资源范围 | 不在本对象内 |
+
+    **不变量与语义**
+
+    1. **时间必须可比较**：$t\in\mathcal T_{\mathrm{aware}}$。
+        本类使用 `AwareDatetime`，拒绝无时区的本地时间。
+
+    2. **未知不等于通配**：
+
+        \[
+        \nu=\bot
+        \;\not\Rightarrow\;
+        \forall \nu':\ \operatorname{Compatible}(\nu,\nu').
+        \]
+
+        `None` 只表示“没有声明这个版本”，不能解释为“与任意版本兼容”，
+        也不能解释为“最新版本”。
+
+    3. **Epoch 是作用域局部的**：相同字符串标签不证明两次观测发生在同一瞬间；
+        不同设备、不同资源上的 Epoch 不保证可直接比较大小或排序。
+        Epoch 不是全局单调时钟，也不是全网同步快照。
+
+    4. **配置版本与状态版本分离**：$\nu^{cfg}$ 与 $\nu^{state}$ 描述不同维度。
+        配置未变化不意味着运行状态未变化；反之亦然。
+
+    5. **锚点不是有效性结论**：版本锚点只回答“这条证据来自何时、哪个版本”，
+        不回答它是否仍然 `VALID`，也不回答它是否足以裁决某个 Claim。
+
+    **特别不能混同的事**
+
+    - `observed_at` 是观测时间点，不是 Evidence 的有效区间；当前实现没有起止窗口。
+    - `config_epoch` 不是 `state_epoch`，两者不能互相替代。
+    - Epoch 标签不是物理时间戳，也不是全局版本号。
+    - 版本锚点相同不代表证据内容相同；内容身份由 `EvidenceRef.evidence_id` 等维护。
+
+    **当前实现边界**
+
+    本类只校验：
+
+    - `observed_at` 是带时区的 `AwareDatetime`；
+    - 两个 Epoch 字段为 `str | None`。
+
+    以下约束不在模型内：
+
+    - Epoch 的语法、唯一性与存在性；
+    - Epoch 之间的先后关系或兼容性；
+    - 版本作用域 $\sigma^{version}$；
+    - 查询起止时间窗口；
+    - 跨 Evidence 的时空兼容性检查；
+    - 版本变化后的自动失效。
+
+    Attributes:
+        config_epoch: 配置版本标签 $\nu^{cfg}$；`None` 表示未知，不是通配符。
+        state_epoch: 运行状态版本标签 $\nu^{state}$；`None` 表示未知，不是通配符。
+        observed_at: 观测时间点 $t$，必须是带时区的时间。
+    """
+
+    config_epoch: str | None = None
+    state_epoch: str | None = None
+    observed_at: AwareDatetime
+
+
+class EvaluationContext(StrictModel):
+    r"""一次 Claim 验证所固定的目标时间、目标版本与语义版本条件。
+
+    **形式化定义**
+
+    设 $\Sigma$ 为字符串空间。设计文档把单次检查上下文定义为
+
+    \[
+    \chi=(\tau^{target},\nu^{target},\mu),
+    \]
+
+    其中：
+
+    - $\tau^{target}$ 是目标时间点或时间窗口；
+    - $\nu^{target}$ 是目标配置/状态版本约束；
+    - $\mu$ 是 Checker、模型与语义版本要求。
+
+    本类把 $\nu^{target}$ 拆成配置与状态两个维度，因此实现中的上下文是
+
+    \[
+    \chi^{(\mathrm{impl})}
+    =(t^{target},\nu^{target}_{cfg},
+    \nu^{target}_{state},\mu),
+    \]
+
+    其中 $t^{target}$、$\nu^{target}_{cfg}$、$\nu^{target}_{state}$
+    均允许为 $\bot$，而 $\mu$ 必须是非空字符串。
+
+    该上下文回答的是：“要在什么时间、什么版本状态下，
+    用哪套 Checker/模型语义来解释这个 Claim？”
+
+    **符号约定**
+
+    | 符号 | 含义 | 对应字段 |
+    | --- | --- | --- |
+    | $t^{target}$ | 目标时间点或时间窗口；$\bot$ 表示未指定 | `target_time` |
+    | $\nu^{target}_{cfg}$ | 目标配置版本约束；$\bot$ 表示未指定 | `config_epoch` |
+    | $\nu^{target}_{state}$ | 目标状态版本约束；$\bot$ 表示未指定 | `state_epoch` |
+    | $\mu$ | Checker/模型/语义版本要求，必须非空 | `checker_model_version` |
+    | $\chi$ | 单次验证上下文 | 本对象整体 |
+    | $\tau^{target}$ | 设计文档中的目标时间 | 对应 `target_time` |
+
+    **不变量与语义**
+
+    1. **语义版本要求非空**：$\mu\in\Sigma^{+}$。
+
+    2. **未指定不等于任意值**：
+
+        \[
+        t^{target}=\bot
+        \;\not\Rightarrow\;
+        \text{“可以匹配任意目标时间”}.
+        \]
+
+        `None` 只表示当前未声明该约束。Runtime 必须明确把 `None` 解释为
+        “按当前快照处理”还是“拒绝验证”，不能静默当作通配条件。
+
+    3. **上下文参与 Finding 语义，但不参与 Claim 身份**：
+        同一个 Atomic Claim 可以在不同 $\chi$ 下被反复检查，
+        产生不同的 Finding。$\chi$ 不应写入 Claim 的稳定身份。
+
+    4. **目标版本不是观测版本**：$\nu^{target}$ 是“希望论断成立的时间/版本”，
+        而 `VersionAnchor` 中的版本是“证据实际观测到的时间/版本”。
+        两者必须通过适用性检查关联，不能因为字段同名就直接相等。
+
+    5. **Checker 版本要求与实际执行版本分离**：
+        `checker_model_version` 是本次验证要求的语义版本；
+        `VerificationFinding.checker_version` 是实际执行并产生结果的版本。
+        两者必须兼容，但当前模型不自动校验。
+
+    **特别不能混同的事**
+
+    - `EvaluationContext` 不是 `VersionAnchor`：前者是验证目标条件，
+      后者是证据的观测锚点。
+    - `target_time` 不是 `VersionAnchor.observed_at`：目标时间可以指向故障发生时，
+      而证据可能是在之后采集的。
+    - `checker_model_version` 不是实际 `checker_version`。
+    - `None` 不是“任意时间/任意版本”，也不是“最新”。
+
+    **当前实现边界**
+
+    本类只校验：
+
+    - `target_time` 为 `AwareDatetime | None`；
+    - 两个 Epoch 字段为 `str | None`；
+    - `checker_model_version` 非空。
+
+    以下约束不在模型内：
+
+    - 版本字符串的语法、排序与兼容性；
+    - 目标时间窗口的起止边界；
+    - `None` 的具体运行时语义；
+    - 与 Evidence 版本锚点的匹配；
+    - 与实际 Checker 版本的兼容性检查；
+    - 目标对象或 Claim 的绑定关系。
+
+    Attributes:
+        target_time: 目标时间点或时间窗口 $t^{target}$；
+            `None` 表示未指定，不是任意时间。
+        config_epoch: 目标配置版本约束 $\nu^{target}_{cfg}$；
+            `None` 表示未指定，不是通配符。
+        state_epoch: 目标运行状态版本约束 $\nu^{target}_{state}$；
+            `None` 表示未指定，不是通配符。
+        checker_model_version: Checker/模型/语义版本要求 $\mu$，必须非空。
+    """
+
+    target_time: AwareDatetime | None = None
+    config_epoch: str | None = None
+    state_epoch: str | None = None
+    checker_model_version: str = Field(min_length=1)
+
+
+class Coverage(StrictModel):
+    r"""证据片段所声明的观测作用域、完整性与负向证明条件。
+
+    **形式化定义**
+
+    设：
+
+    - $\Sigma$ 为字符串空间；
+    - $\mathcal D\subseteq\Sigma^{+}$ 为作用域描述字符串空间；
+    - $\mathcal C=\{\mathrm{COMPLETE},\mathrm{PARTIAL},\mathrm{UNKNOWN}\}$
+      为覆盖完整度空间；
+    - $\mathcal N=\{\mathrm{CLOSED\_WORLD},\mathrm{OPEN\_WORLD},
+      \mathrm{UNKNOWN}\}$ 为负向证明语义空间。
+
+    一个 Coverage 是三元组
+
+    \[
+    \kappa_{cov}=(D,c,n)
+    \in
+    \mathcal D
+    \times\mathcal C
+    \times\mathcal N,
+    \]
+
+    其中：
+
+    - $D$ 是作用域描述，例如
+      `CE/default/ipv4/loc_rib/exact-prefix`；
+    - $c$ 是该作用域实际被覆盖的程度；
+    - $n$ 是该作用域是否允许把“未观察到”解释为“不存在”。
+
+    设计文档把完整 Coverage 表达为
+
+    \[
+    \mathrm{Coverage}
+    =\mathrm{Scope}+\mathrm{Completeness}+\mathrm{Semantics},
+    \]
+
+    本类对应其中的作用域、完整性和负向语义三个维度；
+    更细的缺失/截断信息与来源信息不在本对象内。
+
+    **符号约定**
+
+    | 符号 | 含义 | 对应字段 |
+    | --- | --- | --- |
+    | $D$ | 观测作用域与语义描述 | `domain` |
+    | $c$ | 覆盖完整度 | `completeness` |
+    | $n$ | 负向证明语义 | `negative_proof` |
+    | $\kappa_{cov}$ | 证据的 Coverage 分量 | 本对象整体 |
+
+    其中 $c$ 与 $n$ 的取值分别为：
+
+    | 字段 | 值 | 含义 |
+    | --- | --- | --- |
+    | $c$ | `COMPLETE` | 指定作用域已被完整覆盖 |
+    | $c$ | `PARTIAL` | 只覆盖了部分对象或部分数据 |
+    | $c$ | `UNKNOWN` | 覆盖完整度未知 |
+    | $n$ | `CLOSED_WORLD` | 闭域语义生效，未观察到可作为不存在依据 |
+    | $n$ | `OPEN_WORLD` | 开域语义，未观察到不能推出不存在 |
+    | $n$ | `UNKNOWN` | 负向证明语义未知 |
+
+    **不变量与语义**
+
+    1. **作用域非空**：$D\in\Sigma^{+}$。
+
+    2. **两个维度相互独立**：
+        $c$ 描述“看了多少”，$n$ 描述“没看到意味着什么”。
+        模型允许 `COMPLETE + OPEN_WORLD`、`PARTIAL + CLOSED_WORLD` 等组合；
+        这些组合不是矛盾，而是不同语义事实。
+
+    3. **正向见证可以来自部分覆盖**：
+        如果目标对象在已观测数据中被明确发现，`PARTIAL` 仍可能构成
+        存在性命题的正向见证。是否能判为 TRUE 还取决于谓词语义与版本适用性。
+
+    4. **负向证明需要完整覆盖与闭域同时成立**：
+        记 $\operatorname{NegativeSufficient}(e,p,\chi)$ 表示证据 $e$
+        足以支持命题 $p$ 在上下文 $\chi$ 下的否定方向，则
+
+        \[
+        \operatorname{NegativeSufficient}(e,p,\chi)
+        \Rightarrow
+        c=\mathrm{COMPLETE}
+        \ \land\
+        n=\mathrm{CLOSED\_WORLD}.
+        \]
+
+        这是**必要条件**，不是充分条件。即使两者都成立，仍需对象身份、
+        谓词语义、解析正确性与版本适用性满足要求。
+
+    5. **空结果不能自动变成 FALSE**：
+        当 $c\neq\mathrm{COMPLETE}$ 或 $n\neq\mathrm{CLOSED\_WORLD}$ 时，
+        “没有查到目标对象”只能支持 `UNKNOWN`，不能直接支持否定式断言。
+
+    **特别不能混同的事**
+
+    - `completeness` 不是 `negative_proof`：一个是覆盖范围，一个是闭域语义。
+    - `PARTIAL` 不是“没有证据”；它仍可能提供局部正向见证。
+    - `UNKNOWN` 不是 `PARTIAL`，也不是“覆盖一半”。
+    - Coverage 充分不等于 Evidence 有效；Evidence 有效也不等于对任意 Claim 充分。
+    - Coverage 不是 Claim 真值；它只限定证据能够支持到哪一步。
+
+    **当前实现边界**
+
+    本类只校验 `domain` 非空以及两个枚举字段的取值。以下内容不在模型内：
+
+    - `domain` 的语法、解析与作用域规范化；
+    - `domain` 与 Claim Scope / ObjectRef 的一致性；
+    - `completeness` 与实际查询分页、截断情况的对应关系；
+    - `negative_proof` 是否真的由 Schema/Checker 的闭域契约支持；
+    - 缺失字段、截断位置与 Lineage；
+    - 正向/负向证明条件的完整推导。
+
+    因此，一个 `Coverage(COMPLETE, CLOSED_WORLD)` 实例本身只是声明，
+    不是“已经证明覆盖完整”的证书。
+
+    Attributes:
+        domain: 观测作用域与语义描述 $D$，例如
+            `CE/default/ipv4/loc_rib/exact-prefix`；必须非空。
+        completeness: 覆盖完整度 $c$，取 `COMPLETE`、`PARTIAL` 或 `UNKNOWN`。
+        negative_proof: 负向证明语义 $n$，取 `CLOSED_WORLD`、`OPEN_WORLD`
+            或 `UNKNOWN`；与 `completeness` 是不同维度。
+    """
+
+    domain: str = Field(min_length=1)  # e.g. CE/default/ipv4/loc_rib/exact-prefix
+    completeness: CoverageCompleteness
+    negative_proof: NegativeProofStatus
+
+
+class EvidenceRef(StrictModel):
+    r"""指向某次观测中可复用证据片段及其适用条件的受控引用。
+
+    **形式化定义**
+
+    设：
+
+    - $\Sigma$ 为字符串空间；
+    - $\mathcal I_E\subseteq\Sigma^{+}$ 为 Evidence 标识符空间；
+    - $\mathcal I_O\subseteq\Sigma^{+}$ 为 Observation 标识符空间；
+    - $\mathcal K_{cov}$ 为 Coverage 空间；
+    - $\mathcal A$ 为 VersionAnchor 空间。
+
+    一个 Evidence 引用是四元组
+
+    \[
+    e=(\mathrm{eid},\mathrm{oid},\kappa_{cov},a)
+    \in
+    \mathcal I_E
+    \times\mathcal I_O
+    \times\mathcal K_{cov}
+    \times\mathcal A,
+    \]
+
+    其中：
+
+    - $\mathrm{eid}$ 是证据片段的稳定身份；
+    - $\mathrm{oid}$ 是该片段来源的 Observation 身份；
+    - $\kappa_{cov}$ 是该片段被声明的作用域、完整性与负向证明条件；
+    - $a$ 是该片段的观测时间与版本锚点。
+
+    设计文档中的完整证据上下文为
+
+    \[
+    \kappa=(\mathrm{Provenance},\mathrm{VersionAnchor},
+    \mathrm{Coverage},\mathrm{Validity}),
+    \]
+
+    本类只显式承载 $\mathrm{VersionAnchor}$ 与 $\mathrm{Coverage}$，
+    并通过 `observation_id` 提供到来源 Observation 的间接链接。
+    它不包含内容选择器、完整 Provenance、Validity 或 Lineage。
+
+    **符号约定**
+
+    | 符号 | 含义 | 对应字段 |
+    | --- | --- | --- |
+    | $\mathrm{eid}$ | Evidence 片段身份 | `evidence_id` |
+    | $\mathrm{oid}$ | 来源 Observation 身份 | `observation_id` |
+    | $\kappa_{cov}$ | 作用域与覆盖条件 | `coverage` |
+    | $a$ | 观测时间与版本锚点 | `version` |
+    | $\mathrm{Provenance}$ | 设备、查询、解析器、Lineage 等来源信息 | 仅间接表达 |
+    | $\mathrm{Validity}$ | 当前上下文中是否仍然有效 | 不在本对象内 |
+
+    **不变量与语义**
+
+    1. **身份非空**：$\mathrm{eid},\mathrm{oid}\in\Sigma^{+}$。
+
+    2. **引用不是副本**：$e$ 指向 `ObservationRecord` 中的某个逻辑片段，
+        不是原始回显的复制品，也不是完整 Observation 本身。
+
+    3. **一次观测可以产生多个 EvidenceRef**：
+        同一 `observation_id` 可以对应不同 `evidence_id`，分别指向配置片段、
+        路由表片段或其他结构化字段。
+
+    4. **一个 EvidenceRef 可以服务多个 Finding**：
+        证据引用是共享的，不应为了让每个 Claim 拥有独立证据而复制原始文本。
+
+    5. **身份分离**：
+        $\mathrm{eid}$、$\mathrm{oid}$、`claim_id`、`finding_id` 是不同身份。
+        `evidence_id` 不能冒充 Claim 身份，`observation_id` 也不能冒充 Evidence 身份。
+
+    6. **引用存在不等于证据当前有效**：
+        本对象不携带 `Validity`。即使 EvidenceRef 存在，也必须由 Ledger/Runtime
+        判断它在目标上下文 $\chi$ 下是否仍然适用。
+
+    **特别不能混同的事**
+
+    - `EvidenceRef` 不是 `ObservationRecord`：前者是受控逻辑引用，后者是原始观测记录。
+    - `evidence_id` 不是 `observation_id`；一个 Observation 可以派生多个 EvidenceRef。
+    - `coverage` 与 `version` 描述的是被引用片段，不一定描述整个 Observation。
+    - EvidenceRef 存在不表示读取或解析一定成功；执行状态属于 `ObservationRecord` / Gateway，
+      不能因为存在引用就推断观测有效。
+    - EvidenceRef 存在不表示任何 Claim 为 TRUE；它只表示“这里有一个可引用的证据片段”。
+    - 证据有效不等于对特定 Claim 充分；充分性还取决于谓词、断言方向与 Coverage。
+
+    **当前实现边界**
+
+    本类只校验两个 ID 非空以及字段类型。以下内容不在模型内：
+
+    - `observation_id` 是否真实存在（引用完整性）；
+    - `evidence_id` 是否唯一，以及是否被复用于不同内容；
+    - 片段选择器、文本范围、AST 节点或结构化字段路径；
+    - 设备、查询、发起者、解析器版本与 Lineage；
+    - 证据有效性 `VALID / INVALID`；
+    - 与 Claim Scope、ObjectRef 或 EvaluationContext 的适用性检查；
+    - 深度不可变与权威存储的一致性。
+
+    因此，本类是一个**轻量证据引用契约**，不是完整的 L2 Evidence 对象；
+    权威 Evidence Ledger 需要补齐上述元数据并执行引用完整性检查。
+
+    Attributes:
+        evidence_id: Evidence 片段身份 $\mathrm{eid}$，必须非空；
+            同一身份不应指向不同内容或不同版本。
+        observation_id: 来源 Observation 身份 $\mathrm{oid}$，必须非空；
+            用于追溯原始观测与 Lineage。
+        coverage: 该片段的作用域、完整性与负向证明条件 $\kappa_{cov}$。
+        version: 该片段的观测时间与版本锚点 $a$。
+    """
+
+    evidence_id: str = Field(min_length=1)
+    observation_id: str = Field(min_length=1)
+    coverage: Coverage
+    version: VersionAnchor

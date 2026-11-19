@@ -3,6 +3,7 @@
 site_name = "anthill API Reference"
 docs_dir = "api_docs"
 site_dir = ".build/api_docs"
+extra_javascript = ["javascripts/mathjax.js"]
 
 [project.plugins.search]
 
