@@ -1,0 +1,363 @@
+r"""容器内 FRR 执行链路的端到端测试（假 Docker CLI）。
+
+覆盖链路：
+
+``.env`` -> `LabEnvironment` -> `connect()`（Engine 核对 + 节点发现）
+-> `ContainerlabSession.gateway()` -> `GatekeepingReadGateway`
+-> `docker inspect` 身份核对 -> `docker exec` FRR 查询
+-> `ObservationRecord` -> 现有 `ObservationInterpreter` / `BgpRouteCapability`。
+
+假 CLI 只替换 Docker 进程本身；argv 组装、超时、状态分类与解析都是真实代码。
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.enums import (
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
+)
+from anthill.contracts.errors import UnsupportedCapability
+from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.containerlab import DockerExecTransport, LabConfigurationError
+from anthill.network.environment import LabEnvironment
+from anthill.network.frr import READ_BGP_PEER_STATUS
+
+LAB = "ebgp-evidence-p0"
+ENDPOINT = "ssh://server4"
+ENGINE_ID = "engine-abc"
+CONTAINER_ID = "a" * 64
+NODES = ("client", "ce", "isp", "origin", "server")
+
+
+def ps_row(node: str) -> str:
+    return json.dumps([f"clab-{LAB}-{node}", LAB, node])
+
+
+def inspect_row(node: str, *, state: str = "running") -> str:
+    return json.dumps(
+        [
+            CONTAINER_ID,
+            f"/clab-{LAB}-{node}",
+            "frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce",
+            state,
+            LAB,
+            node,
+        ]
+    )
+
+
+def route_json(prefix: str = "10.10.10.0/24") -> str:
+    return json.dumps(
+        {
+            "vrfId": 0,
+            "vrfName": "default",
+            "tableVersion": 7,
+            "routerId": "10.10.10.1",
+            "defaultLocPrf": 100,
+            "localAS": 65000,
+            "routes": {
+                prefix: [
+                    {
+                        "valid": True,
+                        "bestpath": True,
+                        "network": prefix.split("/")[0],
+                        "prefixLen": int(prefix.split("/")[1]),
+                        "nexthops": [{"ip": "192.0.2.2"}],
+                    }
+                ]
+            },
+        }
+    )
+
+
+def summary_json() -> str:
+    return json.dumps(
+        {
+            "vrfId": 0,
+            "vrfName": "default",
+            "routerId": "10.10.10.1",
+            "localAS": 65000,
+            "peers": {
+                "192.0.2.2": {"remoteAs": 65001, "state": "Established"},
+                "192.0.2.6": {"remoteAs": 65002, "state": "Active"},
+            },
+            "totalPeers": 2,
+            "displayedPeers": 2,
+        }
+    )
+
+
+def scenario(**exec_step) -> dict:
+    return {
+        "endpoint": ENDPOINT,
+        "info": {"stdout": json.dumps(ENGINE_ID)},
+        "ps": {"stdout": "\n".join(ps_row(node) for node in NODES) + "\n"},
+        "inspect": {"stdout": inspect_row("ce")},
+        "exec": exec_step or {"stdout": route_json()},
+    }
+
+
+def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path) -> Path:
+    for key in (
+        "ANTHILL_NETWORK_MODE",
+        "ANTHILL_CONTAINERLAB_NAME",
+        "ANTHILL_DOCKER_ENDPOINT",
+        "ANTHILL_DOCKER_ENGINE_ID",
+        "ANTHILL_DOCKER_CLI",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    path = tmp_path / ".env"
+    path.write_text(
+        "ANTHILL_NETWORK_MODE=containerlab\n"
+        f"ANTHILL_CONTAINERLAB_NAME={LAB}\n"
+        f"ANTHILL_DOCKER_ENDPOINT={ENDPOINT}\n"
+        f"ANTHILL_DOCKER_ENGINE_ID={ENGINE_ID}\n"
+        f"ANTHILL_DOCKER_CLI={docker_cli}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def route_request(**updates) -> ReadRequest:
+    return ReadRequest(
+        **(
+            {
+                "request_id": "route-1",
+                "case_id": "case-1",
+                "device": "CE",
+                "operation": READ_BGP_ROUTE,
+                "scope": ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
+                "args": {"prefix": "10.10.10.0/24"},
+            }
+            | updates
+        )
+    )
+
+
+async def test_connect_checks_engine_and_discovers_lab_nodes(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario())
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+
+    session = await environment.connect()
+
+    assert session.engine_id == ENGINE_ID
+    assert session.topology.lab_name == LAB
+    assert session.topology.devices == frozenset({"CE", "CLIENT", "ISP", "ORIGIN", "SERVER"})
+    calls = fake_docker.calls()
+    assert calls[1][:8] == [
+        "--host",
+        ENDPOINT,
+        "ps",
+        "--all",
+        "--filter",
+        f"label=containerlab={LAB}",
+        "--filter",
+        "label=clab-node-name",
+    ]
+    assert calls[1][8] == "--format"
+
+
+async def test_route_read_reaches_existing_evidence_pipeline(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(stdout=route_json()))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+
+    capabilities = CapabilityRegistry(
+        [
+            BgpRouteCapability(
+                parser_version="containerlab-frr-v1",
+                semantic_model_version="bgp-1",
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            )
+        ]
+    )
+    case = CaseRecord(
+        case_id="case-1",
+        task=TaskContract(question="is 10.10.10.0/24 reachable?", readable_devices={"CE"}),
+    )
+    observations = InMemoryObservationStore()
+    gateway = session.gateway(case=case, capabilities=capabilities, observations=observations)
+    request = route_request()
+
+    observation = await gateway.read(request)
+
+    assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
+    assert observation.device == "CE"
+    assert observations.get(observation.observation_id) == observation
+
+    # Docker argv：exec 使用 inspect 核对的容器 ID，命令为固定模板。
+    calls = fake_docker.calls()
+    assert calls[2][2:5] == ["inspect", "--type", "container"]
+    assert calls[2][-1] == f"clab-{LAB}-ce"
+    assert calls[3] == [
+        "--host",
+        ENDPOINT,
+        "exec",
+        CONTAINER_ID,
+        "vtysh",
+        "-d",
+        "bgpd",
+        "-c",
+        "show bgp vrf default ipv4 unicast 10.10.10.0/24 longer-prefixes json",
+    ]
+
+    result = ObservationInterpreter(capabilities).interpret_result(request, observation)
+    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert len(result.records) == 1
+    assert result.records[0].subject_key == json.dumps(
+        ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24"],
+        separators=(",", ":"),
+    )
+    assert result.records[0].fact == {"prefix": "10.10.10.0/24", "present": True}
+
+
+async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monkeypatch) -> None:
+    fake_docker.configure(scenario(stdout=summary_json()))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+    request = ReadRequest(
+        request_id="summary-1",
+        case_id="case-1",
+        device="ce",
+        operation=READ_BGP_PEER_STATUS,
+        scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
+    )
+
+    observation = await session.adapter().read(request)
+
+    assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
+    assert observation.payload["peers"] == [
+        {"peer": "192.0.2.2", "remote_as": 65001, "state": "Established"},
+        {"peer": "192.0.2.6", "remote_as": 65002, "state": "Active"},
+    ]
+    assert observation.payload["completeness"] == "COMPLETE"
+    assert fake_docker.calls()[-1][-2:] == [
+        "-c",
+        "show bgp vrf default ipv4 unicast summary json",
+    ]
+
+
+async def test_missing_container_is_an_execution_failure(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    broken = scenario()
+    broken["inspect"] = {
+        "code": 1,
+        "stderr": "Error: No such object: clab-ebgp-evidence-p0-ce\n",
+    }
+    fake_docker.configure(broken)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+
+    observation = await session.adapter().read(route_request())
+
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "INSPECT_TARGET_NOT_FOUND"
+    assert observation.payload["container"] == f"clab-{LAB}-ce"
+    # 没有执行容器内命令：不可达绝不等于“该路由不存在”。
+    assert not any("vtysh" in call for call in fake_docker.calls())
+
+
+async def test_stopped_container_is_not_queried(tmp_path, fake_docker, monkeypatch) -> None:
+    stopped = scenario()
+    stopped["inspect"] = {"stdout": inspect_row("ce", state="exited")}
+    fake_docker.configure(stopped)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+
+    observation = await session.adapter().read(route_request())
+
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "DEVICE_NOT_RUNNING"
+    assert len(fake_docker.calls()) == 3
+
+
+async def test_engine_id_mismatch_stops_before_discovery(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    wrong = scenario()
+    wrong["info"] = {"stdout": json.dumps("another-engine")}
+    fake_docker.configure(wrong)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+
+    with pytest.raises(Exception, match="ANTHILL_DOCKER_ENGINE_ID"):
+        await environment.connect()
+
+    assert [call[2] for call in fake_docker.calls()] == ["info"]
+
+
+async def test_command_timeout_is_not_reported_as_absence(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(stdout=json.dumps({"routes": {}}), delay=2))
+    environment = LabEnvironment(
+        lab_name=LAB,
+        docker_endpoint=ENDPOINT,
+        engine_id=None,
+        timeout=0.5,
+        docker_cli=str(fake_docker.binary),
+    )
+    session = await environment.connect()
+
+    observation = await session.adapter().read(route_request())
+
+    assert observation.status is ObservationStatus.TIMED_OUT
+    assert observation.error_code == "COMMAND_TIMEOUT"
+    assert set(observation.payload) == {"command"}
+
+
+async def test_unreachable_engine_is_configured_failure(fake_docker) -> None:
+    fake_docker.configure(
+        {
+            "endpoint": ENDPOINT,
+            "info": {
+                "code": 1,
+                "stderr": "failed to connect to the docker API at ssh://server4; "
+                "check if the path is correct or if the daemon is running\n",
+            },
+        }
+    )
+    transport = DockerExecTransport(ENDPOINT, executable=str(fake_docker.binary))
+
+    with pytest.raises(LabConfigurationError, match="CONNECTION_FAILED"):
+        await transport.check_engine(ENGINE_ID)
+
+    assert [call[2] for call in fake_docker.calls()] == ["info"]
+
+
+async def test_device_outside_lab_is_unsupported(tmp_path, fake_docker, monkeypatch) -> None:
+    fake_docker.configure(scenario())
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+
+    with pytest.raises(UnsupportedCapability):
+        await session.adapter().read(route_request(device="RR1"))
+
+    # 清单校验在 inspect 之前完成，不会探测实验之外的容器。
+    assert len(fake_docker.calls()) == 2
