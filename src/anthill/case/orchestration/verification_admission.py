@@ -199,6 +199,7 @@ def admit_verification_plan(
     parser_version: str | None = None,
     profiles: Mapping[str, SemanticsProfile] | None = None,
     known_claim_ids: Mapping[str, str] | None = None,
+    lease_usage: Mapping[BudgetResource, int] | None = None,
 ) -> PlanAdmissionResult:
     """Process an Agent proposal using Host-owned assignment, context, and registries.
 
@@ -362,7 +363,7 @@ def admit_verification_plan(
         resources = (BudgetResource.VERIFY_STEP,)
         if not usable_evidence:
             resources += (BudgetResource.NETWORK_READ,)
-        if not _budget_covers(assignment, case_budget, resources, accepted):
+        if not _budget_covers(assignment, case_budget, resources, accepted, lease_usage):
             blocked.append(
                 AdmissionIssue(
                     "BUDGET_EXCEEDED", "The active assignment lease has insufficient quota.", index
@@ -515,19 +516,10 @@ def _authorized_option(
 ) -> bool:
     if option.operation not in assignment.allowed_operations:
         return False
-    selectors = {"peer", "prefix", "stage", "policy_name"}
-    if not selectors.issuperset(option.args) or any(
-        not isinstance(value, str) for value in option.args.values()
-    ):
+    query_target = _option_target(option)
+    if query_target is None or not query_target.matches_exactly(target):
         return False
-    # In P0 a query must prove the same exact selector. Unknown arguments and
-    # omitted dimensions on a narrower claim never expand a grant.
     try:
-        query_target = InvestigationTarget.model_validate(
-            option.scope.model_dump() | {"device": option.device} | option.args
-        )
-        if not query_target.matches_exactly(target):
-            return False
         request = ReadRequest(
             request_id="admission-preview",
             case_id=case.case_id,
@@ -543,11 +535,26 @@ def _authorized_option(
     return True
 
 
+def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
+    selectors = {"peer", "prefix", "stage", "policy_name"}
+    if not selectors.issuperset(option.args) or any(
+        not isinstance(value, str) for value in option.args.values()
+    ):
+        return None
+    try:
+        return InvestigationTarget.model_validate(
+            option.scope.model_dump() | {"device": option.device} | option.args
+        )
+    except ValidationError:
+        return None
+
+
 def _budget_covers(
     assignment: VerificationAssignment,
     ledger: BudgetLedger,
     resources: tuple[BudgetResource, ...],
     accepted: list[AdmittedClaim],
+    lease_usage: Mapping[BudgetResource, int] | None,
 ) -> bool:
     reserved = ledger.reservations.get(assignment.budget.lease_ref, {})
     quotas = {quota.resource: quota.limit for quota in assignment.budget.quotas}
@@ -559,7 +566,9 @@ def _budget_covers(
         )
         + 1,
     }
+    usage = lease_usage or {}
     return all(
-        min(reserved.get(resource, 0), quotas.get(resource, 0)) >= projected[resource]
+        min(reserved.get(resource, 0), quotas.get(resource, 0))
+        >= projected[resource] + usage.get(resource, 0)
         for resource in resources
     )

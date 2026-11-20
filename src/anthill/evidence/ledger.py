@@ -108,6 +108,15 @@ class InMemoryEvidenceLedger:
             )
         return tuple(record.model_copy(deep=True) for record in matches)
 
+    def active_for_case(self, case_id: str) -> tuple[EvidenceRecord, ...]:
+        """Return a snapshot of active evidence for admission within one Case."""
+        with self._lock:
+            return tuple(
+                record.model_copy(deep=True)
+                for key, record in self._records.items()
+                if record.case_id == case_id and key not in self._invalidations
+            )
+
     def mark_invalid(self, evidence_id: str, reason: str) -> EvidenceInvalidation:
         r"""记录证据失效事件。
 

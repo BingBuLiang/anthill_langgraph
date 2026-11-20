@@ -1,0 +1,324 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.verification_admission import issue_verification_assignment
+from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.enums import BudgetResource, NegativeProofStatus, TruthValue
+from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.goals import GoalResolutionStatus, VerificationGoal, VerificationPlanProposal
+from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.diagnosis.verification_agent import (
+    FakeVerificationPlanner,
+    HypothesisVerificationAgent,
+)
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.gateway import GatekeepingReadGateway
+from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+from anthill.verification.requirements import EvidenceQueryOption, EvidenceRequirementResolver
+
+NOW = datetime(2026, 11, 21, tzinfo=UTC)
+PREFIX = "10.10.10.0/24"
+READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
+CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="route-v1")
+
+
+def proposal(*, prefix: str = PREFIX, device: str = "CE") -> VerificationPlanProposal:
+    return VerificationPlanProposal.model_validate(
+        {
+            "goal_id": "goal",
+            "claims": [
+                {
+                    "role": "DECISIVE",
+                    "relevance": "Resolve the route's presence.",
+                    "claim": {
+                        "predicate": "EXISTS",
+                        "subject": {
+                            "object_type": "BGP_ROUTE",
+                            "identity": {
+                                "device": device,
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": prefix,
+                            },
+                        },
+                        "scope": {"device": device},
+                    },
+                }
+            ],
+        }
+    )
+
+
+def payload(*, present=False, complete=True) -> dict:
+    return {
+        "scope": {"device": "CE", "prefix": PREFIX, **READ_SCOPE.model_dump()},
+        "routes": [{"prefix": PREFIX}] if present else [],
+        "completeness": "COMPLETE" if complete else "PARTIAL",
+        "config_epoch": "C1",
+        "state_epoch": "S1",
+    }
+
+
+def setup(
+    plans,
+    *,
+    response=None,
+    capability=True,
+    criterion=True,
+    max_rounds=12,
+    discovery=False,
+):
+    case = CaseRecord(
+        case_id="case", task=TaskContract(question="Is the route present?", readable_devices={"CE"})
+    )
+    scope = InvestigationScope(
+        scope_id="scope",
+        case_id=case.case_id,
+        revision=1,
+        targets=(InvestigationTarget(device="CE", prefix=PREFIX, **READ_SCOPE.model_dump()),),
+    )
+    goal = VerificationGoal.model_validate(
+        {
+            "goal_id": "goal",
+            "case_id": case.case_id,
+            "diagnosis_revision": 1,
+            "question": case.task.question,
+            "purpose": "DISCOVER_DEPENDENCY",
+            "requested_scope_ref": "scope",
+            "evaluation_context_ref": "context",
+            "expected_decision_impact": "Resolve the exact target route.",
+        }
+    )
+    route_capability = BgpRouteCapability(
+        parser_version="parser",
+        semantic_model_version="route-v1",
+        negative_proof=NegativeProofStatus.CLOSED_WORLD,
+    )
+    registry = CapabilityRegistry([route_capability] if capability else [])
+    limits = {BudgetResource.VERIFY_STEP: 5, BudgetResource.NETWORK_READ: 5}
+    budget = BudgetLedger(limits)
+    assignment = issue_verification_assignment(
+        goal=goal,
+        case=case,
+        requested_scope=scope,
+        active_scope=scope,
+        granted_scope=scope,
+        requested_operations=registry.operations,
+        host_authorized_operations=registry.operations,
+        installed_operations=registry.operations,
+        case_budget=budget,
+        quotas=limits,
+        assignment_ref="assignment",
+        authorization_ref="auth",
+        budget_lease_ref="lease",
+        now=NOW,
+        deadline=NOW + timedelta(minutes=1),
+        wall_time_seconds=60,
+    )
+    ledger = InMemoryEvidenceLedger()
+    store = MemoryFindingStore()
+    resolver = EvidenceRequirementResolver(registry)
+    runtime = VerificationRuntime(
+        resolver=resolver,
+        ledger=ledger,
+        store=store,
+        parser_versions=frozenset({"parser"}),
+    )
+    permissions = ReadPermissionPolicy(set(registry.operations))
+    discovery_reads = (
+        {
+            "Read the approved target": EvidenceQueryOption(
+                operation=READ_BGP_ROUTE,
+                device="CE",
+                scope=READ_SCOPE,
+                args={"prefix": PREFIX},
+                need_ids=["discovery"],
+            )
+        }
+        if discovery
+        else {}
+    )
+    host = VerificationHost(
+        case=case,
+        active_scope=scope,
+        diagnosis_revision=1,
+        assignments={"assignment": assignment},
+        budget=budget,
+        permissions=permissions,
+        runtime=runtime,
+        evaluation_for=lambda _: CONTEXT,
+        goal_criterion=(lambda _, findings: bool(findings)) if criterion else None,
+        discovery_reads=discovery_reads,
+        now=lambda: NOW,
+    )
+    adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): response or {}})
+    observations = InMemoryObservationStore()
+    gateway = GatekeepingReadGateway(
+        adapter,
+        case=case,
+        capabilities=registry,
+        observations=observations,
+        permissions=permissions,
+    )
+    interpreter = ObservationInterpreter(registry)
+    planner = FakeVerificationPlanner(plans)
+    agent = HypothesisVerificationAgent(
+        planner=planner,
+        host=host,
+        gateway=gateway,
+        interpreter=interpreter,
+        max_rounds=max_rounds,
+    )
+    return host, agent, adapter, store, interpreter, assignment, observations
+
+
+async def test_existing_evidence_short_circuits_through_real_host_and_runtime(monkeypatch) -> None:
+    host, agent, adapter, store, interpreter, assignment, _ = setup([proposal()])
+    seed = FakeReadGateway({("CE", READ_BGP_ROUTE): payload(present=True)})
+    request = ReadRequest(
+        request_id="seed",
+        case_id="case",
+        device="CE",
+        operation=READ_BGP_ROUTE,
+        scope=READ_SCOPE,
+        args={"prefix": PREFIX},
+    )
+    for record in interpreter.interpret(request, await seed.read(request)):
+        host.runtime.ledger.append_once(record)
+    admission = Mock(wraps=host.admit)
+    runtime = Mock(wraps=host.runtime.verify)
+    monkeypatch.setattr(host, "admit", admission)
+    monkeypatch.setattr(host.runtime, "verify", runtime)
+
+    report = await agent.run(assignment)
+
+    assert report.status is GoalResolutionStatus.ANSWERED
+    assert report.stop_reason == "GOAL_ANSWERED"
+    assert adapter.calls == []
+    admission.assert_called_once()
+    runtime.assert_called_once()
+    (ref,) = report.finding_refs
+    finding = store.get(ref)
+    assert finding is not None and finding.predicate_truth is TruthValue.TRUE
+    assert host.reports["assignment"] == report
+    assert host.budget.used == {BudgetResource.VERIFY_STEP: 1}
+
+
+async def test_delegated_run_reads_once_and_commits_reverification(monkeypatch) -> None:
+    host, agent, adapter, store, _, _, observations = setup([proposal()], response=payload())
+    runtime = Mock(wraps=host.runtime.verify)
+    monkeypatch.setattr(host.runtime, "verify", runtime)
+
+    report = await host.delegate("assignment", agent)
+
+    assert runtime.call_count == 2
+    assert len(adapter.calls) == 1
+    assert report.stop_reason == "GOAL_ANSWERED"
+    initial, final = map(store.get, report.finding_refs)
+    assert initial is not None and initial.predicate_truth is TruthValue.UNKNOWN
+    assert final is not None and final.predicate_truth is TruthValue.FALSE
+    assert final.negative_evidence_refs == list(report.evidence_refs)
+    assert observations.get(report.observation_refs[0]) is not None
+    assert host.budget.used == {BudgetResource.VERIFY_STEP: 2, BudgetResource.NETWORK_READ: 1}
+
+
+@pytest.mark.parametrize(("rounds", "stop"), [(12, "REPEATED_READ"), (1, "ROUND_LIMIT")])
+async def test_incomplete_observation_produces_no_absence_and_stops(rounds, stop) -> None:
+    host, agent, adapter, store, _, _, _ = setup(
+        [proposal(), proposal()],
+        response=payload(complete=False),
+        max_rounds=rounds,
+    )
+
+    report = await host.delegate("assignment", agent)
+
+    assert report.stop_reason == stop
+    assert len(adapter.calls) == 1
+    assert report.read_statuses == ("INCOMPLETE",)
+    assert report.read_coverages[0] is not None
+    assert host.runtime.ledger.active_for_case("case") == ()
+    (ref,) = report.finding_refs
+    finding = store.get(ref)
+    assert finding is not None and finding.predicate_truth is TruthValue.UNKNOWN
+    assert report.unresolved_conditions
+
+
+async def test_no_supported_path_retains_gap_and_does_not_create_finding() -> None:
+    host, agent, adapter, _, _, _, _ = setup([proposal()], capability=False)
+    report = await host.delegate("assignment", agent)
+
+    assert report.status is GoalResolutionStatus.BLOCKED
+    assert report.stop_reason == "NO_ELIGIBLE_NEXT_READ"
+    assert any("CAPABILITY_UNAVAILABLE" in gap for gap in report.unresolved_conditions)
+    assert not report.finding_refs and not adapter.calls and not host.budget.used
+
+
+async def test_out_of_scope_and_forged_assignment_cannot_reach_tools() -> None:
+    host, agent, adapter, _, _, assignment, _ = setup([proposal(prefix="10.20.20.0/24")])
+    with pytest.raises(PermissionDenied, match="ASSIGNMENT_MISMATCH"):
+        await agent.run(assignment.model_copy(update={"authorization_ref": "forged"}))
+    report = await agent.run(assignment)
+    assert any("OUT_OF_GRANTED_SCOPE" in gap for gap in report.unresolved_conditions)
+    assert not report.finding_refs and not adapter.calls
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_discovery_intent_requires_host_mapping_and_never_creates_a_claim(approved) -> None:
+    discovery = VerificationPlanProposal(
+        goal_id="goal", discovery_intent="Read the approved target"
+    )
+    host, agent, adapter, _, _, _, _ = setup(
+        [discovery],
+        discovery=approved,
+        response=payload(present=True),
+    )
+
+    report = await host.delegate("assignment", agent)
+
+    assert len(adapter.calls) == int(approved)
+    assert report.stop_reason == ("PLANNER_EXHAUSTED" if approved else "DISCOVERY_UNAVAILABLE")
+    assert not report.finding_refs
+
+
+async def test_incomplete_read_without_an_alternate_terminates_as_no_progress() -> None:
+    host, agent, adapter, _, _, _, _ = setup(
+        [proposal()],
+        response=payload(complete=False),
+    )
+
+    report = await host.delegate("assignment", agent)
+
+    assert report.stop_reason == "NO_PROGRESS"
+    assert report.rounds == 1
+    assert len(adapter.calls) == 1
+
+
+async def test_revocation_during_planning_is_rechecked_before_admission(monkeypatch) -> None:
+    host, agent, adapter, _, _, _, _ = setup([proposal()])
+
+    async def revoke_and_propose(goal, progress):
+        host.revoked.add("assignment")
+        return proposal()
+
+    monkeypatch.setattr(
+        FakeVerificationPlanner, "propose_next", lambda _, g, p: revoke_and_propose(g, p)
+    )
+
+    report = await host.delegate("assignment", agent)
+
+    assert report.stop_reason == "ASSIGNMENT_REVOKED"
+    assert report.status is GoalResolutionStatus.BLOCKED
+    assert not report.finding_refs and not adapter.calls
+    assert host.budget.used == {}

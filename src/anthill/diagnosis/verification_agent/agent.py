@@ -1,0 +1,234 @@
+"""Bounded Goal execution using Host authority and deterministic verification."""
+
+from asyncio import timeout
+
+from anthill.case.orchestration.verification_admission import PlanAdmissionResult
+from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.enums import TruthValue
+from anthill.contracts.errors import BudgetExceeded, ObservationProcessingError, PermissionDenied
+from anthill.contracts.evidence import Coverage, EvaluationContext
+from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.goals import (
+    GoalResolutionStatus,
+    VerificationAssignment,
+    VerificationPlanProposal,
+    VerificationReport,
+)
+from anthill.diagnosis.verification_agent.planner import (
+    PlannerExhausted,
+    VerificationPlanner,
+    VerificationProgress,
+)
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.network.gateway import ReadGateway
+
+
+class HypothesisVerificationAgent:
+    def __init__(
+        self,
+        *,
+        planner: VerificationPlanner,
+        host: VerificationHost,
+        gateway: ReadGateway,
+        interpreter: ObservationInterpreter,
+        max_rounds: int = 12,
+    ) -> None:
+        if max_rounds < 1:
+            raise ValueError("max_rounds must be positive")
+        self._planner = planner
+        self._host = host
+        self._gateway = gateway
+        self._interpreter = interpreter
+        self._max_rounds = max_rounds
+
+    async def run(self, assignment: VerificationAssignment) -> VerificationReport:
+        self._host.begin(assignment)
+        try:
+            report = await self._run(assignment)
+        finally:
+            self._host.close(assignment)
+        self._host.receive_report(report)
+        return report
+
+    async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
+        goal = assignment.goal
+        ledger = self._host.runtime.ledger
+        findings: dict[str, VerificationFinding] = {}
+        latest: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
+        evaluations: dict[tuple[str, EvaluationContext, tuple[str, ...]], VerificationFinding] = {}
+        observations: list[str] = []
+        statuses: list[str] = []
+        coverages: list[Coverage | None] = []
+        collected_ids: set[str] = set()
+        attempted: set[str] = set()
+        gaps: set[str] = set()
+        rounds = 0
+        new_evidence = False
+        stop = "ROUND_LIMIT"
+
+        def evaluate(admission: PlanAdmissionResult) -> None:
+            gaps.update(
+                f"{item.code}: {item.reason}" for item in admission.rejected + admission.blocked
+            )
+            version = tuple(
+                sorted(item.evidence_id for item in ledger.active_for_case(goal.case_id))
+            )
+            for item in admission.accepted:
+                key = (item.claim_id, item.evaluation, version)
+                finding = evaluations.get(key)
+                if finding is None:
+                    finding = self._host.verify(assignment, item)
+                    evaluations[key] = finding
+                findings[finding.finding_id] = finding
+                latest[finding.claim_id] = (item.proposal.claim, finding)
+
+        def current_findings() -> tuple[VerificationFinding, ...]:
+            return self._host.current_findings(assignment, tuple(latest.values()))
+
+        def progress() -> VerificationProgress:
+            current = current_findings()
+            return VerificationProgress(
+                rounds,
+                tuple(item.model_copy(deep=True) for item in current),
+                tuple(sorted(gaps | _finding_gaps(current))),
+                tuple(
+                    record
+                    for record in ledger.active_for_case(goal.case_id)
+                    if record.evidence_id in collected_ids
+                ),
+                tuple(statuses),
+            )
+
+        try:
+            for rounds in range(1, self._max_rounds + 1):
+                try:
+                    async with timeout(self._host.remaining_seconds(assignment)):
+                        proposal = await self._planner.propose_next(
+                            goal.model_copy(deep=True), progress()
+                        )
+                except PlannerExhausted:
+                    rounds -= 1
+                    stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
+                    break
+                except ValueError as exc:
+                    gaps.add(str(exc))
+                    stop = "INVALID_PLAN"
+                    break
+
+                admission = self._host.admit(assignment, proposal)
+                if admission.plan_error is not None:
+                    gaps.add(admission.plan_error.reason)
+                    stop = admission.plan_error.code
+                    break
+                gaps.clear()
+                evaluate(admission)
+                if self._host.goal_answered(assignment, current_findings()):
+                    stop = "GOAL_ANSWERED"
+                    break
+                if admission.stopping_rationale is not None:
+                    gaps.add(admission.stopping_rationale)
+                    stop = "PLANNER_STOP_SUGGESTED"
+                    break
+
+                request, reason = self._host.next_authorized_read(
+                    assignment, admission.accepted, admission.discovery_intent, attempted
+                )
+                if request is None:
+                    stop = reason or "NO_ELIGIBLE_NEXT_READ"
+                    if admission.discovery_intent is not None:
+                        gaps.add(stop)
+                    break
+
+                async with timeout(self._host.remaining_seconds(assignment)):
+                    observation = await self._gateway.read(request)
+                observations.append(observation.observation_id)
+                try:
+                    interpreted = self._interpreter.interpret_result(request, observation)
+                except ObservationProcessingError as exc:
+                    gaps.add(str(exc))
+                    statuses.append("ERROR")
+                    coverages.append(None)
+                    new_evidence = False
+                    continue
+                statuses.append(interpreted.status.value)
+                coverages.append(interpreted.coverage)
+                new_evidence = False
+                for record in interpreted.records:
+                    is_new = ledger.get(record.evidence_id) is None
+                    ledger.append_once(record)
+                    collected_ids.add(record.evidence_id)
+                    new_evidence |= is_new
+
+                if new_evidence and admission.accepted:
+                    # Readmission refreshes authority and requirements against the new evidence.
+                    refreshed = self._host.admit(
+                        assignment,
+                        VerificationPlanProposal(
+                            goal_id=goal.goal_id,
+                            claims=[item.proposal for item in admission.accepted],
+                        ),
+                    )
+                    if refreshed.plan_error is not None:
+                        gaps.add(refreshed.plan_error.reason)
+                        stop = refreshed.plan_error.code
+                        break
+                    evaluate(refreshed)
+                    if self._host.goal_answered(assignment, current_findings()):
+                        stop = "GOAL_ANSWERED"
+                        break
+        except PermissionDenied as exc:
+            stop = str(exc)
+            gaps.add(stop)
+        except BudgetExceeded as exc:
+            gaps.add(str(exc))
+            stop = "BUDGET_EXCEEDED"
+        except TimeoutError:
+            stop = "DEADLINE_REACHED"
+
+        current = current_findings()
+        if len(current) != len(latest):
+            gaps.add("FINDING_CONTEXT_CHANGED")
+        contradictions = tuple(
+            item.finding_id for item in current if item.assertion_truth is TruthValue.INCONSISTENT
+        )
+        if stop == "GOAL_ANSWERED":
+            status = GoalResolutionStatus.ANSWERED
+        elif contradictions:
+            status = GoalResolutionStatus.CONTRADICTORY
+        elif any(item.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE} for item in current):
+            status = GoalResolutionStatus.PARTIALLY_ANSWERED
+        elif gaps and not findings:
+            status = GoalResolutionStatus.BLOCKED
+        else:
+            status = GoalResolutionStatus.UNRESOLVED
+        return VerificationReport(
+            goal_id=goal.goal_id,
+            case_id=goal.case_id,
+            assignment_ref=assignment.assignment_ref,
+            status=status,
+            answer=stop,
+            decision_impact=goal.expected_decision_impact,
+            reason_codes=(stop,),
+            stop_reason=stop,
+            rounds=rounds,
+            finding_refs=tuple(findings),
+            evidence_refs=tuple(
+                sorted({ref for item in findings.values() for ref in item.evidence_refs})
+            ),
+            unresolved_unknown_refs=(() if stop == "GOAL_ANSWERED" else goal.critical_unknown_refs),
+            unresolved_conditions=tuple(sorted(gaps | _finding_gaps(current))),
+            contradiction_refs=contradictions,
+            observation_refs=tuple(observations),
+            read_statuses=tuple(statuses),
+            read_coverages=tuple(coverages),
+        )
+
+
+def _finding_gaps(findings: tuple[VerificationFinding, ...]) -> set[str]:
+    return {
+        gap
+        for item in findings
+        for gap in (*item.missing_requirements, *item.missing_facts, item.unresolved_reason)
+        if gap is not None
+    }

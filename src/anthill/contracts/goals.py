@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource
+from anthill.contracts.evidence import Coverage
 from anthill.contracts.scopes import InvestigationScope
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
@@ -229,3 +230,15 @@ class VerificationPlanProposal(_PlanEnvelope):
         envelope = _PlanEnvelope.model_validate(fields)
         envelope.check_work(bool(claims))
         return envelope, claims
+
+
+class VerificationReport(VerificationGoalResult):
+    """Goal-level summary of committed findings, gaps and acquisition outcomes."""
+
+    stop_reason: Ref
+    rounds: int = Field(ge=0)
+    unresolved_conditions: tuple[Ref, ...] = ()
+    contradiction_refs: tuple[Ref, ...] = ()
+    observation_refs: tuple[Ref, ...] = ()
+    read_statuses: tuple[Ref, ...] = ()
+    read_coverages: tuple[Coverage | None, ...] = ()
