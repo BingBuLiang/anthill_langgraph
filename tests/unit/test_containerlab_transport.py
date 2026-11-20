@@ -459,3 +459,23 @@ def test_containerlab_adapter_satisfies_read_gateway_protocol() -> None:
     )
 
     assert isinstance(adapter, ReadGateway)
+
+
+# ----------------------------------------------------------------- snapshot ---
+
+
+def test_lab_snapshot_is_deterministic_per_attach() -> None:
+    from datetime import UTC, datetime
+
+    from anthill.network.containerlab import LabSnapshot
+
+    moment = datetime(2026, 11, 21, 1, 2, 3, 456789, tzinfo=UTC)
+    snapshot = LabSnapshot.at_attach(LAB, "engine-1", moment)
+
+    assert snapshot.config_epoch == f"clab:{LAB}:engine-1"
+    # 秒级精度：同一接入会话内多次读取共享同一 state_epoch。
+    assert snapshot.state_epoch == f"clab:{LAB}:engine-1@2026-11-21T01:02:03+00:00"
+    assert snapshot.stamp() == {
+        "config_epoch": snapshot.config_epoch,
+        "state_epoch": snapshot.state_epoch,
+    }

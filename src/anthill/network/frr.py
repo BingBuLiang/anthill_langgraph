@@ -38,6 +38,11 @@ READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
 
 SUPPORTED_OPERATIONS: Final = frozenset({READ_BGP_PEER_STATUS, READ_BGP_ROUTE})
 
+# 能力声明使用的版本标识：前者约束回显解析，后者约束语义解释。
+# 修改任何回显字段映射时都必须同步提升 PARSER_VERSION，否则旧证据会被错误复用。
+PARSER_VERSION: Final = "containerlab-frr-v1"
+SEMANTIC_MODEL_VERSION: Final = "bgp-route-v1"
+
 _PEER_STATES: Final = frozenset(
     {"Idle", "Connect", "Active", "OpenSent", "OpenConfirm", "Established", "Deleted"}
 )

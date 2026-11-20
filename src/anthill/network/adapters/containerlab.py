@@ -21,6 +21,9 @@ ReadRequest
    都是执行层结果，绝不表示“没有该路由”或“邻居不存在”。
 4. **回显不做补全**：成功回显交由 :mod:`anthill.network.frr` 归一化为能力载荷；
    无法确认作用域时记录失败，而不是返回空集合冒充“无数据”。
+5. **版本标签来自接入快照**：成功载荷会并入接入时固定的
+   ``config_epoch`` / ``state_epoch``（见 `LabSnapshot`），使同一 Case 内的证据
+   可通过 L2 适用性检查；这两个标签是接入标识，不是从设备读出的配置版本。
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from anthill.network.containerlab import (
     ContainerlabTopology,
     DockerExecTransport,
     LabConfigurationError,
+    LabSnapshot,
     is_frr_image,
 )
 from anthill.network.frr import FrrCommand, compile_read, parse_read
@@ -62,11 +66,19 @@ class ContainerlabReadGateway:
     Attributes:
         topology: 运行时发现的实验节点清单。
         transport: 固定 argv、带超时的 Docker CLI 传输层。
+        snapshot: 接入时固定的观测快照标签；``None`` 表示不给回显补充 epoch
+            （此时证据因版本未知，无法通过 L2/L3 的适用性检查）。
     """
 
-    def __init__(self, topology: ContainerlabTopology, transport: DockerExecTransport) -> None:
+    def __init__(
+        self,
+        topology: ContainerlabTopology,
+        transport: DockerExecTransport,
+        snapshot: LabSnapshot | None = None,
+    ) -> None:
         self.topology = topology
         self.transport = transport
+        self.snapshot = snapshot
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
         r"""执行一次只读查询并返回观测记录。
@@ -96,6 +108,8 @@ class ContainerlabReadGateway:
         except TimeoutError:
             # 传输层内部已把超时归一化；此处只防御未归一的实现。
             return self._record(request, ObservationStatus.TIMED_OUT, "TIMEOUT", {})
+        if self.snapshot is not None:
+            payload = payload | self.snapshot.stamp()
         return self._record(request, ObservationStatus.SUCCEEDED, None, payload)
 
     # ------------------------------------------------------------------ steps

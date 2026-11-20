@@ -22,7 +22,10 @@ r"""已部署 Containerlab 实验的接入配置与网关装配。
 **职责边界**
 
 - 只连接**已经部署并运行**的实验，不部署、不重建、不销毁拓扑；
-- 本模块不执行任何写操作，也不修改 ``.env``。
+- 本模块不执行任何写操作，也不修改 ``.env``；
+- ``.env`` 由 ``python-dotenv`` 解析；进程环境变量始终覆盖文件值；
+- ``connect()`` 会固定一个 `LabSnapshot`（部署标识 + 接入时刻），
+  成功回显据此携带 ``config_epoch`` / ``state_epoch``，供 L2 适用性检查使用。
 """
 
 from __future__ import annotations
@@ -30,7 +33,10 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
@@ -42,6 +48,7 @@ from anthill.network.containerlab import (
     ContainerlabTopology,
     DockerExecTransport,
     LabConfigurationError,
+    LabSnapshot,
     validate_docker_endpoint,
     validate_lab_name,
 )
@@ -52,14 +59,11 @@ DEFAULT_DOTENV_PATH = Path(".env")
 
 
 def load_env_file(path: str | Path) -> dict[str, str]:
-    r"""读取 ``.env`` 文件为键值映射。
+    r"""用 ``python-dotenv`` 读取 ``.env`` 文件为键值映射。
 
-    解析规则（刻意保守，不做变量展开）：
-
-    - 忽略空行与以 ``#`` 开头的行；
-    - 允许 ``export KEY=value`` 前缀；
-    - 值两侧成对的单引号或双引号会被去除，其余内容原样保留；
-    - 缺少 ``=`` 的行直接忽略。
+    解析交给 ``dotenv_values``：支持 ``export`` 前缀、单双引号、行内注释、
+    ``${VAR}`` 变量展开与空行/``#`` 注释。只声明了键名而没有值的行
+    （``dotenv`` 解析为 ``None``）视为未配置，不出现在结果中。
 
     Args:
         path: ``.env`` 文件路径。
@@ -68,32 +72,16 @@ def load_env_file(path: str | Path) -> dict[str, str]:
         文件中的键值映射；文件不存在时返回空映射。
 
     Raises:
-        LabConfigurationError: 文件存在但无法以 UTF-8 读取时。
+        LabConfigurationError: 文件存在但无法读取或解码时。
     """
     file = Path(path)
     if not file.is_file():
         return {}
     try:
-        text = file.read_text(encoding="utf-8")
+        parsed = dotenv_values(file, encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise LabConfigurationError(f"cannot read {file}: {exc}") from exc
-
-    values: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line.removeprefix("export ").lstrip()
-        key, separator, value = line.partition("=")
-        key = key.strip()
-        if not separator or not key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        values[key] = value
-    return values
+    return {key: value for key, value in parsed.items() if key and value is not None}
 
 
 def resolve_environment(
@@ -203,26 +191,31 @@ class LabEnvironment:
             topology=ContainerlabTopology(self.lab_name, devices),
             transport=transport,
             engine_id=engine_id,
+            snapshot=LabSnapshot.at_attach(
+                self.lab_name, engine_id or self.docker_endpoint, datetime.now(UTC)
+            ),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ContainerlabSession:
-    r"""一次实验接入会话：可信节点清单 + 已核对的传输层。
+    r"""一次实验接入会话：可信节点清单 + 已核对的传输层 + 观测快照标签。
 
     Attributes:
         topology: 运行时发现的实验节点清单。
         transport: Docker CLI 传输层。
         engine_id: 已核对的 Engine ID；未配置核对时为 ``None``。
+        snapshot: 接入时固定的观测快照标签；所有成功回显都会带上它。
     """
 
     topology: ContainerlabTopology
     transport: DockerExecTransport
     engine_id: str | None = None
+    snapshot: LabSnapshot | None = None
 
     def adapter(self) -> ContainerlabReadGateway:
         r"""构造只读网关适配器。"""
-        return ContainerlabReadGateway(self.topology, self.transport)
+        return ContainerlabReadGateway(self.topology, self.transport, self.snapshot)
 
     def gateway(
         self,
@@ -257,6 +250,7 @@ __all__ = [
     "ContainerlabSession",
     "LabConfigurationError",
     "LabEnvironment",
+    "LabSnapshot",
     "load_env_file",
     "resolve_environment",
 ]

@@ -1,6 +1,27 @@
 from typing import Protocol
 
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
+
+
+class DiagnosisApplication(Protocol):
+    r"""启动一次诊断的用例端口（入口只依赖此接口）。
+
+    `StartDiagnosisCommand` 表达“希望启动诊断”的请求，`CaseRunResult` 表达
+    **Host 已经认可**的运行结果。入口（CLI、API、批量脚本）都只调用
+    `start()`，不直接读设备、跑模型或写证据账本。
+
+    **不变量**
+
+    1. **请求不是授权**：实现必须在可信清单内校验
+       `requested_read_devices`，再创建 `TaskContract`。
+    2. **失败不留半成品**：授权、配置或连接校验失败时，不创建 Case 记录，
+       直接抛出领域异常由入口报告。
+    3. **结果来自已提交状态**：`CaseRunResult.status` 只能是实现真正写入的
+       生命周期状态，不能猜测或提前标记完成。
+    """
+
+    async def start(self, command: StartDiagnosisCommand) -> CaseRunResult: ...
 
 
 class CaseRepository(Protocol):

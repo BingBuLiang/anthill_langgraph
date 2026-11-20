@@ -27,6 +27,7 @@ import re
 import shutil
 import signal
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 
 DEFAULT_DOCKER_ENDPOINT: Final = "unix:///var/run/docker.sock"
@@ -82,6 +83,53 @@ class LabConfigurationError(ValueError):
 
     该异常在**发起任何容器执行之前**抛出，调用方不得把它解释为网络状态。
     """
+
+
+@dataclass(frozen=True, slots=True)
+class LabSnapshot:
+    r"""一次实验接入所固定的观测快照标签（config / state epoch）。
+
+    **它是什么**
+
+    - ``config_epoch``：本次接入绑定的实验部署标识（实验名 + Engine），
+      表示这些观测都来自同一次部署；
+    - ``state_epoch``：接入时刻，表示本次会话从这一刻起观察运行状态。
+
+    **它不是什么**
+
+    - 不是从设备读出的配置版本：传输层只执行白名单只读命令，读不到配置修订号；
+    - 不是“所有设备同一物理瞬间”的同步快照（INV-06）：相同 ``state_epoch``
+      只说明观测属于同一次接入会话，不证明采集时间点一致。
+
+    该标签的作用是让同一个 Case 内的证据通过 L2/L3 的版本适用性检查，
+    并让不同接入（不同 Case）的证据因 epoch 不同而不可复用。真实环境若能从
+    设备读到配置版本，应替换为设备侧版本。
+    """
+
+    config_epoch: str
+    state_epoch: str
+
+    @classmethod
+    def at_attach(cls, lab_name: str, engine_ref: str, attached_at: datetime) -> LabSnapshot:
+        r"""为一次接入生成快照标签。
+
+        Args:
+            lab_name: 拓扑 YAML 顶层的实验名。
+            engine_ref: 已核对的 Engine ID；未核对时使用 endpoint。
+            attached_at: 接入时刻（带时区）。
+
+        Returns:
+            快照标签；``state_epoch`` 精确到秒，避免同一会话内因亚秒差异分叉。
+        """
+        deployment = f"clab:{lab_name}:{engine_ref}"
+        return cls(
+            config_epoch=deployment,
+            state_epoch=f"{deployment}@{attached_at.isoformat(timespec='seconds')}",
+        )
+
+    def stamp(self) -> dict[str, str]:
+        r"""返回可直接并入观测载荷的 epoch 字段。"""
+        return {"config_epoch": self.config_epoch, "state_epoch": self.state_epoch}
 
 
 def validate_docker_endpoint(endpoint: str) -> str:

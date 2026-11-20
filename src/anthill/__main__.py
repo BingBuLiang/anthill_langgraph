@@ -1,9 +1,8 @@
+r"""``python -m anthill`` 的唯一转发入口；命令别名见 ``[project.scripts]``。"""
+
 from __future__ import annotations
 
-
-def main() -> None:
-    print("anthill: RCA development environment ready")
-
+from anthill.entrypoints.cli import main
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

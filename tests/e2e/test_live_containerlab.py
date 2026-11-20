@@ -13,8 +13,11 @@ import os
 
 import pytest
 
-from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.enums import CaseStatus, ObservationStatus
+from anthill.contracts.goals import VerificationPlanProposal
 from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.entrypoints.bootstrap import build_application
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER_STATUS
 
@@ -54,3 +57,48 @@ async def test_live_bgp_peer_summary() -> None:
     assert observation.payload["vrf"] == "default"
     assert isinstance(observation.payload["peers"], list)
     assert all(peer["state"] for peer in observation.payload["peers"])
+
+
+async def test_live_diagnose_entry_returns_a_verification_report() -> None:
+    r"""CLI 装配出的应用在真实实验上跑完一次验证（只读，不部署）。"""
+    plan = VerificationPlanProposal.model_validate(
+        {
+            "goal_id": "goal:pending",
+            "claims": [
+                {
+                    "role": "DECISIVE",
+                    "relevance": "Decide whether the destination is in the CE Loc-RIB.",
+                    "claim": {
+                        "predicate": "EXISTS",
+                        "subject": {
+                            "object_type": "BGP_ROUTE",
+                            "identity": {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": "10.10.10.0/24",
+                            },
+                        },
+                        "scope": {"device": "CE"},
+                    },
+                }
+            ],
+        }
+    )
+    app = build_application(plans=[plan])
+
+    result = await app.start(
+        StartDiagnosisCommand(
+            case_id="case:live-entry",
+            scenario_id="scenario:live",
+            question="Destination 10.10.10.0/24 is unreachable.",
+            requested_read_devices={"CE"},
+        )
+    )
+
+    assert result.status is CaseStatus.ABSTAINED
+    assert result.rendered_answer is not None
+    assert "predicate=" in result.rendered_answer
+    # 真实验证至少要有一次成功取证，否则应显式写出 read statuses 为失败。
+    assert "read statuses:" in result.rendered_answer

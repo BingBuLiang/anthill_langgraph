@@ -225,6 +225,10 @@ async def test_route_read_reaches_existing_evidence_pipeline(
         separators=(",", ":"),
     )
     assert result.records[0].fact == {"prefix": "10.10.10.0/24", "present": True}
+    # 接入快照标签必须进入证据版本锚点，否则 L2 适用性检查会判为“版本未知”。
+    assert session.snapshot is not None
+    assert result.records[0].version.config_epoch == session.snapshot.config_epoch
+    assert result.records[0].version.state_epoch == session.snapshot.state_epoch
 
 
 async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monkeypatch) -> None:
