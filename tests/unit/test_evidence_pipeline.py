@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -367,9 +367,11 @@ class _StaticResponse(StrictModel):
 
 
 class _StaticCapability:
-    operation = "READ_STATIC"
-    response_model = _StaticResponse
-    evidence_kind = "static-value"
+    # `ReadCapability` 把这三个成员声明为 ClassVar，这里必须同样标注为 ClassVar，
+    # 否则 pyright 会按实例属性推断，protocol 不匹配。
+    operation: ClassVar[str] = "READ_STATIC"
+    response_model: ClassVar[type[StrictModel]] = _StaticResponse
+    evidence_kind: ClassVar[str] = "static-value"
     parser_version = "static-1"
     semantic_model_version = None
 

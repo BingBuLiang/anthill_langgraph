@@ -27,16 +27,18 @@ FRR_PREFIX_MODEL = SemanticModelDescriptor(
     model_version=POLICY_MODEL_VERSION,
     evaluator_id="frr.route-map-prefix-exact.v1",
     ir_schema="route-map-prefix-exact.v1",
-    supported_features=frozenset({
-        "route_map.ordered_entries",
-        "route_map.permit_deny",
-        "route_map.match_none",
-        "route_map.match_prefix_list_exact",
-        "prefix_list.ordered_entries",
-        "prefix_list.permit_deny",
-        "route_map.implicit_deny",
-        "route_map.closed_references",
-    }),
+    supported_features=frozenset(
+        {
+            "route_map.ordered_entries",
+            "route_map.permit_deny",
+            "route_map.match_none",
+            "route_map.match_prefix_list_exact",
+            "prefix_list.ordered_entries",
+            "prefix_list.permit_deny",
+            "route_map.implicit_deny",
+            "route_map.closed_references",
+        }
+    ),
     default_action="DENY",
     predicates=frozenset({"POLICY_EVALUATES_TO"}),
     afi_safi=frozenset({"ipv4"}),
@@ -150,7 +152,9 @@ def check_policy_evaluates_to(
         evaluation.semantics_profile_id != profile.profile_id
         or evaluation.semantics_profile_digest != profile.digest
     ):
-        return _unknown("PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile.")
+        return _unknown(
+            "PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile."
+        )
 
     domain = scope.subject_key(args.policy_name)
     candidates = [
@@ -177,7 +181,10 @@ def check_policy_evaluates_to(
         return _unknown(
             "UNSUPPORTED_SEMANTICS", f"Unsupported or invalid policy fields: {locations}"
         )
-    if snapshot.platform != profile.platform or snapshot.platform_version not in profile.platform_versions:
+    if (
+        snapshot.platform != profile.platform
+        or snapshot.platform_version not in profile.platform_versions
+    ):
         return _unknown(
             "UNSUPPORTED_SEMANTICS",
             f"Unsupported platform version: {snapshot.platform} {snapshot.platform_version}.",
@@ -188,9 +195,13 @@ def check_policy_evaluates_to(
         or snapshot.normalizer_id != profile.parser.normalizer_id
         or snapshot.normalizer_version not in profile.parser.normalizer_versions
     ):
-        return _unknown("PROFILE_PROVENANCE_MISMATCH", "Snapshot producer/profile provenance is not approved.")
+        return _unknown(
+            "PROFILE_PROVENANCE_MISMATCH", "Snapshot producer/profile provenance is not approved."
+        )
     if not snapshot.normalization_complete:
-        return _unknown("INCOMPLETE_POLICY_SNAPSHOT", "Policy closure was not confirmed by the normalizer.")
+        return _unknown(
+            "INCOMPLETE_POLICY_SNAPSHOT", "Policy closure was not confirmed by the normalizer."
+        )
     if snapshot.unsupported_features:
         return _unknown(
             "UNSUPPORTED_SEMANTICS",

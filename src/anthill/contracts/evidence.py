@@ -508,9 +508,11 @@ class EvidenceRecord(StrictModel):
     一条证据记录是十元组
 
     \[
-    e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}, k_{\mathrm{subj}}, \phi, \kappa_{\mathrm{cov}}, a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}})
-    \in
-    \mathcal I_E \times \mathcal I_O \times \mathcal I_C \times \mathcal K_S \times \mathcal D_{\mathrm{fact}} \times \mathcal C \times \mathcal A \times \Omega \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
+    e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}, k_{\mathrm{subj}}, \phi,
+    \kappa_{\mathrm{cov}}, a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}})
+    \in \mathcal I_E \times \mathcal I_O \times \mathcal I_C \times \mathcal K_S
+    \times \mathcal D_{\mathrm{fact}} \times \mathcal C \times \mathcal A
+    \times \Omega \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
     \]
 
     其中：
@@ -519,7 +521,8 @@ class EvidenceRecord(StrictModel):
     - $\mathrm{oid}$ 指向生成该证据的原始观测记录，用于保留 Lineage；
     - $\mathrm{cid}$ 标识所属诊断 Case；
     - $k_{\mathrm{subj}}$ 为该证据断言的主体键（如规范化 JSON 序列化的目标设备、VRF、表和前缀）；
-    - $\phi$ 是从原始回显中提取并规范化的原子网络事实（如 `{"prefix": "192.0.2.0/24", "present": true}`）；
+    - $\phi$ 是从原始回显中提取并规范化的原子网络事实
+      （如 `{"prefix": "192.0.2.0/24", "present": true}`）；
     - $\kappa_{\mathrm{cov}}$ 为该事实的观测覆盖范围、完整度与负向证明条件；
     - $a$ 是采集该证据时的物理时间戳及设备配置/状态 Epoch；
     - $\omega$ 是证据的数据来源途径（运行状态、显式配置、默认值或意图推导）；
@@ -566,7 +569,8 @@ class EvidenceRecord(StrictModel):
     **特别不能混同的事**
 
     - `evidence_id` 不是 `observation_id`：一个 Observation 可以对应多个 Evidence 片段。
-    - `EvidenceRecord` 不是 `VerificationFinding`：证据记录事实，Finding 记录 Checker 对特定 Claim 的裁决。
+    - `EvidenceRecord` 不是 `VerificationFinding`：证据记录事实，
+      Finding 记录 Checker 对特定 Claim 的裁决。
     - `fact` 不是自由推理文本：必须是由解析器规范化的键值结构化事实。
     - `subject_key` 不是模糊查询条件：必须是全局唯一且规范化的实体/域标识。
 

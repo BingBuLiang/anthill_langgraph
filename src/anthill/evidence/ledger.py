@@ -41,7 +41,8 @@ class InMemoryEvidenceLedger:
 
     2. **显式失效与原因留痕**：
        当证据被后续事件或更高版本 Epoch 声明过期时，通过 `mark_invalid` 记录失效事件。
-       默认查询（`find`）仅返回当前未失效的有效证据，但允许通过 `include_invalid=True` 审计全量历史。
+       默认查询（`find`）仅返回当前未失效的有效证据，
+       但允许通过 `include_invalid=True` 审计全量历史。
 
     3. **身份唯一与幂等性保障**：
        同一 `evidence_id` 重复写入相同内容被视为幂等操作；

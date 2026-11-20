@@ -64,14 +64,19 @@ class GatekeepingReadGateway:
     - $\mathcal M_{\mathrm{store}}$ 为观测存储库 `InMemoryObservationStore`；
     - $G_{\mathrm{adapter}}$ 为底层网络执行适配器 `ReadGateway`。
 
-    对输入的读取请求 $q = (\mathrm{rid}, \mathrm{cid}, d, o, \sigma, a)$，网关按以下守卫顺序执行检查：
+    对输入的读取请求 $q = (\mathrm{rid}, \mathrm{cid}, d, o, \sigma, a)$，
+    网关按以下守卫顺序执行检查：
 
     \[
     \operatorname{Gatekeep}(q) =
     \begin{cases}
-    \operatorname{Fail}(q, \mathrm{PERMISSION\_DENIED}), & \mathrm{cid} \neq \mathrm{case.case\_id} \lor \neg \Pi_{\mathrm{read}}.\operatorname{Permit}(K, q), \\
-    \operatorname{Fail}(q, \mathrm{UNSUPPORTED}), & o \notin \mathcal C.\operatorname{Operations}, \\
-    \operatorname{Fail}(q, \mathrm{INVALID\_REQUEST}), & \neg \mathcal C[o].\operatorname{Validate}(q), \\
+    \operatorname{Fail}(q, \mathrm{PERMISSION\_DENIED}),
+    & \mathrm{cid} \neq \mathrm{case.case\_id}
+      \lor \neg \Pi_{\mathrm{read}}.\operatorname{Permit}(K, q), \\
+    \operatorname{Fail}(q, \mathrm{UNSUPPORTED}),
+    & o \notin \mathcal C.\operatorname{Operations}, \\
+    \operatorname{Fail}(q, \mathrm{INVALID\_REQUEST}),
+    & \neg \mathcal C[o].\operatorname{Validate}(q), \\
     \operatorname{InvokeAdapter}(q), & \text{otherwise}.
     \end{cases}
     \]

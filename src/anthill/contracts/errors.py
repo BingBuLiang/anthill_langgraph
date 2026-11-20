@@ -65,7 +65,8 @@ class InvalidClaim(ContractViolation):
     1. 谓词未注册：$\psi \notin \mathcal S_P$；
     2. 谓词不适用于该对象类型：$x.\tau \notin \operatorname{SubjectTypes}(\psi)$；
     3. 参数不符合 Schema：$a$ 无法通过 $\operatorname{ArgsModel}(\psi)$ 的类型校验；
-    4. 属性或取值不合法：例如断言对象的属性未在 $\mathcal S_O$ 中声明，或其预期值不在属性合法值域内。
+    4. 属性或取值不合法：例如断言对象的属性未在 $\mathcal S_O$ 中声明，
+       或其预期值不在属性合法值域内。
 
     则判定命题非法并抛出本异常。
 

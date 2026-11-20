@@ -15,28 +15,29 @@ Invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
-from hashlib import sha256
 import json
-from typing import Any, Callable, Mapping, Protocol
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from hashlib import sha256
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
 
-class TruthValue(str, Enum):
+class TruthValue(StrEnum):
     TRUE = "TRUE"
     FALSE = "FALSE"
     UNKNOWN = "UNKNOWN"
 
 
-class Polarity(str, Enum):
+class Polarity(StrEnum):
     POSITIVE = "POSITIVE"
     NEGATIVE = "NEGATIVE"
 
 
-class SelectionStatus(str, Enum):
+class SelectionStatus(StrEnum):
     READY = "READY"
     MISSING = "MISSING"
     INCOMPLETE = "INCOMPLETE"
@@ -100,6 +101,7 @@ class CapabilityDecision:
 @dataclass(frozen=True, slots=True)
 class SupportBits:
     """Support for the *predicate*, BEFORE applying assertion polarity."""
+
     supports_true: bool = False
     supports_false: bool = False
 
@@ -209,8 +211,12 @@ def apply_polarity(truth: TruthValue, polarity: Polarity) -> TruthValue:
     return TruthValue.FALSE if truth is TruthValue.TRUE else TruthValue.TRUE
 
 
-def stable_finding_id(claim: AtomicClaim, ctx: EvaluationContext, outcome: CheckerOutcome,
-                      selected_refs: tuple[str, ...]) -> str:
+def stable_finding_id(
+    claim: AtomicClaim,
+    ctx: EvaluationContext,
+    outcome: CheckerOutcome,
+    selected_refs: tuple[str, ...],
+) -> str:
     # The identifier is stable for the same claim, evidence, epochs, and result;
     # evaluated_at is deliberately excluded to make retries idempotent.
     payload = {
@@ -265,7 +271,8 @@ class VerificationRuntime:
         definition = self.registry.lookup(claim.predicate)
         if definition is None:
             return self._finish(
-                claim, context,
+                claim,
+                context,
                 CheckerOutcome(SupportBits(), reason_code="UNREGISTERED_PREDICATE"),
                 selected_refs=(),
             )
@@ -282,7 +289,8 @@ class VerificationRuntime:
         support = definition.capability.supports(obj, args, context)
         if not support.supported:
             return self._finish(
-                claim, context,
+                claim,
+                context,
                 CheckerOutcome(
                     SupportBits(),
                     reason_code=support.reason_code or "UNSUPPORTED_SEMANTICS",
@@ -300,7 +308,8 @@ class VerificationRuntime:
         selection = self.ledger.select(requirements, context)
         if selection.status is not SelectionStatus.READY:
             return self._finish(
-                claim, context,
+                claim,
+                context,
                 CheckerOutcome(
                     SupportBits(),
                     reason_code=selection.reason_code or f"EVIDENCE_{selection.status.value}",
@@ -314,10 +323,14 @@ class VerificationRuntime:
         result = definition.checker.check(obj, args, selection, context)
         illegal_refs = set(result.proof_evidence_refs) - set(selection.selected_evidence_refs)
         if illegal_refs:
-            raise CheckerContractError(f"checker returned unselected evidence: {sorted(illegal_refs)}")
+            raise CheckerContractError(
+                f"checker returned unselected evidence: {sorted(illegal_refs)}"
+            )
 
         return self._finish(
-            claim, context, result,
+            claim,
+            context,
+            result,
             selected_refs=selection.selected_evidence_refs,
         )
 
@@ -364,7 +377,7 @@ class VerificationRuntime:
             config_epoch=context.config_epoch,
             state_epoch=context.state_epoch,
             observed_not_after=context.observed_not_after,
-            evaluated_at=datetime.now(timezone.utc),
+            evaluated_at=datetime.now(UTC),
         )
         # Store failures propagate; they are infrastructure errors, not UNKNOWN.
         return self.store.put_if_absent(finding)

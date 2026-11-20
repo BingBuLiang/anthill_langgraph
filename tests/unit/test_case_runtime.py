@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from anthill.case.budget import BudgetLedger
@@ -13,8 +15,10 @@ from anthill.contracts.errors import (
 from anthill.contracts.network import ReadRequest, ReadScope
 
 
-def make_task(**overrides: object) -> TaskContract:
-    values: dict[str, object] = {
+def make_task(**overrides: Any) -> TaskContract:
+    # 这里刻意用 Any 而不是 object：`TaskContract(**values)` 依赖 dict 解包的动态性，
+    # 标成 object 会让 pyright 认为每个字段都是 object，从而无法与构造签名匹配。
+    values: dict[str, Any] = {
         "question": "why is the route missing?",
         "readable_devices": {"core-1", "core-2"},
     }

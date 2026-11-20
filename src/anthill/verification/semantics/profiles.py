@@ -81,16 +81,27 @@ class SemanticsProfile(StrictModel):
     def no_wildcards(cls, value):
         values = value if isinstance(value, (list, tuple)) else [value]
         for item in values:
-            if not isinstance(item, str) or not item.strip() or any(x in item for x in ("*", "?", "<", ">", "^", "~")):
-                raise ValueError("exact non-empty identifiers/versions required; no ranges or globs")
+            if (
+                not isinstance(item, str)
+                or not item.strip()
+                or any(x in item for x in ("*", "?", "<", ">", "^", "~"))
+            ):
+                raise ValueError(
+                    "exact non-empty identifiers/versions required; no ranges or globs"
+                )
         if isinstance(value, (list, tuple)) and len(set(value)) != len(value):
             raise ValueError("duplicate version")
         return value
 
     @model_validator(mode="after")
-    def no_duplicate_capabilities(self) -> "SemanticsProfile":
-        for items in (self.scope.predicates, self.scope.afi_safi, self.scope.stages,
-                      self.parser.parser_versions, self.parser.normalizer_versions):
+    def no_duplicate_capabilities(self) -> SemanticsProfile:
+        for items in (
+            self.scope.predicates,
+            self.scope.afi_safi,
+            self.scope.stages,
+            self.parser.parser_versions,
+            self.parser.normalizer_versions,
+        ):
             if len(items) != len(set(items)) or any(not x for x in items):
                 raise ValueError("duplicate or empty capability values")
         return self
@@ -106,7 +117,9 @@ class SemanticsProfile(StrictModel):
             canonical["scope"][name] = sorted(canonical["scope"][name])
         for name in ("parser_versions", "normalizer_versions"):
             canonical["parser"][name] = sorted(canonical["parser"][name])
-        canonical["implementation"]["supported_features"] = sorted(self.implementation.supported_features)
+        canonical["implementation"]["supported_features"] = sorted(
+            self.implementation.supported_features
+        )
         payload = json.dumps(
             canonical,
             sort_keys=True,
@@ -116,7 +129,7 @@ class SemanticsProfile(StrictModel):
         return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> "SemanticsProfile":
+    def from_yaml(cls, path: str | Path) -> SemanticsProfile:
         path = Path(path)
         if path.stat().st_size > 1024 * 1024:
             raise ValueError("SemanticsProfile YAML exceeds size limit")
@@ -176,7 +189,7 @@ class SemanticsProfileRegistry:
         self._profiles[key] = profile
 
     @classmethod
-    def load_directory(cls, directory: str | Path) -> "SemanticsProfileRegistry":
+    def load_directory(cls, directory: str | Path) -> SemanticsProfileRegistry:
         root = Path(directory)
         if not root.is_dir():
             raise FileNotFoundError(root)
@@ -199,7 +212,8 @@ class SemanticsProfileRegistry:
         pinned_digest: str | None = None,
     ) -> ProfileResolution:
         candidates = [
-            profile for profile in self._profiles.values()
+            profile
+            for profile in self._profiles.values()
             if profile.platform == platform
             and platform_version in profile.platform_versions
             and parser_version in profile.parser.parser_versions
@@ -211,10 +225,18 @@ class SemanticsProfileRegistry:
         if not candidates:
             return ProfileResolution(None, "UNSUPPORTED_SEMANTICS", "No approved matching profile")
         if len(candidates) != 1:
-            return ProfileResolution(None, "AMBIGUOUS_SEMANTICS_PROFILE", "Multiple profiles match; choose none")
+            return ProfileResolution(
+                None, "AMBIGUOUS_SEMANTICS_PROFILE", "Multiple profiles match; choose none"
+            )
         selected = candidates[0]
         if (pinned_profile_id is None) != (pinned_digest is None):
-            return ProfileResolution(None, "PROFILE_PIN_MISSING", "Both profile ID and digest must be pinned")
-        if pinned_profile_id is not None and (selected.profile_id != pinned_profile_id or selected.digest != pinned_digest):
-            return ProfileResolution(None, "PROFILE_PIN_MISMATCH", "Profile changed since evaluation was pinned")
+            return ProfileResolution(
+                None, "PROFILE_PIN_MISSING", "Both profile ID and digest must be pinned"
+            )
+        if pinned_profile_id is not None and (
+            selected.profile_id != pinned_profile_id or selected.digest != pinned_digest
+        ):
+            return ProfileResolution(
+                None, "PROFILE_PIN_MISMATCH", "Profile changed since evaluation was pinned"
+            )
         return ProfileResolution(selected)

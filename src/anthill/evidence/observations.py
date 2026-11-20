@@ -28,9 +28,12 @@ class ObservationRecord(StrictModel):
     一条观测记录是十元组
 
     \[
-    o = (\mathrm{oid}, \mathrm{rid}, \mathrm{cid}, d, o_{\mathrm{op}}, s_{\mathrm{stat}}, \tau_{\mathrm{col}}, p, \epsilon, q)
-    \in
-    \mathcal I_O \times \mathcal I_R \times \mathcal I_C \times \mathcal D \times \mathcal O \times \mathcal S_{\mathrm{obs}} \times \mathcal T \times \mathcal P_{\mathrm{load}} \times \mathcal E_{\mathrm{code}} \times (\mathcal Q \cup \{\bot\}),
+    o = (\mathrm{oid}, \mathrm{rid}, \mathrm{cid}, d, o_{\mathrm{op}},
+    s_{\mathrm{stat}}, \tau_{\mathrm{col}}, p, \epsilon, q)
+    \in \mathcal I_O \times \mathcal I_R \times \mathcal I_C \times \mathcal D
+    \times \mathcal O \times \mathcal S_{\mathrm{obs}} \times \mathcal T
+    \times \mathcal P_{\mathrm{load}} \times \mathcal E_{\mathrm{code}}
+    \times (\mathcal Q \cup \{\bot\}),
     \]
 
     其概念化生成过程由设计文档定义为：
@@ -75,7 +78,8 @@ class ObservationRecord(StrictModel):
     **特别不能混同的事**
 
     - `observation_id` 不是 `evidence_id`：一次观测可衍生多个 Evidence，但自身只代表一次物理调用。
-    - `ObservationRecord` 不是 `EvidenceRecord`：Observation 是未加工的物理执行产物，Evidence 是带覆盖与版本的语义事实。
+    - `ObservationRecord` 不是 `EvidenceRecord`：Observation 是未加工的物理执行产物，
+      Evidence 是带覆盖与版本的语义事实。
     - 查询成功（`status == SUCCEEDED`）不等于断言成立：成功仅代表通信与采集顺利完成。
 
     **当前实现边界**

@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class CaseStatus(str, Enum):
+class CaseStatus(StrEnum):
     """运行任务生命周期状态。
 
     负责追踪整个根因分析任务（Case）的全局执行与调度生命周期。
@@ -37,7 +37,7 @@ class CaseStatus(str, Enum):
     """任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。"""
 
 
-class DiagnosisDecision(str, Enum):
+class DiagnosisDecision(StrEnum):
     """General Diagnosis 阶段的结案/继续提议。
 
     通用诊断智能体在每个诊断周期产出的决策提议，指示是继续推进调查还是申请结案/弃权。
@@ -66,7 +66,7 @@ class DiagnosisDecision(str, Enum):
     """提议弃权（当前无法收敛且继续取证已无收益，提请 Host 裁决）。"""
 
 
-class NextAction(str, Enum):
+class NextAction(StrEnum):
     """CONTINUE 后的下一跳动作类型。
 
     当诊断决策提议为 `CONTINUE` 时，明确指定后续要采取的具体调查方向。
@@ -98,7 +98,7 @@ class NextAction(str, Enum):
     """无进一步动作（通常用于非 CONTINUE 决策或终止状态）。"""
 
 
-class HypothesisStatus(str, Enum):
+class HypothesisStatus(StrEnum):
     """候选根因假设的生命周期状态。
 
     负责追踪单个候选故障假设在整个诊断推导过程中的演进状态。
@@ -133,7 +133,7 @@ class HypothesisStatus(str, Enum):
     """候选假设已退役不再跟进（如诊断域迁移或前提条件不再成立）。"""
 
 
-class TruthValue(str, Enum):
+class TruthValue(StrEnum):
     """单个断言或主张的真值判定。
 
     负责表示针对单个 Predicate/Claim 进行确定性检查的真值结果。
@@ -165,7 +165,7 @@ class TruthValue(str, Enum):
     """证据冲突或时序不一致（表示存在矛盾，绝不等于低概率）。"""
 
 
-class AssertionPolarity(str, Enum):
+class AssertionPolarity(StrEnum):
     """原子断言的极性语义。
 
     表示一个声明断言是正向事实主张还是负向否定主张。
@@ -189,7 +189,7 @@ class AssertionPolarity(str, Enum):
     """负向否定断言（主张某事实不存在/不成立；不要额外造 NOT_EXISTS 谓词）。"""
 
 
-class ObservationStatus(str, Enum):
+class ObservationStatus(StrEnum):
     """工具实际执行状态。
 
     底层数据采集工具或探针执行过程的物理执行结果。
@@ -225,7 +225,7 @@ class ObservationStatus(str, Enum):
     """目标设备或环境不支持该采集能力。"""
 
 
-class EvidenceReadStatus(str, Enum):
+class EvidenceReadStatus(StrEnum):
     """面向目标的取证结果状态。
 
     反映针对某次具体诊断目标所进行的数据读取与证据抽取质量。
@@ -265,7 +265,7 @@ class EvidenceReadStatus(str, Enum):
     """取证过程解析或处理发生错误。"""
 
 
-class CoverageCompleteness(str, Enum):
+class CoverageCompleteness(StrEnum):
     """对象域或查询的覆盖完整度。
 
     表示对某个特定网络对象域、拓扑范围或查询扫描的覆盖程度。
@@ -293,7 +293,7 @@ class CoverageCompleteness(str, Enum):
     """覆盖完整度未知。"""
 
 
-class NegativeProofStatus(str, Enum):
+class NegativeProofStatus(StrEnum):
     """否定推导能力状态。
 
     指示在当前推理上下文中，是否允许根据“未观察到（Not Observed）”作出否定事实推导。
@@ -321,7 +321,7 @@ class NegativeProofStatus(str, Enum):
     """否定推导上下文或语义未知（完整度和闭域语义不是一个字段）。"""
 
 
-class EvidenceValidity(str, Enum):
+class EvidenceValidity(StrEnum):
     """证据的时效有效性。
 
     指示某项 Evidence 在当前选定的推理上下文或时间切片中是否依然有效可用。
@@ -345,7 +345,7 @@ class EvidenceValidity(str, Enum):
     """证据已失效（旧 Evidence 仍保留历史记录供审计，只是不适用当前推理）。"""
 
 
-class EvidenceOrigin(str, Enum):
+class EvidenceOrigin(StrEnum):
     """证据属性值的数据来源途径。
 
     追踪证据所承载的值究竟源自何种渠道，以决定其置信度与适用边界。
@@ -373,7 +373,7 @@ class EvidenceOrigin(str, Enum):
     """基于协议规范推导的默认值（默认推导绝不能当成显式配置）。"""
 
 
-class GoalStatus(str, Enum):
+class GoalStatus(StrEnum):
     """单个验证目标的执行状态。
 
     负责追踪一个具体验证目标（Verification Goal）的执行进度与收敛结果。
@@ -409,7 +409,7 @@ class GoalStatus(str, Enum):
     """目标因前置依赖未满足或权限限制而被阻断。"""
 
 
-class ObjectType(str, Enum):
+class ObjectType(StrEnum):
     """网络实体对象的类型。
 
     定义网络拓扑、配置与运行状态模型中各类对象的类型标识。
@@ -449,7 +449,7 @@ class ObjectType(str, Enum):
     """网络物理或逻辑接口对象。"""
 
 
-class PredicateName(str, Enum):
+class PredicateName(StrEnum):
     """声明 Checker 要检查的语义谓词类型。
 
     用于声明断言检查器（Checker）在验证时所要判定的语义关系。
@@ -494,7 +494,7 @@ class PredicateName(str, Enum):
     """策略求值谓词（Registry 声明 ≠ 已实现 Checker / Capability）。"""
 
 
-class BudgetResource(str, Enum):
+class BudgetResource(StrEnum):
     """资源预算维度。
 
     定义诊断与验证过程中受到配额限制与计量管控的各种资源维度。

@@ -89,7 +89,9 @@ def test_equals_uses_object_attribute_schema(supplied, canonical) -> None:
             {"attribute": "foo", "expected": "true"},
             "not applicable to object type",
         ),
-        (PredicateName.POLICY_EVALUATES_TO, ROUTE, {}, "predicate not registered"),
+        # POLICY_EVALUATES_TO is registered, but only for ROUTING_POLICY; a claim
+        # about a BGP route must be rejected on object-type applicability.
+        (PredicateName.POLICY_EVALUATES_TO, ROUTE, {}, "not applicable to object type"),
     ],
 )
 def test_invalid_claim_is_a_contract_error(predicate, subject, args, detail) -> None:
@@ -102,6 +104,15 @@ def test_invalid_claim_is_a_contract_error(predicate, subject, args, detail) -> 
 
     assert isinstance(exc_info.value, InvalidClaim)
     assert exc_info.value.code == "INVALID_CLAIM"
+
+
+def test_unregistered_predicate_is_rejected_before_args_are_parsed() -> None:
+    claim = AtomicClaim(
+        predicate=PredicateName.EXISTS, subject=ROUTE, scope=ClaimScope(device="CE"), args={}
+    )
+
+    with pytest.raises(InvalidClaim, match="predicate not registered"):
+        PredicateRegistry().validate(claim)
 
 
 def test_equals_object_attribute_validation_even_if_subject_type_is_registered() -> None:

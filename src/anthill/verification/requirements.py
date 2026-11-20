@@ -51,19 +51,19 @@ from anthill.contracts.enums import EvidenceOrigin, NegativeProofStatus, Predica
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
+from anthill.evidence.coverage import can_prove_absence
 from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
 from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs, PredicateArgs
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
-    RoutingPolicyIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
+    RoutingPolicyIdentity,
 )
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
-from anthill.evidence.coverage import can_prove_absence
 
 
 class RequirementRole(StrEnum):
@@ -717,11 +717,17 @@ class PolicyConfigRequirementRule:
             if (
                 record.origin is EvidenceOrigin.EXPLICIT_CONFIG
                 and can_prove_absence(record.coverage, subject.domain)
-                and (request.parser_version is None or record.parser_version == request.parser_version)
+                and (
+                    request.parser_version is None
+                    or record.parser_version == request.parser_version
+                )
                 and assess_applicability(
-                    record, request.evaluation,
-                    case_id=request.case_id, subject_key=subject.domain,
-                ) is EvidenceApplicability.APPLICABLE
+                    record,
+                    request.evaluation,
+                    case_id=request.case_id,
+                    subject_key=subject.domain,
+                )
+                is EvidenceApplicability.APPLICABLE
                 and record.fact.get("normalization_complete") is True
                 and request.evaluation.semantics_profile_id is not None
                 and request.evaluation.semantics_profile_digest is not None
@@ -734,7 +740,12 @@ class PolicyConfigRequirementRule:
             negative_proof_needs=[need],
             satisfied_needs={need.need_id: sorted(set(matched))} if matched else {},
             missing_needs=[] if matched else [need],
-            unresolved_reason=None if matched else "MISSING_POLICY_SNAPSHOT: no eligible complete profile-pinned snapshot; no policy read capability is registered.",
+            unresolved_reason=None
+            if matched
+            else (
+                "MISSING_POLICY_SNAPSHOT: no eligible complete profile-pinned snapshot; "
+                "no policy read capability is registered."
+            ),
         )
 
 
@@ -744,7 +755,9 @@ def build_default_requirement_rules() -> RequirementRuleRegistry:
     Returns:
         预置 BGP 路由与 BGP peer 占位规则的注册表。
     """
-    return RequirementRuleRegistry([BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule()])
+    return RequirementRuleRegistry(
+        [BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule()]
+    )
 
 
 class EvidenceRequirementResolver:

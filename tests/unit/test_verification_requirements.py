@@ -263,7 +263,9 @@ def test_planner_does_not_substitute_selected_for_any_or_expose_unimplemented_pr
     assert any_plan.unresolved_reason and "selection=any" in any_plan.unresolved_reason
 
     claim = route_claim().model_copy(update={"predicate": PredicateName.POLICY_EVALUATES_TO})
-    with pytest.raises(InvalidClaim, match="predicate not registered"):
+    # POLICY_EVALUATES_TO is registered for ROUTING_POLICY only, so the route
+    # planner must reject it on object-type applicability rather than expose it.
+    with pytest.raises(InvalidClaim, match="not applicable to object type"):
         resolver.resolve(claim, EVALUATION, case_id=CASE_ID)
 
 

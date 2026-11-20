@@ -127,6 +127,7 @@ class ReadCapability(Protocol):
     # 由该能力生成的证据种类后缀；用于构造稳定、可区分的 evidence_id。
 
     parser_version: str
+
     @property
     def semantic_model_version(self) -> str | None:
         """The semantic model version reported by this capability."""

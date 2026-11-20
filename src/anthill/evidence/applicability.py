@@ -30,19 +30,34 @@ def assess_applicability(
 
     **形式化定义**
 
-    设证据为 $e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}_e, k_e, \phi, \kappa, a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}})$，
-    其中版本锚点为 $a = (t^{\mathrm{obs}}, \nu^{\mathrm{cfg}}_e, \nu^{\mathrm{state}}_e)$。
-    设单次验证上下文为 $\chi = (t^{\mathrm{target}}, \nu^{\mathrm{target}}_{\mathrm{cfg}}, \nu^{\mathrm{target}}_{\mathrm{state}}, \mu)$。
+    设证据为 $e$、版本锚点为 $a$、验证上下文为 $\chi$：
+
+    \[
+    \begin{aligned}
+    e &= (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}_e, k_e, \phi, \kappa,
+         a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}}), \\
+    a &= (t^{\mathrm{obs}}, \nu^{\mathrm{cfg}}_e, \nu^{\mathrm{state}}_e), \\
+    \chi &= (t^{\mathrm{target}}, \nu^{\mathrm{target}}_{\mathrm{cfg}},
+             \nu^{\mathrm{target}}_{\mathrm{state}}, \mu).
+    \end{aligned}
+    \]
 
     适用性判定函数满足：
 
     \[
     \operatorname{Applicable}(e, \chi, \mathrm{cid}, k_{\mathrm{subj}}, v_{\mathrm{req}}) =
     \begin{cases}
-    \mathrm{NOT\_APPLICABLE}, & \mathrm{cid}_e \neq \mathrm{cid} \lor k_e \neq k_{\mathrm{subj}}, \\
-    \mathrm{NOT\_APPLICABLE}, & t^{\mathrm{target}} \neq \bot \land t^{\mathrm{obs}} \neq t^{\mathrm{target}}, \\
-    \mathrm{NOT\_APPLICABLE}, & v_{\mathrm{req}} \neq \bot \land v_{\mathrm{parse}} \neq v_{\mathrm{req}}, \\
-    \operatorname{CompareVersions}((\nu_e^{\mathrm{cfg}}, \nu_{\mathrm{target}}^{\mathrm{cfg}}), (\nu_e^{\mathrm{state}}, \nu_{\mathrm{target}}^{\mathrm{state}}), (v_{\mathrm{model}}, \mu)), & \text{otherwise}.
+    \mathrm{NOT\_APPLICABLE},
+    & \mathrm{cid}_e \neq \mathrm{cid} \lor k_e \neq k_{\mathrm{subj}}, \\
+    \mathrm{NOT\_APPLICABLE},
+    & t^{\mathrm{target}} \neq \bot \land t^{\mathrm{obs}} \neq t^{\mathrm{target}}, \\
+    \mathrm{NOT\_APPLICABLE},
+    & v_{\mathrm{req}} \neq \bot \land v_{\mathrm{parse}} \neq v_{\mathrm{req}}, \\
+    \operatorname{CompareVersions}(
+      (\nu_e^{\mathrm{cfg}}, \nu_{\mathrm{target}}^{\mathrm{cfg}}),
+      (\nu_e^{\mathrm{state}}, \nu_{\mathrm{target}}^{\mathrm{state}}),
+      (v_{\mathrm{model}}, \mu)),
+    & \text{otherwise}.
     \end{cases}
     \]
 
@@ -91,13 +106,15 @@ def assess_joint_applicability(
     设计文档 3.3 与 3.6 节定义了通用联合证据兼容性：
 
     \[
-    \operatorname{Compatible}(e_i, e_j, p, \chi) \in \{\mathrm{YES}, \mathrm{NO}, \mathrm{UNKNOWN}\}.
+    \operatorname{Compatible}(e_i, e_j, p, \chi)
+    \in \{\mathrm{YES}, \mathrm{NO}, \mathrm{UNKNOWN}\}.
     \]
 
     本函数的当前实现契约专注于**同一主体（Same-Subject）在同一瞬态时间切片（Single Time Slice）**
     下的两份事实（如同一观测提取的不同片段或同一瞬间的状态切片）的一致性判定：
 
-    1. 必须属于同一 Case、同一主体（`subject_key`）、同一采集物理瞬间（`observed_at`）与同一解析器版本。
+    1. 必须属于同一 Case、同一主体（`subject_key`）、同一采集物理瞬间
+       （`observed_at`）与同一解析器版本。
        若任一维度不满足，立即判定为 `NOT_APPLICABLE`。
     2. 在满足上述单切片条件的前提下，调用 `_compare_versions` 对两者的配置 Epoch、状态 Epoch
        与语义模型版本进行三值兼容性对比。

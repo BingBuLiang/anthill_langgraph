@@ -34,6 +34,13 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+# 让直接运行 `pyright`（不带 --pythonpath）时也使用项目自身的 .venv，
+# 否则会退回系统解释器，把 pytest/pydantic 全部报成无法解析。
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.13"
+
 [dependency-groups]
 docs = [
     "mkdocstrings-python>=2.0.11",

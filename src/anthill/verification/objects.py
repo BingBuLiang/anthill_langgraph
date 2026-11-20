@@ -97,7 +97,8 @@ class BgpRouteIdentity(ObjectIdentity):
 
     \[
     \iota_{\mathrm{route}} = (d, v, \alpha, \theta, \mathrm{prefix})
-    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\} \times \{\mathrm{loc\_rib}\} \times \mathcal P_{\mathrm{prefix}}
+    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\}
+    \times \{\mathrm{loc\_rib}\} \times \mathcal P_{\mathrm{prefix}}
     \]
 
     其中：
@@ -144,7 +145,8 @@ class BgpPeerIdentity(ObjectIdentity):
 
     \[
     \iota_{\mathrm{peer}} = (d, v, \alpha, \mathrm{peer})
-    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\} \times \mathcal A_{\mathrm{ip}}
+    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\}
+    \times \mathcal A_{\mathrm{ip}}
     \]
 
     其中：
@@ -260,7 +262,8 @@ class IncompleteObjectIdentity(ContractViolation):
     **核心设计原则（Section 4.3）**：
     “如果 Agent 尚不知 VRID，它应使用 ObjectSelector 先发现实例，不能随意猜一个主键补齐 Schema。”
     当提议的 `ObjectRef` 缺少必需身份键（如缺少 peer 或 vrid）时抛出此异常，
-    其中保留了明确的 `missing_keys`，使调用方或上层编排器能明确发起对应的对象发现（Object Discovery）任务。
+    其中保留了明确的 `missing_keys`，
+    使调用方或上层编排器能明确发起对应的对象发现（Object Discovery）任务。
 
     Attributes:
         object_type: 发生缺失的对象类型。
@@ -288,7 +291,8 @@ class ObjectSchemaRegistry:
        禁止 Agent 自行猜测未知的关键键值。
 
     2. **身份与可变状态严格分离**：
-       `ObjectRef.identity` 中若包含 Schema 声明之外的额外键（如可变状态属性 `session_state`、`oper_status` 等），
+       `ObjectRef.identity` 中若包含 Schema 声明之外的额外键
+       （如可变状态属性 `session_state`、`oper_status` 等），
        将被作为非法输入直接拒绝（抛出 `ContractViolation`）。
 
     3. **Claim Scope 细化与一致性约束（$\sigma_1 \sqsubseteq \sigma_2$）**：
@@ -362,15 +366,14 @@ class ObjectSchemaRegistry:
         """
         return self.validate_object(claim.subject, claim.scope)
 
-    def validate_attribute_value(
-        self, object_type: ObjectType, attribute: str, value: str
-    ) -> str:
+    def validate_attribute_value(self, object_type: ObjectType, attribute: str, value: str) -> str:
         r"""根据 Object Schema 校验目标对象的属性名及其预期取值合法性，并返回规范化字符串。
 
         **契约设计（Section 4.3 & 练习要求）**
         等值断言谓词（`EQUALS`）不能直接把用户/Agent 提供的任意属性和字符串盲目传给 Checker。
         必须经由本方法验证：
-        1. 该对象类型是否确实拥有该属性（如 `BGP_PEER` 拥有 `session_state`，而 `BGP_ROUTE` 无此属性）；
+        1. 该对象类型是否确实拥有该属性
+           （如 `BGP_PEER` 拥有 `session_state`，而 `BGP_ROUTE` 无此属性）；
         2. 传入的预期值是否属于该属性严格限定的值域（如 `BgpSessionState`）。
         3. 对合法输入执行大小写不敏感归一化（如 `"ESTABLISHED"` 归一化为 `"Established"`）。
 
