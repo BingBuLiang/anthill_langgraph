@@ -13,17 +13,97 @@ from anthill.network.capabilities import CapabilityRegistry
 
 @runtime_checkable
 class ReadGateway(Protocol):
-    """只读网络数据采集网关端口（L2 Evidence Gateway）。
+    r"""只读网络数据采集网关端口（L2 Evidence Gateway）。
 
-    网关只执行无副作用的网络采集操作，保留原始回显以供解释与追溯。
-    超时、未授权及命令失败通过 ObservationStatus 表达。
+    **形式化定义**
+
+    设：
+
+    - $\mathcal Q$ 为合法的 `ReadRequest` 空间；
+    - $\mathcal O$ 为合法的 `ObservationRecord` 空间；
+    - $\operatorname{read}: \mathcal Q \to \mathcal O$ 为异步只读采集映射。
+
+    网关负责执行授权的网络只读查询，记录原始观测并返回结构化的 `ObservationRecord`。
+
+    **不变量与关键语义**
+
+    1. **只读保证（Read-Only Safety）**：
+       网关只执行无副作用的只读采集操作（如 CLI show、RESTCONF GET、gNMI Get/Subscribe 等），
+       绝对不得执行配置修改或状态写入。
+
+    2. **物理异常与语义事实解耦（INV-04）**：
+       网关执行超时（`TIMED_OUT`）、未授权（`PERMISSION_DENIED`）或网络不可达（`FAILED`）
+       属于工具执行层状态，绝不能被上层诊断逻辑解释为“没有路由”或“对象不存在”。
+
+    3. **可追溯性与完整原始记录**：
+       返回的 `ObservationRecord` 必须包含完整原始回显，供后续提取 `EvidenceRef` 与 `EvidenceSpan`。
     """
 
-    async def read(self, request: ReadRequest) -> ObservationRecord: ...
+    async def read(self, request: ReadRequest) -> ObservationRecord:
+        r"""异步执行一次只读网络查询。
+
+        Args:
+            request: 查询请求描述，包含设备、操作、作用域及参数。
+
+        Returns:
+            采集输出记录 `ObservationRecord`，包含原始 payload 及执行状态。
+        """
+        ...
 
 
 class GatekeepingReadGateway:
-    """Authorize and validate a case-scoped read before invoking the adapter."""
+    r"""受权限门禁、Case 隔离与能力 Schema 校验约束的只读网络网关代理。
+
+    **形式化定义**
+
+    设：
+
+    - $K = (g, \pi, \omega, \eta, \rho)$ 为当前 Case 的任务契约；
+    - $\mathcal C$ 为已注册的能力集合 `CapabilityRegistry`；
+    - $\Pi_{\mathrm{read}}$ 为只读权限策略 `ReadPermissionPolicy`；
+    - $\mathcal M_{\mathrm{store}}$ 为观测存储库 `InMemoryObservationStore`；
+    - $G_{\mathrm{adapter}}$ 为底层网络执行适配器 `ReadGateway`。
+
+    对输入的读取请求 $q = (\mathrm{rid}, \mathrm{cid}, d, o, \sigma, a)$，网关按以下守卫顺序执行检查：
+
+    \[
+    \operatorname{Gatekeep}(q) =
+    \begin{cases}
+    \operatorname{Fail}(q, \mathrm{PERMISSION\_DENIED}), & \mathrm{cid} \neq \mathrm{case.case\_id} \lor \neg \Pi_{\mathrm{read}}.\operatorname{Permit}(K, q), \\
+    \operatorname{Fail}(q, \mathrm{UNSUPPORTED}), & o \notin \mathcal C.\operatorname{Operations}, \\
+    \operatorname{Fail}(q, \mathrm{INVALID\_REQUEST}), & \neg \mathcal C[o].\operatorname{Validate}(q), \\
+    \operatorname{InvokeAdapter}(q), & \text{otherwise}.
+    \end{cases}
+    \]
+
+    所有执行结果（包括上述守卫拦截、底层适配器超时、适配器抛出的异常以及正常回显）
+    均被格式化为合法的 `ObservationRecord`，并在返回前单调追加至 $\mathcal M_{\mathrm{store}}$。
+
+    **不变量与关键语义**
+
+    1. **权限与 Case 严格隔离（INV-03）**：
+       任何不属于当前 Case 绑定的请求、或者尝试访问未授权/显式拒绝设备的操作，
+       均在网关层被拦截并生成 `PERMISSION_DENIED` 观测记录，绝不透传至底层设备。
+
+    2. **能力参数契约预检**：
+       在调用适配器前，必须经由 `CapabilityRegistry` 按照对应操作的 Operation Schema
+       对参数（`args`）和作用域（`scope`）进行合法性校验，拒绝非法的参数或缺少必须作用域的请求。
+
+    3. **物理异常防吞与不可篡改归档（INV-04）**：
+       无论底层适配器抛出 `TimeoutError`、`PermissionDenied` 还是其他异常，
+       网关均将其封装为对应的结构化失败观测，保证所有发起的只读行为均具备审计记录。
+
+    4. **响应-请求身份对齐校验**：
+       适配器返回的数据必须与原始请求在 `request_id`、`case_id`、`device`、`operation`
+       上严格匹配（`record.matches_request(request) == True`），防止适配器返回错位的观测数据。
+
+    Attributes:
+        _adapter: 底层具体网络查询适配器实现。
+        _case: 当前绑定的 Case 记录深拷贝。
+        _capabilities: 系统已注册的只读能力注册表。
+        _observations: 关联的全局观测记录存储库。
+        _permissions: 只读权限与设备访问策略检查器。
+    """
 
     def __init__(
         self,
@@ -41,6 +121,14 @@ class GatekeepingReadGateway:
         self._permissions = permissions or ReadPermissionPolicy(set(capabilities.operations))
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
+        r"""对请求进行门禁拦截、Schema 校验后异步执行网络只读查询。
+
+        Args:
+            request: 查询请求描述。
+
+        Returns:
+            统一格式化的 `ObservationRecord` 记录（包含成功或失败状态）。
+        """
         request = request.model_copy(deep=True)
         try:
             if request.case_id != self._case.case_id:

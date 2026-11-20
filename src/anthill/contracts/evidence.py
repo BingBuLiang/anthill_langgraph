@@ -484,6 +484,108 @@ class EvidenceRef(StrictModel):
 
 
 class EvidenceRecord(StrictModel):
+    r"""受版本、覆盖与来源上下文约束的结构化网络证据记录（L2 Evidence Record）。
+
+    **形式化定义**
+
+    设：
+
+    - $\Sigma$ 为字符串空间，$\Sigma^{+}$ 为非空字符串集合；
+    - $\mathcal I_E \subseteq \Sigma^{+}$ 为证据唯一标识空间；
+    - $\mathcal I_O \subseteq \Sigma^{+}$ 为观测唯一标识空间；
+    - $\mathcal I_C \subseteq \Sigma^{+}$ 为 Case 标识空间；
+    - $\mathcal K_S \subseteq \Sigma^{+}$ 为证据主题键（Subject Key）空间；
+    - $\mathcal D_{\mathrm{fact}}$ 为结构化网络事实字典空间；
+    - $\mathcal C$ 为 `Coverage` 空间；
+    - $\mathcal A$ 为 `VersionAnchor` 空间；
+    - $\Omega$ 为 `EvidenceOrigin` 空间；
+    - $\mathcal V$ 为版本标识字符串空间。
+
+    一条证据记录是十元组
+
+    \[
+    e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}, k_{\mathrm{subj}}, \phi, \kappa_{\mathrm{cov}}, a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}})
+    \in
+    \mathcal I_E \times \mathcal I_O \times \mathcal I_C \times \mathcal K_S \times \mathcal D_{\mathrm{fact}} \times \mathcal C \times \mathcal A \times \Omega \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
+    \]
+
+    其中：
+
+    - $\mathrm{eid}$ 是稳定逻辑证据身份；
+    - $\mathrm{oid}$ 指向生成该证据的原始观测记录，用于保留 Lineage；
+    - $\mathrm{cid}$ 标识所属诊断 Case；
+    - $k_{\mathrm{subj}}$ 为该证据断言的主体键（如规范化 JSON 序列化的目标设备、VRF、表和前缀）；
+    - $\phi$ 是从原始回显中提取并规范化的原子网络事实（如 `{"prefix": "192.0.2.0/24", "present": true}`）；
+    - $\kappa_{\mathrm{cov}}$ 为该事实的观测覆盖范围、完整度与负向证明条件；
+    - $a$ 是采集该证据时的物理时间戳及设备配置/状态 Epoch；
+    - $\omega$ 是证据的数据来源途径（运行状态、显式配置、默认值或意图推导）；
+    - $v_{\mathrm{parse}}$ 是提取该证据所使用的解析器版本；
+    - $v_{\mathrm{model}}$ 是关联的语义模型版本（若适用）。
+
+    **符号约定**
+
+    | 符号 | 含义 | 对应字段 |
+    |---|---|---|
+    | $\mathrm{eid}$ | 逻辑证据唯一身份 | `evidence_id` |
+    | $\mathrm{oid}$ | 源观测记录唯一身份 | `observation_id` |
+    | $\mathrm{cid}$ | 所属 Case 身份 | `case_id` |
+    | $k_{\mathrm{subj}}$ | 证据主体作用域键 | `subject_key` |
+    | $\phi$ | 规范化事实属性映射 | `fact` |
+    | $\kappa_{\mathrm{cov}}$ | 观测覆盖上下文 | `coverage` |
+    | $a$ | 版本与时间锚点 | `version` |
+    | $\omega$ | 证据数据来源类型 | `origin` |
+    | $v_{\mathrm{parse}}$ | 解析器版本 | `parser_version` |
+    | $v_{\mathrm{model}}$ | 语义模型版本 | `semantic_model_version` |
+
+    **不变量与关键语义**
+
+    1. **证据与断言真值解耦（INV-04）**：
+       `EvidenceRecord` 是经过解释与锚定的网络局部事实载荷，不是最终的
+       `VerificationFinding`。它只声明“在某覆盖与版本下观察到了事实 $\phi$”，
+       不直接向任何高层 `AtomicClaim` 签发 TRUE/FALSE。
+
+    2. **单次原始回显，多条逻辑证据（Section 3.5）**：
+       一次完整的网络采集（`ObservationRecord`）可以通过不同的提取规则
+       生成多条独立的 `EvidenceRecord`（例如同时提取出接口状态证据与 VRRP 配置证据），
+       它们共享相同的 `observation_id`。
+
+    3. **Lineage 溯源与独立交叉验证约束（Section 3.5, INV-10）**：
+       不同证据若具有相同的 `observation_id`，表明它们来源于同一次底层观测；
+       诊断推理层（L4）在评估假设支持度时，必须保留 Lineage，
+       不能将源于同一原始回显的多个证据误判为互相独立的物理交叉印证。
+
+    4. **负向证明受覆盖闭域约束（INV-05）**：
+       当 `fact` 表示某实体不存在（如 `{"present": false}`）时，
+       该证据能够成立的前提是其 `coverage` 满足完全覆盖与闭域假定
+       （`can_prove_absence(...) == True`），否则解释器只能签发未完成/未知状态。
+
+    **特别不能混同的事**
+
+    - `evidence_id` 不是 `observation_id`：一个 Observation 可以对应多个 Evidence 片段。
+    - `EvidenceRecord` 不是 `VerificationFinding`：证据记录事实，Finding 记录 Checker 对特定 Claim 的裁决。
+    - `fact` 不是自由推理文本：必须是由解析器规范化的键值结构化事实。
+    - `subject_key` 不是模糊查询条件：必须是全局唯一且规范化的实体/域标识。
+
+    **当前实现边界**
+
+    本模型负责结构化证据的 Schema 定义与字段有效性校验。以下逻辑由证据运行时保证：
+    - `evidence_id` 在 Ledger 中的单调追加与冲突检测（`InMemoryEvidenceLedger.append_once`）；
+    - 证据失效历史与重用适用性判定（`assess_applicability`）；
+    - 观测引用完整性与解析规则合规性。
+
+    Attributes:
+        evidence_id: 证据片段唯一标识 $\mathrm{eid}$，必须非空。
+        observation_id: 源原始观测标识 $\mathrm{oid}$，必须非空；用于谱系追踪。
+        case_id: 所属 Case 标识 $\mathrm{cid}$，必须非空。
+        subject_key: 规范化主体作用域键 $k_{\mathrm{subj}}$，必须非空。
+        fact: 规范化网络事实属性字典 $\phi$。
+        coverage: 覆盖范围、完整度与负向证明条件 $\kappa_{\mathrm{cov}}$。
+        version: 采集时间与 Epoch 版本锚点 $a$。
+        origin: 证据来源途径 $\omega$（`EvidenceOrigin`）。
+        parser_version: 提取该证据的解析器版本 $v_{\mathrm{parse}}$，必须非空。
+        semantic_model_version: 关联的语义模型版本 $v_{\mathrm{model}}$，可选。
+    """
+
     evidence_id: str = Field(min_length=1)
     observation_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
