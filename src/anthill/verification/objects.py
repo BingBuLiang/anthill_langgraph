@@ -1,6 +1,13 @@
-"""Typed identities and scope checks for the first verification objects."""
+r"""网络对象身份架构与作用域一致性校验（L3 Object Schema Registry）。
 
+本模块实现了设计文档 4.3 节所述的 Object Schema Catalog（$\mathcal S_O$），
+负责将未校验的原始字典对象引用（`ObjectRef`）转换为强类型的确定性网络对象身份（`ObjectIdentity`），
+并严格校验 `ObjectRef` 与断言作用域 `ClaimScope` 之间的语义一致性与细化约束。
+"""
+
+import json
 from collections.abc import Mapping
+from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field, IPvAnyAddress, ValidationError, model_validator
@@ -15,12 +22,23 @@ type IPFamily = Literal["ipv4", "ipv6"]
 
 
 def _require_name(value: object) -> str:
+    r"""校验标识名称必须为无首尾空格的非空字符串。"""
     if isinstance(value, str) and value and value == value.strip():
         return value
     raise ValueError("name must be non-empty with no surrounding whitespace")
 
 
+def _require_ip(value: object) -> object:
+    r"""校验 IP 地址输入必须为无首尾空格的合法字符串或 IP 地址对象。"""
+    if isinstance(value, (IPv4Address, IPv6Address)):
+        return value
+    if isinstance(value, str) and value and value == value.strip():
+        return value
+    raise ValueError("expected a valid IP address")
+
+
 def _parse_decimal(value: object) -> int:
+    r"""将十进制纯数字字符串或整数转换为合法整型值。"""
     if isinstance(value, str) and value.isascii() and value.isdecimal():
         return int(value)
     if type(value) is int:
@@ -28,30 +46,71 @@ def _parse_decimal(value: object) -> int:
     raise ValueError("expected a decimal integer")
 
 
-def _normalize_family(value: str) -> str:
-    if value in ("ipv4_unicast", "ipv6_unicast", "ipv4-unicast", "ipv6-unicast"):
-        return value[:4]
+def _normalize_family(value: object) -> object:
+    r"""将常见的地址族名称归一化为标准的 'ipv4' 或 'ipv6'。"""
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        if normalized in ("ipv4_unicast", "ipv6_unicast"):
+            return normalized[:4]
+        return normalized
     return value
 
 
-def _normalize_table(value: str) -> str:
-    return "loc_rib" if value == "loc-rib" else value
+def _normalize_table(value: object) -> object:
+    r"""将路由表名称归一化（如 'loc-rib' 转换为 'loc_rib'）。"""
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        return "loc_rib" if normalized == "loc_rib" else value
+    return value
 
 
 type IdentityName = Annotated[str, BeforeValidator(_require_name)]
+r"""规范化的非空设备、VRF、接口或策略标识名称。"""
+
 type IdentityNumber = Annotated[int, BeforeValidator(_parse_decimal)]
+r"""规范化的整型数字标识（支持纯数字字符串与整数输入）。"""
+
 type BgpFamily = Annotated[IPFamily, BeforeValidator(_normalize_family)]
+r"""归一化后的 BGP 单播地址族（'ipv4' 或 'ipv6'）。"""
+
 type LocRib = Annotated[Literal["loc_rib"], BeforeValidator(_normalize_table)]
+r"""归一化后的 Loc-RIB 路由表类型。"""
 
 
 class ObjectIdentity(StrictModel):
-    """Base identity for an object on one device."""
+    r"""网络实体对象类型化身份的抽象基类。
+
+    所有受管网络实体必须至少归属于一台明确的宿主设备（`device`）。
+    不同实体类型在此基础上定义各自不可或缺的必需身份键集合。
+    """
 
     device: IdentityName
 
 
 class BgpRouteIdentity(ObjectIdentity):
-    """Exact unicast prefix in the Loc-RIB, grouped by VRF and address family."""
+    r"""BGP Loc-RIB 路由条目的确定性唯一身份。
+
+    **形式化定义**
+
+    设 BGP 路由条目身份为五元组：
+
+    \[
+    \iota_{\mathrm{route}} = (d, v, \alpha, \theta, \mathrm{prefix})
+    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\} \times \{\mathrm{loc\_rib}\} \times \mathcal P_{\mathrm{prefix}}
+    \]
+
+    其中：
+    - $d$ 为宿主设备名称（`device`）；
+    - $v$ 为 VRF 实例名称（`vrf`）；
+    - $\alpha$ 为路由单播地址族（`afi_safi`）；
+    - $\theta$ 为路由表类型（`table`，固定为 `loc_rib`）；
+    - $\mathrm{prefix}$ 为严格对齐地址族且经过 CIDR 校验的路由网络前缀（`prefix`）。
+
+    **不变量**
+    1. **地址族严格匹配**：$\mathrm{prefix}$ 的 IP 版本（4 或 6）必须与 $\alpha$ 严格一致。
+    2. **身份与状态解耦**：本身份模型只包含确定“断言哪条路由”所必须的键，
+       不包含路由下一跳、AS_PATH、Local Preference 等可变状态属性。
+    """
 
     vrf: IdentityName
     afi_safi: BgpFamily
@@ -64,20 +123,77 @@ class BgpRouteIdentity(ObjectIdentity):
             raise ValueError("prefix address family does not match afi_safi")
         return self
 
+    @property
+    def domain(self) -> str:
+        r"""生成与 L2 BGP 路由覆盖域完全一致的规范化 JSON 域标识。
+
+        格式严格对齐 `BgpRouteScope.domain`：
+        `["BGP_ROUTE", device, vrf, afi_safi, table, prefix]`
+        """
+        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table, str(self.prefix)]
+        return json.dumps(parts, separators=(",", ":"))
+
 
 class BgpPeerIdentity(ObjectIdentity):
+    r"""BGP 对等体（Neighbor 会话）的确定性唯一身份。
+
+    **形式化定义**
+
+    设 BGP Peer 身份为四元组：
+
+    \[
+    \iota_{\mathrm{peer}} = (d, v, \alpha, \mathrm{peer})
+    \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\} \times \mathcal A_{\mathrm{ip}}
+    \]
+
+    其中：
+    - $d$ 为宿主设备名称（`device`）；
+    - $v$ 为所属 VRF（`vrf`）；
+    - $\alpha$ 为该邻居会话协商/使能的路由地址族（`afi_safi`）；
+    - $\mathrm{peer}$ 为对等体 IP 地址（`peer`）。
+
+    **关键语义（RFC 8950 / Transport 解耦）**
+    BGP 对等体的底层传输层 IP 地址（`peer`）与会话承载的路由地址族（`afi_safi`）是正交的。
+    例如可以通过 IPv4 对等体传输 IPv6 路由（IPv6 over IPv4 BGP），因此不强制要求
+    `peer` 的 IP 版本与 `afi_safi` 相同。
+    """
+
     vrf: IdentityName
     afi_safi: BgpFamily
     # The neighbor transport can use a different address family.
-    peer: Annotated[IPvAnyAddress, BeforeValidator(_require_name)]
+    peer: Annotated[IPvAnyAddress, BeforeValidator(_require_ip)]
 
 
 class RouteMapEntryIdentity(ObjectIdentity):
+    r"""路由策略节点（Route-Map / Policy-Statement 条目）的确定性唯一身份。
+
+    由宿主设备、策略名称与条目序号（Sequence Number）唯一确定：
+
+    \[
+    \iota_{\mathrm{rule}} = (d, \mathrm{policy\_name}, \mathrm{sequence})
+    \in \Sigma^{+} \times \Sigma^{+} \times \mathbb N^{+}
+    \]
+
+    序号必须为严格大于 0 的正整数（`gt=0`）。
+    """
+
     policy_name: IdentityName
     sequence: IdentityNumber = Field(gt=0)
 
 
 class VrrpInstanceIdentity(ObjectIdentity):
+    r"""VRRP 虚拟路由器冗余协议实例的确定性唯一身份。
+
+    由宿主设备、绑定接口、VRID 虚拟路由器 ID 与 IP 地址族确定：
+
+    \[
+    \iota_{\mathrm{vrrp}} = (d, \mathrm{interface}, \mathrm{vrid}, \mathrm{family})
+    \in \Sigma^{+} \times \Sigma^{+} \times [1, 255] \times \{\mathrm{ipv4}, \mathrm{ipv6}\}
+    \]
+
+    VRID 必须落在标准协议合法取值区间 $[1, 255]$。
+    """
+
     interface: IdentityName
     vrid: IdentityNumber = Field(ge=1, le=255)
     family: IPFamily
@@ -93,7 +209,17 @@ _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
 
 
 class IncompleteObjectIdentity(ContractViolation):
-    """Signals which identity fields must be resolved by object discovery."""
+    r"""对象身份缺失关键必需键异常（触发对象发现流程）。
+
+    **核心设计原则（Section 4.3）**：
+    “如果 Agent 尚不知 VRID，它应使用 ObjectSelector 先发现实例，不能随意猜一个主键补齐 Schema。”
+    当提议的 `ObjectRef` 缺少必需身份键（如缺少 peer 或 vrid）时抛出此异常，
+    其中保留了明确的 `missing_keys`，使调用方或上层编排器能明确发起对应的对象发现（Object Discovery）任务。
+
+    Attributes:
+        object_type: 发生缺失的对象类型。
+        missing_keys: 缺失的必需身份键集合。
+    """
 
     def __init__(self, object_type: ObjectType, missing_keys: frozenset[str]) -> None:
         self.object_type = object_type
@@ -105,18 +231,56 @@ class IncompleteObjectIdentity(ContractViolation):
 
 
 class ObjectSchemaRegistry:
-    """Register identity schemas separately from predicates and read capabilities."""
+    r"""网络对象身份规范注册表（L3 Object Schema Catalog，$\mathcal S_O$）。
+
+    负责维护受支持网络实体对象的类型化 Schema，并提供权威的类型安全校验与作用域约束检查。
+
+    **不变量与关键原则**
+
+    1. **必需身份键完备性**：
+       引用的对象必须包含对应 Schema 声明的所有必填身份键，缺失时抛出 `IncompleteObjectIdentity`；
+       禁止 Agent 自行猜测未知的关键键值。
+
+    2. **身份与可变状态严格分离**：
+       `ObjectRef.identity` 中若包含 Schema 声明之外的额外键（如可变状态属性 `session_state`、`oper_status` 等），
+       将被作为非法输入直接拒绝（抛出 `ContractViolation`）。
+
+    3. **Claim Scope 细化与一致性约束（$\sigma_1 \sqsubseteq \sigma_2$）**：
+       当断言附带 `ClaimScope` 时，Scope 声明的维度（若非空）必须与对象身份中的对应字段严格一致。
+       两者在设备、VRF、地址族或表类型上发生冲突属于非法 Claim。
+    """
 
     def __init__(self) -> None:
         self._schemas = dict(_DEFAULT_SCHEMAS)
 
     def register(self, object_type: ObjectType, schema: type[ObjectIdentity]) -> None:
+        r"""注册新的对象类型身份 Schema。
+
+        Args:
+            object_type: 对象类型枚举标识。
+            schema: 继承自 `ObjectIdentity` 的强类型模型类。
+
+        Raises:
+            ContractViolation: 当该对象类型已注册时。
+        """
         if object_type in self._schemas:
             raise ContractViolation(f"duplicate object schema: {object_type.value}")
         self._schemas[object_type] = schema
 
     def validate_object(self, ref: ObjectRef, scope: ClaimScope | None = None) -> ObjectIdentity:
-        """Validate a complete reference and any supplied Claim scope."""
+        r"""校验未结构化的对象引用 `ObjectRef`，并可选校验断言作用域的一致性。
+
+        Args:
+            ref: 待验证的对象引用实例。
+            scope: 可选关联的断言作用域 `ClaimScope`。
+
+        Returns:
+            类型化、已完成规范化与值域检验的 `ObjectIdentity` 实例。
+
+        Raises:
+            IncompleteObjectIdentity: 当缺少必需身份键时。
+            ContractViolation: 当存在未定义额外键、字段取值非法、或作用域发生冲突时。
+        """
         schema = self._schemas.get(ref.object_type)
         if schema is None:
             raise ContractViolation(f"object type not registered: {ref.object_type.value}")
@@ -142,7 +306,14 @@ class ObjectSchemaRegistry:
         return identity
 
     def validate_claim(self, claim: AtomicClaim) -> ObjectIdentity:
-        """Validate the subject and scope of a claim before predicate validation."""
+        r"""在谓词校验前，对 AtomicClaim 的主题（subject）与作用域（scope）执行一致性校验。
+
+        Args:
+            claim: 待校验的原子断言对象。
+
+        Returns:
+            校验通过的类型化对象身份。
+        """
         return self.validate_object(claim.subject, claim.scope)
 
     @staticmethod
@@ -173,5 +344,13 @@ _DEFAULT_REGISTRY = ObjectSchemaRegistry()
 
 
 def validate_object(ref: ObjectRef, scope: ClaimScope | None = None) -> ObjectIdentity:
-    """Validate a reference against the built-in object schemas."""
+    r"""使用内置全局注册表校验对象引用及作用域兼容性的快捷函数。
+
+    Args:
+        ref: 待验证的对象引用实例。
+        scope: 可选关联的断言作用域。
+
+    Returns:
+        转换后的强类型 `ObjectIdentity` 实例。
+    """
     return _DEFAULT_REGISTRY.validate_object(ref, scope)

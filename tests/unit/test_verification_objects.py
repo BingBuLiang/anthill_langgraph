@@ -44,10 +44,29 @@ def test_route_identity_normalizes_to_the_l2_scope() -> None:
     assert isinstance(identity, BgpRouteIdentity)
     assert identity.prefix == IPv4Network("192.0.2.0/24")
     assert identity.model_dump(mode="json") == ROUTE
+    assert identity.domain == BgpRouteScope.model_validate(ROUTE).domain
     assert BgpRouteScope.model_validate(identity.model_dump(mode="json")).domain == (
         BgpRouteScope.model_validate(ROUTE).domain
     )
     assert ref.identity["table"] == "loc-rib"
+
+
+def test_identity_accepts_pre_instantiated_network_and_address_objects() -> None:
+    route = BgpRouteIdentity(
+        device="CE",
+        vrf="default",
+        afi_safi="ipv4",
+        table="loc_rib",
+        prefix=IPv4Network("192.0.2.0/24"),
+    )
+    peer = BgpPeerIdentity(
+        device="CE",
+        vrf="default",
+        afi_safi="ipv4",
+        peer=IPv4Address("192.0.2.1"),
+    )
+    assert route.prefix == IPv4Network("192.0.2.0/24")
+    assert peer.peer == IPv4Address("192.0.2.1")
 
 
 def test_bgp_peer_transport_and_route_family_can_differ() -> None:
