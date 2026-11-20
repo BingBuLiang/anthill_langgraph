@@ -352,6 +352,21 @@ class Coverage(StrictModel):
     completeness: CoverageCompleteness
     negative_proof: NegativeProofStatus
 
+    def can_prove_absence(self, requested_domain: str) -> bool:
+        """判断当前 Coverage 声明能否证明指定域内对象不存在。
+
+        Args:
+            requested_domain: 待检验的目标对象域标识。
+
+        Returns:
+            满足完全覆盖且具备闭域假定时返回 True，否则返回 False。
+        """
+        return (
+            self.domain == requested_domain
+            and self.completeness is CoverageCompleteness.COMPLETE
+            and self.negative_proof is NegativeProofStatus.CLOSED_WORLD
+        )
+
 
 class EvidenceRef(StrictModel):
     r"""指向某次观测中可复用证据片段及其适用条件的受控引用。
