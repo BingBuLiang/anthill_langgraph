@@ -1,0 +1,177 @@
+"""VerificationGoal is intent; Host-issued VerificationAssignment is execution authority.
+
+Contracts are frozen Pydantic records; enforcement still belongs to the trusted Host,
+Case budget ledger, and Gateway. A deserialized assignment is never proof of authority.
+"""
+from enum import Enum
+from typing import Annotated
+from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+
+from anthill.contracts.base import StrictModel
+from anthill.contracts.enums import BudgetResource
+from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.scopes import InvestigationScope
+
+Ref = Annotated[str, StringConstraints(min_length=1)]
+
+
+class VerificationPurpose(str, Enum):
+    CONFIRM_MECHANISM = "CONFIRM_MECHANISM"
+    FALSIFY_MECHANISM = "FALSIFY_MECHANISM"
+    DISTINGUISH_HYPOTHESES = "DISTINGUISH_HYPOTHESES"
+    RESOLVE_CAUSAL_LINK = "RESOLVE_CAUSAL_LINK"
+    DISCOVER_DEPENDENCY = "DISCOVER_DEPENDENCY"
+    RESOLVE_CONTRADICTION = "RESOLVE_CONTRADICTION"
+
+
+class VerificationGoal(StrictModel):
+    """Agent-proposed verification QUESTION, never a permission grant."""
+    goal_id: Ref
+    case_id: Ref
+    diagnosis_revision: int = Field(strict=True, ge=0)
+    question: str = Field(min_length=1)
+    purpose: VerificationPurpose
+
+    # Proposed references resolved by the Host. A reference is NOT authority.
+    requested_scope_ref: Ref
+    evaluation_context_ref: Ref
+    hypothesis_refs: tuple[Ref, ...] = ()
+    critical_unknown_refs: tuple[Ref, ...] = ()
+    causal_link_refs: tuple[Ref, ...] = ()
+    object_refs: tuple[Ref, ...] = ()
+    evidence_refs: tuple[Ref, ...] = ()
+    finding_refs: tuple[Ref, ...] = ()
+    expected_decision_impact: str = Field(min_length=1)
+    parent_goal_ref: Ref | None = None
+
+    @model_validator(mode="after")
+    def validate_purpose_and_refs(self) -> "VerificationGoal":
+        for name in (
+            "hypothesis_refs", "critical_unknown_refs", "causal_link_refs", "object_refs",
+            "evidence_refs", "finding_refs",
+        ):
+            refs = getattr(self, name)
+            if len(set(refs)) != len(refs):
+                raise ValueError(f"{name} contains duplicate refs")
+        if self.parent_goal_ref == self.goal_id:
+            raise ValueError("goal cannot be its own parent")
+        if self.purpose in {
+            VerificationPurpose.CONFIRM_MECHANISM,
+            VerificationPurpose.FALSIFY_MECHANISM,
+        } and not self.hypothesis_refs:
+            raise ValueError("confirm/falsify mechanism requires a hypothesis ref")
+        if self.purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES and len(self.hypothesis_refs) < 2:
+            raise ValueError("distinguish hypotheses requires >= 2 distinct hypotheses")
+        return self
+
+
+
+class ResourceQuota(StrictModel):
+    resource: BudgetResource
+    limit: int = Field(strict=True, ge=0)
+
+
+class LocalBudgetGrant(StrictModel):
+    """Display of Host-reserved local quotas; BudgetLedger is authoritative."""
+    lease_ref: Ref
+    quotas: tuple[ResourceQuota, ...]
+    wall_time_seconds: int = Field(strict=True, gt=0)
+    deadline_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def unique_resources(self) -> "LocalBudgetGrant":
+        keys = [q.resource for q in self.quotas]
+        if len(keys) != len(set(keys)):
+            raise ValueError("budget resource must not appear twice")
+        return self
+
+
+class VerificationAssignment(StrictModel):
+    """Host 签发的 VerificationGoal 执行委派。
+
+    定义 Verifier 可以调查什么、使用什么能力、
+    消耗多少资源，以及委派的有效期限。
+
+    本对象本身不是权限凭证。
+    执行时必须由 Host 校验权威授权状态。
+    """
+
+    assignment_ref: Ref
+
+    # 验证目标
+    goal: VerificationGoal
+
+    # Host 批准的实际调查范围
+    granted_scope: InvestigationScope
+
+    # Host 批准的能力
+    allowed_operations: frozenset[Ref]
+
+    # Host 授权记录
+    authorization_ref: Ref
+
+    # 本次委派的局部预算
+    budget: LocalBudgetGrant
+
+    # 委派有效期
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def verify_local_consistency(self) -> "VerificationAssignment":
+
+        if self.goal.case_id != self.granted_scope.case_id:
+            raise ValueError(
+                "scope belongs to a different case"
+            )
+
+        if self.issued_at >= self.expires_at:
+            raise ValueError(
+                "assignment expiration must follow issuance"
+            )
+
+        if self.budget.deadline_at > self.expires_at:
+            raise ValueError(
+                "budget deadline cannot exceed assignment expiration"
+            )
+
+        if self.budget.deadline_at <= self.issued_at:
+            raise ValueError(
+                "budget deadline must follow issuance"
+            )
+
+        if not self.granted_scope.targets:
+            raise ValueError("empty granted scope")
+
+        return self
+
+        
+class GoalResolutionStatus(str, Enum):
+    ANSWERED = "ANSWERED"
+    PARTIALLY_ANSWERED = "PARTIALLY_ANSWERED"
+    UNRESOLVED = "UNRESOLVED"
+    BLOCKED = "BLOCKED"
+    CONTRADICTORY = "CONTRADICTORY"
+
+
+class VerificationGoalResult(StrictModel):
+    """Verifier's proposed answer, NOT a final Diagnosis Agent root-cause decision."""
+    goal_id: Ref
+    case_id: Ref
+    assignment_ref: Ref
+    status: GoalResolutionStatus
+    answer: str = Field(min_length=1)
+    finding_refs: tuple[Ref, ...] = ()
+    evidence_refs: tuple[Ref, ...] = ()
+    discovered_object_refs: tuple[Ref, ...] = ()
+    unresolved_unknown_refs: tuple[Ref, ...] = ()
+    reason_codes: tuple[Ref, ...] = ()
+    decision_impact: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def answered_must_be_grounded(self) -> "VerificationGoalResult":
+        if self.status is GoalResolutionStatus.ANSWERED and not (
+            self.finding_refs or self.evidence_refs
+        ):
+            raise ValueError("ANSWERED requires finding or evidence references")
+        return self

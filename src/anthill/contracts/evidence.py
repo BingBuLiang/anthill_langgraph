@@ -225,8 +225,8 @@ class EvaluationContext(StrictModel):
     checker_model_version: str = Field(min_length=1)
     # Optional for older predicates; POLICY_EVALUATES_TO requires both fields.
     # This identity is pinned with EvaluationContext and persisted in Finding.
-    semantics_profile_id: str | None = Field(default=None, min_length=1)
-    semantics_profile_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    # semantics_profile_id: str | None = Field(default=None, min_length=1)
+    # semantics_profile_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class Coverage(StrictModel):

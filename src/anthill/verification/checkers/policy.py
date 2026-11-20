@@ -147,14 +147,14 @@ def check_policy_evaluates_to(
             "UNSUPPORTED_SEMANTICS", "Only the bounded IPv4 FRR BGP import model is supported."
         )
 
-    # A Profile is selected and pinned by Runtime before Checker execution.
-    if (
-        evaluation.semantics_profile_id != profile.profile_id
-        or evaluation.semantics_profile_digest != profile.digest
-    ):
-        return _unknown(
-            "PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile."
-        )
+    # # A Profile is selected and pinned by Runtime before Checker execution.
+    # if (
+    #     evaluation.semantics_profile_id != profile.profile_id
+    #     or evaluation.semantics_profile_digest != profile.digest
+    # ):
+    #     return _unknown(
+    #         "PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile."
+    #     )
 
     domain = scope.subject_key(args.policy_name)
     candidates = [

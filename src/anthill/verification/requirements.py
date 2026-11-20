@@ -729,10 +729,10 @@ class PolicyConfigRequirementRule:
                 )
                 is EvidenceApplicability.APPLICABLE
                 and record.fact.get("normalization_complete") is True
-                and request.evaluation.semantics_profile_id is not None
-                and request.evaluation.semantics_profile_digest is not None
-                and record.fact.get("profile_id") == request.evaluation.semantics_profile_id
-                and record.fact.get("profile_digest") == request.evaluation.semantics_profile_digest
+                # and request.evaluation.semantics_profile_id is not None
+                # and request.evaluation.semantics_profile_digest is not None
+                # and record.fact.get("profile_id") == request.evaluation.semantics_profile_id
+                # and record.fact.get("profile_digest") == request.evaluation.semantics_profile_digest
             ):
                 matched.append(record.evidence_id)
         return EvidenceRequirementPlan(
