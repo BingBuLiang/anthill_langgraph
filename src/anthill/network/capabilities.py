@@ -21,10 +21,8 @@ class ReadCapability(Protocol):
     定义特定网络查询操作的操作标识以及该操作请求参数的校验规则。
     """
 
-    @property
-    def operation(self) -> str:
-        r"""该能力对应的唯一操作标识符 $o \in \Sigma^{+}$。"""
-        ...
+    operation: ClassVar[str]
+    r"""该能力对应的唯一操作标识符 $o \in \Sigma^{+}$。"""
 
     def validate_request(self, request: ReadRequest) -> None:
         r"""验证给定请求的作用域与参数是否满足本能力的 Schema 契约。
