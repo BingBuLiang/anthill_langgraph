@@ -130,3 +130,13 @@ def assertion_truth(predicate_truth: TruthValue, polarity: AssertionPolarity) ->
         return predicate_truth
     # 负向断言：在基础谓词真值上叠加四值否定。
     return negate(predicate_truth)
+
+
+def truth_from_support(positive: bool, negative: bool) -> TruthValue:
+    """Map compatible positive and negative support to predicate truth."""
+    return {
+        (False, False): TruthValue.UNKNOWN,
+        (True, False): TruthValue.TRUE,
+        (False, True): TruthValue.FALSE,
+        (True, True): TruthValue.INCONSISTENT,
+    }[positive, negative]

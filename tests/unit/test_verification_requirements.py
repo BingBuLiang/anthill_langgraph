@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv4Network
+from typing import ClassVar
 
 import pytest
 
@@ -14,13 +15,15 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation, InvalidClaim
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.verification.objects import BgpRouteIdentity
 from anthill.verification.requirements import (
+    EvidenceNeed,
+    EvidenceQueryOption,
     EvidenceRequirementPlan,
     EvidenceRequirementResolver,
     RequirementResolution,
@@ -140,6 +143,9 @@ async def test_resolution_reuses_l2_evidence_and_only_reads_when_needed(
     else:
         (record,) = records
         assert resolved.satisfied_needs == {expected_need: [record.evidence_id]}
+        assert [need.need_id for need in resolved.unmet_needs] == [
+            ABSENCE if expected_need == WITNESS else WITNESS
+        ]
         assert resolved.missing_needs == []
         assert resolved.query_options == []
 
@@ -283,7 +289,7 @@ def test_equals_declares_one_lookup_for_both_directions() -> None:
 
 
 class _StubRule:
-    rule_id = "test.stub"
+    rule_id: ClassVar[str] = "test.stub"
 
     def supports(self, claim, subject, args) -> bool:
         return True
@@ -304,3 +310,95 @@ def test_requirement_rules_are_registrable_without_changing_resolver() -> None:
 def test_duplicate_requirement_rule_id_is_rejected() -> None:
     with pytest.raises(ContractViolation, match="duplicate requirement rule"):
         RequirementRuleRegistry([_StubRule(), _StubRule()])
+
+
+class _AlternateRouteCapability(BgpRouteCapability):
+    operation: ClassVar[str] = "READ_BGP_ROUTE_ALTERNATE"
+
+
+class _OtherDeviceRouteCapability(BgpRouteCapability):
+    operation: ClassVar[str] = "READ_BGP_ROUTE_OTHER_DEVICE"
+
+    def validate_request(self, request: ReadRequest) -> None:
+        super().validate_request(request)
+        if request.device != "PE":
+            raise ContractViolation("capability only supports PE")
+
+
+def test_route_options_are_alternatives_with_individual_proof_limits() -> None:
+    primary = capabilities(NegativeProofStatus.OPEN_WORLD).get(READ_BGP_ROUTE)
+    alternate = _AlternateRouteCapability(
+        parser_version="alt-1",
+        semantic_model_version="bgp-1",
+        negative_proof=NegativeProofStatus.CLOSED_WORLD,
+    )
+    other_device = _OtherDeviceRouteCapability(
+        parser_version="other-1", semantic_model_version="bgp-1"
+    )
+    resolver = EvidenceRequirementResolver(CapabilityRegistry([other_device, alternate, primary]))
+
+    plan = resolver.resolve(route_claim(), EVALUATION, case_id=CASE_ID)
+    assert {option.operation: option.need_ids for option in plan.query_options} == {
+        READ_BGP_ROUTE: [WITNESS],
+        alternate.operation: [WITNESS, ABSENCE],
+    }
+    assert plan.satisfied_needs == {}
+    assert plan.unresolved_reason is None
+
+    pinned = resolver.resolve(route_claim(), EVALUATION, case_id=CASE_ID, parser_version="fake-1")
+    assert [option.operation for option in pinned.query_options] == [READ_BGP_ROUTE]
+
+    alternate_record = evidence_record().model_copy(update={"parser_version": "alt-1"})
+    resolved = resolver.resolve(
+        route_claim(), EVALUATION, case_id=CASE_ID, evidence=[alternate_record]
+    )
+    assert resolved.satisfied_needs == {WITNESS: [alternate_record.evidence_id]}
+    assert not resolved.query_options
+
+
+class _StagedRule(_StubRule):
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        binding = EvidenceNeed(
+            need_id="binding",
+            role=RequirementRole.UNRESOLVED_BINDING,
+            evidence_kind="TEST_BINDING",
+            reason="Discover the referenced object.",
+        )
+        referenced_object = EvidenceNeed(
+            need_id="referenced-object",
+            role=RequirementRole.CONDITIONAL,
+            evidence_kind="TEST_REFERENCE",
+            reason="Read the referenced object.",
+            depends_on=[binding.need_id],
+        )
+        option = EvidenceQueryOption(
+            operation=READ_BGP_ROUTE,
+            device="CE",
+            scope=ReadScope(vrf=IDENTITY.vrf, afi_safi=IDENTITY.afi_safi, table=IDENTITY.table),
+            args={"prefix": str(IDENTITY.prefix)},
+            need_ids=[referenced_object.need_id],
+        )
+        return EvidenceRequirementPlan(
+            positive_proof_needs=[binding, referenced_object],
+            missing_needs=[binding, referenced_object],
+            satisfied_needs=(
+                {binding.need_id: [request.evidence[0].evidence_id]} if request.evidence else {}
+            ),
+            query_options=[option],
+        )
+
+
+def test_rule_query_options_wait_for_their_declared_dependencies() -> None:
+    resolver = EvidenceRequirementResolver(
+        capabilities(), rules=RequirementRuleRegistry([_StagedRule()])
+    )
+    initial = resolver.resolve(route_claim(), EVALUATION, case_id=CASE_ID)
+    after_binding = resolver.resolve(
+        route_claim(), EVALUATION, case_id=CASE_ID, evidence=[evidence_record()]
+    )
+
+    assert [need.need_id for need in initial.unmet_needs] == ["binding", "referenced-object"]
+    assert initial.query_options == []
+    assert [need.need_id for need in after_binding.unmet_needs] == ["referenced-object"]
+    assert after_binding.missing_needs == list(after_binding.unmet_needs)
+    assert [option.need_ids for option in after_binding.query_options] == [["referenced-object"]]

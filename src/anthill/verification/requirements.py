@@ -38,7 +38,7 @@ $\Gamma$ 通过 `RequirementRuleRegistry` 按“对象身份 + 谓词参数类�
 获得对应的需求契约。
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar, Protocol, cast
@@ -47,13 +47,11 @@ from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import EvidenceOrigin, NegativeProofStatus, PredicateName
+from anthill.contracts.enums import NegativeProofStatus, PredicateName
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
-from anthill.contracts.network import ReadScope
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
-from anthill.evidence.coverage import can_prove_absence
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
 from anthill.verification.args import EqualsArgs, ExistsArgs, PredicateArgs
 from anthill.verification.objects import (
     BgpPeerIdentity,
@@ -62,12 +60,7 @@ from anthill.verification.objects import (
     ObjectSchemaRegistry,
 )
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
-
-# 当前 Γ 已定义证明条件的 BGP 路由 `selection` 取值。
-# 能力能读什么，不等于 Γ 能可靠判什么：即使某个适配器声明支持
-# `selection="any"`，在 "any" 的证据语义与正反证明条件尚未定义前，
-# 本解析器也不能复用按 "selected" 采集的证据。
-_ROUTE_SELECTION_CONTRACTS = frozenset({"selected"})
+from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
 
 
 class RequirementRole(StrEnum):
@@ -82,9 +75,8 @@ class RequirementRole(StrEnum):
 
     **当前实现范围**
 
-    首个 $\Gamma$ 只产生 `MANDATORY` 与 `UNRESOLVED_BINDING`。
-    `ALTERNATIVE`、`CONDITIONAL` 与 `OPTIONAL` 已保留语义位置，但当前
-    解析器尚未生成它们；声明枚举值不代表对应的选择或裁剪逻辑已经实现。
+    内置路由规则使用 `MANDATORY` 与 `UNRESOLVED_BINDING`。
+    同一需求上的查询替代路径由 `query_options` 的共同 `need_ids` 表达。
 
     **不能混同的事**
 
@@ -271,6 +263,36 @@ class EvidenceRequirementPlan(StrictModel):
     unresolved_reason: str | None = None
     unimplemented: bool = False
 
+    @property
+    def unmet_needs(self) -> tuple[EvidenceNeed, ...]:
+        """Expose unsatisfied declared conditions, including deferred proof directions."""
+        needs = {
+            need.need_id: need
+            for need in (
+                *self.positive_proof_needs,
+                *self.negative_proof_needs,
+                *self.missing_needs,
+            )
+        }
+        return tuple(need for key, need in needs.items() if not self.satisfied_needs.get(key))
+
+    def ready_for_acquisition(self) -> "EvidenceRequirementPlan":
+        """Keep query targets whose nominated gaps have satisfied prerequisites."""
+        missing = [
+            need for need in self.missing_needs if not self.satisfied_needs.get(need.need_id)
+        ]
+        ready_ids = {
+            need.need_id
+            for need in missing
+            if all(self.satisfied_needs.get(dependency) for dependency in need.depends_on)
+        }
+        options = []
+        for option in self.query_options:
+            need_ids = [need_id for need_id in option.need_ids if need_id in ready_ids]
+            if need_ids:
+                options.append(option.model_copy(update={"need_ids": need_ids}))
+        return self.model_copy(update={"missing_needs": missing, "query_options": options})
+
 
 @dataclass(frozen=True, slots=True)
 class RequirementResolution:
@@ -378,7 +400,7 @@ class RequirementRuleRegistry:
         """
         for rule in self._rules.values():
             if rule.supports(request.claim, request.subject, request.args):
-                return rule.resolve(request)
+                return rule.resolve(request).ready_for_acquisition()
         raise ContractViolation(
             f"no evidence requirement contract for {request.claim.predicate.value}"
         )
@@ -387,7 +409,7 @@ class RequirementRuleRegistry:
 class BgpRouteRequirementRule:
     r"""`EXISTS(BGP_ROUTE)` 的 BGP Loc-RIB 证据需求规则。"""
 
-    rule_id = "bgp-route.exists.v1"
+    rule_id: ClassVar[str] = "bgp-route.exists.v1"
 
     def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
         r"""仅匹配 `EXISTS` + `BgpRouteIdentity` + `ExistsArgs`。"""
@@ -453,7 +475,7 @@ class BgpRouteRequirementRule:
         **当前实现边界**
 
         - 只支持精确前缀，不支持分页、多前缀或前缀范围查询；
-        - 只支持 `_ROUTE_SELECTION_CONTRACTS` 中已定义证明条件的 selection；
+        - 只支持 `ROUTE_SELECTION_CONTRACTS` 中已定义证明条件的 selection；
         - 不判定正反证据之间的冲突，联合一致性留给 Checker。
 
         Args:
@@ -483,7 +505,7 @@ class BgpRouteRequirementRule:
         )
         # Γ 只对 selected 定义了证据语义；即使某个能力支持 any，也不能因此
         # 把按 selected 语义采集的证据复用于 any。
-        if args.selection not in _ROUTE_SELECTION_CONTRACTS:
+        if args.selection not in ROUTE_SELECTION_CONTRACTS:
             return EvidenceRequirementPlan(
                 positive_proof_needs=[witness],
                 negative_proof_needs=[absence],
@@ -491,35 +513,26 @@ class BgpRouteRequirementRule:
                 unresolved_reason=f"No route evidence contract covers selection={args.selection}.",
             )
 
-        capability = self._route_capability(capabilities)
-        if parser_version is None and capability is not None:
-            parser_version = capability.parser_version
+        route_capabilities = [
+            capability
+            for operation in sorted(capabilities.operations)
+            if isinstance(capability := capabilities.get(operation), BgpRouteCapability)
+            and capability.selection == args.selection
+        ]
+        parsers = (
+            {parser_version}
+            if parser_version is not None
+            else {capability.parser_version for capability in route_capabilities}
+        )
 
         satisfied: dict[str, list[str]] = {}
-        prefix = str(subject.prefix)
-        domain = subject.domain
         for record in evidence:
-            if (
-                # 只接受运行状态观测；显式配置不能证明 Loc-RIB 中实际存在。
-                record.origin is not EvidenceOrigin.OBSERVED_STATE
-                or record.coverage.domain != domain
-                or record.fact.get("prefix") != prefix
-                or assess_applicability(
-                    record,
-                    evaluation,
-                    case_id=case_id,
-                    subject_key=domain,
-                    parser_version=parser_version,
-                )
-                is not EvidenceApplicability.APPLICABLE
-            ):
-                continue
-            present = record.fact.get("present")
-            # 严格区分 JSON 布尔值：1/0 或字符串 "true"/"false" 不是有效事实。
-            if present is True:
-                satisfied.setdefault(witness.need_id, []).append(record.evidence_id)
-            elif present is False and can_prove_absence(record.coverage, domain):
-                satisfied.setdefault(absence.need_id, []).append(record.evidence_id)
+            support = route_support(
+                record, subject, args, evaluation, case_id=case_id, parser_versions=parsers or None
+            )
+            if support is not None:
+                need = witness if support else absence
+                satisfied.setdefault(need.need_id, []).append(record.evidence_id)
 
         # 已有一个证明方向可用就先返回，不因另一方向缺失而阻塞 Finding 生成。
         # 另一方向仍保留在 positive/negative_proof_needs 中，供 Checker 判断。
@@ -549,8 +562,8 @@ class BgpRouteRequirementRule:
                 unresolved_reason=binding.reason,
             )
 
-        query_options, reason = self._route_query(
-            subject, evaluation, parser_version, capability, witness, absence
+        query_options, reason = self._route_queries(
+            subject, evaluation, case_id, parsers, route_capabilities, witness, absence
         )
         return EvidenceRequirementPlan(
             positive_proof_needs=[witness],
@@ -561,88 +574,66 @@ class BgpRouteRequirementRule:
         )
 
     @staticmethod
-    def _route_capability(capabilities: CapabilityRegistry) -> BgpRouteCapability | None:
-        r"""获取并类型检查 BGP 路由能力。
-
-        未注册 `READ_BGP_ROUTE`，或注册对象不是 `BgpRouteCapability` 时返回
-        `None`。此时仍可能复用已有证据，但无法生成新的路由查询候选。
-
-        Args:
-            capabilities: 当前已注册只读能力。
-
-        Returns:
-            已注册的 BGP 路由能力；不可用时返回 `None`。
-        """
-        try:
-            capability = capabilities.get(READ_BGP_ROUTE)
-        except UnsupportedCapability:
-            return None
-        return capability if isinstance(capability, BgpRouteCapability) else None
-
-    @staticmethod
-    def _route_query(
+    def _route_queries(
         subject: BgpRouteIdentity,
         evaluation: EvaluationContext,
-        parser_version: str | None,
-        capability: BgpRouteCapability | None,
+        case_id: str,
+        parsers: set[str],
+        capabilities: Sequence[BgpRouteCapability],
         witness: EvidenceNeed,
         absence: EvidenceNeed,
     ) -> tuple[list[EvidenceQueryOption], str | None]:
-        r"""为路由存在性检查构造受支持的只读查询候选。
-
-        **约束**
-
-        1. **固定目标时间不提供 live 查询**：如果 $\chi$ 指定了历史时间点，
-           当前 live 能力无法保证读到的就是该瞬间的状态，因此不生成候选。
-        2. **能力必须存在**：没有 `READ_BGP_ROUTE` 时只能依赖已有证据。
-        3. **版本必须对齐**：能力声明的解析器版本与目标 `parser_version`
-           一致，语义模型版本与 `evaluation.checker_model_version` 一致。
-        4. **负向证明能力决定查询能服务哪些需求**：只有
-           `negative_proof = CLOSED_WORLD` 的能力，才能把 absence 需求放入
-           同一精确前缀查询；`OPEN_WORLD` 或 `UNKNOWN` 只能服务正向见证。
-        5. **一条查询可同时服务两个方向**：精确前缀查询的结果若命中，则是
-           witness；若为空且覆盖完整且闭域，则是 absence。
-
-        Args:
-            subject: 已校验的 BGP 路由对象身份。
-            evaluation: 本次验证上下文 $\chi$。
-            parser_version: 目标解析器版本。
-            capability: 已注册的 BGP 路由能力，可能为 `None`。
-            witness: 正向见证需求。
-            absence: 反向缺失证明需求。
-
-        Returns:
-            二元组 `(query_options, reason)`：查询候选列表，以及无法生成
-            候选或某方向不可满足时的说明。
-        """
+        """Offer each compatible exact-prefix read as a separate path."""
         if evaluation.target_time is not None:
             return [], "The live route capability cannot read a fixed target timestamp."
-        if capability is None:
+        if not capabilities:
             return [], "No supported capability can read the exact selected route."
-        if (
-            capability.parser_version != parser_version
-            or capability.semantic_model_version != evaluation.checker_model_version
-        ):
-            return [], "The route capability does not match the target parser or semantic model."
 
-        need_ids = [witness.need_id]
-        if capability.negative_proof is NegativeProofStatus.CLOSED_WORLD:
-            need_ids.append(absence.need_id)
-            reason = None
-        else:
-            # 查询仍可支持正向见证，但不能据此建立“不存在”的反向依据。
-            reason = (
-                "The read capability cannot establish absence: "
-                f"negative_proof={capability.negative_proof.value}."
+        scope = ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi, table=subject.table)
+        args = {"prefix": str(subject.prefix)}
+        options: list[EvidenceQueryOption] = []
+        proof_statuses: set[NegativeProofStatus] = set()
+        for capability in capabilities:
+            if (
+                capability.parser_version not in parsers
+                or capability.semantic_model_version != evaluation.checker_model_version
+            ):
+                continue
+            try:
+                capability.validate_request(
+                    ReadRequest(
+                        request_id="requirement-preview",
+                        case_id=case_id,
+                        operation=capability.operation,
+                        device=subject.device,
+                        scope=scope,
+                        args=args,
+                    )
+                )
+            except (ContractViolation, UnsupportedCapability):
+                continue
+            proof_statuses.add(capability.negative_proof)
+            need_ids = [witness.need_id]
+            if capability.negative_proof is NegativeProofStatus.CLOSED_WORLD:
+                need_ids.append(absence.need_id)
+            options.append(
+                EvidenceQueryOption(
+                    operation=capability.operation,
+                    device=subject.device,
+                    scope=scope,
+                    args=args,
+                    need_ids=need_ids,
+                )
             )
-        option = EvidenceQueryOption(
-            operation=capability.operation,
-            device=subject.device,
-            scope=ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi, table=subject.table),
-            args={"prefix": str(subject.prefix)},
-            need_ids=need_ids,
-        )
-        return [option], reason
+        if not options:
+            return [], "No route capability accepts the target scope, parser and semantic model."
+        if NegativeProofStatus.CLOSED_WORLD not in proof_statuses:
+            statuses = ", ".join(sorted(status.value for status in proof_statuses))
+            return (
+                options,
+                f"The available reads cannot establish absence: negative_proof={statuses}.",
+            )
+        return options, None
 
 
 class BgpPeerRequirementRule:
@@ -658,7 +649,7 @@ class BgpPeerRequirementRule:
     也不得把已有任意证据误认为满足该需求。
     """
 
-    rule_id = "bgp-peer.equals.v1"
+    rule_id: ClassVar[str] = "bgp-peer.equals.v1"
 
     def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
         r"""仅匹配 `EQUALS` + `BgpPeerIdentity` + `EqualsArgs`。"""
@@ -778,7 +769,7 @@ class EvidenceRequirementResolver:
             evidence: 当前可复用的证据记录集合；通常是 Ledger 按 Case 与主体
                 筛选后的结果。省略时表示尚未持有任何证据。
             parser_version: 可选的目标解析器版本约束。省略时，若存在对应
-                路由能力，则采用该能力声明的解析器版本；若既无能力又未显式
+                路由能力，则接受这些能力声明的解析器版本；若既无能力又未显式
                 指定，则已有路由证据不会因解析器版本被过滤，调用方应显式
                 传入目标版本以避免过度复用。
 
