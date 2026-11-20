@@ -165,6 +165,25 @@ class BgpPeerIdentity(ObjectIdentity):
     peer: Annotated[IPvAnyAddress, BeforeValidator(_require_ip)]
 
 
+class RoutingPolicyIdentity(ObjectIdentity):
+    """A whole routing policy in one explicit evaluation scope.
+
+    A policy identity is NOT the identity of any one route-map entry.
+    """
+
+    vrf: IdentityName
+    afi_safi: BgpFamily
+    stage: IdentityName
+    policy_name: IdentityName
+
+    @property
+    def domain(self) -> str:
+        return json.dumps(
+            ["ROUTING_POLICY", self.device, self.vrf, self.afi_safi, self.stage, self.policy_name],
+            separators=(",", ":"),
+        )
+
+
 class RouteMapEntryIdentity(ObjectIdentity):
     r"""路由策略节点（Route-Map / Policy-Statement 条目）的确定性唯一身份。
 
@@ -229,6 +248,7 @@ _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.BGP_ROUTE: BgpRouteIdentity,
     ObjectType.BGP_PEER: BgpPeerIdentity,
     ObjectType.ROUTE_MAP_ENTRY: RouteMapEntryIdentity,
+    ObjectType.ROUTING_POLICY: RoutingPolicyIdentity,
     ObjectType.VRRP_INSTANCE: VrrpInstanceIdentity,
 }
 _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")

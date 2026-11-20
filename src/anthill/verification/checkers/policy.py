@@ -1,12 +1,11 @@
 """Bounded FRR IPv4 BGP import route-map evaluation over normalized evidence."""
 
 import json
-from collections.abc import Set
 from dataclasses import dataclass
 from ipaddress import IPv4Network
 from typing import Literal
 
-from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
@@ -17,9 +16,32 @@ from anthill.evidence.coverage import can_prove_absence
 from anthill.verification.args import PolicyEvaluatesToArgs
 from anthill.verification.checkers.core import EvidenceBundle
 from anthill.verification.objects import IdentityName
+from anthill.verification.semantics import SemanticModelDescriptor, SemanticsProfile
 from anthill.verification.truth import assertion_truth
 
 POLICY_MODEL_VERSION = "frr-route-map-prefix-v1"
+
+# The code-side evaluator contract cannot be expanded by editing YAML.
+# A new IR feature requires an implementation + conformance tests first.
+FRR_PREFIX_MODEL = SemanticModelDescriptor(
+    model_version=POLICY_MODEL_VERSION,
+    evaluator_id="frr.route-map-prefix-exact.v1",
+    ir_schema="route-map-prefix-exact.v1",
+    supported_features=frozenset({
+        "route_map.ordered_entries",
+        "route_map.permit_deny",
+        "route_map.match_none",
+        "route_map.match_prefix_list_exact",
+        "prefix_list.ordered_entries",
+        "prefix_list.permit_deny",
+        "route_map.implicit_deny",
+        "route_map.closed_references",
+    }),
+    default_action="DENY",
+    predicates=frozenset({"POLICY_EVALUATES_TO"}),
+    afi_safi=frozenset({"ipv4"}),
+    stages=frozenset({"bgp_import"}),
+)
 _PREFIX = TypeAdapter(RoutePrefix)
 
 type PolicyAction = Literal["PERMIT", "DENY"]
@@ -32,7 +54,7 @@ class PolicyScope(StrictModel):
     stage: IdentityName
 
     def subject_key(self, policy_name: str) -> str:
-        parts = ["ROUTE_MAP", self.device, self.vrf, self.afi_safi, self.stage, policy_name]
+        parts = ["ROUTING_POLICY", self.device, self.vrf, self.afi_safi, self.stage, policy_name]
         return json.dumps(parts, separators=(",", ":"))
 
 
@@ -43,7 +65,8 @@ class PrefixListEntry(StrictModel):
 
 
 class PrefixListMatch(StrictModel):
-    kind: Literal["match ip address prefix-list"]
+    # Normalized semantic IR token, not a vendor CLI command.
+    kind: Literal["PREFIX_LIST_REF"]
     name: IdentityName
 
 
@@ -63,9 +86,20 @@ class PolicySnapshot(StrictModel):
 
     platform: IdentityName
     platform_version: IdentityName
+    # Trusted normalizer must attest complete traversal of the active policy
+    # and all transitive references; YAML cannot certify this by itself.
+    normalization_complete: StrictBool
+    # Hash of the full active configuration artifact; the trusted ingestion
+    # path must verify it against the Observation stored in the Ledger.
+    source_config_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    normalizer_id: IdentityName
+    normalizer_version: IdentityName
+    profile_id: IdentityName
+    profile_digest: str
     entries: list[RouteMapEntry] = Field(min_length=1)
     prefix_lists: dict[IdentityName, list[PrefixListEntry]]
-    unsupported_features: list[str] = Field(default_factory=list)
+    # Required; an absent field is NOT evidence that all semantics were known.
+    unsupported_features: list[str]
 
     @model_validator(mode="after")
     def validate_sequences(self) -> "PolicySnapshot":
@@ -95,28 +129,35 @@ def check_policy_evaluates_to(
     evidence: EvidenceBundle,
     evaluation: EvaluationContext,
     *,
-    parser_versions: Set[str],
-    approved_frr_versions: Set[str],
+    profile: SemanticsProfile,
     polarity: AssertionPolarity = AssertionPolarity.POSITIVE,
 ) -> PolicyCheckResult:
     """Evaluate a policy for a supplied prefix. Peer binding and receipt are separate claims."""
     prefix = _PREFIX.validate_python(args.input_prefix)
     if (
-        scope.afi_safi != "ipv4"
-        or scope.stage != "bgp_import"
+        not FRR_PREFIX_MODEL.accepts(profile)
+        or scope.afi_safi not in profile.scope.afi_safi
+        or scope.stage not in profile.scope.stages
         or not isinstance(prefix, IPv4Network)
-        or evaluation.checker_model_version != POLICY_MODEL_VERSION
+        or evaluation.checker_model_version != profile.implementation.model_version
     ):
         return _unknown(
             "UNSUPPORTED_SEMANTICS", "Only the bounded IPv4 FRR BGP import model is supported."
         )
+
+    # A Profile is selected and pinned by Runtime before Checker execution.
+    if (
+        evaluation.semantics_profile_id != profile.profile_id
+        or evaluation.semantics_profile_digest != profile.digest
+    ):
+        return _unknown("PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile.")
 
     domain = scope.subject_key(args.policy_name)
     candidates = [
         record
         for record in evidence.records
         if record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-        and record.parser_version in parser_versions
+        and record.parser_version in profile.parser.parser_versions
         and can_prove_absence(record.coverage, domain)
         and assess_applicability(record, evaluation, case_id=evidence.case_id, subject_key=domain)
         is EvidenceApplicability.APPLICABLE
@@ -136,11 +177,20 @@ def check_policy_evaluates_to(
         return _unknown(
             "UNSUPPORTED_SEMANTICS", f"Unsupported or invalid policy fields: {locations}"
         )
-    if snapshot.platform != "frr" or snapshot.platform_version not in approved_frr_versions:
+    if snapshot.platform != profile.platform or snapshot.platform_version not in profile.platform_versions:
         return _unknown(
             "UNSUPPORTED_SEMANTICS",
             f"Unsupported platform version: {snapshot.platform} {snapshot.platform_version}.",
         )
+    if (
+        snapshot.profile_id != profile.profile_id
+        or snapshot.profile_digest != profile.digest
+        or snapshot.normalizer_id != profile.parser.normalizer_id
+        or snapshot.normalizer_version not in profile.parser.normalizer_versions
+    ):
+        return _unknown("PROFILE_PROVENANCE_MISMATCH", "Snapshot producer/profile provenance is not approved.")
+    if not snapshot.normalization_complete:
+        return _unknown("INCOMPLETE_POLICY_SNAPSHOT", "Policy closure was not confirmed by the normalizer.")
     if snapshot.unsupported_features:
         return _unknown(
             "UNSUPPORTED_SEMANTICS",

@@ -8,7 +8,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import ObjectType, PredicateName
 from anthill.contracts.errors import ContractViolation, InvalidClaim
-from anthill.verification.args import EqualsArgs, ExistsArgs
+from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs
 from anthill.verification.objects import ObjectSchemaRegistry
 
 
@@ -81,6 +81,14 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_types=frozenset({ObjectType.BGP_PEER}),
             args_model=EqualsArgs,
             checker_id="core.equals.v1",
+        )
+    )
+    registry.register(
+        PredicateSpec(
+            name=PredicateName.POLICY_EVALUATES_TO,
+            subject_types=frozenset({ObjectType.ROUTING_POLICY}),
+            args_model=PolicyEvaluatesToArgs,
+            checker_id="frr.route-map-prefix-exact.v1",
         )
     )
     return registry

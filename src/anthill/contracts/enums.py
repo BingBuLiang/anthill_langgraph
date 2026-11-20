@@ -439,6 +439,9 @@ class ObjectType(str, Enum):
     ROUTE_MAP_ENTRY = "ROUTE_MAP_ENTRY"
     """路由策略节点（Route-Map / Routing Policy 规则项）对象。"""
 
+    ROUTING_POLICY = "ROUTING_POLICY"
+    """路由策略整体对象；区别于其中的单个 ROUTE_MAP_ENTRY。"""
+
     VRRP_INSTANCE = "VRRP_INSTANCE"
     """VRRP 实例对象（身份键由接口和 VRID 确定，不同于 BGP_ROUTE）。"""
 
