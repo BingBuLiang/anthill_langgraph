@@ -1,48 +1,94 @@
+from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
+from uuid import uuid4
 
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.contracts.case import CaseRecord
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.network.capabilities import CapabilityRegistry
 
 
 @runtime_checkable
 class ReadGateway(Protocol):
-    r"""只读网络数据采集网关端口（L2 Evidence Gateway）。
+    """只读网络数据采集网关端口（L2 Evidence Gateway）。
 
-    **形式化定义**
-
-    设：
-
-    - $\mathcal Q$ 为合法的 `ReadRequest` 空间；
-    - $\mathcal O$ 为合法的 `ObservationRecord` 空间；
-    - $\operatorname{read}: \mathcal Q \to \mathcal O$ 为异步只读采集映射。
-
-    网关负责执行授权的网络只读查询，记录原始观测并返回结构化的 `ObservationRecord`。
-
-    **不变量与关键语义**
-
-    1. **只读保证（Read-Only Safety）**：
-       网关只执行无副作用的只读采集操作（如 CLI show、RESTCONF GET、gNMI Get/Subscribe 等），
-       绝对不得执行配置修改或状态写入。
-
-    2. **物理异常与语义事实解耦（INV-04）**：
-       网关执行超时（`TIMED_OUT`）、未授权（`PERMISSION_DENIED`）或网络不可达（`FAILED`）
-       属于工具执行层状态，绝不能被上层诊断逻辑解释为“没有路由”或“对象不存在”。
-
-    3. **可追溯性与完整原始记录**：
-       返回的 `ObservationRecord` 必须包含完整原始回显，供后续提取 `EvidenceRef` 与 `EvidenceSpan`。
+    网关只执行无副作用的网络采集操作，保留原始回显以供解释与追溯。
+    超时、未授权及命令失败通过 ObservationStatus 表达。
     """
 
+    async def read(self, request: ReadRequest) -> ObservationRecord: ...
+
+
+class GatekeepingReadGateway:
+    """Authorize and validate a case-scoped read before invoking the adapter."""
+
+    def __init__(
+        self,
+        adapter: ReadGateway,
+        *,
+        case: CaseRecord,
+        capabilities: CapabilityRegistry,
+        observations: InMemoryObservationStore,
+        permissions: ReadPermissionPolicy | None = None,
+    ) -> None:
+        self._adapter = adapter
+        self._case = case.model_copy(deep=True)
+        self._capabilities = capabilities
+        self._observations = observations
+        self._permissions = permissions or ReadPermissionPolicy(set(capabilities.operations))
+
     async def read(self, request: ReadRequest) -> ObservationRecord:
-        """异步执行一次只读网络查询。
+        request = request.model_copy(deep=True)
+        try:
+            if request.case_id != self._case.case_id:
+                raise PermissionDenied("request belongs to a different case")
+            self._permissions.check(self._case.task, request)
+            self._capabilities.get(request.operation).validate_request(request)
+        except PermissionDenied:
+            record = self._failure(
+                request, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED"
+            )
+        except UnsupportedCapability:
+            record = self._failure(request, ObservationStatus.UNSUPPORTED, "UNSUPPORTED_OPERATION")
+        except ContractViolation:
+            record = self._failure(request, ObservationStatus.FAILED, "INVALID_REQUEST")
+        else:
+            record = await self._read_adapter(request)
 
-        Args:
-            request: 查询请求描述，包含设备、操作、作用域及参数。
+        self._observations.append_once(record)
+        return record
 
-        Returns:
-            采集输出记录 `ObservationRecord`，包含原始 payload 及执行状态。
+    async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
+        try:
+            record = await self._adapter.read(request.model_copy(deep=True))
+        except TimeoutError:
+            return self._failure(request, ObservationStatus.TIMED_OUT, "TIMEOUT")
+        except PermissionDenied:
+            return self._failure(request, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED")
+        except UnsupportedCapability:
+            return self._failure(request, ObservationStatus.UNSUPPORTED, "UNSUPPORTED_OPERATION")
+        except Exception:
+            return self._failure(request, ObservationStatus.FAILED, "ADAPTER_ERROR")
 
-        Raises:
-            PermissionDenied: 当请求涉及未授权设备时（由权限门禁抛出）。
-            BudgetExceeded: 当网络读取次数超出预算限额时。
-        """
-        ...
+        if not isinstance(record, ObservationRecord) or not record.matches_request(request):
+            return self._failure(request, ObservationStatus.FAILED, "RESPONSE_REQUEST_MISMATCH")
+        return record.model_copy(deep=True, update={"request": request})
+
+    @staticmethod
+    def _failure(
+        request: ReadRequest, status: ObservationStatus, error_code: str
+    ) -> ObservationRecord:
+        return ObservationRecord(
+            observation_id=f"obs:{uuid4()}",
+            request_id=request.request_id,
+            case_id=request.case_id,
+            device=request.device,
+            operation=request.operation,
+            status=status,
+            collected_at=datetime.now(UTC),
+            error_code=error_code,
+            request=request,
+        )

@@ -1,7 +1,7 @@
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness, NegativeProofStatus
+from anthill.contracts.enums import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
 
 
 class VersionAnchor(StrictModel):
@@ -481,3 +481,16 @@ class EvidenceRef(StrictModel):
     observation_id: str = Field(min_length=1)
     coverage: Coverage
     version: VersionAnchor
+
+
+class EvidenceRecord(StrictModel):
+    evidence_id: str = Field(min_length=1)
+    observation_id: str = Field(min_length=1)
+    case_id: str = Field(min_length=1)
+    subject_key: str = Field(min_length=1)
+    fact: dict = Field(default_factory=dict)
+    coverage: Coverage
+    version: VersionAnchor
+    origin: EvidenceOrigin
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str | None = Field(default=None, min_length=1)

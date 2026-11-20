@@ -4,7 +4,6 @@ This module implements coverage-based reasoning rules, determining whether an
 observation's coverage is sufficient to prove negative claims (absence of entities).
 """
 
-from anthill.contracts.enums import CoverageCompleteness, NegativeProofStatus
 from anthill.contracts.evidence import Coverage
 
 
@@ -54,8 +53,4 @@ def can_prove_absence(coverage: Coverage, requested_domain: str) -> bool:
         如果满足闭域完全覆盖条件返回 `True`；
         否则返回 `False`（此时未观察到对象只能得出 `TruthValue.UNKNOWN`）。
     """
-    return (
-        coverage.domain == requested_domain
-        and coverage.completeness is CoverageCompleteness.COMPLETE
-        and coverage.negative_proof is NegativeProofStatus.CLOSED_WORLD
-    )
+    return coverage.can_prove_absence(requested_domain)

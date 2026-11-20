@@ -1,0 +1,333 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.enums import (
+    CoverageCompleteness,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
+)
+from anthill.contracts.errors import ContractViolation, ObservationProcessingError
+from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.applicability import (
+    EvidenceApplicability,
+    assess_applicability,
+    assess_joint_applicability,
+)
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
+from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.gateway import GatekeepingReadGateway
+
+TIME = datetime(2026, 1, 20, tzinfo=UTC)
+
+
+def route_request(**updates) -> ReadRequest:
+    return ReadRequest(
+        **(
+            {
+                "request_id": "route-1",
+                "case_id": "case-1",
+                "operation": READ_BGP_ROUTE,
+                "device": "CE",
+                "scope": ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib"),
+                "args": {"prefix": "192.0.2.0/24"},
+            }
+            | updates
+        )
+    )
+
+
+def route_payload(
+    *, present: bool = False, completeness: CoverageCompleteness = CoverageCompleteness.COMPLETE
+) -> dict:
+    return {
+        "scope": {
+            "device": "CE",
+            "vrf": "default",
+            "afi_safi": "ipv4",
+            "table": "loc_rib",
+            "prefix": "192.0.2.0/24",
+        },
+        "routes": [{"prefix": "192.0.2.0/24"}] if present else [],
+        "completeness": completeness,
+        "config_epoch": "C1",
+        "state_epoch": "S1",
+    }
+
+
+def pipeline(
+    fixture: FakeResponse, negative_proof: NegativeProofStatus = NegativeProofStatus.CLOSED_WORLD
+) -> tuple[
+    GatekeepingReadGateway, FakeReadGateway, InMemoryObservationStore, ObservationInterpreter
+]:
+    adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): fixture})
+    capabilities = CapabilityRegistry(
+        [
+            BgpRouteCapability(
+                parser_version="fake-1",
+                semantic_model_version="bgp-1",
+                negative_proof=negative_proof,
+            )
+        ]
+    )
+    case = CaseRecord(
+        case_id="case-1", task=TaskContract(question="Where is the route?", readable_devices={"CE"})
+    )
+    observations = InMemoryObservationStore()
+    gateway = GatekeepingReadGateway(
+        adapter, case=case, capabilities=capabilities, observations=observations
+    )
+    return gateway, adapter, observations, ObservationInterpreter(capabilities)
+
+
+@pytest.mark.parametrize(
+    ("payload", "negative_proof", "expected"),
+    [
+        ({}, NegativeProofStatus.CLOSED_WORLD, None),
+        (
+            route_payload(completeness=CoverageCompleteness.PARTIAL),
+            NegativeProofStatus.CLOSED_WORLD,
+            None,
+        ),
+        (route_payload(), NegativeProofStatus.UNKNOWN, None),
+        (route_payload(), NegativeProofStatus.OPEN_WORLD, None),
+        (route_payload(), NegativeProofStatus.CLOSED_WORLD, False),
+        (
+            route_payload(present=True, completeness=CoverageCompleteness.PARTIAL),
+            NegativeProofStatus.UNKNOWN,
+            True,
+        ),
+    ],
+)
+async def test_success_coverage_controls_absence(payload, negative_proof, expected) -> None:
+    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=payload), negative_proof)
+    request = route_request()
+    observation = await gateway.read(request)
+
+    assert observations.get(observation.observation_id) == observation
+    assert observation.status is ObservationStatus.SUCCEEDED
+    result = interpreter.interpret_result(request, observation)
+    if expected is None:
+        assert result.records == ()
+        assert result.status is EvidenceReadStatus.INCOMPLETE
+    else:
+        (record,) = result.records
+        assert result.coverage == record.coverage
+        assert result.status is (
+            EvidenceReadStatus.ACQUIRED if expected is False else EvidenceReadStatus.INCOMPLETE
+        )
+        assert record.fact == {"prefix": "192.0.2.0/24", "present": expected}
+
+
+@pytest.mark.parametrize(
+    ("dimension", "value"),
+    [("vrf", "other"), ("afi_safi", "ipv6"), ("table", "adj_rib_in"), ("prefix", "192.0.2.0/25")],
+)
+async def test_response_outside_requested_scope_is_rejected(dimension, value) -> None:
+    payload = route_payload()
+    payload["scope"][dimension] = value
+    if dimension == "afi_safi":
+        payload["scope"]["prefix"] = "2001:db8::/32"
+    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=payload))
+    request = route_request()
+    observation = await gateway.read(request)
+
+    with pytest.raises(ObservationProcessingError, match="route response|exact route scope"):
+        interpreter.interpret(request, observation)
+    assert observations.get(observation.observation_id) == observation
+
+
+@pytest.mark.parametrize("status", [ObservationStatus.SUCCEEDED, ObservationStatus.FAILED])
+async def test_error_output_is_archived_without_route_evidence(status) -> None:
+    payload = {"raw": "Error"}
+    gateway, _, observations, interpreter = pipeline(FakeResponse(status=status, payload=payload))
+    request = route_request()
+    observation = await gateway.read(request)
+
+    if status is ObservationStatus.SUCCEEDED:
+        with pytest.raises(ObservationProcessingError) as exc_info:
+            interpreter.interpret(request, observation)
+        assert exc_info.value.observation_id == observation.observation_id
+    else:
+        assert interpreter.interpret(request, observation) == ()
+    assert observations.get(observation.observation_id) == observation
+    assert observation.payload == payload
+
+
+@pytest.mark.parametrize(
+    ("updates", "status", "code"),
+    [
+        ({"case_id": "other"}, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED"),
+        ({"device": "PE"}, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED"),
+        ({"operation": "UNKNOWN"}, ObservationStatus.UNSUPPORTED, "UNSUPPORTED_OPERATION"),
+        ({"args": {}}, ObservationStatus.FAILED, "INVALID_REQUEST"),
+        ({"args": {"prefix": False}}, ObservationStatus.FAILED, "INVALID_REQUEST"),
+        ({"args": {"prefix": "2001:db8::/32"}}, ObservationStatus.FAILED, "INVALID_REQUEST"),
+    ],
+)
+async def test_gatekeeping_blocks_and_records_invalid_reads(updates, status, code) -> None:
+    gateway, adapter, observations, interpreter = pipeline(FakeResponse(payload=route_payload()))
+    request = route_request(**updates)
+    observation = await gateway.read(request)
+
+    assert adapter.calls == []
+    assert observation.status is status
+    assert observation.error_code == code
+    assert observations.get(observation.observation_id) == observation
+    assert interpreter.interpret(request, observation) == ()
+
+
+async def test_gateway_archives_adapter_timeout(monkeypatch) -> None:
+    gateway, adapter, observations, interpreter = pipeline(FakeResponse())
+
+    async def timeout(request: ReadRequest) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(adapter, "read", timeout)
+    request = route_request()
+    observation = await gateway.read(request)
+
+    assert observation.status is ObservationStatus.TIMED_OUT
+    assert observations.get(observation.observation_id) == observation
+    assert interpreter.interpret(request, observation) == ()
+
+
+async def test_ledger_snapshots_records_and_preserves_lineage_and_validity_events() -> None:
+    gateway, _, observations, interpreter = pipeline(FakeResponse(payload=route_payload()))
+    request = route_request()
+    observation = await gateway.read(request)
+    (record,) = interpreter.interpret(request, observation)
+    second_span = record.model_copy(update={"evidence_id": "another-span"}, deep=True)
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(record)
+    ledger.append_once(record.model_copy(deep=True))
+    ledger.append_once(second_span)
+
+    assert source_observation_ids(ledger.find(record.case_id, record.subject_key)) == {
+        observation.observation_id
+    }
+    observation.payload["scope"]["vrf"] = "changed"
+    archived = observations.get(observation.observation_id)
+    assert archived is not None
+    assert archived.payload["scope"]["vrf"] == "default"
+
+    stored = ledger.get(record.evidence_id)
+    assert stored is not None
+    stored.fact["present"] = True
+    assert ledger.get(record.evidence_id) == record
+    record.fact["present"] = True
+    with pytest.raises(ContractViolation, match="conflicting evidence ID"):
+        ledger.append_once(record)
+
+    event = ledger.mark_invalid(record.evidence_id, "epoch changed")
+    assert ledger.invalidations(record.evidence_id) == (event,)
+    assert ledger.get(record.evidence_id) is not None
+    assert ledger.find(record.case_id, record.subject_key) == (second_span,)
+    assert len(ledger.find(record.case_id, record.subject_key, include_invalid=True)) == 2
+
+
+async def test_epoch_scope_and_time_control_evidence_reuse() -> None:
+    gateway, _, _, interpreter = pipeline(
+        FakeResponse(payload=route_payload(present=True), collected_at=TIME)
+    )
+    request = route_request()
+    (record,) = interpreter.interpret(request, await gateway.read(request))
+    context = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1")
+    target = {"case_id": record.case_id, "subject_key": record.subject_key}
+
+    assert assess_applicability(record, context, **target) is EvidenceApplicability.APPLICABLE
+    for field, wrong_version in (
+        ("config_epoch", "C2"),
+        ("state_epoch", "S2"),
+        ("checker_model_version", "bgp-2"),
+    ):
+        other = context.model_copy(update={field: wrong_version})
+        assert assess_applicability(record, other, **target) is EvidenceApplicability.NOT_APPLICABLE
+
+    for field in ("config_epoch", "state_epoch"):
+        unknown = context.model_copy(update={field: None})
+        assert assess_applicability(record, unknown, **target) is EvidenceApplicability.UNKNOWN
+        unknown_record = record.model_copy(
+            update={"version": record.version.model_copy(update={field: None})}
+        )
+        assert (
+            assess_applicability(unknown_record, context, **target) is EvidenceApplicability.UNKNOWN
+        )
+
+    assert (
+        assess_applicability(record, context, case_id=record.case_id, subject_key="other-vrf")
+        is EvidenceApplicability.NOT_APPLICABLE
+    )
+
+    later_version = record.version.model_copy(update={"state_epoch": "S2"})
+    later = record.model_copy(update={"version": later_version, "fact": {"present": False}})
+    assert assess_joint_applicability(record, later) is EvidenceApplicability.NOT_APPLICABLE
+
+    another_time = record.version.model_copy(update={"observed_at": TIME + timedelta(seconds=1)})
+    later = record.model_copy(update={"version": another_time})
+    assert assess_joint_applicability(record, later) is EvidenceApplicability.NOT_APPLICABLE
+    assert assess_joint_applicability(record, record) is EvidenceApplicability.APPLICABLE
+
+
+async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() -> None:
+    capabilities = CapabilityRegistry(
+        [
+            BgpRouteCapability(
+                parser_version="fake-1",
+                semantic_model_version="bgp-1",
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            )
+        ]
+    )
+    target = route_request()
+    retry = route_request(request_id="route-2")
+    later_payload = route_payload() | {"state_epoch": "S2"}
+    adapter = FakeReadGateway(
+        {
+            ("CE", READ_BGP_ROUTE): FakeResponse(
+                payload=route_payload(present=True), collected_at=TIME
+            )
+        },
+        request_responses={
+            (READ_BGP_ROUTE, retry.request_id): FakeResponse(
+                payload=later_payload, collected_at=TIME + timedelta(seconds=1)
+            )
+        },
+    )
+    observations = InMemoryObservationStore()
+    case = CaseRecord(
+        case_id=target.case_id,
+        task=TaskContract(question="Where is the route?", readable_devices={"CE"}),
+    )
+    gateway = GatekeepingReadGateway(
+        adapter, case=case, capabilities=capabilities, observations=observations
+    )
+    interpreter = ObservationInterpreter(capabilities)
+
+    initial_observation = await gateway.read(target)
+    later_observation = await gateway.read(retry)
+    repeat_observation = await gateway.read(retry)
+    assert (
+        len(
+            {
+                initial_observation.observation_id,
+                later_observation.observation_id,
+                repeat_observation.observation_id,
+            }
+        )
+        == 3
+    )
+    for observation in (initial_observation, later_observation, repeat_observation):
+        assert observations.get(observation.observation_id) == observation
+
+    (initial,) = interpreter.interpret(target, initial_observation)
+    (later,) = interpreter.interpret(retry, later_observation)
+    assert initial.fact["present"] is True
+    assert later.fact["present"] is False
+    assert assess_joint_applicability(initial, later) is EvidenceApplicability.NOT_APPLICABLE

@@ -1,5 +1,5 @@
-"""Network observation gateways and adapters."""
+"""Read-only network access (L2)."""
 
-from anthill.network.gateway import ReadGateway
+from anthill.network.gateway import GatekeepingReadGateway, ReadGateway
 
-__all__ = ["ReadGateway"]
+__all__ = ["GatekeepingReadGateway", "ReadGateway"]
