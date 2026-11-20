@@ -7,6 +7,7 @@ r"""网络对象身份架构与作用域一致性校验（L3 Object Schema Regis
 
 import json
 from collections.abc import Mapping
+from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal
 
@@ -199,6 +200,31 @@ class VrrpInstanceIdentity(ObjectIdentity):
     family: IPFamily
 
 
+class BgpSessionState(StrEnum):
+    r"""BGP 对等体会话状态枚举（RFC 4271 BGP Finite State Machine）。
+
+    定义 BGP 邻居连接生命周期中的规范化会话状态：
+    - `Idle`：初始状态，拒绝所有入向连接；
+    - `Connect`：等待 TCP 连接建立；
+    - `Active`：TCP 连接未能建立，尝试重试；
+    - `OpenSent`：TCP 连接已建立，已发送 OPEN 报文；
+    - `OpenConfirm`：已收到对端 OPEN 报文并发送 KEEPALIVE；
+    - `Established`：BGP 会话正式建立，可正常交换 UPDATE 报文。
+    """
+
+    IDLE = "Idle"
+    CONNECT = "Connect"
+    ACTIVE = "Active"
+    OPEN_SENT = "OpenSent"
+    OPEN_CONFIRM = "OpenConfirm"
+    ESTABLISHED = "Established"
+
+
+_ATTRIBUTE_TYPES: Mapping[ObjectType, Mapping[str, type[StrEnum]]] = {
+    ObjectType.BGP_PEER: {"session_state": BgpSessionState},
+}
+
+
 _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.BGP_ROUTE: BgpRouteIdentity,
     ObjectType.BGP_PEER: BgpPeerIdentity,
@@ -315,6 +341,39 @@ class ObjectSchemaRegistry:
             校验通过的类型化对象身份。
         """
         return self.validate_object(claim.subject, claim.scope)
+
+    def validate_attribute_value(
+        self, object_type: ObjectType, attribute: str, value: str
+    ) -> str:
+        r"""根据 Object Schema 校验目标对象的属性名及其预期取值合法性，并返回规范化字符串。
+
+        **契约设计（Section 4.3 & 练习要求）**
+        等值断言谓词（`EQUALS`）不能直接把用户/Agent 提供的任意属性和字符串盲目传给 Checker。
+        必须经由本方法验证：
+        1. 该对象类型是否确实拥有该属性（如 `BGP_PEER` 拥有 `session_state`，而 `BGP_ROUTE` 无此属性）；
+        2. 传入的预期值是否属于该属性严格限定的值域（如 `BgpSessionState`）。
+        3. 对合法输入执行大小写不敏感归一化（如 `"ESTABLISHED"` 归一化为 `"Established"`）。
+
+        Args:
+            object_type: 对象类型枚举。
+            attribute: 待检查的属性名。
+            value: 待检验的目标属性值字符串。
+
+        Returns:
+            归一化后的规范化属性值。
+
+        Raises:
+            ContractViolation: 当属性未知或属性值超出合法值域时。
+        """
+        value_type = _ATTRIBUTE_TYPES.get(object_type, {}).get(attribute)
+        if value_type is None:
+            raise ContractViolation(f"unknown attribute {attribute!r} for {object_type.value}")
+
+        token = value.casefold()
+        for member in value_type:
+            if token in (member.name.casefold(), member.value.casefold()):
+                return member.value
+        raise ContractViolation(f"invalid value for {object_type.value}.{attribute}")
 
     @staticmethod
     def _validate_scope(identity: ObjectIdentity, scope: ClaimScope) -> None:
