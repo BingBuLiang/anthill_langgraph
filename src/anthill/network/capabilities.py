@@ -1,4 +1,19 @@
-"""Read operations and the semantics their adapters guarantee."""
+r"""只读网络能力契约与能力注册表（L2 Gateway Capability Registry）。
+
+本模块回答的是“系统当前有哪些受支持的只读网络读操作”，而不是
+“哪些命题可以被可靠检查”。后者属于 L3 的 Predicate Registry 与
+Evidence Requirement Contract。两者的职责边界是：
+
+- **Capability Registry**：声明操作的参数/作用域 Schema、解析器与语义模型版本，
+  以及适配器承诺的结果语义（例如是否具备闭域负向证明能力）；
+- **Predicate Registry / $\Gamma$**：声明某类命题需要哪些证据条件、正反证明
+  条件是否可满足，以及当前缺口；
+- **Gateway**：执行授权后的只读 I/O，并把执行结果记录为 `ObservationRecord`。
+
+因此，注册了某个能力不等于该能力当前已被授权，也不等于查询已经执行或
+结果覆盖完整。能力声明只是“可以怎样读”的契约，不是观测事实，更不是
+Claim 的真值。
+"""
 
 import json
 from collections.abc import Iterable
@@ -16,61 +31,116 @@ READ_BGP_ROUTE = "READ_BGP_ROUTE"
 
 
 class ReadCapability(Protocol):
-    r"""已注册只读网络能力的协议接口（$\mathcal C_t$）。
+    r"""已注册只读能力的结构协议（$\mathcal C_t$ 中单个能力的最小公共面）。
 
-    定义特定网络查询操作的操作标识以及该操作请求参数的校验规则。
+    一个具体能力至少需要声明：
+
+    \[
+    c=(o,\operatorname{Validate}_o,\operatorname{Semantics}_o),
+    \]
+
+    其中 $o\in\Sigma^{+}$ 是唯一操作标识，$\operatorname{Validate}_o$ 校验请求的
+    参数与作用域，$\operatorname{Semantics}_o$ 描述该操作的结果语义、版本与
+    负向证明能力。具体实现可以携带更多字段，例如
+    `BgpRouteCapability` 的 `parser_version`、`semantic_model_version` 与
+    `negative_proof`；通用 Runtime 不应假定这些扩展字段一定存在。
+
+    **不变量**
+
+    1. **操作标识非空且唯一**：$o\in\Sigma^{+}$，同一 `CapabilityRegistry`
+       内不得出现重复操作标识。
+    2. **校验不等于执行**：`validate_request` 只检查契约，不发起 I/O，
+       不产生 `ObservationRecord` 或 `EvidenceRecord`。
+    3. **失败必须显式**：参数缺失、类型不符、作用域不满足 Schema 时，
+       必须抛出 `ContractViolation`，不能被静默解释为正常网络状态。
+    4. **声明不等于事实**：能力存在只说明“支持这种读操作”，不证明本次
+       查询成功、结果完整或覆盖满足闭域条件。
     """
 
     operation: ClassVar[str]
-    r"""该能力对应的唯一操作标识符 $o \in \Sigma^{+}$。"""
+    # 该能力对应的唯一操作标识 $o \in \Sigma^{+}$；唯一性由 Registry 保证。
 
     def validate_request(self, request: ReadRequest) -> None:
-        r"""验证给定请求的作用域与参数是否满足本能力的 Schema 契约。
+        r"""校验给定请求的作用域与参数是否满足本能力的 Operation Schema。
 
         Args:
-            request: 待校验的读取请求。
+            request: 待校验的只读请求；其 `operation` 应与本能力的标识一致。
 
         Raises:
-            ContractViolation: 当请求参数缺失、类型不符或超出限定范围时。
+            ContractViolation: 当请求操作不匹配、参数缺失、类型不符或
+                作用域超出本能力限定的范围时。
         """
         ...
 
 
 class CapabilityRegistry:
-    r"""系统只读能力注册表（$\mathcal C_t$ 与 $\mathcal Q_t$ 约束载体）。
+    r"""系统只读能力注册表（$\mathcal C_t$）。
 
-    维护系统中受支持的工具能力集合 $\mathcal C_t$。所有进入网关的请求必须
-    在注册表中存在匹配的能力实现，以此保证查询的合法性与只读确定性。
+    维护操作标识到能力对象的有限映射：
+
+    \[
+    \mathcal C_t=\{c_i\}_{i=1}^{n},
+    \qquad
+    \operatorname{op}(c_i)=o_i,
+    \qquad
+    o_i\neq o_j\ (i\neq j).
+    \]
+
+    **它回答的问题**
+
+    - 某个 `operation` 是否受支持；
+    - 该操作对应的请求参数/作用域 Schema 是什么。
+
+    **它不回答的问题**
+
+    - 当前 Case 是否有权读取目标设备：由 `ReadPermissionPolicy` 回答；
+    - 当前预算是否允许执行：由预算账本回答；
+    - 这次查询是否值得执行：由 Verification Subagent 与需求计划回答；
+    - 查询是否成功、结果是否完整：由 Gateway、Observation 与 Coverage 回答。
+
+    一个操作即使已注册，也只说明系统“具备这种读能力”，不说明它属于
+    当前合法查询集合 $\mathcal Q_t$。$\mathcal Q_t$ 还需要叠加授权、任务约束、
+    预算与目标范围。
 
     **不变量**
 
-    1. **操作标识唯一**：不允许注册具有重复 `operation` 标识的能力。
-    2. **封闭能力集**：未在注册表中的操作标识将被直接拒绝（抛出 `UnsupportedCapability`）。
+    1. **操作标识非空且唯一**：空标识或重复标识在构造时立即失败。
+    2. **封闭能力集**：未注册的操作标识由 `get` 抛出
+       `UnsupportedCapability`，不能临时猜测或回退到其他能力。
+    3. **注册表不执行能力**：构造与查找均无 I/O，也不修改能力对象。
     """
 
     def __init__(self, capabilities: Iterable[ReadCapability]) -> None:
         self._operations: dict[str, ReadCapability] = {}
         for capability in capabilities:
-            if capability.operation in self._operations:
-                raise ContractViolation(f"duplicate operation: {capability.operation}")
-            self._operations[capability.operation] = capability
+            operation = capability.operation
+            if not operation:
+                raise ContractViolation("capability operation must be non-empty")
+            if operation in self._operations:
+                raise ContractViolation(f"duplicate operation: {operation}")
+            self._operations[operation] = capability
 
     @property
     def operations(self) -> frozenset[str]:
-        r"""获取所有已注册的操作标识集合。"""
+        r"""所有已注册操作标识的只读快照。
+
+        该集合表示“能力存在”，不表示这些操作对当前 Case 均已授权，
+        也不表示当前预算足以执行它们。
+        """
         return frozenset(self._operations)
 
     def get(self, operation: str) -> ReadCapability:
-        r"""查找指定操作的能力对象。
+        r"""按操作标识查找能力对象。
 
         Args:
-            operation: 操作标识字符串。
+            operation: 操作标识字符串 $o$。
 
         Returns:
             对应的 `ReadCapability` 实例。
 
         Raises:
-            UnsupportedCapability: 当该操作未在注册表中时。
+            UnsupportedCapability: 当该操作未在注册表中时；调用方不得把
+                该异常解释为“查询结果为空”或“对象不存在”。
         """
         try:
             return self._operations[operation]
@@ -79,7 +149,33 @@ class CapabilityRegistry:
 
 
 class BgpRouteArgs(StrictModel):
-    r"""BGP 路由查询操作的操作参数（`args`）。
+    r"""`READ_BGP_ROUTE` 操作的操作参数（`ReadRequest.args` 的类型化 Schema）。
+
+    当前操作只接受一个精确 CIDR 前缀：
+
+    \[
+    a=(\mathrm{prefix}),
+    \qquad
+    \mathrm{prefix}\in\mathcal P_{\mathrm{CIDR}}.
+    \]
+
+    **参数不是作用域**
+
+    - `prefix` 是被查询的目标路由条件，属于操作参数 `args`；
+    - VRF、AFI/SAFI 与表种类属于 `ReadScope`，由 `BgpRouteScope` 与
+      参数合并后统一校验。
+
+    两者不能互相替代：只给前缀而缺少 VRF/AFI/表，无法确定查询的
+    精确作用域；只给作用域而缺少前缀，也无法表达本次精确前缀查询。
+
+    **不变量**
+
+    1. **显式 CIDR**：`prefix` 必须带斜杠前缀长度；裸 IP 不会被静默
+       推导为 `/32`，以免破坏路由身份与覆盖域的精确性。
+    2. **封闭参数**：`StrictModel` 拒绝未声明的额外键，防止把自由文本
+       或猜测字段传入适配器。
+    3. **参数合法不等于覆盖完整**：本模型只校验请求形状，不证明查询
+       结果完整或具备负向证明能力。
 
     Attributes:
         prefix: 待查询的目标精确网络前缀（如 `192.0.2.0/24`）。
@@ -95,20 +191,37 @@ class BgpRouteScope(BgpRouteArgs):
 
     \[
     \sigma_{\mathrm{bgp}} = (d, v, \alpha, \theta, \mathrm{prefix})
+    \in
+    \Sigma^{+}\times\Sigma^{+}\times\{\mathrm{ipv4},\mathrm{ipv6}\}
+    \times\{\mathrm{loc\_rib}\}\times\mathcal P_{\mathrm{CIDR}},
     \]
 
     其中：
     - $d$ 为目标设备；
     - $v$ 为 VRF 标识；
     - $\alpha$ 为地址族（`ipv4` 或 `ipv6`）；
-    - $\theta$ 为表类型（固定为 `loc_rib`）；
+    - $\theta$ 为表类型（当前固定为 `loc_rib`）；
     - $\mathrm{prefix}$ 为严格对齐地址族的网络前缀。
 
+    **作用域语义**
+
+    1. **五个维度共同确定查询范围**：缺少设备、VRF、AFI/SAFI 或表种类
+       都不是“查所有”，而是无法构成一个合法的 `READ_BGP_ROUTE` 请求。
+    2. **`None` 不是通配符**：`ReadScope` 中未声明的维度会在本模型校验时
+       失败，而不是被 Gateway 猜测为默认 VRF 或默认表。
+    3. **地址族严格匹配**：$\mathrm{prefix}$ 的 IP 版本必须与 $\alpha$
+       一致；IPv4 前缀不能配 `ipv6`，反之亦然。
+    4. **当前表类型封闭**：本版只支持 `loc_rib`；`requested_scope` 接受
+       `loc-rib` 作为规范化别名，其他表（如 Adj-RIB-In）尚未声明。
+    5. **域标识不是真值**：`domain` 只用于对齐 Claim/证据的覆盖作用域，
+       不证明该作用域内一定存在或不存在路由。
+
     Attributes:
-        device: 目标设备标识。
-        vrf: VRF 标识。
-        afi_safi: 地址族标识（`ipv4` 或 `ipv6`）。
-        table: 表类型，当前固定为 `loc_rib`。
+        device: 目标设备标识 $d$，必须非空。
+        vrf: VRF 标识 $v$，必须非空。
+        afi_safi: 地址族标识 $\alpha$，当前只允许 `ipv4` 或 `ipv6`。
+        table: 表类型 $\theta$，当前固定为 `loc_rib`。
+        prefix: 精确 CIDR 前缀，必须与 `afi_safi` 的地址族一致。
     """
 
     device: str = Field(min_length=1)
@@ -118,6 +231,12 @@ class BgpRouteScope(BgpRouteArgs):
 
     @model_validator(mode="after")
     def validate_address_family(self) -> "BgpRouteScope":
+        r"""校验前缀地址族与 `afi_safi` 严格一致。
+
+        Raises:
+            ValueError: 当前缀版本与 `afi_safi` 不匹配时；由 Pydantic
+                转换为 `ValidationError`，再由能力层转为 `ContractViolation`。
+        """
         if self.afi_safi != f"ipv{self.prefix.version}":
             raise ValueError("prefix address family does not match afi_safi")
         return self
@@ -127,33 +246,99 @@ class BgpRouteScope(BgpRouteArgs):
         r"""生成无歧义、规范化的证据覆盖域（Coverage Domain）唯一字符串。
 
         格式为标准紧凑 JSON 数组字符串：
-        `["BGP_ROUTE", device, vrf, afi_safi, table, prefix]`
+
+        ```text
+        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix]
+        ```
+
+        固定的字段顺序与紧凑编码使同一作用域在不同组件中产生完全相同的
+        域标识，从而支持 `Coverage.domain`、`EvidenceRecord.subject_key`
+        与 Claim 身份之间的精确对齐。
+
+        Returns:
+            规范化后的覆盖域字符串。
+
+        Note:
+            该字符串是作用域身份，不是“路由存在/不存在”的结论。
         """
-        # Encode each dimension unambiguously, including the exact prefix.
+        # 逐维编码并固定顺序，避免字符串拼接在设备/VRF 含分隔符时产生歧义。
         parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table, str(self.prefix)]
         return json.dumps(parts, separators=(",", ":"))
 
 
 class BgpRouteCapability(StrictModel):
-    r"""BGP Loc-RIB 路由精确只读查询能力模型。
+    r"""BGP Loc-RIB 精确前缀只读查询能力（`READ_BGP_ROUTE`）。
 
-    定义 `READ_BGP_ROUTE` 操作的请求校验规则、解析器与语义版本契约、
-    以及底层适配器所承诺的负向证明能力（`negative_proof`）。
+    该能力声明：
+
+    \[
+    c_{\mathrm{bgp}}=(o,\mathcal A_o,\mathcal S_o,\nu_p,\nu_m,n),
+    \]
+
+    其中：
+
+    - $o$ 为 `READ_BGP_ROUTE` 操作标识；
+    - $\mathcal A_o$ 为 `BgpRouteArgs` 参数 Schema；
+    - $\mathcal S_o$ 为 `BgpRouteScope` 作用域 Schema；
+    - $\nu_p$ 为适配器回显解析器版本 `parser_version`；
+    - $\nu_m$ 为网络语义模型版本 `semantic_model_version`；
+    - $n$ 为适配器声明的负向证明能力 `negative_proof`。
+
+    **不变量与关键语义**
+
+    1. **操作标识是能力声明，不是实例数据**：`operation` 是 `ClassVar`，
+       同一能力类型始终对应同一操作标识。
+    2. **版本必须显式**：`parser_version` 与 `semantic_model_version` 均非空；
+       不允许用“未知版本”静默复用证据或执行查询。
+    3. **负向证明声明是必要条件，不是充分条件**：即使
+       `negative_proof = CLOSED_WORLD`，要证明“不存在”仍必须同时满足
+       实际 `Coverage.completeness = COMPLETE`、覆盖域与 Claim 域一致，
+       以及查询语义可靠；能力字段本身不能替代运行时覆盖检查。
+    4. **能力不执行查询**：本类只描述请求 Schema 与适配器承诺，不产生
+       `ObservationRecord` 或 `EvidenceRecord`。
+    5. **当前只支持优选路由**：`selection = selected` 表示本能力只承诺读取
+       Loc-RIB 中被优选的最佳路由；若要支持 `EXISTS(..., selection="any")`，
+       需要新的能力声明与证据语义，不能直接复用本类。
+
+    **特别不能混同的事**
+
+    - `negative_proof` 不是 `Coverage.completeness`：前者是适配器的闭域
+      语义声明，后者是本次观测实际覆盖了多少。
+    - `semantic_model_version` 不是 `parser_version`：前者约束语义解释，
+      后者约束回显解析。
+    - `operation` 是抽象操作标识，不是原始 CLI 命令。
+    - 能力声明不是查询结果；注册本能力不代表任何路由已被观察到。
 
     Attributes:
-        parser_version: 该能力绑定的适配器回显解析器版本。
-        semantic_model_version: 该能力关联的网络语义模型版本。
-        negative_proof: 该能力适配器支持的否定证明状态（`CLOSED_WORLD`、`OPEN_WORLD`、`UNKNOWN`）。
+        parser_version: 该能力绑定的适配器回显解析器版本 $\nu_p$，必须非空。
+        semantic_model_version: 该能力关联的网络语义模型版本 $\nu_m$，必须非空。
+        negative_proof: 适配器声明的否定证明状态 $n$，取 `CLOSED_WORLD`、
+            `OPEN_WORLD` 或 `UNKNOWN`；默认 `UNKNOWN` 是保守选择。
     """
 
     operation: ClassVar[str] = READ_BGP_ROUTE
+    # 当前能力只承诺读取 Loc-RIB 中被优选（selected）的路由；
+    # "any" 需要新的能力声明与相应证据语义。
     selection: ClassVar[str] = "selected"
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
+    # UNKNOWN 是保守默认值：未声明闭域能力时，空结果不能解释为“不存在”。
     negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
 
     def requested_scope(self, request: ReadRequest) -> BgpRouteScope:
         r"""从原始读取请求中提取并校验规范化的 `BgpRouteScope`。
+
+        本方法把两类信息合并为一个完整作用域：
+
+        \[
+        (\mathrm{args},\mathrm{scope})
+        \longmapsto
+        (d,v,\alpha,\theta,\mathrm{prefix}),
+        \]
+
+        其中设备、VRF、AFI/SAFI 与表来自 `request.scope`，精确前缀来自
+        `request.args`。任一必需维度缺失或类型不符都会失败，而不是被
+        补成默认值或通配范围。
 
         Args:
             request: 发起的网络只读请求。
@@ -162,8 +347,13 @@ class BgpRouteCapability(StrictModel):
             校验通过的 `BgpRouteScope` 规范化作用域。
 
         Raises:
-            ContractViolation: 请求的参数或作用域无法满足 BGP 路由 Schema。
+            ContractViolation: 请求操作与本能力不一致，或参数/作用域无法
+                满足 `READ_BGP_ROUTE` 的 Operation Schema。
         """
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
         try:
             args = BgpRouteArgs.model_validate(request.args)
             table = request.scope.table
@@ -173,6 +363,7 @@ class BgpRouteCapability(StrictModel):
                     "device": request.device,
                     "vrf": request.scope.vrf,
                     "afi_safi": request.scope.afi_safi,
+                    # 仅接受规范名与连字符别名；其他拼写不做猜测。
                     "table": "loc_rib" if table == "loc-rib" else table,
                 }
             )
@@ -180,5 +371,16 @@ class BgpRouteCapability(StrictModel):
             raise ContractViolation(f"invalid {self.operation} request parameters") from exc
 
     def validate_request(self, request: ReadRequest) -> None:
-        r"""校验读取请求参数合法性。"""
+        r"""校验读取请求的 Operation Schema 合法性。
+
+        这是 Gateway 在调用适配器前使用的统一入口；本方法只做契约校验，
+        不执行查询、不访问设备、不产生观测。
+
+        Args:
+            request: 待校验的只读请求。
+
+        Raises:
+            ContractViolation: 请求操作不匹配，或参数/作用域不满足
+                `READ_BGP_ROUTE` Schema 时。
+        """
         self.requested_scope(request)
