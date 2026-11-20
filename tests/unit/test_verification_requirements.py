@@ -12,7 +12,7 @@ from anthill.contracts.enums import (
     ObjectType,
     PredicateName,
 )
-from anthill.contracts.errors import InvalidClaim
+from anthill.contracts.errors import ContractViolation, InvalidClaim
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.network import ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -20,7 +20,13 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.verification.objects import BgpRouteIdentity
-from anthill.verification.requirements import EvidenceRequirementResolver, RequirementRole
+from anthill.verification.requirements import (
+    EvidenceRequirementPlan,
+    EvidenceRequirementResolver,
+    RequirementResolution,
+    RequirementRole,
+    RequirementRuleRegistry,
+)
 
 TIME = datetime(2026, 2, 1, tzinfo=UTC)
 CASE_ID = "case-1"
@@ -272,4 +278,29 @@ def test_equals_declares_one_lookup_for_both_directions() -> None:
     assert plan.positive_proof_needs == plan.negative_proof_needs == plan.missing_needs
     assert len(plan.missing_needs) == 1
     assert not plan.query_options
-    assert plan.unresolved_reason
+    assert plan.unimplemented is True
+    assert plan.unresolved_reason and "UNIMPLEMENTED" in plan.unresolved_reason
+
+
+class _StubRule:
+    rule_id = "test.stub"
+
+    def supports(self, claim, subject, args) -> bool:
+        return True
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        return EvidenceRequirementPlan(unresolved_reason="stub rule selected")
+
+
+def test_requirement_rules_are_registrable_without_changing_resolver() -> None:
+    registry = RequirementRuleRegistry([_StubRule()])
+    resolver = EvidenceRequirementResolver(capabilities(), rules=registry)
+
+    plan = resolver.resolve(route_claim(), EVALUATION, case_id=CASE_ID)
+
+    assert plan.unresolved_reason == "stub rule selected"
+
+
+def test_duplicate_requirement_rule_id_is_rejected() -> None:
+    with pytest.raises(ContractViolation, match="duplicate requirement rule"):
+        RequirementRuleRegistry([_StubRule(), _StubRule()])

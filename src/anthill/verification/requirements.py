@@ -31,29 +31,36 @@ r"""证据需求契约（Evidence Requirement Contract，$\Gamma$）。
 
 **当前实现范围**
 
-首个版本只覆盖 `EXISTS(BGP_ROUTE)` 与 `EQUALS(BGP_PEER)` 两类需求；
-分派逻辑仍是本模块内的硬编码规则，尚未抽象为可注册的 $\Gamma$ 插件表。
-新增协议或谓词时，不能只增加 Parser 或 Capability，还需要补充对应的
-证据需求语义。
+首个版本内置 `EXISTS(BGP_ROUTE)` 与 `EQUALS(BGP_PEER)` 两类需求规则。
+$\Gamma$ 通过 `RequirementRuleRegistry` 按“对象身份 + 谓词参数类型”分派，
+新增协议或谓词可以注册独立规则，无需修改 `EvidenceRequirementResolver`。
+但每条规则仍需显式声明其证据语义；新增 Parser 或 Capability 不会自动
+获得对应的需求契约。
 """
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar, Protocol, cast
 
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import EvidenceOrigin, NegativeProofStatus
+from anthill.contracts.enums import EvidenceOrigin, NegativeProofStatus, PredicateName
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadScope
 from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
 from anthill.evidence.coverage import can_prove_absence
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
-from anthill.verification.args import EqualsArgs, ExistsArgs
-from anthill.verification.objects import BgpPeerIdentity, BgpRouteIdentity, ObjectSchemaRegistry
+from anthill.verification.args import EqualsArgs, ExistsArgs, PredicateArgs
+from anthill.verification.objects import (
+    BgpPeerIdentity,
+    BgpRouteIdentity,
+    ObjectIdentity,
+    ObjectSchemaRegistry,
+)
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 
 # 当前 Γ 已定义证明条件的 BGP 路由 `selection` 取值。
@@ -190,7 +197,7 @@ class EvidenceRequirementPlan(StrictModel):
     形式化表示为：
 
     \[
-    \pi=(\mathcal N^{+},\mathcal N^{-},\mathcal S,\mathcal M,\mathcal Q,r),
+    \pi=(\mathcal N^{+},\mathcal N^{-},\mathcal S,\mathcal M,\mathcal Q,r,u),
     \]
 
     其中：
@@ -203,7 +210,8 @@ class EvidenceRequirementPlan(StrictModel):
       `satisfied_needs`；
     - $\mathcal M$ 是当前值得处理的缺口集合 `missing_needs`；
     - $\mathcal Q$ 是只读查询候选集合 `query_options`；
-    - $r$ 是无法继续或某方向受阻的说明 `unresolved_reason`。
+    - $r$ 是无法继续或某方向受阻的说明 `unresolved_reason`；
+    - $u$ 表示该需求契约是否尚未实现 `unimplemented`。
 
     **关键语义**
 
@@ -235,6 +243,10 @@ class EvidenceRequirementPlan(StrictModel):
     5. **计划不授权、不执行**：`query_options` 只是候选；授权、预算、
        Schema 复检与执行仍由后续 Runtime/Gateway 完成。
 
+    6. **未实现标记不是 Finding**：`unimplemented = True` 表示该规则只有
+       需求占位语义，当前运行时没有完整的证据 Schema/Checker，调用方不得
+       据此生成确认或反驳结论。
+
     **当前实现边界**
 
     - 不校验 `satisfied_needs` 的键、`query_options.need_ids` 与
@@ -245,131 +257,157 @@ class EvidenceRequirementPlan(StrictModel):
       `AtomicClaim` 与 `EvaluationContext`，以便正确解释极性、时间与版本。
     """
 
+    # TODO(plan-contract): 当前计划不携带 AtomicClaim 身份或 assertion polarity，
+    # 也不在模型层校验 need_id 唯一性、depends_on 引用和 query_options 引用。
+    # `missing_needs` 只表示“当前值得处理的缺口”，不是未满足需求的全集。
+    # 计划目前只在单次 resolve 调用内消费；若未来需要持久化或跨组件传递，
+    # 应先补齐这些字段与一致性校验，避免把“基础谓词 TRUE/FALSE”误读为
+    # “断言极性 TRUE/FALSE”。本轮先保留注释，不改变现有契约。
     positive_proof_needs: list[EvidenceNeed] = Field(default_factory=list)
     negative_proof_needs: list[EvidenceNeed] = Field(default_factory=list)
     satisfied_needs: dict[str, list[str]] = Field(default_factory=dict)
     missing_needs: list[EvidenceNeed] = Field(default_factory=list)
     query_options: list[EvidenceQueryOption] = Field(default_factory=list)
     unresolved_reason: str | None = None
+    unimplemented: bool = False
 
 
-class EvidenceRequirementResolver:
-    r"""基于已有证据与已注册能力解析证据需求计划（$\Gamma$）。
+@dataclass(frozen=True, slots=True)
+class RequirementResolution:
+    r"""一次需求规则解析的输入快照。
 
-    **形式化职责**
+    该对象把“已校验的 Claim/对象/参数”和“当前可用能力与证据”绑定在一起，
+    使规则不必重复执行对象/谓词校验，也避免规则直接读取 Resolver 的私有字段。
 
-    \[
-    \operatorname{resolve}(p,\chi,\mathcal E;\mathcal C_t)
-    \rightarrow\pi,
-    \]
-
-    其中 $p$ 是 Atomic Claim，$\chi$ 是评估上下文，$\mathcal E$ 是当前
-    可复用证据，$\mathcal C_t$ 是已注册只读能力，$\pi$ 是
-    `EvidenceRequirementPlan`。
-
-    **解析步骤**
-
-    1. 通过 `ObjectSchemaRegistry` 校验对象身份与 Claim Scope；
-    2. 通过 `PredicateRegistry` 校验谓词适用性与参数 Schema；
-    3. 按对象类型与参数类型分派到具体需求规则；
-    4. 筛选已有证据的时间、版本、来源、覆盖与主体适用性；
-    5. 生成正反需求、已满足引用、缺口与查询候选。
-
-    **当前实现边界**
-
-    - 只实现 `EXISTS(BGP_ROUTE)` 与 `EQUALS(BGP_PEER)` 两类规则；
-    - 分派仍是 `isinstance` 硬编码，不是可注册的 $\Gamma$ 插件表；
-      新增协议/谓词需要修改本类，这是相对设计文档扩展目标的已知偏差；
-    - 路由规则只支持 `selection="selected"`；
-    - 对端会话状态目前没有受支持的读能力，因此只声明需求，不提供查询；
-    - 本类不执行 I/O，不判断授权/预算，不生成 Finding。
+    Attributes:
+        claim: 原始 Atomic Claim；规则可据此判断谓词类型，但不得修改它。
+        subject: 已通过 Object Schema 校验的对象身份。
+        args: 已通过 Predicate Schema 校验的参数模型。
+        evaluation: 本次验证上下文 $\chi$。
+        case_id: 当前 Case 标识。
+        evidence: 已物化为元组的可复用证据，避免一次性迭代器被重复消费。
+        parser_version: 目标解析器版本约束。
+        capabilities: 当前已注册只读能力。
     """
 
-    def __init__(
-        self,
-        capabilities: CapabilityRegistry,
-        *,
-        objects: ObjectSchemaRegistry | None = None,
-        predicates: PredicateRegistry | None = None,
-    ) -> None:
-        r"""构造证据需求解析器。
+    claim: AtomicClaim
+    subject: ObjectIdentity
+    args: PredicateArgs
+    evaluation: EvaluationContext
+    case_id: str
+    evidence: tuple[EvidenceRecord, ...]
+    parser_version: str | None
+    capabilities: CapabilityRegistry
+
+
+class RequirementRule(Protocol):
+    r"""证据需求规则（$\Gamma$ 的单个可注册插件）。
+
+    规则负责一类“对象身份 + 谓词”的证据语义。新增协议或谓词时，实现本协议
+    并注册到 `RequirementRuleRegistry` 即可，不需要修改通用 Resolver。
+
+    **不变量**
+
+    1. `rule_id` 非空且在注册表内唯一；
+    2. `supports` 只做纯匹配，不产生副作用；
+    3. `resolve` 只读，不执行 I/O，不生成 Finding；
+    4. 规则必须区分“已满足的单条件”和“仍需处理的缺口”。
+    """
+
+    rule_id: ClassVar[str]
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        r"""判断本规则是否负责该 Claim 的证据需求解析。"""
+        ...
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        r"""解析并返回证据需求计划。"""
+        ...
+
+
+class RequirementRuleRegistry:
+    r"""可注册的 $\Gamma$ 规则表。
+
+    注册表按插入顺序尝试规则；首个 `supports` 返回 `True` 的规则获胜。
+    顺序显式且确定，避免多个规则同时匹配时依赖隐式聚合。
+
+    **不变量**
+
+    1. 规则标识非空且唯一；
+    2. 注册不执行规则，也不修改规则对象；
+    3. 无规则匹配时抛出 `ContractViolation`，不能静默返回空计划。
+    """
+
+    def __init__(self, rules: Iterable[RequirementRule] = ()) -> None:
+        self._rules: dict[str, RequirementRule] = {}
+        for rule in rules:
+            self.register(rule)
+
+    def register(self, rule: RequirementRule) -> None:
+        r"""注册一条需求规则。
 
         Args:
-            capabilities: 系统已注册的只读能力；用于判断是否存在可满足
-                缺口的查询候选。
-            objects: 可选的对象 Schema 注册表。若 Runtime/Checker 使用自定义
-                对象类型，应传入同一实例，避免 $\Gamma$ 与 Checker 看到不同的
-                身份 Schema。
-            predicates: 可选的谓词注册表。省略时基于 `objects` 构造首个
-                谓词注册表；传入共享实例可保证谓词校验与 Checker 分派一致。
-        """
-        self._capabilities = capabilities
-        self._objects = objects if objects is not None else ObjectSchemaRegistry()
-        self._predicates = (
-            predicates if predicates is not None else build_first_registry(self._objects)
-        )
-
-    def resolve(
-        self,
-        claim: AtomicClaim,
-        evaluation: EvaluationContext,
-        *,
-        case_id: str,
-        evidence: Iterable[EvidenceRecord] = (),
-        parser_version: str | None = None,
-    ) -> EvidenceRequirementPlan:
-        r"""为一条 Atomic Claim 解析正反证明条件与当前取证缺口。
-
-        Args:
-            claim: 待检查的原子命题 $p$。其对象身份、Scope、谓词与参数都会
-                先经过对象/谓词注册表校验。
-            evaluation: 本次验证的评估上下文 $\chi$，包含目标时间、目标
-                Epoch 与 Checker/语义模型版本要求。
-            case_id: 当前诊断 Case 标识；用于拒绝跨 Case 的证据复用。
-            evidence: 当前可复用的证据记录集合；通常是 Ledger 按 Case 与主体
-                筛选后的结果。省略时表示尚未持有任何证据。
-            parser_version: 可选的目标解析器版本约束。省略时，若存在对应
-                路由能力，则采用该能力声明的解析器版本；若既无能力又未显式
-                指定，则已有路由证据不会因解析器版本被过滤，调用方应显式
-                传入目标版本以避免过度复用。
-
-        Returns:
-            证据需求计划 $\pi$。
+            rule: 实现 `RequirementRule` 协议的规则对象。
 
         Raises:
-            InvalidClaim: 谓词未注册、谓词不适用于对象类型，或参数不符合
-                谓词 Schema。
-            IncompleteObjectIdentity: 对象身份缺少必需键，应先执行对象发现。
-            ContractViolation: 对象身份与 Claim Scope 冲突，或该谓词/对象
-                组合尚无对应的 $\Gamma$ 规则。
-
-        **语义**
-
-        - 本方法只读，不执行 `query_options`；查询候选仍需后续授权与 Gateway。
-        - 已有一个证明方向可用时，不强制补齐另一方向，避免 Over-Verification。
-        - `positive_proof_needs` / `negative_proof_needs` 指基础谓词真值方向，
-          不是 Claim 的断言极性；调用方必须结合 `claim.polarity` 解释。
+            ContractViolation: 规则标识为空或与已注册规则重复时。
         """
-        subject = self._objects.validate_claim(claim)
-        _, args = self._predicates.validate(claim)
-        if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
-            return self._resolve_route(subject, args, evaluation, case_id, evidence, parser_version)
-        if isinstance(subject, BgpPeerIdentity) and isinstance(args, EqualsArgs):
-            # 当前没有支持 BGP peer 会话状态的只读能力，也没有定义该类证据
-            # 的 fact 结构；这里只声明“需要观测精确会话状态”，不虚构查询候选。
-            need = EvidenceNeed(
-                need_id="bgp_peer.session_state",
-                role=RequirementRole.MANDATORY,
-                evidence_kind="BGP_PEER_SESSION_STATE",
-                reason="Observe the exact peer session state in the applicable context.",
-            )
-            return EvidenceRequirementPlan(
-                positive_proof_needs=[need],
-                negative_proof_needs=[need],
-                missing_needs=[need],
-                unresolved_reason="No supported read provides peer session-state evidence.",
-            )
-        raise ContractViolation(f"no evidence requirement contract for {claim.predicate.value}")
+        rule_id = rule.rule_id
+        if not rule_id:
+            raise ContractViolation("requirement rule ID must be non-empty")
+        if rule_id in self._rules:
+            raise ContractViolation(f"duplicate requirement rule: {rule_id}")
+        self._rules[rule_id] = rule
+
+    @property
+    def rule_ids(self) -> frozenset[str]:
+        r"""已注册规则标识的只读快照。"""
+        return frozenset(self._rules)
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        r"""按注册顺序把解析请求交给首个匹配的规则。
+
+        Args:
+            request: 已完成对象/谓词校验的解析快照。
+
+        Returns:
+            匹配规则生成的需求计划。
+
+        Raises:
+            ContractViolation: 没有任何规则声明负责该对象/谓词组合时。
+        """
+        for rule in self._rules.values():
+            if rule.supports(request.claim, request.subject, request.args):
+                return rule.resolve(request)
+        raise ContractViolation(
+            f"no evidence requirement contract for {request.claim.predicate.value}"
+        )
+
+
+class BgpRouteRequirementRule:
+    r"""`EXISTS(BGP_ROUTE)` 的 BGP Loc-RIB 证据需求规则。"""
+
+    rule_id = "bgp-route.exists.v1"
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        r"""仅匹配 `EXISTS` + `BgpRouteIdentity` + `ExistsArgs`。"""
+        return (
+            claim.predicate is PredicateName.EXISTS
+            and isinstance(subject, BgpRouteIdentity)
+            and isinstance(args, ExistsArgs)
+        )
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        r"""把已校验的路由存在性 Claim 交给路由需求解析。"""
+        return self._resolve_route(
+            cast(BgpRouteIdentity, request.subject),
+            cast(ExistsArgs, request.args),
+            request.evaluation,
+            request.case_id,
+            request.evidence,
+            request.parser_version,
+            request.capabilities,
+        )
 
     def _resolve_route(
         self,
@@ -379,6 +417,7 @@ class EvidenceRequirementResolver:
         case_id: str,
         evidence: Iterable[EvidenceRecord],
         parser_version: str | None,
+        capabilities: CapabilityRegistry,
     ) -> EvidenceRequirementPlan:
         r"""解析 `EXISTS(BGP_ROUTE, selection=...)` 的正反证明条件。
 
@@ -424,6 +463,7 @@ class EvidenceRequirementResolver:
             case_id: 当前 Case 标识。
             evidence: 可复用的证据记录集合。
             parser_version: 可选目标解析器版本约束。
+            capabilities: 当前已注册只读能力。
 
         Returns:
             路由存在性检查的需求计划。
@@ -451,7 +491,7 @@ class EvidenceRequirementResolver:
                 unresolved_reason=f"No route evidence contract covers selection={args.selection}.",
             )
 
-        capability = self._route_capability()
+        capability = self._route_capability(capabilities)
         if parser_version is None and capability is not None:
             parser_version = capability.parser_version
 
@@ -520,17 +560,21 @@ class EvidenceRequirementResolver:
             unresolved_reason=reason,
         )
 
-    def _route_capability(self) -> BgpRouteCapability | None:
+    @staticmethod
+    def _route_capability(capabilities: CapabilityRegistry) -> BgpRouteCapability | None:
         r"""获取并类型检查 BGP 路由能力。
 
         未注册 `READ_BGP_ROUTE`，或注册对象不是 `BgpRouteCapability` 时返回
         `None`。此时仍可能复用已有证据，但无法生成新的路由查询候选。
 
+        Args:
+            capabilities: 当前已注册只读能力。
+
         Returns:
             已注册的 BGP 路由能力；不可用时返回 `None`。
         """
         try:
-            capability = self._capabilities.get(READ_BGP_ROUTE)
+            capability = capabilities.get(READ_BGP_ROUTE)
         except UnsupportedCapability:
             return None
         return capability if isinstance(capability, BgpRouteCapability) else None
@@ -599,3 +643,173 @@ class EvidenceRequirementResolver:
             need_ids=need_ids,
         )
         return [option], reason
+
+
+class BgpPeerRequirementRule:
+    r"""`EQUALS(BGP_PEER)` 的占位需求规则（当前未实现）。
+
+    该规则只声明“需要观测精确会话状态”，但没有定义：
+
+    - peer 会话状态结果的 fact Schema；
+    - 对应的只读能力与响应 Schema；
+    - 正反证明条件与 Checker。
+
+    因此计划显式标记 `unimplemented = True`，调用方不得据此生成 Finding，
+    也不得把已有任意证据误认为满足该需求。
+    """
+
+    rule_id = "bgp-peer.equals.v1"
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        r"""仅匹配 `EQUALS` + `BgpPeerIdentity` + `EqualsArgs`。"""
+        return (
+            claim.predicate is PredicateName.EQUALS
+            and isinstance(subject, BgpPeerIdentity)
+            and isinstance(args, EqualsArgs)
+        )
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        r"""返回显式未实现的 peer 会话状态需求计划。"""
+        # 当前没有支持 BGP peer 会话状态的只读能力，也没有定义该类证据
+        # 的 fact/结果 Schema；这里只声明“需要观测精确会话状态”，不虚构查询候选。
+        need = EvidenceNeed(
+            need_id="bgp_peer.session_state",
+            role=RequirementRole.MANDATORY,
+            evidence_kind="BGP_PEER_SESSION_STATE",
+            reason="Observe the exact peer session state in the applicable context.",
+        )
+        return EvidenceRequirementPlan(
+            positive_proof_needs=[need],
+            negative_proof_needs=[need],
+            missing_needs=[need],
+            unresolved_reason=(
+                "UNIMPLEMENTED: no evidence contract or read capability provides "
+                "BGP peer session-state evidence."
+            ),
+            unimplemented=True,
+        )
+
+
+def build_default_requirement_rules() -> RequirementRuleRegistry:
+    r"""构造首个版本的默认 $\Gamma$ 规则表。
+
+    Returns:
+        预置 BGP 路由与 BGP peer 占位规则的注册表。
+    """
+    return RequirementRuleRegistry([BgpRouteRequirementRule(), BgpPeerRequirementRule()])
+
+
+class EvidenceRequirementResolver:
+    r"""基于已有证据与已注册能力解析证据需求计划（$\Gamma$）。
+
+    **形式化职责**
+
+    \[
+    \operatorname{resolve}(p,\chi,\mathcal E;\mathcal C_t)
+    \rightarrow\pi,
+    \]
+
+    其中 $p$ 是 Atomic Claim，$\chi$ 是评估上下文，$\mathcal E$ 是当前
+    可复用证据，$\mathcal C_t$ 是已注册只读能力，$\pi$ 是
+    `EvidenceRequirementPlan`。
+
+    **解析步骤**
+
+    1. 通过 `ObjectSchemaRegistry` 校验对象身份与 Claim Scope；
+    2. 通过 `PredicateRegistry` 校验谓词适用性与参数 Schema；
+    3. 把已校验输入交给 `RequirementRuleRegistry`，由首个匹配的需求规则
+       解析该类对象/谓词组合；
+    4. 规则筛选已有证据的时间、版本、来源、覆盖与主体适用性；
+    5. 规则生成正反需求、已满足引用、缺口与查询候选。
+
+    **当前实现边界**
+
+    - 默认规则表只包含 `EXISTS(BGP_ROUTE)` 与占位的 `EQUALS(BGP_PEER)`；
+    - 路由规则只支持 `selection="selected"`；
+    - 对端会话状态规则显式 `unimplemented=True`；
+    - 本类不执行 I/O，不判断授权/预算，不生成 Finding。
+    """
+
+    def __init__(
+        self,
+        capabilities: CapabilityRegistry,
+        *,
+        objects: ObjectSchemaRegistry | None = None,
+        predicates: PredicateRegistry | None = None,
+        rules: RequirementRuleRegistry | None = None,
+    ) -> None:
+        r"""构造证据需求解析器。
+
+        Args:
+            capabilities: 系统已注册的只读能力；用于判断是否存在可满足
+                缺口的查询候选。
+            objects: 可选的对象 Schema 注册表。若 Runtime/Checker 使用自定义
+                对象类型，应传入同一实例，避免 $\Gamma$ 与 Checker 看到不同的
+                身份 Schema。
+            predicates: 可选的谓词注册表。省略时基于 `objects` 构造首个
+                谓词注册表；传入共享实例可保证谓词校验与 Checker 分派一致。
+            rules: 可选的需求规则表。省略时使用 `build_default_requirement_rules`；
+                新增协议/谓词时注入包含自定义规则的表即可，无需修改本类。
+        """
+        self._capabilities = capabilities
+        self._objects = objects if objects is not None else ObjectSchemaRegistry()
+        self._predicates = (
+            predicates if predicates is not None else build_first_registry(self._objects)
+        )
+        self._rules = rules if rules is not None else build_default_requirement_rules()
+
+    def resolve(
+        self,
+        claim: AtomicClaim,
+        evaluation: EvaluationContext,
+        *,
+        case_id: str,
+        evidence: Iterable[EvidenceRecord] = (),
+        parser_version: str | None = None,
+    ) -> EvidenceRequirementPlan:
+        r"""为一条 Atomic Claim 解析正反证明条件与当前取证缺口。
+
+        Args:
+            claim: 待检查的原子命题 $p$。其对象身份、Scope、谓词与参数都会
+                先经过对象/谓词注册表校验。
+            evaluation: 本次验证的评估上下文 $\chi$，包含目标时间、目标
+                Epoch 与 Checker/语义模型版本要求。
+            case_id: 当前诊断 Case 标识；用于拒绝跨 Case 的证据复用。
+            evidence: 当前可复用的证据记录集合；通常是 Ledger 按 Case 与主体
+                筛选后的结果。省略时表示尚未持有任何证据。
+            parser_version: 可选的目标解析器版本约束。省略时，若存在对应
+                路由能力，则采用该能力声明的解析器版本；若既无能力又未显式
+                指定，则已有路由证据不会因解析器版本被过滤，调用方应显式
+                传入目标版本以避免过度复用。
+
+        Returns:
+            证据需求计划 $\pi$。
+
+        Raises:
+            InvalidClaim: 谓词未注册、谓词不适用于对象类型，或参数不符合
+                谓词 Schema。
+            IncompleteObjectIdentity: 对象身份缺少必需键，应先执行对象发现。
+            ContractViolation: 对象身份与 Claim Scope 冲突，或没有规则声明
+                负责该对象/谓词组合。
+
+        **语义**
+
+        - 本方法只读，不执行 `query_options`；查询候选仍需后续授权与 Gateway。
+        - 已有一个证明方向可用时，不强制补齐另一方向，避免 Over-Verification。
+        - `positive_proof_needs` / `negative_proof_needs` 指基础谓词真值方向，
+          不是 Claim 的断言极性；调用方必须结合 `claim.polarity` 解释。
+        """
+        subject = self._objects.validate_claim(claim)
+        _, args = self._predicates.validate(claim)
+        return self._rules.resolve(
+            RequirementResolution(
+                claim=claim,
+                subject=subject,
+                args=cast(PredicateArgs, args),
+                evaluation=evaluation,
+                case_id=case_id,
+                evidence=tuple(evidence),
+                parser_version=parser_version,
+                capabilities=self._capabilities,
+            )
+        )

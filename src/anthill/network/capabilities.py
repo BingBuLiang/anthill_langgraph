@@ -16,18 +16,67 @@ Claim 的真值。
 """
 
 import json
-from collections.abc import Iterable
-from typing import ClassVar, Literal, Protocol
+from collections.abc import Iterable, Mapping
+from typing import Any, ClassVar, Literal, Protocol
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import NegativeProofStatus
+from anthill.contracts.enums import (
+    CoverageCompleteness,
+    EvidenceOrigin,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+)
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
+from anthill.contracts.evidence import Coverage
 from anthill.contracts.network import ReadRequest
+from anthill.evidence.coverage import can_prove_absence
 
 READ_BGP_ROUTE = "READ_BGP_ROUTE"
+
+
+class CapabilityEvidenceDraft(StrictModel):
+    r"""能力解释结果中可提升为 `EvidenceRecord` 的结构化事实草稿。
+
+    能力负责回答“这次观测的内容意味着什么”，但不应直接生成
+    `EvidenceRecord`：证据身份、来源观测、Case、采集时间与解析器版本仍由
+    L2 解释器统一绑定，避免能力重复或绕过审计字段。
+
+    Attributes:
+        subject_key: 该事实所描述的主体域键，必须与 Claim/覆盖率域可对齐。
+        fact: 能力规范化后的结构化事实；键和值域由能力契约定义。
+        coverage: 该事实对应的 Coverage 声明。
+        config_epoch: 观测时的配置版本标签；`None` 表示未知。
+        state_epoch: 观测时的运行状态版本标签；`None` 表示未知。
+        origin: 事实来源（运行状态、显式配置等）。
+    """
+
+    subject_key: str = Field(min_length=1)
+    fact: dict[str, Any] = Field(default_factory=dict)
+    coverage: Coverage
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+    origin: EvidenceOrigin
+
+
+class CapabilityReadResult(StrictModel):
+    r"""能力对一次成功观测载荷的完整解释结果。
+
+    与 `EvidenceReadStatus` 对齐：即使载荷解析成功，也可能因为覆盖不完整或
+    无法建立闭域缺失证明而返回 `INCOMPLETE`。此时 `evidence` 可以为空，
+    但 `coverage` 仍应尽量保留，供上层决定是否继续取证。
+
+    Attributes:
+        status: 面向本次目标读取的取证状态。
+        coverage: 本次观测的覆盖声明；解析失败或未产生覆盖时可为 `None`。
+        evidence: 可提升为 `EvidenceRecord` 的事实草稿；无法形成确定事实时为空。
+    """
+
+    status: EvidenceReadStatus
+    coverage: Coverage | None = None
+    evidence: CapabilityEvidenceDraft | None = None
 
 
 class ReadCapability(Protocol):
@@ -36,14 +85,21 @@ class ReadCapability(Protocol):
     一个具体能力至少需要声明：
 
     \[
-    c=(o,\operatorname{Validate}_o,\operatorname{Semantics}_o),
+    c=(o,\mathcal A_o,\mathcal R_o,\operatorname{Validate}_o,
+    \operatorname{Interpret}_o,\nu_p,\nu_m),
     \]
 
-    其中 $o\in\Sigma^{+}$ 是唯一操作标识，$\operatorname{Validate}_o$ 校验请求的
-    参数与作用域，$\operatorname{Semantics}_o$ 描述该操作的结果语义、版本与
-    负向证明能力。具体实现可以携带更多字段，例如
-    `BgpRouteCapability` 的 `parser_version`、`semantic_model_version` 与
-    `negative_proof`；通用 Runtime 不应假定这些扩展字段一定存在。
+    其中：
+
+    - $o\in\Sigma^{+}$ 是唯一操作标识；
+    - $\mathcal A_o$ 是请求参数/作用域 Schema；
+    - $\mathcal R_o$ 是结果载荷 Schema `response_model`；
+    - $\operatorname{Validate}_o$ 校验请求；
+    - $\operatorname{Interpret}_o$ 定义“结果如何变成证据事实”的查询语义；
+    - $\nu_p$ 是解析器版本，$\nu_m$ 是语义模型版本。
+
+    具体实现可以携带更多字段，但通用 Runtime 只依赖上述最小面。
+    这样新增协议能力时，不需要修改 `ObservationInterpreter` 的分支。
 
     **不变量**
 
@@ -51,14 +107,27 @@ class ReadCapability(Protocol):
        内不得出现重复操作标识。
     2. **校验不等于执行**：`validate_request` 只检查契约，不发起 I/O，
        不产生 `ObservationRecord` 或 `EvidenceRecord`。
-    3. **失败必须显式**：参数缺失、类型不符、作用域不满足 Schema 时，
-       必须抛出 `ContractViolation`，不能被静默解释为正常网络状态。
-    4. **声明不等于事实**：能力存在只说明“支持这种读操作”，不证明本次
+    3. **结果 Schema 与查询语义由能力拥有**：`response_model` 声明结果形状，
+       `interpret_payload` 负责把已校验载荷解释为事实草稿、Coverage 与
+       取证状态；解释器不再硬编码协议分支。
+    4. **失败必须显式**：参数缺失、类型不符、作用域不满足 Schema 或载荷
+       无法解释时，必须抛出 `ContractViolation`，不能被静默解释为正常
+       网络状态。
+    5. **声明不等于事实**：能力存在只说明“支持这种读操作”，不证明本次
        查询成功、结果完整或覆盖满足闭域条件。
     """
 
     operation: ClassVar[str]
     # 该能力对应的唯一操作标识 $o \in \Sigma^{+}$；唯一性由 Registry 保证。
+
+    response_model: ClassVar[type[StrictModel]]
+    # 适配器成功回显规范化后的结果 Schema $\mathcal R_o$。
+
+    evidence_kind: ClassVar[str]
+    # 由该能力生成的证据种类后缀；用于构造稳定、可区分的 evidence_id。
+
+    parser_version: str
+    semantic_model_version: str | None
 
     def validate_request(self, request: ReadRequest) -> None:
         r"""校验给定请求的作用域与参数是否满足本能力的 Operation Schema。
@@ -69,6 +138,28 @@ class ReadCapability(Protocol):
         Raises:
             ContractViolation: 当请求操作不匹配、参数缺失、类型不符或
                 作用域超出本能力限定的范围时。
+        """
+        ...
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""把一次成功观测的原始载荷解释为能力定义的事实草稿。
+
+        本方法只做纯计算，不访问网络、不写 Ledger，也不决定最终 Claim 真值。
+        实现必须显式区分“明确观察到事实”与“覆盖不足、无法证明缺失”：
+        后者应返回 `INCOMPLETE`，不能伪造 `present=False` 的负向事实。
+
+        Args:
+            request: 原始只读请求，用于复核响应作用域是否越界。
+            payload: 适配器返回的原始载荷字典。
+
+        Returns:
+            能力定义的结构化解释结果。
+
+        Raises:
+            ContractViolation: 当载荷不符合 `response_model`，或响应作用域、
+                结果语义超出请求契约时。
         """
         ...
 
@@ -266,13 +357,79 @@ class BgpRouteScope(BgpRouteArgs):
         return json.dumps(parts, separators=(",", ":"))
 
 
+class BgpRouteEntry(StrictModel):
+    r"""`READ_BGP_ROUTE` 结果中的单条路由条目。
+
+    **selected 响应契约**
+
+    当前能力只承诺读取 Loc-RIB 中被优选（best/selected）的路由。因此：
+
+    1. 适配器返回的每个条目都必须对应一条 selected 路由；
+    2. `selected` 显式为 `False` 的条目不是本能力允许的结果，构造时直接失败；
+    3. 该字段缺省为 `True`，表示“在该能力契约下，返回条目按定义就是 selected”。
+
+    第 3 点不是把任意路径偷换成 selected，而是把“本操作只返回 selected”
+    写成能力契约。若要读取任意候选路径，必须新增能力声明与相应证据语义。
+
+    Attributes:
+        prefix: 匹配的网络前缀。
+        selected: 是否为 Loc-RIB 优选路径；本能力只接受 `True`。
+    """
+
+    prefix: RoutePrefix
+    selected: Literal[True] = True
+
+    @field_validator("selected", mode="before")
+    @classmethod
+    def require_selected_route(cls, value: object) -> object:
+        r"""拒绝任何非 `True` 的选路标记，包括 `False`、`0`/`1` 与字符串。
+
+        使用 `is True` 而不是真值判断，避免适配器把“非优选路径”或
+        数值型标志混入 selected 结果。
+        """
+        if value is not True:
+            raise ValueError("only selected routes are supported")
+        return value
+
+
+class BgpRouteResponse(StrictModel):
+    r"""`READ_BGP_ROUTE` 适配器成功回显的规范化结果载荷契约。
+
+    该模型是能力结果 Schema 的一部分，从解释器中收回能力层，确保
+    “结果形状 + 查询语义”由同一声明拥有。
+
+    **不变量**
+
+    1. 实际采集作用域必须与请求作用域完全一致；
+    2. `selection` 只能是 `selected`；本能力不支持 `any`；
+    3. 每条路由条目都必须是 selected 路径；
+    4. `completeness` 只描述本次覆盖，不自动等于闭域负向证明能力；
+    5. Epoch 允许未知，但未知不能解释为与任意版本兼容。
+
+    Attributes:
+        scope: 适配器实际采集的 BGP 路由多维作用域。
+        selection: 结果对应的选路语义；当前只允许 `selected`。
+        routes: 采集到的路由条目列表。
+        completeness: 覆盖完整度（`COMPLETE`、`PARTIAL`、`UNKNOWN`）。
+        config_epoch: 设备当前的配置 Epoch 标识。
+        state_epoch: 设备当前的运行状态 Epoch 标识。
+    """
+
+    scope: BgpRouteScope
+    selection: Literal["selected"] = "selected"
+    routes: list[BgpRouteEntry]
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+
 class BgpRouteCapability(StrictModel):
     r"""BGP Loc-RIB 精确前缀只读查询能力（`READ_BGP_ROUTE`）。
 
     该能力声明：
 
     \[
-    c_{\mathrm{bgp}}=(o,\mathcal A_o,\mathcal S_o,\nu_p,\nu_m,n),
+    c_{\mathrm{bgp}}=(o,\mathcal A_o,\mathcal S_o,\mathcal R_o,\nu_p,\nu_m,n),
     \]
 
     其中：
@@ -280,6 +437,7 @@ class BgpRouteCapability(StrictModel):
     - $o$ 为 `READ_BGP_ROUTE` 操作标识；
     - $\mathcal A_o$ 为 `BgpRouteArgs` 参数 Schema；
     - $\mathcal S_o$ 为 `BgpRouteScope` 作用域 Schema；
+    - $\mathcal R_o$ 为 `BgpRouteResponse` 结果 Schema；
     - $\nu_p$ 为适配器回显解析器版本 `parser_version`；
     - $\nu_m$ 为网络语义模型版本 `semantic_model_version`；
     - $n$ 为适配器声明的负向证明能力 `negative_proof`。
@@ -294,10 +452,12 @@ class BgpRouteCapability(StrictModel):
        `negative_proof = CLOSED_WORLD`，要证明“不存在”仍必须同时满足
        实际 `Coverage.completeness = COMPLETE`、覆盖域与 Claim 域一致，
        以及查询语义可靠；能力字段本身不能替代运行时覆盖检查。
-    4. **能力不执行查询**：本类只描述请求 Schema 与适配器承诺，不产生
+    4. **能力不执行查询**：本类只描述请求/结果 Schema 与适配器承诺；
+       `interpret_payload` 只产生事实草稿，不写 Ledger，也不生成
        `ObservationRecord` 或 `EvidenceRecord`。
     5. **当前只支持优选路由**：`selection = selected` 表示本能力只承诺读取
-       Loc-RIB 中被优选的最佳路由；若要支持 `EXISTS(..., selection="any")`，
+       Loc-RIB 中被优选的最佳路由；结果载荷也必须声明 `selection=selected`
+       且每条路由为 selected。若要支持 `EXISTS(..., selection="any")`，
        需要新的能力声明与证据语义，不能直接复用本类。
 
     **特别不能混同的事**
@@ -320,6 +480,8 @@ class BgpRouteCapability(StrictModel):
     # 当前能力只承诺读取 Loc-RIB 中被优选（selected）的路由；
     # "any" 需要新的能力声明与相应证据语义。
     selection: ClassVar[str] = "selected"
+    response_model: ClassVar[type[StrictModel]] = BgpRouteResponse
+    evidence_kind: ClassVar[str] = "bgp-route"
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
     # UNKNOWN 是保守默认值：未声明闭域能力时，空结果不能解释为“不存在”。
@@ -369,6 +531,71 @@ class BgpRouteCapability(StrictModel):
             )
         except ValidationError as exc:
             raise ContractViolation(f"invalid {self.operation} request parameters") from exc
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""解释 `READ_BGP_ROUTE` 回显并生成 BGP 路由事实草稿。
+
+        **查询语义**
+
+        1. 先校验请求作用域，再用 `BgpRouteResponse` 校验结果 Schema；
+        2. 结果作用域必须与请求作用域完全一致，且所有条目前缀必须等于请求前缀；
+        3. `selection` 必须是 `selected`，路由条目必须是 selected 路径；
+        4. 有路由 = 正向存在见证；无路由只有在
+           `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
+        5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失。
+
+        Args:
+            request: 原始 `READ_BGP_ROUTE` 请求。
+            payload: 适配器上报的规范化结果载荷。
+
+        Returns:
+            包含取证状态、Coverage 与可选事实草稿的能力结果。
+
+        Raises:
+            ContractViolation: 请求作用域非法、载荷不符合结果 Schema、
+                响应越界或选路语义不是 `selected` 时。
+        """
+        scope = self.requested_scope(request)
+        try:
+            body = BgpRouteResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid BGP route response or request") from exc
+        if body.selection != self.selection:
+            raise ContractViolation(
+                f"invalid BGP route response or request: selection must be {self.selection}"
+            )
+        if body.scope != scope or any(route.prefix != scope.prefix for route in body.routes):
+            raise ContractViolation("response outside the exact route scope")
+
+        coverage = Coverage(
+            domain=body.scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        present = bool(body.routes)
+        if not present and not can_prove_absence(coverage, scope.domain):
+            # 空结果 + 覆盖不足/开域：只能说明“未完成取证”，不能形成不存在事实。
+            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={"prefix": str(scope.prefix), "present": present},
+                coverage=coverage,
+                config_epoch=body.config_epoch,
+                state_epoch=body.state_epoch,
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
 
     def validate_request(self, request: ReadRequest) -> None:
         r"""校验读取请求的 Operation Schema 合法性。

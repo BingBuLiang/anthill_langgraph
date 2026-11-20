@@ -1,14 +1,20 @@
-"""Turn successful, scoped observations into versioned network facts."""
+r"""将成功且作用域对齐的观测转换为带版本的网络事实。
 
-from pydantic import Field, ValidationError
+本模块只保留与协议无关的解释骨架：
+
+- 校验观测与请求身份一致；
+- 把执行失败映射为取证状态，绝不冒充网络事实；
+- 调用已注册能力的 `interpret_payload` 获得结果 Schema 与查询语义；
+- 统一绑定 `evidence_id`、`observation_id`、Case、采集时间与版本。
+
+协议相关的响应模型、作用域复核、正负事实推导由 `ReadCapability` 契约
+提供，解释器不再按 BGP 分支硬编码。
+"""
+
+from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    EvidenceReadStatus,
-    ObservationStatus,
-)
+from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
 from anthill.contracts.errors import (
     ContractViolation,
     ObservationProcessingError,
@@ -16,44 +22,20 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.network import ReadRequest
-from anthill.evidence.coverage import can_prove_absence
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import (
-    BgpRouteCapability,
-    BgpRouteScope,
+    BgpRouteEntry,
+    BgpRouteResponse,
     CapabilityRegistry,
-    RoutePrefix,
 )
 
-
-class BgpRouteEntry(StrictModel):
-    r"""规范化的单条 BGP 路由条目。
-
-    Attributes:
-        prefix: 匹配的网络前缀。
-    """
-
-    prefix: RoutePrefix
-
-
-class BgpRouteResponse(StrictModel):
-    r"""适配器上报的 BGP 路由规范化输出载荷契约。
-
-    包含实际查询覆盖的作用域、查询到的路由条目列表、覆盖完整度以及设备版本 Epoch。
-
-    Attributes:
-        scope: 适配器实际采集的 BGP 路由多维作用域。
-        routes: 采集到的路由条目列表。
-        completeness: 覆盖完整度（`COMPLETE`、`PARTIAL`、`UNKNOWN`）。
-        config_epoch: 设备当前的配置 Epoch 标识。
-        state_epoch: 设备当前的运行状态 Epoch 标识。
-    """
-
-    scope: BgpRouteScope
-    routes: list[BgpRouteEntry]
-    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
-    config_epoch: str | None = Field(default=None, min_length=1)
-    state_epoch: str | None = Field(default=None, min_length=1)
+# 兼容旧的导入路径；权威定义在 `anthill.network.capabilities`。
+__all__ = [
+    "BgpRouteEntry",
+    "BgpRouteResponse",
+    "InterpretationResult",
+    "ObservationInterpreter",
+]
 
 
 class InterpretationResult(StrictModel):
@@ -74,7 +56,7 @@ class InterpretationResult(StrictModel):
 
 
 class ObservationInterpreter:
-    r"""原始网络观测到结构化证据的解释与锚定器（L2 Observation Interpreter）。
+    r"""原始网络观测到结构化证据的通用解释与锚定器（L2 Observation Interpreter）。
 
     **形式化流程（设计文档 3.1 & 3.2 节）**
 
@@ -90,18 +72,24 @@ class ObservationInterpreter:
        绝对不将执行失败当作网络事实。
 
     2. **意图特异完整性与负向证明门禁（Intent-Specific Completeness & Absence Proof）**：
-       校验适配器返回的作用域与前缀是否与请求严格对齐；当路由为空（`present == False`）时，
-       严格通过 `can_prove_absence(coverage, scope.domain)` 检验是否具备闭域完全覆盖。
-       若不满足闭域契约（如 `PARTIAL` 覆盖或开域假定），绝不能断言路由不存在，
-       必须返回 `EvidenceReadStatus.INCOMPLETE` 且不生成负向事实。
+       本关口的具体语义由能力契约实现：能力必须复核响应作用域与请求作用域，
+       并在空结果时检查 `can_prove_absence`；解释器只消费能力返回的
+       `EvidenceReadStatus` 与 `Coverage`，不替能力猜测缺失含义。
 
     3. **有效状态归一化（Effective State Normalization）**：
-       将观测内容转换为规范化的事实载荷（`fact={"prefix": ..., "present": ...}`），
-       并严格声明数据来源途径为 `EvidenceOrigin.OBSERVED_STATE`。
+       能力通过 `interpret_payload` 把观测内容转换为规范化事实草稿；
+       解释器不再硬编码任何协议字段。
 
     4. **上下文锚定（Contextual Anchoring）**：
-       为提炼出的证据绑定来源观测标识（`observation_id`）、精确主体键（`domain`）、
-       覆盖范围（`Coverage`）以及带有物理时间戳与 Epoch 的版本锚点（`VersionAnchor`）。
+       解释器为能力返回的事实草稿绑定来源观测标识（`observation_id`）、
+       精确主体键、覆盖范围（`Coverage`）以及带有物理时间戳与 Epoch 的
+       版本锚点（`VersionAnchor`），并补充解析器/语义模型版本。
+
+    **职责边界**
+
+    - 能力回答“这次回显意味着什么事实”；
+    - 解释器回答“这条事实来自哪次观测、属于哪个 Case、绑定哪个版本”；
+    - Checker 回答“这条事实是否足以裁决 Claim”。
     """
 
     def __init__(self, capabilities: CapabilityRegistry) -> None:
@@ -151,56 +139,38 @@ class ObservationInterpreter:
             capability = self._capabilities.get(request.operation)
         except UnsupportedCapability as exc:
             raise ObservationProcessingError(
-                observation.observation_id, "no registered interpreter"
+                observation.observation_id, "no registered capability"
             ) from exc
-        if not isinstance(capability, BgpRouteCapability):
-            raise ObservationProcessingError(
-                observation.observation_id, "no registered interpreter"
-            )
         if not observation.payload:
             return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
 
         try:
-            scope = capability.requested_scope(request)
-            body = BgpRouteResponse.model_validate(observation.payload)
+            result = capability.interpret_payload(request, observation.payload)
         except (ContractViolation, ValidationError) as exc:
-            raise ObservationProcessingError(
-                observation.observation_id, "invalid BGP route response or request"
-            ) from exc
+            # 能力契约要求显式失败；这里保留能力给出的原因，便于定位越界或
+            # Schema 不匹配，而不是把解析失败静默成“没有对象”。
+            raise ObservationProcessingError(observation.observation_id, str(exc)) from exc
 
-        if body.scope != scope or any(route.prefix != scope.prefix for route in body.routes):
-            raise ObservationProcessingError(
-                observation.observation_id, "response outside the exact route scope"
-            )
+        if result.evidence is None:
+            return InterpretationResult(status=result.status, coverage=result.coverage)
 
-        coverage = Coverage(
-            domain=body.scope.domain,
-            completeness=body.completeness,
-            negative_proof=capability.negative_proof,
-        )
-        present = bool(body.routes)
-        if not present and not can_prove_absence(coverage, scope.domain):
-            return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
-
+        draft = result.evidence
         record = EvidenceRecord(
-            evidence_id=f"ev:{observation.observation_id}:bgp-route",
+            evidence_id=f"ev:{observation.observation_id}:{capability.evidence_kind}",
             observation_id=observation.observation_id,
             case_id=observation.case_id,
-            subject_key=scope.domain,
-            fact={"prefix": str(scope.prefix), "present": present},
-            coverage=coverage,
+            subject_key=draft.subject_key,
+            fact=draft.fact,
+            coverage=draft.coverage,
             version=VersionAnchor(
                 observed_at=observation.collected_at,
-                config_epoch=body.config_epoch,
-                state_epoch=body.state_epoch,
+                config_epoch=draft.config_epoch,
+                state_epoch=draft.state_epoch,
             ),
-            origin=EvidenceOrigin.OBSERVED_STATE,
+            origin=draft.origin,
             parser_version=capability.parser_version,
             semantic_model_version=capability.semantic_model_version,
         )
-        status = (
-            EvidenceReadStatus.ACQUIRED
-            if coverage.completeness is CoverageCompleteness.COMPLETE
-            else EvidenceReadStatus.INCOMPLETE
+        return InterpretationResult(
+            status=result.status, coverage=draft.coverage, records=(record,)
         )
-        return InterpretationResult(status=status, coverage=coverage, records=(record,))

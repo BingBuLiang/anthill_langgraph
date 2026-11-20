@@ -1,16 +1,20 @@
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
+from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,
+    EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
 )
 from anthill.contracts.errors import ContractViolation, ObservationProcessingError
-from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.applicability import (
     EvidenceApplicability,
@@ -19,9 +23,15 @@ from anthill.evidence.applicability import (
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
-from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.capabilities import (
+    READ_BGP_ROUTE,
+    BgpRouteCapability,
+    CapabilityEvidenceDraft,
+    CapabilityReadResult,
+    CapabilityRegistry,
+)
 from anthill.network.gateway import GatekeepingReadGateway
 
 TIME = datetime(2026, 1, 20, tzinfo=UTC)
@@ -331,3 +341,91 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
     assert initial.fact["present"] is True
     assert later.fact["present"] is False
     assert assess_joint_applicability(initial, later) is EvidenceApplicability.NOT_APPLICABLE
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"selection": "any"},
+        {"routes": [{"prefix": "192.0.2.0/24", "selected": False}]},
+        {"routes": [{"prefix": "192.0.2.0/24", "selected": 1}]},
+    ],
+)
+async def test_route_response_contract_rejects_non_selected_payloads(updates) -> None:
+    payload = route_payload(present=True) | updates
+    gateway, _, _, interpreter = pipeline(FakeResponse(payload=payload))
+    request = route_request()
+    observation = await gateway.read(request)
+
+    with pytest.raises(ObservationProcessingError, match="route response|selected"):
+        interpreter.interpret(request, observation)
+
+
+class _StaticResponse(StrictModel):
+    value: int
+    epoch: str | None = None
+
+
+class _StaticCapability:
+    operation = "READ_STATIC"
+    response_model = _StaticResponse
+    evidence_kind = "static-value"
+    parser_version = "static-1"
+    semantic_model_version = None
+
+    def validate_request(self, request: ReadRequest) -> None:
+        if request.operation != self.operation:
+            raise ContractViolation("wrong operation")
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        body = _StaticResponse.model_validate(payload)
+        coverage = Coverage(
+            domain="static:1",
+            completeness=CoverageCompleteness.COMPLETE,
+            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+        )
+        return CapabilityReadResult(
+            status=EvidenceReadStatus.ACQUIRED,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key="static:1",
+                fact={"value": body.value},
+                coverage=coverage,
+                config_epoch=body.epoch,
+                state_epoch=body.epoch,
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
+
+
+def test_interpreter_uses_capability_result_schema_and_semantics() -> None:
+    capabilities = CapabilityRegistry([_StaticCapability()])
+    request = ReadRequest(
+        request_id="static-1",
+        case_id="case-1",
+        device="CE",
+        operation="READ_STATIC",
+    )
+    observation = ObservationRecord(
+        observation_id="obs:static-1",
+        request_id=request.request_id,
+        case_id=request.case_id,
+        device=request.device,
+        operation=request.operation,
+        status=ObservationStatus.SUCCEEDED,
+        collected_at=TIME,
+        payload={"value": 7, "epoch": "E1"},
+        request=request,
+    )
+
+    result = ObservationInterpreter(capabilities).interpret_result(request, observation)
+
+    (record,) = result.records
+    assert record.fact == {"value": 7}
+    assert record.coverage.domain == "static:1"
+    assert record.origin is EvidenceOrigin.OBSERVED_STATE
+    assert record.parser_version == "static-1"
+    assert record.semantic_model_version is None
+    assert record.evidence_id == "ev:obs:static-1:static-value"
