@@ -2,10 +2,11 @@
 
 import json
 from collections.abc import Iterable
-from typing import Annotated, ClassVar, Literal, Protocol
+from typing import ClassVar, Literal, Protocol
 
-from pydantic import BeforeValidator, Field, IPvAnyNetwork, ValidationError, model_validator
+from pydantic import Field, ValidationError, model_validator
 
+from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import NegativeProofStatus
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
@@ -77,19 +78,6 @@ class CapabilityRegistry:
             return self._operations[operation]
         except KeyError:
             raise UnsupportedCapability(operation) from None
-
-
-def _require_cidr(value: object) -> str:
-    r"""强制校验字符串包含显式 CIDR 前缀长度斜杠。"""
-    if isinstance(value, str):
-        _, separator, length = value.partition("/")
-        if separator and length.isascii() and length.isdecimal():
-            return value
-    raise ValueError("prefix must be a CIDR string")
-
-
-type RoutePrefix = Annotated[IPvAnyNetwork, BeforeValidator(_require_cidr)]
-"""严格要求显式 CIDR 斜杠表示法的 IP 网络前缀类型。"""
 
 
 class BgpRouteArgs(StrictModel):
