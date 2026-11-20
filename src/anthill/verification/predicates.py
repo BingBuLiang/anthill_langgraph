@@ -9,7 +9,9 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import ObjectType, PredicateName
 from anthill.contracts.errors import ContractViolation, InvalidClaim
 from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs
+from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.objects import ObjectSchemaRegistry
+from anthill.verification.semantics import SemanticModelDescriptor
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class PredicateSpec:
     subject_types: frozenset[ObjectType]
     args_model: type[StrictModel]
     checker_id: str
+    semantic_model: SemanticModelDescriptor | None = None
 
 
 class PredicateRegistry:
@@ -31,6 +34,11 @@ class PredicateRegistry:
         if spec.name in self._specs:
             raise ContractViolation(f"duplicate predicate: {spec.name.value}")
         self._specs[spec.name] = spec
+
+    @property
+    def specifications(self) -> tuple[PredicateSpec, ...]:
+        """Snapshot of registered predicate schemas for planner prompting."""
+        return tuple(self._specs.values())
 
     def validate(self, claim: AtomicClaim) -> tuple[PredicateSpec, StrictModel]:
         """Validate predicate applicability and arguments after subject validation."""
@@ -62,6 +70,10 @@ class PredicateRegistry:
                 raise InvalidClaim(str(exc)) from exc
             args = args.model_copy(update={"expected": expected})
 
+        if isinstance(args, PolicyEvaluatesToArgs):
+            if args.policy_name != claim.subject.identity.get("policy_name"):
+                raise InvalidClaim("policy_name must equal routing policy object identity")
+
         return spec, args
 
 
@@ -88,7 +100,8 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             name=PredicateName.POLICY_EVALUATES_TO,
             subject_types=frozenset({ObjectType.ROUTING_POLICY}),
             args_model=PolicyEvaluatesToArgs,
-            checker_id="frr.route-map-prefix-exact.v1",
+            checker_id=FRR_PREFIX_MODEL.evaluator_id,
+            semantic_model=FRR_PREFIX_MODEL,
         )
     )
     return registry

@@ -87,8 +87,6 @@ POLICY_EVALUATION = EvaluationContext(
     config_epoch="C1",
     state_epoch="S1",
     checker_model_version=POLICY_MODEL_VERSION,
-    semantics_profile_id=PROFILE.profile_id,
-    semantics_profile_digest=PROFILE.digest,
 )
 
 

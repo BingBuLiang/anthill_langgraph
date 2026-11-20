@@ -1,22 +1,51 @@
-"""Illustrative Host admission boundary (not a replacement for the Gateway guard).
+"""Host authority boundary for issuing assignments and admitting verification plans.
 
-Trust boundary: only the Host invokes issue(). Source parameters must be fetched
-from authoritative repositories, never copied unverified from Agent JSON.
+Host callers supply authoritative Case, Assignment, and budget state.
+Agent JSON supplies the plan proposal.
 Persistence of assignment + budget reservation must be transactionally designed
 when the project adopts a database-backed Host.
 """
-from collections.abc import Collection, Mapping
-from datetime import datetime
+
+import json
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import BudgetResource
+from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.goals import (
-    LocalBudgetGrant, ResourceQuota,
-    VerificationAssignment, VerificationGoal,
+    ClaimProposal,
+    LocalBudgetGrant,
+    ResourceQuota,
+    VerificationAssignment,
+    VerificationGoal,
+    VerificationPlanProposal,
 )
-from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.network import ReadRequest
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.verification.objects import (
+    IncompleteObjectIdentity,
+    ObjectIdentity,
+    ObjectSchemaRegistry,
+)
+from anthill.verification.predicates import PredicateSpec
+from anthill.verification.requirements import (
+    EvidenceQueryOption,
+    EvidenceRequirementPlan,
+    EvidenceRequirementResolver,
+    MissingRequirementRule,
+    RequirementResolution,
+)
+from anthill.verification.semantics import SemanticsProfile
 
 
 def issue_verification_assignment(
@@ -67,10 +96,16 @@ def issue_verification_assignment(
         raise UnsupportedCapability("goal requested unknown operations")
     if not set(requested_operations).issubset(host_authorized_operations):
         raise PermissionDenied("goal requested unauthorized operations")
-    if not isinstance(wall_time_seconds, int) or isinstance(wall_time_seconds, bool) or wall_time_seconds <= 0:
+    if (
+        not isinstance(wall_time_seconds, int)
+        or isinstance(wall_time_seconds, bool)
+        or wall_time_seconds <= 0
+    ):
         raise ContractViolation("wall_time_seconds must be positive integer")
-    if not quotas or any(not isinstance(r, BudgetResource) or not isinstance(v, int)
-                         or isinstance(v, bool) or v <= 0 for r, v in quotas.items()):
+    if not quotas or any(
+        not isinstance(r, BudgetResource) or not isinstance(v, int) or isinstance(v, bool) or v <= 0
+        for r, v in quotas.items()
+    ):
         raise ContractViolation("quota values must be positive integers")
 
     grant = VerificationAssignment(
@@ -92,3 +127,439 @@ def issue_verification_assignment(
     # The Host must serialize this with issuance/persistence under one transaction.
     case_budget.reserve(budget_lease_ref, dict(quotas))
     return grant
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionIssue:
+    code: str
+    reason: str
+    index: int | None = None
+    missing_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedClaim:
+    index: int
+    claim_id: str
+    proposal: ClaimProposal
+    evaluation: EvaluationContext
+    evidence_plan: EvidenceRequirementPlan
+    semantic_confirmation_pending: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateClaim:
+    index: int
+    claim_id: str
+    first_index: int
+    proposal: ClaimProposal
+    code: Literal["DEDUPLICATED"] = "DEDUPLICATED"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanAdmissionResult:
+    goal_id: str | None = None
+    accepted: tuple[AdmittedClaim, ...] = ()
+    rejected: tuple[AdmissionIssue, ...] = ()
+    blocked: tuple[AdmissionIssue, ...] = ()
+    deduplicated: tuple[DuplicateClaim, ...] = ()
+    plan_error: AdmissionIssue | None = None
+    discovery_intent: str | None = None
+    stopping_rationale: str | None = None
+
+
+def stable_claim_id(case_id: str, claim: AtomicClaim) -> str:
+    """Derive an identity from the Case and an already normalized claim."""
+    payload = json.dumps(
+        [case_id, claim.model_dump(mode="json")],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return "claim:" + sha256(payload.encode("utf-8")).hexdigest()
+
+
+def admit_verification_plan(
+    raw_plan: Mapping[str, object] | str | bytes | VerificationPlanProposal,
+    *,
+    assignment_ref: str,
+    assignments: Mapping[str, VerificationAssignment],
+    revoked_assignment_refs: Collection[str],
+    case: CaseRecord,
+    diagnosis_revision: int,
+    active_scope: InvestigationScope,
+    now: datetime,
+    case_budget: BudgetLedger,
+    permissions: ReadPermissionPolicy,
+    checker_ids: Collection[str],
+    resolver: EvidenceRequirementResolver,
+    evaluation_for: Callable[[AtomicClaim], EvaluationContext],
+    available_evidence: Iterable[EvidenceRecord] = (),
+    parser_version: str | None = None,
+    profiles: Mapping[str, SemanticsProfile] | None = None,
+    known_claim_ids: Mapping[str, str] | None = None,
+) -> PlanAdmissionResult:
+    """Process an Agent proposal using Host-owned assignment, context, and registries.
+
+    The assignment ref is selected by the Host session. The mapping, revocations,
+    diagnosis revision and evaluation callback must come from authoritative state.
+    Budget is inspected against the existing reservation lease. Execution must
+    recheck and account for resources through the Host and Gateway.
+    """
+    try:
+        raw = (
+            raw_plan.model_dump()
+            if isinstance(raw_plan, VerificationPlanProposal)
+            else json.loads(raw_plan)
+            if isinstance(raw_plan, (str, bytes))
+            else raw_plan
+        )
+        if not isinstance(raw, Mapping):
+            raise ValueError("plan must be a JSON object")
+        envelope, candidates = VerificationPlanProposal.parse_envelope(raw)
+    except ValueError as exc:
+        return PlanAdmissionResult(plan_error=AdmissionIssue("INVALID_PLAN", _error_reason(exc)))
+
+    assignment = assignments.get(assignment_ref)
+    issue = _check_assignment(
+        assignment_ref,
+        assignment,
+        revoked_assignment_refs,
+        case,
+        active_scope,
+        envelope.goal_id,
+        diagnosis_revision,
+        now,
+    )
+    if issue is not None:
+        return PlanAdmissionResult(goal_id=envelope.goal_id, plan_error=issue)
+    assert assignment is not None
+
+    accepted: list[AdmittedClaim] = []
+    rejected: list[AdmissionIssue] = []
+    blocked: list[AdmissionIssue] = []
+    duplicates: list[DuplicateClaim] = []
+    seen: dict[str, AdmittedClaim] = {}
+    evidence = tuple(available_evidence)
+    goal = assignment.goal
+    allowed_refs = set(goal.hypothesis_refs + goal.critical_unknown_refs + goal.causal_link_refs)
+
+    for index, candidate in enumerate(candidates):
+        try:
+            proposal = ClaimProposal.model_validate(candidate)
+            subject, spec, args = resolver.validate_claim(proposal.claim)
+            claim = _normalize_claim(proposal.claim, subject, args.model_dump(mode="python"))
+            key = stable_claim_id(case.case_id, claim)
+            proposal = ClaimProposal.model_validate(
+                {
+                    "claim": claim,
+                    "role": proposal.role,
+                    "relevance": proposal.relevance,
+                    "addresses_refs": proposal.addresses_refs,
+                }
+            )
+        except IncompleteObjectIdentity as exc:
+            rejected.append(
+                AdmissionIssue(
+                    "INCOMPLETE_OBJECT_IDENTITY", str(exc), index, tuple(sorted(exc.missing_keys))
+                )
+            )
+            continue
+        except (ContractViolation, ValueError) as exc:
+            rejected.append(AdmissionIssue("INVALID_CLAIM", _error_reason(exc), index))
+            continue
+
+        if not allowed_refs.issuperset(proposal.addresses_refs):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_GOAL_REFERENCE", "Use references from the assigned goal.", index
+                )
+            )
+            continue
+
+        target = _investigation_target(claim)
+        if (
+            target is None
+            or not assignment.granted_scope.contains_exact_target(target)
+            or not active_scope.contains_exact_target(target)
+        ):
+            blocked.append(
+                AdmissionIssue(
+                    "OUT_OF_GRANTED_SCOPE", "Ask the Host to approve the exact claim target.", index
+                )
+            )
+            continue
+        if target.device not in case.task.readable_devices or target.device in (
+            case.task.denied_read_devices
+        ):
+            blocked.append(AdmissionIssue("READ_NOT_AUTHORIZED", "Device is not readable.", index))
+            continue
+
+        previous = seen.get(key)
+        if previous is not None:
+            duplicates.append(DuplicateClaim(index, previous.claim_id, previous.index, proposal))
+            continue
+
+        if spec.checker_id not in checker_ids:
+            blocked.append(
+                AdmissionIssue(
+                    "CHECKER_UNAVAILABLE", f"Checker {spec.checker_id} is not installed.", index
+                )
+            )
+            continue
+        evaluation = evaluation_for(claim)
+        profile = profiles.get(spec.checker_id) if profiles is not None else None
+        if issue := _semantic_preflight(spec, target, evaluation, profile, parser_version, index):
+            blocked.append(issue)
+            continue
+
+        try:
+            preview = resolver.preview(
+                RequirementResolution(
+                    claim,
+                    subject,
+                    args,
+                    evaluation,
+                    case.case_id,
+                    evidence,
+                    parser_version,
+                    resolver.capabilities,
+                )
+            )
+        except MissingRequirementRule as exc:
+            blocked.append(AdmissionIssue("REQUIREMENT_RULE_UNAVAILABLE", str(exc), index))
+            continue
+        if preview.unimplemented:
+            blocked.append(
+                AdmissionIssue(
+                    "REQUIREMENT_RULE_UNAVAILABLE",
+                    preview.unresolved_reason or "Evidence requirement is unimplemented.",
+                    index,
+                )
+            )
+            continue
+
+        usable_evidence = bool(preview.satisfied_needs and not preview.missing_needs)
+        options = (
+            []
+            if usable_evidence
+            else [
+                option
+                for option in preview.query_options
+                if _authorized_option(option, target, case, assignment, permissions, resolver)
+            ]
+        )
+        if not usable_evidence and not options:
+            code = "READ_NOT_AUTHORIZED" if preview.query_options else "CAPABILITY_UNAVAILABLE"
+            reason = (
+                "No query candidate passes the current grant and read capability checks."
+                if preview.query_options
+                else preview.unresolved_reason or "No usable evidence or supported read path."
+            )
+            blocked.append(AdmissionIssue(code, reason, index))
+            continue
+        resources = (BudgetResource.VERIFY_STEP,)
+        if not usable_evidence:
+            resources += (BudgetResource.NETWORK_READ,)
+        if not _budget_covers(assignment, case_budget, resources, accepted):
+            blocked.append(
+                AdmissionIssue(
+                    "BUDGET_EXCEEDED", "The active assignment lease has insufficient quota.", index
+                )
+            )
+            continue
+
+        # Only accepted candidates enter the normal Resolver interface.
+        plan = resolver.resolve(
+            claim,
+            evaluation,
+            case_id=case.case_id,
+            evidence=evidence,
+            parser_version=parser_version,
+        )
+        plan = plan.model_copy(
+            update={"query_options": [option for option in plan.query_options if option in options]}
+        )
+        claim_id = known_claim_ids.get(key, key) if known_claim_ids is not None else key
+        admitted = AdmittedClaim(
+            index, claim_id, proposal, evaluation, plan, spec.semantic_model is not None
+        )
+        accepted.append(admitted)
+        seen[key] = admitted
+
+    return PlanAdmissionResult(
+        goal_id=envelope.goal_id,
+        accepted=tuple(accepted),
+        rejected=tuple(rejected),
+        blocked=tuple(blocked),
+        deduplicated=tuple(duplicates),
+        discovery_intent=envelope.discovery_intent,
+        stopping_rationale=envelope.stopping_rationale,
+    )
+
+
+def _error_reason(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return ". ".join(
+            f"{'.'.join(map(str, item['loc'])) or 'input'}: {item['msg']}" for item in exc.errors()
+        )
+    return str(exc)
+
+
+def _check_assignment(
+    assignment_ref: str,
+    assignment: VerificationAssignment | None,
+    revoked: Collection[str],
+    case: CaseRecord,
+    active_scope: InvestigationScope,
+    goal_id: str,
+    diagnosis_revision: int,
+    now: datetime,
+) -> AdmissionIssue | None:
+    if assignment_ref in revoked:
+        return AdmissionIssue("ASSIGNMENT_REVOKED", "The Host revoked the assignment.")
+    if assignment is None or assignment.assignment_ref != assignment_ref:
+        return AdmissionIssue("ASSIGNMENT_NOT_FOUND", "No authoritative assignment exists.")
+    if assignment.goal.goal_id != goal_id:
+        return AdmissionIssue("GOAL_MISMATCH", "The proposal does not match the assigned goal.")
+    if case.case_id != assignment.goal.case_id or active_scope.case_id != case.case_id:
+        return AdmissionIssue(
+            "CASE_MISMATCH", "The assignment or active scope belongs to another Case."
+        )
+    if case.status not in {CaseStatus.CREATED, CaseStatus.RUNNING}:
+        return AdmissionIssue("CASE_INACTIVE", "The current Case is closed.")
+    if assignment.goal.diagnosis_revision != diagnosis_revision:
+        return AdmissionIssue("STALE_DIAGNOSIS_REVISION", "Ask the Host for a current assignment.")
+    deadline = min(
+        assignment.expires_at,
+        assignment.budget.deadline_at,
+        assignment.issued_at + timedelta(seconds=assignment.budget.wall_time_seconds),
+    )
+    if not assignment.issued_at <= now < deadline:
+        return AdmissionIssue(
+            "ASSIGNMENT_INACTIVE", "The assignment is outside its validity window."
+        )
+    return None
+
+
+def _normalize_claim(
+    claim: AtomicClaim, subject: ObjectIdentity, args: dict[str, object]
+) -> AtomicClaim:
+    identity = {key: str(value) for key, value in subject.model_dump(mode="json").items()}
+    scope = ObjectSchemaRegistry.normalized_scope(subject, claim.scope)
+    return AtomicClaim.model_validate(
+        {
+            "predicate": claim.predicate,
+            "subject": {"object_type": claim.subject.object_type, "identity": identity},
+            "args": args,
+            "scope": scope,
+            "polarity": claim.polarity,
+        }
+    )
+
+
+def _investigation_target(claim: AtomicClaim) -> InvestigationTarget | None:
+    identity = claim.subject.identity
+    if not InvestigationTarget.model_fields.keys() >= identity.keys():
+        return None
+    parts = claim.scope.model_dump() | identity
+    if "input_prefix" in claim.args:
+        prefix = claim.args["input_prefix"]
+        if "prefix" in parts and parts["prefix"] != prefix:
+            return None
+        parts["prefix"] = prefix
+    return InvestigationTarget.model_validate(parts)
+
+
+def _semantic_preflight(
+    spec: PredicateSpec,
+    target: InvestigationTarget,
+    evaluation: EvaluationContext,
+    profile: SemanticsProfile | None,
+    parser_version: str | None,
+    index: int,
+) -> AdmissionIssue | None:
+    model = spec.semantic_model
+    if model is None:
+        return None
+    if (
+        target.afi_safi not in model.afi_safi
+        or target.stage not in model.stages
+        or evaluation.checker_model_version != model.model_version
+        or (
+            profile is not None
+            and (
+                not model.accepts(profile)
+                or not profile.platform_versions
+                or (
+                    parser_version is not None
+                    and parser_version not in profile.parser.parser_versions
+                )
+            )
+        )
+    ):
+        return AdmissionIssue(
+            "SEMANTIC_PROFILE_UNAVAILABLE", "No compatible evaluator profile for this scope.", index
+        )
+    return None
+
+
+def _authorized_option(
+    option: EvidenceQueryOption,
+    target: InvestigationTarget,
+    case: CaseRecord,
+    assignment: VerificationAssignment,
+    permissions: ReadPermissionPolicy,
+    resolver: EvidenceRequirementResolver,
+) -> bool:
+    if option.operation not in assignment.allowed_operations:
+        return False
+    selectors = {"peer", "prefix", "stage", "policy_name"}
+    if not selectors.issuperset(option.args) or any(
+        not isinstance(value, str) for value in option.args.values()
+    ):
+        return False
+    # In P0 a query must prove the same exact selector. Unknown arguments and
+    # omitted dimensions on a narrower claim never expand a grant.
+    try:
+        query_target = InvestigationTarget.model_validate(
+            option.scope.model_dump() | {"device": option.device} | option.args
+        )
+        if not query_target.matches_exactly(target):
+            return False
+        request = ReadRequest(
+            request_id="admission-preview",
+            case_id=case.case_id,
+            device=option.device,
+            operation=option.operation,
+            scope=option.scope,
+            args=option.args,
+        )
+        permissions.check(case.task, request)
+        resolver.capabilities.get(option.operation).validate_request(request)
+    except (PermissionDenied, UnsupportedCapability, ContractViolation, ValidationError):
+        return False
+    return True
+
+
+def _budget_covers(
+    assignment: VerificationAssignment,
+    ledger: BudgetLedger,
+    resources: tuple[BudgetResource, ...],
+    accepted: list[AdmittedClaim],
+) -> bool:
+    reserved = ledger.reservations.get(assignment.budget.lease_ref, {})
+    quotas = {quota.resource: quota.limit for quota in assignment.budget.quotas}
+    # Project the minimum demand within this response. The lease is unchanged.
+    projected = {
+        BudgetResource.VERIFY_STEP: len(accepted) + 1,
+        BudgetResource.NETWORK_READ: sum(
+            bool(item.evidence_plan.query_options) for item in accepted
+        )
+        + 1,
+    }
+    return all(
+        min(reserved.get(resource, 0), quotas.get(resource, 0)) >= projected[resource]
+        for resource in resources
+    )

@@ -19,7 +19,7 @@ from anthill.verification.checkers.policy import (
     PolicyScope,
     check_policy_evaluates_to,
 )
-from anthill.verification.semantics import SemanticsProfile
+from anthill.verification.semantics import SemanticsProfile, SemanticsProfileRegistry
 
 TIME = datetime(2026, 2, 1, tzinfo=UTC)
 SCOPE = PolicyScope(device="CE", vrf="default", afi_safi="ipv4", stage="bgp_import")
@@ -41,8 +41,6 @@ EVALUATION = EvaluationContext(
     config_epoch="C1",
     state_epoch="S1",
     checker_model_version=POLICY_MODEL_VERSION,
-    semantics_profile_id=PROFILE.profile_id,
-    semantics_profile_digest=PROFILE.digest,
 )
 
 
@@ -217,20 +215,31 @@ def test_unapproved_versions_are_unsupported(version) -> None:
 
 def test_shipped_profile_approves_no_platform_version() -> None:
     assert DISABLED_PROFILE.platform_versions == ()
-    evaluation = EVALUATION.model_copy(update={"semantics_profile_digest": DISABLED_PROFILE.digest})
-
-    result = evaluate(f1_record(), profile=DISABLED_PROFILE, evaluation=evaluation)
+    result = evaluate(f1_record(), profile=DISABLED_PROFILE)
 
     assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "UNSUPPORTED_SEMANTICS"
 
 
-def test_evaluation_must_pin_the_supplied_profile() -> None:
-    wrong_digest = EVALUATION.model_copy(update={"semantics_profile_digest": "sha256:" + "b" * 64})
-    wrong_id = EVALUATION.model_copy(update={"semantics_profile_id": "other.profile"})
-
-    for evaluation in (wrong_digest, wrong_id):
-        assert evaluate(f1_record(), evaluation=evaluation).reason_code == "PROFILE_PIN_MISMATCH"
+def test_profile_resolution_rejects_wrong_pin_outside_evaluation_context() -> None:
+    registry = SemanticsProfileRegistry((PROFILE,))
+    for profile_id, digest in (
+        (PROFILE.profile_id, "sha256:" + "b" * 64),
+        ("other.profile", PROFILE.digest),
+    ):
+        result = registry.resolve(
+            platform=PROFILE.platform,
+            platform_version=PROFILE.platform_versions[0],
+            parser_version=PROFILE.parser.parser_versions[0],
+            predicate="POLICY_EVALUATES_TO",
+            afi_safi="ipv4",
+            stage="bgp_import",
+            model_version=POLICY_MODEL_VERSION,
+            pinned_profile_id=profile_id,
+            pinned_digest=digest,
+        )
+        assert result.profile is None
+        assert result.reason_code == "PROFILE_PIN_MISMATCH"
 
 
 def test_snapshot_provenance_must_match_the_profile() -> None:

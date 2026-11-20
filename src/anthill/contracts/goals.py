@@ -3,19 +3,22 @@
 Contracts are frozen Pydantic records; enforcement still belongs to the trusted Host,
 Case budget ledger, and Gateway. A deserialized assignment is never proof of authority.
 """
-from enum import Enum
-from typing import Annotated
+
+from collections.abc import Mapping
+from enum import StrEnum
+from typing import Annotated, Literal, Self
+
 from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.scopes import InvestigationScope
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
 
 
-class VerificationPurpose(str, Enum):
+class VerificationPurpose(StrEnum):
     CONFIRM_MECHANISM = "CONFIRM_MECHANISM"
     FALSIFY_MECHANISM = "FALSIFY_MECHANISM"
     DISTINGUISH_HYPOTHESES = "DISTINGUISH_HYPOTHESES"
@@ -26,6 +29,7 @@ class VerificationPurpose(str, Enum):
 
 class VerificationGoal(StrictModel):
     """Agent-proposed verification QUESTION, never a permission grant."""
+
     goal_id: Ref
     case_id: Ref
     diagnosis_revision: int = Field(strict=True, ge=0)
@@ -47,23 +51,33 @@ class VerificationGoal(StrictModel):
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoal":
         for name in (
-            "hypothesis_refs", "critical_unknown_refs", "causal_link_refs", "object_refs",
-            "evidence_refs", "finding_refs",
+            "hypothesis_refs",
+            "critical_unknown_refs",
+            "causal_link_refs",
+            "object_refs",
+            "evidence_refs",
+            "finding_refs",
         ):
             refs = getattr(self, name)
             if len(set(refs)) != len(refs):
                 raise ValueError(f"{name} contains duplicate refs")
         if self.parent_goal_ref == self.goal_id:
             raise ValueError("goal cannot be its own parent")
-        if self.purpose in {
-            VerificationPurpose.CONFIRM_MECHANISM,
-            VerificationPurpose.FALSIFY_MECHANISM,
-        } and not self.hypothesis_refs:
+        if (
+            self.purpose
+            in {
+                VerificationPurpose.CONFIRM_MECHANISM,
+                VerificationPurpose.FALSIFY_MECHANISM,
+            }
+            and not self.hypothesis_refs
+        ):
             raise ValueError("confirm/falsify mechanism requires a hypothesis ref")
-        if self.purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES and len(self.hypothesis_refs) < 2:
+        if (
+            self.purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES
+            and len(self.hypothesis_refs) < 2
+        ):
             raise ValueError("distinguish hypotheses requires >= 2 distinct hypotheses")
         return self
-
 
 
 class ResourceQuota(StrictModel):
@@ -73,6 +87,7 @@ class ResourceQuota(StrictModel):
 
 class LocalBudgetGrant(StrictModel):
     """Display of Host-reserved local quotas; BudgetLedger is authoritative."""
+
     lease_ref: Ref
     quotas: tuple[ResourceQuota, ...]
     wall_time_seconds: int = Field(strict=True, gt=0)
@@ -121,32 +136,24 @@ class VerificationAssignment(StrictModel):
     def verify_local_consistency(self) -> "VerificationAssignment":
 
         if self.goal.case_id != self.granted_scope.case_id:
-            raise ValueError(
-                "scope belongs to a different case"
-            )
+            raise ValueError("scope belongs to a different case")
 
         if self.issued_at >= self.expires_at:
-            raise ValueError(
-                "assignment expiration must follow issuance"
-            )
+            raise ValueError("assignment expiration must follow issuance")
 
         if self.budget.deadline_at > self.expires_at:
-            raise ValueError(
-                "budget deadline cannot exceed assignment expiration"
-            )
+            raise ValueError("budget deadline cannot exceed assignment expiration")
 
         if self.budget.deadline_at <= self.issued_at:
-            raise ValueError(
-                "budget deadline must follow issuance"
-            )
+            raise ValueError("budget deadline must follow issuance")
 
         if not self.granted_scope.targets:
             raise ValueError("empty granted scope")
 
         return self
 
-        
-class GoalResolutionStatus(str, Enum):
+
+class GoalResolutionStatus(StrEnum):
     ANSWERED = "ANSWERED"
     PARTIALLY_ANSWERED = "PARTIALLY_ANSWERED"
     UNRESOLVED = "UNRESOLVED"
@@ -156,6 +163,7 @@ class GoalResolutionStatus(str, Enum):
 
 class VerificationGoalResult(StrictModel):
     """Verifier's proposed answer, NOT a final Diagnosis Agent root-cause decision."""
+
     goal_id: Ref
     case_id: Ref
     assignment_ref: Ref
@@ -175,3 +183,49 @@ class VerificationGoalResult(StrictModel):
         ):
             raise ValueError("ANSWERED requires finding or evidence references")
         return self
+
+
+ProposalText = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
+
+
+class ClaimProposal(StrictModel):
+    """Agent's assessment of a claim's relevance to its assigned goal."""
+
+    claim: AtomicClaim
+    role: Literal["DECISIVE", "DEPENDENCY", "AUXILIARY"]
+    relevance: ProposalText
+    addresses_refs: tuple[ProposalText, ...] = ()
+
+
+class _PlanEnvelope(StrictModel):
+    goal_id: ProposalText
+    discovery_intent: ProposalText | None = None
+    stopping_rationale: ProposalText | None = None
+
+    def check_work(self, has_claims: bool) -> None:
+        if not (has_claims or self.discovery_intent or self.stopping_rationale):
+            raise ValueError("Plan must propose claims, discovery, or stopping")
+        if self.stopping_rationale and (has_claims or self.discovery_intent):
+            raise ValueError("Stopping proposal cannot include new work")
+
+
+class VerificationPlanProposal(_PlanEnvelope):
+    """Agent's proposal for Host review."""
+
+    claims: list[ClaimProposal] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> Self:
+        self.check_work(bool(self.claims))
+        return self
+
+    @staticmethod
+    def parse_envelope(raw: Mapping[str, object]) -> tuple[_PlanEnvelope, list[object]]:
+        """Validate the envelope independently of individual candidates."""
+        fields = dict(raw)
+        claims = fields.pop("claims", [])
+        if not isinstance(claims, list):
+            raise ValueError("claims must be a JSON array")
+        envelope = _PlanEnvelope.model_validate(fields)
+        envelope.check_work(bool(claims))
+        return envelope, claims

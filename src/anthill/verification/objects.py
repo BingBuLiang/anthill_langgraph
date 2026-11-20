@@ -399,6 +399,20 @@ class ObjectSchemaRegistry:
         raise ContractViolation(f"invalid value for {object_type.value}.{attribute}")
 
     @staticmethod
+    def normalized_scope(identity: ObjectIdentity, scope: ClaimScope) -> ClaimScope:
+        """Canonicalize a validated scope using only dimensions proven by the identity."""
+        fields = identity.model_dump()
+        values = scope.model_dump()
+        for name in ("vrf", "afi_safi", "table"):
+            if values[name] is None:
+                values[name] = fields.get(name)
+        if values["afi_safi"] is None and isinstance(identity, VrrpInstanceIdentity):
+            values["afi_safi"] = identity.family
+        values["afi_safi"] = _normalize_family(values["afi_safi"])
+        values["table"] = _normalize_table(values["table"])
+        return ClaimScope.model_validate(values)
+
+    @staticmethod
     def _validate_scope(identity: ObjectIdentity, scope: ClaimScope) -> None:
         fields = identity.model_dump()
         for name in _SCOPE_FIELDS:

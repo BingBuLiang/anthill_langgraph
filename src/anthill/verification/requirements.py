@@ -62,7 +62,7 @@ from anthill.verification.objects import (
     ObjectSchemaRegistry,
     RoutingPolicyIdentity,
 )
-from anthill.verification.predicates import PredicateRegistry, build_first_registry
+from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
 from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
 
 
@@ -350,6 +350,10 @@ class RequirementRule(Protocol):
         ...
 
 
+class MissingRequirementRule(ContractViolation):
+    """A valid claim has no installed evidence requirement rule."""
+
+
 class RequirementRuleRegistry:
     r"""可注册的 $\Gamma$ 规则表。
 
@@ -404,7 +408,7 @@ class RequirementRuleRegistry:
         for rule in self._rules.values():
             if rule.supports(request.claim, request.subject, request.args):
                 return rule.resolve(request).ready_for_acquisition()
-        raise ContractViolation(
+        raise MissingRequirementRule(
             f"no evidence requirement contract for {request.claim.predicate.value}"
         )
 
@@ -703,9 +707,6 @@ class PolicyConfigRequirementRule:
 
     def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
         subject = cast(RoutingPolicyIdentity, request.subject)
-        args = cast(PolicyEvaluatesToArgs, request.args)
-        if args.policy_name != subject.policy_name:
-            raise ContractViolation("policy_name must equal routing policy object identity")
         need = EvidenceNeed(
             need_id="routing_policy.complete_snapshot",
             role=RequirementRole.MANDATORY,
@@ -729,10 +730,7 @@ class PolicyConfigRequirementRule:
                 )
                 is EvidenceApplicability.APPLICABLE
                 and record.fact.get("normalization_complete") is True
-                # and request.evaluation.semantics_profile_id is not None
-                # and request.evaluation.semantics_profile_digest is not None
-                # and record.fact.get("profile_id") == request.evaluation.semantics_profile_id
-                # and record.fact.get("profile_digest") == request.evaluation.semantics_profile_digest
+                # Platform and profile provenance are confirmed during checking.
             ):
                 matched.append(record.evidence_id)
         return EvidenceRequirementPlan(
@@ -819,6 +817,22 @@ class EvidenceRequirementResolver:
         )
         self._rules = rules if rules is not None else build_default_requirement_rules()
 
+    @property
+    def capabilities(self) -> CapabilityRegistry:
+        """The read registry shared by requirement rules and Host preflight."""
+        return self._capabilities
+
+    def validate_claim(
+        self, claim: AtomicClaim
+    ) -> tuple[ObjectIdentity, PredicateSpec, PredicateArgs]:
+        subject = self._objects.validate_claim(claim)
+        spec, args = self._predicates.validate(claim)
+        return subject, spec, cast(PredicateArgs, args)
+
+    def preview(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        """Assess a validated claim's available evidence and possible reads without I/O."""
+        return self._rules.resolve(request)
+
     def resolve(
         self,
         claim: AtomicClaim,
@@ -860,13 +874,12 @@ class EvidenceRequirementResolver:
         - `positive_proof_needs` / `negative_proof_needs` 指基础谓词真值方向，
           不是 Claim 的断言极性；调用方必须结合 `claim.polarity` 解释。
         """
-        subject = self._objects.validate_claim(claim)
-        _, args = self._predicates.validate(claim)
-        return self._rules.resolve(
+        subject, _, args = self.validate_claim(claim)
+        return self.preview(
             RequirementResolution(
                 claim=claim,
                 subject=subject,
-                args=cast(PredicateArgs, args),
+                args=args,
                 evaluation=evaluation,
                 case_id=case_id,
                 evidence=tuple(evidence),
