@@ -18,9 +18,10 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 from collections.abc import Mapping, Sequence
 
+from anthill.case.coordination import ContextRevisions, open_context_gaps
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext
+from anthill.contracts.context import CaseContext, ContextNeedStatus
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.scopes import InvestigationScope
@@ -49,6 +50,10 @@ def render_task_initialization(
     network_gaps: Sequence[DerivationGap] = (),
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
+
+    同时展示三类状态的修订号（范围 / 网络视图 / Case Context）与当前上下文缺口。
+    三者刻意独立：回答一条需求不会前进范围版本，登记一条关系也不会。展示层因此
+    只并列显示真实修订号，不合成“统一版本”，也不缓存它们。
 
     Args:
         task: 已冻结的核心契约。
@@ -115,8 +120,22 @@ def render_task_initialization(
             f"  rationale: {scope.rationale}",
         ]
     )
+    revisions = ContextRevisions.of(
+        scope=scope, network_view=network_context, case_context=case_context
+    )
+    lines.append(f"revisions: {revisions.label()}")
     lines.extend(_candidate_domain_lines(scope))
     lines.extend(_context_need_lines(scope, case_context))
+    if case_context is not None:
+        gaps = open_context_gaps(case_context)
+        blocked = sum(
+            1 for need in gaps if need.status is ContextNeedStatus.BLOCKED
+        )
+        lines.append(
+            "  context-gaps: (none)"
+            if not gaps
+            else f"  context-gaps: {len(gaps)} open (blocked: {blocked})"
+        )
     if network_context is not None:
         lines.extend(_network_context_lines(network_context, network_gaps))
 
