@@ -459,6 +459,16 @@ class EvidenceRef(StrictModel):
 
     **当前实现边界**
 
+    **能力状态（T01 标注）：契约已存在，真实生产尚未接线。**
+
+    - 本类目前**没有任何生产实例化点**：`Evidence` Ledger 落库的是
+      `EvidenceRecord`（整条证据 + 结构化事实），`EvidenceRef` 只在文档与
+      后续设计中被引用（`grep "EvidenceRef("` 仅命中本类定义）。
+    - 从“一份配置回显”派生出“多条带位置/范围的 EvidenceRef”需要片段选择器
+      （ConfigPath / 行范围 / AST 节点），属于 **T12（最小 EvidenceSpan）** 的范围。
+    - 因此在 T12 完成前，不得把 `EvidenceRef` 展示为可用能力，也不得以
+      “已定义 EvidenceRef”推断“已支持多片段证据”。
+
     本类只校验两个 ID 非空以及字段类型。以下内容不在模型内：
 
     - `observation_id` 是否真实存在（引用完整性）；

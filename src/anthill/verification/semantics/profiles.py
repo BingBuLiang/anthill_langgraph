@@ -175,7 +175,32 @@ class ProfileResolution:
 
 
 class SemanticsProfileRegistry:
-    """No fallback on conflict, unsupported versions, or digest mismatch."""
+    """No fallback on conflict, unsupported versions, or digest mismatch.
+
+    **能力状态（T01 标注）：已实现，但尚无生产装配点。**
+
+    - 本类与 `load_directory()` 已完整实现并被单元测试覆盖；
+    - `grep "load_directory"` 在 `src/` 内**只命中本文件**，没有任何运行时
+      调用者：`CaseApplication` 构造 `VerificationHost` 时没有传 `profiles=`，
+      于是 `Host.profiles == {}`，`POLICY_EVALUATES_TO` 的 Checker 拿到
+      `profile=None`，只能返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
+    - 因此“Profile Registry 存在”不等于“策略语义已被 pin”。装配、来源目录
+      选择与 `EvaluationContext` 的 pin 校验属于 **T11**。
+
+    依赖关系（谁来喂它）：
+
+    ```text
+    SemanticsProfile YAML  ──load_directory()──▶  Registry
+                                                    │ resolve()（平台/版本/
+                                                    │ parser/谓词/afi-safi/stage）
+                                                    ▼
+                                     VerificationHost(profiles={checker_id: profile})
+                                                    │
+                                                    ▼
+                                     Checker(_policy) —— 需要非 None 的 profile
+    ```
+    """
+
 
     def __init__(self, profiles: tuple[SemanticsProfile, ...] = ()) -> None:
         self._profiles: dict[tuple[str, str], SemanticsProfile] = {}

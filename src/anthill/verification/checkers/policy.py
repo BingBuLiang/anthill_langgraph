@@ -84,6 +84,24 @@ class PolicySnapshot(StrictModel):
 
     A producer must preserve unsupported commands as explicit errors or in
     unsupported_features, including commands on rules that may not be reached.
+
+    **能力状态（T01 标注）：契约完整，生产者尚未接线。**
+
+    本类是“已归一化的完整策略配置”的**消费侧契约**，不是生产者。当前仓库里
+    没有任何可信归一化器会生成它所需的 `fact`，具体缺口：
+
+    1. **没有 `EXPLICIT_CONFIG` 证据生产者**：`check_policy_evaluates_to()`
+       只从 `record.origin is EvidenceOrigin.EXPLICIT_CONFIG` 且
+       `can_prove_absence(...)` 的证据里挑候选；现有 Gateway 只产出运行状态
+       （Rib/Fib/Neighbor），读配置的能力属于 **T13**。
+    2. **没有路由策略依赖关系生产者**：`ROUTE_MAP_BOUND_TO_PEER` 之类的
+       `NetworkRelation` 目前无人发布，属于 **T14**。
+    3. **没有 Profile 装配**：`profile` 由 Runtime 选定并在
+       `EvaluationContext` 上 pin，但 Host 当前传空 profile 表（**T11**）；
+       缺注入时 `_policy` 直接返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
+
+    因此：**`PolicySnapshot` 存在不代表政策判定可用**。在上述三项完成前，
+    `POLICY_EVALUATES_TO` 在真实运行中只会得到 `UNKNOWN`。
     """
 
     platform: IdentityName

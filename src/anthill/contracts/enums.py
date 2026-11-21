@@ -516,9 +516,13 @@ class PredicateName(StrEnum):
         EXISTS: 存在性谓词（检查指定实体对象是否存在）。
         EQUALS: 相等性谓词（检查对象属性是否等于预期值）。
         IN_SET: 集合归属谓词（检查属性值是否属于指定枚举或集合）。
+            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
         COMPARE: 数值或关系比较谓词（如大于、小于、范围等关系比较）。
+            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
         RELATION_EXISTS: 关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。
+            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
         SET_CONTAINS: 集合包含谓词（检查集合型属性是否包含特定元素）。
+            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
         POLICY_EVALUATES_TO: 策略求值谓词（检查策略对特定输入的判定结果；
             Registry 声明 ≠ 已实现 Checker/Capability）。
     """
@@ -530,19 +534,39 @@ class PredicateName(StrEnum):
     """相等性谓词（检查对象属性是否等于预期值）。"""
 
     IN_SET = "IN_SET"
-    """集合归属谓词（检查属性值是否属于指定枚举或集合）。"""
+    """集合归属谓词（检查属性值是否属于指定枚举或集合）。
+
+    **状态：枚举预留。** `build_first_registry()` 未注册本谓词，也没有对应
+    Checker；使用它只会得到 `InvalidClaim`。见 `verification/predicates.py`
+    顶部的能力状态表。
+    """
 
     COMPARE = "COMPARE"
-    """数值或关系比较谓词（如大于、小于、范围比较等）。"""
+    """数值或关系比较谓词（如大于、小于、范围比较等）。
+
+    **状态：枚举预留。** 同 `IN_SET`，未注册、无 Checker。
+    """
 
     RELATION_EXISTS = "RELATION_EXISTS"
-    """关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。"""
+    """关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。
+
+    **状态：枚举预留。** 未注册、无 Checker。它的落地依赖“配置依赖关系”
+    的真实生产者（`ROUTE_MAP_BOUND_TO_PEER` 等，见 T14）。
+    """
 
     SET_CONTAINS = "SET_CONTAINS"
-    """集合包含谓词（检查集合型属性是否包含特定元素）。"""
+    """集合包含谓词（检查集合型属性是否包含特定元素）。
+
+    **状态：枚举预留。** 同 `IN_SET`，未注册、无 Checker。
+    """
 
     POLICY_EVALUATES_TO = "POLICY_EVALUATES_TO"
-    """策略求值谓词（Registry 声明 ≠ 已实现 Checker / Capability）。"""
+    """策略求值谓词（Registry 声明 ≠ 已实现 Checker / Capability）。
+
+    **状态：已注册且有 Checker，但运行时缺注入。** Checker 需要
+    `SemanticsProfile`；当前 Host 以空 profile 表构造，实际返回
+    `SEMANTIC_PROFILE_UNCONFIRMED`（见 T01/T11）。
+    """
 
 
 class BudgetResource(StrEnum):

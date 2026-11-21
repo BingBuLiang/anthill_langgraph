@@ -1,4 +1,33 @@
-"""Predicate schemas and checker identifiers for verification."""
+"""Predicate schemas and checker identifiers for verification.
+
+**能力状态（T01 标注）：枚举预留 ≠ 可用谓词。**
+
+`PredicateName` 声明了七种谓词，但 `build_first_registry()` 目前只注册三个：
+
+| 谓词 | 是否注册 | 是否有 Checker | 说明 |
+| --- | --- | --- | --- |
+| `EXISTS` | ✅ | ✅ `core.exists.v1` | 可用于 `BGP_ROUTE` |
+| `EQUALS` | ✅ | ✅ `core.equals.v1` | 可用于 `BGP_PEER` |
+| `POLICY_EVALUATES_TO` | ✅ | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
+| `IN_SET` | ❌ | ❌ | **枚举预留，未注册** |
+| `COMPARE` | ❌ | ❌ | **枚举预留，未注册** |
+| `RELATION_EXISTS` | ❌ | ❌ | **枚举预留，未注册** |
+| `SET_CONTAINS` | ❌ | ❌ | **枚举预留，未注册** |
+
+未注册的谓词会在 `PredicateRegistry.validate()` 抛 `InvalidClaim`；即使强行注册，
+没有同名 `checker_id` 的 Checker 也会在 Admission 阶段被判 `CHECKER_UNAVAILABLE`。
+
+因此：**不得在 Capability 列表、规划提示或文档中把这四个谓词显示为可用**。
+它们只是契约层的占位符，等待真实能力（`RELATION_EXISTS` 依赖配置依赖关系生产者，
+见 T14）落地后再注册。
+
+`POLICY_EVALUATES_TO` 虽然已注册且有 Checker，但其 Checker 需要
+`SemanticsProfile` 才能工作；`VerificationHost` 当前以空 profile 表构造
+（`case/application.py` 未传 `profiles=`），因此实际运行会返回
+`UNKNOWN` + `SEMANTIC_PROFILE_UNCONFIRMED`（见 `checkers/runtime.py` 的
+`_policy`），而不是得出 True/False 判定。装配与 pin 属于 **T11**。
+"""
+
 
 from dataclasses import dataclass
 
