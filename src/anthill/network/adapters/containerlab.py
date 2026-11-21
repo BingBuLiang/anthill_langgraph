@@ -43,7 +43,7 @@ from anthill.network.containerlab import (
     LabSnapshot,
     is_frr_image,
 )
-from anthill.network.frr import FrrCommand, compile_read, parse_read
+from anthill.network.frr import FrrCommand, compile_read, parse_read, salvage_truncated_read
 
 _EXCERPT_BYTES = 4096
 
@@ -102,7 +102,7 @@ class ContainerlabReadGateway:
         try:
             node = await self._verified_node(device)
             capture = await self.transport.exec_read_only(node.container_id, command.argv())
-            payload = self._payload(command, capture)
+            payload, truncated = self._payload(command, capture)
         except _AdapterFailure as failure:
             return self._record(request, failure.status, failure.error_code, failure.payload)
         except TimeoutError:
@@ -110,7 +110,9 @@ class ContainerlabReadGateway:
             return self._record(request, ObservationStatus.TIMED_OUT, "TIMEOUT", {})
         if self.snapshot is not None:
             payload = payload | self.snapshot.stamp()
-        return self._record(request, ObservationStatus.SUCCEEDED, None, payload)
+        return self._record(
+            request, ObservationStatus.SUCCEEDED, None, payload, truncated=truncated
+        )
 
     # ------------------------------------------------------------------ steps
 
@@ -159,18 +161,33 @@ class ContainerlabReadGateway:
         return node
 
     @staticmethod
-    def _payload(command: FrrCommand, capture: Capture) -> dict:
-        r"""把 Docker 执行结果转换为观测载荷。"""
+    def _payload(command: FrrCommand, capture: Capture) -> tuple[dict, bool]:
+        r"""把 Docker 执行结果转换为观测载荷。
+
+        Returns:
+            `(载荷, 是否截断)`。截断是**传输层事实**，与载荷声明的解析完整性
+            （`completeness`）分开：截断后仍能打捞出完整目标条目时，载荷是
+            `PARTIAL`，而这里的标记保留 `OUTPUT_TRUNCATED` 的诊断信息。
+
+        Raises:
+            _AdapterFailure: 执行失败、超时、越权，或截断且**无法安全打捞**时。
+        """
         if capture.status == "TIMEOUT":
             raise _AdapterFailure(
                 ObservationStatus.TIMED_OUT, "COMMAND_TIMEOUT", {"command": command.command}
             )
         if capture.status == "OUTPUT_TRUNCATED":
-            raise _AdapterFailure(
-                ObservationStatus.FAILED,
-                "OUTPUT_TRUNCATED",
-                {"command": command.command, "stdout": _excerpt(capture.stdout)},
-            )
+            # 截断不等于失败：先尝试从保留前缀里打捞“可证明完整”的单条记录。
+            # 打捞结果是 PARTIAL，永远不足以证明“不存在”；打捞不出来就仍然失败，
+            # 不用半截数据猜状态。
+            salvaged = salvage_truncated_read(command, capture.stdout)
+            if salvaged is None:
+                raise _AdapterFailure(
+                    ObservationStatus.FAILED,
+                    "OUTPUT_TRUNCATED",
+                    {"command": command.command, "stdout": _excerpt(capture.stdout)},
+                )
+            return salvaged, True
         if capture.status == "CONNECTION_FAILED":
             raise _AdapterFailure(
                 ObservationStatus.FAILED,
@@ -188,7 +205,7 @@ class ContainerlabReadGateway:
                 },
             )
         try:
-            return parse_read(command, capture.stdout)
+            return parse_read(command, capture.stdout), False
         except (ValueError, KeyError, TypeError) as exc:
             raise _AdapterFailure(
                 ObservationStatus.FAILED,
@@ -208,6 +225,7 @@ class ContainerlabReadGateway:
         status: ObservationStatus,
         error_code: str | None,
         payload: dict,
+        truncated: bool = False,
     ) -> ObservationRecord:
         return ObservationRecord(
             observation_id=f"obs:{uuid4()}",
@@ -220,6 +238,7 @@ class ContainerlabReadGateway:
             payload=payload,
             error_code=error_code,
             request=request.model_copy(deep=True),
+            truncated=truncated,
         )
 
 

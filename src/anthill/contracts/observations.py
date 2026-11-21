@@ -97,6 +97,20 @@ class ObservationRecord(StrictModel):
     - 执行请求与返回记录的一致性检验（`matches_request`）；
     - 采集时间戳的时区感知保证。
 
+    **三个必须分开的事实（T05）**
+
+    | 事实 | 承载字段 | 含义 |
+    | --- | --- | --- |
+    | 传输完成状态 | `status` | 这次调用有没有跑完（成功/超时/被拒/失败） |
+    | 传输截断标记 | `truncated` | 输出是否因上限被**截断**（信息丢失，但不能反推“没有”） |
+    | 解析完整性 | `payload` 里的 `completeness` | 这次回显能覆盖多少（由能力判定） |
+
+    三者互不等价：`status=SUCCEEDED` 且 `truncated=True` 完全可能出现——进程正常退出，
+    但我们只拿到了前面一段输出。此时解析完整性通常只能是 `PARTIAL`，
+    **不得**用来证明“不存在”，只能作为有界正向见证。反过来，
+    整体 JSON 被截断到无法安全解析时，`status` 仍应是失败，
+    不能拿半截数据猜状态。
+
     Attributes:
         observation_id: 观测记录全局唯一标识 $\mathrm{oid}$，必须非空。
         request_id: 发起查询的请求标识 $\mathrm{rid}$，必须非空。
@@ -108,6 +122,8 @@ class ObservationRecord(StrictModel):
         payload: 原始响应回显载荷字典 $p$。
         error_code: 异常或拦截错误码 $\epsilon$，成功时为 `None`。
         request: 触发本次观测的原始只读请求快照 $q$。
+        truncated: 本次回显是否在传输层被截断（保留 `OUTPUT_TRUNCATED` 诊断信息）；
+            与 `status`、`payload` 的 `completeness` 分别独立。
     """
 
     observation_id: str = Field(min_length=1)
@@ -120,6 +136,7 @@ class ObservationRecord(StrictModel):
     payload: dict = Field(default_factory=dict)
     error_code: str | None = None
     request: ReadRequest | None = None
+    truncated: bool = False
 
     def matches_request(self, request: ReadRequest) -> bool:
         r"""验证本观测记录是否与给定的查询请求在核心维度上严格匹配。
