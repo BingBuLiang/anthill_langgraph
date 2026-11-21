@@ -4,22 +4,29 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 两类渲染：
 
-- `render_task_initialization`：$K^{\mathrm{core}}$ 与 $\rho_0$ 的摘要，
-  用于“只完成初始化、还没跑诊断”的结果；
+- `render_task_initialization`：$K^{\mathrm{core}}$、$\rho_0$ 与 $\widehat T_0$
+  的摘要，用于“只完成初始化、还没跑诊断”的结果；
 - `render_verification_report`：一次 L3/L4 验证报告的摘要。
 
 两者都不产生诊断结论。$\omega$ 只在这里生效：内部记录保持完整语义，
 展示层按用户要求的格式投影；若当前没有可投影的 `DiagnosisResult`，
 就如实说明，而不是编造一行看起来合规的答案。
+
+网络关系视图与报告上下文分开渲染：每条关系都带来源与版本，
+并明确说明“视图里没有某条关系”不等于“网络中不存在”。
 """
 
 from collections.abc import Mapping, Sequence
 
 from anthill.contracts.case import OutputSpec, TaskContract
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
+from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
+from anthill.network.context import NetworkContextView
+from anthill.network.derivation import DerivationGap
 
 _INIT_NOTE = (
     "note: 本次只完成任务解释、策略核定与初始范围初始化。"
@@ -39,6 +46,8 @@ def render_task_initialization(
     context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
     case_context: CaseContext | None = None,
+    network_context: NetworkContextView | None = None,
+    network_gaps: Sequence[DerivationGap] = (),
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
@@ -49,6 +58,10 @@ def render_task_initialization(
         notes: 任务解释阶段的说明，供人工复核。
         case_context: Case 级需求记录；给出时展示需求状态，否则只展示范围里的
             初始提议快照。两者不会同时出现，避免同一需求被显示两遍。
+        network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
+            展示的每条关系都带来源，且明确标注“不是已验证拓扑”。
+        network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
+            避免“视图里没有”被读成“网络里没有”。
 
     Returns:
         多行纯文本摘要；不包含任何被解释成事实的报告内容。
@@ -105,6 +118,8 @@ def render_task_initialization(
     )
     lines.extend(_candidate_domain_lines(scope))
     lines.extend(_context_need_lines(scope, case_context))
+    if network_context is not None:
+        lines.extend(_network_context_lines(network_context, network_gaps))
 
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
@@ -176,6 +191,62 @@ def render_verification_report(
         )
     lines.append(_REPORT_NOTE)
     return "\n".join(lines)
+
+
+def _network_context_lines(
+    view: NetworkContextView, gaps: Sequence[DerivationGap]
+) -> list[str]:
+    r"""渲染局部网络关系视图 $\widehat T_t$。
+
+    每条关系都带来源；没有版本锚点的记录直接显示 "epoch=none"，表示“版本未知”，
+    而不是“与所有版本兼容”。缺口单独列出，因为这里**没有**负向覆盖：
+
+    \[
+    (u,v)\notin\widehat T_t\;\not\Rightarrow\;(u,v)\notin T .
+    \]
+    """
+    lines = [
+        f"network-context (local relations rev {view.revision}, "
+        f"{len(view.groups())} semantic groups; reported or observed, not verified topology):"
+    ]
+    if not view.relations:
+        lines.append("  relations: (none)")
+    for relation in view.relations:
+        anchor = relation.version_anchor
+        epoch = "none" if anchor is None else f"{anchor.config_epoch}/{anchor.state_epoch}"
+        lines.append(
+            f"  - {relation.relation_type.value} [{relation.origin.value}] "
+            f"{_ref_line(relation.source_object)} — {_ref_line(relation.target_object)}"
+        )
+        lines.append(
+            f"    refs: {', '.join(relation.source_refs)} | epoch: {epoch}"
+        )
+    if any(_has_identity_gap(relation) for relation in view.relations):
+        lines.append(
+            '  identity-gap: INTERFACE without "name" is an unidentified port, '
+            "not an interface-level adjacency"
+        )
+    if not gaps:
+        lines.append("  gaps: (none)")
+        return lines
+    lines.append("  gaps (no relation derived; not evidence of absence):")
+    for gap in gaps:
+        lines.append(f"  - {gap.source_ref}: {gap.reason.value} ({gap.detail})")
+    return lines
+
+
+def _has_identity_gap(relation: NetworkRelation) -> bool:
+    r"""端点是否缺少接口名（设备级记录）。"""
+    return any(
+        "name" not in endpoint.identity
+        for endpoint in (relation.source_object, relation.target_object)
+    )
+
+
+def _ref_line(ref: ObjectRef) -> str:
+    r"""把一个对象引用渲染成 `TYPE(key=value, ...)`；缺失的身份键不补。"""
+    identity = ", ".join(f"{key}={value}" for key, value in sorted(ref.identity.items()))
+    return f"{ref.object_type.value}({identity})"
 
 
 def _candidate_domain_lines(scope: InvestigationScope) -> list[str]:

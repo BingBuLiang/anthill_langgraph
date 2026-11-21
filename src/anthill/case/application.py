@@ -12,6 +12,7 @@ StartDiagnosisCommand (question + 操作者请求)
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
   -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
+  -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
   -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
 ```
 
@@ -41,6 +42,8 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 - 解释、授权、Scope、预算与委派签发都在这里完成，不交给 Agent 或 CLI 参数；
 - 初始范围非就绪（`DISCOVERY_REQUIRED` / `BLOCKED`）时只提交 `CREATED` 并说明缺什么；
   这种 Case 不能直接进入设备级验证，也不会退化成“全部可读设备”；
+- 局部网络关系只从 $\eta$ 的连接陈述派生：节点清单一律不变成边，派生不出的陈述
+  记为缺口而不是猜一条边；本次不接 LLDP / VLAN / VRRP 读取；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
   Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
@@ -103,6 +106,8 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
+from anthill.network.context import initial_network_context, register_relations
+from anthill.network.derivation import relations_from_reported_context
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import PARSER_VERSION, SEMANTIC_MODEL_VERSION
 from anthill.network.gateway import GatekeepingReadGateway
@@ -274,6 +279,16 @@ class VerificationCaseApplication:
         # 7b. 需求提议在这里获得身份与状态：范围只保留不可变快照，回答一条需求
         #     不会产生新的范围版本（revision(N) 与 revision(ρ) 相互独立）。
         case_context = initial_case_context(case_id=command.case_id, scope=scope)
+        # 7c. 局部网络关系视图：只有明确的连接陈述才成边。节点清单不生成任何关系，
+        #     派生不出的陈述留在 gaps 里，随结果一起展示，不猜、不补接口。
+        relation_derivation = relations_from_reported_context(
+            case_id=command.case_id,
+            reported_context=task.reported_context,
+            known_devices=session.topology.devices,
+        )
+        network_context = register_relations(
+            initial_network_context(command.case_id), relation_derivation.relations
+        ).view
         context = self._context(session, sorted(policy.readable_devices))
 
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
@@ -288,6 +303,8 @@ class VerificationCaseApplication:
                     context=context,
                     notes=notes,
                     case_context=case_context,
+                    network_context=network_context,
+                    network_gaps=relation_derivation.gaps,
                 ),
             )
 

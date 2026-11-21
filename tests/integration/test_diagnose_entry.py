@@ -220,6 +220,31 @@ def test_execute_without_a_plan_only_initializes_the_case(
     assert verbs == ["info", "ps"]
 
 
+def test_reported_topology_becomes_a_local_network_context(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    question = json.loads(
+        (Path(__file__).resolve().parents[2] / "examples" / "ebgp_evidence_p0_f1.json").read_text(
+            encoding="utf-8"
+        )
+    )["task"]["question"]
+
+    code = main(diagnose_args(tmp_path, dotenv, question=question))
+
+    assert code == 0, capsys.readouterr().err
+    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    # 节点清单里的五台设备不会自动连成一条链；只有 η 里的连接陈述才成边。
+    assert "network-context (local relations rev 4" in answer
+    assert "PHYSICAL_LINK [USER_REPORTED] INTERFACE(device=CLIENT) — INTERFACE(device=CE)" in answer
+    assert "refs: reported-context:0 | epoch: none" in answer
+    assert "gaps: (none)" in answer
+    # 这只是初始化：没有设备读取，也没有任何结论。
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs == ["info", "ps"]
+
+
 def test_empty_scope_is_reported_instead_of_reading_every_device(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
