@@ -64,6 +64,7 @@ from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
+from anthill.case.context_pack import build_context_pack
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.interpretation import (
     TaskInterpretation,
@@ -87,8 +88,10 @@ from anthill.case.policies.resolution import (
 from anthill.case.presentation import render_task_initialization, render_verification_report
 from anthill.case.scoping import grant_exact_targets, initialize_scope
 from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus, NegativeProofStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
@@ -328,9 +331,14 @@ class VerificationCaseApplication:
             initial_network_context(command.case_id), relation_derivation.relations
         ).view
         context = self._context(session, sorted(policy.readable_devices))
+        epochs = ContextEpochs(
+            config_epoch=context.get("config_epoch"), state_epoch=context.get("state_epoch")
+        )
 
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
         if not self._plans:
+            ledger = InMemoryEvidenceLedger()
+            budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
             # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
             #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
             #     回答；发现停滞与范围就绪状态各自由 Host 评估。
@@ -341,6 +349,8 @@ class VerificationCaseApplication:
                 network_context=network_context,
                 session=session,
                 capabilities=capabilities,
+                ledger=ledger,
+                budget=budget,
             )
             if discovery is not None:
                 case_context = discovery.context
@@ -358,6 +368,18 @@ class VerificationCaseApplication:
                     case_context=case_context,
                     network_context=network_context,
                     network_gaps=relation_derivation.gaps,
+                    discovery=discovery,
+                ),
+                context_pack=build_context_pack(
+                    case=case,
+                    scope=scope,
+                    context=case_context,
+                    network_view=network_context,
+                    ledger=ledger,
+                    capabilities=capabilities,
+                    budget=budget,
+                    budget_stage="DISCOVERY",
+                    epochs=epochs,
                     discovery=discovery,
                 ),
             )
@@ -389,10 +411,14 @@ class VerificationCaseApplication:
 
         report = await assembly.host.delegate(assembly.assignment.assignment_ref, agent)
         committed: dict[str, VerificationFinding] = {}
+        finding_claims: list[tuple[AtomicClaim, VerificationFinding]] = []
         for ref in report.finding_refs:
             finding = assembly.findings.get(ref)
             if finding is not None:
                 committed[ref] = finding
+                claim = assembly.host.claim_for_finding(ref)
+                if claim is not None:
+                    finding_claims.append((claim, finding))
 
         return CaseRunResult(
             case_id=case.case_id,
@@ -403,6 +429,18 @@ class VerificationCaseApplication:
                 findings=committed,
                 context=context,
                 output_spec=task.output_spec,
+            ),
+            context_pack=build_context_pack(
+                case=case,
+                scope=scope,
+                context=case_context,
+                network_view=network_context,
+                ledger=assembly.host.runtime.ledger,
+                capabilities=capabilities,
+                budget=assembly.host.budget,
+                budget_stage="VERIFICATION",
+                epochs=epochs,
+                findings=finding_claims,
             ),
         )
 
@@ -444,6 +482,8 @@ class VerificationCaseApplication:
         network_context: NetworkContextView,
         session: ContainerlabSession,
         capabilities: CapabilityRegistry,
+        ledger: InMemoryEvidenceLedger,
+        budget: BudgetLedger,
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -462,9 +502,8 @@ class VerificationCaseApplication:
 
         - 预算只覆盖本轮：`NETWORK_READ = discovery_reads`，用完即止，不侵占 L3 的
           委派配额；
-        - 证据账本是本轮的**新账本**：初始为空，观测解释出的证据按身份幂等追加，
-          并作为关系来源与需求评估的材料；本轮结束后由 `DiscoveryPass` 携带增量
-          记录，不把账本本身塞进结果；
+        - 初始化提供本轮账本，观测证据按身份幂等追加；轮次结束后由结果投影
+          读取相关证据的摘要；
         - 设备目录来自运行时发现的节点清单，用于把需求里的对象线索解析成设备身份，
           也可以直接回答设备级对象身份需求。
         """
@@ -479,10 +518,10 @@ class VerificationCaseApplication:
             scope=scope,
             context=case_context,
             network_view=network_context,
-            ledger=InMemoryEvidenceLedger(),
+            ledger=ledger,
             capabilities=capabilities,
             permissions=permissions,
-            budget=BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads}),
+            budget=budget,
             gateway=session.gateway(
                 case=case,
                 capabilities=capabilities,

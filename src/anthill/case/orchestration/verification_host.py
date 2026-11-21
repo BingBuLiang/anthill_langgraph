@@ -79,6 +79,7 @@ class VerificationHost:
         self.now = now
         self._usage: dict[str, dict[BudgetResource, int]] = {}
         self.reports: dict[str, VerificationReport] = {}
+        self._finding_claims: dict[str, AtomicClaim] = {}
 
     async def delegate(self, assignment_ref: str, agent: _VerificationRunner) -> VerificationReport:
         assignment = self._assignments.get(assignment_ref)
@@ -176,7 +177,7 @@ class VerificationHost:
             raise PermissionDenied("OUT_OF_GRANTED_SCOPE")
         self._charge(assignment, BudgetResource.VERIFY_STEP)
         _, spec, _ = self.runtime.resolver.validate_claim(claim)
-        return self.runtime.verify(
+        finding = self.runtime.verify(
             claim,
             admitted.evaluation,
             case_id=self.case.case_id,
@@ -185,6 +186,13 @@ class VerificationHost:
             profile=self.profiles.get(spec.checker_id),
             parser_version=self.parser_version,
         )
+        self._finding_claims[finding.finding_id] = claim.model_copy(deep=True)
+        return finding
+
+    def claim_for_finding(self, finding_id: str) -> AtomicClaim | None:
+        """读取已完成验证对应的规范化命题，供上下文投影使用。"""
+        claim = self._finding_claims.get(finding_id)
+        return None if claim is None else claim.model_copy(deep=True)
 
     def _target_allowed(
         self, assignment: VerificationAssignment, target: InvestigationTarget | None

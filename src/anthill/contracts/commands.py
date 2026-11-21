@@ -16,6 +16,7 @@ r"""应用命令与运行结果（入口与 Case Application 之间的边界模�
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import CaseStatus
 
 
@@ -58,9 +59,11 @@ class CaseRunResult(StrictModel):
         diagnosis_ref: 指向权威结果记录的引用；无法给出时为 ``None``。
         rendered_answer: 由 Presenter 依据结构化结果生成的可读摘要；
             不是模型原文，也不决定内部 RCA 粒度。
+        context_pack: 本轮结束后面向诊断调用方的结构化上下文。
     """
 
     case_id: str = Field(min_length=1)
     status: CaseStatus
     diagnosis_ref: str | None = None
     rendered_answer: str | None = None
+    context_pack: ContextPack | None = None

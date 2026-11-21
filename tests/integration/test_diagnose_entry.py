@@ -326,6 +326,18 @@ def test_absent_prefix_becomes_a_committed_false_finding(
     assert "status: ANSWERED" in answer
     assert "predicate=FALSE" in answer
 
+    pack = result["context_pack"]
+    assert pack["budget_stage"] == "VERIFICATION"
+    summary, *history = pack["finding_summary"]
+    assert any(item["finding"]["assertion_truth"] == "UNKNOWN" for item in history)
+    assert summary["claim"]["predicate"] == "EXISTS"
+    assert summary["claim"]["subject"]["identity"]["prefix"] == PREFIX
+    assert summary["finding"]["assertion_truth"] == "FALSE"
+    assert summary["epoch_match"] == "MATCH"
+    (evidence,) = pack["evidence_summary"]
+    assert evidence["fact"] == {"prefix": PREFIX, "present": False}
+    assert summary["finding"]["evidence_refs"] == [evidence["evidence_id"]]
+
     # Engine 核对 -> ps 发现 -> inspect 核对 -> exec 白名单命令；不部署、不重建。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs == ["info", "ps", "inspect", "exec"]
@@ -515,6 +527,13 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "readiness: READY" in answer
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
 
+    pack = result["context_pack"]
+    (blocked,) = pack["context_needs"]["blocked"]
+    (gap,) = pack["discovery_feedback"]["remaining_gaps"]
+    assert gap["need_id"] == blocked["need_id"]
+    assert gap["code"] == "UNSUPPORTED_SEMANTICS"
+    assert pack["discovery_feedback"]["reads"] == 0
+
 
 # ------------------------------------------------- P3-B 端到端接线（发现真的会跑）
 
@@ -599,7 +618,8 @@ def test_open_need_triggers_one_authorized_discovery_read(
     )
 
     assert code == 0, capsys.readouterr().err
-    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    result = json.loads(capsys.readouterr().out)
+    answer = result["rendered_answer"]
     # 一轮发现确实发生，而且只发生一次：观测、目标作用域、计费都如实展示。
     assert "context-discovery (read-only pass; 1 read(s)" in answer
     assert "READ_BGP_PEER_STATUS @ CE (default/ipv4)" in answer
@@ -618,6 +638,34 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert "assessment: PARTIAL (INCOMPLETE_COVERAGE)" in answer
         assert "[ACTIVE]" in answer
         assert "resolved-by:" not in answer
+    pack = result["context_pack"]
+    feedback = pack["discovery_feedback"]
+    assert pack["budget_stage"] == "DISCOVERY"
+    assert pack["remaining_budget"] == {"NETWORK_READ": 0}
+    assert pack["investigation_scope"]["revision"] == 0
+    assert pack["network_context"]["revision"] == 1
+    (summary,) = pack["network_context"]["relevant_relations"]
+    (evidence,) = pack["evidence_summary"]
+    assert summary["relation"]["origin"] == "OBSERVATION_DERIVED"
+    assert summary["relation"]["source_refs"] == [evidence["evidence_id"]]
+    assert summary["epoch_match"] == evidence["epoch_match"] == "MATCH"
+    assert evidence["fact"]["peers"][0]["peer"] == "192.0.2.2"
+    assert feedback["new_relation_refs"] == [summary["relation"]["relation_id"]]
+    assert feedback["new_evidence_refs"] == [evidence["evidence_id"]]
+    assert feedback["scope_changed"] is False
+    if total_peers == 1:
+        (resolved,) = pack["context_needs"]["resolved"]
+        assert feedback["resolved_need_ids"] == [resolved["need_id"]]
+        assert resolved["resolution_refs"] == [evidence["evidence_id"]]
+        assert feedback["remaining_gaps"] == []
+    else:
+        (open_need,) = pack["context_needs"]["open"]
+        (gap,) = feedback["remaining_gaps"]
+        assert gap["need_id"] == open_need["need_id"]
+        assert gap["code"] == "INCOMPLETE_COVERAGE"
+        assert gap["source_ref"] == evidence["observation_id"]
+        assert feedback["resolved_need_ids"] == []
+
     # 邻居存在不等于物理直连，也不等于会话已被验证。
     assert "PHYSICAL_LINK" not in answer
     # 真的向设备发了一次 docker exec，而不是只在内存里规划。
