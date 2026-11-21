@@ -510,13 +510,21 @@ def test_grant_exact_targets_can_only_narrow_the_footprint() -> None:
 
 def test_revise_scope_requires_authorization_and_a_reason() -> None:
     task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
+    # 从一个只含 CE 的范围出发：ISP 虽然可读，但尚未进入足迹，扩域才有实际内容。
+    scope = InvestigationScope(
+        scope_id="scope:case:bgp:0",
+        case_id="case:bgp",
+        revision=0,
+        observation_targets=frozenset({"CE"}),
+        rationale="initial symptom-driven scope",
+    )
 
     unauthorized = ScopeExpansionRequest(
         request_id="req-1",
         goal_id="goal-1",
         case_id=scope.case_id,
         current_scope_ref=scope.scope_id,
+        base_revision=scope.revision,
         proposed_targets=(InvestigationTarget(device="ORIGIN"),),
         rationale="VRRP dependency suspected",
     )
@@ -528,6 +536,7 @@ def test_revise_scope_requires_authorization_and_a_reason() -> None:
         goal_id="goal-1",
         case_id=scope.case_id,
         current_scope_ref=scope.scope_id,
+        base_revision=scope.revision,
         proposed_targets=(InvestigationTarget(device="ISP"),),
         rationale=" ",
     )
@@ -539,6 +548,7 @@ def test_revise_scope_requires_authorization_and_a_reason() -> None:
         goal_id="goal-1",
         case_id=scope.case_id,
         current_scope_ref=scope.scope_id,
+        base_revision=scope.revision,
         proposed_targets=(InvestigationTarget(device="ISP"),),
         rationale="the CE route depends on the ISP advertisement",
     )

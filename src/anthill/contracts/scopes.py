@@ -446,6 +446,14 @@ class InvestigationScope(StrictModel):
        \Delta N_t\ \not\Rightarrow\ \Delta\rho_t .
        \]
 
+       $\Phi$ 则**随范围版本演进**：新版本可以增补候选域，但不能因此声称某个机制
+       已被验证。反过来，观测到一条网络关系不会自动改动 $\Phi$——关系是上下文，
+       候选域是调查方向，两者的关联必须由提议与核定显式表达：
+
+       \[
+       \Delta\widehat T_t\ \not\Rightarrow\ \Delta\Phi_t .
+       \]
+
     **判定 $\operatorname{Admits}(\rho,t)$**
 
     \[
@@ -491,7 +499,8 @@ class InvestigationScope(StrictModel):
         observation_targets: 调查足迹 $D_{\mathrm{obs}}$；为空表示尚未定位到对象。
         fault_search_targets: 允许故障归因的设备 $D_{\mathrm{fault}}$。
         protocol_domains: 相关协议 / 功能域 $\Pi$；可以为空。
-        candidate_domains: 经 Host 校验的候选机制领域 $\Phi$；可以为空。
+        candidate_domains: 经 Host 校验的候选机制领域 $\Phi_t$；可以为空，
+            随范围版本增补，不随关系视图自动变化。
         context_need_seeds: 经 Host 校验的上下文需求提议快照 $N_0$；可以为空。
             这里只有提议，没有身份与生命周期——它们属于 `CaseContext`。
         frontier_targets: 有关联但尚未纳入调查的对象 $F$。
@@ -611,12 +620,61 @@ class InvestigationScope(StrictModel):
 
 
 class ScopeExpansionRequest(StrictModel):
-    """Agent request for new investigation objects; Host must decide and reissue a scope."""
+    r"""Agent 请求修订调查范围 $\rho_t\to\rho_{t+1}$；Host 决定是否接受。
+
+    **修订不只等于扩域**
+
+    P2-C1 之前，这份请求只能提议新设备；$\Phi_t$ 一旦写进范围就不再变化，
+    于是“发现了新的机制方向”只能靠重建范围表达。现在请求可以只提议候选机制
+    领域，也可以两者同时提议：
+
+    | 请求内容 | 典型场景 | Host 的处理 |
+    | --- | --- | --- |
+    | 只有 `proposed_targets` | 需要读取新的设备 | 扩充足迹，扣权限后并入 |
+    | 只有 `candidate_domains` | 已有足迹内出现新的调查方向 | 只改 $\Phi_t$，足迹不变 |
+    | 两者都有 | 新方向依赖新设备 | 分别核定后一起提交 |
+
+    因此“范围版本 +1”表示 $\rho_t$ 的**内容**发生了变化，而不是“一定读了新设备”。
+
+    **显式基线版本**
+
+    `base_revision` 必须等于 Host 当前范围的 `revision`。只比较 `scope_id` 不够：
+    同一 Case 的各版本共用一个 `scope_id`，两份基于同一版本的请求若都按“当前版本”
+    处理，后一份会悄悄覆盖前一份的候选域。基线不匹配时 Host 拒绝整份请求
+    （`SCOPE_REVISION_MISMATCH`），由 Agent 重新读取当前范围后再提议。
+
+    **它不是授权**
+
+    请求里的设备仍要与 `CanRead` 求交，候选域仍要通过症状下标与去重审查。
+    通过审查也只说明“可以作为调查方向”，不说明故障成立。
+
+    Attributes:
+        request_id: 请求身份。
+        goal_id: 关联的诊断目标。
+        case_id: 所属 Case；必须与当前范围一致。
+        current_scope_ref: 提议所依据的范围标识。
+        base_revision: 提议所依据的范围修订号；必须与当前版本相等。
+        proposed_targets: 建议纳入足迹的设备级目标；可以为空。
+        candidate_domains: 建议增补的候选机制领域 $\Delta\Phi$；可以为空。
+        rationale: 为什么需要修订；非空，用于审计。
+        supporting_evidence_refs: 支持这次修订的材料引用。
+    """
 
     request_id: str = Field(min_length=1)
     goal_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     current_scope_ref: str = Field(min_length=1)
-    proposed_targets: tuple[InvestigationTarget, ...] = Field(min_length=1)
+    base_revision: int = Field(strict=True, ge=0)
+    proposed_targets: tuple[InvestigationTarget, ...] = ()
+    candidate_domains: tuple[CandidateDomainProposal, ...] = ()
     rationale: str = Field(min_length=1)
     supporting_evidence_refs: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def has_something_to_revise(self) -> Self:
+        r"""空请求不是“无操作”，而是没说清要改什么。"""
+        if not self.proposed_targets and not self.candidate_domains:
+            raise ValueError(
+                "a scope revision needs new observation targets or candidate domains"
+            )
+        return self

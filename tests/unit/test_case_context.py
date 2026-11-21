@@ -38,10 +38,11 @@ from anthill.contracts.context import (
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.scopes import (
+    CandidateDomain,
+    CandidateDomainProposal,
     ContextNeedKind,
     ContextNeedProposal,
     InvestigationScope,
-    InvestigationTarget,
     ScopeExpansionRequest,
     ScopePrior,
 )
@@ -354,7 +355,14 @@ def test_scope_revision_does_not_reset_context_need_history() -> None:
             goal_id="goal:vrrp",
             case_id="case:vrrp",
             current_scope_ref=scope.scope_id,
-            proposed_targets=(InvestigationTarget(device="CORE_SW_02"),),
+            base_revision=scope.revision,
+            candidate_domains=(
+                CandidateDomainProposal(
+                    domain=CandidateDomain.FIRST_HOP_REDUNDANCY,
+                    rationale="the second core switch holds the peer VRRP instance",
+                    related_symptom_indices=(0,),
+                ),
+            ),
             rationale="the second core switch holds the peer VRRP instance",
         ),
         task=task,

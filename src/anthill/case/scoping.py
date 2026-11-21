@@ -22,7 +22,9 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
 - `frontier_targets`：用户提到、但当前不在足迹内的已知设备（例如未获读取授权）；
 - `candidate_domains` / `context_need_seeds`：经 Host 核定的机制领域与上下文需求
   提议快照；它们只说明“值得查哪里、还缺什么上下文”，没有身份与生命周期状态
-  （需求状态由 `anthill.case.context` 的 `CaseContext` 持有）；
+  （需求状态由 `anthill.case.context` 的 `CaseContext` 持有）。$\Phi_t$ 会随
+  范围修订增补，`context_need_seeds` 只在初始化时播种——需求的后续状态变化
+  不产生新的范围版本；
 - `rationale`：为什么是这个范围。
 
 **Agent 的提议先核定再使用**
@@ -72,7 +74,7 @@ from anthill.case.interpretation import (
     normalize_device_name,
 )
 from anthill.case.policies.fault_targets import fault_search_targets
-from anthill.case.scoping_prior import review_scope_prior
+from anthill.case.scoping_prior import review_candidate_domains, review_scope_prior
 from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.scopes import (
@@ -286,32 +288,73 @@ def revise_scope(
     *,
     task: TaskContract,
 ) -> InvestigationScope:
-    r"""处理一次扩域请求，返回新版本 $\rho_{t+1}$。
+    r"""处理一次范围修订请求，返回新版本 $\rho_{t+1}$。
 
-    规则：
+    **修订的两种内容**
 
-    1. 只能扩大到 `CanRead` 的设备；未授权设备一律拒绝：
+    | 请求 | 对 $\rho_t$ 的影响 |
+    | --- | --- |
+    | `proposed_targets` | 足迹并集扩大；故障归因范围同步扩大；frontier 移除新纳入设备 |
+    | `candidate_domains` | 只增补 $\Phi_t$；足迹、协议域、需求快照都不变 |
 
-       \[
-       \operatorname{Target}(q)\in R\setminus D_{\mathrm{read}}.
-       \]
+    两者可以同时出现。**只有内容真的变了才提交新版本**：重复提议同一批设备或
+    同一批候选域时返回原范围（`revision` 不变），而不是制造一个内容相同的新版本。
 
-    2. 必须有依赖理由；没有理由的扩域会让搜索空间无界增长；
-    3. 生成新版本而不是修改旧版本：`revision` 加一，旧记录保持可审计；
-    4. 只扩大足迹。若原范围已枚举精确目标，则同时并入请求的精确目标；
-       否则保持“设备级足迹”，精确授权仍由 Assignment 签发。
+    **规则**
 
-    扩域也是空范围的出口：原范围若是 `DISCOVERY_REQUIRED`，请求通过后新版本
-    变为 `READY`，因为此时终于有了可定位的对象。
+    1. 基线必须是当前版本：`base_revision == current_scope.revision`，否则
+       `SCOPE_REVISION_MISMATCH`。只比 `scope_id` 挡不住“两份请求都基于旧版本、
+       后到的那份覆盖前一份候选域”的竞态；
+    2. 新目标只能落在 `CanRead` 的设备上，否则 `OUTSIDE_AUTHORIZED_SCOPE`；
+    3. 必须有理由；没有理由的修订会让搜索空间无界增长；
+    4. 候选域要经过与初始化相同的核定（下标、去重），并额外拒绝已在 $\Phi_t$
+       中的领域——第一版只增补，不实现移除或降权；
+    5. 生成新版本而不是原地修改：旧记录保持可审计。
+
+    **就绪状态不被候选域改变**
+
+    只有新增了调查目标，才把范围置为 `READY`（此时一定有可调查对象）。
+    只增补候选域时沿用当前状态：`DISCOVERY_REQUIRED` 的足迹仍然为空，
+    `BLOCKED` 也不会因为“多了一个方向”就变得可执行——阻塞来自授权、能力或预算，
+    不是来自缺少调查方向。
+
+    **网络关系不会自动改 $\Phi_t$**
+
+    发现 CE 与 ISP 存在邻接，不代表系统应当自动把 `ROUTE_PROPAGATION` 加入
+    $\Phi_t$。关系是网络上下文，候选域是调查方向，两者的关联必须由提议与核定
+    显式表达：
+
+    \[
+    \Delta\widehat T_t\ \not\Rightarrow\ \Delta\Phi_t .
+    \]
+
+    本函数因此不接受 `NetworkContextView`：它不做“从关系推断领域”的解释，
+    只执行已核定的修订。
+
+    Args:
+        current_scope: 当前活动范围 $\rho_t$。
+        request: 修订请求；设备与候选域至少有一项。
+        task: 已核定的任务契约，用于检查读取授权与症状下标。
+
+    Returns:
+        新版本范围；请求没有带来实际变化时返回 `current_scope` 本身。
 
     Raises:
-        PermissionDenied: 请求跨 Case、超出可读授权。
-        ContractViolation: 引用不匹配或缺少扩域理由。
+        PermissionDenied: 请求跨 Case 或超出可读授权（`SCOPE_CASE_MISMATCH` /
+            `OUTSIDE_AUTHORIZED_SCOPE`）。
+        ContractViolation: 范围引用不匹配（`SCOPE_REFERENCE_MISMATCH`）、
+            基线版本过期（`SCOPE_REVISION_MISMATCH`）或缺少理由
+            （`UNJUSTIFIED_SCOPE_EXPANSION`）。
     """
     if request.case_id != current_scope.case_id:
         raise PermissionDenied("SCOPE_CASE_MISMATCH")
     if request.current_scope_ref != current_scope.scope_id:
         raise ContractViolation("SCOPE_REFERENCE_MISMATCH")
+    if request.base_revision != current_scope.revision:
+        raise ContractViolation(
+            f"SCOPE_REVISION_MISMATCH: request is based on revision "
+            f"{request.base_revision}, current scope is revision {current_scope.revision}"
+        )
     if not request.rationale.strip():
         raise ContractViolation("UNJUSTIFIED_SCOPE_EXPANSION")
 
@@ -322,10 +365,33 @@ def revise_scope(
             "OUTSIDE_AUTHORIZED_SCOPE: " + ", ".join(unauthorized)
         )
 
+    review = review_candidate_domains(
+        request.candidate_domains,
+        goal=task.goal,
+        existing=current_scope.candidate_domains,
+    )
     observation = current_scope.observation_targets | proposed
+    candidate_domains = (*current_scope.candidate_domains, *review.accepted)
+
+    if (
+        observation == current_scope.observation_targets
+        and candidate_domains == current_scope.candidate_domains
+    ):
+        # 重复提议不是修订：不制造一个内容相同的新版本，也不把拒绝理由
+        # 写进旧版本（那会原地修改历史）。
+        return current_scope
+
     targets = current_scope.targets
     if targets:
         targets = tuple(dict.fromkeys((*targets, *request.proposed_targets)))
+
+    rationale = request.rationale + "".join(f"; {note}" for note in review.notes)
+    readiness = current_scope.readiness
+    readiness_detail = current_scope.readiness_detail
+    if proposed:
+        # 新目标意味着终于有了可调查对象；候选域不改变状态。
+        readiness = ScopeReadiness.READY
+        readiness_detail = ""
 
     return InvestigationScope(
         scope_id=current_scope.scope_id,
@@ -337,11 +403,11 @@ def revise_scope(
         fault_search_targets=current_scope.fault_search_targets
         | fault_search_targets(task, proposed),
         protocol_domains=current_scope.protocol_domains,
-        candidate_domains=current_scope.candidate_domains,
+        candidate_domains=candidate_domains,
         context_need_seeds=current_scope.context_need_seeds,
         frontier_targets=current_scope.frontier_targets - proposed,
-        rationale=request.rationale,
-        # 扩域请求必须至少给出一个目标，因此新版本一定有可调查对象。
-        readiness=ScopeReadiness.READY,
+        rationale=rationale,
+        readiness=readiness,
+        readiness_detail=readiness_detail,
         task_contract_revision=current_scope.task_contract_revision,
     )
