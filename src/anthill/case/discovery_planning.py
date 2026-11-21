@@ -5,7 +5,8 @@ r"""Need-to-Action Planning：把未决需求翻译成受约束的发现方向�
 ```text
 ContextNeed ──① 是否已经被回答？──► DiscoveryPlan(ALREADY_ANSWERED)
      │
-     ├──② 哪项已注册能力提供这类观测？──► NO_SUPPORTED_CAPABILITY / NO_DETERMINISTIC_NEED
+     ├──② 哪项已注册能力提供这类观测、且覆盖任务已确立的协议域？
+     │                              ──► NO_SUPPORTED_CAPABILITY / NO_DETERMINISTIC_NEED
      │
      └──③ 参数补齐了？目标被准入？──► OPTIONS_AVAILABLE / MISSING_* / OUT_OF_SCOPE / UNAUTHORIZED
 ```
@@ -25,15 +26,23 @@ ContextNeed ──① 是否已经被回答？──► DiscoveryPlan(ALREADY_AN
 **这一层不做的事**
 
 - 不发起查询、不预留预算、不构造 `ReadRequest`（Host Admission 属于 P3-B）；
-- 不把 `NO_SUPPORTED_CAPABILITY` 解释成“没有这种信息”：它只说“当前没有注册能力”；
+- 不把 `NO_SUPPORTED_CAPABILITY` 解释成“没有这种信息”：它只说“当前没有能在
+  这个协议域下提供这类观测的能力”，需要的是注册能力或先确立协议域，不是重试；
 - 由发现运行时根据规划、准入与进展提交 `ContextNeed.status`；
 - 不从关系视图推断新需求，也不改范围。
 
 **能力声明为先**
 
-匹配只读 `ReadCapability.discovery_intents` 与 `required_parameters`。一项能力若没有
-声明可发现性，就永远不会被用来发现——`READ_BGP_ROUTE` 正是如此：它需要精确前缀，
-是检验工具，不是发现工具。
+匹配只读三样声明：`discovery_intents`、`protocol_domains` 与 `required_parameters`。
+
+一项能力若没有声明可发现性，就永远不会被用来发现——`READ_BGP_ROUTE` 正是如此：
+它需要精确前缀，是检验工具，不是发现工具。
+
+协议域是第二道闸：观测种类相同不等于在回答同一个问题。邻居枚举提供
+`LOGICAL_BINDING_LISTING`，但它是 **BGP** 的会话视图；用它去回答“哪些 VRRP
+实例参与了双主”会把“某处不通/某个协议异常”偷换成“去看看 BGP”。因此规划要求
+$\operatorname{dom}(c)\cap\Pi_t\neq\varnothing$，两侧任一为空都不匹配，
+宁可给出一条 `NO_SUPPORTED_CAPABILITY` 的结构化阻塞，也不发一次无关的设备读取。
 """
 
 from __future__ import annotations
@@ -146,12 +155,12 @@ def plan_context_discovery(
         )
 
     intents = _NEED_INTENTS[need.kind]
-    matched = [
+    providers = [
         capability
         for capability in _all_capabilities(capabilities)
         if capability.discovery_intents & intents
     ]
-    if not matched:
+    if not providers:
         return DiscoveryPlan(
             need_id=need.need_id,
             case_id=need.case_id,
@@ -161,6 +170,18 @@ def plan_context_discovery(
                 + ", ".join(sorted(intent.value for intent in intents))
                 + "; registering one is required, retrying is not"
             ),
+        )
+    matched = [
+        capability for capability in providers if _covers_protocol_domain(capability, scope)
+    ]
+    if not matched:
+        # 能力存在，但没有任何一项覆盖任务已确立的协议域。这不是“没有这种信息”，
+        # 而是“用现在的证据去读那张表就是猜协议”：不可达不代表涉及 BGP。
+        return DiscoveryPlan(
+            need_id=need.need_id,
+            case_id=need.case_id,
+            status=DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
+            detail=_domain_gap_detail(need.kind, providers, scope),
         )
 
     device = _resolve_device(need, inventory, network_view)
@@ -194,6 +215,59 @@ def plan_context_discovery(
 def _all_capabilities(registry: CapabilityRegistry) -> tuple[ReadCapability, ...]:
     r"""按操作标识排序取出全部能力；排序让规划结果可复现。"""
     return tuple(registry.get(operation) for operation in sorted(registry.operations))
+
+
+def _covers_protocol_domain(
+    capability: ReadCapability, scope: InvestigationScope
+) -> bool:
+    r"""能力声明的协议域是否与当前范围**已确立**的协议域相交。
+
+    \[
+    \operatorname{Eligible}(c,\rho_t)
+    \iff
+    \operatorname{dom}(c)\cap\Pi_t\neq\varnothing .
+    \]
+
+    两侧都必须非空才可能相交，因此这条规则天然是 fail closed：
+
+    - 范围没有确立任何协议域（$\Pi_t=\varnothing$）：只能用**不声明具体协议**
+      的能力；凭一个不指向具体协议的异常去读协议表，就是猜协议；
+    - 能力没有声明协议域（$\operatorname{dom}(c)=\varnothing$）：它无法证明自己
+      与已确立的协议域相关。
+
+    这不是授权，也不是“能力是否存在”：只回答“这次读取是不是在回答当前问题”。
+    """
+    return bool(capability.protocol_domains & scope.protocol_domains)
+
+
+def _domain_gap_detail(
+    kind: ContextNeedKind,
+    providers: list[ReadCapability],
+    scope: InvestigationScope,
+) -> str:
+    r"""说明“能力有、协议域对不上”，而不是含糊地说没有能力。
+
+    两种情况的可执行结论不同，所以分别给出下一步：范围里一个协议域都没有时，
+    要做的是**确立**协议（原句补充或范围修订）；已经确立了别的协议域时，
+    要做的是**注册**覆盖该域的能力。两种情况都不该重试。
+    """
+    established = ", ".join(sorted(scope.protocol_domains)) or "none"
+    operations = ", ".join(
+        f"{capability.operation}({', '.join(sorted(capability.protocol_domains)) or '-'})"
+        for capability in providers
+    )
+    remedy = (
+        "; establish the protocol domain from the task (wording or a scope revision) "
+        "before reading a protocol table"
+        if not scope.protocol_domains
+        else "; a capability covering that domain has to be registered, retrying is not"
+    )
+    return (
+        f"a {kind.value} need matches registered observation intent(s) but no capability "
+        f"covers the protocol domain(s) established by the task ({established}): "
+        f"{operations}; reading a protocol table without that evidence would be a guess"
+        + remedy
+    )
 
 
 def _resolve_device(

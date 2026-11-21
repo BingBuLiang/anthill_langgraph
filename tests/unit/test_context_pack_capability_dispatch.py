@@ -74,6 +74,7 @@ class _FakeLinkCapability:
     response_model: ClassVar[type[StrictModel]] = _LinkState
     evidence_kind: ClassVar[str] = "link-membership"
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"l2"})
     required_parameters: ClassVar[tuple[str, ...]] = ("link",)
     parser_version = "fake-link/1"
     semantic_model_version = None

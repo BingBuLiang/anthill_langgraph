@@ -59,6 +59,8 @@ class _DiscoveryCapability:
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
         {DiscoveryIntent.OBJECT_INVENTORY}
     )
+    # 规划要求能力声明的协议域与范围已确立的协议域相交；这里的假能力都是 BGP 场景。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
     required_parameters: ClassVar[tuple[str, ...]] = ("device",)
     parser_version = "fake/1"
     semantic_model_version = None
@@ -128,6 +130,8 @@ def _scope(*devices: str) -> InvestigationScope:
         revision=0,
         observation_targets=frozenset(devices),
         fault_search_targets=frozenset(devices),
+        # 这些用例的主题都是 BGP：范围必须先确立协议域，能力才可能被选中。
+        protocol_domains=frozenset({"bgp"}),
         readiness=ScopeReadiness.READY if ready else ScopeReadiness.DISCOVERY_REQUIRED,
         readiness_detail="" if ready else "no observation target was derived yet",
     )

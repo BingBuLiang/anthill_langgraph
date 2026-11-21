@@ -113,13 +113,22 @@ def task(*readable: str) -> TaskContract:
     )
 
 
-def scope(*devices: str) -> InvestigationScope:
+def scope(
+    *devices: str, protocol_domains: frozenset[str] = frozenset({"bgp"})
+) -> InvestigationScope:
+    r"""Build a READY scope.
+
+    这里的全部能力都是 BGP 能力，因此默认把 $\Pi_t$ 设为 `{"bgp"}`：规划要求
+    $\operatorname{dom}(c)\cap\Pi_t\neq\varnothing$，没有已确立的协议域时任何
+    协议读取都不会被选中。需要考察“协议域未确立”的用例显式传空集。
+    """
     return InvestigationScope(
         scope_id=f"scope:{_CASE}:0",
         case_id=_CASE,
         revision=0,
         observation_targets=frozenset(devices),
         fault_search_targets=frozenset(devices),
+        protocol_domains=protocol_domains,
         readiness=ScopeReadiness.READY,
     )
 
@@ -651,6 +660,88 @@ async def test_planning_gaps_are_reported_per_need() -> None:
     assert skip.plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
     assert skip.admission_status is None
     assert passed.reads == 0
+
+
+async def test_a_declared_protocol_domain_is_required_before_reading_a_protocol_table() -> None:
+    passed = await run(scope=scope("CE", protocol_domains=frozenset()))
+
+    # 任务没有确立任何协议域：凭“某处不通”去读 BGP 邻居表就是猜协议。
+    (skip,) = passed.skips
+    assert skip.plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+    assert "established by the task (none)" in skip.detail
+    assert "READ_BGP_PEER_STATUS(bgp)" in skip.detail
+    assert passed.reads == 0
+    assert passed.executions == passed.increments == ()
+    assert passed.context.needs[0].status is ContextNeedStatus.BLOCKED
+    assert passed.context.needs[0].block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY
+    assert passed.resolutions == ()
+
+
+class UnscopedPeerCapability(BgpPeerStatusCapability):
+    """A capability that lists peers but refuses to say which protocol it belongs to."""
+
+    operation: ClassVar[str] = "READ_UNSCOPED_PEERS"
+    protocol_domains: ClassVar[frozenset[str]] = frozenset()
+
+
+async def test_a_capability_declaring_no_protocol_domain_cannot_prove_relevance() -> None:
+    capabilities = CapabilityRegistry(
+        [UnscopedPeerCapability(parser_version="test", semantic_model_version="test")]
+    )
+    passed = await run(
+        capabilities=capabilities,
+        permissions=ReadPermissionPolicy({UnscopedPeerCapability.operation}),
+        responses_={
+            ("CE", UnscopedPeerCapability.operation): FakeResponse(
+                payload=_PEER_PAYLOAD
+            )
+        },
+    )
+
+    # 意图匹配上了，但“不知道自己属于哪个协议”不能作为相关性的证明。
+    (skip,) = passed.skips
+    assert skip.plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+    assert "established by the task (bgp)" in skip.detail
+    assert "READ_UNSCOPED_PEERS(-)" in skip.detail
+    assert passed.reads == 0
+    assert passed.executions == ()
+
+
+class VrrpListingCapability(BgpPeerStatusCapability):
+    """同一类观测（绑定枚举），但属于另一个协议域。"""
+
+    operation: ClassVar[str] = "READ_VRRP_INSTANCES"
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"vrrp"})
+
+
+async def test_the_same_observation_intent_is_not_substituted_across_protocol_domains() -> None:
+    capabilities = CapabilityRegistry(
+        [VrrpListingCapability(parser_version="test", semantic_model_version="test")]
+    )
+    permissions = ReadPermissionPolicy({VrrpListingCapability.operation})
+    responses = {("CE", VrrpListingCapability.operation): _PEER_PAYLOAD}
+
+    mismatched = await run(
+        capabilities=capabilities, permissions=permissions, responses_=responses
+    )
+    matched = await run(
+        capabilities=capabilities,
+        permissions=permissions,
+        responses_=responses,
+        scope=scope("CE", protocol_domains=frozenset({"vrrp"})),
+    )
+
+    # 同一意图不等于同一个问题：范围只确立了 BGP 时，VRRP 读取不算回答。
+    assert mismatched.reads == 0
+    assert mismatched.skips[0].plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+    assert "READ_VRRP_INSTANCES(vrrp)" in mismatched.skips[0].detail
+    # 一旦范围确立了该协议域，同一项能力立刻恢复可用，读取被真正派发。
+    assert matched.reads == 1
+    assert matched.skips == ()
+    (increment,) = matched.increments
+    assert increment.evidence_status is EvidenceReadStatus.ACQUIRED
+    # 关系派生仍按操作逐条注册：这条能力没有对应规则，所以只留下证据。
+    assert increment.relation_refs == ()
 
 
 async def test_admission_gaps_are_reported_separately_from_planning_gaps() -> None:

@@ -179,6 +179,15 @@ class ReadCapability(Protocol):
     # 必须显式声明：一项只能检验已知对象的能力（如按前缀查路由）不应被当成
     # 对象发现能力，缺省为空比默认“什么都能发现”安全。
 
+    protocol_domains: ClassVar[frozenset[str]]
+    # 该能力产出的证据描述哪个协议 / 功能域，取值与
+    # `InvestigationScope.protocol_domains` 同一词汇表（小写，如 `bgp`、`vrrp`）。
+    # 发现规划要求它与当前范围**已确立**的协议域相交，因此：
+    # - 空集表示“没有声明”，不能证明与任何已确立协议域相关，会被排除；
+    # - 声明了协议域的能力只在任务确实指向该协议时才会被调用，
+    #   避免“某处不通”就默认去读 BGP 表这类替换问题。
+    # 这不是权限，也不是能力可用性：注册与授权仍由 Registry 与策略回答。
+
     required_parameters: ClassVar[tuple[str, ...]]
     # 执行前必须补齐的操作参数名（不含设备与作用域）。
     # 规划层据此判断能否发出请求；缺参数时不得猜测取值。
@@ -576,6 +585,8 @@ class BgpRouteCapability(StrictModel):
     selection: ClassVar[str] = "selected"
     response_model: ClassVar[type[StrictModel]] = BgpRouteResponse
     evidence_kind: ClassVar[str] = "bgp-route"
+    # 证据描述 BGP Loc-RIB；发现规划据此只在任务指向 BGP 时才考虑本能力。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     # 本能力不能用于发现：它必须知道精确前缀才能发出请求。
     # 因此“CE 上有哪些 BGP 邻居”不能靠重复调用 READ_BGP_ROUTE 来回答，
@@ -892,6 +903,8 @@ class BgpPeerStatusCapability(StrictModel):
     operation: ClassVar[str] = READ_BGP_PEER_STATUS
     response_model: ClassVar[type[StrictModel]] = BgpPeerResponse
     evidence_kind: ClassVar[str] = "bgp-peer"
+    # 邻居摘要是 BGP 的会话视图；VRRP / VLAN 类症状不该因此去读 BGP 邻居表。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
         {DiscoveryIntent.LOGICAL_BINDING_LISTING, DiscoveryIntent.PROTOCOL_STATE_LISTING}
     )

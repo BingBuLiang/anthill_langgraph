@@ -385,6 +385,8 @@ class _StaticCapability:
     evidence_kind: ClassVar[str] = "static-value"
     # 固定的静态读取不能用于发现：它既枚举不出对象，也没有可补齐的参数。
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    # 也不声明协议域：它不描述任何具体协议。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version = "static-1"
     semantic_model_version = None

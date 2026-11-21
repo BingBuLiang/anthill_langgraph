@@ -593,6 +593,9 @@ class PeerNeedAgent:
             scope_prior=ScopePrior(
                 observation_targets=("CE",),
                 fault_search_targets=("CE",),
+                # 需求问的是 BGP 邻居；能力选择要求范围已确立该协议域，
+                # 所以这里必须由提议方声明，而不是让规划层从问句里猜。
+                protocol_domains=("bgp",),
                 context_need_proposals=(
                     ContextNeedProposal(
                         kind=ContextNeedKind.LOGICAL_RELATION,
@@ -609,6 +612,44 @@ class PeerNeedAgent:
 
 def build():
     return PeerNeedAgent()
+'''
+
+_UNSCOPED_NEED_AGENT_MODULE = '''\
+"""Test double: the same need, but the proposal never names a protocol domain."""
+
+from anthill.case.interpretation import UserTaskConstraints
+from anthill.contracts.case import DiagnosisGoal
+from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, ScopePrior
+from anthill.diagnosis.scoping import ScopingAgentProposal
+
+
+class UnscopedNeedAgent:
+    async def interpret(self, request):
+        return ScopingAgentProposal(
+            goal=DiagnosisGoal.single_symptom(
+                "traffic from the client to 10.10.10.0/24 never arrives",
+                object_hints=("CE",),
+            ),
+            requested_constraints=UserTaskConstraints(),
+            scope_prior=ScopePrior(
+                observation_targets=("CE",),
+                fault_search_targets=("CE",),
+                context_need_proposals=(
+                    ContextNeedProposal(
+                        kind=ContextNeedKind.LOGICAL_RELATION,
+                        question="Which BGP peers are configured on CE?",
+                        purpose="find the logical BGP adjacencies to investigate",
+                        related_object_hints=("CE",),
+                        related_symptom_indices=(0,),
+                    ),
+                ),
+                rationale="the operator wording points at CE peering",
+            ),
+        )
+
+
+def build():
+    return UnscopedNeedAgent()
 '''
 
 
@@ -790,6 +831,63 @@ def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, mon
     assert "context-discovery" not in answer
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
+
+
+def test_a_need_without_an_established_protocol_domain_reads_nothing(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    r"""P3 的“不可读场景”：意图相同不等于同一个问题，没有协议域就不读。
+
+    这里的需求问句同样写着 “BGP peers”，提议却没有声明 `protocol_domains`，
+    任务原文也只说“流量到不了”。此时 `READ_BGP_PEER_STATUS` 虽然提供了
+    `LOGICAL_BINDING_LISTING`，但它无法证明与当前已确立的协议域相关：派发一次
+    邻居枚举等于把“某处不通”偷偷换成“去看看 BGP”。合法结果是结构化阻塞，
+    读取数为 0，也不产生任何伪证据。
+    """
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    (tmp_path / "unscoped_discovery_agent.py").write_text(
+        _UNSCOPED_NEED_AGENT_MODULE, encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    code = main(
+        diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
+        + [
+            "--scoping-agent",
+            "unscoped_discovery_agent:build",
+            "--state-db",
+            str(tmp_path / "unscoped.sqlite3"),
+        ]
+    )
+
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    pack = result["context_pack"]
+    assert pack["investigation_scope"]["protocol_domains"] == []
+    feedback = pack["discovery_feedback"]
+    assert feedback["reads"] == 0
+    assert feedback["new_evidence_refs"] == feedback["new_relation_refs"] == []
+    needs = pack["context_needs"]
+    logical = _need_of_kind([*needs["open"], *needs["blocked"]], "LOGICAL_RELATION")
+    gap = next(
+        item for item in feedback["remaining_gaps"] if item["need_id"] == logical["need_id"]
+    )
+    assert gap["code"] == "NO_SUPPORTED_CAPABILITY"
+    assert "established by the task (none)" in gap["detail"]
+    assert "READ_BGP_PEER_STATUS(bgp)" in gap["detail"]
+    # 需求被明确阻塞，而不是静默留在 PENDING 里等待下一轮。
+    assert logical["status"] == "BLOCKED"
+    assert logical["block_code"] == "NO_SUPPORTED_CAPABILITY"
+    assert "context-discovery (read-only pass; 0 read(s)" in result["rendered_answer"]
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert "exec" not in verbs
+    with SQLiteDomainStore(tmp_path / "unscoped.sqlite3").transaction(write=False) as tx:
+        assert tx.evidence(result["case_id"]) == ()
+        assert tx.observations(result["case_id"]) == ()
+        assert tx.network_view(result["case_id"]).relations == ()
 
 
 def test_resume_releases_undelivered_attempt_then_continues_original_case(
