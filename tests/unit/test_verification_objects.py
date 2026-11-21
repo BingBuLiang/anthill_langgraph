@@ -9,6 +9,7 @@ from anthill.network.capabilities import BgpRouteScope
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
+    DeviceIdentity,
     IncompleteObjectIdentity,
     ObjectSchemaRegistry,
     RouteMapEntryIdentity,
@@ -132,6 +133,22 @@ def test_invalid_identity_values_rejected(object_type, identity, field, invalid)
 
     with pytest.raises(ContractViolation, match=field):
         validate_object(ref)
+
+
+def test_device_identity_is_just_the_device() -> None:
+    r"""`DEVICE` 与 `INTERFACE` 是两种身份：设备身份不包含接口名。"""
+    device = ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"})
+
+    identity = validate_object(device)
+    assert isinstance(identity, DeviceIdentity)
+    assert identity.device == "CE"
+    assert "name" not in identity.model_dump()
+
+    # 设备身份不接受接口键：那是另一类对象。
+    with pytest.raises(ContractViolation, match="unexpected object identity keys: name"):
+        validate_object(
+            ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE", "name": "eth1"})
+        )
 
 
 def test_identity_rejects_state_fields_and_unregistered_objects() -> None:

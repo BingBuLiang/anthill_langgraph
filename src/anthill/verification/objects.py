@@ -88,6 +88,34 @@ class ObjectIdentity(StrictModel):
     device: IdentityName
 
 
+class DeviceIdentity(ObjectIdentity):
+    r"""一台具体网络设备的确定性身份。
+
+    \[
+    \iota_{\mathrm{device}} = d \in \Sigma^{+}
+    \]
+
+    **设备不是接口**
+
+    `DEVICE` 的身份键只有 `device`，它标识“这台设备”，**不**标识它的任何端口。
+    接口必须用 `INTERFACE` 身份（`device` + 接口名）表达：
+
+    \[
+    \iota_{\mathrm{device}}\neq\iota_{\mathrm{interface}} .
+    \]
+
+    否则同一个 `ObjectType` 会同时承担两种身份语义：在 L1 里是“某台设备”，
+    在 L3 Checker 里又变成“需要接口名的具体端口”。用户报告“CE 与 ISP 相连”时
+    确实没有接口信息，正确的表达是设备级连接（`REPORTED_CONNECTIVITY`），
+    而不是一个缺接口名的 `INTERFACE`。
+
+    **它不证明什么**
+
+    设备身份不说明设备上存在哪些接口、也不说明它与谁相连；设备级关系只能说明
+    “某来源报告这两台设备之间存在某种连接”，不能升级成接口级物理链路。
+    """
+
+
 class BgpRouteIdentity(ObjectIdentity):
     r"""BGP Loc-RIB 路由条目的确定性唯一身份。
 
@@ -247,12 +275,16 @@ _ATTRIBUTE_TYPES: Mapping[ObjectType, Mapping[str, type[StrEnum]]] = {
 
 
 _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
+    ObjectType.DEVICE: DeviceIdentity,
     ObjectType.BGP_ROUTE: BgpRouteIdentity,
     ObjectType.BGP_PEER: BgpPeerIdentity,
     ObjectType.ROUTE_MAP_ENTRY: RouteMapEntryIdentity,
     ObjectType.ROUTING_POLICY: RoutingPolicyIdentity,
     ObjectType.VRRP_INSTANCE: VrrpInstanceIdentity,
 }
+# 刻意仍未注册 INTERFACE：接口身份键（device + 接口名）还没有在这里冻结。
+# 网络视图用 "name" 承载接口名，但在 L3 用接口对象做断言前必须先补齐 Schema，
+# 否则“缺接口名的 INTERFACE”会被当成合法身份——这正是 P2-B3.1 要避免的含混。
 _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
 
 

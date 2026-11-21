@@ -2,10 +2,10 @@ r"""P2-B3 关系派生：从 $\eta$ 与观测记录得到可追溯的局部网�
 
 **两类输入，两种来源**
 
-| 输入 | 来源 | `origin` | 版本锚点 |
-| --- | --- | --- | --- |
-| `ReportedContextItem`（只扫 `TOPOLOGY_HINT`） | 用户报告上下文 $\eta$ | `USER_REPORTED` | 无 |
-| `ObservationRecord` | 设备只读观测 | `OBSERVATION_DERIVED` | 载荷中的 config / state Epoch |
+- `ReportedContextItem`（只扫 `TOPOLOGY_HINT`）→ `USER_REPORTED` 的
+  `REPORTED_CONNECTIVITY`，无版本锚点；
+- `ObservationRecord` → `OBSERVATION_DERIVED` 的 `PHYSICAL_LINK`，
+  锚点含观测时间与（可缺的）config / state Epoch。
 
 派生结果交给 `anthill.network.context.register_relations` 就得到 $\widehat T_t$。
 本模块不持有视图、不改 `ContextNeed.status`、不产生任何结论。
@@ -27,20 +27,21 @@ r"""P2-B3 关系派生：从 $\eta$ 与观测记录得到可追溯的局部网�
 | `OBSERVATION_NOT_SUCCEEDED` | 观测状态不是 `SUCCEEDED` | 执行失败不等于“没有邻接” |
 | `MALFORMED_ADJACENCY` | 载荷条目无法解析 | 解析失败不能静默丢成“没有这条边” |
 
-**设备级陈述只能得到不完整对象身份**
+**报告连接不是物理链路**
 
-用户说“CE 与 ISP 相连”，没有说哪个接口。因此派生的端点只带 `device` 键：
+用户说“CE 与 ISP 相连”，没有说哪个接口，也没说是直连、经交换机，还是二层网络
+里的邻接。因此端点用完整的 **`DEVICE` 身份**（键只有 `device`），关系类型用
+`REPORTED_CONNECTIVITY`（`kind=UNSPECIFIED`）：
 
-\[
-\operatorname{dom}(\iota)=\{\mathrm{device}\}\subsetneq K_{\mathrm{INTERFACE}} .
-\]
+```text
+DEVICE(CE)         —REPORTED_CONNECTIVITY— DEVICE(ISP)            # 报告，层次未知
+INTERFACE(CE/eth1) —PHYSICAL_LINK—         INTERFACE(ISP/eth1)    # 观测，物理邻接
+```
 
-这不是“猜一个接口”，而是把身份缺口留在记录里。接口级观测（`device` + `name`）
-会得到**另一个语义键**，两条记录因此不会被合并成“同一条边”：
-
-\[
-\text{fuzzy}(u,v)\neq_{\mathrm{key}}\text{specific}(u,v).
-\]
+这里**不**用“缺接口名的 `INTERFACE`”表示设备：那会让同一个对象类型在 L1 是设备、
+在 L3 又变成需要接口名的具体端口，把身份语义搅在一起。设备与接口是两类对象，
+端点类型不同，两条记录的语义键天然不同——不合并是对的，因为“某来源报告两台设备
+有连接”本来就不是“某个端口与另一个端口物理直连”。
 
 下游若需要精确邻接，必须继续收集接口身份，不能拿设备级记录顶替。
 
@@ -56,12 +57,14 @@ r"""P2-B3 关系派生：从 $\eta$ 与观测记录得到可追溯的局部网�
 `adjacencies` 键下是规范化邻接条目（`ObservedAdjacency`），可附带
 `config_epoch` / `state_epoch`。这是**测试夹具用的规范化格式**，不是已注册的
 Gateway 能力：真实 LLDP / VLAN / VRRP 读取属于后续能力扩展，本模块不声称
-任何设备支持这种载荷。
+任何设备支持这种载荷。**能解析某种 JSON，不代表系统具备可信的观测能力**——
+正式适配器只有在注册了对应的只读 Operation 与响应 Schema 之后，才能复用这里的
+派生规则；在那之前，这段解析只服务于 Fake Gateway 与测试夹具。
 
 **预留**
 
 - 接口级 $\eta$ 解析（“CE 的 eth1 与 ISP 的 eth1 相连”）暂未实现：当前只保留
-  设备级记录，不按相邻文本猜接口归属；
+  设备级报告关系，不按相邻文本猜接口归属；
 - 拓扑 YAML（实验声明）解析为 `LAB_DECLARED` 关系未实现；
 - 派生结果的持久化与事件日志未实现。
 """
@@ -215,6 +218,16 @@ def relations_from_reported_context(
     名词即使看起来像设备名，也不会被补成端点——那等于用自由文本编造对象身份。
     匹配按字母边界、大小写不敏感，命中的设备名统一取实验清单的大写形式。
 
+    **端点与类型**
+
+    端点用 `DEVICE` 身份（键只有 `device`），关系类型是 `REPORTED_CONNECTIVITY`。
+    这句话没有说明连接层次（直连 / 经交换机 / 二层邻接），所以既不生成
+    `PHYSICAL_LINK`，也不生成接口级端点：
+
+    \[
+    \text{REPORTED\_CONNECTIVITY}\ \neq\ \text{PHYSICAL\_LINK}.
+    \]
+
     **三种形制**
 
     1. **两点陈述**：“A is connected to B” → 一条关系；
@@ -264,8 +277,8 @@ def relations_from_reported_context(
                 NetworkRelation(
                     relation_id=f"relation:reported:{index}:{ordinal}",
                     case_id=case_id,
-                    kind=NetworkRelationKind.PHYSICAL,
-                    relation_type=NetworkRelationType.PHYSICAL_LINK,
+                    kind=NetworkRelationKind.UNSPECIFIED,
+                    relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
                     source_object=_device_endpoint(left),
                     target_object=_device_endpoint(right),
                     origin=RelationOrigin.USER_REPORTED,
@@ -290,9 +303,17 @@ def relations_from_observation(observation: ObservationRecord) -> RelationDeriva
 
     **版本锚点**
 
-    载荷同时给出 `config_epoch` 与 `state_epoch` 时，用 `collected_at` 组成
-    `VersionAnchor`；缺任意一个就不给锚点——半锚点会被误认为“版本已知”，
-    而 `co_temporal()` 要求两个 Epoch 都存在。
+    观测总是带 `collected_at`，因此总是能给出锚点；Epoch 只是其中两个**可以为
+    未知**的维度：
+
+    \[
+    a=(t,\nu^{cfg},\nu^{state}),\qquad
+    \nu=\bot\ \text{表示该维度未知，不是通配}.
+    \]
+
+    缺一个 Epoch 并不抹掉“什么时候观测、配置/状态版本是哪一维已知”这些信息；
+    是否足以用于跨版本联合推断，由 `co_temporal()` 之类的适用性检查回答——
+    它仍然要求两个 Epoch 都存在且相等，因此半锚点不会被当成“版本一致”。
 
     **记录身份**
 
@@ -472,8 +493,8 @@ def _unique_pairs(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
 
 
 def _device_endpoint(device: str) -> ObjectRef:
-    r"""设备级端点：只带 `device` 键，接口身份留作缺口。"""
-    return ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": device})
+    r"""设备级端点：完整的 `DEVICE` 身份，不含任何接口键。"""
+    return ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device})
 
 
 def _interface_endpoint(device: str, interface: str) -> ObjectRef:
@@ -484,19 +505,27 @@ def _interface_endpoint(device: str, interface: str) -> ObjectRef:
     )
 
 
-def _observation_anchor(observation: ObservationRecord) -> VersionAnchor | None:
-    r"""从观测载荷取版本锚点；两个 Epoch 缺一即视为未知版本。"""
-    config_epoch = observation.payload.get(CONFIG_EPOCH_KEY)
-    state_epoch = observation.payload.get(STATE_EPOCH_KEY)
-    if not isinstance(config_epoch, str) or not config_epoch.strip():
-        return None
-    if not isinstance(state_epoch, str) or not state_epoch.strip():
-        return None
+def _observation_anchor(observation: ObservationRecord) -> VersionAnchor:
+    r"""从观测载荷取版本锚点：观测时间总是保留，Epoch 缺失即该维度未知。
+
+    不做“缺一个 Epoch 就不要锚点”的丢弃：那会把已知的观测时间也一起丢掉，
+    让下游无法判断这条关系是“旧观测”还是“没有时间信息”。返回的锚点里
+    `None` 只表示该维度未声明，`co_temporal()` 仍会因为缺少 Epoch 而拒绝
+    跨记录组合。
+    """
     return VersionAnchor(
-        config_epoch=config_epoch,
-        state_epoch=state_epoch,
+        config_epoch=_payload_epoch(observation, CONFIG_EPOCH_KEY),
+        state_epoch=_payload_epoch(observation, STATE_EPOCH_KEY),
         observed_at=observation.collected_at,
     )
+
+
+def _payload_epoch(observation: ObservationRecord, key: str) -> str | None:
+    r"""取载荷中的一个 Epoch；非字符串、空白或缺失都归一为 `None`。"""
+    value = observation.payload.get(key)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
 
 
 def _first_error(exc: ValidationError) -> str:

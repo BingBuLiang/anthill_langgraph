@@ -23,7 +23,6 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
-from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.context import NetworkContextView
 from anthill.network.derivation import DerivationGap
@@ -198,8 +197,10 @@ def _network_context_lines(
 ) -> list[str]:
     r"""渲染局部网络关系视图 $\widehat T_t$。
 
-    每条关系都带来源；没有版本锚点的记录直接显示 "epoch=none"，表示“版本未知”，
-    而不是“与所有版本兼容”。缺口单独列出，因为这里**没有**负向覆盖：
+    每条关系都带来源与类型：`REPORTED_CONNECTIVITY` 只是“用户说这两台设备之间有
+    连接”，不是物理直连；`PHYSICAL_LINK` 才带接口端点。没有版本锚点的记录直接
+    显示 "epoch=none"，表示“版本未知”，而不是“与所有版本兼容”。缺口单独列出，
+    因为这里**没有**负向覆盖：
 
     \[
     (u,v)\notin\widehat T_t\;\not\Rightarrow\;(u,v)\notin T .
@@ -221,11 +222,6 @@ def _network_context_lines(
         lines.append(
             f"    refs: {', '.join(relation.source_refs)} | epoch: {epoch}"
         )
-    if any(_has_identity_gap(relation) for relation in view.relations):
-        lines.append(
-            '  identity-gap: INTERFACE without "name" is an unidentified port, '
-            "not an interface-level adjacency"
-        )
     if not gaps:
         lines.append("  gaps: (none)")
         return lines
@@ -233,14 +229,6 @@ def _network_context_lines(
     for gap in gaps:
         lines.append(f"  - {gap.source_ref}: {gap.reason.value} ({gap.detail})")
     return lines
-
-
-def _has_identity_gap(relation: NetworkRelation) -> bool:
-    r"""端点是否缺少接口名（设备级记录）。"""
-    return any(
-        "name" not in endpoint.identity
-        for endpoint in (relation.source_object, relation.target_object)
-    )
 
 
 def _ref_line(ref: ObjectRef) -> str:

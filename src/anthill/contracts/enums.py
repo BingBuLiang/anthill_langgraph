@@ -423,12 +423,16 @@ class ObjectType(StrEnum):
         与 `VRRP_INSTANCE`（由接口与 VRID 确定）完全不同。
 
     Attributes:
+        DEVICE: 一台具体的网络设备对象（身份键只有 `device`）。
         BGP_ROUTE: BGP 路由条目对象（身份键包含 prefix、length、vrf、rd 等）。
         BGP_PEER: BGP 对等体（邻居）会话对象。
         ROUTE_MAP_ENTRY: 路由策略节点（Route-Map / Routing Policy 规则项）对象。
         VRRP_INSTANCE: VRRP 虚拟路由器冗余协议实例对象（身份键不同于 BGP_ROUTE）。
-        INTERFACE: 网络物理或逻辑接口对象。
+        INTERFACE: 网络物理或逻辑接口对象（身份键包含 device 与接口名）。
     """
+
+    DEVICE = "DEVICE"
+    """一台具体的网络设备；身份键只有 `device`，不代表它的任何接口。"""
 
     BGP_ROUTE = "BGP_ROUTE"
     """BGP 路由条目对象（身份键不同于 VRRP_INSTANCE）。"""

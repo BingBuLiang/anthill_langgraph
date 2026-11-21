@@ -3,7 +3,8 @@ r"""P2-B1：关系记录自身的类型、方向、端点与来源校验。
 这些测试固定三件事：
 
 1. **类别与类型一致**：`kind` 不能与 `relation_type` 的声明矛盾；
-2. **端点受类型约束**：策略绑定不能记反，物理链路不能挂到 BGP 邻居上；
+2. **端点受类型约束**：策略绑定不能记反，物理链路不能挂到 BGP 邻居上，
+   报告连接只能用设备端点；
 3. **语义键与记录身份分离**：无向关系的反向记录是同一语义，有向关系的反向不是。
 """
 
@@ -78,6 +79,36 @@ def _binding(
         origin=RelationOrigin.OBSERVATION_DERIVED,
         source_refs=("observation:config",),
     )
+
+
+def test_reported_connectivity_uses_devices_and_is_not_a_physical_link() -> None:
+    r"""设备级报告关系与接口级物理链路是两种类型，端点类型也不同。"""
+    reported = NetworkRelation(
+        relation_id="rel:reported",
+        case_id=_CASE,
+        kind=NetworkRelationKind.UNSPECIFIED,
+        relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
+        source_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),
+        target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "ISP"}),
+        origin=RelationOrigin.USER_REPORTED,
+        source_refs=("reported-context:0",),
+    )
+
+    assert not reported.directed
+    assert reported.spec.kind is NetworkRelationKind.UNSPECIFIED
+    # “用户说两台设备相连”不是“这两个端口物理直连”。
+    assert reported.semantic_key != _link("rel:observed").semantic_key
+    with pytest.raises(ValidationError, match="cannot use INTERFACE as source"):
+        NetworkRelation(
+            relation_id="rel:reported-on-port",
+            case_id=_CASE,
+            kind=NetworkRelationKind.UNSPECIFIED,
+            relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
+            source_object=_CE_ETH1,
+            target_object=_ISP_ETH1,
+            origin=RelationOrigin.USER_REPORTED,
+            source_refs=("reported-context:0",),
+        )
 
 
 def test_kind_must_match_the_declared_relation_type() -> None:

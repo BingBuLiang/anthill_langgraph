@@ -4,10 +4,11 @@ r"""P2-B3：从 $\eta$ 与观测派生关系记录。
 
 1. **只有明确的连接陈述才成边**：节点清单、对象线索、意图假设都不生成关系；
 2. **形制不明就留缺口**：单端、多端无顺序线索、没有连接词，都记 `DerivationGap`；
-3. **设备级陈述保留身份缺口**：端点只有 `device` 键，不补接口名，也不与接口级观测合并；
+3. **报告连接与物理链路是两种关系**：设备级陈述得到 `DEVICE` 端点与
+   `REPORTED_CONNECTIVITY`，不生成接口级 `PHYSICAL_LINK`；
 4. **执行失败不是“没有邻接”**：非 `SUCCEEDED` 的观测既不产生关系，也不产生负向结论；
-5. **来源与版本随记录走**：同一条观测重放幂等，不同观测各自留记录，
-   跨版本的关系不被自动组合。
+5. **来源与版本随记录走**：同一条观测重放幂等，不同观测各自留记录；
+   缺一个 Epoch 不丢观测时间，但跨版本组合仍不被自动允许。
 """
 
 from __future__ import annotations
@@ -17,9 +18,14 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.contracts.case import ReportedContextItem, ReportedContextKind
-from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.relations import RelationOrigin
+from anthill.contracts.relations import (
+    NetworkRelationKind,
+    NetworkRelationType,
+    RelationOrigin,
+)
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.context import initial_network_context, register_relations
 from anthill.network.derivation import (
@@ -107,7 +113,9 @@ def test_a_plain_link_statement_becomes_a_user_reported_relation() -> None:
 
     (relation,) = derivation.relations
     assert relation.origin is RelationOrigin.USER_REPORTED
-    assert relation.relation_type.value == "PHYSICAL_LINK"
+    assert relation.relation_type is NetworkRelationType.REPORTED_CONNECTIVITY
+    # 用户没有说明连接层次：这是 UNSPECIFIED，不是物理链路。
+    assert relation.kind is NetworkRelationKind.UNSPECIFIED
     assert relation.source_refs == ("reported-context:0",)
     assert relation.case_id == _CASE
     # 用户没有给出网络版本：没有锚点，而不是“与所有版本兼容”。
@@ -115,14 +123,29 @@ def test_a_plain_link_statement_becomes_a_user_reported_relation() -> None:
     assert derivation.gaps == ()
 
 
-def test_device_level_statement_keeps_the_interface_identity_gap() -> None:
+def test_device_level_statement_uses_device_identity_not_an_interface() -> None:
     derivation = _reported("The Linux host named client is directly connected to router CE.")
 
     (relation,) = derivation.relations
-    # 只有 device 键：不猜接口名，身份缺口留在记录里。
+    # 端点标识整台设备，不是“缺接口名的接口”：两种身份语义不能混用。
+    assert relation.source_object.object_type is ObjectType.DEVICE
+    assert relation.target_object.object_type is ObjectType.DEVICE
     assert relation.source_object.identity == {"device": "CLIENT"}
     assert relation.target_object.identity == {"device": "CE"}
-    assert "name" not in relation.source_object.identity
+
+
+def test_reported_connectivity_is_not_an_interface_level_physical_link() -> None:
+    derivation = _reported("Router CE is directly connected to router ISP.")
+
+    (relation,) = derivation.relations
+    assert relation.relation_type is not NetworkRelationType.PHYSICAL_LINK
+    # 设备级端点查询不到接口级记录，也不会被接口选择器误命中。
+    view = register_relations(initial_network_context(_CASE), derivation.relations).view
+    interface_selector = ObjectRef(
+        object_type=ObjectType.INTERFACE, identity={"device": "CE", "name": "eth1"}
+    )
+    assert view.relations_for(interface_selector) == ()
+    assert view.relations_for(relation.source_object) == (relation,)
 
 
 def test_only_topology_hints_are_turned_into_relations() -> None:
@@ -325,15 +348,54 @@ def test_replaying_the_same_observation_is_idempotent() -> None:
     assert replay.view.revision == 1
 
 
-def test_observation_without_epochs_keeps_the_version_unknown() -> None:
+def test_missing_epoch_keeps_the_observation_time_and_the_known_dimension() -> None:
     derivation = relations_from_observation(
         _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
     )
 
     (relation,) = derivation.relations
-    assert relation.version_anchor is None
+    # 缺 state 不丢锚点：观测时间与已知的配置版本仍然保留。
+    assert relation.version_anchor is not None
+    assert relation.version_anchor.observed_at == _NOW
+    assert relation.version_anchor.config_epoch == "cfg-1"
+    assert relation.version_anchor.state_epoch is None
     view = register_relations(initial_network_context(_CASE), derivation.relations).view
-    assert view.versions() == ((None, None),)
+    assert view.versions() == (("cfg-1", None),)
+    # 半锚点不能被当成“版本一致”：跨记录组合仍然不可确认。
+    assert view.co_temporal([relation.relation_id]) is True
+    assert view.relations_at_epoch(config_epoch="cfg-1", state_epoch="state-1") == ()
+
+
+def test_observation_without_any_epoch_still_records_when_it_was_made() -> None:
+    derivation = relations_from_observation(
+        _observation(payload=_payload(_adjacency(), config=None, state=None))
+    )
+
+    (relation,) = derivation.relations
+    assert relation.version_anchor is not None
+    assert relation.version_anchor.observed_at == _NOW
+    assert relation.version_anchor.config_epoch is None
+    assert relation.version_anchor.state_epoch is None
+
+
+def test_partial_anchors_are_not_co_temporal() -> None:
+    first = relations_from_observation(
+        _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
+    )
+    second = relations_from_observation(
+        _observation(
+            observation_id="obs:2",
+            payload=_payload(_adjacency("ISP", "eth1", "CE", "eth1")),
+        )
+    )
+
+    view = initial_network_context(_CASE)
+    for derivation in (first, second):
+        view = register_relations(view, derivation.relations).view
+
+    assert view.versions() == (("cfg-1", None), ("cfg-1", "state-1"))
+    ids = [first.relations[0].relation_id, second.relations[0].relation_id]
+    assert view.co_temporal(ids) is False
 
 
 # ------------------------------------------------- reported + observed together

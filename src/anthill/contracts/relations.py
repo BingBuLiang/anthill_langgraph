@@ -88,12 +88,25 @@ class NetworkRelationKind(StrEnum):
     | `PHYSICAL` | 哪些端口在物理上相连？ | `PHYSICAL_LINK` |
     | `LOGICAL` | 实例挂在哪个接口、逻辑邻接在哪两端？ | `VRRP_*`、`BGP_PEER_CONFIGURED` |
     | `CONFIG_DEPENDENCY` | 哪项配置引用或绑定哪个对象？ | `ROUTE_MAP_BOUND_TO_PEER` |
+    | `UNSPECIFIED` | 谁报告了“这两台设备之间有连接”？ | `REPORTED_CONNECTIVITY` |
 
     **为什么物理与逻辑必须分开**
 
     LLDP 看到物理邻居，不证明 VLAN 120 在这个方向上被承载；配置里存在 BGP 邻居，
     不证明会话 `Established`。把三类关系压成一个“边”集合，就会让
     “物理可达”悄悄变成“逻辑可通”。
+
+    **为什么还需要 `UNSPECIFIED`**
+
+    用户说“CE 与 ISP 相连”，既没说哪个接口，也没说是直连、经交换机，还是二层
+    网络里的邻接。这时把它写成 `PHYSICAL_LINK` 就是编造连接层次：
+
+    \[
+    \text{reported connectivity}\neq\text{physical link}\neq\text{verified reachability}.
+    \]
+
+    `UNSPECIFIED` 明确表示“连接层次未确定”，下游不能把它当作物理解释，
+    只能当作待细化的线索。
 
     **类别不表达可信度**
 
@@ -104,6 +117,7 @@ class NetworkRelationKind(StrEnum):
     PHYSICAL = "PHYSICAL"
     LOGICAL = "LOGICAL"
     CONFIG_DEPENDENCY = "CONFIG_DEPENDENCY"
+    UNSPECIFIED = "UNSPECIFIED"
 
 
 class RelationOrigin(StrEnum):
@@ -150,18 +164,39 @@ class NetworkRelationType(StrEnum):
     `VRRP` 实例绑定接口与 BGP 邻居建立会话都属于 `LOGICAL`，但它们的端点类型、
     语义方向与诊断价值完全不同。只给类别，下游只能靠字符串猜。
 
-    **第一版实现的四种关系**
+    **第一版实现的关系**
 
     | 类型 | 类别 | 方向 | 端点 |
     | --- | --- | --- | --- |
+    | `REPORTED_CONNECTIVITY` | `UNSPECIFIED` | 无向 | 设备 — 设备 |
     | `PHYSICAL_LINK` | `PHYSICAL` | 无向 | 接口 — 接口 |
     | `VRRP_INSTANCE_ON_INTERFACE` | `LOGICAL` | 有向 | VRRP 实例 → 接口 |
     | `BGP_PEER_CONFIGURED` | `LOGICAL` | 有向 | BGP 邻居 → BGP 邻居 |
     | `ROUTE_MAP_BOUND_TO_PEER` | `CONFIG_DEPENDENCY` | 有向 | 路由策略 → BGP 邻居 |
 
-    每种类型**不**证明什么，写在 `RELATION_SPECS` 的 `caveat` 里：物理邻接不证明
-    链路 UP，实例绑定不证明它是 Master，配置邻居不证明会话已建立，策略绑定不证明
-    任何前缀被拒绝或放行。
+    每种类型**不**证明什么，写在 `RELATION_SPECS` 的 `caveat` 里：报告连接不证明
+    直连或链路 UP，物理邻接不证明链路 UP，实例绑定不证明它是 Master，配置邻居
+    不证明会话已建立，策略绑定不证明任何前缀被拒绝或放行。
+
+    **报告连接与物理链路是两种类型，不只是两种来源**
+
+    端点类型不同——`DEVICE` 与 `INTERFACE`——因此它们天然不会共享语义键：
+
+    ```text
+    DEVICE(CE)    —REPORTED_CONNECTIVITY— DEVICE(ISP)        # 用户报告，层次未知
+    INTERFACE(CE/eth1) —PHYSICAL_LINK—     INTERFACE(ISP/eth1)  # 观测，物理邻接
+    ```
+
+    即使将来用户报告了接口（“CE 的 eth1 连着 ISP 的 eth1”），那也仍然只是
+    **报告**：它可以是一条 `PHYSICAL_LINK` 记录，但 `origin` 仍是 `USER_REPORTED`，
+    不会因为端点变具体就自动变成观测。
+
+    **报告路径的顺序**
+
+    链式陈述（“CLIENT、CE、ISP 依次连接”）只派生相邻设备对，不补首尾边。
+    这些记录是无向的：叙述顺序不是流量方向，把它写成有向关系会让同一对设备的
+    两份反向报告无法聚合，也会让下游误以为方向被观测过。若将来确实需要表达
+    路径方向，应另立有向的报告路径类型，而不是给本类型加方向。
 
     **刻意没有实现的类型**
 
@@ -177,6 +212,7 @@ class NetworkRelationType(StrEnum):
     绝不能因为读到了这条关系就推断会话已建立——这正是 P2-B 要避免的第二个语义错误。
     """
 
+    REPORTED_CONNECTIVITY = "REPORTED_CONNECTIVITY"
     PHYSICAL_LINK = "PHYSICAL_LINK"
     VRRP_INSTANCE_ON_INTERFACE = "VRRP_INSTANCE_ON_INTERFACE"
     BGP_PEER_CONFIGURED = "BGP_PEER_CONFIGURED"
@@ -203,6 +239,16 @@ class RelationSpec:
 
 
 RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
+    NetworkRelationType.REPORTED_CONNECTIVITY: RelationSpec(
+        kind=NetworkRelationKind.UNSPECIFIED,
+        directed=False,
+        source_types=frozenset({ObjectType.DEVICE}),
+        target_types=frozenset({ObjectType.DEVICE}),
+        caveat=(
+            "a reported connection does not prove a direct physical link, its layer, "
+            "or that it is currently up"
+        ),
+    ),
     NetworkRelationType.PHYSICAL_LINK: RelationSpec(
         kind=NetworkRelationKind.PHYSICAL,
         directed=False,

@@ -236,8 +236,13 @@ def test_reported_topology_becomes_a_local_network_context(
     assert code == 0, capsys.readouterr().err
     answer = json.loads(capsys.readouterr().out)["rendered_answer"]
     # 节点清单里的五台设备不会自动连成一条链；只有 η 里的连接陈述才成边。
+    # 设备级报告只得到 REPORTED_CONNECTIVITY，不是接口级 PHYSICAL_LINK。
     assert "network-context (local relations rev 4" in answer
-    assert "PHYSICAL_LINK [USER_REPORTED] INTERFACE(device=CLIENT) — INTERFACE(device=CE)" in answer
+    assert (
+        "REPORTED_CONNECTIVITY [USER_REPORTED] DEVICE(device=CLIENT) — DEVICE(device=CE)"
+        in answer
+    )
+    assert "PHYSICAL_LINK" not in answer
     assert "refs: reported-context:0 | epoch: none" in answer
     assert "gaps: (none)" in answer
     # 这只是初始化：没有设备读取，也没有任何结论。
