@@ -6,6 +6,7 @@ import pytest
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -376,11 +377,14 @@ class _StaticResponse(StrictModel):
 
 
 class _StaticCapability:
-    # `ReadCapability` 把这三个成员声明为 ClassVar，这里必须同样标注为 ClassVar，
+    # `ReadCapability` 把这些成员声明为 ClassVar，这里必须同样标注为 ClassVar，
     # 否则 pyright 会按实例属性推断，protocol 不匹配。
     operation: ClassVar[str] = "READ_STATIC"
     response_model: ClassVar[type[StrictModel]] = _StaticResponse
     evidence_kind: ClassVar[str] = "static-value"
+    # 固定的静态读取不能用于发现：它既枚举不出对象，也没有可补齐的参数。
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    required_parameters: ClassVar[tuple[str, ...]] = ()
     parser_version = "static-1"
     semantic_model_version = None
 

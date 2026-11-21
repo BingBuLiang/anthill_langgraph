@@ -23,6 +23,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
+from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -125,6 +126,15 @@ class ReadCapability(Protocol):
 
     evidence_kind: ClassVar[str]
     # 由该能力生成的证据种类后缀；用于构造稳定、可区分的 evidence_id。
+
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]]
+    # 该能力能提供的观测种类；空集合表示“不能用于发现”。
+    # 必须显式声明：一项只能检验已知对象的能力（如按前缀查路由）不应被当成
+    # 对象发现能力，缺省为空比默认“什么都能发现”安全。
+
+    required_parameters: ClassVar[tuple[str, ...]]
+    # 执行前必须补齐的操作参数名（不含设备与作用域）。
+    # 规划层据此判断能否发出请求；缺参数时不得猜测取值。
 
     parser_version: str
 
@@ -486,6 +496,11 @@ class BgpRouteCapability(StrictModel):
     selection: ClassVar[str] = "selected"
     response_model: ClassVar[type[StrictModel]] = BgpRouteResponse
     evidence_kind: ClassVar[str] = "bgp-route"
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    # 本能力不能用于发现：它必须知道精确前缀才能发出请求。
+    # 因此“CE 上有哪些 BGP 邻居”不能靠重复调用 READ_BGP_ROUTE 来回答，
+    # 也不能解释为“没有邻居”——那需要另一项枚举能力（P3-B）。
+    required_parameters: ClassVar[tuple[str, ...]] = ("prefix",)
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
     # UNKNOWN 是保守默认值：未声明闭域能力时，空结果不能解释为“不存在”。
