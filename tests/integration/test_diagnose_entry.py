@@ -17,7 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from anthill.contracts.enums import CaseStatus
+from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.entrypoints.cli import main
 
 LAB = "ebgp-evidence-p0"
@@ -314,7 +315,10 @@ def test_absent_prefix_becomes_a_committed_false_finding(
     fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
-    code = main(diagnose_args(tmp_path, dotenv, plan=write_plan(tmp_path)))
+    state_db = tmp_path / "state.sqlite3"
+    code = main(
+        diagnose_args(tmp_path, dotenv, plan=write_plan(tmp_path)) + ["--state-db", str(state_db)]
+    )
 
     assert code == 0, capsys.readouterr().err
     result = json.loads(capsys.readouterr().out)
@@ -337,6 +341,18 @@ def test_absent_prefix_becomes_a_committed_false_finding(
     (evidence,) = pack["evidence_summary"]
     assert evidence["fact"] == {"prefix": PREFIX, "present": False}
     assert summary["finding"]["evidence_refs"] == [evidence["evidence_id"]]
+
+    case_id = result["case_id"]
+    with SQLiteDomainStore(state_db).transaction(write=False) as tx:
+        assert tx.get(case_id).status is CaseStatus.ABSTAINED
+        assert tx.get(case_id).revision == 1
+        assert {finding.finding_id for finding in tx.findings(case_id)} == {
+            item["finding"]["finding_id"] for item in pack["finding_summary"]
+        }
+        (record,) = tx.evidence(case_id)
+        (observation,) = tx.observations(case_id)
+        assert record.observation_id == observation.observation_id
+        assert tx.budget(case_id, "VERIFICATION")[1].used[BudgetResource.NETWORK_READ] == 1
 
     # Engine 核对 -> ps 发现 -> inspect 核对 -> exec 白名单命令；不部署、不重建。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
@@ -612,9 +628,10 @@ def test_open_need_triggers_one_authorized_discovery_read(
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
+    state_db = tmp_path / "state.sqlite3"
     code = main(
         diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
-        + ["--scoping-agent", "demo_discovery_agent:build"]
+        + ["--scoping-agent", "demo_discovery_agent:build", "--state-db", str(state_db)]
     )
 
     assert code == 0, capsys.readouterr().err
@@ -665,6 +682,36 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert gap["code"] == "INCOMPLETE_COVERAGE"
         assert gap["source_ref"] == evidence["observation_id"]
         assert feedback["resolved_need_ids"] == []
+
+    case_id = result["case_id"]
+    with SQLiteDomainStore(state_db).transaction(write=False) as tx:
+        assert tx.get(case_id).status is CaseStatus.CREATED
+        assert tx.scope(case_id).revision == pack["investigation_scope"]["revision"]
+        (need,) = tx.context(case_id).needs
+        assert need.status.value == ("RESOLVED" if total_peers == 1 else "ACTIVE")
+        (record,) = tx.evidence(case_id)
+        (observation,) = tx.observations(case_id)
+        assert record.observation_id == observation.observation_id
+        assert need.resolution_refs == ((record.evidence_id,) if total_peers == 1 else ())
+        view = tx.network_view(case_id)
+        assert view.revision == 1
+        assert view.relations[0].source_refs == (record.evidence_id,)
+        revision, budget = tx.budget(case_id, "DISCOVERY")
+        assert revision == 1
+        assert budget.used == {BudgetResource.NETWORK_READ: 1}
+        execution = tx.execution(case_id, observation.request_id)
+        assert execution is not None and execution.observation == observation
+        (round_record,) = tx.discovery_rounds(case_id)
+        assert round_record.progress.new_evidence_refs == (record.evidence_id,)
+        assert round_record.attempts
+
+    if total_peers == 1:
+        with SQLiteDomainStore(state_db).transaction() as tx:
+            event = tx.mark_evidence_invalid(case_id, record.evidence_id, "epoch changed")
+        with SQLiteDomainStore(state_db).transaction(write=False) as tx:
+            assert tx.evidence(case_id) == ()
+            assert tx.evidence(case_id, include_invalid=True) == (record,)
+            assert tx.invalidations(case_id, record.evidence_id) == (event,)
 
     # 邻居存在不等于物理直连，也不等于会话已被验证。
     assert "PHYSICAL_LINK" not in answer

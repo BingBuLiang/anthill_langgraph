@@ -30,6 +30,7 @@ import json
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -95,6 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(".env"),
         help="Path to the .env file read at startup (default: ./.env)",
+    )
+    diagnose.add_argument(
+        "--state-db",
+        type=Path,
+        default=None,
+        help="SQLite file for persisted domain state (used with --execute)",
     )
     diagnose.add_argument(
         "--execute",
@@ -195,7 +202,9 @@ async def _diagnose(args: argparse.Namespace) -> int:
         return 0
 
     agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
-    app = build_application(plans=plans, dotenv_path=args.dotenv, scoping_agent=agent)
+    app = build_application(
+        plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db
+    )
     outcome = await app.start(command)
     print(outcome.model_dump_json(indent=2))
     return 0
@@ -218,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("anthill: interrupted", file=sys.stderr)
         return 130
-    except (OSError, ValueError, DomainError) as exc:
+    except (OSError, ValueError, DomainError, SQLiteError) as exc:
         # ValueError 覆盖 JSON 校验失败与 LabConfigurationError（配置/Engine 不可用）。
         print(f"anthill: {exc}", file=sys.stderr)
         return 2

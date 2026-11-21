@@ -29,7 +29,7 @@ r"""Composition Root：把入口依赖组装成 `DiagnosisApplication`。
 
 **尚未装配**
 
-General Diagnosis Agent、L5 决策、Case/Evidence 持久化与 LangGraph 工作流都还没有
+General Diagnosis Agent、L5 决策与 LangGraph 工作流都还没有
 实现，因此这里不伪造它们的构造方式。等这些模块落地后，只需替换本函数，
 CLI 与 `DiagnosisApplication` 契约保持不变。
 """
@@ -39,6 +39,7 @@ from pathlib import Path
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.ports import DiagnosisApplication
+from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
@@ -49,6 +50,7 @@ def build_application(
     plans: Sequence[VerificationPlanProposal] = (),
     dotenv_path: str | Path = DEFAULT_DOTENV_PATH,
     scoping_agent: ScopingAgent | None = None,
+    state_db: str | Path | None = None,
 ) -> DiagnosisApplication:
     r"""装配可运行的 Case Application。
 
@@ -56,6 +58,7 @@ def build_application(
         plans: 可选的开发用验证提案序列（来自 ``--plan`` 文件）；为空时只做 L1 初始化。
         dotenv_path: ``.env`` 路径；进程环境变量始终优先于文件值。
         scoping_agent: 自然语言兜底端口；为空时确定性解释处理不了的部分只记录缺口。
+        state_db: 可选的 SQLite 文件路径，用于保存 Case 的领域状态。
 
     Returns:
         已装配的 `DiagnosisApplication`；此时尚未连接任何 Docker Engine。
@@ -69,4 +72,5 @@ def build_application(
         environment=environment,
         plans=plans,
         scoping_agent=scoping_agent,
+        domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
     )

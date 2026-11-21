@@ -117,6 +117,15 @@ class InMemoryEvidenceLedger:
                 if record.case_id == case_id and key not in self._invalidations
             )
 
+    def all_for_case(self, case_id: str) -> tuple[EvidenceRecord, ...]:
+        """Return all evidence for a Case, including its invalidated records."""
+        with self._lock:
+            return tuple(
+                record.model_copy(deep=True)
+                for record in self._records.values()
+                if record.case_id == case_id
+            )
+
     def mark_invalid(self, evidence_id: str, reason: str) -> EvidenceInvalidation:
         r"""记录证据失效事件。
 

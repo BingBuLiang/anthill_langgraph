@@ -57,6 +57,7 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 
 from __future__ import annotations
 
+from asyncio import to_thread
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -87,6 +88,7 @@ from anthill.case.policies.resolution import (
 )
 from anthill.case.presentation import render_task_initialization, render_verification_report
 from anthill.case.scoping import grant_exact_targets, initialize_scope
+from anthill.case.sqlite_store import DiscoveryRoundRecord, DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
@@ -164,6 +166,7 @@ class _Assembly:
     gateway: GatekeepingReadGateway
     capabilities: CapabilityRegistry
     findings: MemoryFindingStore
+    observations: InMemoryObservationStore
 
 
 class VerificationCaseApplication:
@@ -184,6 +187,7 @@ class VerificationCaseApplication:
         discovery_reads: 初始化阶段一轮受控发现允许的只读次数；0 表示只规划不执行。
         discovery_scope: 发现读取使用的查询作用域；默认取当前实验模板的作用域，
             为空时准入会给出 `MISSING_QUERY_SCOPE`，不会去猜设备默认值。
+        domain_store: SQLite 仓储。提供时保存初始化与已完成轮次的领域状态。
     """
 
     def __init__(
@@ -198,6 +202,7 @@ class VerificationCaseApplication:
         max_rounds: int = 4,
         discovery_reads: int = 1,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
+        domain_store: SQLiteDomainStore | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -212,6 +217,7 @@ class VerificationCaseApplication:
         self._max_rounds = max_rounds
         self._discovery_reads = discovery_reads
         self._discovery_scope = discovery_scope
+        self._domain_store = domain_store
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
         r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
@@ -338,7 +344,19 @@ class VerificationCaseApplication:
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
         if not self._plans:
             ledger = InMemoryEvidenceLedger()
+            observations = InMemoryObservationStore()
             budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
+            if self._domain_store is not None:
+                await to_thread(
+                    self._persist_initial,
+                    self._domain_store,
+                    case,
+                    scope,
+                    case_context,
+                    network_context,
+                    budget,
+                    "DISCOVERY",
+                )
             # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
             #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
             #     回答；发现停滞与范围就绪状态各自由 Host 评估。
@@ -351,8 +369,21 @@ class VerificationCaseApplication:
                 capabilities=capabilities,
                 ledger=ledger,
                 budget=budget,
+                observations=observations,
             )
             if discovery is not None:
+                if self._domain_store is not None:
+                    await to_thread(
+                        self._persist_discovery,
+                        self._domain_store,
+                        discovery,
+                        scope,
+                        case_context,
+                        network_context,
+                        ledger,
+                        observations,
+                        budget,
+                    )
                 case_context = discovery.context
                 network_context = discovery.network_view
                 scope = discovery.scope or scope
@@ -399,6 +430,17 @@ class VerificationCaseApplication:
             session=session,
             capabilities=capabilities,
         )
+        if self._domain_store is not None:
+            await to_thread(
+                self._persist_initial,
+                self._domain_store,
+                case,
+                scope,
+                case_context,
+                network_context,
+                assembly.host.budget,
+                "VERIFICATION",
+            )
         agent = HypothesisVerificationAgent(
             planner=FakeVerificationPlanner(
                 plan.model_copy(update={"goal_id": assembly.goal.goal_id}) for plan in self._plans
@@ -419,6 +461,11 @@ class VerificationCaseApplication:
                 claim = assembly.host.claim_for_finding(ref)
                 if claim is not None:
                     finding_claims.append((claim, finding))
+
+        if self._domain_store is not None:
+            await to_thread(
+                self._persist_verification, self._domain_store, case, assembly, committed
+            )
 
         return CaseRunResult(
             case_id=case.case_id,
@@ -445,6 +492,101 @@ class VerificationCaseApplication:
         )
 
     # ------------------------------------------------------------------ steps
+
+    @staticmethod
+    def _persist_initial(
+        store: SQLiteDomainStore,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        context: CaseContext,
+        view: NetworkContextView,
+        budget: BudgetLedger,
+        stage: str,
+    ) -> None:
+        with store.transaction() as tx:
+            tx.create(case)
+            tx.create_scope(scope)
+            tx.create_context(context)
+            tx.create_network_view(case.case_id)
+            tx.register_relations(case.case_id, view.relations, expected_revision=0)
+            tx.create_budget(case.case_id, stage, budget)
+
+    @staticmethod
+    def _persist_discovery(
+        store: SQLiteDomainStore,
+        result: DiscoveryPass,
+        scope: InvestigationScope,
+        context: CaseContext,
+        view: NetworkContextView,
+        ledger: InMemoryEvidenceLedger,
+        observations: InMemoryObservationStore,
+        budget: BudgetLedger,
+    ) -> None:
+        with store.transaction() as tx:
+            if tx.scope(result.case_id) != scope:
+                raise ContractViolation(f"SCOPE_REVISION_CONFLICT: {result.case_id}")
+            VerificationCaseApplication._persist_material(tx, result.case_id, observations, ledger)
+            registered = tx.register_relations(
+                result.case_id,
+                result.network_view.relations[len(view.relations) :],
+                expected_revision=view.revision,
+            )
+            if registered.view != result.network_view:
+                raise ContractViolation(f"NETWORK_VIEW_REVISION_CONFLICT: {result.case_id}")
+            tx.replace_context(result.context, context.revision)
+            if result.scope is not None and result.scope != scope:
+                tx.replace_scope(result.scope, scope.revision)
+            tx.replace_budget(result.case_id, "DISCOVERY", budget, expected_revision=0)
+            for execution in result.executions:
+                tx.append_execution(execution)
+            tx.append_discovery_round(
+                result.case_id,
+                DiscoveryRoundRecord(
+                    round_number=result.round_number,
+                    progress=result.progress,
+                    attempts=result.attempts,
+                ),
+            )
+
+    @staticmethod
+    def _persist_verification(
+        store: SQLiteDomainStore,
+        case: CaseRecord,
+        assembly: _Assembly,
+        findings: Mapping[str, VerificationFinding],
+    ) -> None:
+        with store.transaction() as tx:
+            VerificationCaseApplication._persist_material(
+                tx, case.case_id, assembly.observations, assembly.host.runtime.ledger
+            )
+            tx.replace_budget(
+                case.case_id, "VERIFICATION", assembly.host.budget, expected_revision=0
+            )
+            for finding in findings.values():
+                tx.append_finding(case.case_id, finding)
+            tx.replace(
+                CaseRecord(
+                    case_id=case.case_id,
+                    task=case.task,
+                    revision=case.revision + 1,
+                    status=CaseStatus.ABSTAINED,
+                ),
+                expected_revision=case.revision,
+            )
+
+    @staticmethod
+    def _persist_material(
+        tx: DomainTransaction,
+        case_id: str,
+        observations: InMemoryObservationStore,
+        ledger: InMemoryEvidenceLedger,
+    ) -> None:
+        for observation in observations.all_for_case(case_id):
+            tx.append_observation(observation)
+        for evidence in ledger.all_for_case(case_id):
+            tx.append_evidence(evidence)
+            for event in ledger.invalidations(evidence.evidence_id):
+                tx.append_invalidation(case_id, event)
 
     @staticmethod
     def _capabilities() -> CapabilityRegistry:
@@ -484,6 +626,7 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry,
         ledger: InMemoryEvidenceLedger,
         budget: BudgetLedger,
+        observations: InMemoryObservationStore,
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -525,7 +668,7 @@ class VerificationCaseApplication:
             gateway=session.gateway(
                 case=case,
                 capabilities=capabilities,
-                observations=InMemoryObservationStore(),
+                observations=observations,
                 permissions=permissions,
             ),
             max_reads=self._discovery_reads,
@@ -678,10 +821,11 @@ class VerificationCaseApplication:
             parser_version=PARSER_VERSION,
             now=lambda: now,
         )
+        observations = InMemoryObservationStore()
         gateway = session.gateway(
             case=case,
             capabilities=capabilities,
-            observations=InMemoryObservationStore(),
+            observations=observations,
             permissions=permissions,
         )
         return _Assembly(
@@ -691,6 +835,7 @@ class VerificationCaseApplication:
             gateway=gateway,
             capabilities=capabilities,
             findings=findings,
+            observations=observations,
         )
 
     @staticmethod

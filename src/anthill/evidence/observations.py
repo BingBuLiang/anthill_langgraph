@@ -178,3 +178,11 @@ class InMemoryObservationStore:
         """
         record = self._records.get(observation_id)
         return record.model_copy(deep=True) if record is not None else None
+
+    def all_for_case(self, case_id: str) -> tuple[ObservationRecord, ...]:
+        """Return all recorded outcomes for a Case in insertion order."""
+        return tuple(
+            record.model_copy(deep=True)
+            for record in self._records.values()
+            if record.case_id == case_id
+        )
