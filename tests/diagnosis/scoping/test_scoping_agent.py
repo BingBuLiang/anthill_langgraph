@@ -2,7 +2,8 @@ r"""Scoping Agent 兜底链路：缺口判定、候选合并与范围提示的�
 
 这些测试固定三件事：
 
-1. 确定性解释够用时**不需要** Agent（两个示例问题都不产生缺口）；
+1. 确定性解释够用时不**必须**调用 Agent：VRRP 示例没有缺口；BGP 示例只缺协议域，
+   而“协议未知”不阻塞初始化（范围仍可 `READY`），Agent 只是把它补成候选；
 2. Agent 只能补候选，不能扩大授权、不能撤销用户已经声明的限制；
 3. `ScopePrior` 只是范围提示：未授权设备只能进 frontier。
 """
@@ -73,10 +74,7 @@ def build_task(
 # ------------------------------------------------------------ gap detection
 
 
-def test_examples_need_no_agent_because_the_deterministic_rules_suffice() -> None:
-    bgp = draft_interpretation(question("ebgp_evidence_p0_f1"))
-    assert detect_gaps(bgp, known_devices=_BGP_NODES, readable_devices=("CE",)) == ()
-
+def test_the_vrrp_example_needs_no_agent_because_the_rules_suffice() -> None:
     vrrp = draft_interpretation(question("vrrp_dual_master"))
     assert (
         detect_gaps(
@@ -84,6 +82,30 @@ def test_examples_need_no_agent_because_the_deterministic_rules_suffice() -> Non
         )
         == ()
     )
+
+
+def test_a_missing_protocol_is_an_advisory_gap_not_a_failed_initialization() -> None:
+    # BGP 示例全文没有出现协议名：`route-advertisement` 等只是 ω 的故障类别。
+    bgp = draft_interpretation(question("ebgp_evidence_p0_f1"))
+
+    gaps = detect_gaps(bgp, known_devices=_BGP_NODES, readable_devices=("CE",))
+
+    assert gaps == (InterpretationGap.NO_PROTOCOL_DOMAIN,)
+    # 协议未知不是阻塞条件：对象已知就可以继续，由 General Diagnosis 识别协议。
+    assert gaps[0].blocking is False
+
+    scope = initialize_scope(
+        task=build_task(
+            question("ebgp_evidence_p0_f1"),
+            nodes=_BGP_NODES,
+            readable=frozenset({"CE"}),
+        ),
+        case_id="case:bgp",
+        known_topology=_BGP_NODES,
+    )
+    assert scope.observation_targets == frozenset({"CE"})
+    assert scope.protocol_domains == frozenset()
+    assert scope.readiness is ScopeReadiness.READY
 
 
 def test_a_format_only_question_is_a_blocking_gap() -> None:

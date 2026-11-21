@@ -30,6 +30,15 @@ Symptom-Driven RCA 的起点是用户症状，而不是预设的 Claim Plan。�
 因此 `observation_targets` 允许为空，但必须由 `readiness` 说明原因：空足迹的范围
 是 `DISCOVERY_REQUIRED`，表示“有合法诊断目标，还缺可定位的对象”，此时
 `admits()` 对任何目标都返回 `False`，空范围**不能**成为读取设备的旁路。
+
+**为什么足迹非空也可能不就绪**
+
+足迹回答“对象是谁”，不就绪回答“还能不能继续查”。两者不是一回事：已经定位到
+Core_SW_01，但所有已装配能力都不支持该设备、预算耗尽、授权也不允许扩域时，
+足迹依然非空，却没有任何合法的下一步。若契约要求“足迹非空 ⇒ `READY`”，这种
+情况就无法表达，Host 只能要么假装可调查，要么伪造一个空足迹。
+
+因此状态约束是**单向**的：`READY` 必须有对象，非空足迹不要求 `READY`。
 """
 
 from collections.abc import Mapping
@@ -51,13 +60,21 @@ class ScopeReadiness(StrEnum):
 
     | 状态 | 含义 | 下一步 |
     | --- | --- | --- |
-    | `READY` | 已经有具体调查对象 | 可以进入 General Diagnosis |
-    | `DISCOVERY_REQUIRED` | 有合法诊断目标，缺可定位对象 | 先做对象发现或上下文调查 |
-    | `BLOCKED` | 无法合法取得进一步调查所需对象 | 报告阻塞，必要时请求补充信息 |
+    | `READY` | 已经有具体调查对象，且当前存在可用的调查手段 | 可以进入 General Diagnosis |
+    | `DISCOVERY_REQUIRED` | 有合法诊断目标，缺可定位对象或调查上下文 | 先做对象发现或上下文调查 |
+    | `BLOCKED` | 当前授权 / 能力 / 预算下没有合法的下一步 | 报告阻塞，必要时请求补充信息 |
+
+    **状态不由足迹单独决定**
+
+    只有 `READY` 受足迹约束（不能为空）；足迹非空**不**意味着 `READY`：已定位到
+    设备却缺少可用能力、预算或合法发现路径时，状态应为 `BLOCKED`。因此本枚举
+    表达的是“能不能继续查”，而不是“有没有对象”。
 
     `BLOCKED` 与 `DISCOVERY_REQUIRED` 的区别是**能不能推进**：前者表示当前授权与
-    能力下没有合法路径，后者表示只是还没有定位到对象。两者都必须说明原因
-    （`InvestigationScope.readiness_detail`），否则就只是给空范围换了个名字。
+    能力下没有合法路径，后者表示只是还没有定位到对象。空足迹首先应是
+    `DISCOVERY_REQUIRED`；只有进一步确认无法合法完成发现时，才转为 `BLOCKED`。
+    两者都必须说明原因（`InvestigationScope.readiness_detail`），否则就只是给
+    范围换了个名字。`BLOCKED` 只描述范围受阻，**不**等于整个 Case 必须 `ABSTAIN`。
     """
 
     READY = "READY"
@@ -174,15 +191,15 @@ class InvestigationScope(StrictModel):
 
     **不变量**
 
-    1. **状态与足迹一致**：
+    1. **READY 必须有对象**：
 
        \[
-       \sigma_{\rho}=\mathrm{READY}\iff D_{\mathrm{obs}}\neq\varnothing,
-       \qquad
-       \sigma_{\rho}=\mathrm{DISCOVERY\_REQUIRED}\Rightarrow D_{\mathrm{obs}}=\varnothing.
+       \sigma_{\rho}=\mathrm{READY}\Rightarrow D_{\mathrm{obs}}\neq\varnothing .
        \]
 
-       足迹非空却说“待发现”，或足迹为空却说“可调查”，都是自相矛盾的状态。
+       反向**不成立**：足迹非空也可以处于 `BLOCKED`（对象已知，但当前授权、能力
+       与预算下没有合法的下一步）。契约只禁止“可调查却没有对象”，不强制
+       “有对象就必须可调查”，否则 Host 无法表达“走不下去”。
     2. **非就绪状态必须说明原因**：$\sigma_{\rho}\neq\mathrm{READY}$ 时
        `readiness_detail` 非空；$\sigma_{\rho}=\mathrm{READY}$ 时不携带说明。
     3. **故障目标受足迹约束**：$D_{\mathrm{fault}}\subseteq D_{\mathrm{obs}}$。
@@ -204,6 +221,10 @@ class InvestigationScope(StrictModel):
     精确目标，精确比较就重新生效。该判定只是“是否在观察范围内”，
     不表示授权：读取还需 `TaskContract` 与 Assignment 同时允许。
 
+    判定也**不**表示“还能继续查”：`BLOCKED` 的范围可以保留非空足迹，此时
+    `admits()` 仍为 `True`，但 Host 不应据此外发查询或签发精确目标——
+    签发前必须检查 `ready`。
+
     空足迹因此天然拒绝一切目标：
 
     \[
@@ -217,6 +238,7 @@ class InvestigationScope(StrictModel):
     - 空 `observation_targets` 不是“全部可读设备”：它是“还不知道查哪里”。
     - `fault_search_targets` 不是“疑似故障设备”：它只表示“允许把故障归因到这里”。
     - `protocol_domains` 不是能力声明：它不证明存在对应 Checker 或 Capability。
+    - 空 `protocol_domains` 不是缺口：协议未知是合法的认知状态，它不阻止范围 `READY`。
     - `targets` 不是诊断结论：精确目标只说明“这一处值得看”，不说明它有问题。
 
     Attributes:
@@ -227,11 +249,11 @@ class InvestigationScope(StrictModel):
         path_refs: 范围引用的路径集合；目标引用的路径必须在此声明。
         observation_targets: 调查足迹 $D_{\mathrm{obs}}$；为空表示尚未定位到对象。
         fault_search_targets: 允许故障归因的设备 $D_{\mathrm{fault}}$。
-        protocol_domains: 相关协议 / 功能域 $\Pi$。
+        protocol_domains: 相关协议 / 功能域 $\Pi$；可以为空。
         frontier_targets: 有关联但尚未纳入调查的对象 $F$。
         rationale: 为什么是这个范围；用于审计初始化与扩域理由。
-        readiness: 就绪状态 $\sigma_{\rho}$；默认 `READY`，空足迹必须显式声明
-            `DISCOVERY_REQUIRED` 或 `BLOCKED`。
+        readiness: 就绪状态 $\sigma_{\rho}$；默认 `READY`。空足迹必须显式声明
+            `DISCOVERY_REQUIRED` 或 `BLOCKED`，非空足迹也可以是 `BLOCKED`。
         readiness_detail: 非就绪状态的下一步 / 阻塞原因；`READY` 时为空。
         task_contract_revision: 构建该范围所依据的契约版本 $v$。
     """
@@ -297,7 +319,11 @@ class InvestigationScope(StrictModel):
         return self
 
     def _validate_readiness(self) -> None:
-        r"""状态、足迹与说明必须互相一致（见类文档的不变量 1、2）。"""
+        r"""状态与说明必须一致（见类文档的不变量 1、2）。
+
+        只做单向约束：`READY` 必须有对象且不携带说明，非 `READY` 必须说明原因。
+        足迹与状态之间没有反向等价——`BLOCKED` 完全可以保留一个非空足迹。
+        """
         if self.readiness is ScopeReadiness.READY:
             if not self.observation_targets:
                 raise ValueError("a READY scope must observe at least one device")
@@ -306,13 +332,6 @@ class InvestigationScope(StrictModel):
             return
         if self.readiness_detail.strip() == "":
             raise ValueError(f"{self.readiness.value} scope needs a readiness_detail")
-        if (
-            self.readiness is ScopeReadiness.DISCOVERY_REQUIRED
-            and self.observation_targets
-        ):
-            raise ValueError(
-                "a DISCOVERY_REQUIRED scope must not name observation targets"
-            )
 
     def contains_exact_target(self, target: InvestigationTarget) -> bool:
         """Whether the exact target is enumerated in this scope (no wildcard semantics)."""

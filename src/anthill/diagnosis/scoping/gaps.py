@@ -40,13 +40,24 @@ class InterpretationGap(StrEnum):
     只有 `NO_SYMPTOM` 阻塞：没有 $\hat g$ 就没有诊断任务，必须补出来。
     其余缺口表示“解释质量不足”，可以带着说明继续运行，Agent 在时顺手补齐。
 
+    `NO_PROTOCOL_DOMAIN` 尤其不是初始化错误：它只是“还不知道涉及哪个协议”这个
+    调查上下文缺口。范围可以 `READY`（对象已知）而协议域为空，
+    即
+
+    \[
+    \mathrm{NO\_PROTOCOL\_DOMAIN}\not\Rightarrow\mathrm{SCOPE\_NOT\_READY}.
+    \]
+
+    把“没有协议域”当成失败，会迫使用户在提问时先替系统选定 BGP / OSPF / VRRP，
+    这与 Symptom-Driven RCA 相反。
+
     Attributes:
         NO_SYMPTOM: 没有识别出任何可诊断的异常行为。
         UNBOUND_OBJECT_HINTS: 有症状，但症状里的对象名一个也绑定不到已部署设备。
         NO_READABLE_SEED: 症状指向的设备都不在本次可读集合内。
         FORMAT_WITHOUT_FIELDS: 提到输出格式，但没有可提取的字段列表。
         CONSTRAINT_WITHOUT_OBJECT: 有排除 / 禁止读取 / 只查的措辞，但没有对象名。
-        NO_PROTOCOL_DOMAIN: 没有任何可推断的协议 / 功能域。
+        NO_PROTOCOL_DOMAIN: 没有可推断的协议 / 功能域；属调查上下文缺口，不阻塞。
     """
 
     NO_SYMPTOM = "NO_SYMPTOM"
@@ -108,7 +119,6 @@ def detect_gaps(
         domains = infer_protocol_domains(
             goal=draft.goal,
             reported_context=draft.reported_context,
-            output_spec=draft.output_spec,
         )
         if not domains:
             gaps.append(InterpretationGap.NO_PROTOCOL_DOMAIN)

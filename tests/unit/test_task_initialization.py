@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.interpretation import infer_protocol_domains, interpret_task, object_hints
+from anthill.case.interpretation import (
+    draft_interpretation,
+    infer_protocol_domains,
+    interpret_task,
+    object_hints,
+)
 from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
@@ -40,6 +45,7 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
     ScopeReadiness,
 )
+from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})
@@ -161,12 +167,63 @@ def test_unrelated_nat_intent_does_not_add_a_protocol_domain() -> None:
     domains = infer_protocol_domains(
         goal=interpretation.goal,
         reported_context=interpretation.reported_context,
-        output_spec=interpretation.output_spec,
     )
 
     # “不部署 NAT”是设计意图，不是本次症状涉及的协议。
     assert domains == frozenset({"vrrp", "vlan"})
     assert "nat" not in domains
+
+
+def test_output_spec_does_not_determine_protocol() -> None:
+    interpretation = interpret_task(question("ebgp_evidence_p0_f1"))
+
+    spec = interpretation.output_spec
+    assert spec is not None
+    assert "import-policy" in spec.allowed_fault_reasons
+
+    # 用户给出的故障类别闭集是答案空间，不是网络事实：`import-policy` 既可能是
+    # BGP 的导入策略，也可能是别的导入机制。Question 全文没提协议，因此 Π 为空。
+    assert (
+        infer_protocol_domains(
+            goal=interpretation.goal,
+            reported_context=interpretation.reported_context,
+        )
+        == frozenset()
+    )
+    # 保留闭集本身：它是输出约束，与协议域推断无关。
+    assert spec.allowed_fault_reasons == (
+        "route-advertisement",
+        "export-policy",
+        "import-policy",
+        "route-selection-or-installation",
+        "forwarding",
+    )
+
+
+def test_missing_protocol_does_not_block_a_ready_scope() -> None:
+    task = build_task(
+        "ebgp_evidence_p0_f1",
+        readable={"CE"},
+        deployed=set(_BGP_NODES),
+        text="Destination 10.9.9.9 is unreachable from CE.",
+    )
+
+    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
+
+    # 知道要查 CE，但不知道涉及哪个协议：这是合法的可调查状态。
+    assert scope.observation_targets == frozenset({"CE"})
+    assert scope.protocol_domains == frozenset()
+    assert scope.readiness is ScopeReadiness.READY
+    assert scope.readiness_detail == ""
+
+    # 协议未知只是上下文缺口：报告它，但不阻塞、也不让范围失去就绪状态。
+    gaps = detect_gaps(
+        draft_interpretation(task.question),
+        known_devices=_BGP_NODES,
+        readable_devices={"CE"},
+    )
+    assert InterpretationGap.NO_PROTOCOL_DOMAIN in gaps
+    assert all(gap.blocking is False for gap in gaps)
 
 
 def test_question_without_a_symptom_is_not_a_diagnosis_task() -> None:
@@ -273,9 +330,9 @@ def test_initial_scope_is_symptom_driven_not_plan_driven() -> None:
     assert scope.fault_search_targets == frozenset({"CE", "ISP"})
     # 用户提到但未获读取授权的设备留在 frontier，而不是被静默丢弃。
     assert {"CLIENT", "ORIGIN", "SERVER"} <= scope.frontier_targets
-    assert "bgp" in scope.protocol_domains
-    # "destination" 里包含子串 "nat"，关键词必须是独立记号才算命中。
-    assert "nat" not in scope.protocol_domains
+    # 这份 Question 从未说 BGP（`route-advertisement` 等只是 ω 的故障类别）：
+    # 协议域为空是正确结果，不能靠答案空间反推网络事实。
+    assert scope.protocol_domains == frozenset()
     # 设备级足迹：初始化阶段不枚举精确目标。
     assert scope.targets == ()
     assert scope.revision == 0
@@ -340,33 +397,46 @@ def test_empty_scope_cannot_admit_device_read() -> None:
     assert empty.observes("CE") is False
     assert empty.admits(target) is False
     # 空范围不是许可证：签发精确目标必须先扩域，而不是顺手放行。
-    with pytest.raises(PermissionDenied, match="OUTSIDE_AUTHORIZED_SCOPE"):
+    with pytest.raises(ContractViolation, match="SCOPE_NOT_READY"):
         grant_exact_targets(
             empty, (target,), scope_id="scope:case:bgp:0:grant", rationale="guessing"
         )
 
 
-def test_scope_readiness_must_match_the_footprint() -> None:
+def test_non_ready_scope_cannot_grant_even_with_a_footprint() -> None:
+    # 对象已知、但没有合法的下一步：足迹非空，状态仍是 BLOCKED。
+    blocked = InvestigationScope(
+        scope_id="scope",
+        case_id="case",
+        revision=0,
+        observation_targets=frozenset({"CE"}),
+        readiness=ScopeReadiness.BLOCKED,
+        readiness_detail="NO_AUTHORIZED_DISCOVERY_PATH",
+    )
+    target = InvestigationTarget(device="CE", vrf="default", prefix="10.9.9.0/24")
+    # admits() 只回答“是否在观察范围内”，不回答“还能不能查”。
+    assert blocked.admits(target) is True
+    with pytest.raises(ContractViolation, match="SCOPE_NOT_READY"):
+        grant_exact_targets(
+            blocked, (target,), scope_id="scope:blocked:grant", rationale="no next step"
+        )
+
+
+def test_scope_readiness_is_a_one_way_constraint() -> None:
+    # READY 必须有对象：否则“可调查”就是一句空话。
     with pytest.raises(ValidationError, match="READY scope must observe"):
         InvestigationScope(
             scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.READY
         )
-    with pytest.raises(ValidationError, match="must not name observation targets"):
-        InvestigationScope(
-            scope_id="scope",
-            case_id="case",
-            revision=0,
-            observation_targets=frozenset({"CE"}),
-            readiness=ScopeReadiness.DISCOVERY_REQUIRED,
-            readiness_detail="should be ready",
-        )
+    # 非 READY 必须说明原因，否则只是给范围换了个名字。
     with pytest.raises(ValidationError, match="needs a readiness_detail"):
         InvestigationScope(
             scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.BLOCKED
         )
-    # READY 是默认状态，因此空足迹必须显式声明“待发现”，否则直接拒绝。
+    # READY 是默认状态，因此空足迹必须显式声明非就绪。
     with pytest.raises(ValidationError, match="READY scope must observe"):
         InvestigationScope(scope_id="scope", case_id="case", revision=0)
+
     declared = InvestigationScope(
         scope_id="scope",
         case_id="case",
@@ -376,6 +446,18 @@ def test_scope_readiness_must_match_the_footprint() -> None:
     )
     assert declared.ready is False
     assert declared.targets == ()
+
+    # 但反向不成立：足迹非空也可以是 BLOCKED——对象已知，却没有合法可用的下一步。
+    blocked = InvestigationScope(
+        scope_id="scope",
+        case_id="case",
+        revision=0,
+        observation_targets=frozenset({"CE"}),
+        readiness=ScopeReadiness.BLOCKED,
+        readiness_detail="no capability supports this device and the budget is exhausted",
+    )
+    assert blocked.ready is False
+    assert blocked.observation_targets == frozenset({"CE"})
 
 
 def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None:

@@ -17,7 +17,8 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
 
 - `observation_targets`：症状与报告上下文指向、且当前有权读取的设备；
 - `fault_search_targets`：上面这些设备中允许作为故障归因的部分（扣除 $E$）；
-- `protocol_domains`：症状与上下文涉及的协议 / 功能域；
+- `protocol_domains`：症状与上下文涉及的协议 / 功能域；**可以为空**，
+  因为“不知道涉及哪个协议”是合法认知状态，$\omega$ 的故障类别不能反推协议；
 - `frontier_targets`：用户提到、但当前不在足迹内的已知设备（例如未获读取授权）；
 - `rationale`：为什么是这个范围。
 
@@ -89,7 +90,11 @@ def initialize_scope(
     2. 把种子（以及 Scoping Agent 的候选设备）绑定到已知拓扑中的设备；
     3. 与 $R\setminus D_{\mathrm{read}}$ 求交，得到观察足迹；
     4. 扣除 $E$，得到允许故障归因的设备；
-    5. 推断协议域，并把未能纳入足迹的已知设备记入 frontier。
+    5. 从 $g,\eta$ 推断协议域（可以为空），并把未能纳入足迹的已知设备记入 frontier。
+
+    协议域为空**不影响**就绪状态：只要足迹里有可读设备，范围就是 `READY`。
+    “知道查哪台设备、不知道涉及哪个协议”是合法的中间状态，由 General Diagnosis
+    在配置与邻接信息上继续识别协议。
 
     若症状提到的设备都不在可读集合内，**不**退化为全部可读设备：返回足迹为空、
     状态为 `DISCOVERY_REQUIRED` 的范围，并在 `readiness_detail` 里写明缺什么。
@@ -167,7 +172,6 @@ def initialize_scope(
     domains = infer_protocol_domains(
         goal=task.goal,
         reported_context=task.reported_context,
-        output_spec=task.output_spec,
     )
     if prior is not None and prior.protocol_domains:
         domains = domains | {
@@ -216,11 +220,18 @@ def grant_exact_targets(
         新的范围记录：足迹等于目标设备，故障范围与协议域沿用活动范围。
 
     Raises:
-        ContractViolation: 精确目标为空。
+        ContractViolation: 精确目标为空，或活动范围尚未就绪（`SCOPE_NOT_READY`）。
         PermissionDenied: 目标不在活动范围内（设备级或精确级）。
     """
     if not targets:
         raise ContractViolation("a grant requires at least one exact target")
+    if not active_scope.ready:
+        # 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）没有合法的调查对象：
+        # 即使足迹非空，也不得凭“看着像”签发精确目标。
+        raise ContractViolation(
+            f"SCOPE_NOT_READY: {active_scope.readiness.value}; exact targets need a ready "
+            f"scope ({active_scope.readiness_detail})"
+        )
     outside = sorted(
         {target.device for target in targets if not active_scope.admits(target)}
     )

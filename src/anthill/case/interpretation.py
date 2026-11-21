@@ -45,11 +45,13 @@ v1 只做确定性规则，而且**只保证处理规则覆盖得到的部分**�
 **本模块也提供线索派生**
 
 `extract_seeds()`、`normalize_device_name()`、`infer_protocol_domains()` 只从
-$\hat g,\hat\eta,\hat\omega$ 派生线索，不读环境、不构造范围、不授予权限：
+$\hat g,\hat\eta$ 派生线索，不读环境、不构造范围、不授予权限：
 
 - 种子 $S_0$ 是派生结果，不是与 $g,\eta$ 并列的第二个事实来源；
 - 设备名规范化不证明对象就是设备，是否真实存在仍由可信拓扑决定；
-- 协议域只是“先看哪里”的提示，不是能力声明。
+- 协议域只是“先看哪里”的提示，不是能力声明。它只从“网络是什么样”的陈述
+  （症状、报告上下文）派生，**不**从 $\hat\omega$ 派生：用户规定的答案空间
+  不等于网络事实。
 
 Scoping（`anthill.case.scoping`）与缺口判定（`anthill.diagnosis.scoping`）
 因此都只依赖本模块，而不必互相依赖。
@@ -700,26 +702,37 @@ def infer_protocol_domains(
     *,
     goal: DiagnosisGoal,
     reported_context: Iterable[ReportedContextItem],
-    output_spec: OutputSpec | None = None,
 ) -> frozenset[str]:
     r"""从症状与症状相关上下文推断协议 / 功能域。
 
-    **来源限定（为什么不扫全文）**
+    **来源限定（为什么只扫这两类）**
 
     Question 里出现的协议词并不都属于当前调查。VRRP 题里有一句
     “Huawei firewall in this question is not planned to deploy NAT”：它说的是
     设计意图，不是症状涉及的协议。把它当作 `nat` 域，会让后续调查去查一条与
     当前症状无关的路径。
 
-    因此参与推断的只有三类：
+    因此参与推断的只有两类：
 
     - $g$ 的症状描述：必须解释的异常；
-    - $\eta$ 中除 `INTENT_ASSUMPTION` 之外的上下文：与症状相关的报告；
-    - $\omega.\mathrm{allowed\_fault\_reasons}$：用户声明的故障类别闭集。
+    - $\eta$ 中除 `INTENT_ASSUMPTION` 之外的上下文：与症状相关的报告。
 
-    最后一类仍参与，是因为它声明的是“这次故障可能属于哪几类”，属于故障空间
-    而不是排版要求；$\omega$ 的字段列表、分隔符、行数约束与格式约束都是纯展示，
-    一律不参与。$\Pi$ 依然只是“先看哪里”的提示，不是能力声明，也不授权查询。
+    **$\omega$ 不参与推断**
+
+    用户给出的故障类别闭集（`allowed_fault_reasons`）是**答案空间**，不是网络事实：
+
+    \[
+    \omega\not\Rightarrow\text{network protocol fact}.
+    \]
+
+    `import-policy` 既可能是 BGP 的导入策略，也可能是任何“导入某类信息”的机制；
+    闭集里还可能包含与本次故障无关的干扰项。若用它反推协议，等于让“用户以为
+    可能出错的东西”变成“网络上实际运行的东西”。
+
+    因此 $\Pi$ 可以为空，而且空 $\Pi$ 不是失败：范围可以 `READY`（已经知道查哪台
+    设备）而协议域为空，表示“当前无法从输入中可靠确定相关协议”。后续由
+    General Diagnosis 依据配置、路由表与邻接信息识别协议；空 $\Pi$ 既不触发
+    `SCOPE_NOT_READY`，也不阻断初始化。
 
     **匹配方式**
 
@@ -733,8 +746,6 @@ def infer_protocol_domains(
         for item in reported_context
         if item.kind is not ReportedContextKind.INTENT_ASSUMPTION
     )
-    if output_spec is not None:
-        parts.extend(output_spec.allowed_fault_reasons)
     haystack = " ".join(parts).casefold()
     return frozenset(
         domain
