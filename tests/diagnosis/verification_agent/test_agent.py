@@ -7,7 +7,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import issue_verification_assignment
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus, TruthValue
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
@@ -81,7 +81,12 @@ def setup(
     discovery=False,
 ):
     case = CaseRecord(
-        case_id="case", task=TaskContract(question="Is the route present?", readable_devices={"CE"})
+        case_id="case",
+        task=TaskContract(
+            question="Is the route present?",
+            goal=DiagnosisGoal.single_symptom("route missing"),
+            readable_devices=frozenset({"CE"}),
+        ),
     )
     scope = InvestigationScope(
         scope_id="scope",

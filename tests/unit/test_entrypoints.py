@@ -90,8 +90,6 @@ def test_preview_prints_command_without_lab(tmp_path, capsys, monkeypatch) -> No
             "CE",
             "--request-device",
             "ISP",
-            "--scope-seed",
-            "CE",
             "--exclude-fault-target",
             "ISP",
         ]
@@ -101,8 +99,14 @@ def test_preview_prints_command_without_lab(tmp_path, capsys, monkeypatch) -> No
     payload = json.loads(capsys.readouterr().out)
     assert payload["mode"] == "PREVIEW_ONLY"
     assert set(payload["command"]["requested_read_devices"]) == {"CE", "ISP"}
-    assert payload["command"]["scope_seeds"] == ["CE"]
     assert payload["command"]["excluded_fault_targets"] == ["ISP"]
+    # 种子不再是入口参数：它由任务解释从 g/eta 派生。
+    assert "scope_seeds" not in payload["command"]
+    assert payload["interpretation"]["goal"]["symptoms"][0]["description"] == (
+        "Destination unreachable"
+    )
+    # 预览阶段还没有连接实验，因此生效策略必须显式标为待核定。
+    assert payload["effective_policy"] == "PENDING_HOST_RESOLUTION"
 
 
 def test_blank_question_stops_before_execution(tmp_path, capsys) -> None:

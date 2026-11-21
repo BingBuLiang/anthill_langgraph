@@ -100,16 +100,11 @@ def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Pa
     return path
 
 
-def write_scenario(tmp_path: Path) -> Path:
+def write_scenario(tmp_path: Path, question: str = "Destination is unreachable.") -> Path:
     # 注意文件名不能与假 Docker CLI 的 scenario.json 冲突。
     path = tmp_path / "case.json"
     path.write_text(
-        json.dumps(
-            {
-                "scenario_id": "scenario:f1",
-                "task": {"id": 1, "question": "Destination is unreachable."},
-            }
-        ),
+        json.dumps({"scenario_id": "scenario:f1", "task": {"id": 1, "question": question}}),
         encoding="utf-8",
     )
     return path
@@ -150,11 +145,18 @@ def write_plan(tmp_path: Path, *, device: str = "CE", prefix: str = PREFIX) -> P
     return path
 
 
-def diagnose_args(tmp_path: Path, dotenv: Path, *, plan: Path | None = None, devices=("CE",)):
+def diagnose_args(
+    tmp_path: Path,
+    dotenv: Path,
+    *,
+    plan: Path | None = None,
+    devices=("CE",),
+    question: str = "Destination is unreachable.",
+):
     args = [
         "diagnose",
         "--input",
-        str(write_scenario(tmp_path)),
+        str(write_scenario(tmp_path, question)),
         "--dotenv",
         str(dotenv),
         "--execute",
@@ -178,8 +180,6 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
             str(write_scenario(tmp_path)),
             "--request-device",
             "CE",
-            "--scope-seed",
-            "CE",
             "--exclude-fault-target",
             "ISP",
         ]
@@ -190,16 +190,47 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
     assert payload["mode"] == "PREVIEW_ONLY"
     assert payload["command"]["requested_read_devices"] == ["CE"]
     assert payload["command"]["excluded_fault_targets"] == ["ISP"]
+    assert payload["interpretation"]["goal"]["symptoms"]
     assert "verification_plan" not in payload
 
 
-def test_execute_requires_a_plan(tmp_path, capsys, fake_docker, monkeypatch) -> None:
+def test_execute_without_a_plan_only_initializes_the_case(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
     code = main(diagnose_args(tmp_path, dotenv))
 
-    assert code == 2
-    assert "--plan is required with --execute" in capsys.readouterr().err
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == CaseStatus.CREATED.value
+    assert result["diagnosis_ref"] is None
+    answer = result["rendered_answer"]
+    # 只完成了任务解释、策略核定与初始范围初始化。
+    assert "task contract: case:entry-test" in answer
+    assert "goal: ROOT_CAUSE_ANALYSIS @ CONFIGURATION_LEVEL" in answer
+    assert "observation: CE" in answer
+    assert "General Diagnosis" in answer
+    # 没有 Claim Plan 就不应发生任何设备读取。
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs == ["info", "ps"]
+
+
+def test_cli_exclusion_reaches_the_contract_without_blocking_reads(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    code = main(diagnose_args(tmp_path, dotenv) + ["--exclude-fault-target", "CE"])
+
+    assert code == 0, capsys.readouterr().err
+    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    assert "readable: CE" in answer
+    assert "excluded-fault-targets: CE" in answer
+    # 排除归因不禁止读取；但没有任何设备还能被认定为故障根因。
+    assert "fault-search: (none)" in answer
 
 
 def test_absent_prefix_becomes_a_committed_false_finding(
@@ -243,6 +274,28 @@ def test_present_prefix_becomes_true_with_positive_evidence(
     assert "evidence: ev:obs:" in answer
 
 
+def test_output_spec_shapes_the_presentation_without_inventing_a_conclusion(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    question = (
+        "Destination 10.10.10.0/24 is unreachable. "
+        "Output format: fault-node;destination-IP;fault-reason. "
+        "Choose fault-reason from these categories: route-advertisement, forwarding."
+    )
+
+    code = main(diagnose_args(tmp_path, dotenv, plan=write_plan(tmp_path), question=question))
+
+    assert code == 0, capsys.readouterr().err
+    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    assert "answer format: format=LINE_RECORDS" in answer
+    assert "fields=fault-node;destination-IP;fault-reason" in answer
+    assert "reasons=route-advertisement,forwarding" in answer
+    # 没有 L5 结论时不得为了凑格式编造 fault-node / fault-reason。
+    assert "不臆造 fault-node / fault-reason 取值" in answer
+
+
 def test_device_outside_the_deployed_lab_is_refused_before_exec(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
@@ -257,3 +310,101 @@ def test_device_outside_the_deployed_lab_is_refused_before_exec(
     # 只做了 Engine 核对与节点发现，没有 inspect/exec，也没有创建 Case。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs == ["info", "ps"]
+
+
+# --------------------------------------------------------------- scoping agent
+
+_FAKE_AGENT_MODULE = '''\
+"""Test double for a natural-language Scoping Agent."""
+
+from anthill.case.interpretation import UserTaskConstraints
+from anthill.case.scoping_agent import ScopingAgentProposal
+from anthill.contracts.case import DiagnosisGoal
+from anthill.contracts.scopes import ScopePrior
+
+
+class FixedAgent:
+    async def interpret(self, request):
+        return ScopingAgentProposal(
+            goal=DiagnosisGoal.single_symptom(
+                "operator reports traffic to 10.10.10.0/24 never arrives",
+                object_hints=("CE", "10.10.10.0/24"),
+            ),
+            requested_constraints=UserTaskConstraints(),
+            scope_prior=ScopePrior(
+                observation_targets=("CE", "ISP"),
+                fault_search_targets=("CE",),
+                protocol_domains=("bgp",),
+                rationale="agent reading of the operator wording",
+            ),
+            confidence_notes=("gaps=" + ",".join(gap.value for gap in request.gaps),),
+        )
+
+
+def build():
+    return FixedAgent()
+'''
+
+_UNCLEAR_QUESTION = "Traffic from the client to 10.10.10.0/24 never arrives; please take a look."
+
+
+def test_preview_reports_deterministic_gaps_without_a_lab(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    code = main(
+        [
+            "diagnose",
+            "--input",
+            str(write_scenario(tmp_path, "Output format: fault-node;fault-reason.")),
+            "--request-device",
+            "CE",
+        ]
+    )
+
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["interpretation"]["goal"] is None
+    assert payload["interpretation_state"] == "DETERMINISTIC_ONLY"
+    assert payload["gaps"] == ["NO_SYMPTOM"]
+    # 预览不连接实验，因此生效策略仍待核定。
+    assert payload["effective_policy"] == "PENDING_HOST_RESOLUTION"
+
+
+def test_question_without_a_symptom_is_refused_when_no_agent_is_configured(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    code = main(diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION))
+
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "no identifiable fault symptom" in err
+    assert "NO_SYMPTOM" in err
+
+
+def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    (tmp_path / "demo_scoping_agent.py").write_text(_FAKE_AGENT_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    code = main(
+        diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
+        + ["--scoping-agent", "demo_scoping_agent:build"]
+    )
+
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == CaseStatus.CREATED.value
+    answer = result["rendered_answer"]
+    assert "note: scoping agent resolved gaps: NO_SYMPTOM" in answer
+    assert "note: scoping agent: gaps=NO_SYMPTOM" in answer
+    # Agent 的候选走的是普通策略核定：只有 CE 被授权读取。
+    assert "readable: CE" in answer
+    assert "observation: CE" in answer
+    # prior 里的 ISP 没有读取授权，只能进入 frontier，不能凭空扩权。
+    assert "frontier: ISP" in answer

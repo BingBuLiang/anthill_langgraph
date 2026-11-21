@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     EvidenceReadStatus,
     NegativeProofStatus,
@@ -189,7 +189,11 @@ async def test_route_read_reaches_existing_evidence_pipeline(
     )
     case = CaseRecord(
         case_id="case-1",
-        task=TaskContract(question="is 10.10.10.0/24 reachable?", readable_devices={"CE"}),
+        task=TaskContract(
+            question="is 10.10.10.0/24 reachable?",
+            goal=DiagnosisGoal.single_symptom("10.10.10.0/24 unreachable"),
+            readable_devices=frozenset({"CE"}),
+        ),
     )
     observations = InMemoryObservationStore()
     gateway = session.gateway(case=case, capabilities=capabilities, observations=observations)

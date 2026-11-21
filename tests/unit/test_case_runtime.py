@@ -4,7 +4,7 @@ import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.contracts.case import TaskContract
+from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import (
     BudgetExceeded,
@@ -20,6 +20,7 @@ def make_task(**overrides: Any) -> TaskContract:
     # 标成 object 会让 pyright 认为每个字段都是 object，从而无法与构造签名匹配。
     values: dict[str, Any] = {
         "question": "why is the route missing?",
+        "goal": DiagnosisGoal.single_symptom("route missing"),
         "readable_devices": {"core-1", "core-2"},
     }
     values.update(overrides)
@@ -126,9 +127,9 @@ def test_budget_release_is_idempotent_and_unknown_key_is_rejected() -> None:
 
 def test_read_permission_policy_checks_device_and_operation() -> None:
     task = make_task(
-        readable_devices={"core-1", "core-3"},
-        denied_read_devices={"core-2"},
-        excluded_fault_targets={"core-1"},
+        readable_devices=frozenset({"core-1", "core-3"}),
+        denied_read_devices=frozenset({"core-2"}),
+        excluded_fault_targets=frozenset({"core-1"}),
     )
     policy = ReadPermissionPolicy(
         supported_operations={"READ_BGP_PEER_STATUS"},

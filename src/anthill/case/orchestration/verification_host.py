@@ -192,7 +192,7 @@ class VerificationHost:
         return (
             target is not None
             and assignment.granted_scope.contains_exact_target(target)
-            and self.active_scope.contains_exact_target(target)
+            and self.active_scope.admits(target)
             and target.device in self.case.task.readable_devices
             and target.device not in self.case.task.denied_read_devices
         )

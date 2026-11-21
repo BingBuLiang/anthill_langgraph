@@ -1,29 +1,47 @@
-r"""Case Application：把一次 `StartDiagnosisCommand` 变成一次受约束的验证执行。
+r"""Case Application：把一次 `StartDiagnosisCommand` 变成一次受约束的诊断启动。
 
-**本实现的定位**
-
-当前仓库只装配了 L3/L4 的 Hypothesis Verification Subagent，没有 General
-Diagnosis Agent、L5 决策层、Case 仓储与 LangGraph 工作流。因此本应用是一个
-**可运行的过渡实现**，只做下列事情，且每件事都对应既有组件：
+**初始化顺序（本模块最重要的部分）**
 
 ```text
-StartDiagnosisCommand
-  -> 连接已部署实验（Containerlab，只读）           # LabEnvironment
-  -> Host 在运行时节点清单内核定 requested_read_devices
-  -> 冻结 TaskContract + 建立初始 InvestigationScope
-  -> 构造 Capability/Runtime/Budget/Gateway/Host     # 既有 L2/L3 组件
-  -> 签发 VerificationAssignment
-  -> 跑 HypothesisVerificationAgent（单个 Goal）
-  -> 用 Presenter 渲染 CaseRunResult
+StartDiagnosisCommand (question + 操作者请求)
+  -> DraftInterpretation   u -> (ĝ?, π̂_u, ω̂, η̂)          # 确定性规则，允许无症状
+  -> [有缺口且有 Agent] ScopingAgent.interpret            # 自然语言兜底
+  -> 连接已部署实验（Containerlab，只读）                  # 可信节点清单
+  -> ResolvePolicy         π = f(π_host, π̂_u, C_t)       # 核定真实授权
+  -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
+  -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
+  -> CaseRecord            权威外壳
+  -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
 ```
+
+**为什么解释分成两步**
+
+自然语言 Question 不可能只靠确定性规则解释完。本模块先用
+`draft_interpretation()` 拿到规则能确定的部分，再用 `detect_gaps()` 判断还有哪些
+没处理（缺症状、对象绑定不上、格式缺字段、限制缺对象、没有协议域）。
+有缺口时调用注入的 `ScopingAgent` 补齐，然后**重新核定策略**：Agent 可能补充了
+用户限制，`π` 必须在新限制上重算。没有注入 Agent 时，只有“缺症状”是阻塞的，
+其余缺口写入 notes 后继续。
+
+Agent 的输出永远只是候选：`ScopingAgentProposal` 里没有授权字段，合并规则对
+禁止项取并集、对“只查”取交集，因此它既不能扩大权限，也不能撤销用户的排除。
+
+**与旧实现的关键差别**
+
+旧实现在 `_initial_scope()` 里读取预设 Claim Plan 的 `target` 反推调查范围：
+先知道“要验证什么”，再决定“应该调查哪里”。这只有在操作者已经写好验证计划时
+才能工作，而且会让系统逐渐偏离 Symptom-Driven RCA。现在初始范围只由
+$g,\eta,\pi$ 决定；Claim Plan 退化为 L3 的开发测试入口，用于单独测试
+Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目标。
 
 **边界**
 
 - 入口（``anthill.entrypoints``）不判断任何 RCA 语义，只调用 `start()`；
-- 授权、Scope、预算与委派签发都在这里完成，不交给 Agent 或 CLI 参数；
+- 解释、授权、Scope、预算与委派签发都在这里完成，不交给 Agent 或 CLI 参数；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
-  Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）。
+  Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
+- 没有 Claim Plan 时不跑验证，只完成解释、核定与建范围，结果记为 `CREATED`。
 """
 
 from __future__ import annotations
@@ -34,17 +52,35 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.interpretation import (
+    TaskInterpretation,
+    UserTaskConstraints,
+    draft_interpretation,
+)
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
 )
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.presentation import render_verification_report
+from anthill.case.policies.resolution import (
+    EffectivePolicy,
+    HostPolicy,
+    default_lab_host_policy,
+    resolve_policy,
+)
+from anthill.case.presentation import render_task_initialization, render_verification_report
+from anthill.case.scoping import extract_seeds, grant_exact_targets, initialize_scope
+from anthill.case.scoping_agent import (
+    ScopingAgent,
+    ScopingAgentRequest,
+    detect_gaps,
+    merge_interpretation,
+)
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus, NegativeProofStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -53,7 +89,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationPurpose,
 )
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
 from anthill.diagnosis.verification_agent import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
@@ -89,12 +125,17 @@ class _Assembly:
 
 
 class VerificationCaseApplication:
-    r"""只装配 Hypothesis Verification Subagent 的 Case Application。
+    r"""装配 L1 初始化链路；若提供 Claim Plan，再委派一次 L3/L4 验证。
 
     Attributes:
         environment: 已部署实验的接入配置（从 ``.env`` 读出）。
-        plans: 待执行的验证提案序列；由外部（当前是 CLI 的 ``--plan`` 文件，
-            将来是 General Diagnosis 产出的计划）提供，本类不做 RCA 推理。
+        plans: 开发用验证提案序列；可空。为空时只完成 L1 初始化，
+            不连接验证 Agent。正式链路应由 General Diagnosis 产出 Goal，
+            而不是由操作者提供 Claim Plan。
+        host_policy: 可信 Host 授权基线；默认使用个人实验环境的显式假设
+            （已部署节点全部只读）。
+        scoping_agent: 自然语言兜底端口；为空时确定性解释处理不了的部分只能
+            记录缺口（缺症状则拒绝任务），不会伪造结论。
         quotas: 单个委派的局部预算配额。
         wall_time_seconds: 单个委派的墙钟时限。
         max_rounds: Agent 的最大规划轮数。
@@ -104,49 +145,150 @@ class VerificationCaseApplication:
         self,
         *,
         environment: LabEnvironment,
-        plans: Sequence[VerificationPlanProposal],
+        plans: Sequence[VerificationPlanProposal] = (),
+        host_policy: HostPolicy | None = None,
+        scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 120,
         max_rounds: int = 4,
     ) -> None:
-        if not plans:
-            raise ContractViolation("at least one verification plan is required")
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
         self._environment = environment
         self._plans = [plan.model_copy(deep=True) for plan in plans]
+        self._host_policy = host_policy
+        self._scoping_agent = scoping_agent
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
         self._max_rounds = max_rounds
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
-        r"""核定授权、建立 Case 与 Scope，然后委派一次 Goal 验证。
+        r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
 
         Args:
             command: 操作者请求；其中的设备只是“希望读取”，不是授权。
 
         Returns:
-            已完成的运行结果；`status` 为 `ABSTAINED`（未提交 L5 结论），
-            具体答案与缺口在 `rendered_answer` 中。
+            已完成的结果。没有验证计划时 `status` 为 `CREATED`（只完成初始化）；
+            有验证计划但没有 L5 结论时 `status` 为 `ABSTAINED`。
 
         Raises:
+            TaskInterpretationError: 确定性解释与 Scoping Agent 都没有给出症状。
             LabConfigurationError: ``.env`` 缺项、Engine 不可达或实验未部署。
-            PermissionDenied: 请求的设备不在运行时节点清单中。
-            ContractViolation: 提案无法映射为已授权范围内的调查目标。
+            PermissionDenied: 请求的设备不在运行时节点清单中，或策略核定后无可用授权。
+            ContractViolation: 计划无法映射为已授权范围内的调查目标。
         """
+        # 1. 确定性解释：只做规则覆盖得到的部分，允许症状为空。
+        draft = draft_interpretation(command.question)
+
+        # 2. 能力集合是本地注册表，先确定它能提供哪些只读操作。
+        capabilities = self._capabilities()
+
+        # 3. 连接已部署实验，取得可信节点清单。
         session = await self._environment.connect()
-        authorized = self._authorize(command, session.topology.devices)
-        case = CaseRecord(
-            case_id=command.case_id,
-            task=TaskContract(
-                question=command.question,
-                scope_seeds=list(command.scope_seeds),
-                readable_devices=authorized,
-                excluded_fault_targets=set(command.excluded_fault_targets),
+
+        # 4. 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
+        policy = self._resolve_policy(
+            session=session,
+            capabilities=capabilities,
+            constraints=draft.constraints_with_exclusions(command.excluded_fault_targets),
+            command=command,
+        )
+        gaps = detect_gaps(
+            draft,
+            known_devices=session.topology.devices,
+            readable_devices=policy.readable_devices,
+        )
+
+        # 5. 有缺口就交给 Scoping Agent 补齐；它的输出仍然只是候选。
+        interpretation: TaskInterpretation | None = None
+        scope_prior: ScopePrior | None = None
+        notes = list(draft.notes)
+        if gaps and self._scoping_agent is not None:
+            proposal = await self._scoping_agent.interpret(
+                ScopingAgentRequest(
+                    case_id=command.case_id,
+                    question=command.question,
+                    draft=draft,
+                    gaps=gaps,
+                    known_devices=tuple(sorted(session.topology.devices)),
+                    readable_devices=tuple(sorted(policy.readable_devices)),
+                    allowed_operations=tuple(sorted(policy.allowed_operations)),
+                )
+            )
+            interpretation = merge_interpretation(draft, proposal, gaps=gaps)
+            scope_prior = proposal.scope_prior
+            notes = list(interpretation.notes)
+            # Agent 可能补充了用户限制，π 必须在新限制上重新核定。
+            policy = self._resolve_policy(
+                session=session,
+                capabilities=capabilities,
+                constraints=interpretation.constraints_with_exclusions(
+                    command.excluded_fault_targets
+                ),
+                command=command,
+            )
+        elif gaps:
+            for gap in gaps:
+                if gap.blocking:
+                    # 没有症状就没有诊断任务；把缺口码写进拒绝理由。
+                    draft.require_goal(gaps=gaps)
+                notes.append(
+                    f"gap: {gap.value} (deterministic interpreter could not resolve it; "
+                    "no scoping agent configured)"
+                )
+
+        if interpretation is None:
+            interpretation = draft.require_goal(gaps=gaps)
+
+        # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
+        task = TaskContract(
+            question=command.question,
+            goal=interpretation.goal,
+            readable_devices=policy.readable_devices,
+            denied_read_devices=policy.denied_read_devices,
+            excluded_fault_targets=policy.excluded_fault_targets,
+            allowed_operations=policy.allowed_operations,
+            denied_operations=policy.denied_operations,
+            output_spec=interpretation.output_spec,
+            reported_context=interpretation.reported_context,
+            scope_seeds=extract_seeds(
+                goal=interpretation.goal,
+                reported_context=interpretation.reported_context,
             ),
         )
-        scope = self._initial_scope(case, authorized)
-        assembly = self._assemble(case=case, scope=scope, session=session)
+
+        # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
+        scope = initialize_scope(
+            task=task,
+            case_id=command.case_id,
+            known_topology=session.topology.devices,
+            prior=scope_prior,
+        )
+        case = CaseRecord(case_id=command.case_id, task=task)
+        context = self._context(session, sorted(policy.readable_devices))
+
+        # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
+        if not self._plans:
+            return CaseRunResult(
+                case_id=case.case_id,
+                status=CaseStatus.CREATED,
+                diagnosis_ref=None,
+                rendered_answer=render_task_initialization(
+                    task=task,
+                    scope=scope,
+                    context=context,
+                    notes=notes,
+                ),
+            )
+
+        # 9. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
+        assembly = self._assemble(
+            case=case,
+            scope=scope,
+            session=session,
+            capabilities=capabilities,
+        )
         agent = HypothesisVerificationAgent(
             planner=FakeVerificationPlanner(
                 plan.model_copy(update={"goal_id": assembly.goal.goal_id}) for plan in self._plans
@@ -171,89 +313,107 @@ class VerificationCaseApplication:
             rendered_answer=render_verification_report(
                 report,
                 findings=committed,
-                context=self._context(session, sorted(authorized)),
+                context=context,
+                output_spec=task.output_spec,
             ),
         )
 
     # ------------------------------------------------------------------ steps
 
     @staticmethod
-    def _authorize(command: StartDiagnosisCommand, discovered: frozenset[str]) -> set[str]:
-        r"""在可信清单（运行时发现的节点）内核定可读设备集合。
+    def _capabilities() -> CapabilityRegistry:
+        r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。"""
+        return CapabilityRegistry(
+            [
+                BgpRouteCapability(
+                    parser_version=PARSER_VERSION,
+                    semantic_model_version=SEMANTIC_MODEL_VERSION,
+                    # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
+                    # 运行时仍由 `can_prove_absence` 逐次复核。
+                    negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                )
+            ]
+        )
 
-        入口传来的设备名不是授权凭证；只有既是请求项、又真实存在于已部署实验
-        中的节点才会进入 `TaskContract.readable_devices`。
+    def _resolve_policy(
+        self,
+        *,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
+        constraints: UserTaskConstraints,
+        command: StartDiagnosisCommand,
+    ) -> EffectivePolicy:
+        r"""在可信清单上核定 $\pi$；用户与 Agent 的限制都只能收窄。
+
+        Agent 补齐解释前后各调用一次：补齐后必须在新限制上重算，
+        不能沿用“Agent 参与前”的授权结果。
+        """
+        return resolve_policy(
+            deployed_devices=session.topology.devices,
+            host_policy=self._host_policy
+            or default_lab_host_policy(
+                deployed_devices=session.topology.devices,
+                registered_operations=capabilities.operations,
+            ),
+            user_constraints=constraints,
+            cli_requested_devices=command.requested_read_devices,
+            registered_operations=capabilities.operations,
+        )
+
+    def _exact_targets(
+        self, *, scope: InvestigationScope, task: TaskContract
+    ) -> tuple[InvestigationTarget, ...]:
+        r"""从开发用 Claim Plan 提取精确目标，并限制在已授权活动范围内。
+
+        这一步不是 Scoping：它只把“要看哪里”细化成“这一次查哪些精确目标”。
+        超出活动范围或不可读的候选会被丢弃；全部被丢弃则视为计划与范围不一致。
 
         Raises:
-            PermissionDenied: 存在不在已部署实验中的请求设备。
+            ContractViolation: 计划中没有任何可映射且在范围内的目标。
         """
-        requested = {device.upper() for device in command.requested_read_devices}
-        outside = requested - discovered
-        if outside:
-            raise PermissionDenied(
-                "requested devices are not deployed in this lab: " + ", ".join(sorted(outside))
-            )
-        return requested
-
-    def _initial_scope(self, case: CaseRecord, authorized: set[str]) -> InvestigationScope:
-        r"""建立初始调查范围。
-
-        Scoping 尚未实现，这里把范围限定为“提案中真实出现、且已授权”的具体目标；
-        若提案没有可映射的目标，则退化为种子/授权设备的设备级目标。无论哪条路径，
-        范围都不会超出 `TaskContract.readable_devices`。
-        """
-        targets: dict[_TargetKey, None] = {}
+        targets: dict[_TargetKey, InvestigationTarget] = {}
         for plan in self._plans:
             for item in plan.claims:
                 target = _investigation_target(item.claim)
-                if target is not None and target.device.upper() in authorized:
-                    targets[
-                        (
-                            target.device.upper(),
-                            target.vrf,
-                            target.afi_safi,
-                            target.table,
-                            target.prefix,
-                        )
-                    ] = None
+                if target is None:
+                    continue
+                if not task.can_read(target.device) or not scope.admits(target):
+                    continue
+                targets[
+                    (
+                        target.device,
+                        target.vrf,
+                        target.afi_safi,
+                        target.table,
+                        target.prefix,
+                    )
+                ] = target
         if not targets:
-            seeds = [seed.upper() for seed in case.task.scope_seeds] or sorted(authorized)
-            for device in seeds:
-                if device in authorized:
-                    targets[(device, None, None, None, None)] = None
-        if not targets:
-            raise PermissionDenied("no investigation target inside the authorized devices")
-
-        return InvestigationScope(
-            scope_id=f"scope:{case.case_id}:0",
-            case_id=case.case_id,
-            revision=0,
-            targets=tuple(
-                InvestigationTarget(
-                    device=device,
-                    vrf=vrf,
-                    afi_safi=afi_safi,
-                    table=table,
-                    prefix=prefix,
-                )
-                for device, vrf, afi_safi, table, prefix in targets
-            ),
-        )
+            raise ContractViolation(
+                "no verification target inside the authorized scope; "
+                "the development plan does not match the initialized scope"
+            )
+        return tuple(targets.values())
 
     def _assemble(
-        self, *, case: CaseRecord, scope: InvestigationScope, session: ContainerlabSession
+        self,
+        *,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
     ) -> _Assembly:
-        r"""装配能力、运行时、预算、网关与 Host，并签发一次委派。"""
+        r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
-        capability = BgpRouteCapability(
-            parser_version=PARSER_VERSION,
-            semantic_model_version=SEMANTIC_MODEL_VERSION,
-            # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
-            # 运行时仍由 `can_prove_absence` 逐次复核。
-            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+        granted_scope = grant_exact_targets(
+            scope,
+            self._exact_targets(scope=scope, task=case.task),
+            scope_id=f"{scope.scope_id}:grant",
+            rationale="development verification plan inside the initialized scope",
         )
-        capabilities = CapabilityRegistry([capability])
-        permissions = ReadPermissionPolicy(set(capabilities.operations))
+        permissions = ReadPermissionPolicy(
+            set(case.task.allowed_operations), set(case.task.denied_operations)
+        )
         ledger = InMemoryEvidenceLedger()
         findings = MemoryFindingStore()
         resolver = EvidenceRequirementResolver(capabilities)
@@ -287,9 +447,9 @@ class VerificationCaseApplication:
             case=case,
             requested_scope=scope,
             active_scope=scope,
-            granted_scope=scope,
-            requested_operations=capabilities.operations,
-            host_authorized_operations=capabilities.operations,
+            granted_scope=granted_scope,
+            requested_operations=case.task.allowed_operations,
+            host_authorized_operations=case.task.allowed_operations,
             installed_operations=capabilities.operations,
             case_budget=budget,
             quotas=self._quotas,

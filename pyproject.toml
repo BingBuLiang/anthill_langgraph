@@ -7,11 +7,15 @@ dependencies = [
     "pydantic>=2,<3",
     "langgraph>=1,<2",
     "aiosqlite>=0.20,<1",
+    "python-dotenv>=1,<2",
 ]
 readme = "README.md"
 authors = [
     { name = "bingbuliang", email = "2330181012@qq.com" }
 ]
+
+[project.scripts]
+anthill = "anthill.entrypoints.cli:main"
 
 [project.optional-dependencies]
 dev = [

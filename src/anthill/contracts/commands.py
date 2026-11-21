@@ -22,20 +22,29 @@ from anthill.contracts.enums import CaseStatus
 class StartDiagnosisCommand(StrictModel):
     r"""操作者请求：希望为哪个症状启动一次诊断。
 
+    这里只有用户的“希望”，没有授权，也没有解释结果：
+
+    - `question` 是原始叙述 $u$；真正的 $g,\pi,\omega,\eta$ 由 Application 内部的
+      `InterpretTask` 与 `ResolvePolicy` 产生；
+    - `requested_read_devices` 只是收窄提示，不能作为授权凭证；
+    - `excluded_fault_targets` 是操作者附加的排除项，与 Question 中的限制合并后
+      一起参与策略核定。
+
+    调查种子 $S_0$ 不在这里：它是 $\operatorname{ExtractSeeds}(g,\eta)$ 的派生结果，
+    由任务解释阶段统一生成，避免出现“命令行种子”与 $g,\eta$ 两个事实来源。
+
     Attributes:
         case_id: 新 Case 的身份；由入口生成或由操作者显式指定。
         scenario_id: 外部场景标识；同一场景可对应多个独立 Case。
         question: 用户报告的故障叙述，属于报告线索而不是已验证事实。
-        scope_seeds: 初始调查种子对象；只是起点，不是候选根因集合。
         requested_read_devices: 希望授予只读访问的设备；**尚不是授权**，
-            必须由 Host 按可信清单核定。
+            必须由 Host 按可信清单与策略核定。
         excluded_fault_targets: 不作为故障定位目标的设备；不自动禁止读取。
     """
 
     case_id: str = Field(min_length=1)
     scenario_id: str = Field(min_length=1)
     question: str = Field(min_length=1)
-    scope_seeds: list[str] = Field(default_factory=list)
     requested_read_devices: set[str] = Field(min_length=1)
     excluded_fault_targets: set[str] = Field(default_factory=set)
 

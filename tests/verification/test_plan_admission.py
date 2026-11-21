@@ -11,7 +11,7 @@ from anthill.case.orchestration.verification_admission import (
     issue_verification_assignment,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     BudgetResource,
@@ -112,7 +112,9 @@ def host() -> dict[str, Any]:
     case = CaseRecord(
         case_id="case-f1",
         task=TaskContract(
-            question="CE is missing the target route.", readable_devices={"CE", "ISP"}
+            question="CE is missing the target route.",
+            goal=DiagnosisGoal.single_symptom("CE is missing the target route"),
+            readable_devices=frozenset({"CE", "ISP"}),
         ),
     )
     scope = InvestigationScope(
@@ -267,7 +269,8 @@ def test_structured_admission_reuses_case_identity_across_evaluations(host) -> N
                     case_id="other",
                     task=TaskContract(
                         question="different case",
-                        readable_devices={"CE"},
+                        goal=DiagnosisGoal.single_symptom("different symptom"),
+                        readable_devices=frozenset({"CE"}),
                     ),
                 )
             },

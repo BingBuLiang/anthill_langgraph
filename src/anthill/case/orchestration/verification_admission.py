@@ -80,9 +80,9 @@ def issue_verification_assignment(
         raise ContractViolation("requested scope reference mismatch")
     if any(s.case_id != goal.case_id for s in (requested_scope, active_scope, granted_scope)):
         raise PermissionDenied("scope belongs to a different case")
-    if not set(granted_scope.targets).issubset(requested_scope.targets):
+    if any(not requested_scope.admits(target) for target in granted_scope.targets):
         raise PermissionDenied("granted scope widens requested scope")
-    if not set(granted_scope.targets).issubset(active_scope.targets):
+    if any(not active_scope.admits(target) for target in granted_scope.targets):
         raise PermissionDenied("granted scope widens active Host scope")
     if not set(granted_scope.path_refs).issubset(requested_scope.path_refs):
         raise PermissionDenied("granted path widens requested scope")
@@ -283,7 +283,7 @@ def admit_verification_plan(
         if (
             target is None
             or not assignment.granted_scope.contains_exact_target(target)
-            or not active_scope.contains_exact_target(target)
+            or not active_scope.admits(target)
         ):
             blocked.append(
                 AdmissionIssue(

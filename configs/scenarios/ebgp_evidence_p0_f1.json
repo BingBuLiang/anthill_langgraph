@@ -1,0 +1,7 @@
+{
+  "scenario_id": "scenario:ebgp-evidence-p0-f1",
+  "task": {
+    "id": 1,
+    "question": "Destination 10.10.10.0/24 is unreachable from Client."
+  }
+}

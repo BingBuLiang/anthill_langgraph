@@ -1,0 +1,264 @@
+r"""Scoping Agent 兜底链路：缺口判定、候选合并与范围提示的边界。
+
+这些测试固定三件事：
+
+1. 确定性解释够用时**不需要** Agent（两个示例问题都不产生缺口）；
+2. Agent 只能补候选，不能扩大授权、不能撤销用户已经声明的限制；
+3. `ScopePrior` 只是范围提示：未授权设备只能进 frontier。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from anthill.case.interpretation import UserTaskConstraints, draft_interpretation
+from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
+from anthill.case.scoping import initialize_scope
+from anthill.case.scoping_agent import (
+    InterpretationGap,
+    ScopingAgentProposal,
+    ScopingAgentRequest,
+    detect_gaps,
+    merge_interpretation,
+)
+from anthill.contracts.case import DiagnosisGoal, TaskContract
+from anthill.contracts.errors import TaskInterpretationError
+from anthill.contracts.scopes import ScopePrior
+
+_EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+_BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
+_VRRP_NODES = ("CORE_SW_01", "CORE_SW_02", "AGG_SW_01")
+_OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})
+
+
+def question(name: str) -> str:
+    payload = json.loads((_EXAMPLES / f"{name}.json").read_text(encoding="utf-8"))
+    return payload["task"]["question"]
+
+
+def build_task(
+    text: str,
+    *,
+    nodes: tuple[str, ...],
+    readable: frozenset[str],
+) -> TaskContract:
+    r"""构造契约；这里不经过 Agent，只用于验证 ScopePrior 的边界。"""
+    draft = draft_interpretation(text)
+    policy = resolve_policy(
+        deployed_devices=nodes,
+        host_policy=default_lab_host_policy(
+            deployed_devices=nodes, registered_operations=_OPERATIONS
+        ),
+        user_constraints=draft.requested_constraints,
+        cli_requested_devices=readable,
+        registered_operations=_OPERATIONS,
+    )
+    return TaskContract(
+        question=draft.question,
+        goal=draft.require_goal().goal,
+        readable_devices=policy.readable_devices,
+        denied_read_devices=policy.denied_read_devices,
+        excluded_fault_targets=policy.excluded_fault_targets,
+        allowed_operations=policy.allowed_operations,
+        denied_operations=policy.denied_operations,
+        output_spec=draft.output_spec,
+        reported_context=draft.reported_context,
+    )
+
+
+# ------------------------------------------------------------ gap detection
+
+
+def test_examples_need_no_agent_because_the_deterministic_rules_suffice() -> None:
+    bgp = draft_interpretation(question("ebgp_evidence_p0_f1"))
+    assert detect_gaps(bgp, known_devices=_BGP_NODES, readable_devices=("CE",)) == ()
+
+    vrrp = draft_interpretation(question("vrrp_dual_master"))
+    assert (
+        detect_gaps(
+            vrrp, known_devices=_VRRP_NODES, readable_devices=("CORE_SW_01", "CORE_SW_02")
+        )
+        == ()
+    )
+
+
+def test_a_format_only_question_is_a_blocking_gap() -> None:
+    draft = draft_interpretation("Output format: fault-node;fault-reason. Use English characters.")
+
+    gaps = detect_gaps(draft, known_devices=_BGP_NODES, readable_devices=("CE",))
+
+    assert draft.goal is None
+    assert gaps == (InterpretationGap.NO_SYMPTOM,)
+    assert gaps[0].blocking is True
+    with pytest.raises(TaskInterpretationError, match="NO_SYMPTOM"):
+        draft.require_goal(gaps=gaps)
+
+
+def test_unbound_hints_and_missing_format_are_advisory_gaps() -> None:
+    draft = draft_interpretation(
+        "Destination 10.9.9.9 is unreachable. Please follow the required output format."
+    )
+
+    gaps = detect_gaps(draft, known_devices=_BGP_NODES, readable_devices=("CE",))
+
+    assert InterpretationGap.UNBOUND_OBJECT_HINTS in gaps
+    assert InterpretationGap.FORMAT_WITHOUT_FIELDS in gaps
+    assert all(gap.blocking is False for gap in gaps)
+
+
+def test_a_constraint_without_an_object_is_reported() -> None:
+    draft = draft_interpretation("Destination is unreachable; do not look for faults on any box.")
+
+    gaps = detect_gaps(draft, known_devices=_BGP_NODES, readable_devices=("CE",))
+
+    assert InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps
+
+
+# ------------------------------------------------------------------ merging
+
+
+def test_agent_can_supply_the_missing_goal() -> None:
+    draft = draft_interpretation("Output format: fault-node;fault-reason.")
+    proposal = ScopingAgentProposal(
+        goal=DiagnosisGoal.single_symptom(
+            "the operator says traffic to 10.10.10.0/24 never arrives"
+        ),
+        scope_prior=ScopePrior(observation_targets=("CE", "ISP")),
+        confidence_notes=("wording was colloquial",),
+    )
+
+    merged = merge_interpretation(draft, proposal, gaps=(InterpretationGap.NO_SYMPTOM,))
+
+    assert merged.goal.symptoms[0].symptom_id == "symptom-1"
+    assert "never arrives" in merged.goal.symptoms[0].description
+    assert merged.output_spec is not None
+    assert any("resolved gaps: NO_SYMPTOM" in note for note in merged.notes)
+    assert any("scoping agent: wording was colloquial" in note for note in merged.notes)
+
+
+def test_duplicate_symptoms_are_merged_not_repeated() -> None:
+    text = "Destination is unreachable."
+    draft = draft_interpretation(text)
+    proposal = ScopingAgentProposal(
+        goal=DiagnosisGoal.single_symptom("Destination is unreachable.")
+    )
+
+    merged = merge_interpretation(draft, proposal)
+
+    assert len(merged.goal.symptoms) == 1
+
+
+def test_agent_cannot_undo_the_user_exclusion() -> None:
+    draft = draft_interpretation("Destination unreachable; do not look for faults on CE.")
+    proposal = ScopingAgentProposal(
+        requested_constraints=_requested(denied_read=("CE",), excluded=())
+    )
+
+    merged = merge_interpretation(draft, proposal)
+
+    # 排除归因仍然生效；Agent 只是补充了“禁止读取”。
+    assert merged.requested_constraints.excluded_fault_targets == frozenset({"CE"})
+    assert merged.requested_constraints.denied_read_devices == frozenset({"CE"})
+
+
+def test_agent_cannot_widen_the_only_investigate_set() -> None:
+    draft = draft_interpretation("Destination unreachable; only investigate CE.")
+    proposal = ScopingAgentProposal(requested_constraints=_requested(requested=("ISP",)))
+
+    merged = merge_interpretation(draft, proposal)
+
+    assert merged.requested_constraints.requested_devices == frozenset({"CE"})
+    assert any("disjoint" in note for note in merged.notes)
+
+
+def test_merge_still_refuses_a_task_without_a_goal() -> None:
+    draft = draft_interpretation("Output format: fault-node;fault-reason.")
+
+    with pytest.raises(TaskInterpretationError, match="NO_SYMPTOM"):
+        merge_interpretation(draft, ScopingAgentProposal(), gaps=(InterpretationGap.NO_SYMPTOM,))
+
+
+def test_proposal_has_no_authorization_fields() -> None:
+    with pytest.raises(ValidationError, match="readable_devices"):
+        ScopingAgentProposal.model_validate({"readable_devices": ["RR1"]})
+
+
+def test_request_refuses_readable_devices_outside_the_lab() -> None:
+    draft = draft_interpretation("Destination unreachable; do not look for faults on any box.")
+
+    with pytest.raises(ValidationError, match="must be deployed"):
+        ScopingAgentRequest(
+            case_id="case:1",
+            question=draft.question,
+            draft=draft,
+            gaps=(InterpretationGap.CONSTRAINT_WITHOUT_OBJECT,),
+            known_devices=("CE",),
+            readable_devices=("RR1",),
+        )
+
+
+# ------------------------------------------------------------- scope priors
+
+
+def test_scope_prior_cannot_add_a_readable_device() -> None:
+    task = build_task(
+        "Destination 10.9.9.9 is unreachable.", nodes=_BGP_NODES, readable=frozenset({"CE"})
+    )
+
+    scope = initialize_scope(
+        task=task,
+        case_id="case:bgp",
+        known_topology=_BGP_NODES,
+        prior=ScopePrior(observation_targets=("ORIGIN",), rationale="agent suspects origin"),
+    )
+
+    assert scope.observation_targets == frozenset({"CE"})
+    assert "ORIGIN" in scope.frontier_targets
+    assert task.can_read("ORIGIN") is False
+
+
+def test_scope_prior_narrows_fault_targets_and_adds_domains() -> None:
+    task = build_task(
+        "Core_SW_01 and Core_SW_02 both report VRRP dual-master.",
+        nodes=_VRRP_NODES,
+        readable=frozenset({"CORE_SW_01", "CORE_SW_02"}),
+    )
+
+    scope = initialize_scope(
+        task=task,
+        case_id="case:vrrp",
+        known_topology=_VRRP_NODES,
+        prior=ScopePrior(
+            observation_targets=("CORE_SW_01", "CORE_SW_02"),
+            fault_search_targets=("CORE_SW_01",),
+            protocol_domains=("VRRP",),
+            rationale="only Core_SW_01 advertises the virtual MAC",
+        ),
+    )
+
+    assert scope.observation_targets == frozenset({"CORE_SW_01", "CORE_SW_02"})
+    assert scope.fault_search_targets == frozenset({"CORE_SW_01"})
+    assert "vrrp" in scope.protocol_domains
+    assert "scoping agent prior" in scope.rationale
+
+
+def test_scope_prior_must_keep_fault_targets_inside_observation() -> None:
+    with pytest.raises(ValidationError, match="fault_search_targets must be inside"):
+        ScopePrior(observation_targets=("CE",), fault_search_targets=("ISP",))
+
+
+def _requested(
+    *,
+    requested: tuple[str, ...] = (),
+    denied_read: tuple[str, ...] = (),
+    excluded: tuple[str, ...] = (),
+) -> UserTaskConstraints:
+    return UserTaskConstraints(
+        requested_devices=frozenset(requested),
+        denied_read_devices=frozenset(denied_read),
+        excluded_fault_targets=frozenset(excluded),
+    )

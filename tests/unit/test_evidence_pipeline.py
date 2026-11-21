@@ -5,7 +5,7 @@ from typing import Any, ClassVar
 import pytest
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -87,7 +87,12 @@ def pipeline(
         ]
     )
     case = CaseRecord(
-        case_id="case-1", task=TaskContract(question="Where is the route?", readable_devices={"CE"})
+        case_id="case-1",
+        task=TaskContract(
+            question="Where is the route?",
+            goal=DiagnosisGoal.single_symptom("route missing"),
+            readable_devices=frozenset({"CE"}),
+        ),
     )
     observations = InMemoryObservationStore()
     gateway = GatekeepingReadGateway(
@@ -313,7 +318,11 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
     observations = InMemoryObservationStore()
     case = CaseRecord(
         case_id=target.case_id,
-        task=TaskContract(question="Where is the route?", readable_devices={"CE"}),
+        task=TaskContract(
+            question="Where is the route?",
+            goal=DiagnosisGoal.single_symptom("route missing"),
+            readable_devices=frozenset({"CE"}),
+        ),
     )
     gateway = GatekeepingReadGateway(
         adapter, case=case, capabilities=capabilities, observations=observations

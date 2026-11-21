@@ -1,19 +1,102 @@
 r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
-入口只负责展示：本模块不调用模型、不读取设备、不修改任何记录，只按固定模板
-把 `VerificationReport` 与 `VerificationFinding` 转成便于人或脚本核对的多行文本。
-`CaseRunResult.rendered_answer` 就来自这里，避免 CLI 直接拼接模型字符串。
+入口只负责展示：本模块不调用模型、不读取设备、不修改任何记录。
+
+两类渲染：
+
+- `render_task_initialization`：$K^{\mathrm{core}}$ 与 $\rho_0$ 的摘要，
+  用于“只完成初始化、还没跑诊断”的结果；
+- `render_verification_report`：一次 L3/L4 验证报告的摘要。
+
+两者都不产生诊断结论。$\omega$ 只在这里生效：内部记录保持完整语义，
+展示层按用户要求的格式投影；若当前没有可投影的 `DiagnosisResult`，
+就如实说明，而不是编造一行看起来合规的答案。
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
+from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
+from anthill.contracts.scopes import InvestigationScope
 
-_NOTE = (
+_INIT_NOTE = (
+    "note: 本次只完成任务解释、策略核定与初始范围初始化。"
+    "General Diagnosis（L4）尚未装配，因此没有提交任何候选假设或诊断结论。"
+)
+
+_REPORT_NOTE = (
     "note: 本次只执行了 Hypothesis Verification（L3/L4）。"
     "未提交 L5 诊断结论，因此 Case 状态按 ABSTAINED 记录。"
 )
+
+
+def render_task_initialization(
+    *,
+    task: TaskContract,
+    scope: InvestigationScope,
+    context: Mapping[str, str] | None = None,
+    notes: Sequence[str] = (),
+) -> str:
+    r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
+
+    Args:
+        task: 已冻结的核心契约。
+        scope: 初始调查范围。
+        context: 接入上下文（实验名、可读设备、快照标签），仅用于展示。
+        notes: 任务解释阶段的说明，供人工复核。
+
+    Returns:
+        多行纯文本摘要；不包含任何被解释成事实的报告内容。
+    """
+    lines = [
+        f"task contract: {scope.case_id} / revision {task.revision}",
+        f"goal: {task.goal.objective} @ {task.goal.target_granularity}",
+        "symptoms:",
+    ]
+    for symptom in task.goal.symptoms:
+        lines.append(f"- {symptom.symptom_id}: {symptom.description}")
+        if symptom.object_hints:
+            lines.append("  hints: " + ", ".join(symptom.object_hints))
+
+    lines.extend(
+        [
+            "policy:",
+            "  readable: " + _join(task.readable_devices),
+            "  denied-read: " + _join(task.denied_read_devices),
+            "  excluded-fault-targets: " + _join(task.excluded_fault_targets),
+            "  allowed-operations: " + _join(task.allowed_operations),
+            "  denied-operations: " + _join(task.denied_operations),
+        ]
+    )
+    lines.append("output spec: " + _output_spec_line(task.output_spec))
+
+    if task.reported_context:
+        lines.append("reported context (unverified, user-reported):")
+        lines.extend(
+            f"- {item.kind.value}: {item.statement}" for item in task.reported_context
+        )
+    else:
+        lines.append("reported context: (none)")
+
+    lines.extend(
+        [
+            f"scope: {scope.scope_id} / rev {scope.revision} / contract-rev "
+            f"{scope.task_contract_revision}",
+            "  observation: " + _join(scope.observation_targets),
+            "  fault-search: " + _join(scope.fault_search_targets),
+            "  protocol-domains: " + _join(scope.protocol_domains),
+            "  frontier: " + _join(scope.frontier_targets),
+            f"  rationale: {scope.rationale}",
+        ]
+    )
+
+    if context:
+        lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
+    for note in notes:
+        lines.append(f"note: {note}")
+    lines.append(_INIT_NOTE)
+    return "\n".join(lines)
 
 
 def render_verification_report(
@@ -21,6 +104,7 @@ def render_verification_report(
     *,
     findings: Mapping[str, VerificationFinding],
     context: Mapping[str, str] | None = None,
+    output_spec: OutputSpec | None = None,
 ) -> str:
     r"""渲染一次验证报告。
 
@@ -28,6 +112,7 @@ def render_verification_report(
         report: 已由 Host 接收的验证报告。
         findings: `finding_ref` 到官方 Finding 记录的映射；缺失的引用按未知处理。
         context: 附加的接入上下文（实验名、设备、快照标签等），仅用于展示。
+        output_spec: 用户要求的输出规格；只影响展示，不改变内部结论粒度。
 
     Returns:
         多行纯文本摘要；内容只包含报告与 Finding 中已有的字段。
@@ -67,5 +152,41 @@ def render_verification_report(
         lines.extend(f"- {condition}" for condition in report.unresolved_conditions)
     if report.contradiction_refs:
         lines.append("contradictions: " + ", ".join(report.contradiction_refs))
-    lines.append(_NOTE)
+
+    if output_spec is not None:
+        lines.append("answer format: " + _output_spec_line(output_spec))
+        lines.append(
+            "answer format note: 未按该格式渲染最终答案：当前没有 Host 接受的 "
+            "DiagnosisResult（L5 未装配），不臆造 fault-node / fault-reason 取值。"
+        )
+    lines.append(_REPORT_NOTE)
     return "\n".join(lines)
+
+
+def _output_spec_line(spec: OutputSpec | None) -> str:
+    if spec is None:
+        return "(none; use the default diagnosis report format)"
+    parts = [
+        f"format={spec.format}",
+        f"fields={spec.delimiter.join(spec.fields) if spec.delimiter else ','.join(spec.fields)}",
+    ]
+    if spec.alternate_field_sets:
+        parts.append(
+            "alternate="
+            + " | ".join(
+                spec.delimiter.join(field_set) if spec.delimiter else ",".join(field_set)
+                for field_set in spec.alternate_field_sets
+            )
+        )
+    if spec.allowed_fault_reasons:
+        parts.append("reasons=" + ",".join(spec.allowed_fault_reasons))
+    if spec.one_fault_per_line:
+        parts.append("one_fault_per_line")
+    if spec.formatting_constraints:
+        parts.append("constraints=" + ",".join(spec.formatting_constraints))
+    return " ".join(parts)
+
+
+def _join(values: frozenset[str] | Sequence[str]) -> str:
+    ordered = sorted(values)
+    return ", ".join(ordered) if ordered else "(none)"

@@ -53,6 +53,24 @@ class ObservationProcessingError(DomainError):
         super().__init__(f"{observation_id}: {reason}")
 
 
+class TaskInterpretationError(ContractViolation):
+    r"""Question 无法解释为可执行的诊断任务。
+
+    典型情形是用户只给出了输出格式、设备限制或背景描述，却没有报告任何可识别的
+    异常行为。此时不能凭空构造诊断目标 $g$：
+
+    \[
+    \operatorname{InterpretTask}(u)=(\hat g,\hat\pi_u,\hat\omega,\hat\eta)
+    \ \Rightarrow\
+    |\hat g.\mathrm{symptoms}|\ge1.
+    \]
+
+    该异常属于任务解析不完整，不是诊断失败，也不是任何假设被证伪。
+    """
+
+    code = "TASK_INTERPRETATION_INCOMPLETE"
+
+
 class InvalidClaim(ContractViolation):
     r"""原子断言输入契约校验失败异常（L3 Validate 门禁拦截）。
 
