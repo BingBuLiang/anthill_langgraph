@@ -116,6 +116,28 @@ class DeviceIdentity(ObjectIdentity):
     """
 
 
+class InterfaceIdentity(ObjectIdentity):
+    r"""某台设备上的一个具体接口。
+
+    \[
+    \iota_{\mathrm{interface}}=(d,n)
+    \]
+
+    其中 $d$ 是宿主设备、$n$ 是接口名（`name`）。**设备不是接口**，接口也**不是**
+    “设备上的所有接口”：缺少 `name` 的 `INTERFACE` 是对象**选择器**，不是完整身份，
+    不能用于宣称某个确定对象的结论。
+
+    **为什么不接受“只有 device 的 INTERFACE”**
+
+    设备级连接线索应写成 `DEVICE` 端点 + `REPORTED_CONNECTIVITY`；若把它写成缺接口名
+    的 `INTERFACE`，同一个类型就会同时表示“某台设备”和“某个端口”。本 Schema 因此把
+    `name` 设为必需；缺键由 `ObjectSchemaRegistry` 报 `IncompleteObjectIdentity`，
+    让调用方走对象发现，而不是把模糊引用升级成具体对象。
+    """
+
+    name: IdentityName
+
+
 class BgpRouteIdentity(ObjectIdentity):
     r"""BGP Loc-RIB 路由条目的确定性唯一身份。
 
@@ -276,15 +298,13 @@ _ATTRIBUTE_TYPES: Mapping[ObjectType, Mapping[str, type[StrEnum]]] = {
 
 _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.DEVICE: DeviceIdentity,
+    ObjectType.INTERFACE: InterfaceIdentity,
     ObjectType.BGP_ROUTE: BgpRouteIdentity,
     ObjectType.BGP_PEER: BgpPeerIdentity,
     ObjectType.ROUTE_MAP_ENTRY: RouteMapEntryIdentity,
     ObjectType.ROUTING_POLICY: RoutingPolicyIdentity,
     ObjectType.VRRP_INSTANCE: VrrpInstanceIdentity,
 }
-# 刻意仍未注册 INTERFACE：接口身份键（device + 接口名）还没有在这里冻结。
-# 网络视图用 "name" 承载接口名，但在 L3 用接口对象做断言前必须先补齐 Schema，
-# 否则“缺接口名的 INTERFACE”会被当成合法身份——这正是 P2-B3.1 要避免的含混。
 _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
 
 

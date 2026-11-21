@@ -1,0 +1,494 @@
+r"""P2-C2 Context Need Evaluation：判断现有上下文是否足以回答一条需求。
+
+**评估与提交分开**
+
+```text
+ContextNeed + NetworkContextView + Evidence Ledger + 目标版本
+        │  evaluate_context_need()      # 只读，不改任何记录
+        ▼
+ContextNeedAssessment (SUFFICIENT / PARTIAL / INSUFFICIENT)
+        │  resolve_need_if_sufficient() # Host 决定是否提交
+        ▼
+CaseContext (RESOLVED + resolution_refs)
+```
+
+评估本身**不**调用 `resolve_context_need()`，也不改 `ContextNeed.status`。三个结果
+是“这一次评估的结论”，不是新的生命周期状态：
+
+\[
+\text{SUFFICIENT}\Rightarrow\text{可以回答},\qquad
+\text{PARTIAL}\Rightarrow\text{有关联但不足以回答},\qquad
+\text{INSUFFICIENT}\Rightarrow\text{没有可用上下文}.
+\]
+
+**为什么不能按关系类型直接匹配**
+
+需求问的是“这两台 VRRP 实例之间的二层关系是什么”，而视图里恰好有一条
+`VRRP_INSTANCE_ON_INTERFACE`——这条关系与问题相关，却显然没有回答问题。把
+“相关”当“充分”，等于用一条边宣布一个需要多条事实才能成立的结论。因此评估分三步：
+
+1. **找相关关系**：按需求类型限定可用关系类型，并按对象线索匹配端点；
+2. **筛适用关系**：检查来源是否具备回答网络状态的资格，检查版本是否与目标一致；
+3. **判断是否充分**：只有“来源可担责 + 身份具体 + 有可信证据 + 关系类型足以回答
+   这个问题”时才返回 `SUFFICIENT`。
+
+**三条保守规则**
+
+1. **报告不是观测**：`USER_REPORTED` / `LAB_DECLARED` / `AGENT_PROPOSED` 的关系
+   只能让评估停在 `PARTIAL`。它们回答“谁说过什么”，不回答“网络现在是什么状态”。
+   只有当需求本身就是“用户报告了什么”时，报告来源才可能足够——当前没有这种需求
+   类型，因此本模块不提供该通道。
+2. **关系记录 ID 不是证据**：`NetworkRelation.relation_id` 是视图里的投影身份，
+   不能写进 `resolution_refs`。`supporting_refs` 只接受 Evidence Ledger 中真实存在、
+   属于同一 Case、且当前有效的 `evidence_id`。一条关系的 `source_refs` 如果只是
+   `observation:<oid>` 而没有对应证据记录，就只能算 `PARTIAL`。
+3. **版本未知不当作通配**：目标上下文给出 Epoch 时，关系锚点与证据锚点都必须
+   具有同一 Epoch；缺失或不同即视为不适用。未给出目标 Epoch 时，本模块**只从单条
+   关系取证**，不做跨关系组合，因此不声称“这些关系同时成立”——需要跨设备时钟模型
+   的推断仍不可确认。
+
+**第一版支持的场景**
+
+- `OBJECT_IDENTITY`：任意关系类型；一条适用、有证据、两端身份完整的观测关系即可；
+- `PHYSICAL_ADJACENCY`：`PHYSICAL_LINK` 与 `REPORTED_CONNECTIVITY`，只有前者可判
+  充分，且两端接口身份必须完整；
+- `LOGICAL_RELATION`：`VRRP_INSTANCE_ON_INTERFACE` 与 `BGP_PEER_CONFIGURED`；
+- `CONFIG_DEPENDENCY`：`ROUTE_MAP_BOUND_TO_PEER`；
+- `PROTOCOL_CONTEXT`：任意关系都相关，但第一版不判充分——关系不携带实例运行状态；
+- `INTENT_CLARIFICATION`：第一版不判充分——没有设计意图来源。
+
+`SUFFICIENT` 也不声称“全部实例都已枚举”：视图没有负向覆盖，本模块只确认
+“存在满足身份的上下文”，不确认“没有其它实例”。需要全集结论的问题仍然要回到
+Coverage 的 `COMPLETE + CLOSED_WORLD`，那属于 P3。
+
+**本模块不做的事**
+
+- 不发现对象、不发起查询、不调用 Gateway；
+- 不把 `PARTIAL` 升级成 `BLOCKED`：缺上下文不等于没有合法下一步；
+- 不修改范围、不增补候选域、不生成假设。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+
+from anthill.case.context import resolve_context_need
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
+from anthill.contracts.relations import (
+    NetworkRelation,
+    NetworkRelationType,
+    RelationOrigin,
+)
+from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.network.context import NetworkContextView
+from anthill.verification.objects import validate_object
+
+
+class NeedCoverage(StrEnum):
+    r"""一次评估的结论；不是需求的生命周期状态。
+
+    | 取值 | 含义 | Host 的行为 |
+    | --- | --- | --- |
+    | `SUFFICIENT` | 当前可信上下文足以回答这条需求 | 可以提交 `resolve_context_need()` |
+    | `PARTIAL` | 找到相关信息，但不足以回答完整问题 | 保持 `PENDING` / `ACTIVE` |
+    | `INSUFFICIENT` | 当前没有能够回答问题的上下文 | 保持未决，必要时等待发现 |
+
+    `PARTIAL` 与 `INSUFFICIENT` 都**不**等于 `BLOCKED`：缺上下文只说明还需要发现，
+    直到授权、能力或预算确认走不通，才应标记阻塞（P3）。
+    """
+
+    SUFFICIENT = "SUFFICIENT"
+    PARTIAL = "PARTIAL"
+    INSUFFICIENT = "INSUFFICIENT"
+
+
+class AssessmentReason(StrEnum):
+    r"""为什么得到这个评估结果；用于审计与展示，不参与状态机。
+
+    Attributes:
+        COVERED: 找到适用且有证据的上下文，可以回答。
+        NO_RELEVANT_CONTEXT: 视图里没有与需求对象线索相关的关系。
+        CONTEXT_NOT_DECISIVE: 有关联信息，但该类型的关系不足以回答这个问题。
+        SOURCE_NOT_EVIDENCE: 关系来源是报告 / 设计声明 / 模型推测，不能回答网络状态。
+        IDENTITY_INCOMPLETE: 关系端点仍是选择器，无法确认它指哪个具体对象。
+        VERSION_UNKNOWN: 目标版本已给出，但关系或证据缺少对应 Epoch。
+        VERSION_MISMATCH: 关系或证据的 Epoch 与目标版本不一致。
+    """
+
+    COVERED = "COVERED"
+    NO_RELEVANT_CONTEXT = "NO_RELEVANT_CONTEXT"
+    CONTEXT_NOT_DECISIVE = "CONTEXT_NOT_DECISIVE"
+    SOURCE_NOT_EVIDENCE = "SOURCE_NOT_EVIDENCE"
+    IDENTITY_INCOMPLETE = "IDENTITY_INCOMPLETE"
+    VERSION_UNKNOWN = "VERSION_UNKNOWN"
+    VERSION_MISMATCH = "VERSION_MISMATCH"
+
+
+@dataclass(frozen=True, slots=True)
+class NeedEvaluationContext:
+    r"""评估时固定的目标版本。
+
+    只保留版本维度：时间窗口与 Checker 版本属于 Claim 验证，不参与“上下文够不够”
+    的判断。两个 Epoch 为 `None` 表示**未指定版本约束**，此时本模块只从单条关系
+    取证，不组合跨关系结论；它不是“与所有版本兼容”。
+
+    Attributes:
+        config_epoch: 目标配置版本；`None` 表示未指定。
+        state_epoch: 目标运行状态版本；`None` 表示未指定。
+    """
+
+    config_epoch: str | None = None
+    state_epoch: str | None = None
+
+    @property
+    def constrained(self) -> bool:
+        """是否给出了任一版本约束；只影响适用性检查，不改变评估流程。"""
+        return self.config_epoch is not None or self.state_epoch is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextNeedAssessment:
+    r"""一次 Context Need 评估的结果。
+
+    **它不是需求状态**
+
+    评估结果可以被丢弃、重算或对同一需求产生多次；需求状态只在 Host 调用
+    `resolve_need_if_sufficient()` 时前进一次。
+
+    Attributes:
+        need_id: 被评估的需求身份。
+        kind: 需求类型；用于核对评估与需求一致。
+        coverage: 本次评估的结论。
+        reason: 结论的依据类别。
+        supporting_refs: 可以写进 `resolution_refs` 的 Evidence 身份；
+            只包含 Ledger 中真实存在的证据，绝不包含关系记录身份。
+        considered_relation_ids: 本次考虑过的关系记录身份；只是审计信息，
+            不能当作证据使用。
+        detail: 供人工复核的一句话说明。
+    """
+
+    need_id: str
+    kind: ContextNeedKind
+    coverage: NeedCoverage
+    reason: AssessmentReason
+    supporting_refs: tuple[str, ...] = ()
+    considered_relation_ids: tuple[str, ...] = ()
+    detail: str = ""
+
+    @property
+    def sufficient(self) -> bool:
+        r"""是否足以回答：$\text{coverage}=\mathrm{SUFFICIENT}$。"""
+        return self.coverage is NeedCoverage.SUFFICIENT
+
+
+_TYPE_RELEVANCE: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
+    ContextNeedKind.OBJECT_IDENTITY: frozenset(NetworkRelationType),
+    ContextNeedKind.PHYSICAL_ADJACENCY: frozenset(
+        {NetworkRelationType.PHYSICAL_LINK, NetworkRelationType.REPORTED_CONNECTIVITY}
+    ),
+    ContextNeedKind.LOGICAL_RELATION: frozenset(
+        {
+            NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+            NetworkRelationType.BGP_PEER_CONFIGURED,
+        }
+    ),
+    ContextNeedKind.CONFIG_DEPENDENCY: frozenset(
+        {NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER}
+    ),
+    ContextNeedKind.PROTOCOL_CONTEXT: frozenset(NetworkRelationType),
+    ContextNeedKind.INTENT_CLARIFICATION: frozenset(),
+}
+r"""每类需求可以看哪些关系类型；空集合表示关系视图无法回答这类问题。"""
+
+_DECISIVE_TYPES: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
+    ContextNeedKind.OBJECT_IDENTITY: frozenset(NetworkRelationType),
+    ContextNeedKind.PHYSICAL_ADJACENCY: frozenset({NetworkRelationType.PHYSICAL_LINK}),
+    ContextNeedKind.LOGICAL_RELATION: frozenset(
+        {
+            NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+            NetworkRelationType.BGP_PEER_CONFIGURED,
+        }
+    ),
+    ContextNeedKind.CONFIG_DEPENDENCY: frozenset(
+        {NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER}
+    ),
+    ContextNeedKind.PROTOCOL_CONTEXT: frozenset(),
+    ContextNeedKind.INTENT_CLARIFICATION: frozenset(),
+}
+r"""哪些关系类型足以回答该类需求；“相关”比“充分”宽，两个集合刻意分开。"""
+
+_STATE_BEARING = frozenset(
+    {RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED}
+)
+r"""可以支撑“网络现在是什么状态”的来源。
+
+报告、实验声明与模型推测分别回答“谁说过”“设计是什么”“模型认为”，
+都不能替代观测。
+"""
+
+
+def evaluate_context_need(
+    need: ContextNeed,
+    *,
+    network_view: NetworkContextView,
+    ledger: InMemoryEvidenceLedger,
+    context: NeedEvaluationContext | None = None,
+) -> ContextNeedAssessment:
+    r"""评估一条需求是否已被当前上下文回答；**只读**。
+
+    步骤：
+
+    1. 按需求类型取相关关系，并用 `related_object_hints` 匹配端点身份值
+       （大小写不敏感、精确匹配，不做别名归一化）；
+    2. 逐条检查版本适用性（关系锚点与目标 Epoch）与来源资格；
+    3. 只有找到“适用 + 来源可担责 + 两端身份完整 + 至少一条真实 Evidence”的关系
+       才返回 `SUFFICIENT`，并把那批 `evidence_id` 放进 `supporting_refs`；
+    4. 否则返回 `PARTIAL` 或 `INSUFFICIENT`，并说明原因。
+
+    Args:
+        need: 待评估的需求。
+        network_view: 当前局部网络关系视图 $\widehat T_t$；它只提供相关关系，
+            不提供证据身份。
+        ledger: 证据账本 $\mathcal E_t$；`supporting_refs` 只从中取活动证据。
+        context: 目标版本；省略表示不指定版本约束。
+
+    Returns:
+        评估结果；不修改需求、视图、账本或任何其它记录。
+
+    Raises:
+        ContractViolation: 视图与需求不属于同一 Case（`CASE_MISMATCH`）。
+    """
+    if need.case_id != network_view.case_id:
+        raise ContractViolation(
+            f"CASE_MISMATCH: need {need.need_id} belongs to {need.case_id}, "
+            f"view belongs to {network_view.case_id}"
+        )
+    target = context or NeedEvaluationContext()
+    active = {record.evidence_id: record for record in ledger.active_for_case(need.case_id)}
+
+    candidates = _relevant_relations(need, network_view)
+    if not candidates:
+        return ContextNeedAssessment(
+            need_id=need.need_id,
+            kind=need.kind,
+            coverage=NeedCoverage.INSUFFICIENT,
+            reason=AssessmentReason.NO_RELEVANT_CONTEXT,
+            detail="no relation in the local view mentions the objects this need asks about",
+        )
+
+    decisive = _DECISIVE_TYPES[need.kind]
+    for relation in candidates:
+        if relation.relation_type not in decisive:
+            continue
+        version_issue = _version_issue(relation.version_anchor, target)
+        if version_issue is not None:
+            continue
+        if relation.origin not in _STATE_BEARING:
+            continue
+        if not (_specific(relation.source_object) and _specific(relation.target_object)):
+            continue
+        refs = _supporting_evidence(relation, active, target)
+        if not refs:
+            continue
+        return ContextNeedAssessment(
+            need_id=need.need_id,
+            kind=need.kind,
+            coverage=NeedCoverage.SUFFICIENT,
+            reason=AssessmentReason.COVERED,
+            supporting_refs=refs,
+            considered_relation_ids=tuple(
+                candidate.relation_id for candidate in candidates
+            ),
+            detail=(
+                f"{relation.relation_type.value} is applicable and backed by "
+                f"{len(refs)} active evidence record(s)"
+            ),
+        )
+
+    reason = _partial_reason(candidates, active, target)
+    return ContextNeedAssessment(
+        need_id=need.need_id,
+        kind=need.kind,
+        coverage=NeedCoverage.PARTIAL,
+        reason=reason,
+        considered_relation_ids=tuple(candidate.relation_id for candidate in candidates),
+        detail=_partial_detail(need.kind, reason, len(candidates)),
+    )
+
+
+def resolve_need_if_sufficient(
+    context: CaseContext, assessment: ContextNeedAssessment
+) -> CaseContext:
+    r"""只有评估为 `SUFFICIENT` 时才提交 `RESOLVED`；否则原样返回。
+
+    这是评估与生命周期之间**唯一**的连接点：`evaluate_context_need()` 不写状态，
+    本函数才可能写。提交前核对需求身份与类型，避免把一条需求的评估结果应用到
+    另一条需求上。
+
+    Args:
+        context: 当前 Case Context。
+        assessment: 针对某条需求的评估结果。
+
+    Returns:
+        新版本 Case Context；不足以回答时返回输入本身（版本不变）。
+
+    Raises:
+        ContractViolation: 需求未知或类型与评估不一致
+            （`CONTEXT_NEED_ASSESSMENT_MISMATCH`）；证据引用与既有答案冲突时由
+            `resolve_context_need()` 抛出 `CONTEXT_NEED_ANSWER_CONFLICT`。
+    """
+    if not assessment.sufficient:
+        return context
+    need = context.need(assessment.need_id)
+    if need is None or need.kind is not assessment.kind:
+        raise ContractViolation(
+            f"CONTEXT_NEED_ASSESSMENT_MISMATCH: {assessment.need_id} is "
+            f"{need.kind.value if need is not None else 'unknown'}, "
+            f"assessment is {assessment.kind.value}"
+        )
+    return resolve_context_need(
+        context, assessment.need_id, resolution_refs=assessment.supporting_refs
+    )
+
+
+# ------------------------------------------------------------------ internals
+
+
+def _relevant_relations(
+    need: ContextNeed, view: NetworkContextView
+) -> tuple[NetworkRelation, ...]:
+    r"""按类型与对象线索挑出相关关系；线索只做精确值匹配。"""
+    allowed = _TYPE_RELEVANCE[need.kind]
+    hints = {hint.casefold() for hint in need.related_object_hints}
+    relevant: list[NetworkRelation] = []
+    for relation in view.relations:
+        if relation.relation_type not in allowed:
+            continue
+        if hints and not hints & _identity_values(relation):
+            continue
+        relevant.append(relation)
+    return tuple(relevant)
+
+
+def _identity_values(relation: NetworkRelation) -> frozenset[str]:
+    r"""关系两端身份值的规范化集合；不补键，也不做别名归一化。"""
+    values = {
+        value.casefold()
+        for endpoint in (relation.source_object, relation.target_object)
+        for value in endpoint.identity.values()
+    }
+    return frozenset(values)
+
+
+def _version_issue(
+    anchor: VersionAnchor | None, target: NeedEvaluationContext
+) -> AssessmentReason | None:
+    r"""关系锚点是否适用于目标版本；`None` 表示没有版本冲突。
+
+    未给出任何目标 Epoch 时不做版本筛选（`relationship=True` 时只影响单条关系，
+    不产生跨关系组合）。给出目标 Epoch 时，缺失与不等都算不适用：
+
+    \[
+    \nu^{target}\neq\bot\ \land\ (\nu^{anchor}=\bot\ \lor\ \nu^{anchor}\neq\nu^{target})
+    \;\Rightarrow\;\text{not applicable}.
+    \]
+    """
+    if not target.constrained:
+        return None
+    if anchor is None:
+        return AssessmentReason.VERSION_UNKNOWN
+    for expected, actual in (
+        (target.config_epoch, anchor.config_epoch),
+        (target.state_epoch, anchor.state_epoch),
+    ):
+        if expected is None:
+            continue
+        if actual is None:
+            return AssessmentReason.VERSION_UNKNOWN
+        if actual != expected:
+            return AssessmentReason.VERSION_MISMATCH
+    return None
+
+
+def _supporting_evidence(
+    relation: NetworkRelation,
+    active: dict[str, EvidenceRecord],
+    target: NeedEvaluationContext,
+) -> tuple[str, ...]:
+    r"""从关系的来源引用里挑出真实、有效、版本适用的 Evidence 身份。
+
+    关系记录身份不参与：`relation_id` 是视图投影，不是可信材料。
+    """
+    refs: list[str] = []
+    for ref in relation.source_refs:
+        record = active.get(ref)
+        if record is None:
+            continue
+        if _version_issue(record.version, target) is not None:
+            continue
+        if ref not in refs:
+            refs.append(ref)
+    return tuple(refs)
+
+
+def _specific(ref: ObjectRef) -> bool:
+    r"""端点是否具有完整对象身份；缺键的引用只是选择器。"""
+    try:
+        validate_object(ref)
+    except ContractViolation:
+        return False
+    return True
+
+
+def _partial_reason(
+    candidates: Sequence[NetworkRelation],
+    active: dict[str, EvidenceRecord],
+    target: NeedEvaluationContext,
+) -> AssessmentReason:
+    r"""选择最能解释“为什么还不够”的原因；版本问题优先于来源问题。"""
+    version_reasons = [
+        reason
+        for reason in (
+            _version_issue(relation.version_anchor, target)
+            for relation in candidates
+        )
+        if reason is not None
+    ]
+    if AssessmentReason.VERSION_MISMATCH in version_reasons:
+        return AssessmentReason.VERSION_MISMATCH
+    if AssessmentReason.VERSION_UNKNOWN in version_reasons:
+        return AssessmentReason.VERSION_UNKNOWN
+    if any(relation.origin not in _STATE_BEARING for relation in candidates):
+        return AssessmentReason.SOURCE_NOT_EVIDENCE
+    if any(
+        not (_specific(relation.source_object) and _specific(relation.target_object))
+        for relation in candidates
+    ):
+        return AssessmentReason.IDENTITY_INCOMPLETE
+    if any(not _supporting_evidence(relation, active, target) for relation in candidates):
+        return AssessmentReason.SOURCE_NOT_EVIDENCE
+    return AssessmentReason.CONTEXT_NOT_DECISIVE
+
+
+def _partial_detail(
+    kind: ContextNeedKind, reason: AssessmentReason, candidate_count: int
+) -> str:
+    return (
+        f"{candidate_count} relevant relation(s); none can answer a "
+        f"{kind.value} need ({reason.value})"
+    )
+
+
+__all__ = [
+    "AssessmentReason",
+    "ContextNeedAssessment",
+    "NeedCoverage",
+    "NeedEvaluationContext",
+    "evaluate_context_need",
+    "resolve_need_if_sufficient",
+]

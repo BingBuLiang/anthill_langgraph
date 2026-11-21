@@ -11,6 +11,7 @@ from anthill.verification.objects import (
     BgpRouteIdentity,
     DeviceIdentity,
     IncompleteObjectIdentity,
+    InterfaceIdentity,
     ObjectSchemaRegistry,
     RouteMapEntryIdentity,
     VrrpInstanceIdentity,
@@ -151,16 +152,20 @@ def test_device_identity_is_just_the_device() -> None:
         )
 
 
-def test_identity_rejects_state_fields_and_unregistered_objects() -> None:
+def test_identity_rejects_state_fields_and_incomplete_objects() -> None:
     peer_with_state = ObjectRef(
         object_type=ObjectType.BGP_PEER, identity=PEER | {"session_state": "Established"}
     )
     with pytest.raises(ContractViolation, match="unexpected object identity keys: session_state"):
         validate_object(peer_with_state)
 
+    # 接口必须带 name：只有 device 的 INTERFACE 是选择器，不是完整身份。
     interface = ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": "CE"})
-    with pytest.raises(ContractViolation, match="object type not registered: INTERFACE"):
+    with pytest.raises(IncompleteObjectIdentity, match="missing object identity keys: name"):
         validate_object(interface)
+    assert validate_object(
+        ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": "CE", "name": "eth1"})
+    ) == InterfaceIdentity(device="CE", name="eth1")
 
 
 @pytest.mark.parametrize(
