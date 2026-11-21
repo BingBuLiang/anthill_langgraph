@@ -982,9 +982,9 @@ class VerificationCaseApplication:
             permissions=permissions,
             runtime=runtime,
             evaluation_for=lambda _claim: evaluation,
-            # v1 只装配一个 Goal、一个委派：任一 Claim 得到 TRUE/FALSE 即认为 Goal
-            # 已可回答。多 Claim Goal 的判据属于 General Diagnosis 的后续内容。
-            goal_criterion=lambda _goal, items: bool(items),
+            # Goal 完成判据由 Host 维护：所有被标为 DECISIVE 的 Claim 都有终局裁决
+            # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
+            # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。
             parser_version=PARSER_VERSION,
             now=lambda: now,
         )

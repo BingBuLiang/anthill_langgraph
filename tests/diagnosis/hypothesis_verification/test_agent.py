@@ -76,7 +76,6 @@ def setup(
     *,
     response=None,
     capability=True,
-    criterion=True,
     max_rounds=12,
     discovery=False,
 ):
@@ -164,7 +163,6 @@ def setup(
         permissions=permissions,
         runtime=runtime,
         evaluation_for=lambda _: CONTEXT,
-        goal_criterion=(lambda _, findings: bool(findings)) if criterion else None,
         discovery_reads=discovery_reads,
         now=lambda: NOW,
     )
@@ -327,3 +325,132 @@ async def test_revocation_during_planning_is_rechecked_before_admission(monkeypa
     assert report.status is GoalResolutionStatus.BLOCKED
     assert not report.finding_refs and not adapter.calls
     assert host.budget.used == {}
+
+
+def two_claim_plan() -> VerificationPlanProposal:
+    r"""同一目标上的两条决定性命题：正向断言与反向断言。
+
+    它们共享证据但**不可互换**——一条说“有”，一条说“没有”。旧判据
+    `bool(items)` 只要有任意一条拿到 TRUE/FALSE 就宣布 Goal 已回答，
+    这两条命题里任意一条出结果就足以让另一条永远不再被检查。
+    """
+    base = {
+        "subject": {
+            "object_type": "BGP_ROUTE",
+            "identity": {
+                "device": "CE",
+                "vrf": "default",
+                "afi_safi": "ipv4",
+                "table": "loc_rib",
+                "prefix": PREFIX,
+            },
+        },
+        "scope": {"device": "CE"},
+    }
+    return VerificationPlanProposal.model_validate(
+        {
+            "goal_id": "goal",
+            "claims": [
+                {
+                    "role": "DECISIVE",
+                    "relevance": "The route is present in the Loc-RIB.",
+                    "claim": {
+                        "predicate": "EXISTS",
+                        **base,
+                        "polarity": "POSITIVE",
+                    },
+                },
+                {
+                    "role": "DECISIVE",
+                    "relevance": "The route is absent from the Loc-RIB.",
+                    "claim": {
+                        "predicate": "EXISTS",
+                        **base,
+                        "polarity": "NEGATIVE",
+                    },
+                },
+            ],
+        }
+    )
+
+
+async def test_two_decisive_claims_must_both_be_final_before_the_goal_is_answered() -> None:
+    r"""T04：一条决定性命题出结果，不等于多 Claim Goal 已回答。
+
+    先用真实 Runtime 产出第一条 Finding，再断言 Host 仍然认为 Goal 未回答；
+    两条都终局裁决后才算回答。旧实现在第一步就会返回 True。
+    """
+    host, _, _, _, interpreter, assignment, _ = setup([two_claim_plan()])
+    host.begin(assignment)
+    seed = FakeReadGateway({("CE", READ_BGP_ROUTE): payload(present=True)})
+    request = ReadRequest(
+        request_id="seed",
+        case_id="case",
+        device="CE",
+        operation=READ_BGP_ROUTE,
+        scope=READ_SCOPE,
+        args={"prefix": PREFIX},
+    )
+    for record in interpreter.interpret(request, await seed.read(request)):
+        host.runtime.ledger.append_once(record)
+
+    admission = host.admit(assignment, two_claim_plan())
+    assert len(admission.accepted) == 2
+    # 两条 DECISIVE 都登记为必需；顺序不影响集合语义。
+    assert host.required_claim_ids(assignment) == {item.claim_id for item in admission.accepted}
+
+    first = host.verify(assignment, admission.accepted[0])
+    assert first.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
+    assert host.goal_answered(assignment, (first,)) is False
+
+    second = host.verify(assignment, admission.accepted[1])
+    assert second.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
+    assert host.goal_answered(assignment, (first, second)) is True
+
+
+async def test_an_unknown_finding_does_not_complete_the_goal() -> None:
+    r"""`UNKNOWN` 是“没查清”，不能拿来关闭 Goal。"""
+    host, _, _, _, _, assignment, _ = setup([proposal()])
+    host.begin(assignment)
+    admission = host.admit(assignment, proposal())
+    (item,) = admission.accepted
+    finding = host.verify(assignment, item)
+
+    assert finding.assertion_truth is TruthValue.UNKNOWN
+    assert host.goal_answered(assignment, (finding,)) is False
+
+
+async def test_only_decisive_claims_are_required() -> None:
+    r"""`DEPENDENCY` / `AUXILIARY` 是支撑材料：它们出结果不构成“已回答”。"""
+    plan = VerificationPlanProposal.model_validate(
+        {
+            "goal_id": "goal",
+            "claims": [
+                {
+                    "role": "AUXILIARY",
+                    "relevance": "Context only.",
+                    "claim": {
+                        "predicate": "EXISTS",
+                        "subject": {
+                            "object_type": "BGP_ROUTE",
+                            "identity": {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": PREFIX,
+                            },
+                        },
+                        "scope": {"device": "CE"},
+                    },
+                }
+            ],
+        }
+    )
+    host, _, _, _, _, assignment, _ = setup([plan])
+    host.begin(assignment)
+    admission = host.admit(assignment, plan)
+
+    assert len(admission.accepted) == 1
+    assert host.required_claim_ids(assignment) == frozenset()
+    assert host.goal_answered(assignment, ()) is False

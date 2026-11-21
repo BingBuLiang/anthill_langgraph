@@ -1,7 +1,7 @@
 """In-process Host orchestration for a single Case's verification assignments."""
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import uuid4
@@ -25,7 +25,6 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     VerificationAssignment,
-    VerificationGoal,
     VerificationPlanProposal,
     VerificationReport,
 )
@@ -40,6 +39,50 @@ class _VerificationRunner(Protocol):
     async def run(self, assignment: VerificationAssignment) -> VerificationReport: ...
 
 
+def goal_is_answered(
+    required_claim_ids: Collection[str], findings: Iterable[VerificationFinding]
+) -> bool:
+    r"""判定 $\mathrm{Answered}(\gamma)$：**每一个**必需 Claim 都已有终局裁决。
+
+    这是纯判定函数：只读 `claim_id` 与 `assertion_truth`，不依赖 Host 状态，
+    因此可以被逐条用例直接钉住。
+
+    \[
+    \mathrm{Answered}(\gamma)=
+    \bigwedge_{c\in \mathrm{Required}(\gamma)}
+    \mathrm{Final}(f_c)
+    \]
+
+    $\mathrm{Final}$ 只接受 `TRUE` / `FALSE`：
+
+    - `UNKNOWN`（证据不足、Checker 缺注入、白名单拒收）**不算**回答；
+    - `INCONSISTENT` **不算**回答：正反依据冲突是“有明确检查结果但结论有冲突”，
+      由报告状态 `CONTRADICTORY` 表达，不能被当成决定性回答；
+    - 缺失 Finding 的 Claim 视为未回答。
+
+    `Required` 为空时返回 `False`：没有决定性命题就谈不上“问题已被回答”。
+    这与“停止”是两件事——预算耗尽、无合法下一步会让 Agent 停下来并报
+    `UNRESOLVED` / `BLOCKED`，不能伪造成 `ANSWERED`。
+
+    Args:
+        required_claim_ids: 本 Goal 的必需 Claim 身份集合（被标为 `DECISIVE` 的那些）。
+        findings: 当前仍然有效的 Finding（口径由调用方过滤：目标、EvaluationContext
+            与证据活性都要已核对）。
+
+    Returns:
+        全部必需 Claim 都已终局裁决时为 `True`。
+    """
+    required = frozenset(required_claim_ids)
+    if not required:
+        return False
+    by_claim = {item.claim_id: item for item in findings}
+    return all(
+        (finding := by_claim.get(claim_id)) is not None
+        and finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
+        for claim_id in required
+    )
+
+
 class VerificationHost:
     def __init__(
         self,
@@ -52,8 +95,6 @@ class VerificationHost:
         permissions: ReadPermissionPolicy,
         runtime: VerificationRuntime,
         evaluation_for: Callable[[AtomicClaim], EvaluationContext],
-        goal_criterion: Callable[[VerificationGoal, tuple[VerificationFinding, ...]], bool]
-        | None = None,
         discovery_reads: Mapping[str, EvidenceQueryOption] | None = None,
         profiles: Mapping[str, SemanticsProfile] | None = None,
         parser_version: str | None = None,
@@ -68,7 +109,9 @@ class VerificationHost:
         self.permissions = permissions
         self.runtime = runtime
         self.evaluation_for = evaluation_for
-        self.goal_criterion = goal_criterion
+        # Goal 完成判据由 Host 自己维护（见 goal_answered / _record_required_claims），
+        # 不再接受外部注入的“任意 Finding 即视为已回答”式回调。
+        self._required_claims: dict[str, set[str]] = {}
         self._discovery_reads = {
             key: option.model_copy(deep=True) for key, option in (discovery_reads or {}).items()
         }
@@ -131,7 +174,7 @@ class VerificationHost:
         self, assignment: VerificationAssignment, proposal: VerificationPlanProposal
     ) -> PlanAdmissionResult:
         self._check(assignment)
-        return admit_verification_plan(
+        result = admit_verification_plan(
             proposal,
             assignment_ref=assignment.assignment_ref,
             assignments=self._assignments,
@@ -154,6 +197,26 @@ class VerificationHost:
             ),
             lease_usage=self._usage[assignment.budget.lease_ref],
         )
+        self._record_required_claims(assignment, result)
+        return result
+
+    def _record_required_claims(
+        self, assignment: VerificationAssignment, result: PlanAdmissionResult
+    ) -> None:
+        r"""登记本 Goal 的**必需 Claim**：被方案标为 `DECISIVE` 的那些。
+
+        Goal 本身不携带 Claim 列表（Claim 由 Agent 每轮提出），所以“这个 Goal 需要
+        回答哪些命题”只能在 Admission 接受方案时累积下来。只把 `DECISIVE` 计入必需：
+        `DEPENDENCY` / `AUXILIARY` 是支撑材料，它们出结果不等于问题被回答。
+
+        这是**只增不减**的集合：后续轮次提出新的决定性 Claim 时，Goal 的完成条件随之
+        变严，而不是被新方案“重置”成一条件就够。
+        """
+        required = self._required_claims.setdefault(assignment.goal.goal_id, set())
+        for item in result.accepted:
+            if item.proposal.role == "DECISIVE":
+                required.add(item.claim_id)
+
 
     def _remaining(self, assignment: VerificationAssignment, resource: BudgetResource) -> int:
         lease = assignment.budget.lease_ref
@@ -268,20 +331,21 @@ class VerificationHost:
             return None, "REPEATED_READ"
         return None, "DISCOVERY_UNAVAILABLE" if discovery_intent else "NO_ELIGIBLE_NEXT_READ"
 
+    def required_claim_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
+        r"""本 Goal 目前已知的必需 Claim 身份集合（`DECISIVE` 的那些）。"""
+        return frozenset(self._required_claims.get(assignment.goal.goal_id, ()))
+
     def goal_answered(
         self, assignment: VerificationAssignment, findings: tuple[VerificationFinding, ...]
     ) -> bool:
+        r"""Goal 是否已回答：判据见 `goal_is_answered()`。
+
+        旧实现是 `bool(items)`：只要有任何一条 Finding 取得 TRUE/FALSE 就宣布 Goal
+        已回答。多 Claim Goal 因此会在第一条命题出结果时提前结束，剩下的关键命题
+        再也不会被检查——报告看起来是 `ANSWERED`，实际只回答了一部分。
+        """
         self._check(assignment)
-        return (
-            self.goal_criterion is not None
-            and any(
-                item.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE} for item in findings
-            )
-            and self.goal_criterion(
-                assignment.goal.model_copy(deep=True),
-                tuple(item.model_copy(deep=True) for item in findings),
-            )
-        )
+        return goal_is_answered(self.required_claim_ids(assignment), findings)
 
     def current_findings(
         self,
