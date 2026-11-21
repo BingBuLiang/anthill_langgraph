@@ -39,6 +39,21 @@ Core_SW_01，但所有已装配能力都不支持该设备、预算耗尽、授�
 情况就无法表达，Host 只能要么假装可调查，要么伪造一个空足迹。
 
 因此状态约束是**单向**的：`READY` 必须有对象，非空足迹不要求 `READY`。
+
+**范围里也带着“待调查方向”**
+
+除了足迹与精确目标，范围还记录两类**提议**：候选机制领域 $\Phi$
+（`candidate_domains`）与上下文需求 $N$（`context_needs`）。它们来自
+`ScopePrior`，经 Host 核定后写进范围，作用是告诉 General Diagnosis“值得先查哪类
+机制、还缺什么上下文”，而不是宣布“故障就在那里”：
+
+\[
+\Phi\subseteq\text{directions},\qquad N\subseteq\text{open questions},\qquad
+\Phi\cup N\ \not\subseteq\mathcal H_t\cup\mathcal E_t.
+\]
+
+因此范围里不保存它们的生命周期状态；`PENDING / RESOLVED / BLOCKED` 属于
+Case Context（P2），不属于 $\rho_t$。
 """
 
 from collections.abc import Mapping
@@ -103,6 +118,181 @@ class InvestigationTarget(StrictModel):
         )
 
 
+class CandidateDomain(StrEnum):
+    r"""候选故障机制领域 $\Phi$ 的取值；描述“值得查哪类机制”，不是故障结论。
+
+    **与相邻概念的区别**
+
+    | 概念 | 回答的问题 | 例子 |
+    | --- | --- | --- |
+    | `protocol_domains` | 涉及哪些协议 / 网络技术？ | `bgp`、`vrrp`、`vlan` |
+    | `CandidateDomain` | 哪些网络机制领域值得优先调查？ | `ROUTE_PROPAGATION` |
+    | `Hypothesis`（L4） | 哪个具体故障机制可能解释异常？ | CE 的入向 route-map 拒绝该前缀 |
+
+    因此
+
+    \[
+    \Phi_0\neq\mathrm{protocol\_domains},
+    \qquad
+    \Phi_0\neq\mathcal H_0.
+    \]
+
+    取值刻意停在“机制领域”这一层：`ROUTING_POLICY` 是可以调查的方向，
+    `BGP_IMPORT_POLICY_ERROR` 已经是具体故障解释了，属于 General Diagnosis。
+
+    **不变量**
+
+    成为候选域**不代表**已验证：它只说明“这里值得看”，
+    不能因为 Host 接受了提议就标记成 `VERIFIED`。
+    """
+
+    CONNECTIVITY = "CONNECTIVITY"
+    """宽泛的初始调查领域：只知道“某处不通”，还不知道涉及哪种机制。"""
+
+    L2_CONNECTIVITY = "L2_CONNECTIVITY"
+    """二层连通性：广播域、VLAN 承载、链路聚合等。"""
+
+    INTERFACE_STATE = "INTERFACE_STATE"
+    """接口 / 链路状态与物理层可用性。"""
+
+    FIRST_HOP_REDUNDANCY = "FIRST_HOP_REDUNDANCY"
+    """首跳冗余机制（VRRP / VRRP-E 等）的角色与状态。"""
+
+    ROUTE_PROPAGATION = "ROUTE_PROPAGATION"
+    """路由信息的产生与传播。"""
+
+    ROUTING_POLICY = "ROUTING_POLICY"
+    """路由策略（import / export / route-map）的作用范围。"""
+
+    ROUTE_SELECTION_INSTALLATION = "ROUTE_SELECTION_INSTALLATION"
+    """路由优选与下发到转发表的过程。"""
+
+    FORWARDING = "FORWARDING"
+    """转发表与数据面转发行为。"""
+
+
+class ContextNeedKind(StrEnum):
+    r"""上下文缺口 $N$ 的类型：系统还需要了解什么，才能更有效地调查。
+
+    **不是 Claim，也不是请求**
+
+    上下文需求描述“还缺哪类上下文”，不是一条可执行查询，也不是一个待验证断言：
+
+    \[
+    \text{ContextNeed}\neq\text{AtomicClaim},
+    \qquad
+    \text{ContextNeed}\neq\text{Gateway request}.
+    \]
+
+    具体用什么操作去取得它，属于后续 Context Discovery 的规划。
+    """
+
+    OBJECT_IDENTITY = "OBJECT_IDENTITY"
+    """不知道实际设备、接口、邻居、VRID 等对象的身份。"""
+
+    PHYSICAL_ADJACENCY = "PHYSICAL_ADJACENCY"
+    """不知道哪些设备或接口在物理上相连。"""
+
+    LOGICAL_RELATION = "LOGICAL_RELATION"
+    """不知道 VLAN、VRF 或协议邻接之间的逻辑关系。"""
+
+    CONFIG_DEPENDENCY = "CONFIG_DEPENDENCY"
+    """不知道某项配置引用或依赖哪些对象。"""
+
+    PROTOCOL_CONTEXT = "PROTOCOL_CONTEXT"
+    """不知道当前相关协议实例及其适用范围。"""
+
+    INTENT_CLARIFICATION = "INTENT_CLARIFICATION"
+    """缺少判断配置是否符合预期所需的设计意图。"""
+
+
+class CandidateDomainProposal(StrictModel):
+    r"""一条候选机制领域提议，必须带来源理由与关联症状。
+
+    **为什么不是裸字符串**
+
+    `("ROUTE_PROPAGATION",)` 这样的元组无法回答“为什么把它列入调查方向”。
+    Host 需要审查每条提议的相关性依据，因此要求：
+
+    - `rationale`：这一领域与当前症状有什么关系；
+    - `related_symptom_indices`：对应 `DiagnosisGoal.symptoms` 的下标。
+
+    下标而不是症状 ID，是因为 `ReportedSymptom.symptom_id` 目前由解释器按顺序生成，
+    先用下标把“关联关系”表达清楚；等症状身份稳定后再换成 ID 引用，
+    避免同时维护两套身份。
+
+    **不变量**
+
+    1. **领域合法**：`domain` 必须属于 `CandidateDomain`。
+    2. **理由非空**：不能只给一个类别了事。
+    3. **至少关联一个症状**且下标不重复。
+    4. **提议不是结论**：即使 Host 接受了这条提议，也只进入 $\Phi_0$，
+       不进入 $\mathcal H_t$，更不构成 Evidence。
+    """
+
+    domain: CandidateDomain
+    rationale: str = Field(min_length=1)
+    related_symptom_indices: tuple[int, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_symptom_indices(self) -> Self:
+        if any(index < 0 for index in self.related_symptom_indices):
+            raise ValueError("related_symptom_indices must be non-negative")
+        if len(set(self.related_symptom_indices)) != len(self.related_symptom_indices):
+            raise ValueError("related_symptom_indices must be unique")
+        return self
+
+
+class ContextNeedProposal(StrictModel):
+    r"""一条上下文缺口提议；描述“还缺什么上下文”，不描述“怎么查”和“查到没有”。
+
+    **刻意缺失的字段**
+
+    没有 `need_id` / `status` / `revision` / `evidence_refs` / `tool_operation`：
+
+    - 身份与生命周期由 P2 的 Case Context 管理；
+    - Evidence 引用必须来自可信材料，不能让 Agent 在提议里创造；
+    - 具体工具与执行依赖属于 Context Discovery 的规划。
+
+    P1 只到“经 Host 校验的提议工件”。
+
+    **开放式提问**
+
+    `question` 必须是可调查的问题，而不是预设故障成立的结论：
+
+    - 可以：`Which VRRP instances and VRIDs correspond to the reported dual-master?`
+    - 不可以：`Verify that Core_SW_01 trunk is misconfigured`
+
+    后者把“疑似原因”写成了调查前提。这类语义判断不能只靠 Pydantic，
+    Host 还要审查对象引用与症状关联是否真实存在。
+
+    Attributes:
+        kind: 缺口类型。
+        question: 需要回答什么问题。
+        purpose: 这个问题对当前 RCA 有什么价值。
+        related_object_hints: 相关对象线索；允许暂时没有唯一身份。
+        related_symptom_indices: 关联哪些报告症状；至少一个。
+    """
+
+    kind: ContextNeedKind
+    question: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+    related_object_hints: tuple[str, ...] = ()
+    related_symptom_indices: tuple[int, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_references(self) -> Self:
+        if any(index < 0 for index in self.related_symptom_indices):
+            raise ValueError("related_symptom_indices must be non-negative")
+        if len(set(self.related_symptom_indices)) != len(self.related_symptom_indices):
+            raise ValueError("related_symptom_indices must be unique")
+        if any(not hint.strip() for hint in self.related_object_hints):
+            raise ValueError("related_object_hints must not be blank")
+        if len(set(self.related_object_hints)) != len(self.related_object_hints):
+            raise ValueError("related_object_hints must be unique")
+        return self
+
+
 class ScopePrior(StrictModel):
     r"""Scoping Agent 给出的候选范围提示，不是范围，也不是授权。
 
@@ -110,7 +300,7 @@ class ScopePrior(StrictModel):
 
     自然语言 Question 的完整解析不划算：确定性规则能覆盖的部分已经写进
     $(\hat g,\hat\pi_u,\hat\omega,\hat\eta)$，剩下的“这句话到底在说哪几台设备、
-    哪个协议域”交给 Scoping Agent。Agent 返回的正是本对象：
+    哪个协议域、哪些机制值得查”交给 Scoping Agent。Agent 返回的正是本对象：
 
     \[
     \text{prior}\ \neq\ \rho_0,
@@ -123,7 +313,22 @@ class ScopePrior(StrictModel):
     - 设备名仍要与可信节点清单绑定，并与 `CanRead` 求交；未授权设备只能进入
       `frontier_targets`，不能因此获得读取权限；
     - `fault_search_targets` 仍要扣除 `excluded_fault_targets`；
-    - 协议域只是“先看哪里”的提示，不证明存在对应 Checker 或 Capability。
+    - 协议域只是“先看哪里”的提示，不证明存在对应 Checker 或 Capability；
+    - 候选机制领域与上下文需求都只是调查方向，不构成假设，也不构成 Evidence。
+
+    **三类建议回答不同的问题**
+
+    | 字段 | 回答的问题 |
+    | --- | --- |
+    | `protocol_domains` | 涉及哪些协议 / 网络技术？ |
+    | `candidate_domains` | 哪些网络机制领域值得优先调查？ |
+    | `context_need_proposals` | 还缺哪类对象、关系与意图上下文？ |
+
+    **本对象不能做的事**
+
+    - 不能改 $\pi$：没有任何授权字段，多传一个未声明字段会因 `extra="forbid"` 失败；
+    - 不能声明上下文需求已解决：这里没有 `status` / `evidence_refs`；
+    - 不能改变 `ScopeReadiness`：就绪状态由 Host 依据对象、能力与预算判定。
 
     **不变量**
 
@@ -131,18 +336,23 @@ class ScopePrior(StrictModel):
     \mathrm{fault\_search\_targets}\subseteq\mathrm{observation\_targets},
     \]
 
-    不允许“建议把从未建议观察的设备认定为故障根因”。
+    不允许“建议把从未建议观察的设备认定为故障根因”；同一份提议里
+    候选域不重复、上下文需求不重复，且两者都允许为空。
 
     Attributes:
         observation_targets: 建议纳入调查足迹的设备名候选。
         fault_search_targets: 建议允许故障归因的设备名候选；必须在观察候选内。
-        protocol_domains: 建议优先关注的协议 / 功能域。
+        protocol_domains: 建议优先关注的协议 / 功能域；可为空。
+        candidate_domains: 建议优先调查的机制领域 $\Phi$；可为空。
+        context_need_proposals: 建议补充的上下文需求 $N$；可为空。
         rationale: Agent 为什么给出这个范围；用于审计，不参与判定。
     """
 
     observation_targets: tuple[str, ...] = ()
     fault_search_targets: tuple[str, ...] = ()
     protocol_domains: tuple[str, ...] = ()
+    candidate_domains: tuple[CandidateDomainProposal, ...] = ()
+    context_need_proposals: tuple[ContextNeedProposal, ...] = ()
     rationale: str = ""
 
     @model_validator(mode="after")
@@ -160,6 +370,19 @@ class ScopePrior(StrictModel):
             raise ValueError("scope prior values must not be blank")
         return self
 
+    @model_validator(mode="after")
+    def unique_candidate_domains(self) -> Self:
+        r"""同一份提议里不允许重复的候选机制领域。
+
+        重复不是“更强的建议”：它会让下游对同一机制生成两份调查方向，
+        却无法说明两者差别。上下文需求允许重复，由 Host 按 (kind, question)
+        去重并记录，而不是让整份提议构造失败。
+        """
+        domains = [proposal.domain for proposal in self.candidate_domains]
+        if len(set(domains)) != len(domains):
+            raise ValueError("candidate_domains must not repeat a domain")
+        return self
+
 
 class InvestigationScope(StrictModel):
     r"""带版本、有边界的调查范围 $\rho_t$，由 Host 持有并签发。
@@ -171,6 +394,8 @@ class InvestigationScope(StrictModel):
     D_{\mathrm{obs}},
     D_{\mathrm{fault}},
     \Pi,
+    \Phi,
+    N,
     F,
     T,
     r,
@@ -183,7 +408,9 @@ class InvestigationScope(StrictModel):
     - $D_{\mathrm{obs}}$ 是当前调查足迹（`observation_targets`），可以为空；
     - $D_{\mathrm{fault}}\subseteq D_{\mathrm{obs}}$ 是允许作为故障归因的设备
       （`fault_search_targets`），已扣除 `excluded_fault_targets`；
-    - $\Pi$ 是相关协议 / 功能域（`protocol_domains`）；
+    - $\Pi$ 是相关协议 / 功能域（`protocol_domains`），可以为空；
+    - $\Phi$ 是候选机制领域（`candidate_domains`），可以为空；
+    - $N$ 是上下文需求提议（`context_needs`），可以为空；
     - $F$ 是有关联但尚未纳入调查的对象（`frontier_targets`）；
     - $T$ 是精确目标集合（`targets`），可以为空；
     - $r$ 是范围修订号；
@@ -207,6 +434,9 @@ class InvestigationScope(StrictModel):
        $\forall t\in T:\ t.\mathrm{device}\in D_{\mathrm{obs}}$。
     5. **精确目标唯一**：$T$ 中不存在完全相同的两个目标。
     6. **版本单调**：同一 Case 的新范围 $r'=r+1$，旧版本不被原地修改。
+    7. **候选域与上下文需求是提议，不是事实**：$\Phi$ 与 $N$ 只说明“值得查哪里、
+       还缺什么上下文”，它们既不是 $\mathcal H_t$，也不是 $\mathcal E_t$；
+       范围内也没有它们的生命周期状态（P2 交给 Case Context）。
 
     **判定 $\operatorname{Admits}(\rho,t)$**
 
@@ -239,6 +469,8 @@ class InvestigationScope(StrictModel):
     - `fault_search_targets` 不是“疑似故障设备”：它只表示“允许把故障归因到这里”。
     - `protocol_domains` 不是能力声明：它不证明存在对应 Checker 或 Capability。
     - 空 `protocol_domains` 不是缺口：协议未知是合法的认知状态，它不阻止范围 `READY`。
+    - `candidate_domains` 不是疑似故障：它只说明“这类机制值得看”，不是假设。
+    - `context_needs` 不是待验证断言：它描述“还缺什么上下文”，不是 Claim。
     - `targets` 不是诊断结论：精确目标只说明“这一处值得看”，不说明它有问题。
 
     Attributes:
@@ -250,6 +482,9 @@ class InvestigationScope(StrictModel):
         observation_targets: 调查足迹 $D_{\mathrm{obs}}$；为空表示尚未定位到对象。
         fault_search_targets: 允许故障归因的设备 $D_{\mathrm{fault}}$。
         protocol_domains: 相关协议 / 功能域 $\Pi$；可以为空。
+        candidate_domains: 经 Host 校验的候选机制领域 $\Phi$；可以为空。
+        context_needs: 经 Host 校验的上下文需求提议 $N$；可以为空，且**没有**
+            生命周期状态（P1 只到这里，P2 由 Case Context 接管）。
         frontier_targets: 有关联但尚未纳入调查的对象 $F$。
         rationale: 为什么是这个范围；用于审计初始化与扩域理由。
         readiness: 就绪状态 $\sigma_{\rho}$；默认 `READY`。空足迹必须显式声明
@@ -267,6 +502,8 @@ class InvestigationScope(StrictModel):
     observation_targets: frozenset[str] = frozenset()
     fault_search_targets: frozenset[str] = frozenset()
     protocol_domains: frozenset[str] = frozenset()
+    candidate_domains: tuple[CandidateDomainProposal, ...] = ()
+    context_needs: tuple[ContextNeedProposal, ...] = ()
     frontier_targets: frozenset[str] = frozenset()
     rationale: str = ""
     readiness: ScopeReadiness = ScopeReadiness.READY

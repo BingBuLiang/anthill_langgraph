@@ -363,9 +363,15 @@ _FAKE_AGENT_MODULE = '''\
 """Test double for a natural-language Scoping Agent."""
 
 from anthill.case.interpretation import UserTaskConstraints
-from anthill.diagnosis.scoping import ScopingAgentProposal
 from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.scopes import ScopePrior
+from anthill.contracts.scopes import (
+    CandidateDomain,
+    CandidateDomainProposal,
+    ContextNeedKind,
+    ContextNeedProposal,
+    ScopePrior,
+)
+from anthill.diagnosis.scoping import ScopingAgentProposal
 
 
 class FixedAgent:
@@ -380,6 +386,22 @@ class FixedAgent:
                 observation_targets=("CE", "ISP"),
                 fault_search_targets=("CE",),
                 protocol_domains=("bgp",),
+                candidate_domains=(
+                    CandidateDomainProposal(
+                        domain=CandidateDomain.CONNECTIVITY,
+                        rationale="the operator only reports that traffic never arrives",
+                        related_symptom_indices=(0,),
+                    ),
+                ),
+                context_need_proposals=(
+                    ContextNeedProposal(
+                        kind=ContextNeedKind.PROTOCOL_CONTEXT,
+                        question="Which forwarding or routing context is relevant here?",
+                        purpose="decide which network behaviour to investigate",
+                        related_object_hints=("CE",),
+                        related_symptom_indices=(0,),
+                    ),
+                ),
                 rationale="agent reading of the operator wording",
             ),
             confidence_notes=("gaps=" + ",".join(gap.value for gap in request.gaps),),
@@ -453,3 +475,8 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "observation: CE" in answer
     # prior 里的 ISP 没有读取授权，只能进入 frontier，不能凭空扩权。
     assert "frontier: ISP" in answer
+    # Agent 的候选域与上下文需求只作为“待调查方向 / 开放问题”出现，不是结论。
+    assert "candidate-domains (unverified investigation directions):" in answer
+    assert "CONNECTIVITY (symptoms: 0)" in answer
+    assert "context-needs (open questions, not yet resolved):" in answer
+    assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer

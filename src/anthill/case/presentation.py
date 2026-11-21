@@ -55,7 +55,9 @@ def render_task_initialization(
         "symptoms:",
     ]
     for symptom in task.goal.symptoms:
-        lines.append(f"- {symptom.symptom_id}: {symptom.description}")
+        lines.append(
+            f"- {symptom.symptom_id} [{symptom.symptom_type.value}]: {symptom.description}"
+        )
         if symptom.object_hints:
             lines.append("  hints: " + ", ".join(symptom.object_hints))
 
@@ -97,6 +99,8 @@ def render_task_initialization(
             f"  rationale: {scope.rationale}",
         ]
     )
+    lines.extend(_candidate_domain_lines(scope))
+    lines.extend(_context_need_lines(scope))
 
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
@@ -168,6 +172,33 @@ def render_verification_report(
         )
     lines.append(_REPORT_NOTE)
     return "\n".join(lines)
+
+
+def _candidate_domain_lines(scope: InvestigationScope) -> list[str]:
+    r"""渲染候选机制领域 $\Phi$：带理由与关联症状，明确标注“未验证”。"""
+    if not scope.candidate_domains:
+        return ["  candidate-domains: (none)"]
+    lines = ["  candidate-domains (unverified investigation directions):"]
+    for proposal in scope.candidate_domains:
+        symptoms = ",".join(str(index) for index in proposal.related_symptom_indices)
+        lines.append(
+            f"  - {proposal.domain.value} (symptoms: {symptoms}): {proposal.rationale}"
+        )
+    return lines
+
+
+def _context_need_lines(scope: InvestigationScope) -> list[str]:
+    r"""渲染上下文需求提议 $N$；没有生命周期状态，因此只列“还缺什么”。"""
+    if not scope.context_needs:
+        return ["  context-needs: (none)"]
+    lines = ["  context-needs (open questions, not yet resolved):"]
+    for need in scope.context_needs:
+        symptoms = ",".join(str(index) for index in need.related_symptom_indices)
+        lines.append(f"  - {need.kind.value} (symptoms: {symptoms}): {need.question}")
+        lines.append(f"    purpose: {need.purpose}")
+        if need.related_object_hints:
+            lines.append("    objects: " + ", ".join(need.related_object_hints))
+    return lines
 
 
 def _output_spec_line(spec: OutputSpec | None) -> str:
