@@ -52,6 +52,14 @@ _OTHER_NEED = ContextNeedProposal(
 )
 
 
+def _need_id(context, question: str) -> str:
+    """按问句定位需求身份；快照有两条来源后，下标不再对应“第几条提议”。"""
+    for need in context.needs:
+        if need.question == question:
+            return need.need_id
+    raise AssertionError(f"no context need for question: {question}")
+
+
 def _task_and_scope() -> tuple[TaskContract, InvestigationScope]:
     payload = json.loads((_EXAMPLES / "vrrp_dual_master.json").read_text(encoding="utf-8"))
     interpretation = draft_interpretation(payload["task"]["question"]).require_goal()
@@ -114,13 +122,15 @@ def test_answer_scope_and_view_revisions_move_independently() -> None:
             current_scope_ref=scope.scope_id,
             base_revision=scope.revision,
             candidate_domains=(
+                # FIRST_HOP_REDUNDANCY 已在 T07 的内置 Φ₀ 里；用一个还没被播种的
+                # 领域，才能观察“增补方向”对范围版本的影响。
                 CandidateDomainProposal(
-                    domain=CandidateDomain.FIRST_HOP_REDUNDANCY,
-                    rationale="the report is about VRRP roles",
+                    domain=CandidateDomain.ROUTE_PROPAGATION,
+                    rationale="the reported role conflict changes which path is preferred",
                     related_symptom_indices=(0,),
                 ),
             ),
-            rationale="the report is about VRRP roles",
+            rationale="the reported role conflict changes which path is preferred",
         ),
         task=task,
     )
@@ -140,21 +150,25 @@ def test_answer_scope_and_view_revisions_move_independently() -> None:
 def test_context_gaps_include_blocked_needs_and_exclude_resolved_ones() -> None:
     _, scope = _task_and_scope()
     context = initial_case_context(case_id=scope.case_id, scope=scope)
-    first, second = (need.need_id for need in context.needs)
+    # 快照里既有内置播种也有 Agent 提议：按问句取两条具体需求，不依赖下标。
+    first = _need_id(context, _NEED.question)
+    second = _need_id(context, _OTHER_NEED.question)
 
     resolved = resolve_context_need(context, first, resolution_refs=("evidence:1",))
     blocked = block_context_need(resolved, second, reason="no discovery path yet")
     gaps = open_context_gaps(blocked)
 
-    assert [need.need_id for need in gaps] == [second]
-    assert gaps[0].status is ContextNeedStatus.BLOCKED
+    assert second in [need.need_id for need in gaps]
+    assert all(need.need_id != first for need in gaps)
+    assert blocked.need(second).status is ContextNeedStatus.BLOCKED
     assert all(need.status is not ContextNeedStatus.RESOLVED for need in gaps)
 
 
 def test_render_shows_three_revisions_and_the_current_gap_count() -> None:
     task, scope = _task_and_scope()
     context = initial_case_context(case_id=scope.case_id, scope=scope)
-    first, second = (need.need_id for need in context.needs)
+    first = _need_id(context, _NEED.question)
+    second = _need_id(context, _OTHER_NEED.question)
     resolved = resolve_context_need(context, first, resolution_refs=("evidence:1",))
     blocked = block_context_need(resolved, second, reason="no discovery path yet")
     derivation = relations_from_reported_context(
@@ -170,4 +184,4 @@ def test_render_shows_three_revisions_and_the_current_gap_count() -> None:
 
     assert f"revisions: scope=rev {scope.revision} | network-view=rev {view.revision}" in answer
     assert f"case-context=rev {blocked.revision}" in answer
-    assert "context-gaps: 1 open (blocked: 1)" in answer
+    assert f"context-gaps: {len(open_context_gaps(blocked))} open (blocked: 1)" in answer

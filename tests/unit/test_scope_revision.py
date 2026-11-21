@@ -45,6 +45,12 @@ _POLICY = CandidateDomainProposal(
     rationale="the backup router may filter the advertisements it relays",
     related_symptom_indices=(0,),
 )
+#: VRRP 症状的内置播种方向（T07）。测试用它表达“Φ₀ 的基线”，避免把播种内容
+#: 硬编码成一组字面量后，规则一改就全红。
+_SEEDED_DOMAINS = (
+    CandidateDomain.FIRST_HOP_REDUNDANCY,
+    CandidateDomain.L2_CONNECTIVITY,
+)
 _OUT_OF_RANGE = CandidateDomainProposal(
     domain=CandidateDomain.FORWARDING,
     rationale="forwarding is always worth a look",
@@ -113,7 +119,8 @@ def test_adding_a_candidate_domain_bumps_the_scope_revision_once() -> None:
     revised = revise_scope(scope, _request(scope, domains=(_PROPAGATION,)), task=task)
 
     assert revised.revision == scope.revision + 1
-    assert revised.candidate_domains == (_PROPAGATION,)
+    # T07 之后 Φ₀ 已经带内置播种的方向，修订只是在它之上增补。
+    assert revised.candidate_domains == (*scope.candidate_domains, _PROPAGATION)
     # 只改方向：足迹、故障归因范围与需求快照都不动。
     assert revised.observation_targets == scope.observation_targets
     assert revised.fault_search_targets == scope.fault_search_targets
@@ -130,7 +137,8 @@ def test_repeating_the_same_candidate_domain_is_not_a_revision() -> None:
     # 内容相同：返回原范围，不制造一个只有 rationale 不同的新版本。
     assert repeat is first
     assert repeat.revision == first.revision
-    assert repeat.candidate_domains == (_PROPAGATION,)
+    assert repeat.candidate_domains == first.candidate_domains
+    assert _PROPAGATION in repeat.candidate_domains
     # 拒绝理由没有被写回旧版本——历史是只读的。
     assert "already in scope" not in repeat.rationale
 
@@ -163,7 +171,7 @@ def test_out_of_range_symptom_drops_only_that_proposal() -> None:
     )
 
     assert revised.revision == scope.revision + 1
-    assert revised.candidate_domains == (_PROPAGATION,)
+    assert revised.candidate_domains == (*scope.candidate_domains, _PROPAGATION)
     # 被拒绝的提议留痕，供审计；它没有进入 Φ。
     assert "FORWARDING dropped" in revised.rationale
     assert "out of range" in revised.rationale
@@ -220,7 +228,7 @@ def test_targets_and_domains_can_be_revised_together() -> None:
 
     assert revised.revision == scope.revision + 1
     assert revised.observation_targets == frozenset({"CORE_SW_01", "CORE_SW_02"})
-    assert revised.candidate_domains == (_POLICY,)
+    assert revised.candidate_domains == (*scope.candidate_domains, _POLICY)
     assert revised.ready
     # CORE_SW_02 在 E 中：可以观察，但不能作为故障归因目标。
     assert "CORE_SW_02" not in revised.fault_search_targets
@@ -248,4 +256,8 @@ def test_a_new_network_relation_does_not_touch_scope_or_candidate_domains() -> N
     assert len(derivation.relations) == 1
     assert view.revision == 1
     assert scope.revision == 0
-    assert scope.candidate_domains == ()
+    # Φ₀ 只有内置播种给的方向；这条拓扑提示没有增补任何领域。
+    assert {proposal.domain for proposal in scope.candidate_domains} == set(_SEEDED_DOMAINS)
+    assert CandidateDomain.ROUTE_PROPAGATION not in scope.candidate_domains and (
+        CandidateDomain.ROUTE_PROPAGATION not in _SEEDED_DOMAINS
+    )

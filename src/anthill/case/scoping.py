@@ -24,7 +24,9 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
   提议快照；它们只说明“值得查哪里、还缺什么上下文”，没有身份与生命周期状态
   （需求状态由 `anthill.case.context` 的 `CaseContext` 持有）。$\Phi_t$ 会随
   范围修订增补，`context_need_seeds` 只在初始化时播种——需求的后续状态变化
-  不产生新的范围版本；
+  不产生新的范围版本。**提议有两条来源**：按症状标签内置播种的最小集合
+  （`anthill.case.scoping_seed`，不需要 Agent）与可选的 Scoping Agent 提议；
+  两者合并后走同一套核定，来源标记写进 `rationale`；
 - `rationale`：为什么是这个范围。
 
 **Agent 的提议先核定再使用**
@@ -75,6 +77,14 @@ from anthill.case.interpretation import (
 )
 from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.case.scoping_prior import review_candidate_domains, review_scope_prior
+from anthill.case.scoping_seed import (
+    AGENT_PROVENANCE,
+    SEED_PROVENANCE,
+    describe_agent,
+    describe_seed,
+    merge_scope_priors,
+    seed_initial_scoping,
+)
 from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.scopes import (
@@ -98,6 +108,9 @@ def initialize_scope(
 
     步骤：
 
+    0. 先按症状标签内置播种最小 $\Phi_0/N_0$ 提议（`scoping_seed`）：不注入
+       Scoping Agent 时，这是候选域与上下文需求的唯一来源；Agent 提议随后与之
+       合并，内置项在前，重复项保留内置版本；
     1. 从 $g,\eta$ 提取种子 $S_0$；
     2. 把种子（以及 Scoping Agent 的候选设备）绑定到已知拓扑中的设备；
     3. 与 $R\setminus D_{\mathrm{read}}$ 求交，得到观察足迹；
@@ -106,7 +119,8 @@ def initialize_scope(
 
     协议域为空**不影响**就绪状态：只要足迹里有可读设备，范围就是 `READY`。
     “知道查哪台设备、不知道涉及哪个协议”是合法的中间状态，由 General Diagnosis
-    在配置与邻接信息上继续识别协议。
+    在配置与邻接信息上继续识别协议。内置播种同样**不**产生协议域：症状标签只
+    说明机制方向，不能证明网络上运行了哪个协议。
 
     若症状提到的设备都不在可读集合内，**不**退化为全部可读设备：返回足迹为空、
     状态为 `DISCOVERY_REQUIRED` 的范围，并在 `readiness_detail` 里写明缺什么。
@@ -129,9 +143,13 @@ def initialize_scope(
     topology = frozenset(
         normalize_device_name(device) for device in known_topology if device.strip()
     )
+    # 内置播种先跑：它是“规则能可靠识别”的最小 Φ₀/N₀，不依赖任何 Agent。
+    # 合并时内置项在前，Agent 只能增补；两者随后走同一套核定。
+    seeded = seed_initial_scoping(task)
+    merged = merge_scope_priors(seeded, prior)
     # 提议先经过 Host 核定：越界的症状下标、没有理由的协议域、重复的需求都在这里挡掉。
     # 核定结果仍是提议，不是范围，也不是授权。
-    review = review_scope_prior(prior, goal=task.goal) if prior is not None else None
+    review = review_scope_prior(merged, goal=task.goal) if merged is not None else None
     reviewed = review.accepted if review is not None else None
 
     # 种子由任务解释阶段一次性写入契约；只有手工构造的契约才需要现算。
@@ -195,6 +213,20 @@ def initialize_scope(
         rationale += f"; scoping agent prior: {reviewed.rationale or 'no rationale given'}"
     if review is not None:
         rationale += "".join(f"; {note}" for note in review.notes)
+    # 来源分界：没有独立枚举与状态模型，只把两条来源的数量写进范围理由，便于审计
+    # “这条需求是系统播种的，还是 Agent 提议的”。
+    if seeded is not None:
+        rationale += f"; {SEED_PROVENANCE}: {describe_seed(seeded)}"
+    if prior is not None and any(
+        (
+            prior.observation_targets,
+            prior.fault_search_targets,
+            prior.protocol_domains,
+            prior.candidate_domains,
+            prior.context_need_proposals,
+        )
+    ):
+        rationale += f"; {AGENT_PROVENANCE}: {describe_agent(prior)}"
 
     candidate_domains = reviewed.candidate_domains if reviewed is not None else ()
     context_need_seeds = reviewed.context_need_proposals if reviewed is not None else ()

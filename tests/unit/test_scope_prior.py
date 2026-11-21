@@ -248,8 +248,11 @@ def test_initial_scope_records_proposals_as_unverified_directions() -> None:
     )
 
     # 提议原样保存为调查方向，不是假设，也没有被标成已验证。
+    # 候选域：Agent 提议的领域与内置播种（T07）重合，保留 Agent 的理由与顺序。
     assert scope.candidate_domains == prior.candidate_domains
-    assert scope.context_need_seeds == prior.context_need_proposals
+    # 需求快照是两条来源的并集：内置播种的问句与 Agent 的问句不同，两条都在。
+    assert set(prior.context_need_proposals) <= set(scope.context_need_seeds)
+    assert len(scope.context_need_seeds) > len(prior.context_need_proposals)
     assert "vrrp" in scope.protocol_domains
     assert scope.readiness.value == "READY"
     # 状态空间里没有“已验证”这种取值：候选域不构成诊断结论。

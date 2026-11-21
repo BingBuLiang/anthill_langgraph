@@ -93,6 +93,18 @@ def seeded_context(
     return task, scope, initial_case_context(case_id="case:vrrp", scope=scope)
 
 
+def need_id_for(context: CaseContext, question: str) -> str:
+    """按问句定位需求身份。
+
+    T07 之后范围里的提议快照有两条来源（内置播种 + Agent 提议），下标不再等于
+    “第几条 Agent 提议”，因此测试改按问句定位，而不是硬编码序号。
+    """
+    for need in context.needs:
+        if need.question == question:
+            return need.need_id
+    raise AssertionError(f"no context need for question: {question}")
+
+
 # ------------------------------------------------------------------ contracts
 
 
@@ -169,14 +181,17 @@ def test_case_context_rejects_foreign_or_duplicate_ids() -> None:
 def test_scope_seeds_become_pending_records_with_source_refs() -> None:
     _, scope, context = seeded_context()
 
-    assert len(context.needs) == 1
-    need = context.needs[0]
-    assert need.need_id == "need:case:vrrp:1"
+    # 快照里的每条提议（内置播种与 Agent 提议）都获得自己的身份。
+    assert len(context.needs) == len(scope.context_need_seeds)
+    index = scope.context_need_seeds.index(_NEED)
+    need = context.need(need_id_for(context, _NEED.question))
+    assert need is not None
+    assert need.need_id.startswith("need:case:vrrp:")
     assert need.status is ContextNeedStatus.PENDING
     assert need.origin is ContextNeedOrigin.INITIAL_SCOPE
-    assert need.source_refs == (f"{scope.scope_id}#context-need[0]",)
+    assert need.source_refs == (f"{scope.scope_id}#context-need[{index}]",)
     # 需求复制了提议的语义，但不复制“提议身份”：它现在有自己的身份与版本。
-    assert need.question == scope.context_need_seeds[0].question
+    assert need.question == _NEED.question
     assert need.revision == 0
 
 
@@ -202,7 +217,7 @@ def test_adding_the_same_question_does_not_create_a_second_record() -> None:
     addition = add_context_needs(context, (_NEED,))
 
     assert addition.added == ()
-    assert addition.skipped == ("need:case:vrrp:1",)
+    assert addition.skipped == (need_id_for(context, _NEED.question),)
     assert addition.context is context
 
 
@@ -320,7 +335,7 @@ def test_unknown_need_and_missing_source_are_rejected() -> None:
     # 同一份快照重复播种只会去重，不会复制出一条并行记录。
     again = seed_context_needs(context, scope)
     assert again.added == ()
-    assert again.skipped == ("need:case:vrrp:1",)
+    assert again.skipped == tuple(need.need_id for need in context.needs)
 
 
 # ------------------------------------------------------- architecture guards
@@ -338,13 +353,15 @@ def test_resolving_context_need_does_not_change_scope_revision() -> None:
     # 需求版本前进，范围版本不动：三个返回值里根本没有新的 InvestigationScope。
     assert resolved.revision == context.revision + 1
     assert scope.revision == 0
-    assert scope.context_need_seeds == (_NEED,)
+    # Agent 提议原样留在快照里；内置播种的提议同样不可被回答动作改写。
+    assert _NEED in scope.context_need_seeds
 
 
 def test_scope_revision_does_not_reset_context_need_history() -> None:
     r"""调查范围变更不能删除已解决的 Need，也不能把它重置为 PENDING。"""
     task, scope, context = seeded_context((_NEED, _OTHER_NEED))
-    first, second = (need.need_id for need in context.needs)
+    first = need_id_for(context, _NEED.question)
+    second = need_id_for(context, _OTHER_NEED.question)
     resolved = resolve_context_need(context, first, resolution_refs=("observation:1",))
     blocked = block_context_need(resolved, second, reason="no discovery path yet")
 
@@ -357,13 +374,15 @@ def test_scope_revision_does_not_reset_context_need_history() -> None:
             current_scope_ref=scope.scope_id,
             base_revision=scope.revision,
             candidate_domains=(
+                # 不能再用 FIRST_HOP_REDUNDANCY：T07 的内置播种已经把它放进 Φ₀，
+                # 重复提议不构成修订（见 test_repeating_the_same_candidate_domain_...）。
                 CandidateDomainProposal(
-                    domain=CandidateDomain.FIRST_HOP_REDUNDANCY,
-                    rationale="the second core switch holds the peer VRRP instance",
+                    domain=CandidateDomain.ROUTE_PROPAGATION,
+                    rationale="the second core switch may lose the redundant prefix",
                     related_symptom_indices=(0,),
                 ),
             ),
-            rationale="the second core switch holds the peer VRRP instance",
+            rationale="the second core switch may lose the redundant prefix",
         ),
         task=task,
     )
@@ -402,13 +421,17 @@ def test_context_need_has_single_authoritative_record() -> None:
 
 def test_presentation_shows_need_identity_and_status() -> None:
     task, scope, context = seeded_context((_NEED, _OTHER_NEED))
-    first, second = (need.need_id for need in context.needs)
+    first = need_id_for(context, _NEED.question)
+    second = need_id_for(context, _OTHER_NEED.question)
     context = resolve_context_need(context, first, resolution_refs=("observation:1",))
     context = block_context_need(context, second, reason="no authorized discovery path")
 
     rendered = render_task_initialization(task=task, scope=scope, case_context=context)
 
-    assert f"context-needs (case context rev {context.revision}, 1 open):" in rendered
+    assert (
+        f"context-needs (case context rev {context.revision}, "
+        f"{len(context.open_needs)} open):" in rendered
+    )
     assert f"- {first} [RESOLVED] OBJECT_IDENTITY" in rendered
     assert "resolved-by: observation:1" in rendered
     assert f"- {second} [BLOCKED] LOGICAL_RELATION" in rendered

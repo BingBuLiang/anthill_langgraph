@@ -275,7 +275,10 @@ def test_empty_scope_is_reported_instead_of_reading_every_device(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == CaseStatus.CREATED.value
     answer = result["rendered_answer"]
-    assert "readiness: DISCOVERY_REQUIRED" in answer
+    assert "readiness: BLOCKED" in answer
+    # 空范围在发现穷尽后从 DISCOVERY_REQUIRED 变成 BLOCKED：这是“没有可执行路径”的
+    # 明确结论（T08），而不是退化去读全部可读设备。
+    assert "readiness-detail: no usable evidence, authorized frontier target" in answer
     assert "observation: (none)" in answer
     # 绑定不上对象时一个设备也不读：不能把“不知道”当成“全都能读”。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
@@ -555,10 +558,15 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
 
     pack = result["context_pack"]
-    (blocked,) = pack["context_needs"]["blocked"]
-    (gap,) = pack["discovery_feedback"]["remaining_gaps"]
-    assert gap["need_id"] == blocked["need_id"]
-    assert gap["code"] == "UNSUPPORTED_SEMANTICS"
+    # 快照里有两条来源的需求（内置播种的 PROTOCOL_CONTEXT 与 Agent 的提议），
+    # 因此按类型定位，而不是假设只有一条。
+    (blocked,) = [
+        need for need in pack["context_needs"]["blocked"] if need["kind"] == "PROTOCOL_CONTEXT"
+    ]
+    gaps = {
+        gap["need_id"]: gap for gap in pack["discovery_feedback"]["remaining_gaps"]
+    }
+    assert gaps[blocked["need_id"]]["code"] == "UNSUPPORTED_SEMANTICS"
     assert pack["discovery_feedback"]["reads"] == 0
 
 
@@ -602,6 +610,13 @@ class PeerNeedAgent:
 def build():
     return PeerNeedAgent()
 '''
+
+
+def _need_of_kind(needs, kind: str):
+    """按类型取需求摘要；快照有两条来源后，条数不再恒为 1。"""
+    matched = [need for need in needs if need["kind"] == kind]
+    assert len(matched) == 1, f"expected exactly one {kind} need, got {len(matched)}"
+    return matched[0]
 
 
 def _peer_summary(total_peers: int = 1) -> str:
@@ -665,7 +680,6 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert "evidence: INCOMPLETE ev:" in answer
         assert "assessment: PARTIAL (INCOMPLETE_COVERAGE)" in answer
         assert "[ACTIVE]" in answer
-        assert "resolved-by:" not in answer
     pack = result["context_pack"]
     feedback = pack["discovery_feedback"]
     assert pack["budget_stage"] == "DISCOVERY"
@@ -682,23 +696,29 @@ def test_open_need_triggers_one_authorized_discovery_read(
     assert feedback["new_evidence_refs"] == [evidence["evidence_id"]]
     assert feedback["scope_changed"] is False
     if total_peers == 1:
-        (resolved,) = pack["context_needs"]["resolved"]
-        assert feedback["resolved_need_ids"] == [resolved["need_id"]]
-        assert resolved["resolution_refs"] == [evidence["evidence_id"]]
+        # 快照里有两条来源：内置播种的 OBJECT_IDENTITY（设备目录即可回答）
+        # 与 Agent 的 LOGICAL_RELATION（必须靠这次读取）。这里只钉后者。
+        logical = _need_of_kind(pack["context_needs"]["resolved"], "LOGICAL_RELATION")
+        assert logical["resolution_refs"] == [evidence["evidence_id"]]
+        assert logical["need_id"] in feedback["resolved_need_ids"]
         assert feedback["remaining_gaps"] == []
     else:
-        (open_need,) = pack["context_needs"]["open"]
+        open_need = _need_of_kind(pack["context_needs"]["open"], "LOGICAL_RELATION")
         (gap,) = feedback["remaining_gaps"]
         assert gap["need_id"] == open_need["need_id"]
         assert gap["code"] == "INCOMPLETE_COVERAGE"
         assert gap["source_ref"] == evidence["observation_id"]
-        assert feedback["resolved_need_ids"] == []
+        # 只有靠这次读取才能回答的那条需求仍未解决；另一条不参与本断言。
+        assert open_need["need_id"] not in feedback["resolved_need_ids"]
 
     case_id = result["case_id"]
     with SQLiteDomainStore(state_db).transaction(write=False) as tx:
         assert tx.get(case_id).status is CaseStatus.CREATED
         assert tx.scope(case_id).revision == pack["investigation_scope"]["revision"]
-        (need,) = tx.context(case_id).needs
+        stored = {
+            need.kind.value: need for need in tx.context(case_id).needs
+        }
+        need = stored["LOGICAL_RELATION"]
         assert need.status.value == ("RESOLVED" if total_peers == 1 else "ACTIVE")
         (record,) = tx.evidence(case_id)
         (observation,) = tx.observations(case_id)
@@ -719,7 +739,7 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert event.request_id == observation.request_id
         assert event.round_number == round_record.round_number
         assert event.progress.new_evidence_refs == (record.evidence_id,)
-        assert event.progress.changed_need_ids == (need.need_id,)
+        assert need.need_id in event.progress.changed_need_ids
 
     resume = ["resume", "--case-id", case_id, "--state-db", str(state_db)]
     assert main(resume) == 0
@@ -753,11 +773,20 @@ def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, mon
     fake_docker.configure(scenario_data)
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
-    # 无 Agent 的确定性解释不产生需求种子；即使 exec 有合法回显也不会被调用。
-    code = main(diagnose_args(tmp_path, dotenv))
+    # T07 之后 REACHABILITY_FAILURE 会被内置播种；这里换成一个**还没有内置规则**的
+    # 症状类型（NEIGHBORSHIP_FAILURE，见 case/scoping_seed.py 的说明），
+    # 才能继续验证“没有未决需求 ⇒ 不读设备”这条不变量。
+    code = main(
+        diagnose_args(
+            tmp_path,
+            dotenv,
+            question="The BGP session on CE towards ISP keeps flapping.",
+        )
+    )
 
     assert code == 0, capsys.readouterr().err
     answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    assert "context-need-seeds" not in answer
     assert "context-discovery" not in answer
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
@@ -1022,7 +1051,9 @@ def test_discovery_recovers_after_sigkill(
     if status == "COMMITTED":
         (observation_result,) = state["executions"]
         (event,) = state["events"]
-        (need,) = rebuilt["context_needs"]["resolved"]
+        # 只有因为“这次读取”才被回答的需求是 LOGICAL_RELATION；
+        # OBJECT_IDENTITY 由设备目录回答，与本次崩溃恢复无关。
+        need = _need_of_kind(rebuilt["context_needs"]["resolved"], "LOGICAL_RELATION")
         (relation,) = rebuilt["network_context"]["relevant_relations"]
         (evidence,) = rebuilt["evidence_summary"]
         assert state["attempts"][0]["attempt_id"] == event["request_id"]
@@ -1032,7 +1063,7 @@ def test_discovery_recovers_after_sigkill(
         ]
         assert relation["epoch_match"] == evidence["epoch_match"] == "MATCH"
         assert rebuilt["network_context"]["revision"] == 1
-        assert rebuilt["discovery_feedback"]["resolved_need_ids"] == [need["need_id"]]
+        assert need["need_id"] in rebuilt["discovery_feedback"]["resolved_need_ids"]
     else:
         assert state["evidence"] == state["executions"] == state["events"] == []
         assert rebuilt["context_needs"]["open"][0]["status"] == "PENDING"

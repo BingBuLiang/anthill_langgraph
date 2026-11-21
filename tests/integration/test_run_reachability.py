@@ -1,13 +1,16 @@
 r"""运行可达性：无 Agent、无 ``--plan`` 时 L1 发现通路到底走了多远。
 
-这不是一条“功能正确”的测试，而是一条**基线快照**测试。它把当前的真实表现
-钉下来，供后续任务修改预期：
+这是一条**运行可达性**测试：无 Agent、无 ``--plan`` 时，L1 到底走到哪一步。
 
-- **T00（本文件建立）**：无 Agent 时 Need 数为 0、DiscoveryPass 数为 0、
-  真实设备读取次数为 0。Case 只完成了解释 / 策略核定 / 初始范围初始化。
-- **T07 之后**：同一场景应当产生真实可执行的 Need，并至少走一次有界发现
-  （或给出明确的阻塞结论）。届时本文件的期望值需要按新语义改写，而不是
-  把新行为包回旧断言里。
+- **T00（本文件建立）**：Need 数为 0、DiscoveryPass 数为 0、真实设备读取为 0。
+  Case 只完成了解释 / 策略核定 / 初始范围初始化。
+- **T07（本文件按新语义改写）**：内置播种让同一场景产生一条带来源的
+  `PROTOCOL_CONTEXT` 需求，发现通路因此真的启动了一轮。这一轮**不读设备**，
+  并把需求如实阻塞为 `UNSUPPORTED_SEMANTICS`：不可达报告只说明“某处不通”，
+  没有任何已注册能力能凭它确定一个协议上下文。
+
+两个事实必须分开：**“发现通路启动了”不等于“发了设备读取”**。本文件末尾的
+``device_verbs == []`` 就是后者。
 
 “真实设备读取”指 ``inspect`` / ``exec`` 这类会触及设备状态的调用；
 ``info`` / ``ps`` 属于 Engine 核对与节点发现，不计入读取。
@@ -22,7 +25,9 @@ import pytest
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.context import ContextBlockReason, ContextNeedOrigin, ContextNeedStatus
 from anthill.contracts.enums import CaseStatus
+from anthill.contracts.scopes import CandidateDomain, ContextNeedKind
 from anthill.entrypoints.cli import main
 
 LAB = "ebgp-evidence-p0"
@@ -98,10 +103,10 @@ def device_verbs(calls: list[list[str]]) -> list[str]:
     return [verb for verb in verbs if verb not in DISCOVERY_VERBS]
 
 
-def test_without_agent_or_plan_the_case_stops_after_initialization(
+def test_without_agent_or_plan_a_seeded_need_starts_one_bounded_pass(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
-    """T00 基线：无 Agent、无 ``--plan`` 时，发现通路一次都没有启动。"""
+    """T07：无 Agent 也有 Φ₀/N₀，发现通路因此跑一轮，但仍不读设备。"""
     fake_docker.configure(scenario())
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     state_db = tmp_path / "state.sqlite3"
@@ -133,29 +138,39 @@ def test_without_agent_or_plan_the_case_stops_after_initialization(
         case: CaseRecord = tx.get(case_id)
         context = tx.context(case_id)
         # --- 以下三项即本测试要钉住的“可达性”指标 ---
-        # 1) Need：没有任何被跟踪的上下文需求，因为 Φ₀/N₀ 只在 Scoping Agent
-        #    给出 ScopePrior 时才被播种（见 case/scoping.py）。
-        assert context.needs == ()
-        # 2) DiscoveryPass：一次都没有提交过，说明发现通路未启动。
-        assert tx.discovery_rounds(case_id) == ()
+        # 1) Need：内置播种（T07）给了 Φ₀/N₀，不再依赖 Scoping Agent。
+        (need,) = context.needs
+        assert need.kind is ContextNeedKind.PROTOCOL_CONTEXT
+        assert need.origin is ContextNeedOrigin.INITIAL_SCOPE
+        assert need.source_refs == (f"{tx.scope(case_id).scope_id}#context-need[0]",)
+        # 2) DiscoveryPass：通路启动了一轮，并把这条需求明确阻塞，而不是静默跳过。
+        (round_record,) = tx.discovery_rounds(case_id)
+        assert round_record.round_number == 1
+        assert need.status is ContextNeedStatus.BLOCKED
+        assert need.block_code is ContextBlockReason.UNSUPPORTED_SEMANTICS
+        # 3) 没有任何设备读取尝试：阻塞发生在规划层，不是执行失败。
         assert tx.discovery_attempts(case_id) == ()
         assert case.status is CaseStatus.CREATED
         # 范围只做了初始化，足迹来自症状与已报告上下文。
         scope = tx.scope(case_id)
         assert scope.revision == 0
         assert scope.observation_targets == frozenset({"CE"})
+        assert {proposal.domain for proposal in scope.candidate_domains} == {
+            CandidateDomain.CONNECTIVITY,
+            CandidateDomain.FORWARDING,
+        }
 
     # 3) 真实 Gateway 调用：只有 Engine 核对与节点发现，没有设备读取。
     assert device_verbs(fake_docker.calls()) == []
 
 
-def test_context_need_seeds_are_empty_without_a_scope_prior(
+def test_builtin_seeding_supplies_phi_and_need_without_a_scope_prior(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
-    """Φ₀/N₀ 的来源目前唯一：Scoping Agent 的 ``ScopePrior``。
+    """Φ₀/N₀ 有两条来源；内置播种这条不需要 Agent。
 
-    本测试固定“无 Agent ⇒ 无候选域 / 无上下文需求提议”这一事实，
-    避免在 T07 之前误以为播种已经可达。
+    本测试固定“无 Agent ⇒ 仍然有候选域与上下文需求”这一新事实，并检查来源
+    标记写进了范围理由，避免以后又把“播种”和“Agent 提案”混成一件事。
     """
     fake_docker.configure(scenario())
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
@@ -180,8 +195,13 @@ def test_context_need_seeds_are_empty_without_a_scope_prior(
 
     assert code == 0, capsys.readouterr().err
     answer = json.loads(capsys.readouterr().out)["rendered_answer"]
-    # 已经完成“任务解释 → 策略核定 → 初始范围”，所以不是空范围；
-    # 但需求与候选域仍然是空的。
+    # 已经完成“任务解释 → 策略核定 → 初始范围”，所以不是空范围。
     assert "readiness: READY" in answer
     assert "observation: CE" in answer
+    # 范围理由里带着来源分界：内置播种负责一个最小方向集合，没有 Agent 参与。
+    assert "DETERMINISTIC_SEED: 2 candidate domain(s) and 1 context need(s)" in answer
+    assert "AGENT_PROPOSED" not in answer
+    # 需求已经获得身份与状态，因此角色从“范围里的提议快照”变成 Case Context 记录。
+    assert "context-needs (case context rev" in answer
+    assert "PROTOCOL_CONTEXT" in answer
     assert "context-need-seeds" not in answer
