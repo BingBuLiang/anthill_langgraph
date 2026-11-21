@@ -99,6 +99,32 @@ MIGRATIONS = (
         FOREIGN KEY (case_id, request_id) REFERENCES discovery_executions(case_id, request_id)
     );
     """,
+    """
+    CREATE TABLE discovery_actions (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        action_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, action_id)
+    );
+    CREATE TABLE discovery_attempts (
+        case_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        action_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN (
+            'RESERVED', 'RUNNING', 'COMMITTED', 'RELEASED', 'UNCERTAIN'
+        )),
+        lease_token TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, attempt_id),
+        FOREIGN KEY (case_id, action_id) REFERENCES discovery_actions(case_id, action_id)
+    );
+    CREATE UNIQUE INDEX discovery_one_in_flight ON discovery_attempts (case_id)
+        WHERE status IN ('RESERVED', 'RUNNING');
+    CREATE TABLE discovery_bindings (
+        case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
+        payload TEXT NOT NULL
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

@@ -13,12 +13,15 @@ r"""诊断入口（CLI -> Case Application -> Verification Agent）的端到端�
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.cli import main
 
 LAB = "ebgp-evidence-p0"
@@ -697,7 +700,7 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert view.revision == 1
         assert view.relations[0].source_refs == (record.evidence_id,)
         revision, budget = tx.budget(case_id, "DISCOVERY")
-        assert revision == 1
+        assert revision == 2
         assert budget.used == {BudgetResource.NETWORK_READ: 1}
         execution = tx.execution(case_id, observation.request_id)
         assert execution is not None and execution.observation == observation
@@ -741,3 +744,63 @@ def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, mon
     assert "context-discovery" not in answer
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
+
+
+def test_resume_releases_undelivered_attempt_then_continues_original_case(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    (tmp_path / "demo_discovery_agent.py").write_text(_DISCOVERY_AGENT_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    database = tmp_path / "state.sqlite3"
+
+    def lose_process_before_dispatch(self, attempt):
+        assert attempt.lease_expires_at <= datetime.now(UTC)
+        raise ContractViolation("interrupted after reserve")
+
+    # Use an expired clock for the initial worker, without touching SQLite rows by hand.
+    original_init = SQLiteDiscoveryPersistence.__init__
+
+    def init_with_past_clock(self, *args, **kwargs):
+        original_init(self, *args, **kwargs, now=lambda: datetime.now(UTC) - timedelta(minutes=5))
+
+    with monkeypatch.context() as crash:
+        crash.setattr(SQLiteDiscoveryPersistence, "__init__", init_with_past_clock)
+        crash.setattr(SQLiteDiscoveryPersistence, "_start_attempt", lose_process_before_dispatch)
+        code = main(
+            diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
+            + ["--scoping-agent", "demo_discovery_agent:build", "--state-db", str(database)]
+        )
+    assert code == 2
+    assert "interrupted after reserve" in capsys.readouterr().err
+    calls_before_resume = fake_docker.calls()
+    assert all("exec" not in call for call in calls_before_resume)
+
+    resume = ["resume", "--case-id", "case:entry-test", "--state-db", str(database)]
+    assert main(resume) == 0
+    offline = json.loads(capsys.readouterr().out)
+    (released,) = offline["attempts"]
+    assert released["status"] == "RELEASED"
+    assert not offline["budget"]["used"]
+    assert not offline["events"]
+    assert fake_docker.calls() == calls_before_resume
+
+    assert main(resume + ["--execute", "--dotenv", str(dotenv)]) == 0
+    continued = json.loads(capsys.readouterr().out)
+    old, committed = continued["attempts"]
+    assert old["status"] == "RELEASED"
+    assert committed["status"] == "COMMITTED"
+    assert committed["action_id"] == released["action_id"]
+    assert committed["attempt_id"] != released["attempt_id"]
+    assert continued["budget"]["used"] == {"NETWORK_READ": 1}
+    assert continued["context"]["needs"][0]["status"] == "RESOLVED"
+    assert len(continued["events"]) == 1
+    calls_after_commit = fake_docker.calls()
+    assert len([call for call in calls_after_commit if "exec" in call]) == 1
+
+    assert main(resume + ["--execute", "--dotenv", str(dotenv)]) == 0
+    assert json.loads(capsys.readouterr().out) == continued
+    assert fake_docker.calls() == calls_after_commit

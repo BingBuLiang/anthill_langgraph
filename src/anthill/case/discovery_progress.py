@@ -60,6 +60,8 @@ class DiscoveryProgressEvent(StrictModel):
     request_id: str = Field(min_length=1)
     round_number: int = Field(ge=1)
     progress: DiscoveryProgress
+    scope_revision: int | None = Field(default=None, ge=0)
+    attempt: DiscoveryAttempt | None = None
 
 
 def query_key(

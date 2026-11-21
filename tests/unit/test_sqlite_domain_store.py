@@ -117,17 +117,18 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_migrate_v1_preserves_previously_saved_case(
-    tmp_path: Path, store: SQLiteDomainStore
+@pytest.mark.parametrize("legacy_version", [1, 2])
+def test_migrate_preserves_previously_saved_case(
+    tmp_path: Path, store: SQLiteDomainStore, legacy_version: int
 ) -> None:
-    path = tmp_path / "v1.sqlite3"
+    path = tmp_path / "legacy.sqlite3"
     with store.transaction(write=False) as tx:
         saved_case = tx.get(CASE_ID)
         saved_context = tx.context(CASE_ID)
         saved_scope = tx.scope(CASE_ID)
     with sqlite3.connect(path) as db:
-        db.executescript(MIGRATIONS[0])
-        db.execute("PRAGMA user_version = 1")
+        db.executescript("".join(MIGRATIONS[:legacy_version]))
+        db.execute(f"PRAGMA user_version = {legacy_version}")
         db.execute("INSERT INTO cases VALUES (?, 0, ?)", (CASE_ID, saved_case.model_dump_json()))
         db.execute("INSERT INTO scopes VALUES (?, 0, ?)", (CASE_ID, saved_scope.model_dump_json()))
         db.execute("INSERT INTO case_contexts VALUES (?, ?)", (CASE_ID, saved_context.revision))
@@ -144,6 +145,8 @@ def test_migrate_v1_preserves_previously_saved_case(
         assert tx.scope(CASE_ID) == saved_scope
         assert tx.context(CASE_ID) == saved_context
         assert tx.discovery_events(CASE_ID) == ()
+        assert tx.discovery_attempts(CASE_ID) == ()
+        assert tx.discovery_binding(CASE_ID) is None
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 

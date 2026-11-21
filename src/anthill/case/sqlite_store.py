@@ -29,6 +29,12 @@ from anthill.case.discovery_progress import (
     DiscoveryProgress,
     DiscoveryProgressEvent,
 )
+from anthill.case.discovery_state import (
+    DiscoveryAction,
+    DiscoveryAttemptRecord,
+    DiscoveryAttemptStatus,
+    DiscoveryBinding,
+)
 from anthill.case.inventory import AttestedInventory
 from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
 from anthill.contracts.base import StrictModel
@@ -62,6 +68,7 @@ class DiscoveryRoundRecord(StrictModel):
     round_number: int = Field(ge=1)
     progress: DiscoveryProgress
     attempts: tuple[DiscoveryAttempt, ...] = ()
+    scope_revision: int | None = Field(default=None, ge=0)
 
 
 class SQLiteDomainStore:
@@ -447,6 +454,99 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "BUDGET", identity)
 
+    def create_discovery_binding(self, case_id: str, binding: DiscoveryBinding) -> None:
+        self._db.execute(
+            "INSERT INTO discovery_bindings VALUES (?, ?)", (case_id, binding.model_dump_json())
+        )
+
+    def discovery_binding(self, case_id: str) -> DiscoveryBinding | None:
+        row = self._db.execute(
+            "SELECT payload FROM discovery_bindings WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        return None if row is None else DiscoveryBinding.model_validate_json(row["payload"])
+
+    def register_action(self, action: DiscoveryAction) -> None:
+        self._db.execute(
+            "INSERT INTO discovery_actions VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            (action.case_id, action.action_id, action.model_dump_json()),
+        )
+        row = self._one(
+            "SELECT payload FROM discovery_actions WHERE case_id = ? AND action_id = ?",
+            action.case_id,
+            action.action_id,
+        )
+        if DiscoveryAction.model_validate_json(row["payload"]) != action:
+            raise ContractViolation(f"DISCOVERY_ACTION_CONFLICT: {action.action_id}")
+
+    def create_discovery_attempt(self, attempt: DiscoveryAttemptRecord) -> None:
+        self._db.execute(
+            "INSERT INTO discovery_attempts VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                attempt.case_id,
+                attempt.attempt_id,
+                attempt.action_id,
+                attempt.status,
+                attempt.lease_token,
+                attempt.model_dump_json(),
+            ),
+        )
+
+    def discovery_attempt(self, case_id: str, attempt_id: str) -> DiscoveryAttemptRecord | None:
+        row = self._db.execute(
+            "SELECT payload FROM discovery_attempts WHERE case_id = ? AND attempt_id = ?",
+            (case_id, attempt_id),
+        ).fetchone()
+        return None if row is None else DiscoveryAttemptRecord.model_validate_json(row["payload"])
+
+    def discovery_attempts(
+        self, case_id: str, *, in_flight: bool = False
+    ) -> tuple[DiscoveryAttemptRecord, ...]:
+        rows = self._db.execute(
+            """SELECT payload FROM discovery_attempts WHERE case_id = ? AND
+               (NOT ? OR status IN ('RESERVED', 'RUNNING')) ORDER BY rowid""",
+            (case_id, in_flight),
+        )
+        return tuple(DiscoveryAttemptRecord.model_validate_json(row["payload"]) for row in rows)
+
+    def transition_discovery_attempt(
+        self, attempt: DiscoveryAttemptRecord, status: DiscoveryAttemptStatus
+    ) -> None:
+        transitions = {
+            DiscoveryAttemptStatus.RESERVED: {
+                DiscoveryAttemptStatus.RUNNING,
+                DiscoveryAttemptStatus.RELEASED,
+            },
+            DiscoveryAttemptStatus.RUNNING: {
+                DiscoveryAttemptStatus.COMMITTED,
+                DiscoveryAttemptStatus.UNCERTAIN,
+            },
+        }
+        if status not in transitions.get(attempt.status, set()):
+            raise ContractViolation(f"ILLEGAL_DISCOVERY_ATTEMPT_TRANSITION: {attempt.attempt_id}")
+        updated = attempt.model_copy(update={"status": status})
+        result = self._db.execute(
+            """UPDATE discovery_attempts SET status = ?, payload = ?
+               WHERE case_id = ? AND attempt_id = ? AND status = ? AND lease_token = ?""",
+            (
+                status,
+                updated.model_dump_json(),
+                attempt.case_id,
+                attempt.attempt_id,
+                attempt.status,
+                attempt.lease_token,
+            ),
+        )
+        _check_cas(result.rowcount, "DISCOVERY_ATTEMPT", attempt.attempt_id)
+
+    def executions(self, case_id: str) -> tuple[DiscoveryExecution, ...]:
+        rows = self._db.execute(
+            """SELECT e.payload AS execution, o.payload AS observation
+               FROM discovery_executions e JOIN observations o USING (case_id, observation_id)
+               WHERE e.case_id = ? ORDER BY e.rowid""",
+            (case_id,),
+        )
+        return tuple(_discovery_execution(row) for row in rows)
+
     def append_execution(self, execution: DiscoveryExecution) -> None:
         request = execution.admission.request
         observation = execution.observation
@@ -486,15 +586,7 @@ class DomainTransaction:
                WHERE e.case_id = ? AND e.request_id = ?""",
             (case_id, request_id),
         ).fetchone()
-        if row is None:
-            return None
-        # The raw observation has one authoritative row, referenced by the execution.
-        return DiscoveryExecution.model_validate(
-            {
-                **loads(row["execution"]),
-                "observation": ObservationRecord.model_validate_json(row["observation"]),
-            }
-        )
+        return None if row is None else _discovery_execution(row)
 
     def inventory(self, case_id: str, source_ref: str) -> AttestedInventory | None:
         row = self._db.execute(
@@ -550,6 +642,15 @@ class DomainTransaction:
             (case_id,),
         )
         return tuple(DiscoveryRoundRecord.model_validate_json(row["payload"]) for row in rows)
+
+
+def _discovery_execution(row: Row) -> DiscoveryExecution:
+    return DiscoveryExecution.model_validate(
+        {
+            **loads(row["execution"]),
+            "observation": ObservationRecord.model_validate_json(row["observation"]),
+        }
+    )
 
 
 def _enable_wal(db: Connection) -> None:

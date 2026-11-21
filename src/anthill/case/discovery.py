@@ -522,6 +522,16 @@ class DiscoveryCommit:
 class DiscoveryPersistence(Protocol):
     """Commit each executed read before the discovery loop publishes its result."""
 
+    async def prepare_attempt(
+        self,
+        admission: DiscoveryAdmission,
+        *,
+        query_key: str,
+        round_number: int,
+        evidence_before: tuple[EvidenceRecord, ...],
+        budget_before: BudgetLedger,
+    ) -> DiscoveryExecution | None: ...
+
     async def commit_attempt(
         self,
         execution: DiscoveryExecution,
@@ -529,9 +539,10 @@ class DiscoveryPersistence(Protocol):
         *,
         round_number: int,
         progress: DiscoveryProgress,
+        attempt: DiscoveryAttempt,
         evidence_before: tuple[EvidenceRecord, ...],
         budget_before: BudgetLedger,
-    ) -> None: ...
+    ) -> DiscoveryExecution: ...
 
     async def finish_round(
         self, result: DiscoveryPass, *, active_evidence: tuple[EvidenceRecord, ...]
@@ -683,6 +694,8 @@ async def run_context_discovery(
     request_id_prefix: str = "discovery",
     previous: DiscoveryPass | None = None,
     persistence: DiscoveryPersistence | None = None,
+    resumed_round: int | None = None,
+    recovered_attempts: Sequence[DiscoveryAttempt] = (),
 ) -> DiscoveryPass:
     r"""对未终态需求逐条规划、准入、执行并提交一轮受控发现。
 
@@ -713,6 +726,8 @@ async def run_context_discovery(
         previous: 上一轮结果；使用其 scope、context、network_view 和同一账本继续时，
             可以复用它的查询进展。条件改变且需重新采集时可用新前缀启动独立尝试。
         persistence: 配置后逐次提交发现结果，再公布本地证据和预算变更。
+        resumed_round: 恢复后的新轮次，来自领域数据库。
+        recovered_attempts: 恢复得到的查询策略历史。
 
     Returns:
         本轮结果，含提交后的 Case Context 与关系视图；需求顺序与
@@ -730,11 +745,13 @@ async def run_context_discovery(
     if previous is not None and previous.case_id != case.case_id:
         raise ContractViolation("CASE_MISMATCH: previous discovery belongs to a different case")
 
-    round_number = 1 if previous is None else previous.round_number + 1
+    if resumed_round is not None and (resumed_round < 1 or previous is not None):
+        raise ValueError("resumed_round requires a positive round and no previous pass")
+    round_number = resumed_round or (1 if previous is None else previous.round_number + 1)
     attempts = (
         {attempt.query_key: attempt for attempt in previous.attempts}
         if previous is not None and previous.scope == scope
-        else {}
+        else {attempt.query_key: attempt for attempt in recovered_attempts}
     )
     attempted_this_round: set[str] = set()
     evidence_delta: list[str] = []
@@ -786,7 +803,7 @@ async def run_context_discovery(
             continue
 
         request_id = f"{request_id_prefix}:{need.need_id}"
-        if previous is not None:
+        if round_number > 1:
             request_id = f"{request_id_prefix}:round:{round_number}:{need.need_id}"
 
         options = [
@@ -859,6 +876,17 @@ async def run_context_discovery(
 
         before_evidence = ledger.active_for_case(case.case_id)
         attempted_this_round.add(key)
+        if persistence is not None:
+            committed = await persistence.prepare_attempt(
+                decision,
+                query_key=key,
+                round_number=round_number,
+                evidence_before=before_evidence,
+                budget_before=budget,
+            )
+            if committed is not None:
+                # This caller has a stale round snapshot. Recover the authoritative Case.
+                raise ContractViolation(f"DISCOVERY_ALREADY_COMMITTED: {committed.observation_ref}")
         execution = await execute_discovery(decision, gateway=gateway, budget=working_budget)
         working_ledger = ledger if persistence is None else ledger.fork()
         commit = commit_discovery(
@@ -912,6 +940,7 @@ async def run_context_discovery(
                 execution,
                 replace(commit, context=current_context),
                 round_number=round_number,
+                attempt=attempt,
                 progress=_discovery_progress(
                     persisted_context,
                     current_context,

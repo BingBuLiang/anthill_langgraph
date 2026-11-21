@@ -38,7 +38,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.ports import DiagnosisApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.diagnosis.scoping import ScopingAgent
@@ -51,7 +50,7 @@ def build_application(
     dotenv_path: str | Path = DEFAULT_DOTENV_PATH,
     scoping_agent: ScopingAgent | None = None,
     state_db: str | Path | None = None,
-) -> DiagnosisApplication:
+) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
     Args:

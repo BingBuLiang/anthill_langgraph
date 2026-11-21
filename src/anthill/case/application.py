@@ -68,6 +68,9 @@ from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
+from anthill.case.discovery_progress import DiscoveryAttempt
+from anthill.case.discovery_recovery import DiscoveryRecovery, recover_discovery
+from anthill.case.discovery_state import DiscoveryBinding
 from anthill.case.interpretation import (
     TaskInterpretation,
     UserTaskConstraints,
@@ -356,6 +359,11 @@ class VerificationCaseApplication:
                     network_context,
                     budget,
                     "DISCOVERY",
+                    binding=DiscoveryBinding(
+                        lab_name=session.topology.lab_name,
+                        config_epoch=epochs.config_epoch,
+                        query_scope=self._discovery_scope,
+                    ),
                 )
             # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
             #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
@@ -478,6 +486,61 @@ class VerificationCaseApplication:
             ),
         )
 
+    async def resume_discovery(self, case_id: str) -> DiscoveryRecovery:
+        """Replan open needs after reconciling the stored discovery state."""
+        store = self._domain_store
+        if store is None:
+            raise ContractViolation("discovery recovery requires a SQLite domain store")
+        state = await to_thread(recover_discovery, store, case_id)
+        if any(attempt.status.in_flight for attempt in state.attempts):
+            raise ContractViolation(f"DISCOVERY_LEASE_ACTIVE: {case_id}")
+        if (
+            state.case.status is not CaseStatus.CREATED
+            or not state.context.open_needs
+            or state.budget.available(BudgetResource.NETWORK_READ) == 0
+        ):
+            return state
+        binding = state.binding
+        if binding is None or binding.config_epoch is None:
+            raise ContractViolation(f"DISCOVERY_BINDING_UNAVAILABLE: {case_id}")
+        if binding.query_scope != self._discovery_scope:
+            raise ContractViolation(f"DISCOVERY_QUERY_SCOPE_CHANGED: {case_id}")
+        session = await self._environment.connect()
+        if (
+            session.snapshot is None
+            or binding.lab_name != session.topology.lab_name
+            or binding.config_epoch != session.snapshot.config_epoch
+        ):
+            raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
+        capabilities = self._capabilities()
+        host_policy = self._host_policy or default_lab_host_policy(
+            deployed_devices=session.topology.devices,
+            registered_operations=capabilities.operations,
+        )
+        if (
+            not state.case.task.readable_devices
+            <= host_policy.readable_devices - host_policy.denied_read_devices
+            or not state.case.task.allowed_operations
+            <= host_policy.allowed_operations - host_policy.denied_operations
+        ):
+            raise ContractViolation(f"DISCOVERY_POLICY_CHANGED: {case_id}")
+        ledger = InMemoryEvidenceLedger()
+        for record in state.evidence:
+            ledger.append_once(record)
+        await self._discover(
+            case=state.case,
+            scope=state.scope,
+            case_context=state.context,
+            network_context=state.network_view,
+            session=session,
+            capabilities=capabilities,
+            ledger=ledger,
+            budget=state.budget,
+            resumed_round=state.next_round,
+            recovered_attempts=state.query_history,
+        )
+        return await to_thread(recover_discovery, store, case_id)
+
     # ------------------------------------------------------------------ steps
 
     @staticmethod
@@ -489,6 +552,8 @@ class VerificationCaseApplication:
         view: NetworkContextView,
         budget: BudgetLedger,
         stage: str,
+        *,
+        binding: DiscoveryBinding | None = None,
     ) -> None:
         with store.transaction() as tx:
             tx.create(case)
@@ -497,6 +562,8 @@ class VerificationCaseApplication:
             tx.create_network_view(case.case_id)
             tx.register_relations(case.case_id, view.relations, expected_revision=0)
             tx.create_budget(case.case_id, stage, budget)
+            if binding is not None:
+                tx.create_discovery_binding(case.case_id, binding)
 
     @staticmethod
     def _persist_verification(
@@ -576,6 +643,8 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry,
         ledger: InMemoryEvidenceLedger,
         budget: BudgetLedger,
+        resumed_round: int | None = None,
+        recovered_attempts: Sequence[DiscoveryAttempt] = (),
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -640,6 +709,8 @@ class VerificationCaseApplication:
             query_scope=self._discovery_scope,
             request_id_prefix=f"discovery:{case.case_id}",
             persistence=persistence,
+            resumed_round=resumed_round,
+            recovered_attempts=recovered_attempts,
         )
 
     def _resolve_policy(

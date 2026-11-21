@@ -15,6 +15,8 @@ r"""P3-C：一次受准入的只读如何提交为可信的上下文增量。
 
 from __future__ import annotations
 
+from asyncio import gather
+from datetime import timedelta
 from pathlib import Path
 from typing import ClassVar
 
@@ -30,6 +32,8 @@ from anthill.case.discovery import (
     run_context_discovery,
 )
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
+from anthill.case.discovery_recovery import recover_discovery
+from anthill.case.discovery_state import DiscoveryAttemptStatus, discovery_action
 from anthill.case.inventory import attested_inventory
 from anthill.case.need_evaluation import AssessmentReason, NeedCoverage
 from anthill.case.policies.permissions import ReadPermissionPolicy
@@ -56,6 +60,7 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
     ObservationStatus,
 )
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import ReadScope
 from anthill.contracts.relations import NetworkRelationType, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
@@ -1012,6 +1017,7 @@ def _persistent_pass(
         "replace_budget",
         "append_execution",
         "append_discovery_event",
+        "transition_discovery_attempt",
     ],
 )
 async def test_discovery_commit_rolls_back_after_each_write(tmp_path, monkeypatch, write) -> None:
@@ -1024,6 +1030,10 @@ async def test_discovery_commit_rolls_back_after_each_write(tmp_path, monkeypatc
 
     def fail_after_write(self, *args, **kwargs):
         original(self, *args, **kwargs)
+        if write == "replace_budget" and not args[2].completed:
+            return  # Let the preceding reservation commit.
+        if write == "transition_discovery_attempt" and args[1] is DiscoveryAttemptStatus.RUNNING:
+            return
         raise RuntimeError(write)
 
     monkeypatch.setattr(DomainTransaction, write, fail_after_write)
@@ -1043,8 +1053,15 @@ async def test_discovery_commit_rolls_back_after_each_write(tmp_path, monkeypatc
         assert tx.evidence(_CASE) == ()
         assert not tx.network_view(_CASE).relations
         assert tx.context(_CASE) == context
-        assert tx.budget(_CASE, "DISCOVERY") == (0, budget)
-        assert tx.execution(_CASE, f"discovery:{context.needs[0].need_id}") is None
+        (attempt,) = tx.discovery_attempts(_CASE)
+        assert attempt.status is DiscoveryAttemptStatus.RUNNING
+        revision, stored = tx.budget(_CASE, "DISCOVERY")
+        assert revision == 1
+        assert stored.reservations == {
+            attempt.admission.reservation_key: {BudgetResource.NETWORK_READ: 1}
+        }
+        assert stored.used == stored.completed == {}
+        assert tx.execution(_CASE, attempt.attempt_id) is None
         assert tx.discovery_events(_CASE) == ()
         assert tx.discovery_rounds(_CASE) == ()
 
@@ -1115,7 +1132,15 @@ async def test_later_attempt_rolls_back_and_keeps_first_commit(tmp_path, monkeyp
         first_execution = tx.execution(_CASE, event.request_id)
         assert first_execution is not None and first_execution.observation == observation
         assert tx.execution(_CASE, f"discovery:{second.need_id}") is None
-        assert tx.budget(_CASE, "DISCOVERY") == (1, budget)
+        revision, stored = tx.budget(_CASE, "DISCOVERY")
+        assert revision == 3
+        assert stored.used == budget.used
+        first_attempt, second_attempt = tx.discovery_attempts(_CASE)
+        assert first_attempt.status is DiscoveryAttemptStatus.COMMITTED
+        assert second_attempt.status is DiscoveryAttemptStatus.RUNNING
+        assert stored.reservations == {
+            second_attempt.admission.reservation_key: {BudgetResource.NETWORK_READ: 1}
+        }
         assert tx.discovery_rounds(_CASE) == ()
     assert ledger.active_for_case(_CASE) == (evidence,)
     assert budget.used == {BudgetResource.NETWORK_READ: 1}
@@ -1139,7 +1164,7 @@ async def test_recorded_timeout_commits_observation_budget_and_event(tmp_path) -
         (observation,) = tx.observations(_CASE)
         (event,) = tx.discovery_events(_CASE)
         assert observation.status is ObservationStatus.TIMED_OUT
-        assert tx.budget(_CASE, "DISCOVERY") == (1, budget)
+        assert tx.budget(_CASE, "DISCOVERY") == (2, budget)
         assert budget.used == {BudgetResource.NETWORK_READ: 1}
         assert tx.evidence(_CASE) == ()
         assert tx.network_view(_CASE).relations == ()
@@ -1165,3 +1190,165 @@ async def test_zero_read_round_saves_inventory_resolution(tmp_path) -> None:
         assert tx.discovery_events(_CASE) == ()
         assert tx.discovery_rounds(_CASE)[0].progress.changed_need_ids == (item.need_id,)
         assert tx.budget(_CASE, "DISCOVERY") == (0, budget)
+
+
+async def test_expired_running_attempt_is_charged_once_and_retry_has_fresh_identity(
+    tmp_path, monkeypatch
+) -> None:
+    context = case_context(need())
+    investigation = scope("CE")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 2})
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    original_commit = SQLiteDiscoveryPersistence.commit_attempt
+    interrupted = []
+
+    async def interrupt_after_gateway(self, *args, **kwargs):
+        interrupted.append((args, kwargs))
+        raise RuntimeError("lost process before commit")
+
+    with monkeypatch.context() as entry:
+        entry.setattr(SQLiteDiscoveryPersistence, "commit_attempt", interrupt_after_gateway)
+        with pytest.raises(RuntimeError, match="lost process"):
+            await run(context=context, scope=investigation, budget=budget, persistence=persistence)
+
+    reopened = SQLiteDomainStore(store.path)
+    with reopened.transaction(write=False) as tx:
+        (running,) = tx.discovery_attempts(_CASE)
+        assert running.status is DiscoveryAttemptStatus.RUNNING
+
+    live = recover_discovery(reopened, _CASE, now=running.lease_expires_at - timedelta(seconds=1))
+    assert live.attempts == (running,)
+    with pytest.raises(ContractViolation, match="DISCOVERY_RECOVERY_REQUIRED"):
+        await persistence.prepare_attempt(
+            running.admission,
+            query_key=interrupted[0][1]["attempt"].query_key,
+            round_number=running.round_number,
+            evidence_before=(),
+            budget_before=budget,
+        )
+    recovered = recover_discovery(reopened, _CASE, now=running.lease_expires_at)
+    assert recovered.attempts[0].status is DiscoveryAttemptStatus.UNCERTAIN
+    assert recovered.budget.used == {BudgetResource.NETWORK_READ: 1}
+    assert not recovered.budget.reservations
+    assert recovered.executions == recovered.evidence == recovered.events == ()
+    assert recovered.context == context
+    assert recover_discovery(reopened, _CASE, now=running.lease_expires_at) == recovered
+    (args, kwargs), = interrupted
+    with pytest.raises(ContractViolation, match="DISCOVERY_LEASE_LOST"):
+        await original_commit(persistence, *args, **kwargs)
+
+    retry = SQLiteDiscoveryPersistence(
+        reopened, scope=investigation, context=context, network_view=recovered.network_view
+    )
+    await run(
+        context=context,
+        scope=investigation,
+        budget=recovered.budget,
+        resumed_round=recovered.next_round,
+        persistence=retry,
+    )
+    final = recover_discovery(reopened, _CASE)
+    lost, committed = final.attempts
+    assert lost.action_id == committed.action_id
+    assert lost.attempt_id != committed.attempt_id
+    (new_execution,) = final.executions
+    assert new_execution.observation_ref != args[0].observation_ref
+    assert committed.status is DiscoveryAttemptStatus.COMMITTED
+    assert final.budget.used == {BudgetResource.NETWORK_READ: 2}
+    assert len(final.events) == 1
+
+
+async def test_committed_attempt_replay_returns_original_and_rejects_conflicts(
+    tmp_path, monkeypatch
+) -> None:
+    context = case_context(need())
+    investigation = scope("CE")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 1})
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    original_commit = SQLiteDiscoveryPersistence.commit_attempt
+    interrupted = []
+
+    async def interrupt_after_commit(self, *args, **kwargs):
+        committed = await original_commit(self, *args, **kwargs)
+        interrupted.append((committed, args, kwargs))
+        raise RuntimeError("lost response after commit")
+
+    with monkeypatch.context() as entry:
+        entry.setattr(SQLiteDiscoveryPersistence, "commit_attempt", interrupt_after_commit)
+        with pytest.raises(RuntimeError, match="lost response"):
+            await run(context=context, scope=investigation, budget=budget, persistence=persistence)
+
+    reopened = SQLiteDomainStore(store.path)
+    stale = SQLiteDiscoveryPersistence(
+        reopened, scope=investigation, context=context, network_view=initial_network_context(_CASE)
+    )
+    (execution, args, kwargs), = interrupted
+    query = kwargs["attempt"].query_key
+    prepare_args = {
+        "query_key": query,
+        "round_number": 1,
+        "evidence_before": (),
+        "budget_before": budget,
+    }
+    assert await stale.prepare_attempt(execution.admission, **prepare_args) == execution
+    assert await original_commit(stale, *args, **kwargs) == execution
+
+    changed_request = execution.admission.request.model_copy(update={"args": {"peer": "192.0.2.3"}})
+    changed_admission = execution.admission.model_copy(update={"request": changed_request})
+    with pytest.raises(ContractViolation, match="DISCOVERY_ACTION_CONFLICT"):
+        await stale.prepare_attempt(changed_admission, **prepare_args)
+    with reopened.transaction() as tx:
+        action = discovery_action(execution.admission, investigation, query)
+        with pytest.raises(ContractViolation, match="DISCOVERY_ACTION_CONFLICT"):
+            tx.register_action(action.model_copy(update={"request_fingerprint": "different"}))
+    changed_observation = execution.observation.model_copy(update={"payload": {}})
+    altered = execution.model_copy(update={"observation": changed_observation})
+    with pytest.raises(ContractViolation, match="DISCOVERY_ATTEMPT_CONFLICT"):
+        await original_commit(stale, altered, args[1], **kwargs)
+
+    recovered = recover_discovery(reopened, _CASE)
+    assert recovered.executions == (execution,)
+    assert recovered.query_history == (kwargs["attempt"],)
+    assert recovered.network_view.revision == 1
+    assert recovered.context.revision == 1
+    assert len(recovered.events) == len(recovered.evidence) == 1
+    assert recovered.budget.used == {BudgetResource.NETWORK_READ: 1}
+    with reopened.transaction(write=False) as tx:
+        assert tx.budget(_CASE, "DISCOVERY")[0] == 2
+
+
+async def test_concurrent_attempts_acquire_only_one_case_lease(tmp_path) -> None:
+    context = case_context(need())
+    investigation = scope("CE")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 2})
+    store, first_worker = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    second_worker = SQLiteDiscoveryPersistence(
+        SQLiteDomainStore(store.path),
+        scope=investigation,
+        context=context,
+        network_view=initial_network_context(_CASE),
+    )
+    first_admission, _ = admission(request_id="request:first")
+    second_admission, _ = admission(request_id="request:second")
+    kwargs = {
+        "query_key": "same-normalized-query",
+        "round_number": 1,
+        "evidence_before": (),
+        "budget_before": budget,
+    }
+    outcomes = await gather(
+        first_worker.prepare_attempt(first_admission, **kwargs),
+        second_worker.prepare_attempt(second_admission, **kwargs),
+        return_exceptions=True,
+    )
+    assert outcomes.count(None) == 1
+    (denied,) = (outcome for outcome in outcomes if outcome is not None)
+    assert isinstance(denied, ContractViolation)
+    assert "DISCOVERY_RECOVERY_REQUIRED" in str(denied)
+    with store.transaction(write=False) as tx:
+        (winner,) = tx.discovery_attempts(_CASE)
+        assert winner.status is DiscoveryAttemptStatus.RUNNING
+        assert tx.budget(_CASE, "DISCOVERY")[1].reservations == {
+            winner.admission.reservation_key: {BudgetResource.NETWORK_READ: 1}
+        }
+        assert not tx.observations(_CASE)

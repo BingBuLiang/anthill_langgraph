@@ -17,7 +17,7 @@ r"""CLI：解析参数、校验输入、调用应用、展示结果。
 （缺症状、对象绑定不上、格式缺字段等）由该 Agent 补齐；它只返回候选，
 授权仍由 Host 核定。
 
- ``--case-id`` 只为**新 Case**指定标识，不表示恢复历史 Case；恢复应实现独立的
+ ``--case-id`` 只为**新 Case**指定标识，不表示恢复历史 Case；恢复使用独立的
  ``resume --case-id``。
 """
 
@@ -33,6 +33,8 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
+from anthill.case.discovery_recovery import recover_discovery
+from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.errors import DomainError
 from anthill.diagnosis.scoping import ScopingAgent
@@ -107,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="Actually invoke the wired Case application (otherwise preview only)",
+    )
+    resume = commands.add_parser("resume", help="Recover a persisted discovery Case")
+    resume.add_argument("--case-id", required=True)
+    resume.add_argument("--state-db", type=Path, required=True)
+    resume.add_argument("--dotenv", type=Path, default=Path(".env"))
+    resume.add_argument(
+        "--execute", action="store_true", help="Continue open needs against the original lab"
     )
     return parser
 
@@ -210,6 +219,19 @@ async def _diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _resume(args: argparse.Namespace) -> int:
+    if not args.state_db.is_file():
+        raise ValueError(f"state database does not exist: {args.state_db}")
+    if args.execute:
+        app = build_application(dotenv_path=args.dotenv, state_db=args.state_db)
+        result = await app.resume_discovery(args.case_id)
+    else:
+        store = SQLiteDomainStore(args.state_db)
+        result = await asyncio.to_thread(recover_discovery, store, args.case_id)
+    print(result.model_dump_json(indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     r"""CLI 入口；``asyncio.run`` 只在此边界调用一次。
 
@@ -223,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return _doctor()
     try:
-        return asyncio.run(_diagnose(args))
+        return asyncio.run(_resume(args) if args.command == "resume" else _diagnose(args))
     except KeyboardInterrupt:
         print("anthill: interrupted", file=sys.stderr)
         return 130
