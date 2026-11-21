@@ -98,6 +98,20 @@ class ContextNeedStatus(StrEnum):
     SUPERSEDED = "SUPERSEDED"
 
 
+class ContextBlockReason(StrEnum):
+    """Host 判定当前无法推进需求时使用的原因码。"""
+
+    NO_SUPPORTED_CAPABILITY = "NO_SUPPORTED_CAPABILITY"
+    UNAUTHORIZED_TARGET = "UNAUTHORIZED_TARGET"
+    OUT_OF_SCOPE_TARGET = "OUT_OF_SCOPE_TARGET"
+    MISSING_OBJECT_IDENTITY = "MISSING_OBJECT_IDENTITY"
+    MISSING_PARAMETERS = "MISSING_PARAMETERS"
+    UNSUPPORTED_SEMANTICS = "UNSUPPORTED_SEMANTICS"
+    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    NO_ACTIONABLE_DISCOVERY = "NO_ACTIONABLE_DISCOVERY"
+    NO_PROGRESS = "NO_PROGRESS"
+
+
 class ContextNeedOrigin(StrEnum):
     r"""需求从哪来；只用于审计，不影响状态机。
 
@@ -155,6 +169,7 @@ class ContextNeed(StrictModel):
         revision: 该需求自身的修订号 $\nu$，每次状态变化加一。
         resolution_refs: 回答这条需求时产出的可信材料引用。
         blocked_reason: 阻塞原因；只在 `BLOCKED` 时非空。
+        block_code: 自动判定的原因码；既有或人工阻塞记录可以省略。
         superseded_by: 取代它的 `need_id`；只在 `SUPERSEDED` 时非空。
     """
 
@@ -171,6 +186,7 @@ class ContextNeed(StrictModel):
     revision: int = Field(default=0, ge=0)
     resolution_refs: tuple[str, ...] = ()
     blocked_reason: str = ""
+    block_code: ContextBlockReason | None = None
     superseded_by: str | None = None
 
     @model_validator(mode="after")
@@ -190,7 +206,7 @@ class ContextNeed(StrictModel):
         if self.status is ContextNeedStatus.BLOCKED:
             if not self.blocked_reason.strip():
                 raise ValueError("a BLOCKED context need needs a blocked_reason")
-        elif self.blocked_reason.strip():
+        elif self.blocked_reason.strip() or self.block_code is not None:
             raise ValueError("only a BLOCKED context need carries a blocked_reason")
 
         if self.status is ContextNeedStatus.SUPERSEDED:

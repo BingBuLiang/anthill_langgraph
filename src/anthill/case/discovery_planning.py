@@ -26,7 +26,7 @@ ContextNeed ──① 是否已经被回答？──► DiscoveryPlan(ALREADY_AN
 
 - 不发起查询、不预留预算、不构造 `ReadRequest`（Host Admission 属于 P3-B）；
 - 不把 `NO_SUPPORTED_CAPABILITY` 解释成“没有这种信息”：它只说“当前没有注册能力”；
-- 不改 `ContextNeed.status`；发现没有进展时也不自动判 `BLOCKED`（P3-D）；
+- 由发现运行时根据规划、准入与进展提交 `ContextNeed.status`；
 - 不从关系视图推断新需求，也不改范围。
 
 **能力声明为先**
@@ -170,12 +170,12 @@ def plan_context_discovery(
     for capability in matched:
         blocked_by_scope, blocked_by_policy = False, False
         if device is not None:
-            if not scope.observes(device):
-                out_of_scope.append(f"{capability.operation}({device})")
-                blocked_by_scope = True
-            elif not task.can_read(device):
+            if not task.can_read(device):
                 unauthorized.append(f"{capability.operation}({device})")
                 blocked_by_policy = True
+            elif not scope.ready or not scope.observes(device):
+                out_of_scope.append(f"{capability.operation}({device})")
+                blocked_by_scope = True
         if blocked_by_scope or blocked_by_policy:
             continue
         candidates.append(_candidate(capability, intents, device))

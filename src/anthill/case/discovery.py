@@ -21,19 +21,19 @@ r"""Context Discovery 的运行：一次受准入的只读，和一轮有上限�
 
 3. **只提交可信增量**：解释失败只留缺口，不伪造证据；关系必须引用真实
    `evidence_id`；需求只在评估为 `SUFFICIENT` 时才进入 `RESOLVED`。本层不判
-   `BLOCKED`，也不因为关系或需求变化而修改 `InvestigationScope.revision`。
+   `BLOCKED`；阻塞由本轮规划与实际可用路径决定。
 
 **一轮发现为什么有上限**
 
 `max_reads` 是 Host 对本轮只读的硬上限。规划本身不花额度，因此每一条需求都会先规划：
 已被现有上下文回答的需求直接提交回答；需要新读取但额度已用完的需求记为 `deferred`。
-`deferred` 既不占额度，也不判 `BLOCKED`——预算耗尽不是“无路可走”，那是 P3-D 的判定。
+`deferred` 留给后续轮次；账本准入失败单独记录。
 
-**为什么需求状态不参与过滤**
+**跨轮重试**
 
-`BLOCKED` 不是终态（授权、能力或实验环境恢复后可以回到 `ACTIVE`）。本层对每条未终态
-需求都重新规划一次；规划是只读的，真正花额度的是执行。是否需要“不再重试”的判定，
-由 P3-D 依据进度与预算决定，而不是在这里用一次硬编码过滤代替。
+调用方传入上一轮结果后，Host 复用同一调查条件下的查询结果；相同查询每轮最多派发一次。
+单次临时失败可重试，连续相同结果且没有新增材料时，改用其它候选或记录阻塞。
+
 """
 
 from __future__ import annotations
@@ -49,9 +49,19 @@ from anthill.case.admission import (
     DiscoveryAdmission,
     DiscoveryAdmissionStatus,
     admit_discovery,
+    build_discovery_request,
 )
 from anthill.case.budget import BudgetLedger
+from anthill.case.context import activate_context_need, add_context_needs, block_context_need
 from anthill.case.discovery_planning import plan_context_discovery
+from anthill.case.discovery_progress import (
+    DiscoveryAttempt,
+    DiscoveryProgress,
+    new_evidence_refs,
+    new_relation_refs,
+    query_key,
+    record_attempt,
+)
 from anthill.case.inventory import AttestedInventory
 from anthill.case.need_evaluation import (
     ContextNeedAssessment,
@@ -59,9 +69,16 @@ from anthill.case.need_evaluation import (
     resolve_need_if_sufficient,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.scoping import block_discovery_scope
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
+from anthill.contracts.context import (
+    CaseContext,
+    ContextBlockReason,
+    ContextNeed,
+    ContextNeedOrigin,
+    ContextNeedStatus,
+)
 from anthill.contracts.discovery import DiscoveryPlanStatus
 from anthill.contracts.enums import (
     BudgetResource,
@@ -70,7 +87,11 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation, ObservationProcessingError
 from anthill.contracts.network import ReadScope
-from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scopes import (
+    ContextNeedKind,
+    ContextNeedProposal,
+    InvestigationScope,
+)
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import ObservationRecord
@@ -301,6 +322,10 @@ class DiscoveryPass(StrictModel):
 
     Attributes:
         case_id: 所属 Case。
+        round_number: 延续同一次调查时递增的轮次。
+        scope: 本轮结束时的范围版本。
+        attempts: 可带到续轮的查询策略记录。
+        progress: 本轮新增材料、状态变化与剩余缺口。
         reads: 本轮实际发生的只读次数；等于执行条目数。
         executions: 被执行的需求，按需求在 `CaseContext` 中的顺序。
         increments: 每条有观测的执行对应的提交记录，按执行顺序。
@@ -312,6 +337,10 @@ class DiscoveryPass(StrictModel):
     """
 
     case_id: str = Field(min_length=1)
+    round_number: int = Field(default=1, ge=1)
+    scope: InvestigationScope | None = None
+    attempts: tuple[DiscoveryAttempt, ...] = ()
+    progress: DiscoveryProgress = Field(default_factory=DiscoveryProgress)
     reads: int = Field(default=0, ge=0)
     executions: tuple[DiscoveryExecution, ...] = ()
     increments: tuple[DiscoveryIncrement, ...] = ()
@@ -338,6 +367,10 @@ class DiscoveryPass(StrictModel):
             raise ValueError(
                 "a need cannot be both attempted and deferred: " + ", ".join(sorted(overlap))
             )
+        if self.scope is not None and self.scope.case_id != self.case_id:
+            raise ValueError("the committed scope belongs to a different case")
+        if len({attempt.query_key for attempt in self.attempts}) != len(self.attempts):
+            raise ValueError("attempts must have unique query keys")
         if self.context.case_id != self.case_id:
             raise ValueError("the committed context belongs to a different case")
         if self.network_view.case_id != self.case_id:
@@ -626,6 +659,7 @@ async def run_context_discovery(
     query_scope: ReadScope | None = None,
     need_ids: Sequence[str] = (),
     request_id_prefix: str = "discovery",
+    previous: DiscoveryPass | None = None,
 ) -> DiscoveryPass:
     r"""对未终态需求逐条规划、准入、执行并提交一轮受控发现。
 
@@ -635,8 +669,8 @@ async def run_context_discovery(
     读取但 `max_reads` 已用完的需求记为 `deferred`。因此零次读取也可能产生上下文
     增量（例如设备目录已经回答了对象身份），而一次成功读取也可能什么都没回答。
 
-    **不做的事**：不判 `BLOCKED`、不改 `InvestigationScope.revision`、不把
-    `PARTIAL` 评估升级成回答。
+    规划或准入确定没有合法路径时记录阻塞。已尝试且仍有重试或替代查询的需求保持
+    `ACTIVE`。Scope 的就绪状态按整个调查的可达性独立提交。
 
     Args:
         case: 当前 Case；请求的 `case_id` 必须与之一致。
@@ -652,7 +686,9 @@ async def run_context_discovery(
         inventory: Host 核定的设备目录，用于解析目标设备身份。
         query_scope: 查询作用域（读模板属性）；为空时准入会给出 `MISSING_QUERY_SCOPE`。
         need_ids: 只处理这些需求；为空表示处理全部未终态需求。
-        request_id_prefix: 请求身份前缀；`{前缀}:{need_id}` 作为本轮请求身份。
+        request_id_prefix: 请求身份前缀；续轮请求身份另带轮次。
+        previous: 上一轮结果；使用其 scope、context、network_view 和同一账本继续时，
+            可以复用它的查询进展。条件改变且需重新采集时可用新前缀启动独立尝试。
 
     Returns:
         本轮结果，含提交后的 Case Context 与关系视图；需求顺序与
@@ -665,6 +701,21 @@ async def run_context_discovery(
     if max_reads < 0:
         raise ValueError("max_reads must be non-negative")
 
+    if not (scope.case_id == context.case_id == network_view.case_id == case.case_id):
+        raise ContractViolation("CASE_MISMATCH: discovery inputs belong to different cases")
+    if previous is not None and previous.case_id != case.case_id:
+        raise ContractViolation("CASE_MISMATCH: previous discovery belongs to a different case")
+
+    round_number = 1 if previous is None else previous.round_number + 1
+    attempts = (
+        {attempt.query_key: attempt for attempt in previous.attempts}
+        if previous is not None and previous.scope == scope
+        else {}
+    )
+    attempted_this_round: set[str] = set()
+    evidence_delta: list[str] = []
+    relation_delta: list[str] = []
+    config_epoch = None if inventory is None else inventory.config_epoch
     interpreter = ObservationInterpreter(capabilities)
     wanted = set(need_ids)
     executions: list[DiscoveryExecution] = []
@@ -689,68 +740,99 @@ async def run_context_discovery(
             inventory=inventory,
         )
         if plan.status is DiscoveryPlanStatus.ALREADY_ANSWERED:
-            assessment = evaluate_context_need(
-                need,
-                network_view=current_view,
-                ledger=ledger,
-                inventory=inventory,
+            current_context, resolution = _resolve_from_context(
+                need, current_context, current_view, ledger, inventory
             )
-            resolved_context = resolve_need_if_sufficient(current_context, assessment)
-            if resolved_context is current_context:
-                # 规划与评估共用同一份材料，正常不会走到这里；如果材料在两步之间
-                # 发生变化，宁可如实记为未提交，也不把“规划说已回答”当成回答。
-                skips.append(
-                    DiscoverySkip(
-                        need_id=need.need_id,
-                        plan_status=plan.status,
-                        detail="planning saw an answer but evaluation was not sufficient",
-                    )
-                )
-                continue
-            resolved_need = resolved_context.need(need.need_id)
-            if resolved_need is None:  # pragma: no cover - resolve 已核对身份
-                raise ContractViolation(f"UNKNOWN_CONTEXT_NEED: {need.need_id}")
-            resolutions.append(
-                DiscoveryResolution(
-                    need_id=need.need_id,
-                    cause=DiscoveryResolutionCause.CURRENT_CONTEXT,
-                    resolution_refs=resolved_need.resolution_refs,
-                )
-            )
-            current_context = resolved_context
+            if resolution is not None:
+                resolutions.append(resolution)
             continue
         if plan.status is not DiscoveryPlanStatus.OPTIONS_AVAILABLE:
             skips.append(
-                DiscoverySkip(
-                    need_id=need.need_id, plan_status=plan.status, detail=plan.detail
-                )
+                DiscoverySkip(need_id=need.need_id, plan_status=plan.status, detail=plan.detail)
             )
-            continue
-        if len(executions) >= max_reads:
-            deferred.append(need.need_id)
+            current_context = block_context_need(
+                current_context,
+                need.need_id,
+                reason=plan.detail,
+                code=_PLAN_BLOCK_REASONS[plan.status],
+            )
+            if plan.status is DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY:
+                current_context = _add_identity_need(current_context, need)
             continue
 
-        decision = admit_discovery(
-            plan,
-            scope=scope,
-            task=case.task,
-            capabilities=capabilities,
-            permissions=permissions,
-            budget=budget,
-            request_id=f"{request_id_prefix}:{need.need_id}",
-            query_scope=query_scope,
-        )
-        if not decision.admitted:
-            skips.append(
-                DiscoverySkip(
-                    need_id=need.need_id,
-                    plan_status=plan.status,
-                    admission_status=decision.status,
-                    detail=decision.detail,
-                )
+        request_id = f"{request_id_prefix}:{need.need_id}"
+        if previous is not None:
+            request_id = f"{request_id_prefix}:round:{round_number}:{need.need_id}"
+
+        options = [
+            (
+                candidate,
+                None
+                if query_scope is None
+                else query_key(
+                    build_discovery_request(
+                        candidate,
+                        case_id=case.case_id,
+                        request_id=request_id,
+                        query_scope=query_scope,
+                    ),
+                    capabilities.get(candidate.operation),
+                    config_epoch,
+                    case.task.revision,
+                ),
             )
+            for candidate in plan.actionable
+        ]
+        # Fresh alternatives take precedence over retries of the same strategy.
+        options.sort(key=lambda option: option[1] in attempts)
+        refused: list[DiscoveryAdmission] = []
+        refused_keys: set[str | None] = set()
+        stopped: list[DiscoveryAttempt] = []
+        shared_attempt = False
+        decision = None
+        key = None
+        for candidate, candidate_key in options:
+            history = None if candidate_key is None else attempts.get(candidate_key)
+            if history is not None and history.stop_reason is not None:
+                stopped.append(history)
+                continue
+            if candidate_key in attempted_this_round:
+                shared_attempt = True
+                continue
+            if len(executions) >= max_reads:
+                deferred.append(need.need_id)
+                break
+            admission = admit_discovery(
+                plan.model_copy(update={"candidates": (candidate,)}),
+                scope=scope,
+                task=case.task,
+                capabilities=capabilities,
+                permissions=permissions,
+                budget=budget,
+                request_id=request_id,
+                query_scope=query_scope,
+            )
+            if admission.admitted:
+                decision, key = admission, candidate_key
+                break
+            refused.append(admission)
+            refused_keys.add(candidate_key)
+        if need.need_id in deferred:
+            continue
+        if decision is None or key is None:
+            skip, code = _unavailable_need(need, refused, stopped, shared_attempt)
+            skips.append(skip)
+            if code is not None:
+                current_context = block_context_need(
+                    current_context,
+                    need.need_id,
+                    reason=skip.detail,
+                    code=code,
+                )
             continue
 
+        before_evidence = ledger.active_for_case(case.case_id)
+        attempted_this_round.add(key)
         execution = await execute_discovery(decision, gateway=gateway, budget=budget)
         executions.append(execution)
         commit = commit_discovery(
@@ -763,13 +845,90 @@ async def run_context_discovery(
             inventory=inventory,
         )
         increments.append(commit.increment)
+        fresh_evidence = new_evidence_refs(before_evidence, ledger.active_for_case(case.case_id))
+        fresh_relations = new_relation_refs(current_view, commit.network_view)
+        evidence_delta.extend(fresh_evidence)
+        relation_delta.extend(fresh_relations)
         current_context = commit.context
         current_view = commit.network_view
+        observation = execution.observation
+        if observation is None:  # An admitted execution always records an observation.
+            raise ContractViolation(f"OBSERVATION_REQUIRED: {need.need_id}")
+        attempt = record_attempt(
+            key,
+            observation,
+            evidence_status=commit.increment.evidence_status,
+            previous=attempts.get(key),
+            gained_context=bool(fresh_evidence or fresh_relations or commit.resolution),
+        )
+        attempts[key] = attempt
         if commit.resolution is not None:
             resolutions.append(commit.resolution)
+        elif attempt.stop_reason is not None and all(
+            option_key == key
+            or option_key in refused_keys
+            or (option_key in attempts and attempts[option_key].stop_reason is not None)
+            for _, option_key in options
+        ):
+            current_context = block_context_need(
+                current_context,
+                need.need_id,
+                reason=attempt.detail,
+                code=attempt.stop_reason,
+            )
+        else:
+            current_context = activate_context_need(current_context, need.need_id)
 
+    if evidence_delta or relation_delta:
+        answered: set[str] = set()
+        for need in current_context.open_needs:
+            if wanted and need.need_id not in wanted:
+                continue
+            current_context, resolution = _resolve_from_context(
+                need, current_context, current_view, ledger, inventory
+            )
+            if resolution is not None:
+                resolutions.append(resolution)
+                answered.add(need.need_id)
+        skips = [skip for skip in skips if skip.need_id not in answered]
+        deferred = [need_id for need_id in deferred if need_id not in answered]
+
+    open_needs = current_context.open_needs
+    current_scope = scope
+    if (
+        not wanted
+        and open_needs
+        and all(
+            need.status is ContextNeedStatus.BLOCKED
+            and need.block_code is not ContextBlockReason.OUT_OF_SCOPE_TARGET
+            for need in open_needs
+        )
+        and not any(need.status is ContextNeedStatus.RESOLVED for need in current_context.needs)
+        and not any(case.task.can_read(device) for device in scope.frontier_targets)
+        and not current_view.relations
+        and not ledger.active_for_case(case.case_id)
+    ):
+        current_scope = block_discovery_scope(
+            scope, detail="no usable evidence, authorized frontier target, or actionable discovery"
+        )
+
+    previous_needs = {need.need_id: need for need in context.needs}
     return DiscoveryPass(
         case_id=case.case_id,
+        round_number=round_number,
+        scope=current_scope,
+        attempts=tuple(attempts.values()),
+        progress=DiscoveryProgress(
+            new_evidence_refs=tuple(evidence_delta),
+            new_relation_refs=tuple(relation_delta),
+            changed_need_ids=tuple(
+                need.need_id
+                for need in current_context.needs
+                if need != previous_needs.get(need.need_id)
+            ),
+            scope_changed=current_scope is not scope,
+            remaining_need_ids=tuple(need.need_id for need in open_needs),
+        ),
         reads=len(executions),
         executions=tuple(executions),
         increments=tuple(increments),
@@ -779,6 +938,104 @@ async def run_context_discovery(
         context=current_context,
         network_view=current_view,
     )
+
+
+_PLAN_BLOCK_REASONS = {
+    DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY: ContextBlockReason.NO_SUPPORTED_CAPABILITY,
+    DiscoveryPlanStatus.NO_DETERMINISTIC_NEED: ContextBlockReason.UNSUPPORTED_SEMANTICS,
+    DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY: ContextBlockReason.MISSING_OBJECT_IDENTITY,
+    DiscoveryPlanStatus.MISSING_PARAMETERS: ContextBlockReason.MISSING_PARAMETERS,
+    DiscoveryPlanStatus.OUT_OF_SCOPE_TARGET: ContextBlockReason.OUT_OF_SCOPE_TARGET,
+    DiscoveryPlanStatus.UNAUTHORIZED_TARGET: ContextBlockReason.UNAUTHORIZED_TARGET,
+}
+
+_ADMISSION_BLOCK_REASONS = {
+    DiscoveryAdmissionStatus.NO_ACTIONABLE_CANDIDATE: ContextBlockReason.NO_ACTIONABLE_DISCOVERY,
+    DiscoveryAdmissionStatus.INCOMPLETE_CANDIDATE: ContextBlockReason.MISSING_PARAMETERS,
+    DiscoveryAdmissionStatus.UNSUPPORTED_OPERATION: ContextBlockReason.NO_SUPPORTED_CAPABILITY,
+    DiscoveryAdmissionStatus.MISSING_QUERY_SCOPE: ContextBlockReason.MISSING_PARAMETERS,
+    DiscoveryAdmissionStatus.OUT_OF_SCOPE_TARGET: ContextBlockReason.OUT_OF_SCOPE_TARGET,
+    DiscoveryAdmissionStatus.UNAUTHORIZED_TARGET: ContextBlockReason.UNAUTHORIZED_TARGET,
+    DiscoveryAdmissionStatus.INVALID_REQUEST: ContextBlockReason.UNSUPPORTED_SEMANTICS,
+    DiscoveryAdmissionStatus.BUDGET_EXHAUSTED: ContextBlockReason.BUDGET_EXHAUSTED,
+}
+
+
+def _unavailable_need(
+    need: ContextNeed,
+    refused: Sequence[DiscoveryAdmission],
+    stopped: Sequence[DiscoveryAttempt],
+    shared_attempt: bool,
+) -> tuple[DiscoverySkip, ContextBlockReason | None]:
+    plan_status = DiscoveryPlanStatus.OPTIONS_AVAILABLE
+    if shared_attempt:
+        return DiscoverySkip(
+            need_id=need.need_id,
+            plan_status=plan_status,
+            detail="equivalent query already attempted this round",
+        ), None
+    if refused:
+        priority = {
+            DiscoveryAdmissionStatus.ALREADY_REQUESTED: 0,
+            DiscoveryAdmissionStatus.BUDGET_EXHAUSTED: 1,
+        }
+        admission = min(refused, key=lambda item: priority.get(item.status, 2))
+        return DiscoverySkip(
+            need_id=need.need_id,
+            plan_status=plan_status,
+            admission_status=admission.status,
+            detail=admission.detail,
+        ), _ADMISSION_BLOCK_REASONS.get(admission.status)
+    if stopped:
+        return DiscoverySkip(
+            need_id=need.need_id,
+            plan_status=plan_status,
+            detail=stopped[0].detail,
+        ), stopped[0].stop_reason
+    raise ContractViolation(f"no candidate outcome for discovery need {need.need_id}")
+
+
+def _resolve_from_context(
+    need: ContextNeed,
+    context: CaseContext,
+    view: NetworkContextView,
+    ledger: InMemoryEvidenceLedger,
+    inventory: AttestedInventory | None,
+) -> tuple[CaseContext, DiscoveryResolution | None]:
+    assessment = evaluate_context_need(need, network_view=view, ledger=ledger, inventory=inventory)
+    resolved = resolve_need_if_sufficient(context, assessment)
+    if resolved is context:
+        return context, None
+    return resolved, DiscoveryResolution(
+        need_id=need.need_id,
+        cause=DiscoveryResolutionCause.CURRENT_CONTEXT,
+        resolution_refs=assessment.supporting_refs,
+    )
+
+
+def _add_identity_need(context: CaseContext, parent: ContextNeed) -> CaseContext:
+    if parent.kind is ContextNeedKind.OBJECT_IDENTITY or not parent.related_symptom_indices:
+        return context
+    hints = ", ".join(parent.related_object_hints)
+    question = (
+        f"Which readable device do the object hints ({hints}) refer to?"
+        if hints
+        else f"Which readable device is relevant to this question: {parent.question}"
+    )
+    return add_context_needs(
+        context,
+        (
+            ContextNeedProposal(
+                kind=ContextNeedKind.OBJECT_IDENTITY,
+                question=question,
+                purpose=f"identify the device needed to investigate {parent.question}",
+                related_object_hints=parent.related_object_hints,
+                related_symptom_indices=parent.related_symptom_indices,
+            ),
+        ),
+        origin=ContextNeedOrigin.DISCOVERY,
+        source_refs=(parent.need_id,),
+    ).context
 
 
 __all__ = [

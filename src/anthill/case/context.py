@@ -60,6 +60,7 @@ from typing import Any
 
 from anthill.contracts.context import (
     CaseContext,
+    ContextBlockReason,
     ContextNeed,
     ContextNeedOrigin,
     ContextNeedStatus,
@@ -259,19 +260,32 @@ def resolve_context_need(
     return _transition(context, need_id, ContextNeedStatus.RESOLVED, resolution_refs=refs)
 
 
-def block_context_need(context: CaseContext, need_id: str, *, reason: str) -> CaseContext:
-    r"""标记这条需求当前无法合法回答（→ `BLOCKED`）。
-
-    阻塞只描述“这条需求卡住了”，不等于 Case 失败，也不等于范围必须改变。
-    """
-    if not reason.strip():
+def block_context_need(
+    context: CaseContext,
+    need_id: str,
+    *,
+    reason: str,
+    code: ContextBlockReason | None = None,
+) -> CaseContext:
+    """记录当前阻塞原因；相同原因重复提交保持幂等。"""
+    detail = reason.strip()
+    if not detail:
         raise ContractViolation(
             "CONTEXT_NEED_BLOCK_REQUIRES_REASON: a blocked need must say why"
         )
     need = _require(context, need_id)
-    if need.status is ContextNeedStatus.BLOCKED and need.blocked_reason == reason.strip():
-        return context
-    return _transition(context, need_id, ContextNeedStatus.BLOCKED, blocked_reason=reason.strip())
+    if need.status is ContextNeedStatus.BLOCKED:
+        if (need.block_code, need.blocked_reason) == (code, detail):
+            return context
+        return _commit(
+            context,
+            _copy_need(
+                need, revision=need.revision + 1, blocked_reason=detail, block_code=code
+            ),
+        )
+    return _transition(
+        context, need_id, ContextNeedStatus.BLOCKED, blocked_reason=detail, block_code=code
+    )
 
 
 def supersede_context_need(
@@ -327,6 +341,7 @@ def _transition(
     *,
     resolution_refs: tuple[str, ...] | None = None,
     blocked_reason: str = "",
+    block_code: ContextBlockReason | None = None,
     superseded_by: str | None = None,
 ) -> CaseContext:
     r"""把一条需求迁移到 `target`，返回新的 Case Context。
@@ -353,6 +368,7 @@ def _transition(
             need.resolution_refs if resolution_refs is None else resolution_refs
         ),
         blocked_reason=blocked_reason,
+        block_code=block_code,
         superseded_by=superseded_by,
     )
     return _commit(context, updated)

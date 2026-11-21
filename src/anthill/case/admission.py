@@ -305,6 +305,11 @@ def admit_discovery(
             DiscoveryAdmissionStatus.INCOMPLETE_CANDIDATE,
             f"{candidate.operation} has no target device",
         )
+    if not scope.ready:
+        return refuse(
+            DiscoveryAdmissionStatus.OUT_OF_SCOPE_TARGET,
+            f"scope is {scope.readiness.value}; device reads require a ready scope",
+        )
     if not scope.observes(device):
         return refuse(
             DiscoveryAdmissionStatus.OUT_OF_SCOPE_TARGET,

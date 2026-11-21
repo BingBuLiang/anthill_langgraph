@@ -510,7 +510,9 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "CONNECTIVITY (symptoms: 0)" in answer
     # 需求在 Case Context 里获得身份与状态：提议退化为不可变快照。
     assert "context-needs (case context rev" in answer
-    assert "[PENDING]" in answer
+    assert "[BLOCKED]" in answer
+    assert "blocked: [UNSUPPORTED_SEMANTICS]" in answer
+    assert "readiness: READY" in answer
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
 
 
@@ -614,7 +616,7 @@ def test_open_need_triggers_one_authorized_discovery_read(
     else:
         assert "evidence: INCOMPLETE ev:" in answer
         assert "assessment: PARTIAL (INCOMPLETE_COVERAGE)" in answer
-        assert "[PENDING]" in answer
+        assert "[ACTIVE]" in answer
         assert "resolved-by:" not in answer
     # 邻居存在不等于物理直连，也不等于会话已被验证。
     assert "PHYSICAL_LINK" not in answer

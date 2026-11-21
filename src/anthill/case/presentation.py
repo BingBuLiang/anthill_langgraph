@@ -304,7 +304,8 @@ def _context_need_lines(
             if need.resolution_refs:
                 lines.append("    resolved-by: " + ", ".join(need.resolution_refs))
             if need.blocked_reason:
-                lines.append(f"    blocked: {need.blocked_reason}")
+                code = f"[{need.block_code.value}] " if need.block_code is not None else ""
+                lines.append(f"    blocked: {code}{need.blocked_reason}")
             if need.superseded_by:
                 lines.append(f"    superseded-by: {need.superseded_by}")
         return lines
@@ -421,6 +422,13 @@ def _discovery_lines(passed: DiscoveryPass) -> list[str]:
                 f"  - {resolution.need_id} [{source}] refs: "
                 + ", ".join(resolution.resolution_refs)
             )
+    progress = passed.progress
+    lines.append(
+        f"  progress: {len(progress.new_evidence_refs)} new evidence fact(s), "
+        f"{len(progress.new_relation_refs)} new relation(s), "
+        f"{len(progress.changed_need_ids)} need change(s), "
+        f"scope changed={str(progress.scope_changed).lower()}"
+    )
     if not (passed.executions or passed.skips or passed.deferred or passed.resolutions):
         lines.append("  (no open context need)")
     lines.append(

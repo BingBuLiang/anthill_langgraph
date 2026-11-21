@@ -15,6 +15,8 @@ r"""P3-C：一次受准入的只读如何提交为可信的上下文增量。
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from anthill.case.admission import DiscoveryAdmissionStatus, admit_discovery
@@ -31,7 +33,14 @@ from anthill.case.need_evaluation import AssessmentReason, NeedCoverage
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.presentation import render_task_initialization
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind, ContextNeedStatus
+from anthill.contracts.context import (
+    CaseContext,
+    ContextBlockReason,
+    ContextNeed,
+    ContextNeedKind,
+    ContextNeedOrigin,
+    ContextNeedStatus,
+)
 from anthill.contracts.discovery import (
     DiscoveryCandidate,
     DiscoveryIntent,
@@ -132,6 +141,8 @@ def gateway(
     *,
     case: CaseRecord,
     responses=None,
+    capabilities: CapabilityRegistry | None = None,
+    permissions: ReadPermissionPolicy | None = None,
 ) -> GatekeepingReadGateway:
     return GatekeepingReadGateway(
         FakeReadGateway(
@@ -140,9 +151,9 @@ def gateway(
             else {("CE", READ_BGP_PEER_STATUS): _PEER_PAYLOAD}
         ),
         case=case,
-        capabilities=CapabilityRegistry([capability()]),
+        capabilities=capabilities or CapabilityRegistry([capability()]),
         observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy({READ_BGP_PEER_STATUS}),
+        permissions=permissions or ReadPermissionPolicy({READ_BGP_PEER_STATUS}),
     )
 
 
@@ -267,8 +278,8 @@ def run(**overrides):
     context = overrides.pop("context", case_context(need()))
     ledger = overrides.pop("ledger_", InMemoryEvidenceLedger())
     network_view = overrides.pop("network_view_", initial_network_context(_CASE))
-    capabilities = CapabilityRegistry([capability()])
-    permissions = ReadPermissionPolicy({READ_BGP_PEER_STATUS})
+    capabilities = overrides.pop("capabilities", CapabilityRegistry([capability()]))
+    permissions = overrides.pop("permissions", ReadPermissionPolicy({READ_BGP_PEER_STATUS}))
     budget = overrides.pop("budget", BudgetLedger({BudgetResource.NETWORK_READ: 2}))
     return run_context_discovery(
         case=case,
@@ -279,7 +290,10 @@ def run(**overrides):
         capabilities=capabilities,
         permissions=permissions,
         budget=budget,
-        gateway=gateway(case=case, responses=overrides.pop("responses_", None)),
+        gateway=gateway(
+            case=case, responses=overrides.pop("responses_", None),
+            capabilities=capabilities, permissions=permissions,
+        ),
         max_reads=overrides.pop("max_reads", 1),
         inventory=overrides.pop("inventory", _INVENTORY),
         query_scope=overrides.pop("query_scope", _QUERY_SCOPE),
@@ -400,7 +414,7 @@ async def test_interpretation_failure_leaves_a_gap_not_a_fact() -> None:
     assert gap.reason is DerivationGapReason.NO_EVIDENCE
     assert passed.network_view.relations == ()
     assert passed.network_view.revision == 0
-    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.context.needs[0].status is ContextNeedStatus.ACTIVE
     assert passed.resolutions == ()
 
 
@@ -422,7 +436,7 @@ async def test_empty_peer_list_without_absence_proof_yields_no_evidence() -> Non
     assert increment.evidence_refs == ()
     assert increment.relation_refs == ()
     assert passed.network_view.relations == ()
-    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.context.needs[0].status is ContextNeedStatus.ACTIVE
     assert passed.resolutions == ()
 
 
@@ -522,7 +536,7 @@ async def test_partial_peer_listing_only_answers_a_matching_positive_witness(
         assert passed.context.needs[0].status is ContextNeedStatus.RESOLVED
         assert passed.resolutions[0].resolution_refs == increment.evidence_refs
     else:
-        assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+        assert passed.context.needs[0].status is ContextNeedStatus.ACTIVE
         assert passed.resolutions == ()
 
 
@@ -645,6 +659,7 @@ async def test_exhausted_budget_is_reported_without_reading_the_device() -> None
 
     (skip,) = passed.skips
     assert skip.admission_status is DiscoveryAdmissionStatus.BUDGET_EXHAUSTED
+    assert passed.context.needs[0].block_code is ContextBlockReason.BUDGET_EXHAUSTED
     assert passed.reads == 0
 
 
@@ -677,12 +692,12 @@ async def test_gateway_failure_does_not_change_the_network_view() -> None:
 
     assert passed.reads == 1
     assert passed.executions[0].succeeded is False
-    # 读取失败不是“没有邻居”：提交后的视图与需求都保持原样。
+    # 临时故障留下活跃需求和空视图，允许随后重试。
     assert network_view.relations == ()
     assert passed.network_view.relations == ()
     assert passed.network_view.revision == 0
     assert context.needs[0].status is ContextNeedStatus.PENDING
-    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.context.needs[0].status is ContextNeedStatus.ACTIVE
     (increment,) = passed.increments
     assert increment.evidence_status is EvidenceReadStatus.ERROR
     assert increment.evidence_refs == ()
@@ -729,3 +744,240 @@ def test_discovery_pass_rejects_inconsistent_counters() -> None:
             context=case_context(need()),
             network_view=initial_network_context(_CASE),
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_code", "read_count"),
+    [
+        (ObservationStatus.TIMED_OUT, ContextBlockReason.NO_PROGRESS, 2),
+        (ObservationStatus.UNSUPPORTED, ContextBlockReason.NO_SUPPORTED_CAPABILITY, 1),
+    ],
+)
+async def test_discovery_stops_repeating_an_unproductive_query(
+    status: ObservationStatus, expected_code: ContextBlockReason, read_count: int
+) -> None:
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 5})
+    ledger = InMemoryEvidenceLedger()
+    responses = {
+        ("CE", READ_BGP_PEER_STATUS): FakeResponse(
+            payload={}, status=status, error_code=status.value
+        )
+    }
+
+    first = await run(budget=budget, ledger_=ledger, responses_=responses)
+    assert first.scope is not None
+    assert first.context.needs[0].status is (
+        ContextNeedStatus.ACTIVE if read_count == 2 else ContextNeedStatus.BLOCKED
+    )
+    second = await run(
+        previous=first,
+        context=first.context,
+        network_view_=first.network_view,
+        scope=first.scope,
+        budget=budget,
+        ledger_=ledger,
+        responses_=responses,
+    )
+    assert second.scope is not None
+    third = await run(
+        previous=second,
+        context=second.context,
+        network_view_=second.network_view,
+        scope=second.scope,
+        budget=budget,
+        ledger_=ledger,
+        responses_=responses,
+    )
+
+    assert budget.used[BudgetResource.NETWORK_READ] == read_count
+    assert second.context.needs[0].status is ContextNeedStatus.BLOCKED
+    assert second.context.needs[0].block_code is expected_code
+    assert third.context is second.context
+    assert third.reads == 0
+    assert third.scope is second.scope
+    assert second.scope.ready
+    assert not third.progress.has_progress
+    assert third.progress.remaining_need_ids == ("need:1",)
+    assert ledger.active_for_case(_CASE) == ()
+
+
+async def test_repeated_partial_evidence_preserves_provenance_without_progress() -> None:
+    ledger = InMemoryEvidenceLedger()
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    partial = {**_PEER_PAYLOAD, "completeness": "PARTIAL", "total_peers": 2}
+    responses = {("CE", READ_BGP_PEER_STATUS): partial}
+
+    first = await run(budget=budget, ledger_=ledger, responses_=responses)
+    assert first.scope is not None
+    second = await run(
+        previous=first,
+        context=first.context,
+        network_view_=first.network_view,
+        scope=first.scope,
+        budget=budget,
+        ledger_=ledger,
+        responses_=responses,
+    )
+
+    assert first.progress.new_evidence_refs == first.increments[0].evidence_refs
+    assert first.progress.new_relation_refs == first.increments[0].added_relation_refs
+    assert second.progress.new_evidence_refs == ()
+    assert second.progress.new_relation_refs == ()
+    assert second.context.needs[0].block_code is ContextBlockReason.NO_PROGRESS
+    assert len(ledger.active_for_case(_CASE)) == 2
+    assert second.increments[0].evidence_refs != first.increments[0].evidence_refs
+
+
+async def test_new_evidence_from_a_retry_keeps_the_path_open() -> None:
+    ledger = InMemoryEvidenceLedger()
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    payload = {**_PEER_PAYLOAD, "completeness": "PARTIAL", "total_peers": 3}
+    first = await run(
+        budget=budget,
+        ledger_=ledger,
+        responses_={("CE", READ_BGP_PEER_STATUS): payload},
+    )
+    assert first.scope is not None
+    peers = [*payload["peers"], {"peer": "192.0.2.6", "remote_as": 65002, "state": "Active"}]
+    expanded = {**payload, "peers": peers, "displayed_peers": len(peers)}
+
+    second = await run(
+        previous=first,
+        context=first.context,
+        network_view_=first.network_view,
+        scope=first.scope,
+        budget=budget,
+        ledger_=ledger,
+        responses_={("CE", READ_BGP_PEER_STATUS): expanded},
+    )
+
+    assert second.context.needs[0].status is ContextNeedStatus.ACTIVE
+    assert second.attempts[0].stop_reason is None
+    assert second.progress.new_evidence_refs == second.increments[0].evidence_refs
+    assert len(second.progress.new_relation_refs) == 1
+    assert second.progress.changed_need_ids == ()
+
+
+async def test_two_needs_share_the_same_query_without_a_second_charge() -> None:
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    passed = await run(
+        context=case_context(
+            need(),
+            need("need:2", question="List CE BGP neighbors for comparison"),
+        ),
+        responses_={
+            ("CE", READ_BGP_PEER_STATUS): FakeResponse(
+                payload={}, status=ObservationStatus.TIMED_OUT, error_code="TIMEOUT"
+            )
+        },
+        budget=budget,
+        max_reads=3,
+    )
+    assert passed.reads == 1
+    assert budget.used[BudgetResource.NETWORK_READ] == 1
+    assert "equivalent query already attempted" in passed.skips[0].detail
+    assert passed.context.needs[1].block_code is None
+
+
+class AlternativePeerCapability(BgpPeerStatusCapability):
+    operation: ClassVar[str] = "ALTERNATIVE_PEER_STATUS"
+
+
+@pytest.mark.parametrize("deny_first", [False, True])
+async def test_discovery_uses_an_alternative_when_first_candidate_is_unavailable(
+    deny_first: bool,
+) -> None:
+    operation = AlternativePeerCapability.operation
+    capabilities = CapabilityRegistry(
+        [
+            AlternativePeerCapability(parser_version="test", semantic_model_version="test"),
+            capability(),
+        ]
+    )
+    permissions = ReadPermissionPolicy(
+        set(capabilities.operations), {operation} if deny_first else set()
+    )
+    responses = {
+        ("CE", operation): FakeResponse(
+            payload={}, status=ObservationStatus.UNSUPPORTED, error_code="UNSUPPORTED"
+        ),
+        ("CE", READ_BGP_PEER_STATUS): _PEER_PAYLOAD,
+    }
+    ledger = InMemoryEvidenceLedger()
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    first = await run(
+        budget=budget,
+        ledger_=ledger,
+        responses_=responses,
+        capabilities=capabilities,
+        permissions=permissions,
+    )
+    if deny_first:
+        assert first.executions[0].admission.operation == READ_BGP_PEER_STATUS
+        assert first.context.needs[0].status is ContextNeedStatus.RESOLVED
+        assert budget.used[BudgetResource.NETWORK_READ] == 1
+    else:
+        assert first.scope is not None
+        assert first.context.needs[0].status is ContextNeedStatus.ACTIVE
+        second = await run(
+            previous=first,
+            context=first.context,
+            network_view_=first.network_view,
+            scope=first.scope,
+            budget=budget,
+            ledger_=ledger,
+            responses_=responses,
+            capabilities=capabilities,
+            permissions=permissions,
+        )
+        assert second.executions[0].admission.operation == READ_BGP_PEER_STATUS
+        assert second.context.needs[0].status is ContextNeedStatus.RESOLVED
+        assert budget.used[BudgetResource.NETWORK_READ] == 2
+
+
+@pytest.mark.parametrize("frontier", [frozenset(), frozenset({"CE"})])
+async def test_empty_scope_is_blocked_only_after_its_paths_are_exhausted(
+    frontier: frozenset[str],
+) -> None:
+    empty = InvestigationScope(
+        scope_id=f"scope:{_CASE}:0",
+        case_id=_CASE,
+        revision=0,
+        readiness=ScopeReadiness.DISCOVERY_REQUIRED,
+        readiness_detail="no known target in scope",
+        frontier_targets=frontier,
+    )
+    passed = await run(
+        scope=empty, context=case_context(need(kind=ContextNeedKind.PHYSICAL_ADJACENCY))
+    )
+
+    assert passed.scope is not None
+    assert passed.context.needs[0].block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY
+    assert passed.reads == 0
+    assert passed.scope.observation_targets == frozenset()
+    assert passed.scope.readiness is (
+        ScopeReadiness.DISCOVERY_REQUIRED if frontier else ScopeReadiness.BLOCKED
+    )
+    assert passed.scope.revision == (0 if frontier else 1)
+    assert passed.progress.scope_changed is (not frontier)
+
+
+async def test_missing_target_produces_a_traceable_identity_need_once() -> None:
+    parent = need(hints=("provider edge",))
+    first = await run(context=case_context(parent))
+    assert first.scope is not None
+    blocked, identity = first.context.needs
+
+    assert blocked.block_code is ContextBlockReason.MISSING_OBJECT_IDENTITY
+    assert identity.kind is ContextNeedKind.OBJECT_IDENTITY
+    assert identity.origin is ContextNeedOrigin.DISCOVERY
+    assert identity.source_refs == (parent.need_id,)
+    assert identity.related_object_hints == parent.related_object_hints
+    assert first.reads == 0
+
+    second = await run(previous=first, scope=first.scope, context=first.context)
+    assert [item.need_id for item in second.context.needs] == [
+        parent.need_id,
+        identity.need_id,
+    ]
+    assert second.reads == 0

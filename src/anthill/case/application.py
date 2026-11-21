@@ -333,7 +333,7 @@ class VerificationCaseApplication:
         if not self._plans:
             # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
             #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
-            #     回答；读取失败或证据不足时，需求保持开放。范围版本不因此改变。
+            #     回答；发现停滞与范围就绪状态各自由 Host 评估。
             discovery = await self._discover(
                 case=case,
                 scope=scope,
@@ -345,6 +345,7 @@ class VerificationCaseApplication:
             if discovery is not None:
                 case_context = discovery.context
                 network_context = discovery.network_view
+                scope = discovery.scope or scope
             return CaseRunResult(
                 case_id=case.case_id,
                 status=CaseStatus.CREATED,
