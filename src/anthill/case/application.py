@@ -90,7 +90,7 @@ from anthill.contracts.goals import (
     VerificationPurpose,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
-from anthill.diagnosis.verification_agent import (
+from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )

@@ -14,7 +14,7 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import GoalResolutionStatus, VerificationGoal, VerificationPlanProposal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.verification_agent import (
+from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )

@@ -1,7 +1,7 @@
 """Goal-level hypothesis verification."""
 
-from anthill.diagnosis.verification_agent.agent import HypothesisVerificationAgent
-from anthill.diagnosis.verification_agent.planner import (
+from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
+from anthill.diagnosis.hypothesis_verification.planner import (
     FakeVerificationPlanner,
     VerificationPlanner,
 )

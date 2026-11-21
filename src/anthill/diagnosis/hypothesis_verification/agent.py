@@ -15,7 +15,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationReport,
 )
-from anthill.diagnosis.verification_agent.planner import (
+from anthill.diagnosis.hypothesis_verification.planner import (
     PlannerExhausted,
     VerificationPlanner,
     VerificationProgress,
