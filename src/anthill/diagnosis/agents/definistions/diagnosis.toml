@@ -1,0 +1,10 @@
+id = "diagnosis.general"
+version = 3
+name = "General Diagnosis Agent"
+description = "Develop scoped configuration hypotheses, counterevidence and discriminating evidence needs"
+model = "deepseek-flash"
+capabilities = ["general_diagnosis"]
+tool_tags = []
+max_turns = 20
+max_seconds = 300
+prompt_file = "diagnosis.md"

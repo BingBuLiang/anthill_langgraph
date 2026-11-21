@@ -1,0 +1,10 @@
+id = "diagnosis.verifier"
+version = 3
+name = "Hypothesis Verification Subagent"
+description = "Select scoped network evidence for a parent hypothesis one verification round at a time"
+model = "deepseek-flash"
+capabilities = ["hypothesis_verification"]
+tool_tags = []
+max_turns = 40
+max_seconds = 30
+prompt_file = "verifier.md"
