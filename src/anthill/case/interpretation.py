@@ -38,9 +38,21 @@ v1 只做确定性规则，而且**只保证处理规则覆盖得到的部分**�
 
 因此本模块同时提供两个入口：`interpret_task()` 要求解释完整，
 `draft_interpretation()` 允许 $\hat g$ 为空。后者配合
-`anthill.case.scoping_agent.detect_gaps()` 判断“哪些没处理”，再由 Application
+`anthill.diagnosis.scoping.detect_gaps()` 判断“哪些没处理”，再由 Application
 决定是调用 Agent 还是直接拒绝。换成 LLM 时输出必须仍是 `TaskInterpretation`，
 并继续经过 `ResolvePolicy`；模型输出不得直接写入 `TaskContract.readable_devices`。
+
+**本模块也提供线索派生**
+
+`extract_seeds()`、`normalize_device_name()`、`infer_protocol_domains()` 只从
+$\hat g,\hat\eta,\hat\omega$ 派生线索，不读环境、不构造范围、不授予权限：
+
+- 种子 $S_0$ 是派生结果，不是与 $g,\eta$ 并列的第二个事实来源；
+- 设备名规范化不证明对象就是设备，是否真实存在仍由可信拓扑决定；
+- 协议域只是“先看哪里”的提示，不是能力声明。
+
+Scoping（`anthill.case.scoping`）与缺口判定（`anthill.diagnosis.scoping`）
+因此都只依赖本模块，而不必互相依赖。
 """
 
 from __future__ import annotations
@@ -194,6 +206,31 @@ _PROTOCOL_ACRONYMS = frozenset(
         "OS",
         "VM",
     }
+)
+
+# 协议域关键词：只用于给 General Diagnosis 一个起点，不是能力声明。
+_DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "bgp",
+        (
+            "bgp",
+            "route-advertisement",
+            "export-policy",
+            "import-policy",
+            "route-selection",
+            "loc-rib",
+            "adj-rib",
+        ),
+    ),
+    ("ospf", ("ospf",)),
+    ("vrrp", ("vrrp", "dual-master", "dual master", "virtual router", "双主")),
+    ("vlan", ("vlan", "vlanif", "trunk")),
+    ("l2", ("stp", "lacp", "eth-trunk", "port-channel", "链路聚合")),
+    ("mpls", ("mpls", "ldp", "vpnv4")),
+    ("nat", ("nat", "地址转换")),
+    ("acl", ("acl", "访问控制")),
+    ("routing-policy", ("route-policy", "route-map", "路由策略")),
+    ("forwarding", ("forwarding", "fib", "转发表")),
 )
 
 # 症状标记：命中即认为该句报告了一个可识别的异常。
@@ -553,6 +590,60 @@ def _unique_objects(tokens: Iterable[str]) -> tuple[str, ...]:
         if cleaned not in unique:
             unique.append(cleaned)
     return tuple(unique)
+
+
+def normalize_device_name(hint: str) -> str:
+    r"""把对象线索规范化成设备标识候选。
+
+    只做保守变换：去空白、去标点、空格转下划线、转大写。它不保证该名字是设备：
+    `Core_SW_02` 可能是设备，`Vlanif120` 只是接口，`10.10.10.10` 只是地址。
+    是否真的是设备，由 `known_topology` 决定。
+    """
+    cleaned = hint.strip().strip(".,;:()[]'\"")
+    return re.sub(r"\s+", "_", cleaned).upper()
+
+
+def extract_seeds(
+    *, goal: DiagnosisGoal, reported_context: Iterable[ReportedContextItem]
+) -> tuple[str, ...]:
+    r"""$S_0=\operatorname{ExtractSeeds}(g,\eta)$。
+
+    种子是**派生结果**，不是独立事实来源：它只由症状的对象线索与报告上下文生成，
+    因此不会与 $g,\eta$ 互相矛盾。顺序保留首次出现次序，可作为探索优先级。
+    """
+    seeds: list[str] = []
+    for symptom in goal.symptoms:
+        seeds.extend(symptom.object_hints)
+    for item in reported_context:
+        seeds.extend(object_hints(item.statement))
+    unique: list[str] = []
+    for seed in seeds:
+        if seed and seed not in unique:
+            unique.append(seed)
+    return tuple(unique)
+
+
+def infer_protocol_domains(
+    *,
+    goal: DiagnosisGoal,
+    reported_context: Iterable[ReportedContextItem],
+    output_spec: OutputSpec | None = None,
+) -> frozenset[str]:
+    r"""从症状、上下文与输出规格推断相关协议 / 功能域。
+
+    这些域只是“值得先看哪里”的提示：$\Pi$ 既不是能力声明，也不授权任何查询。
+    """
+    parts = [symptom.description for symptom in goal.symptoms]
+    parts.extend(item.statement for item in reported_context)
+    if output_spec is not None:
+        parts.extend(output_spec.allowed_fault_reasons)
+        parts.extend(output_spec.fields)
+    haystack = " ".join(parts).casefold()
+    return frozenset(
+        domain
+        for domain, keywords in _DOMAIN_KEYWORDS
+        if any(keyword in haystack for keyword in keywords)
+    )
 
 
 def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:

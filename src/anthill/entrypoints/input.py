@@ -24,9 +24,9 @@ from pathlib import Path
 from pydantic import Field, field_validator
 
 from anthill.case.interpretation import TaskInterpretationDraft, draft_interpretation
-from anthill.case.scoping_agent import InterpretationGap, detect_gaps
 from anthill.contracts.base import StrictModel
 from anthill.contracts.goals import VerificationPlanProposal
+from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
 
 
 class ScenarioTaskInput(StrictModel):

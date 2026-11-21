@@ -25,17 +25,28 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
 
 - 不发现拓扑：`known_topology` 只提供“哪些设备真实存在”，没有链路信息；
 - 不生成 Claim、Hypothesis 或 VerificationGoal；
-- 不授予任何读取权限：`observation_targets` 是“要看哪里”，不是“允许读什么”。
+- 不授予任何读取权限：`observation_targets` 是“要看哪里”，不是“允许读什么”；
+- 不定义“什么算对象线索”：种子、设备名规范化与协议域推断属于任务解释
+  （`anthill.case.interpretation`），本模块只消费它们的结果。
+
+**与 `anthill.diagnosis.scoping` 的分工**
+
+两者名字相近但层次不同：本模块是 Host 侧的 $\rho_t$ 构造（把已核定的
+$g,\eta,\pi$ 变成范围，并随诊断扩域）；`anthill.diagnosis.scoping` 是 Agent 侧的
+任务解释补齐（端口、缺口判定、合并规则），不碰范围，也不碰授权。
 """
 
 from __future__ import annotations
 
-import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Sequence
 
-from anthill.case.interpretation import object_hints
+from anthill.case.interpretation import (
+    extract_seeds,
+    infer_protocol_domains,
+    normalize_device_name,
+)
 from anthill.case.policies.fault_targets import fault_search_targets
-from anthill.contracts.case import DiagnosisGoal, OutputSpec, ReportedContextItem, TaskContract
+from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.scopes import (
     InvestigationScope,
@@ -43,85 +54,6 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
     ScopePrior,
 )
-
-# 协议域关键词：只用于给 General Diagnosis 一个起点，不是能力声明。
-_DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "bgp",
-        (
-            "bgp",
-            "route-advertisement",
-            "export-policy",
-            "import-policy",
-            "route-selection",
-            "loc-rib",
-            "adj-rib",
-        ),
-    ),
-    ("ospf", ("ospf",)),
-    ("vrrp", ("vrrp", "dual-master", "dual master", "virtual router", "双主")),
-    ("vlan", ("vlan", "vlanif", "trunk")),
-    ("l2", ("stp", "lacp", "eth-trunk", "port-channel", "链路聚合")),
-    ("mpls", ("mpls", "ldp", "vpnv4")),
-    ("nat", ("nat", "地址转换")),
-    ("acl", ("acl", "访问控制")),
-    ("routing-policy", ("route-policy", "route-map", "路由策略")),
-    ("forwarding", ("forwarding", "fib", "转发表")),
-)
-
-
-def normalize_device_name(hint: str) -> str:
-    r"""把对象线索规范化成设备标识候选。
-
-    只做保守变换：去空白、去标点、空格转下划线、转大写。它不保证该名字是设备：
-    `Core_SW_02` 可能是设备，`Vlanif120` 只是接口，`10.10.10.10` 只是地址。
-    是否真的是设备，由 `known_topology` 决定。
-    """
-    cleaned = hint.strip().strip(".,;:()[]'\"")
-    return re.sub(r"\s+", "_", cleaned).upper()
-
-
-def extract_seeds(
-    *, goal: DiagnosisGoal, reported_context: Iterable[ReportedContextItem]
-) -> tuple[str, ...]:
-    r"""$S_0=\operatorname{ExtractSeeds}(g,\eta)$。
-
-    种子是**派生结果**，不是独立事实来源：它只由症状的对象线索与报告上下文生成，
-    因此不会与 $g,\eta$ 互相矛盾。顺序保留首次出现次序，可作为探索优先级。
-    """
-    seeds: list[str] = []
-    for symptom in goal.symptoms:
-        seeds.extend(symptom.object_hints)
-    for item in reported_context:
-        seeds.extend(object_hints(item.statement))
-    unique: list[str] = []
-    for seed in seeds:
-        if seed and seed not in unique:
-            unique.append(seed)
-    return tuple(unique)
-
-
-def infer_protocol_domains(
-    *,
-    goal: DiagnosisGoal,
-    reported_context: Iterable[ReportedContextItem],
-    output_spec: OutputSpec | None = None,
-) -> frozenset[str]:
-    r"""从症状、上下文与输出规格推断相关协议 / 功能域。
-
-    这些域只是“值得先看哪里”的提示：$\Pi$ 既不是能力声明，也不授权任何查询。
-    """
-    parts = [symptom.description for symptom in goal.symptoms]
-    parts.extend(item.statement for item in reported_context)
-    if output_spec is not None:
-        parts.extend(output_spec.allowed_fault_reasons)
-        parts.extend(output_spec.fields)
-    haystack = " ".join(parts).casefold()
-    return frozenset(
-        domain
-        for domain, keywords in _DOMAIN_KEYWORDS
-        if any(keyword in haystack for keyword in keywords)
-    )
 
 
 def initialize_scope(

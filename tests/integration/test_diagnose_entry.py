@@ -318,7 +318,7 @@ _FAKE_AGENT_MODULE = '''\
 """Test double for a natural-language Scoping Agent."""
 
 from anthill.case.interpretation import UserTaskConstraints
-from anthill.case.scoping_agent import ScopingAgentProposal
+from anthill.diagnosis.scoping import ScopingAgentProposal
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.scopes import ScopePrior
 

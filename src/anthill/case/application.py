@@ -56,6 +56,7 @@ from anthill.case.interpretation import (
     TaskInterpretation,
     UserTaskConstraints,
     draft_interpretation,
+    extract_seeds,
 )
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
@@ -70,13 +71,7 @@ from anthill.case.policies.resolution import (
     resolve_policy,
 )
 from anthill.case.presentation import render_task_initialization, render_verification_report
-from anthill.case.scoping import extract_seeds, grant_exact_targets, initialize_scope
-from anthill.case.scoping_agent import (
-    ScopingAgent,
-    ScopingAgentRequest,
-    detect_gaps,
-    merge_interpretation,
-)
+from anthill.case.scoping import grant_exact_targets, initialize_scope
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus, NegativeProofStatus
@@ -93,6 +88,12 @@ from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, Sc
 from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
+)
+from anthill.diagnosis.scoping import (
+    ScopingAgent,
+    ScopingAgentRequest,
+    detect_gaps,
+    merge_interpretation,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger

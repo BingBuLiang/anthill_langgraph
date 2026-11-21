@@ -18,18 +18,18 @@ from pydantic import ValidationError
 from anthill.case.interpretation import UserTaskConstraints, draft_interpretation
 from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
 from anthill.case.scoping import initialize_scope
-from anthill.case.scoping_agent import (
+from anthill.contracts.case import DiagnosisGoal, TaskContract
+from anthill.contracts.errors import TaskInterpretationError
+from anthill.contracts.scopes import ScopePrior
+from anthill.diagnosis.scoping import (
     InterpretationGap,
     ScopingAgentProposal,
     ScopingAgentRequest,
     detect_gaps,
     merge_interpretation,
 )
-from anthill.contracts.case import DiagnosisGoal, TaskContract
-from anthill.contracts.errors import TaskInterpretationError
-from anthill.contracts.scopes import ScopePrior
 
-_EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+_EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
 _VRRP_NODES = ("CORE_SW_01", "CORE_SW_02", "AGG_SW_01")
 _OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})

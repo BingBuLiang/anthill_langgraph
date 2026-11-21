@@ -32,9 +32,9 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
-from anthill.case.scoping_agent import ScopingAgent
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.errors import DomainError
+from anthill.diagnosis.scoping import ScopingAgent
 from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.input import (
     ScenarioInput,

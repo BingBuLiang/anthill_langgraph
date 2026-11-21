@@ -39,8 +39,8 @@ from pathlib import Path
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.ports import DiagnosisApplication
-from anthill.case.scoping_agent import ScopingAgent
 from anthill.contracts.goals import VerificationPlanProposal
+from anthill.diagnosis.scoping import ScopingAgent
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
 
 
