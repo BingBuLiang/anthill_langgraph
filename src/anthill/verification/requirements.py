@@ -526,6 +526,12 @@ class BgpRouteRequirementRule:
             if isinstance(capability := capabilities.get(operation), BgpRouteCapability)
             and capability.selection == args.selection
         ]
+        # 白名单只由**已知的** parser 版本构成：
+        # - 调用方显式给了 `parser_version`：就用它；
+        # - 否则取已注册路由能力声明的版本。
+        # 两者都拿不到时是**空集**，语义是“没有任何版本可用”，必须 fail closed。
+        # 这里绝不能用 `parsers or None`：空集是 falsy，一转手就变成“不施加约束”，
+        # 于是“没有解析器”会被当成“任何解析器都行”，把不该复用的证据放进判定。
         parsers = (
             {parser_version}
             if parser_version is not None
@@ -535,7 +541,7 @@ class BgpRouteRequirementRule:
         satisfied: dict[str, list[str]] = {}
         for record in evidence:
             support = route_support(
-                record, subject, args, evaluation, case_id=case_id, parser_versions=parsers or None
+                record, subject, args, evaluation, case_id=case_id, parser_versions=parsers
             )
             if support is not None:
                 need = witness if support else absence
@@ -593,6 +599,14 @@ class BgpRouteRequirementRule:
         """Offer each compatible exact-prefix read as a separate path."""
         if evaluation.target_time is not None:
             return [], "The live route capability cannot read a fixed target timestamp."
+        if not parsers:
+            # 空白名单是“没有任何版本可用”，不是“不设限制”。此时既不能复用已有
+            # 证据，也不应据此规划新读取：任何一次读取产出的记录都会带着一个
+            # 不在白名单里的 parser 版本，读回来同样不可用。
+            return [], (
+                "NO_SUPPORTED_PARSER: no registered capability supplies a parser version "
+                "for this claim, so no evidence may be reused and no read may be planned."
+            )
         if not capabilities:
             return [], "No supported capability can read the exact selected route."
 

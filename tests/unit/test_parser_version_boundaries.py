@@ -1,17 +1,23 @@
-r"""`parser_versions` 三种取值的边界行为（只刻画现状，不改验证语义）。
+r"""`parser_versions` 三种取值的边界行为。
 
-parser 白名单在同一个仓里有两种**不同**的约定，本模块把它们分别钉住：
+parser 白名单在同一个仓里出现过两种**不同**的约定，本模块把它们钉死为**一种**：
 
-1. `route_support(parser_versions: Set[str] | None)`：
-   `None` = **不施加该维度约束**；空集 = **不许可任何 parser**（排除全部记录）。
-2. `check_exists(parser_versions: Set[str])`：非可选，空集同样表示排除全部。
-3. `anthill.verification.requirements` 在内部以 `parsers or None` 传参：
-   当没有任何已注册路由能力时，它自己算出的空集会被降级成 `None`，
-   也就是**不施加约束**——与 (1)(2) 的空集语义相反。
+| 取值 | 语义 |
+| --- | --- |
+| `None` | 调用方**显式**声明“不施加该维度约束”（只允许在明知后果时使用） |
+| `frozenset()` / `set()` | 已确定没有任何版本可用 → **排除全部**（fail closed） |
+| `{v1, v2}` | 只允许这些版本 |
 
-第 3 条是当前实现的已知不一致（见 `route_support` 的 Notes）。本模块只记录
-这三种取值今天各自产生什么结果，为后续统一语义提供可执行的对照基线；
-它不断言哪一种约定"正确"，也不改变任何判定代码。
+覆盖面：
+
+1. `route_support(parser_versions: Set[str] | None)`：三种取值各自的结果；
+2. `check_exists(parser_versions: Set[str])`：非可选，空集同样排除全部；
+3. `anthill.verification.requirements`：**曾经**用 `parsers or None` 把自己算出的
+   空集降级成“不施加约束”。T03 已改为直接传集合，并给出
+   `NO_SUPPORTED_PARSER` 的显式原因；本模块改为保护这一新语义。
+
+T03 之后，`None` 不会再被任何生产调用路径意外产生：白名单为空意味着
+“没有解析器可用”，而不是“任何解析器都行”。
 """
 
 from datetime import UTC, datetime
@@ -174,27 +180,41 @@ def _route_claim() -> AtomicClaim:
     )
 
 
-def test_requirement_resolution_degrades_its_own_empty_set_to_no_constraint() -> None:
-    r"""需求解析侧的空集被 `parsers or None` 降级为"不施加约束"。
+def test_requirement_resolution_never_turns_an_empty_allowlist_into_no_constraint() -> None:
+    r"""没有任何已注册路由能力时，空集必须保持"无版本可用"，不得降级成"不约束"。
 
-    没有任何路由能力被注册时，规则自己算出的 `parsers` 是空集；若按
-    `route_support` 的空集语义处理，任何证据都无法复用，计划会一直要求重读。
-    当前实现选择降级为 `None`，于是已有见证仍被记为已满足。
+    旧实现写的是 `parsers or None`：空集是 falsy，一转手就成了“不施加约束”，
+    于是即使一个解析器都没注册，已有见证仍被记为已满足——这等于让
+    “不知道哪个版本可信”变成“哪个版本都可信”。
 
-    这是**已知不一致**，不是本测试要修正的行为：它记录的是"今天哪种情况会发生"。
+    T03 之后：空集按 fail closed 处理，见证不被复用，且计划给出
+    `NO_SUPPORTED_PARSER` 的显式原因，而不是悄悄变宽松。
     """
     plan = EvidenceRequirementResolver(CapabilityRegistry([])).resolve(
         _route_claim(), EVALUATION, case_id=CASE_ID, evidence=(WITNESS,)
     )
 
-    assert plan.satisfied_needs == {"bgp_route.witness": ["witness"]}
+    assert plan.satisfied_needs == {}
+    assert plan.query_options == []
+    assert plan.unresolved_reason is not None
+    assert plan.unresolved_reason.startswith("NO_SUPPORTED_PARSER")
+
+
+def test_requirement_resolution_fails_closed_for_an_absence_record_too() -> None:
+    r"""空集对负向证明方向同样收紧：不得把"没查到"读成"不存在"。"""
+    plan = EvidenceRequirementResolver(CapabilityRegistry([])).resolve(
+        _route_claim(), EVALUATION, case_id=CASE_ID, evidence=(ABSENCE,)
+    )
+
+    assert plan.satisfied_needs == {}
+    assert plan.query_options == []
 
 
 def test_requirement_resolution_does_not_degrade_a_non_empty_allowlist() -> None:
     r"""只要存在路由能力，白名单就非空，不兼容的证据不再被复用。
 
-    与上一条构成对照：差异不来自证据，而来自"注册表里有没有能力"改变了
-    传参是空集还是 `None`。
+    与上一条构成对照：差异不来自证据，而来自"注册表里有没有能力"决定了
+    白名单是空集还是非空集。
     """
     catalog = CapabilityRegistry(
         [
@@ -214,3 +234,30 @@ def test_requirement_resolution_does_not_degrade_a_non_empty_allowlist() -> None
     assert [option.need_ids for option in plan.query_options] == [
         ["bgp_route.witness", "bgp_route.absence"]
     ]
+
+
+def test_requirement_resolution_honours_an_explicit_parser_version() -> None:
+    r"""调用方显式给出的 `parser_version` 构成单元素白名单，不受能力声明影响。
+
+    这是"非空集"在解析侧的第三种来源：即使注册表里有别的版本，只有被显式指定的
+    那一个可以复用证据。
+    """
+    catalog = CapabilityRegistry(
+        [
+            BgpRouteCapability(
+                parser_version="parser-9",
+                semantic_model_version="bgp-1",
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            )
+        ]
+    )
+    plan = EvidenceRequirementResolver(catalog).resolve(
+        _route_claim(),
+        EVALUATION,
+        case_id=CASE_ID,
+        evidence=(WITNESS,),
+        parser_version="parser-1",
+    )
+
+    # 记录是 parser-1，白名单是 {parser-1} —— 证据可复用（正向见证）。
+    assert plan.satisfied_needs == {"bgp_route.witness": ["witness"]}

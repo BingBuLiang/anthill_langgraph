@@ -184,9 +184,13 @@ def route_support(
         evaluation: 本次验证上下文 $\chi$，含目标时间、配置/状态 Epoch
             与要求的语义模型版本。
         case_id: 当前诊断 Case 标识，用于拒绝跨 Case 的证据复用。
-        parser_versions: 允许复用的 parser 版本集合 $\Pi$；
-            `None` 表示**不施加该维度约束**（仅由 `assess_applicability`
-            的语义模型版本检查兜底），空集表示**不许可任何 parser**。
+        parser_versions: 允许复用的 parser 版本集合 $\Pi$。
+            **三种取值语义互不等价**（T03 已统一）：
+            `None` = 调用方**显式**声明“不施加该维度约束”；
+            `frozenset()` / `set()` = 已确定没有任何版本可用 → **排除全部**（fail closed）；
+            `{v1, v2}` = 只允许这些版本。
+            禁止用容器真假值在两者之间转换：`parsers or None` 会把空集悄悄
+            升级成无约束，从而让不兼容版本的证据参与判定。
 
     Returns:
         `True`（$\sigma=+1$）、`False`（$\sigma=-1$）或 `None`（$\bot$）。
@@ -198,10 +202,12 @@ def route_support(
         若后续需要精确的 `unresolved_reason` 与 $\Delta_{\mathrm{req}}$，
         应把返回值升级为四值枚举（正向 / 负向 / 方向不足 / 不适用）。
 
-        `parser_versions=None` 的语义与 `check_exists` 的
-        `parser_versions: Set[str]`（非可选）不一致：调用方传入空集时语义为
-        “全部排除”，而 `requirements` 侧以 `parsers or None` 传参时空集会被
-        降级为“不设约束”。两处语义应在统一后再固化，本模块只按传入值执行。
+        `parser_versions=None` 与 `check_exists` 的 `parser_versions: Set[str]`
+        （非可选）在类型上不同，但语义已经统一为“空集 = 排除全部”：
+        `None` 只保留给**显式**选择不加约束的调用方，而
+        `anthill.verification.requirements` 已改为直接传自己算出的集合
+        （见 T03），不再经过 `parsers or None` 的真假值转换。
+        因此“没有已注册解析器”不会被降级成“任何解析器都行”。
     """
     # 目标精确路由域：编码 device/vrf/afi_safi/table/prefix，域相等即身份相等。
     domain = subject.domain
