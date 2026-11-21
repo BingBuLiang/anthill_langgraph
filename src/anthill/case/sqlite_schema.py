@@ -84,6 +84,21 @@ MIGRATIONS = (
         PRIMARY KEY (case_id, round_number)
     );
     """,
+    """
+    CREATE TABLE case_inventories (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        source_ref TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, source_ref)
+    );
+    CREATE TABLE discovery_progress_events (
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, request_id),
+        FOREIGN KEY (case_id, request_id) REFERENCES discovery_executions(case_id, request_id)
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

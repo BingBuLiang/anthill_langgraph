@@ -24,7 +24,12 @@ from pydantic import Field, TypeAdapter
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import resolve_context_need
 from anthill.case.discovery import DiscoveryExecution
-from anthill.case.discovery_progress import DiscoveryAttempt, DiscoveryProgress
+from anthill.case.discovery_progress import (
+    DiscoveryAttempt,
+    DiscoveryProgress,
+    DiscoveryProgressEvent,
+)
+from anthill.case.inventory import AttestedInventory
 from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord
@@ -490,6 +495,41 @@ class DomainTransaction:
                 "observation": ObservationRecord.model_validate_json(row["observation"]),
             }
         )
+
+    def inventory(self, case_id: str, source_ref: str) -> AttestedInventory | None:
+        row = self._db.execute(
+            "SELECT payload FROM case_inventories WHERE case_id = ? AND source_ref = ?",
+            (case_id, source_ref),
+        ).fetchone()
+        return None if row is None else AttestedInventory.model_validate_json(row["payload"])
+
+    def append_inventory(self, case_id: str, inventory: AttestedInventory) -> None:
+        self._db.execute(
+            "INSERT INTO case_inventories VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            (case_id, inventory.source_ref, inventory.model_dump_json()),
+        )
+        if self.inventory(case_id, inventory.source_ref) != inventory:
+            raise ContractViolation(f"conflicting inventory source: {inventory.source_ref}")
+
+    def append_discovery_event(self, case_id: str, event: DiscoveryProgressEvent) -> None:
+        self._db.execute(
+            "INSERT INTO discovery_progress_events VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            (case_id, event.request_id, event.model_dump_json()),
+        )
+        row = self._one(
+            "SELECT payload FROM discovery_progress_events WHERE case_id = ? AND request_id = ?",
+            case_id,
+            event.request_id,
+        )
+        if DiscoveryProgressEvent.model_validate_json(row["payload"]) != event:
+            raise ContractViolation(f"conflicting discovery progress event: {event.request_id}")
+
+    def discovery_events(self, case_id: str) -> tuple[DiscoveryProgressEvent, ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM discovery_progress_events WHERE case_id = ? ORDER BY rowid",
+            (case_id,),
+        )
+        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
 
     def append_discovery_round(self, case_id: str, record: DiscoveryRoundRecord) -> None:
         self._db.execute(

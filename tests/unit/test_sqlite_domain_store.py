@@ -14,7 +14,7 @@ import pytest
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import activate_context_need
 from anthill.case.scoping import initialize_scope
-from anthill.case.sqlite_schema import SCHEMA_VERSION
+from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
@@ -115,6 +115,37 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_migrate_v1_preserves_previously_saved_case(
+    tmp_path: Path, store: SQLiteDomainStore
+) -> None:
+    path = tmp_path / "v1.sqlite3"
+    with store.transaction(write=False) as tx:
+        saved_case = tx.get(CASE_ID)
+        saved_context = tx.context(CASE_ID)
+        saved_scope = tx.scope(CASE_ID)
+    with sqlite3.connect(path) as db:
+        db.executescript(MIGRATIONS[0])
+        db.execute("PRAGMA user_version = 1")
+        db.execute("INSERT INTO cases VALUES (?, 0, ?)", (CASE_ID, saved_case.model_dump_json()))
+        db.execute("INSERT INTO scopes VALUES (?, 0, ?)", (CASE_ID, saved_scope.model_dump_json()))
+        db.execute("INSERT INTO case_contexts VALUES (?, ?)", (CASE_ID, saved_context.revision))
+        db.executemany(
+            "INSERT INTO context_needs VALUES (?, ?, ?, ?)",
+            (
+                (CASE_ID, need.need_id, need.revision, need.model_dump_json())
+                for need in saved_context.needs
+            ),
+        )
+
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        assert tx.get(CASE_ID) == saved_case
+        assert tx.scope(CASE_ID) == saved_scope
+        assert tx.context(CASE_ID) == saved_context
+        assert tx.discovery_events(CASE_ID) == ()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
 def test_open_refuses_newer_schema(tmp_path: Path) -> None:

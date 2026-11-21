@@ -39,9 +39,9 @@ r"""Context Discovery 的运行：一次受准入的只读，和一轮有上限�
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Self
+from typing import Protocol, Self
 
 from pydantic import Field, model_validator
 
@@ -86,6 +86,7 @@ from anthill.contracts.enums import (
     ObservationStatus,
 )
 from anthill.contracts.errors import ContractViolation, ObservationProcessingError
+from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import (
     ContextNeedKind,
@@ -515,6 +516,26 @@ class DiscoveryCommit:
     context: CaseContext
     network_view: NetworkContextView
     resolution: DiscoveryResolution | None = None
+    evidence: tuple[EvidenceRecord, ...] = ()
+
+
+class DiscoveryPersistence(Protocol):
+    """Commit each executed read before the discovery loop publishes its result."""
+
+    async def commit_attempt(
+        self,
+        execution: DiscoveryExecution,
+        result: DiscoveryCommit,
+        *,
+        round_number: int,
+        progress: DiscoveryProgress,
+        evidence_before: tuple[EvidenceRecord, ...],
+        budget_before: BudgetLedger,
+    ) -> None: ...
+
+    async def finish_round(
+        self, result: DiscoveryPass, *, active_evidence: tuple[EvidenceRecord, ...]
+    ) -> None: ...
 
 
 def commit_discovery(
@@ -640,6 +661,7 @@ def commit_discovery(
         context=committed_context,
         network_view=committed_view,
         resolution=resolution,
+        evidence=records,
     )
 
 
@@ -660,6 +682,7 @@ async def run_context_discovery(
     need_ids: Sequence[str] = (),
     request_id_prefix: str = "discovery",
     previous: DiscoveryPass | None = None,
+    persistence: DiscoveryPersistence | None = None,
 ) -> DiscoveryPass:
     r"""对未终态需求逐条规划、准入、执行并提交一轮受控发现。
 
@@ -689,6 +712,7 @@ async def run_context_discovery(
         request_id_prefix: 请求身份前缀；续轮请求身份另带轮次。
         previous: 上一轮结果；使用其 scope、context、network_view 和同一账本继续时，
             可以复用它的查询进展。条件改变且需重新采集时可用新前缀启动独立尝试。
+        persistence: 配置后逐次提交发现结果，再公布本地证据和预算变更。
 
     Returns:
         本轮结果，含提交后的 Case Context 与关系视图；需求顺序与
@@ -724,6 +748,7 @@ async def run_context_discovery(
     deferred: list[str] = []
     resolutions: list[DiscoveryResolution] = []
     current_context = context
+    persisted_context = context
     current_view = network_view
 
     for need in context.open_needs:
@@ -791,6 +816,7 @@ async def run_context_discovery(
         shared_attempt = False
         decision = None
         key = None
+        working_budget = budget if persistence is None else replace(budget)
         for candidate, candidate_key in options:
             history = None if candidate_key is None else attempts.get(candidate_key)
             if history is not None and history.stop_reason is not None:
@@ -808,7 +834,7 @@ async def run_context_discovery(
                 task=case.task,
                 capabilities=capabilities,
                 permissions=permissions,
-                budget=budget,
+                budget=working_budget,
                 request_id=request_id,
                 query_scope=query_scope,
             )
@@ -833,22 +859,21 @@ async def run_context_discovery(
 
         before_evidence = ledger.active_for_case(case.case_id)
         attempted_this_round.add(key)
-        execution = await execute_discovery(decision, gateway=gateway, budget=budget)
-        executions.append(execution)
+        execution = await execute_discovery(decision, gateway=gateway, budget=working_budget)
+        working_ledger = ledger if persistence is None else ledger.fork()
         commit = commit_discovery(
             execution,
             need=need,
             context=current_context,
             network_view=current_view,
-            ledger=ledger,
+            ledger=working_ledger,
             interpreter=interpreter,
             inventory=inventory,
         )
-        increments.append(commit.increment)
-        fresh_evidence = new_evidence_refs(before_evidence, ledger.active_for_case(case.case_id))
+        fresh_evidence = new_evidence_refs(
+            before_evidence, working_ledger.active_for_case(case.case_id)
+        )
         fresh_relations = new_relation_refs(current_view, commit.network_view)
-        evidence_delta.extend(fresh_evidence)
-        relation_delta.extend(fresh_relations)
         current_context = commit.context
         current_view = commit.network_view
         observation = execution.observation
@@ -878,6 +903,34 @@ async def run_context_discovery(
             )
         else:
             current_context = activate_context_need(current_context, need.need_id)
+
+        if persistence is not None:
+            reservation = decision.reservation_key
+            if reservation is None:
+                raise ContractViolation(f"RESERVATION_REQUIRED: {need.need_id}")
+            await persistence.commit_attempt(
+                execution,
+                replace(commit, context=current_context),
+                round_number=round_number,
+                progress=_discovery_progress(
+                    persisted_context,
+                    current_context,
+                    evidence_refs=fresh_evidence,
+                    relation_refs=fresh_relations,
+                ),
+                evidence_before=before_evidence,
+                budget_before=budget,
+            )
+            for record in commit.evidence:
+                ledger.append_once(record)
+            budget.reserve(reservation, dict(decision.reserved))
+            budget.commit(reservation, dict(execution.committed))
+            persisted_context = current_context
+
+        executions.append(execution)
+        increments.append(commit.increment)
+        evidence_delta.extend(fresh_evidence)
+        relation_delta.extend(fresh_relations)
 
     if evidence_delta or relation_delta:
         answered: set[str] = set()
@@ -912,22 +965,17 @@ async def run_context_discovery(
             scope, detail="no usable evidence, authorized frontier target, or actionable discovery"
         )
 
-    previous_needs = {need.need_id: need for need in context.needs}
-    return DiscoveryPass(
+    result = DiscoveryPass(
         case_id=case.case_id,
         round_number=round_number,
         scope=current_scope,
         attempts=tuple(attempts.values()),
-        progress=DiscoveryProgress(
-            new_evidence_refs=tuple(evidence_delta),
-            new_relation_refs=tuple(relation_delta),
-            changed_need_ids=tuple(
-                need.need_id
-                for need in current_context.needs
-                if need != previous_needs.get(need.need_id)
-            ),
+        progress=_discovery_progress(
+            context,
+            current_context,
+            evidence_refs=tuple(evidence_delta),
+            relation_refs=tuple(relation_delta),
             scope_changed=current_scope is not scope,
-            remaining_need_ids=tuple(need.need_id for need in open_needs),
         ),
         reads=len(executions),
         executions=tuple(executions),
@@ -937,6 +985,29 @@ async def run_context_discovery(
         resolutions=tuple(resolutions),
         context=current_context,
         network_view=current_view,
+    )
+    if persistence is not None:
+        await persistence.finish_round(result, active_evidence=ledger.active_for_case(case.case_id))
+    return result
+
+
+def _discovery_progress(
+    before: CaseContext,
+    after: CaseContext,
+    *,
+    evidence_refs: tuple[str, ...],
+    relation_refs: tuple[str, ...],
+    scope_changed: bool = False,
+) -> DiscoveryProgress:
+    previous_needs = {need.need_id: need for need in before.needs}
+    return DiscoveryProgress(
+        new_evidence_refs=evidence_refs,
+        new_relation_refs=relation_refs,
+        changed_need_ids=tuple(
+            need.need_id for need in after.needs if need != previous_needs.get(need.need_id)
+        ),
+        scope_changed=scope_changed,
+        remaining_need_ids=tuple(need.need_id for need in after.open_needs),
     )
 
 

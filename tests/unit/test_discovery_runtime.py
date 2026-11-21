@@ -15,6 +15,7 @@ r"""P3-C：一次受准入的只读如何提交为可信的上下文增量。
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -28,10 +29,12 @@ from anthill.case.discovery import (
     execute_discovery,
     run_context_discovery,
 )
+from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.inventory import attested_inventory
 from anthill.case.need_evaluation import AssessmentReason, NeedCoverage
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.presentation import render_task_initialization
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.context import (
     CaseContext,
@@ -981,3 +984,184 @@ async def test_missing_target_produces_a_traceable_identity_need_once() -> None:
         identity.need_id,
     ]
     assert second.reads == 0
+
+
+def _persistent_pass(
+    path: Path, context: CaseContext, investigation: InvestigationScope, budget: BudgetLedger
+) -> tuple[SQLiteDomainStore, SQLiteDiscoveryPersistence]:
+    store = SQLiteDomainStore(path)
+    view = initial_network_context(_CASE)
+    with store.transaction() as tx:
+        tx.create(CaseRecord(case_id=_CASE, task=task(*investigation.observation_targets)))
+        tx.create_scope(investigation)
+        tx.create_context(context)
+        tx.create_network_view(_CASE)
+        tx.create_budget(_CASE, "DISCOVERY", budget)
+    return store, SQLiteDiscoveryPersistence(
+        store, scope=investigation, context=context, network_view=view, inventory=_INVENTORY
+    )
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        "append_observation",
+        "append_evidence",
+        "register_relations",
+        "replace_context",
+        "replace_budget",
+        "append_execution",
+        "append_discovery_event",
+    ],
+)
+async def test_discovery_commit_rolls_back_after_each_write(tmp_path, monkeypatch, write) -> None:
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 1})
+    context = case_context(need())
+    investigation = scope("CE")
+    ledger = InMemoryEvidenceLedger()
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    original = getattr(DomainTransaction, write)
+
+    def fail_after_write(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        raise RuntimeError(write)
+
+    monkeypatch.setattr(DomainTransaction, write, fail_after_write)
+    with pytest.raises(RuntimeError, match=write):
+        await run(
+            context=context,
+            scope=investigation,
+            ledger_=ledger,
+            budget=budget,
+            persistence=persistence,
+        )
+
+    assert ledger.active_for_case(_CASE) == ()
+    assert budget.used == budget.planned == {}
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        assert tx.observations(_CASE) == ()
+        assert tx.evidence(_CASE) == ()
+        assert not tx.network_view(_CASE).relations
+        assert tx.context(_CASE) == context
+        assert tx.budget(_CASE, "DISCOVERY") == (0, budget)
+        assert tx.execution(_CASE, f"discovery:{context.needs[0].need_id}") is None
+        assert tx.discovery_events(_CASE) == ()
+        assert tx.discovery_rounds(_CASE) == ()
+
+
+async def test_later_attempt_rolls_back_and_keeps_first_commit(tmp_path, monkeypatch) -> None:
+    first, second = (
+        need(),
+        need("need:2", hints=("ISP",), question="Which BGP peers does ISP have?"),
+    )
+    context = case_context(first, second)
+    investigation = scope("CE", "ISP")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 2})
+    ledger = InMemoryEvidenceLedger()
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    original_read = GatekeepingReadGateway.read
+    original_append = DomainTransaction.append_discovery_event
+
+    async def read_with_snapshot(self, request):
+        # Obtaining a write lock here proves the Host doesn't keep one across a device read.
+        with store.transaction() as tx:
+            if request.device == "CE":
+                assert tx.observations(_CASE) == ()
+                assert tx.discovery_events(_CASE) == ()
+            else:
+                (record,) = tx.observations(_CASE)
+                assert record.device == "CE"
+                assert tx.context(_CASE).needs[0].status is ContextNeedStatus.RESOLVED
+                assert len(tx.discovery_events(_CASE)) == 1
+                assert tx.budget(_CASE, "DISCOVERY")[1].used == {BudgetResource.NETWORK_READ: 1}
+        return await original_read(self, request)
+
+    def fail_second_event(self, case_id, event):
+        original_append(self, case_id, event)
+        if event.request_id.endswith(second.need_id):
+            raise RuntimeError("second progress event")
+
+    monkeypatch.setattr(GatekeepingReadGateway, "read", read_with_snapshot)
+    monkeypatch.setattr(DomainTransaction, "append_discovery_event", fail_second_event)
+    with pytest.raises(RuntimeError, match="second progress event"):
+        await run(
+            task_=task("CE", "ISP"),
+            context=context,
+            scope=investigation,
+            ledger_=ledger,
+            budget=budget,
+            max_reads=2,
+            responses_={
+                ("CE", READ_BGP_PEER_STATUS): _PEER_PAYLOAD,
+                ("ISP", READ_BGP_PEER_STATUS): _PEER_PAYLOAD,
+            },
+            persistence=persistence,
+        )
+
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        (observation,) = tx.observations(_CASE)
+        (evidence,) = tx.evidence(_CASE)
+        (relation,) = tx.network_view(_CASE).relations
+        (event,) = tx.discovery_events(_CASE)
+        resolved, untouched = tx.context(_CASE).needs
+        assert resolved.status is ContextNeedStatus.RESOLVED
+        assert untouched == second
+        assert resolved.resolution_refs == relation.source_refs == (evidence.evidence_id,)
+        assert evidence.observation_id == observation.observation_id
+        assert event.progress.new_evidence_refs == (evidence.evidence_id,)
+        assert event.progress.new_relation_refs == (relation.relation_id,)
+        assert event.progress.changed_need_ids == (first.need_id,)
+        assert event.progress.remaining_need_ids == (second.need_id,)
+        first_execution = tx.execution(_CASE, event.request_id)
+        assert first_execution is not None and first_execution.observation == observation
+        assert tx.execution(_CASE, f"discovery:{second.need_id}") is None
+        assert tx.budget(_CASE, "DISCOVERY") == (1, budget)
+        assert tx.discovery_rounds(_CASE) == ()
+    assert ledger.active_for_case(_CASE) == (evidence,)
+    assert budget.used == {BudgetResource.NETWORK_READ: 1}
+
+
+async def test_recorded_timeout_commits_observation_budget_and_event(tmp_path) -> None:
+    context = case_context(need())
+    investigation = scope("CE")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 1})
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    failure = FakeResponse(payload={}, status=ObservationStatus.TIMED_OUT, error_code="TIMEOUT")
+    result = await run(
+        context=context,
+        scope=investigation,
+        budget=budget,
+        responses_={("CE", READ_BGP_PEER_STATUS): failure},
+        persistence=persistence,
+    )
+
+    with store.transaction(write=False) as tx:
+        (observation,) = tx.observations(_CASE)
+        (event,) = tx.discovery_events(_CASE)
+        assert observation.status is ObservationStatus.TIMED_OUT
+        assert tx.budget(_CASE, "DISCOVERY") == (1, budget)
+        assert budget.used == {BudgetResource.NETWORK_READ: 1}
+        assert tx.evidence(_CASE) == ()
+        assert tx.network_view(_CASE).relations == ()
+        assert tx.context(_CASE) == result.context
+        assert tx.context(_CASE).needs[0].status is ContextNeedStatus.ACTIVE
+        assert event.progress.changed_need_ids == (context.needs[0].need_id,)
+        assert tx.discovery_rounds(_CASE)[0].progress == result.progress
+
+
+async def test_zero_read_round_saves_inventory_resolution(tmp_path) -> None:
+    item = need(kind=ContextNeedKind.OBJECT_IDENTITY, question="Which device is CE?")
+    context = case_context(item)
+    investigation = scope("CE")
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 0})
+    store, persistence = _persistent_pass(tmp_path / "case.db", context, investigation, budget)
+    result = await run(
+        context=context, scope=investigation, budget=budget, max_reads=0, persistence=persistence
+    )
+    with store.transaction(write=False) as tx:
+        assert result.reads == 0
+        assert tx.context(_CASE).needs[0].resolution_refs == (_INVENTORY.source_ref,)
+        assert tx.inventory(_CASE, _INVENTORY.source_ref) == _INVENTORY
+        assert tx.discovery_events(_CASE) == ()
+        assert tx.discovery_rounds(_CASE)[0].progress.changed_need_ids == (item.need_id,)
+        assert tx.budget(_CASE, "DISCOVERY") == (0, budget)

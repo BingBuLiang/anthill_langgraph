@@ -67,6 +67,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
+from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.interpretation import (
     TaskInterpretation,
     UserTaskConstraints,
@@ -88,7 +89,7 @@ from anthill.case.policies.resolution import (
 )
 from anthill.case.presentation import render_task_initialization, render_verification_report
 from anthill.case.scoping import grant_exact_targets, initialize_scope
-from anthill.case.sqlite_store import DiscoveryRoundRecord, DomainTransaction, SQLiteDomainStore
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
@@ -187,7 +188,7 @@ class VerificationCaseApplication:
         discovery_reads: 初始化阶段一轮受控发现允许的只读次数；0 表示只规划不执行。
         discovery_scope: 发现读取使用的查询作用域；默认取当前实验模板的作用域，
             为空时准入会给出 `MISSING_QUERY_SCOPE`，不会去猜设备默认值。
-        domain_store: SQLite 仓储。提供时保存初始化与已完成轮次的领域状态。
+        domain_store: SQLite 仓储。提供时保存初始化与每次发现执行的领域状态。
     """
 
     def __init__(
@@ -344,7 +345,6 @@ class VerificationCaseApplication:
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
         if not self._plans:
             ledger = InMemoryEvidenceLedger()
-            observations = InMemoryObservationStore()
             budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
             if self._domain_store is not None:
                 await to_thread(
@@ -369,21 +369,8 @@ class VerificationCaseApplication:
                 capabilities=capabilities,
                 ledger=ledger,
                 budget=budget,
-                observations=observations,
             )
             if discovery is not None:
-                if self._domain_store is not None:
-                    await to_thread(
-                        self._persist_discovery,
-                        self._domain_store,
-                        discovery,
-                        scope,
-                        case_context,
-                        network_context,
-                        ledger,
-                        observations,
-                        budget,
-                    )
                 case_context = discovery.context
                 network_context = discovery.network_view
                 scope = discovery.scope or scope
@@ -512,43 +499,6 @@ class VerificationCaseApplication:
             tx.create_budget(case.case_id, stage, budget)
 
     @staticmethod
-    def _persist_discovery(
-        store: SQLiteDomainStore,
-        result: DiscoveryPass,
-        scope: InvestigationScope,
-        context: CaseContext,
-        view: NetworkContextView,
-        ledger: InMemoryEvidenceLedger,
-        observations: InMemoryObservationStore,
-        budget: BudgetLedger,
-    ) -> None:
-        with store.transaction() as tx:
-            if tx.scope(result.case_id) != scope:
-                raise ContractViolation(f"SCOPE_REVISION_CONFLICT: {result.case_id}")
-            VerificationCaseApplication._persist_material(tx, result.case_id, observations, ledger)
-            registered = tx.register_relations(
-                result.case_id,
-                result.network_view.relations[len(view.relations) :],
-                expected_revision=view.revision,
-            )
-            if registered.view != result.network_view:
-                raise ContractViolation(f"NETWORK_VIEW_REVISION_CONFLICT: {result.case_id}")
-            tx.replace_context(result.context, context.revision)
-            if result.scope is not None and result.scope != scope:
-                tx.replace_scope(result.scope, scope.revision)
-            tx.replace_budget(result.case_id, "DISCOVERY", budget, expected_revision=0)
-            for execution in result.executions:
-                tx.append_execution(execution)
-            tx.append_discovery_round(
-                result.case_id,
-                DiscoveryRoundRecord(
-                    round_number=result.round_number,
-                    progress=result.progress,
-                    attempts=result.attempts,
-                ),
-            )
-
-    @staticmethod
     def _persist_verification(
         store: SQLiteDomainStore,
         case: CaseRecord,
@@ -626,7 +576,6 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry,
         ledger: InMemoryEvidenceLedger,
         budget: BudgetLedger,
-        observations: InMemoryObservationStore,
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -656,6 +605,20 @@ class VerificationCaseApplication:
             set(case.task.allowed_operations), set(case.task.denied_operations)
         )
         snapshot = session.snapshot
+        inventory = attested_inventory(
+            lab_name=session.topology.lab_name,
+            devices=session.topology.devices,
+            config_epoch=None if snapshot is None else snapshot.config_epoch,
+        )
+        persistence = None
+        if self._domain_store is not None:
+            persistence = SQLiteDiscoveryPersistence(
+                self._domain_store,
+                scope=scope,
+                context=case_context,
+                network_view=network_context,
+                inventory=inventory,
+            )
         return await run_context_discovery(
             case=case,
             scope=scope,
@@ -668,17 +631,15 @@ class VerificationCaseApplication:
             gateway=session.gateway(
                 case=case,
                 capabilities=capabilities,
-                observations=observations,
+                # The Gateway buffers the result; the Host owns the domain transaction.
+                observations=InMemoryObservationStore(),
                 permissions=permissions,
             ),
             max_reads=self._discovery_reads,
-            inventory=attested_inventory(
-                lab_name=session.topology.lab_name,
-                devices=session.topology.devices,
-                config_epoch=None if snapshot is None else snapshot.config_epoch,
-            ),
+            inventory=inventory,
             query_scope=self._discovery_scope,
             request_id_prefix=f"discovery:{case.case_id}",
+            persistence=persistence,
         )
 
     def _resolve_policy(

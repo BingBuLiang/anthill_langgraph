@@ -1,5 +1,7 @@
 """Append-only evidence and validity history."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from threading import Lock
@@ -56,6 +58,17 @@ class InMemoryEvidenceLedger:
         self._records: dict[str, EvidenceRecord] = {}
         self._invalidations: dict[str, list[EvidenceInvalidation]] = {}
         self._lock = Lock()
+
+    def fork(self) -> InMemoryEvidenceLedger:
+        """Stage additions against a snapshot of the records and validity history."""
+        staged = InMemoryEvidenceLedger()
+        with self._lock:
+            # Records and events are replaced at the boundary, and readers get copies.
+            staged._records = self._records.copy()
+            staged._invalidations = {
+                key: events.copy() for key, events in self._invalidations.items()
+            }
+        return staged
 
     def append_once(self, record: EvidenceRecord) -> None:
         r"""幂等地将一条证据记录追加至账本。

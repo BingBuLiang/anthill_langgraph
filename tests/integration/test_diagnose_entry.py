@@ -704,6 +704,11 @@ def test_open_need_triggers_one_authorized_discovery_read(
         (round_record,) = tx.discovery_rounds(case_id)
         assert round_record.progress.new_evidence_refs == (record.evidence_id,)
         assert round_record.attempts
+        (event,) = tx.discovery_events(case_id)
+        assert event.request_id == observation.request_id
+        assert event.round_number == round_record.round_number
+        assert event.progress.new_evidence_refs == (record.evidence_id,)
+        assert event.progress.changed_need_ids == (need.need_id,)
 
     if total_peers == 1:
         with SQLiteDomainStore(state_db).transaction() as tx:
