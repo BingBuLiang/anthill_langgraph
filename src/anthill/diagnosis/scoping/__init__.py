@@ -30,6 +30,7 @@ from anthill.diagnosis.scoping.agent import (
     ScopingAgent,
     ScopingAgentProposal,
     ScopingAgentRequest,
+    SymptomTypeAssignment,
 )
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.diagnosis.scoping.merge import merge_interpretation
@@ -39,6 +40,7 @@ __all__ = [
     "ScopingAgent",
     "ScopingAgentProposal",
     "ScopingAgentRequest",
+    "SymptomTypeAssignment",
     "detect_gaps",
     "merge_interpretation",
 ]

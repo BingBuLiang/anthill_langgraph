@@ -22,13 +22,17 @@ Question u
 
 **Agent 能做什么、不能做什么**
 
-- 能：补充 $\hat g$、解释用户限制、识别输出格式、给出范围提示 `ScopePrior`；
+- 能：补充 $\hat g$、给已有的 `UNCLASSIFIED` 症状贴语义标签、解释用户限制、
+  识别输出格式、给出范围提议 `ScopePrior`（含候选机制领域与上下文需求）；
 - 不能：授予读取权限。`ScopingAgentProposal` 里**没有** `readable_devices` /
   `allowed_operations` 这类字段，多传一个就因 `extra="forbid"` 构造失败；
 - 不能：扩大用户已经声明的限制。合并规则对禁止项取并集，对“只查哪些设备”
-  取交集；Agent 无法用一句“其实可以看 Core_SW_02”推翻用户的排除。
+  取交集；Agent 无法用一句“其实可以看 Core_SW_02”推翻用户的排除；
+- 不能：覆盖确定性规则已判定的症状类型，也不能声明上下文需求已解决
+  （提议里没有 `status` / `evidence_refs`）。
 
-Agent 输出的每一条仍然只是候选，必须再经过 `ResolvePolicy` 才能在契约里生效。
+Agent 输出的每一条仍然只是候选，必须再经过 `ResolvePolicy` 与 Host 核定才能在
+契约里生效。
 
 **当前实现边界**
 
@@ -45,7 +49,7 @@ from pydantic import Field, model_validator
 
 from anthill.case.interpretation import TaskInterpretationDraft, UserTaskConstraints
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import DiagnosisGoal, OutputSpec, ReportedContextItem
+from anthill.contracts.case import DiagnosisGoal, OutputSpec, ReportedContextItem, SymptomType
 from anthill.contracts.scopes import ScopePrior
 from anthill.diagnosis.scoping.gaps import InterpretationGap
 
@@ -85,6 +89,30 @@ class ScopingAgentRequest(StrictModel):
         return self
 
 
+class SymptomTypeAssignment(StrictModel):
+    r"""给某个**已存在**的报告症状补充语义标签。
+
+    **为什么按 ID 而不是按原文匹配**
+
+    `symptom_id` 在 `DiagnosisGoal` 内唯一且由解释器生成，用它指认症状不会因为
+    重新表述而错配。若 Agent 连 ID 都引不对（症状不存在），Host 会拒绝这条补充，
+    而不是猜它指的是哪一句。
+
+    **Host 的接受规则**
+
+    确定性规则优先：规则能从描述里判定类型时，提议被忽略（见
+    `anthill.case.interpretation.accept_symptom_type`）。Agent 只能填
+    `UNCLASSIFIED`，不能改写已判定的 $g$；要改 $g$ 只能走 TaskContract 修订。
+
+    Attributes:
+        symptom_id: 目标症状的标识；必须已存在于当前目标。
+        symptom_type: 提议的语义标签；`UNCLASSIFIED` 等于没有补充。
+    """
+
+    symptom_id: str = Field(min_length=1)
+    symptom_type: SymptomType
+
+
 class ScopingAgentProposal(StrictModel):
     r"""Scoping Agent 的补齐结果；全部字段仍然只是候选。
 
@@ -97,20 +125,29 @@ class ScopingAgentProposal(StrictModel):
 
     Attributes:
         goal: 补充的诊断目标；确定性解释已有症状时由合并规则去重拼接。
+        symptom_types: 给已有症状补充的语义标签；只对 `UNCLASSIFIED` 生效。
         requested_constraints: 补充的用户限制；禁止项取并集，“只查”取交集。
         output_spec: 补充的输出规格；确定性规则已抽出格式时不覆盖。
         reported_context: 补充的报告上下文；按 (kind, statement) 去重。
-        scope_prior: 范围提示；不是范围，也不是授权。
+        scope_prior: 范围提议；不是范围，也不是授权。
         confidence_notes: Agent 自己的说明（例如“设备名按实验命名规范化”），
             只进入展示与审计，不参与判定。
     """
 
     goal: DiagnosisGoal | None = None
+    symptom_types: tuple[SymptomTypeAssignment, ...] = ()
     requested_constraints: UserTaskConstraints | None = None
     output_spec: OutputSpec | None = None
     reported_context: tuple[ReportedContextItem, ...] = ()
     scope_prior: ScopePrior | None = None
     confidence_notes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def unique_symptom_assignments(self) -> ScopingAgentProposal:
+        ids = [assignment.symptom_id for assignment in self.symptom_types]
+        if len(set(ids)) != len(ids):
+            raise ValueError("symptom_types must not repeat a symptom_id")
+        return self
 
 
 @runtime_checkable

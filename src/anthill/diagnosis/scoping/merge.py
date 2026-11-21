@@ -3,6 +3,8 @@ r"""把 Scoping Agent 的补齐结果并入确定性解释。
 合并规则由 Host 拥有，Agent 无法通过输出改变规则本身：
 
 - 症状：去重后拼接，确定性规则抽到的排在前面；
+- 症状类型：规则优先，Agent 只能补 `UNCLASSIFIED`；按 `symptom_id` 应用，
+  引用不存在的 ID 会被拒绝并记入 notes；
 - 禁止读取 / 排除归因 / 禁止操作：取并集，Agent 无法撤销；
 - “只查哪些设备”：两侧都非空时取交集；交集为空说明 Agent 与用户冲突，
   此时保留确定性结果而不放宽；
@@ -19,6 +21,7 @@ from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
     UserTaskConstraints,
+    accept_symptom_type,
 )
 from anthill.contracts.case import DiagnosisGoal, ReportedContextItem, ReportedSymptom
 from anthill.diagnosis.scoping.agent import ScopingAgentProposal
@@ -59,8 +62,14 @@ def merge_interpretation(
                     symptom_id=f"symptom-{len(symptoms) + 1}",
                     description=symptom.description,
                     object_hints=symptom.object_hints,
+                    # Agent 新加的症状同样受“规则优先”约束：描述里能判定的类型
+                    # 以规则结果为准，Agent 的标签只用来补 UNCLASSIFIED。
+                    symptom_type=accept_symptom_type(
+                        symptom.description, symptom.symptom_type
+                    ),
                 )
             )
+    symptoms = _apply_symptom_types(symptoms, proposal, notes)
 
     constraints = _merge_constraints(
         draft.requested_constraints, proposal.requested_constraints, notes
@@ -82,6 +91,65 @@ def merge_interpretation(
         notes=tuple(notes),
     )
     return merged.require_goal(gaps=gaps)
+
+
+def _apply_symptom_types(
+    symptoms: list[ReportedSymptom],
+    proposal: ScopingAgentProposal,
+    notes: list[str],
+) -> list[ReportedSymptom]:
+    r"""按 ID 应用 Agent 的症状类型补充，并保留“规则优先”。
+
+    三条拒绝规则都会写进 notes，而不是静默丢弃：
+
+    - ID 不存在：Agent 引用了不存在的症状，说明它没有按 draft 回答；
+    - 规则已判定：确定性分类优先，Agent 不能改写 $g$；
+    - 提议 `UNCLASSIFIED` 且规则也判不出：等于没有补充。
+
+    Args:
+        symptoms: 合并后的症状列表。
+        proposal: Agent 输出。
+        notes: 审计说明，原地追加。
+
+    Returns:
+        应用补充后的症状列表；没有变化时返回原对象。
+    """
+    pending = {
+        assignment.symptom_id: assignment.symptom_type
+        for assignment in proposal.symptom_types
+    }
+    if not pending:
+        return symptoms
+
+    updated: list[ReportedSymptom] = []
+    for symptom in symptoms:
+        proposed = pending.pop(symptom.symptom_id, None)
+        if proposed is None:
+            updated.append(symptom)
+            continue
+        accepted = accept_symptom_type(symptom.description, proposed)
+        if accepted is not proposed:
+            notes.append(
+                f"scoping agent symptom type for {symptom.symptom_id} ignored: "
+                f"deterministic classification {accepted.value} wins"
+            )
+        if accepted is symptom.symptom_type:
+            updated.append(symptom)
+            continue
+        updated.append(
+            ReportedSymptom(
+                symptom_id=symptom.symptom_id,
+                description=symptom.description,
+                object_hints=symptom.object_hints,
+                symptom_type=accepted,
+                source=symptom.source,
+            )
+        )
+    for unknown in sorted(pending):
+        notes.append(
+            f"scoping agent symptom type for {unknown} ignored: no such symptom in the goal"
+        )
+    return updated
 
 
 def _merge_constraints(

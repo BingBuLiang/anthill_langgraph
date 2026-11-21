@@ -19,13 +19,14 @@ from pydantic import ValidationError
 from anthill.case.interpretation import UserTaskConstraints, draft_interpretation
 from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
 from anthill.case.scoping import initialize_scope
-from anthill.contracts.case import DiagnosisGoal, TaskContract
+from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopePrior, ScopeReadiness
 from anthill.diagnosis.scoping import (
     InterpretationGap,
     ScopingAgentProposal,
     ScopingAgentRequest,
+    SymptomTypeAssignment,
     detect_gaps,
     merge_interpretation,
 )
@@ -172,6 +173,62 @@ def test_duplicate_symptoms_are_merged_not_repeated() -> None:
     merged = merge_interpretation(draft, proposal)
 
     assert len(merged.goal.symptoms) == 1
+
+
+def test_agent_can_classify_an_unclassified_symptom() -> None:
+    draft = draft_interpretation("Packet loss between CE and ISP.")
+    proposal = ScopingAgentProposal(
+        symptom_types=(
+            SymptomTypeAssignment(
+                symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
+            ),
+        )
+    )
+
+    merged = merge_interpretation(draft, proposal)
+
+    assert merged.goal.symptoms[0].symptom_type is SymptomType.REACHABILITY_FAILURE
+
+
+def test_agent_cannot_override_a_rule_classified_symptom() -> None:
+    draft = draft_interpretation("Destination 10.0.0.1 is unreachable from CE.")
+    proposal = ScopingAgentProposal(
+        symptom_types=(
+            SymptomTypeAssignment(
+                symptom_id="symptom-1", symptom_type=SymptomType.VRRP_DUAL_MASTER
+            ),
+        )
+    )
+
+    merged = merge_interpretation(draft, proposal)
+
+    # 规则能从原文判定的类型不被改写；要改 g 只能走 TaskContract 修订。
+    assert merged.goal.symptoms[0].symptom_type is SymptomType.REACHABILITY_FAILURE
+    assert any("deterministic classification" in note for note in merged.notes)
+
+
+def test_agent_symptom_type_for_an_unknown_id_is_ignored() -> None:
+    draft = draft_interpretation("Packet loss between CE and ISP.")
+    proposal = ScopingAgentProposal(
+        symptom_types=(
+            SymptomTypeAssignment(
+                symptom_id="symptom-9", symptom_type=SymptomType.REACHABILITY_FAILURE
+            ),
+        )
+    )
+
+    merged = merge_interpretation(draft, proposal)
+
+    assert merged.goal.symptoms[0].symptom_type is SymptomType.UNCLASSIFIED
+    assert any("no such symptom" in note for note in merged.notes)
+
+
+def test_proposal_rejects_repeated_symptom_assignments() -> None:
+    assignment = SymptomTypeAssignment(
+        symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
+    )
+    with pytest.raises(ValidationError, match="must not repeat a symptom_id"):
+        ScopingAgentProposal(symptom_types=(assignment, assignment))
 
 
 def test_agent_cannot_undo_the_user_exclusion() -> None:

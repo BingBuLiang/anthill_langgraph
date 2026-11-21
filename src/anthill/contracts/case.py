@@ -2,7 +2,8 @@ r"""L1 任务层契约：$K_t=(K^{\mathrm{core}},\rho_t)$ 中 $K^{\mathrm{core}}
 
 本模块只定义任务本身的记录，不执行任何诊断：
 
-- `ReportedSymptom` / `DiagnosisGoal`：用户报告的异常（$g$ 的组成部分）；
+- `ReportedSymptom` / `DiagnosisGoal`：用户报告的异常（$g$ 的组成部分），
+  含症状语义标签 `SymptomType`（标签只描述“观察到什么”，不是根因）；
 - `OutputSpec`：最终结果如何对外表达（$\omega$）；
 - `ReportedContextItem`：用户报告的拓扑、设计意图与根因线索（$\eta$）；
 - `TaskContract`：$K^{\mathrm{core}}=(g,\pi,\omega,\eta)$ 加上原始 Question $u$；
@@ -40,6 +41,47 @@ from anthill.contracts.enums import CaseStatus
 Identifier = Annotated[str, StringConstraints(min_length=1)]
 
 
+class SymptomType(StrEnum):
+    r"""症状的语义标签；只描述“观察到什么异常”，不描述“为什么”。
+
+    **为什么是症状标签而不是根因标签**
+
+    \[
+    \text{symptom\_type}\in g
+    \quad\wedge\quad
+    \text{symptom\_type}\notin\mathcal H_t.
+    \]
+
+    `REACHABILITY_FAILURE` 只表示“某处不可达”，它既不证明涉及 BGP，
+    也不证明是导入策略错误。把它当成协议事实或故障类别，会让 L1 越过
+    General Diagnosis 直接下结论。
+
+    因此本枚举刻意**不**包含 `BGP_IMPORT_POLICY_ERROR`、`VLAN_MISCONFIGURATION`
+    这类取值：它们是候选故障原因，属于 $\mathcal H_t$。
+
+    **开放分类**
+
+    枚举只覆盖当前稳定、明确的症状类型；规则与 Agent 都无法可靠归类的输入
+    落到 `UNCLASSIFIED`。`UNCLASSIFIED` 是合法结果，不是初始化失败，
+    也不影响范围就绪。
+
+    Attributes:
+        UNCLASSIFIED: 无法可靠归入已有类型。
+        REACHABILITY_FAILURE: 端到端访问或转发不可达。
+        ROUTE_ABSENCE: 报告某个路由表中不存在目标路由。
+        NEIGHBORSHIP_FAILURE: 报告某个协议邻接未建立或断开。
+        VRRP_DUAL_MASTER: 报告同一预期冗余实例出现双主。
+        INTERFACE_DOWN: 报告某接口处于异常 Down 状态。
+    """
+
+    UNCLASSIFIED = "UNCLASSIFIED"
+    REACHABILITY_FAILURE = "REACHABILITY_FAILURE"
+    ROUTE_ABSENCE = "ROUTE_ABSENCE"
+    NEIGHBORSHIP_FAILURE = "NEIGHBORSHIP_FAILURE"
+    VRRP_DUAL_MASTER = "VRRP_DUAL_MASTER"
+    INTERFACE_DOWN = "INTERFACE_DOWN"
+
+
 class ReportedSymptom(StrictModel):
     r"""用户报告的一个异常症状，是诊断目标 $g$ 的组成单元。
 
@@ -65,17 +107,23 @@ class ReportedSymptom(StrictModel):
     3. **对象线索不是身份**：`object_hints` 是从原文抽出的候选对象名
        （设备、地址、接口），可能无法绑定到真实对象。绑定由 Scoping 完成，
        失败时进入范围边界（frontier），不得静默丢弃。
+    4. **分类不是结论**：`symptom_type` 只是辅助 Scoping 的标签；
+       即使它是 `VRRP_DUAL_MASTER`，也只说明“用户报告了双主”，
+       不代表 L2 已观测到双主状态，更不代表根因已确定。
+    5. **一个症状一个主要类型**：多个独立异常用多个 `ReportedSymptom` 表达。
 
     Attributes:
         symptom_id: 症状标识，在同一 `DiagnosisGoal` 内唯一。
         description: 原文症状的规范化描述；保留用户语义，不做因果推断。
         object_hints: 从原文提取的对象线索；只是候选名，不保证可绑定。
+        symptom_type: 症状的语义标签；默认 `UNCLASSIFIED`。
         source: 固定为 `USER_REPORTED`，表示这是报告而不是观测。
     """
 
     symptom_id: Identifier
     description: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
     object_hints: tuple[Identifier, ...] = ()
+    symptom_type: SymptomType = SymptomType.UNCLASSIFIED
     source: Literal["USER_REPORTED"] = "USER_REPORTED"
 
     @model_validator(mode="after")
@@ -135,6 +183,7 @@ class DiagnosisGoal(StrictModel):
         *,
         object_hints: Sequence[str] = (),
         symptom_id: str = "symptom-1",
+        symptom_type: SymptomType = SymptomType.UNCLASSIFIED,
     ) -> DiagnosisGoal:
         """构造只含一个报告症状的目标（解释器与测试的便捷入口）。"""
         return cls(
@@ -143,6 +192,7 @@ class DiagnosisGoal(StrictModel):
                     symptom_id=symptom_id,
                     description=description,
                     object_hints=tuple(object_hints),
+                    symptom_type=symptom_type,
                 ),
             )
         )

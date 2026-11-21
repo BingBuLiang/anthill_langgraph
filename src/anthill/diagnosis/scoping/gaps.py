@@ -30,6 +30,7 @@ from anthill.case.interpretation import (
     infer_protocol_domains,
     normalize_device_name,
 )
+from anthill.contracts.case import SymptomType
 
 
 class InterpretationGap(StrEnum):
@@ -58,6 +59,7 @@ class InterpretationGap(StrEnum):
         FORMAT_WITHOUT_FIELDS: 提到输出格式，但没有可提取的字段列表。
         CONSTRAINT_WITHOUT_OBJECT: 有排除 / 禁止读取 / 只查的措辞，但没有对象名。
         NO_PROTOCOL_DOMAIN: 没有可推断的协议 / 功能域；属调查上下文缺口，不阻塞。
+        UNCLASSIFIED_SYMPTOM: 有症状，但确定性规则给不出语义标签；可由 Agent 补充。
     """
 
     NO_SYMPTOM = "NO_SYMPTOM"
@@ -66,6 +68,7 @@ class InterpretationGap(StrEnum):
     FORMAT_WITHOUT_FIELDS = "FORMAT_WITHOUT_FIELDS"
     CONSTRAINT_WITHOUT_OBJECT = "CONSTRAINT_WITHOUT_OBJECT"
     NO_PROTOCOL_DOMAIN = "NO_PROTOCOL_DOMAIN"
+    UNCLASSIFIED_SYMPTOM = "UNCLASSIFIED_SYMPTOM"
 
     @property
     def blocking(self) -> bool:
@@ -122,6 +125,13 @@ def detect_gaps(
         )
         if not domains:
             gaps.append(InterpretationGap.NO_PROTOCOL_DOMAIN)
+        # 规则给不出标签不等于初始化失败：`UNCLASSIFIED` 本身合法，
+        # 这里只是告诉 Application“Agent 在时可以让它补一个语义标签”。
+        if any(
+            symptom.symptom_type is SymptomType.UNCLASSIFIED
+            for symptom in draft.goal.symptoms
+        ):
+            gaps.append(InterpretationGap.UNCLASSIFIED_SYMPTOM)
 
     if any(note.startswith(NOTE_FORMAT_WITHOUT_FIELDS) for note in draft.notes):
         gaps.append(InterpretationGap.FORMAT_WITHOUT_FIELDS)
