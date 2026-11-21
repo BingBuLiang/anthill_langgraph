@@ -21,6 +21,22 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
 - `frontier_targets`：用户提到、但当前不在足迹内的已知设备（例如未获读取授权）；
 - `rationale`：为什么是这个范围。
 
+**绑定不上就留空，不退化成“全部可读设备”**
+
+若种子与候选设备一个也落不进可读集合，旧实现会把足迹放宽成全部可读设备，
+并在 `rationale` 里记一句“已降级”。这是把一个**未知**的调查对象伪装成
+**已知**的授权集合：后续每条设备级结论都建立在“反正都能读”的假设上，
+而用户从未说过这些设备与当前症状有关。
+
+现在这种情况返回空足迹，并标记
+
+\[
+\sigma_{\rho}=\mathrm{DISCOVERY\_REQUIRED},
+\]
+
+表示“诊断目标合法，还缺可定位的对象”。空足迹的 `admits()` 对任何目标都返回
+`False`：既不会成为读取设备的旁路，也不会让系统在没有对象的情况下假装能验证。
+
 **本模块不做的事**
 
 - 不发现拓扑：`known_topology` 只提供“哪些设备真实存在”，没有链路信息；
@@ -53,6 +69,7 @@ from anthill.contracts.scopes import (
     InvestigationTarget,
     ScopeExpansionRequest,
     ScopePrior,
+    ScopeReadiness,
 )
 
 
@@ -74,8 +91,9 @@ def initialize_scope(
     4. 扣除 $E$，得到允许故障归因的设备；
     5. 推断协议域，并把未能纳入足迹的已知设备记入 frontier。
 
-    若症状提到的设备都不在可读集合内，足迹退化为全部可读设备，并在
-    `rationale` 中记录这次降级；此时不能声称“范围由症状精确确定”。
+    若症状提到的设备都不在可读集合内，**不**退化为全部可读设备：返回足迹为空、
+    状态为 `DISCOVERY_REQUIRED` 的范围，并在 `readiness_detail` 里写明缺什么。
+    这种情况下任何设备级目标都 `admits()` 失败，读取授权不受影响但不会被误用。
 
     Args:
         task: 已核定的任务契约 $K^{\mathrm{core}}$。
@@ -86,10 +104,10 @@ def initialize_scope(
             不能授予读取权限：不在 `readable_devices` 里的候选只会进入 frontier。
 
     Returns:
-        修订号为 0 的调查范围；足迹非空。
+        修订号为 0 的调查范围；足迹可能为空（`DISCOVERY_REQUIRED`）。
 
     Raises:
-        ContractViolation: 没有可读设备，无法建立非空足迹。
+        ContractViolation: 没有任何可读设备，无法建立任何调查范围。
     """
     topology = frozenset(
         normalize_device_name(device) for device in known_topology if device.strip()
@@ -119,11 +137,18 @@ def initialize_scope(
     candidates = [*seed_devices, *(d for d in prior_devices if d not in seed_devices)]
     observation = {device for device in candidates if device in readable}
     rationale = "initial symptom-driven scope"
+    readiness = ScopeReadiness.READY
+    readiness_detail = ""
     if not observation:
-        observation = set(readable)
+        # 绑定不上任何可读设备：保持空足迹，而不是放宽成“全部可读设备”。
+        readiness = ScopeReadiness.DISCOVERY_REQUIRED
+        readiness_detail = (
+            "no reported object could be bound to a readable device; object or context "
+            "discovery must resolve a target before device-level verification"
+        )
         rationale = (
-            "symptoms name no readable device; the initial scope degrades to the full "
-            "authorized read set"
+            "symptoms and reported context name no readable device; the scope stays empty "
+            "instead of degrading to the full authorized read set"
         )
 
     fault_targets = fault_search_targets(task, observation)
@@ -163,6 +188,8 @@ def initialize_scope(
             device for device in frontier if device not in observation
         ),
         rationale=rationale,
+        readiness=readiness,
+        readiness_detail=readiness_detail,
         task_contract_revision=task.revision,
     )
 
@@ -214,6 +241,7 @@ def grant_exact_targets(
         protocol_domains=active_scope.protocol_domains,
         frontier_targets=active_scope.frontier_targets - devices,
         rationale=rationale,
+        readiness=ScopeReadiness.READY,
         task_contract_revision=active_scope.task_contract_revision,
     )
 
@@ -238,6 +266,9 @@ def revise_scope(
     3. 生成新版本而不是修改旧版本：`revision` 加一，旧记录保持可审计；
     4. 只扩大足迹。若原范围已枚举精确目标，则同时并入请求的精确目标；
        否则保持“设备级足迹”，精确授权仍由 Assignment 签发。
+
+    扩域也是空范围的出口：原范围若是 `DISCOVERY_REQUIRED`，请求通过后新版本
+    变为 `READY`，因为此时终于有了可定位的对象。
 
     Raises:
         PermissionDenied: 请求跨 Case、超出可读授权。
@@ -274,5 +305,7 @@ def revise_scope(
         protocol_domains=current_scope.protocol_domains,
         frontier_targets=current_scope.frontier_targets - proposed,
         rationale=request.rationale,
+        # 扩域请求必须至少给出一个目标，因此新版本一定有可调查对象。
+        readiness=ScopeReadiness.READY,
         task_contract_revision=current_scope.task_contract_revision,
     )

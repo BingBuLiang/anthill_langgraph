@@ -1,10 +1,12 @@
 r"""L1 任务初始化：InterpretTask -> ResolvePolicy -> TaskContract -> InitializeScope。
 
-这些测试固定三件事：
+这些测试固定四件事：
 
 1. $g$ 不等于 Question：输出格式、用户限制、报告上下文各自落到 $\omega,\pi,\eta$；
 2. $\pi$ 只能被用户限制收窄，不能被 Question 扩大；
-3. $\rho_0$ 由 $g+\eta+\pi$ 初始化，而不是从 Claim Plan 反推。
+3. $\rho_0$ 由 $g+\eta+\pi$ 初始化，而不是从 Claim Plan 反推；
+4. 绑定不上可读设备时，$\rho_0$ 保持空足迹（`DISCOVERY_REQUIRED`），
+   而不是退化成“全部可读设备”；空足迹也不能成为读取授权。
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.interpretation import interpret_task
+from anthill.case.interpretation import infer_protocol_domains, interpret_task, object_hints
 from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
@@ -32,7 +34,12 @@ from anthill.contracts.errors import (
     PermissionDenied,
     TaskInterpretationError,
 )
-from anthill.contracts.scopes import InvestigationTarget, ScopeExpansionRequest
+from anthill.contracts.scopes import (
+    InvestigationScope,
+    InvestigationTarget,
+    ScopeExpansionRequest,
+    ScopeReadiness,
+)
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})
@@ -135,6 +142,31 @@ def test_vrrp_question_separates_exclusion_from_output_variants() -> None:
 
     kinds = [item.kind.value for item in interpretation.reported_context]
     assert kinds == ["INTENT_ASSUMPTION"]
+
+
+def test_object_parser_does_not_extract_prepositions_as_objects() -> None:
+    # `firewall in this question` 曾被解析成对象线索 "in"：普通虚词不是设备身份。
+    hints = object_hints(
+        "Huawei firewall in this question is not planned to deploy NAT functionality."
+    )
+    assert "in" not in hints
+    assert hints == ()
+    # 但不能靠“首字母大写”过滤：小写设备名仍然要能被识别。
+    assert "ce" in object_hints("The router ce lost its BGP session.")
+
+
+def test_unrelated_nat_intent_does_not_add_a_protocol_domain() -> None:
+    interpretation = interpret_task(question("vrrp_dual_master"))
+
+    domains = infer_protocol_domains(
+        goal=interpretation.goal,
+        reported_context=interpretation.reported_context,
+        output_spec=interpretation.output_spec,
+    )
+
+    # “不部署 NAT”是设计意图，不是本次症状涉及的协议。
+    assert domains == frozenset({"vrrp", "vlan"})
+    assert "nat" not in domains
 
 
 def test_question_without_a_symptom_is_not_a_diagnosis_task() -> None:
@@ -242,14 +274,18 @@ def test_initial_scope_is_symptom_driven_not_plan_driven() -> None:
     # 用户提到但未获读取授权的设备留在 frontier，而不是被静默丢弃。
     assert {"CLIENT", "ORIGIN", "SERVER"} <= scope.frontier_targets
     assert "bgp" in scope.protocol_domains
+    # "destination" 里包含子串 "nat"，关键词必须是独立记号才算命中。
+    assert "nat" not in scope.protocol_domains
     # 设备级足迹：初始化阶段不枚举精确目标。
     assert scope.targets == ()
     assert scope.revision == 0
     assert scope.task_contract_revision == task.revision
     assert "symptom-driven" in scope.rationale
+    assert scope.readiness is ScopeReadiness.READY
+    assert scope.readiness_detail == ""
 
 
-def test_initial_scope_degrades_when_no_seed_is_readable() -> None:
+def test_unknown_device_never_expands_to_all_readable_devices() -> None:
     # 症状只提到一个地址，没有任何线索能绑定到已知设备。
     task = build_task(
         "ebgp_evidence_p0_f1",
@@ -260,8 +296,86 @@ def test_initial_scope_degrades_when_no_seed_is_readable() -> None:
 
     scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
 
-    assert scope.observation_targets == frozenset({"CE"})
-    assert "degrades" in scope.rationale
+    # 绑定失败不允许把足迹放宽成“全部可读设备”：那会把未知对象伪装成已知。
+    assert scope.observation_targets == frozenset()
+    assert scope.fault_search_targets == frozenset()
+    assert "stays empty" in scope.rationale
+    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
+
+
+def test_empty_scope_has_discovery_required_status() -> None:
+    task = build_task(
+        "ebgp_evidence_p0_f1",
+        readable={"CE"},
+        deployed=set(_BGP_NODES),
+        text="The internal business system cannot reach an external service.",
+    )
+
+    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
+
+    assert scope.observation_targets == frozenset()
+    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
+    # 非就绪状态必须说明下一步缺什么，否则只是给空范围换个名字。
+    assert "discovery" in scope.readiness_detail
+    assert scope.revision == 0
+
+
+def test_empty_scope_cannot_admit_device_read() -> None:
+    task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
+    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
+    assert scope.ready is True
+
+    empty = initialize_scope(
+        task=build_task(
+            "ebgp_evidence_p0_f1",
+            readable={"CE", "ISP"},
+            deployed=set(_BGP_NODES),
+            text="Destination 10.9.9.9 is unreachable.",
+        ),
+        case_id="case:bgp",
+        known_topology=_BGP_NODES,
+    )
+
+    target = InvestigationTarget(device="CE", vrf="default", prefix="10.9.9.0/24")
+    assert empty.observes("CE") is False
+    assert empty.admits(target) is False
+    # 空范围不是许可证：签发精确目标必须先扩域，而不是顺手放行。
+    with pytest.raises(PermissionDenied, match="OUTSIDE_AUTHORIZED_SCOPE"):
+        grant_exact_targets(
+            empty, (target,), scope_id="scope:case:bgp:0:grant", rationale="guessing"
+        )
+
+
+def test_scope_readiness_must_match_the_footprint() -> None:
+    with pytest.raises(ValidationError, match="READY scope must observe"):
+        InvestigationScope(
+            scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.READY
+        )
+    with pytest.raises(ValidationError, match="must not name observation targets"):
+        InvestigationScope(
+            scope_id="scope",
+            case_id="case",
+            revision=0,
+            observation_targets=frozenset({"CE"}),
+            readiness=ScopeReadiness.DISCOVERY_REQUIRED,
+            readiness_detail="should be ready",
+        )
+    with pytest.raises(ValidationError, match="needs a readiness_detail"):
+        InvestigationScope(
+            scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.BLOCKED
+        )
+    # READY 是默认状态，因此空足迹必须显式声明“待发现”，否则直接拒绝。
+    with pytest.raises(ValidationError, match="READY scope must observe"):
+        InvestigationScope(scope_id="scope", case_id="case", revision=0)
+    declared = InvestigationScope(
+        scope_id="scope",
+        case_id="case",
+        revision=0,
+        readiness=ScopeReadiness.DISCOVERY_REQUIRED,
+        readiness_detail="object discovery has not run yet",
+    )
+    assert declared.ready is False
+    assert declared.targets == ()
 
 
 def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None:
@@ -275,6 +389,8 @@ def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None
     assert scope.observation_targets == frozenset(nodes)
     assert scope.fault_search_targets == frozenset({"CORE_SW_01"})
     assert {"vrrp", "vlan"} <= set(scope.protocol_domains)
+    assert "nat" not in scope.protocol_domains
+    assert scope.readiness is ScopeReadiness.READY
 
     with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
         ensure_hypothesis_fault_targets(

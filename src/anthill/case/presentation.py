@@ -83,6 +83,13 @@ def render_task_initialization(
         [
             f"scope: {scope.scope_id} / rev {scope.revision} / contract-rev "
             f"{scope.task_contract_revision}",
+            f"  readiness: {scope.readiness.value}",
+        ]
+    )
+    if scope.readiness_detail:
+        lines.append(f"  readiness-detail: {scope.readiness_detail}")
+    lines.extend(
+        [
             "  observation: " + _join(scope.observation_targets),
             "  fault-search: " + _join(scope.fault_search_targets),
             "  protocol-domains: " + _join(scope.protocol_domains),

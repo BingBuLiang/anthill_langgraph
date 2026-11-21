@@ -38,6 +38,8 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 
 - 入口（``anthill.entrypoints``）不判断任何 RCA 语义，只调用 `start()`；
 - 解释、授权、Scope、预算与委派签发都在这里完成，不交给 Agent 或 CLI 参数；
+- 初始范围为空（`DISCOVERY_REQUIRED`）时只提交 `CREATED` 并说明缺什么；
+  这种 Case 不能直接进入设备级验证，也不会退化成“全部可读设备”；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
   Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
@@ -283,7 +285,15 @@ class VerificationCaseApplication:
                 ),
             )
 
-        # 9. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
+        # 9. 空范围（DISCOVERY_REQUIRED）不得直接执行设备级验证：没有可定位对象时，
+        #    任何 Claim 都只能靠“反正都能读”去猜，而这正是退化路径要避免的事。
+        if not scope.ready:
+            raise ContractViolation(
+                f"SCOPE_NOT_READY: {scope.readiness.value}; device-level verification "
+                f"needs a resolved target ({scope.readiness_detail})"
+            )
+
+        # 10. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
         assembly = self._assemble(
             case=case,
             scope=scope,

@@ -20,7 +20,7 @@ from anthill.case.policies.resolution import default_lab_host_policy, resolve_po
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
-from anthill.contracts.scopes import ScopePrior
+from anthill.contracts.scopes import ScopePrior, ScopeReadiness
 from anthill.diagnosis.scoping import (
     InterpretationGap,
     ScopingAgentProposal,
@@ -204,7 +204,7 @@ def test_request_refuses_readable_devices_outside_the_lab() -> None:
 # ------------------------------------------------------------- scope priors
 
 
-def test_scope_prior_cannot_add_a_readable_device() -> None:
+def test_scope_prior_cannot_turn_an_unreadable_device_into_a_footprint() -> None:
     task = build_task(
         "Destination 10.9.9.9 is unreachable.", nodes=_BGP_NODES, readable=frozenset({"CE"})
     )
@@ -216,9 +216,12 @@ def test_scope_prior_cannot_add_a_readable_device() -> None:
         prior=ScopePrior(observation_targets=("ORIGIN",), rationale="agent suspects origin"),
     )
 
-    assert scope.observation_targets == frozenset({"CE"})
-    assert "ORIGIN" in scope.frontier_targets
+    # ORIGIN 在拓扑里但未授权读取：它只能进入 frontier，
+    # 既不能凭空成为足迹，也不能因为“没有别的线索”而把 CE 拉进来。
     assert task.can_read("ORIGIN") is False
+    assert scope.observation_targets == frozenset()
+    assert "ORIGIN" in scope.frontier_targets
+    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
 
 
 def test_scope_prior_narrows_fault_targets_and_adds_domains() -> None:

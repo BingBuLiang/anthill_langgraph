@@ -170,6 +170,76 @@ _NON_OBJECTS = frozenset(
     }
 )
 
+# 英文虚词：`_NAMED_OBJECT` / `_LEADING_OBJECT` 会在 "firewall in this question"
+# 这类句子里把紧随其后的虚词当成对象名（得到 "in"）。它们不构成设备身份。
+# 只列虚词，不按“首字母大写”过滤：合法设备名可以是 ce、r1、core-sw-01。
+_FUNCTION_WORDS = frozenset(
+    {
+        "in",
+        "on",
+        "at",
+        "of",
+        "to",
+        "for",
+        "with",
+        "by",
+        "from",
+        "via",
+        "as",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "it",
+        "its",
+        "they",
+        "them",
+        "their",
+        "there",
+        "here",
+        "when",
+        "while",
+        "after",
+        "before",
+        "between",
+        "under",
+        "over",
+        "about",
+        "without",
+        "within",
+        "into",
+        "through",
+        "upon",
+        "across",
+        "above",
+        "below",
+        "during",
+        "and",
+        "or",
+        "but",
+        "not",
+        "no",
+        "if",
+        "then",
+        "than",
+        "so",
+        "such",
+        "per",
+        "each",
+        "any",
+        "all",
+        "both",
+        "only",
+        "also",
+        "same",
+        "other",
+        "another",
+    }
+)
+
 # 大写缩写里属于协议/格式词而不是节点名的记号。
 _PROTOCOL_ACRONYMS = frozenset(
     {
@@ -214,6 +284,8 @@ _DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "bgp",
         (
             "bgp",
+            "ebgp",
+            "ibgp",
             "route-advertisement",
             "export-policy",
             "import-policy",
@@ -581,7 +653,8 @@ def _unique_objects(tokens: Iterable[str]) -> tuple[str, ...]:
         cleaned = token.strip().strip(".,;:()[]'\"")
         if not cleaned:
             continue
-        if cleaned.casefold() in _NON_OBJECTS:
+        folded = cleaned.casefold()
+        if folded in _NON_OBJECTS or folded in _FUNCTION_WORDS:
             continue
         if cleaned.upper() in _PROTOCOL_ACRONYMS:
             continue
@@ -629,21 +702,54 @@ def infer_protocol_domains(
     reported_context: Iterable[ReportedContextItem],
     output_spec: OutputSpec | None = None,
 ) -> frozenset[str]:
-    r"""从症状、上下文与输出规格推断相关协议 / 功能域。
+    r"""从症状与症状相关上下文推断协议 / 功能域。
 
-    这些域只是“值得先看哪里”的提示：$\Pi$ 既不是能力声明，也不授权任何查询。
+    **来源限定（为什么不扫全文）**
+
+    Question 里出现的协议词并不都属于当前调查。VRRP 题里有一句
+    “Huawei firewall in this question is not planned to deploy NAT”：它说的是
+    设计意图，不是症状涉及的协议。把它当作 `nat` 域，会让后续调查去查一条与
+    当前症状无关的路径。
+
+    因此参与推断的只有三类：
+
+    - $g$ 的症状描述：必须解释的异常；
+    - $\eta$ 中除 `INTENT_ASSUMPTION` 之外的上下文：与症状相关的报告；
+    - $\omega.\mathrm{allowed\_fault\_reasons}$：用户声明的故障类别闭集。
+
+    最后一类仍参与，是因为它声明的是“这次故障可能属于哪几类”，属于故障空间
+    而不是排版要求；$\omega$ 的字段列表、分隔符、行数约束与格式约束都是纯展示，
+    一律不参与。$\Pi$ 依然只是“先看哪里”的提示，不是能力声明，也不授权查询。
+
+    **匹配方式**
+
+    关键词按字母边界匹配，而不是裸子串：`nat` 不会命中 `destination`
+    （`desti-nat-ion`），`vlan` 不会命中 `vlanif`（后者由 `vlanif` 关键词负责），
+    但 `vlanif120` 仍能通过 `vlanif` 命中。
     """
     parts = [symptom.description for symptom in goal.symptoms]
-    parts.extend(item.statement for item in reported_context)
+    parts.extend(
+        item.statement
+        for item in reported_context
+        if item.kind is not ReportedContextKind.INTENT_ASSUMPTION
+    )
     if output_spec is not None:
         parts.extend(output_spec.allowed_fault_reasons)
-        parts.extend(output_spec.fields)
     haystack = " ".join(parts).casefold()
     return frozenset(
         domain
         for domain, keywords in _DOMAIN_KEYWORDS
-        if any(keyword in haystack for keyword in keywords)
+        if any(_mentions(haystack, keyword) for keyword in keywords)
     )
+
+
+def _mentions(haystack: str, keyword: str) -> bool:
+    r"""关键词是否作为独立记号出现；前后只排除字母，不排除数字。
+
+    `vlanif120` 中的 `vlanif` 应当命中，`destination` 中的 `nat` 不应命中。
+    """
+    pattern = rf"(?<![a-z]){re.escape(keyword)}(?![a-z])"
+    return re.search(pattern, haystack) is not None
 
 
 def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:

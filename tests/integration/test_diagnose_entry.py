@@ -100,7 +100,10 @@ def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Pa
     return path
 
 
-def write_scenario(tmp_path: Path, question: str = "Destination is unreachable.") -> Path:
+_DEFAULT_QUESTION = "Destination 10.9.9.9 is unreachable from CE."
+
+
+def write_scenario(tmp_path: Path, question: str = _DEFAULT_QUESTION) -> Path:
     # 注意文件名不能与假 Docker CLI 的 scenario.json 冲突。
     path = tmp_path / "case.json"
     path.write_text(
@@ -151,7 +154,7 @@ def diagnose_args(
     *,
     plan: Path | None = None,
     devices=("CE",),
-    question: str = "Destination is unreachable.",
+    question: str = _DEFAULT_QUESTION,
 ):
     args = [
         "diagnose",
@@ -213,6 +216,48 @@ def test_execute_without_a_plan_only_initializes_the_case(
     assert "observation: CE" in answer
     assert "General Diagnosis" in answer
     # 没有 Claim Plan 就不应发生任何设备读取。
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs == ["info", "ps"]
+
+
+def test_empty_scope_is_reported_instead_of_reading_every_device(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    # 只说“不可达”，没有任何设备名：症状合法，但还没有可定位的对象。
+    code = main(diagnose_args(tmp_path, dotenv, question="Destination is unreachable."))
+
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == CaseStatus.CREATED.value
+    answer = result["rendered_answer"]
+    assert "readiness: DISCOVERY_REQUIRED" in answer
+    assert "observation: (none)" in answer
+    # 绑定不上对象时一个设备也不读：不能把“不知道”当成“全都能读”。
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs == ["info", "ps"]
+
+
+def test_empty_scope_refuses_device_level_verification(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    code = main(
+        diagnose_args(
+            tmp_path,
+            dotenv,
+            plan=write_plan(tmp_path),
+            question="Destination is unreachable.",
+        )
+    )
+
+    assert code == 2
+    assert "SCOPE_NOT_READY" in capsys.readouterr().err
+    # 计划不能替范围补出目标：仍然只做了 Engine 核对与节点发现。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs == ["info", "ps"]
 
@@ -280,7 +325,7 @@ def test_output_spec_shapes_the_presentation_without_inventing_a_conclusion(
     fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     question = (
-        "Destination 10.10.10.0/24 is unreachable. "
+        "Destination 10.10.10.0/24 is unreachable from CE. "
         "Output format: fault-node;destination-IP;fault-reason. "
         "Choose fault-reason from these categories: route-advertisement, forwarding."
     )
