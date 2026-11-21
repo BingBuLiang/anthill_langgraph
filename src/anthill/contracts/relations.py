@@ -86,7 +86,7 @@ class NetworkRelationKind(StrEnum):
     | 类别 | 回答的问题 | 典型关系 |
     | --- | --- | --- |
     | `PHYSICAL` | 哪些端口在物理上相连？ | `PHYSICAL_LINK` |
-    | `LOGICAL` | 实例挂在哪个接口、逻辑邻接在哪两端？ | `VRRP_*`、`BGP_PEER_CONFIGURED` |
+    | `LOGICAL` | 实例挂在哪个接口、逻辑邻接在哪两端？ | `VRRP_*`、`BGP_PEER_*` |
     | `CONFIG_DEPENDENCY` | 哪项配置引用或绑定哪个对象？ | `ROUTE_MAP_BOUND_TO_PEER` |
     | `UNSPECIFIED` | 谁报告了“这两台设备之间有连接”？ | `REPORTED_CONNECTIVITY` |
 
@@ -172,6 +172,7 @@ class NetworkRelationType(StrEnum):
     | `PHYSICAL_LINK` | `PHYSICAL` | 无向 | 接口 — 接口 |
     | `VRRP_INSTANCE_ON_INTERFACE` | `LOGICAL` | 有向 | VRRP 实例 → 接口 |
     | `BGP_PEER_CONFIGURED` | `LOGICAL` | 有向 | BGP 邻居 → BGP 邻居 |
+    | `BGP_PEER_ON_DEVICE` | `LOGICAL` | 有向 | BGP 邻居 → 设备 |
     | `ROUTE_MAP_BOUND_TO_PEER` | `CONFIG_DEPENDENCY` | 有向 | 路由策略 → BGP 邻居 |
 
     每种类型**不**证明什么，写在 `RELATION_SPECS` 的 `caveat` 里：报告连接不证明
@@ -210,12 +211,28 @@ class NetworkRelationType(StrEnum):
 
     `BGP_PEER_CONFIGURED` 是配置关系。会话是否 `Established` 属于对象属性 / Claim，
     绝不能因为读到了这条关系就推断会话已建立——这正是 P2-B 要避免的第二个语义错误。
+
+    **为什么还需要 `BGP_PEER_ON_DEVICE`**
+
+    一次 `READ_BGP_PEER_STATUS` 只读一台设备，能证明的是“这台设备上存在这个邻居
+    对象”，而不是“两个邻居对象已经互相配置”。后者的两端需要分别来自两台设备：
+    远端设备的名称与它看到的本地地址都不在一次回显里。把观测到的邻居地址硬塞进
+    远端 `device` 字段，等于用 IP 冒充设备身份；因此单设备枚举只能派生
+    `BGP_PEER_ON_DEVICE`（邻居 → 宿主设备），不能冒充 `BGP_PEER_CONFIGURED`
+    （邻居 → 邻居）：
+
+    \[
+    \text{peer on device}\ \neq\ \text{peer configured with peer}.
+    \]
+
+    两者都只说明逻辑存在，都不证明会话 `Established`，也都不证明远端可达。
     """
 
     REPORTED_CONNECTIVITY = "REPORTED_CONNECTIVITY"
     PHYSICAL_LINK = "PHYSICAL_LINK"
     VRRP_INSTANCE_ON_INTERFACE = "VRRP_INSTANCE_ON_INTERFACE"
     BGP_PEER_CONFIGURED = "BGP_PEER_CONFIGURED"
+    BGP_PEER_ON_DEVICE = "BGP_PEER_ON_DEVICE"
     ROUTE_MAP_BOUND_TO_PEER = "ROUTE_MAP_BOUND_TO_PEER"
 
 
@@ -269,6 +286,16 @@ RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
         source_types=frozenset({ObjectType.BGP_PEER}),
         target_types=frozenset({ObjectType.BGP_PEER}),
         caveat="a configured neighbor does not prove the session reached Established",
+    ),
+    NetworkRelationType.BGP_PEER_ON_DEVICE: RelationSpec(
+        kind=NetworkRelationKind.LOGICAL,
+        directed=True,
+        source_types=frozenset({ObjectType.BGP_PEER}),
+        target_types=frozenset({ObjectType.DEVICE}),
+        caveat=(
+            "a peer listed on a device does not prove the session reached Established, "
+            "nor that the remote device is reachable"
+        ),
     ),
     NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER: RelationSpec(
         kind=NetworkRelationKind.CONFIG_DEPENDENCY,

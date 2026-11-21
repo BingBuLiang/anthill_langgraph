@@ -322,21 +322,29 @@ def _context_need_lines(
 
 
 def _discovery_lines(passed: DiscoveryPass) -> list[str]:
-    r"""渲染一轮受控发现。
+    r"""渲染一轮受控发现及其真正提交的上下文增量。
 
-    只展示“读到了哪条观测”与“为什么没读”，不把它写成结论：
+    四件事分开显示，避免把“读到了”读成“回答了”：
 
     \[
-    \text{observation}\ \neq\ \text{evidence}\ \neq\ \text{resolved need}.
+    \text{observation}\ \neq\ \text{evidence}\ \neq\ \text{relation}\ \neq\ \text{resolved need}.
     \]
 
     失败观测（超时、权限拒绝、回显不可识别）同样列出并标注错误码，因为它们是
-    “这次没读到”，不是“网络里没有”。
+    “这次没读到”，不是“网络里没有”。关系派生缺口也单独列出：缺口不是
+    “这条关系不存在”的证明。
     """
+    evidence_count = sum(len(increment.evidence_refs) for increment in passed.increments)
+    added_relations = sum(
+        len(increment.added_relation_refs) for increment in passed.increments
+    )
     lines = [
         "context-discovery (read-only pass; "
-        f"{passed.reads} read(s), observations only, no context increment yet):"
+        f"{passed.reads} read(s), {evidence_count} evidence record(s), "
+        f"{added_relations} relation(s) added, "
+        f"{len(passed.resolutions)} need(s) resolved):"
     ]
+    increments = {increment.need_id: increment for increment in passed.increments}
     for execution in passed.executions:
         request = execution.admission.request
         observation = execution.observation
@@ -358,6 +366,40 @@ def _discovery_lines(passed: DiscoveryPass) -> list[str]:
                 )
             )
         )
+        increment = increments.get(execution.need_id)
+        if increment is None:  # 由 DiscoveryPass 不变量保证
+            continue
+        if increment.processing_error is not None:
+            lines.append(f"    interpretation: ERROR ({increment.processing_error})")
+        if increment.evidence_refs:
+            lines.append(
+                f"    evidence: {increment.evidence_status.value} "
+                + ", ".join(increment.evidence_refs)
+            )
+        else:
+            lines.append(f"    evidence: {increment.evidence_status.value} (none)")
+        if increment.relation_refs:
+            lines.append(
+                f"    relations: {len(increment.added_relation_refs)} added / "
+                f"{len(increment.relation_refs)} derived ("
+                + ", ".join(increment.relation_refs)
+                + ")"
+            )
+        else:
+            lines.append("    relations: (none)")
+        for gap in increment.derivation_gaps:
+            lines.append(f"    relation-gap: {gap.reason.value} ({gap.detail})")
+        if increment.assessment is not None:
+            lines.append(
+                "    assessment: "
+                f"{increment.assessment.coverage.value} "
+                f"({increment.assessment.reason.value})"
+            )
+            if increment.assessment.supporting_refs:
+                lines.append(
+                    "      supporting: "
+                    + ", ".join(increment.assessment.supporting_refs)
+                )
     for skip in passed.skips:
         reason = (
             skip.admission_status.value
@@ -369,10 +411,21 @@ def _discovery_lines(passed: DiscoveryPass) -> list[str]:
         lines.append(
             "  deferred (pass read budget spent, not blocked): " + ", ".join(passed.deferred)
         )
-    if not (passed.executions or passed.skips or passed.deferred):
+    if passed.resolutions:
+        lines.append("  resolved:")
+        for resolution in passed.resolutions:
+            source = resolution.cause.value
+            if resolution.observation_id is not None:
+                source += f" via {resolution.observation_id}"
+            lines.append(
+                f"  - {resolution.need_id} [{source}] refs: "
+                + ", ".join(resolution.resolution_refs)
+            )
+    if not (passed.executions or passed.skips or passed.deferred or passed.resolutions):
         lines.append("  (no open context need)")
     lines.append(
-        "  note: 观测尚未解释为证据、未派生关系、未改变需求状态（P3-C 提交增量）。"
+        "  note: 观测、证据、关系与需求回答是四次独立提交；读取成功不等于需求已回答，"
+        "读取失败也不等于对象不存在。"
     )
     return lines
 

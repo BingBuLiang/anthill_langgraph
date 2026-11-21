@@ -556,7 +556,7 @@ def build():
 '''
 
 
-def _peer_summary() -> str:
+def _peer_summary(total_peers: int = 1) -> str:
     r"""READ_BGP_PEER_STATUS 的合法回显；让发现读取能 SUCCEEDED。"""
     return json.dumps(
         {
@@ -565,23 +565,25 @@ def _peer_summary() -> str:
             "routerId": "10.10.10.1",
             "localAS": 65000,
             "peers": {"192.0.2.2": {"remoteAs": 65001, "state": "Established"}},
-            "totalPeers": 1,
+            "totalPeers": total_peers,
             "displayedPeers": 1,
         }
     )
 
 
+@pytest.mark.parametrize("total_peers", [1, 2], ids=["complete", "partial"])
 def test_open_need_triggers_one_authorized_discovery_read(
-    tmp_path, capsys, fake_docker, monkeypatch
+    tmp_path, capsys, fake_docker, monkeypatch, total_peers: int
 ) -> None:
-    r"""一条可回答的未决需求会让 start() 真正跑一轮受控发现。
+    r"""一条可回答的未决需求会让 start() 真正跑一轮受控发现并提交增量。
 
     这是接线的端到端证明：Agent 注入的 LOGICAL_RELATION 需求经目录解析出 CE，
     匹配到 READ_BGP_PEER_STATUS，通过足迹 / 授权 / Schema / 预算准入后真的读了
-    设备；结果只展示为「观测」，需求仍是 PENDING（观测 ≠ 证据 ≠ 已回答）。
+    设备；回显被解释成证据，派生出 `BGP_PEER_ON_DEVICE`，需求只在评估为
+    `SUFFICIENT` 后才变成 `RESOLVED`。
     """
     scenario_data = scenario(present=False)
-    scenario_data["exec"] = {"stdout": _peer_summary()}
+    scenario_data["exec"] = {"stdout": _peer_summary(total_peers)}
     fake_docker.configure(scenario_data)
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     (tmp_path / "demo_discovery_agent.py").write_text(
@@ -601,13 +603,24 @@ def test_open_need_triggers_one_authorized_discovery_read(
     assert "READ_BGP_PEER_STATUS @ CE (default/ipv4)" in answer
     assert "SUCCEEDED" in answer
     assert "charge: NETWORK_READ=1" in answer
-    # 读到的是观测：需求没有被标成已回答，也没有派生出关系或结论。
-    assert "[PENDING]" in answer
-    assert "observations only, no context increment yet" in answer
+    # 观测被提交为证据与关系；需求只在评估充分后才变成已回答。
+    assert "BGP_PEER_ON_DEVICE" in answer
+    assert "revisions: scope=rev 0 | network-view=rev 1" in answer
+    if total_peers == 1:
+        assert "evidence: ACQUIRED ev:" in answer
+        assert "assessment: SUFFICIENT" in answer
+        assert "[RESOLVED]" in answer
+        assert "resolved-by: ev:" in answer
+    else:
+        assert "evidence: INCOMPLETE ev:" in answer
+        assert "assessment: PARTIAL (INCOMPLETE_COVERAGE)" in answer
+        assert "[PENDING]" in answer
+        assert "resolved-by:" not in answer
+    # 邻居存在不等于物理直连，也不等于会话已被验证。
     assert "PHYSICAL_LINK" not in answer
     # 真的向设备发了一次 docker exec，而不是只在内存里规划。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
-    assert "exec" in verbs
+    assert verbs.count("exec") == 1
     assert any("-c" in call for call in fake_docker.calls())
 
 

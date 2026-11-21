@@ -13,7 +13,7 @@ StartDiagnosisCommand (question + 操作者请求)
   -> CaseRecord            权威外壳
   -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
-  -> [可选] 一轮受控发现    规划 -> 准入 -> 至多 N 次只读 -> 观测（不提交增量）
+  -> [可选] 一轮受控发现    规划 -> 准入 -> 至多 N 次只读 -> 证据 -> 关系 -> 需求评估
   -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
 ```
 
@@ -46,8 +46,9 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 - 局部网络关系只从 $\eta$ 的连接陈述派生：节点清单一律不变成边，派生不出的陈述
   记为缺口而不是猜一条边；本次不接 LLDP / VLAN / VRRP 读取；
 - 初始化阶段的发现只做**至多 `discovery_reads` 次合法只读**：没有未决需求时完全不
-  发生设备读取；读到观测后不解释成证据、不派生关系、不改需求状态（P3-C 提交增量），
-  也不把“读不到”当成“不存在”；
+  发生设备读取；每次观测按「证据 → 关系 → 需求评估」逐层提交，只有评估为
+  `SUFFICIENT` 的需求才变成 `RESOLVED`，读取失败只留缺口、不把“读不到”当成
+  “不存在”；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
   Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
@@ -330,8 +331,9 @@ class VerificationCaseApplication:
 
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
         if not self._plans:
-            # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读。
-            #     读到的是观测，不是证据；需求状态与关系视图都不因此改变（P3-C）。
+            # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
+            #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
+            #     回答；读取失败或证据不足时，需求保持开放。范围版本不因此改变。
             discovery = await self._discover(
                 case=case,
                 scope=scope,
@@ -340,6 +342,9 @@ class VerificationCaseApplication:
                 session=session,
                 capabilities=capabilities,
             )
+            if discovery is not None:
+                case_context = discovery.context
+                network_context = discovery.network_view
             return CaseRunResult(
                 case_id=case.case_id,
                 status=CaseStatus.CREATED,
@@ -439,22 +444,30 @@ class VerificationCaseApplication:
         session: ContainerlabSession,
         capabilities: CapabilityRegistry,
     ) -> DiscoveryPass | None:
-        r"""有未决需求时做一轮受控发现；没有需求或上限为 0 时返回 `None`。
+        r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
         **为什么返回 `None` 而不是空结果**
 
         “本轮什么都没做”和“本轮尝试过但全部被跳过”是两种不同的状态：前者不该在
         输出里出现任何发现段落，后者必须如实列出每条需求被拦在哪一步。
 
+        **上限为 0 仍然规划**
+
+        `discovery_reads=0` 是“不读取设备”，不是“不处理需求”。已有上下文（目录、
+        关系、证据）足以回答的需求仍会以零次读取提交为 `RESOLVED`；需要新读取的
+        需求记为 `deferred`，不占额度也不判 `BLOCKED`。
+
         **预算与材料**
 
         - 预算只覆盖本轮：`NETWORK_READ = discovery_reads`，用完即止，不侵占 L3 的
           委派配额；
-        - 证据账本在这里是**空账本**：观测尚未解释为证据（P3-C），因此“已被回答”
-          的判断只会基于网络视图与目录；
-        - 设备目录来自运行时发现的节点清单，用于把需求里的对象线索解析成设备身份。
+        - 证据账本是本轮的**新账本**：初始为空，观测解释出的证据按身份幂等追加，
+          并作为关系来源与需求评估的材料；本轮结束后由 `DiscoveryPass` 携带增量
+          记录，不把账本本身塞进结果；
+        - 设备目录来自运行时发现的节点清单，用于把需求里的对象线索解析成设备身份，
+          也可以直接回答设备级对象身份需求。
         """
-        if self._discovery_reads == 0 or not case_context.open_needs:
+        if not case_context.open_needs:
             return None
         permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations)

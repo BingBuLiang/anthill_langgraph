@@ -195,6 +195,23 @@ def test_closed_world_alone_cannot_turn_partial_coverage_into_absence() -> None:
     assert result.evidence is None
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"total_peers": None},
+        {"peers": [], "total_peers": 2, "displayed_peers": 0},
+        {"peers": [payload()["peers"][0]] * 2},
+    ],
+)
+def test_complete_peer_listing_requires_consistent_counts_and_unique_peers(
+    overrides: dict,
+) -> None:
+    with pytest.raises(ContractViolation, match="invalid BGP peer response"):
+        capability(NegativeProofStatus.CLOSED_WORLD).interpret_payload(
+            request(), payload(**overrides)
+        )
+
+
 # ------------------------------------------------------------ response scoping
 
 

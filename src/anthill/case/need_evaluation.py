@@ -63,7 +63,7 @@ CaseContext (RESOLVED + resolution_refs)
 | --- | --- | --- |
 | `OBJECT_IDENTITY` | 设备目录，或端点身份完整的观测关系 | 是 |
 | `PHYSICAL_ADJACENCY` | 端点接口身份完整的 `PHYSICAL_LINK` | 是 |
-| `LOGICAL_RELATION` | `VRRP_INSTANCE_ON_INTERFACE`、`BGP_PEER_CONFIGURED` | 是 |
+| `LOGICAL_RELATION` | `VRRP_INSTANCE_ON_INTERFACE`、`BGP_PEER_*` | 是 |
 | `CONFIG_DEPENDENCY` | `ROUTE_MAP_BOUND_TO_PEER` | 是 |
 | `PROTOCOL_CONTEXT` | 需要实例运行状态，关系视图不携带 | **否** |
 | `INTENT_CLARIFICATION` | 需要用户设计意图，当前没有该来源 | **否** |
@@ -89,14 +89,15 @@ CaseContext (RESOLVED + resolution_refs)
 
 - `OBJECT_IDENTITY`：设备目录，或任意类型、两端身份完整的观测关系；
 - `PHYSICAL_ADJACENCY`：只接受 `PHYSICAL_LINK`，`REPORTED_CONNECTIVITY` 只算相关；
-- `LOGICAL_RELATION`：`VRRP_INSTANCE_ON_INTERFACE` 与 `BGP_PEER_CONFIGURED`；
+- `LOGICAL_RELATION`：`VRRP_INSTANCE_ON_INTERFACE`、`BGP_PEER_CONFIGURED` 与
+  `BGP_PEER_ON_DEVICE`。BGP 枚举关系必须匹配全部对象线索；指定邻居地址时可用
+  单条正向见证，只给出设备等作用域线索时则要求枚举覆盖为 `COMPLETE`；
 - `CONFIG_DEPENDENCY`：`ROUTE_MAP_BOUND_TO_PEER`；
 - `PROTOCOL_CONTEXT`：任意关系都相关，但没有确定性条件——关系不携带实例运行状态；
 - `INTENT_CLARIFICATION`：没有确定性条件——没有设计意图来源。
 
-`SUFFICIENT` 也不声称“全部实例都已枚举”：视图没有负向覆盖，本模块只确认
-“存在满足身份的上下文”，不确认“没有其它实例”。需要全集结论的问题仍然要回到
-Coverage 的 `COMPLETE + CLOSED_WORLD`，那属于 P3。
+BGP 枚举的完整性限于证据所覆盖的设备、VRF 和地址族。视图登记的是正向关系，
+空回显的负向证明由能力的 `COMPLETE + CLOSED_WORLD` 规则处理。
 
 **本模块不做的事**
 
@@ -115,6 +116,7 @@ from anthill.case.context import resolve_context_need
 from anthill.case.inventory import AttestedInventory
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind
+from anthill.contracts.enums import CoverageCompleteness
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
@@ -152,6 +154,7 @@ class AssessmentReason(StrEnum):
         COVERED: 找到适用且有证据的上下文，可以回答。
         NO_RELEVANT_CONTEXT: 视图里没有与需求对象线索相关的关系。
         CONTEXT_NOT_DECISIVE: 有关联信息，但该类型的关系不足以回答这个问题。
+        INCOMPLETE_COVERAGE: 找到了对应 BGP 邻居，但证据覆盖不足以回答枚举需求。
         SOURCE_NOT_EVIDENCE: 关系来源是报告 / 设计声明 / 模型推测，不能回答网络状态。
         IDENTITY_INCOMPLETE: 关系端点仍是选择器，无法确认它指哪个具体对象。
         VERSION_UNKNOWN: 目标版本已给出，但关系或证据缺少对应 Epoch。
@@ -163,6 +166,7 @@ class AssessmentReason(StrEnum):
     COVERED = "COVERED"
     NO_RELEVANT_CONTEXT = "NO_RELEVANT_CONTEXT"
     CONTEXT_NOT_DECISIVE = "CONTEXT_NOT_DECISIVE"
+    INCOMPLETE_COVERAGE = "INCOMPLETE_COVERAGE"
     SOURCE_NOT_EVIDENCE = "SOURCE_NOT_EVIDENCE"
     IDENTITY_INCOMPLETE = "IDENTITY_INCOMPLETE"
     VERSION_UNKNOWN = "VERSION_UNKNOWN"
@@ -236,6 +240,7 @@ _TYPE_RELEVANCE: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
         {
             NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
             NetworkRelationType.BGP_PEER_CONFIGURED,
+            NetworkRelationType.BGP_PEER_ON_DEVICE,
         }
     ),
     ContextNeedKind.CONFIG_DEPENDENCY: frozenset(
@@ -318,11 +323,15 @@ _ANSWER_REQUIREMENTS: dict[ContextNeedKind, NeedAnswerRequirement | None] = {
             {
                 NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
                 NetworkRelationType.BGP_PEER_CONFIGURED,
+                NetworkRelationType.BGP_PEER_ON_DEVICE,
             }
         ),
         accepts_inventory=False,
         requires_state_bearing=True,
-        rationale="an instance binding or configured peer is itself the relation asked for",
+        rationale=(
+            "an instance binding, a configured peer, or a peer listed on a device "
+            "is itself the logical relation asked for"
+        ),
     ),
     ContextNeedKind.CONFIG_DEPENDENCY: NeedAnswerRequirement(
         kind=ContextNeedKind.CONFIG_DEPENDENCY,
@@ -426,6 +435,8 @@ def evaluate_context_need(
         )
 
     decisive = requirement.relation_types
+    hints = {hint.casefold() for hint in need.related_object_hints}
+    incomplete_coverage = False
     for relation in candidates:
         if relation.relation_type not in decisive:
             continue
@@ -439,6 +450,19 @@ def evaluate_context_need(
         refs = _supporting_evidence(relation, active, target)
         if not refs:
             continue
+        if relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE:
+            if not hints or not hints <= _identity_values(relation):
+                continue
+            peer = relation.source_object.identity["peer"]
+            if need.kind is ContextNeedKind.LOGICAL_RELATION and peer.casefold() not in hints:
+                refs = tuple(
+                    ref
+                    for ref in refs
+                    if active[ref].coverage.completeness is CoverageCompleteness.COMPLETE
+                )
+                if not refs:
+                    incomplete_coverage = True
+                    continue
         return ContextNeedAssessment(
             need_id=need.need_id,
             kind=need.kind,
@@ -454,7 +478,11 @@ def evaluate_context_need(
             ),
         )
 
-    reason = _partial_reason(candidates, active, target)
+    reason = (
+        AssessmentReason.INCOMPLETE_COVERAGE
+        if incomplete_coverage
+        else _partial_reason(candidates, active, target)
+    )
     return ContextNeedAssessment(
         need_id=need.need_id,
         kind=need.kind,

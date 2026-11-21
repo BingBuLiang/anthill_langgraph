@@ -1,11 +1,13 @@
-r"""P2-B3 关系派生：从 $\eta$ 与观测记录得到可追溯的局部网络上下文。
+r"""P2-B3 / P3-C 关系派生：从 $\eta$、观测与证据得到可追溯的局部网络上下文。
 
-**两类输入，两种来源**
+**三类输入，三种语义**
 
 - `ReportedContextItem`（只扫 `TOPOLOGY_HINT`）→ `USER_REPORTED` 的
   `REPORTED_CONNECTIVITY`，无版本锚点；
-- `ObservationRecord` → `OBSERVATION_DERIVED` 的 `PHYSICAL_LINK`，
-  锚点含观测时间与（可缺的）config / state Epoch。
+- 带规范化 `adjacencies` 载荷的观测 → `OBSERVATION_DERIVED` 的
+  `PHYSICAL_LINK`，锚点含观测时间与（可缺的）config / state Epoch；
+- `READ_BGP_PEER_STATUS` 的证据 → `OBSERVATION_DERIVED` 的
+  `BGP_PEER_ON_DEVICE`，来源引用是真实 `evidence_id`。
 
 派生结果交给 `anthill.network.context.register_relations` 就得到 $\widehat T_t$。
 本模块不持有视图、不改 `ContextNeed.status`、不产生任何结论。
@@ -25,7 +27,10 @@ r"""P2-B3 关系派生：从 $\eta$ 与观测记录得到可追溯的局部网�
 | `AMBIGUOUS_ENDPOINT` | 多台设备且无顺序线索 | 没说谁与谁相连，凑边即编造 |
 | `NO_CONNECTIVITY_CLAIM` | 有设备但没有连接词 | 拓扑线索也可能只描述部署位置 |
 | `OBSERVATION_NOT_SUCCEEDED` | 观测状态不是 `SUCCEEDED` | 执行失败不等于“没有邻接” |
-| `MALFORMED_ADJACENCY` | 载荷条目无法解析 | 解析失败不能静默丢成“没有这条边” |
+| `MALFORMED_ADJACENCY` | 邻接载荷条目无法解析 | 解析失败不能静默丢成“没有这条边” |
+| `MALFORMED_PEER_LISTING` | BGP 邻居枚举载荷不符合能力 Schema | 解析失败不能猜邻居 |
+| `NO_EVIDENCE` | 观测没有被解释成证据 | 观测 ID 可展示，但不能冒充可信材料 |
+| `NO_DERIVATION_RULE` | 当前操作没有对应派生规则 | 不为未知载荷临时造关系 |
 
 **报告连接不是物理链路**
 
@@ -45,10 +50,30 @@ INTERFACE(CE/eth1) —PHYSICAL_LINK—         INTERFACE(ISP/eth1)    # 观测�
 
 下游若需要精确邻接，必须继续收集接口身份，不能拿设备级记录顶替。
 
+**单设备邻居枚举只能证明“邻居在这台设备上”**
+
+一次 `READ_BGP_PEER_STATUS` 只读一台设备。它给出的远端邻居地址是**对端地址**，
+不是远端设备名，也没有本地 peering 地址。因此派生的是：
+
+```text
+BGP_PEER(CE/default/ipv4/192.0.2.2) —BGP_PEER_ON_DEVICE→ DEVICE(CE)
+```
+
+而不是 `BGP_PEER_CONFIGURED`（邻居 → 邻居）。后者需要两端各自的设备身份，
+把邻居 IP 塞进远端 `device` 字段等于用地址冒充设备身份：
+
+\[
+\text{BGP\_PEER\_ON\_DEVICE}\ \neq\ \text{BGP\_PEER\_CONFIGURED}.
+\]
+
+两种关系都不证明会话 `Established`，也不证明远端设备可达。
+
 **观测的边界**
 
 - 观测执行失败（超时 / 权限拒绝 / 不支持）不产生关系，也不产生“不存在”；
 - 条目解析失败逐条留痕，不静默丢弃；
+- 没有证据时不派生关系：`relations_from_observation_evidence()` 返回
+  `NO_EVIDENCE`，不拿 `observation:<id>` 冒充可信来源；
 - 载荷明确给出空邻接列表时派生结果为空——空结果不是负向证明，视图本身也
   没有 `absent()`（见 `anthill.network.context` 的“不推断不存在”）。
 
@@ -57,7 +82,8 @@ INTERFACE(CE/eth1) —PHYSICAL_LINK—         INTERFACE(ISP/eth1)    # 观测�
 `adjacencies` 键下是规范化邻接条目（`ObservedAdjacency`），可附带
 `config_epoch` / `state_epoch`。这是**测试夹具用的规范化格式**，不是已注册的
 Gateway 能力：真实 LLDP / VLAN / VRRP 读取属于后续能力扩展，本模块不声称
-任何设备支持这种载荷。**能解析某种 JSON，不代表系统具备可信的观测能力**——
+任何设备支持这种载荷。BGP 邻居枚举则已经是注册能力，其载荷由
+`BgpPeerResponse` 校验。**能解析某种 JSON，不代表系统具备可信的观测能力**——
 正式适配器只有在注册了对应的只读 Operation 与响应 Schema 之后，才能复用这里的
 派生规则；在那之前，这段解析只服务于 Fake Gateway 与测试夹具。
 
@@ -83,7 +109,7 @@ from anthill.contracts.case import ReportedContextItem, ReportedContextKind
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import VersionAnchor
+from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
     NetworkRelation,
     NetworkRelationKind,
@@ -91,6 +117,7 @@ from anthill.contracts.relations import (
     RelationOrigin,
 )
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import READ_BGP_PEER_STATUS, BgpPeerResponse
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -138,6 +165,9 @@ class DerivationGapReason(StrEnum):
         NO_CONNECTIVITY_CLAIM: 有设备，但陈述没有表达连接。
         OBSERVATION_NOT_SUCCEEDED: 观测执行状态不是 `SUCCEEDED`。
         MALFORMED_ADJACENCY: 观测载荷的邻接条目无法解析。
+        MALFORMED_PEER_LISTING: BGP 邻居枚举载荷无法按能力结果 Schema 解析。
+        NO_EVIDENCE: 观测没有对应的有效证据记录，关系缺少可追溯来源。
+        NO_DERIVATION_RULE: 当前没有适用于该操作 / 载荷的派生规则。
     """
 
     NO_KNOWN_ENDPOINT = "NO_KNOWN_ENDPOINT"
@@ -146,6 +176,9 @@ class DerivationGapReason(StrEnum):
     NO_CONNECTIVITY_CLAIM = "NO_CONNECTIVITY_CLAIM"
     OBSERVATION_NOT_SUCCEEDED = "OBSERVATION_NOT_SUCCEEDED"
     MALFORMED_ADJACENCY = "MALFORMED_ADJACENCY"
+    MALFORMED_PEER_LISTING = "MALFORMED_PEER_LISTING"
+    NO_EVIDENCE = "NO_EVIDENCE"
+    NO_DERIVATION_RULE = "NO_DERIVATION_RULE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,7 +321,11 @@ def relations_from_reported_context(
     return RelationDerivation(relations=tuple(relations), gaps=tuple(gaps))
 
 
-def relations_from_observation(observation: ObservationRecord) -> RelationDerivation:
+def relations_from_observation(
+    observation: ObservationRecord,
+    *,
+    source_refs: Sequence[str] | None = None,
+) -> RelationDerivation:
     r"""从一条观测记录派生 `OBSERVATION_DERIVED` 关系。
 
     **执行状态先于内容**
@@ -323,16 +360,23 @@ def relations_from_observation(observation: ObservationRecord) -> RelationDeriva
 
     Args:
         observation: 已归档的观测记录。
+        source_refs: 关系的来源引用；省略时用 `observation:<id>`。P3-C 会传入
+            真实 `evidence_id`，让关系可以被需求评估当作可信材料；只给观测 ID
+            时关系仍可展示，但不能单独回答需要证据的 Context Need。
 
     Returns:
         派生结果；失败观测只产出缺口，空邻接列表只产出空关系。
 
     Raises:
-        ContractViolation: 观测的 `case_id` 为空白（`CASE_REQUIRED`）。
+        ContractViolation: 观测的 `case_id` 为空白（`CASE_REQUIRED`），或显式传入
+            空的来源引用集合。
     """
     if not observation.case_id.strip():
         raise ContractViolation("CASE_REQUIRED: observed relations need a case id")
     source_ref = f"observation:{observation.observation_id}"
+    refs = (source_ref,) if source_refs is None else tuple(source_refs)
+    if not refs:
+        raise ContractViolation("SOURCE_REFS_REQUIRED: an observed relation needs a source")
     if observation.status is not ObservationStatus.SUCCEEDED:
         return RelationDerivation(
             gaps=(
@@ -378,7 +422,7 @@ def relations_from_observation(observation: ObservationRecord) -> RelationDeriva
                     adjacency.remote_device, adjacency.remote_interface
                 ),
                 origin=RelationOrigin.OBSERVATION_DERIVED,
-                source_refs=(source_ref,),
+                source_refs=refs,
                 version_anchor=anchor,
             )
         except ValidationError as exc:
@@ -394,7 +438,212 @@ def relations_from_observation(observation: ObservationRecord) -> RelationDeriva
     return RelationDerivation(relations=tuple(relations), gaps=tuple(gaps))
 
 
-# ------------------------------------------------------------------ internals
+def relations_from_bgp_peer_evidence(
+    observation: ObservationRecord,
+    evidence: Sequence[EvidenceRecord],
+) -> RelationDerivation:
+    r"""从 BGP 邻居枚举观测派生 `BGP_PEER_ON_DEVICE` 关系。
+
+    **单设备枚举能证明什么**
+
+    一次 `READ_BGP_PEER_STATUS` 只读一台设备。回显里的每个邻居条目都能证明：
+
+    \[
+    \text{设备 }d\text{ 上存在邻居对象 }p=(d,v,\alpha,\mathrm{peer}),
+    \]
+
+    因此派生的是“邻居 → 宿主设备”，而不是“邻居 → 远端邻居”。后者需要远端设备
+    的名称与它看到的本地地址，这些都不在一次回显里；把邻居 IP 塞进远端
+    `device` 字段等于用地址冒充设备身份：
+
+    \[
+    \text{BGP\_PEER\_ON\_DEVICE}\ \neq\ \text{BGP\_PEER\_CONFIGURED}.
+    \]
+
+    **来源必须是证据**
+
+    `source_refs` 只接受调用方给出的 `evidence_id`。没有证据记录时返回
+    `NO_EVIDENCE` 缺口，而不是退回到 `observation:<id>`：观测 ID 可以展示，
+    但不能单独回答需要证据的 Context Need。关系版本锚点直接取证据的
+    `VersionAnchor`，确保关系与证据使用同一观测时间与 Epoch。
+
+    **空列表不产生关系**
+
+    空邻居列表只说明本次没有列出邻居；它是否构成“没有邻居”的负向证明由能力的
+    Coverage 与 `can_prove_absence` 决定，不由本函数宣布。
+
+    Args:
+        observation: 已归档的 BGP 邻居枚举观测。
+        evidence: 该观测解释出的证据记录；必须全部指向同一条观测。
+
+    Returns:
+        派生结果；每个邻居条目一条关系，空列表返回空关系。
+
+    Raises:
+        ContractViolation: 观测或证据的 Case / 观测身份不一致，或邻居条目无法
+            构造为合法的 BGP 邻居身份。
+    """
+    if not observation.case_id.strip():
+        raise ContractViolation("CASE_REQUIRED: observed relations need a case id")
+    source_ref = f"observation:{observation.observation_id}"
+    if observation.status is not ObservationStatus.SUCCEEDED:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.OBSERVATION_NOT_SUCCEEDED,
+                    detail=(
+                        f"{observation.status.value}: "
+                        f"{observation.error_code or 'no error code'}"
+                    ),
+                ),
+            )
+        )
+    if observation.operation != READ_BGP_PEER_STATUS:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.NO_DERIVATION_RULE,
+                    detail=(
+                        f"BGP peer derivation cannot interpret "
+                        f"{observation.operation!r}"
+                    ),
+                ),
+            )
+        )
+    refs = tuple(record.evidence_id for record in evidence)
+    if not refs:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.NO_EVIDENCE,
+                    detail="the observation was not interpreted into evidence",
+                ),
+            )
+        )
+    foreign_cases = sorted(
+        {record.case_id for record in evidence if record.case_id != observation.case_id}
+    )
+    if foreign_cases:
+        raise ContractViolation(
+            "CASE_MISMATCH: BGP peer relations need evidence from "
+            f"{observation.case_id}, got {', '.join(foreign_cases)}"
+        )
+    foreign = sorted(
+        {
+            record.observation_id
+            for record in evidence
+            if record.observation_id != observation.observation_id
+        }
+    )
+    if foreign:
+        raise ContractViolation(
+            "OBSERVATION_MISMATCH: BGP peer relations need evidence from "
+            f"{observation.observation_id}, got {', '.join(foreign)}"
+        )
+    try:
+        body = BgpPeerResponse.model_validate(observation.payload)
+    except ValidationError as exc:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.MALFORMED_PEER_LISTING,
+                    detail=_first_error(exc),
+                ),
+            )
+        )
+    anchor = evidence[0].version
+    device = observation.device.strip().upper()
+    relations: list[NetworkRelation] = []
+    for ordinal, entry in enumerate(body.peers):
+        relations.append(
+            NetworkRelation(
+                relation_id=(
+                    f"relation:bgp-peer:{observation.observation_id}:{ordinal}"
+                ),
+                case_id=observation.case_id,
+                kind=NetworkRelationKind.LOGICAL,
+                relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+                source_object=_bgp_peer_endpoint(
+                    device=device,
+                    vrf=body.vrf,
+                    afi_safi=body.scope_afi_safi,
+                    peer=str(entry.peer),
+                ),
+                target_object=_device_endpoint(device),
+                origin=RelationOrigin.OBSERVATION_DERIVED,
+                source_refs=refs,
+                version_anchor=anchor,
+            )
+        )
+    return RelationDerivation(relations=tuple(relations))
+
+
+def relations_from_observation_evidence(
+    observation: ObservationRecord,
+    evidence: Sequence[EvidenceRecord],
+) -> RelationDerivation:
+    r"""按观测的操作类型选择派生规则；证据作为关系的来源引用。
+
+    这是发现提交层使用的统一入口：
+
+    - 执行失败 → `OBSERVATION_NOT_SUCCEEDED`，不派生关系；
+    - 没有证据 → `NO_EVIDENCE`，不拿 `observation:<id>` 凑来源；
+    - `READ_BGP_PEER_STATUS` → `BGP_PEER_ON_DEVICE`（见
+      :func:`relations_from_bgp_peer_evidence`）；
+    - 带规范化 `adjacencies` 载荷的观测 → 现有 `PHYSICAL_LINK` 规则；
+    - 其它操作 → `NO_DERIVATION_RULE` 缺口，不猜关系。
+
+    缺口是留痕，不是“没有这条关系”的证明；空关系也不会产生负向结论。
+
+    Args:
+        observation: 已归档的观测。
+        evidence: 该观测解释出的证据记录；可以为空。
+
+    Returns:
+        派生结果；`relations` 与 `gaps` 都可以为空。
+    """
+    source_ref = f"observation:{observation.observation_id}"
+    if observation.status is not ObservationStatus.SUCCEEDED:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.OBSERVATION_NOT_SUCCEEDED,
+                    detail=(
+                        f"{observation.status.value}: "
+                        f"{observation.error_code or 'no error code'}"
+                    ),
+                ),
+            )
+        )
+    refs = tuple(record.evidence_id for record in evidence)
+    if not refs:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=source_ref,
+                    reason=DerivationGapReason.NO_EVIDENCE,
+                    detail="the observation was not interpreted into evidence",
+                ),
+            )
+        )
+    if observation.operation == READ_BGP_PEER_STATUS:
+        return relations_from_bgp_peer_evidence(observation, evidence)
+    if ADJACENCY_PAYLOAD_KEY in observation.payload:
+        return relations_from_observation(observation, source_refs=refs)
+    return RelationDerivation(
+        gaps=(
+            DerivationGap(
+                source_ref=source_ref,
+                reason=DerivationGapReason.NO_DERIVATION_RULE,
+                detail=f"no relation derivation rule for {observation.operation!r}",
+            ),
+        )
+    )
 
 
 def _statement_pairs(
@@ -505,6 +754,27 @@ def _interface_endpoint(device: str, interface: str) -> ObjectRef:
     )
 
 
+def _bgp_peer_endpoint(
+    *, device: str, vrf: str, afi_safi: str, peer: str
+) -> ObjectRef:
+    r"""BGP 邻居端点：与 `BgpPeerIdentity` 相同的四元身份键。
+
+    四个键都来自同一条观测：宿主设备来自请求/回显的设备上下文，VRF 与
+    AFI/SAFI 来自回显确认的作用域，`peer` 来自邻居条目。少任何一个键都会
+    让邻居身份无法与 L3 对象注册表对齐，因此这里不做“缺键也能凑一条边”的
+    降级。
+    """
+    return ObjectRef(
+        object_type=ObjectType.BGP_PEER,
+        identity={
+            "device": device.strip().upper(),
+            "vrf": vrf.strip(),
+            "afi_safi": afi_safi.strip(),
+            "peer": peer.strip(),
+        },
+    )
+
+
 def _observation_anchor(observation: ObservationRecord) -> VersionAnchor:
     r"""从观测载荷取版本锚点：观测时间总是保留，Epoch 缺失即该维度未知。
 
@@ -532,7 +802,7 @@ def _first_error(exc: ValidationError) -> str:
     r"""取第一条校验错误，作为缺口说明；不把整份错误堆栈塞进 detail。"""
     errors = exc.errors()
     if not errors:
-        return "invalid adjacency entry"
+        return "invalid payload entry"
     first = errors[0]
     location = ".".join(str(part) for part in first.get("loc", ()))
     return f"{location}: {first.get('msg', 'invalid value')}".lstrip(": ")
@@ -546,6 +816,8 @@ __all__ = [
     "DerivationGapReason",
     "ObservedAdjacency",
     "RelationDerivation",
+    "relations_from_bgp_peer_evidence",
     "relations_from_observation",
+    "relations_from_observation_evidence",
     "relations_from_reported_context",
 ]

@@ -19,19 +19,29 @@ import pytest
 
 from anthill.contracts.case import ReportedContextItem, ReportedContextKind
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType, ObservationStatus
+from anthill.contracts.enums import (
+    CoverageCompleteness,
+    EvidenceOrigin,
+    NegativeProofStatus,
+    ObjectType,
+    ObservationStatus,
+)
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
     NetworkRelationKind,
     NetworkRelationType,
     RelationOrigin,
 )
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import READ_BGP_PEER_STATUS
 from anthill.network.context import initial_network_context, register_relations
 from anthill.network.derivation import (
     ADJACENCY_PAYLOAD_KEY,
     DerivationGapReason,
+    relations_from_bgp_peer_evidence,
     relations_from_observation,
+    relations_from_observation_evidence,
     relations_from_reported_context,
 )
 
@@ -59,17 +69,66 @@ def _observation(
     status: ObservationStatus = ObservationStatus.SUCCEEDED,
     error_code: str | None = None,
     device: str = "CE",
+    operation: str = "READ_LLDP_NEIGHBOR",
 ) -> ObservationRecord:
     return ObservationRecord(
         observation_id=observation_id,
         request_id=f"request:{observation_id}",
         case_id=_CASE,
         device=device,
-        operation="READ_LLDP_NEIGHBOR",
+        operation=operation,
         status=status,
         collected_at=_NOW,
         payload={} if payload is None else payload,
         error_code=error_code,
+    )
+
+
+def _peer(
+    peer: str = "192.0.2.2",
+    *,
+    remote_as: int = 65001,
+    state: str = "Established",
+) -> dict:
+    return {"peer": peer, "remote_as": remote_as, "state": state}
+
+
+def _peer_payload(*peers: dict, completeness: str = "COMPLETE") -> dict:
+    return {
+        "vrf": "default",
+        "afi_safi": "ipv4-unicast",
+        "peers": list(peers),
+        "total_peers": len(peers),
+        "displayed_peers": len(peers),
+        "completeness": completeness,
+        "config_epoch": "cfg-1",
+        "state_epoch": "state-1",
+    }
+
+
+def _peer_evidence(
+    observation: ObservationRecord,
+    *,
+    evidence_id: str | None = None,
+    observation_id: str | None = None,
+    case_id: str = _CASE,
+) -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id=evidence_id or f"ev:{observation.observation_id}:bgp-peer",
+        observation_id=observation_id or observation.observation_id,
+        case_id=case_id,
+        subject_key="CE/default/ipv4",
+        fact={"peer_count": 1},
+        coverage=Coverage(
+            domain="CE/default/ipv4",
+            completeness=CoverageCompleteness.COMPLETE,
+            negative_proof=NegativeProofStatus.UNKNOWN,
+        ),
+        version=VersionAnchor(
+            config_epoch="cfg-1", state_epoch="state-1", observed_at=_NOW
+        ),
+        origin=EvidenceOrigin.OBSERVED_STATE,
+        parser_version="frr/1",
     )
 
 
@@ -396,6 +455,154 @@ def test_partial_anchors_are_not_co_temporal() -> None:
     assert view.versions() == (("cfg-1", None), ("cfg-1", "state-1"))
     ids = [first.relations[0].relation_id, second.relations[0].relation_id]
     assert view.co_temporal(ids) is False
+
+
+# ------------------------------------------------------------- BGP peer evidence
+
+
+def test_bgp_peer_listing_derives_peer_on_device_with_evidence_sources() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS, payload=_peer_payload(_peer())
+    )
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
+
+    (relation,) = derivation.relations
+    assert relation.kind is NetworkRelationKind.LOGICAL
+    assert relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE
+    assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert relation.source_object.object_type is ObjectType.BGP_PEER
+    assert relation.source_object.identity == {
+        "device": "CE",
+        "vrf": "default",
+        "afi_safi": "ipv4",
+        "peer": "192.0.2.2",
+    }
+    # 目标只能是“这台设备”，不能把邻居 IP 当成远端设备身份。
+    assert relation.target_object == ObjectRef(
+        object_type=ObjectType.DEVICE, identity={"device": "CE"}
+    )
+    assert relation.source_refs == (evidence.evidence_id,)
+    assert relation.version_anchor == evidence.version
+    assert derivation.gaps == ()
+
+
+def test_each_bgp_peer_gets_its_own_relation() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS,
+        payload=_peer_payload(_peer("192.0.2.2"), _peer("192.0.2.6")),
+    )
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
+
+    assert [relation.source_object.identity["peer"] for relation in derivation.relations] == [
+        "192.0.2.2",
+        "192.0.2.6",
+    ]
+    assert len({relation.relation_id for relation in derivation.relations}) == 2
+
+
+def test_bgp_peer_listing_without_evidence_is_a_gap_not_a_relation() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS, payload=_peer_payload(_peer())
+    )
+
+    derivation = relations_from_observation_evidence(observation, ())
+
+    # 观测 ID 可以展示，但不能冒充关系来源。
+    assert derivation.relations == ()
+    (gap,) = derivation.gaps
+    assert gap.reason is DerivationGapReason.NO_EVIDENCE
+    assert gap.source_ref == "observation:obs:1"
+
+
+def test_bgp_peer_relations_refuse_evidence_from_another_observation() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS, payload=_peer_payload(_peer())
+    )
+    foreign = _peer_evidence(observation, observation_id="obs:other")
+
+    with pytest.raises(ContractViolation, match="OBSERVATION_MISMATCH"):
+        relations_from_bgp_peer_evidence(observation, (foreign,))
+
+
+def test_bgp_peer_relations_refuse_evidence_from_another_case() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS, payload=_peer_payload(_peer())
+    )
+    foreign = _peer_evidence(observation, case_id="case:other")
+
+    with pytest.raises(ContractViolation, match="CASE_MISMATCH"):
+        relations_from_bgp_peer_evidence(observation, (foreign,))
+
+
+def test_malformed_bgp_peer_listing_is_a_gap_not_an_empty_peer_set() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS,
+        payload={"vrf": "default", "afi_safi": "ipv4-multicast", "peers": []},
+    )
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
+
+    assert derivation.relations == ()
+    (gap,) = derivation.gaps
+    assert gap.reason is DerivationGapReason.MALFORMED_PEER_LISTING
+    assert "afi_safi" in gap.detail
+
+
+def test_empty_bgp_peer_listing_yields_no_relation_and_no_absence_claim() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS, payload=_peer_payload()
+    )
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
+
+    assert derivation.relations == ()
+    assert derivation.gaps == ()
+
+
+def test_failed_bgp_peer_observation_is_not_an_absence_proof() -> None:
+    observation = _observation(
+        operation=READ_BGP_PEER_STATUS,
+        payload=_peer_payload(_peer()),
+        status=ObservationStatus.TIMED_OUT,
+        error_code="timeout",
+    )
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
+
+    assert derivation.relations == ()
+    (gap,) = derivation.gaps
+    assert gap.reason is DerivationGapReason.OBSERVATION_NOT_SUCCEEDED
+
+
+def test_unified_entry_uses_evidence_refs_for_adjacency_relations() -> None:
+    observation = _observation(payload=_payload(_adjacency()))
+    evidence = _peer_evidence(observation, evidence_id="ev:obs:1:lldp")
+
+    derivation = relations_from_observation_evidence(observation, (evidence,))
+
+    (relation,) = derivation.relations
+    assert relation.relation_type is NetworkRelationType.PHYSICAL_LINK
+    assert relation.source_refs == ("ev:obs:1:lldp",)
+    assert derivation.gaps == ()
+
+
+def test_unified_entry_refuses_unknown_operations() -> None:
+    observation = _observation(payload={"neighbors": []})
+    evidence = _peer_evidence(observation)
+
+    derivation = relations_from_observation_evidence(observation, (evidence,))
+
+    assert derivation.relations == ()
+    (gap,) = derivation.gaps
+    assert gap.reason is DerivationGapReason.NO_DERIVATION_RULE
+    assert "READ_LLDP_NEIGHBOR" in gap.detail
 
 
 # ------------------------------------------------- reported + observed together

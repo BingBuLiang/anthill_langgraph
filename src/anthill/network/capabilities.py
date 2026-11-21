@@ -138,7 +138,10 @@ class ReadCapability(Protocol):
     # 执行前必须补齐的操作参数名（不含设备与作用域）。
     # 规划层据此判断能否发出请求；缺参数时不得猜测取值。
 
-    parser_version: str
+    @property
+    def parser_version(self) -> str:
+        """返回该能力使用的解析器版本。"""
+        ...
 
     @property
     def semantic_model_version(self) -> str | None:
@@ -728,8 +731,30 @@ class BgpPeerResponse(StrictModel):
     config_epoch: str | None = Field(default=None, min_length=1)
     state_epoch: str | None = Field(default=None, min_length=1)
 
+    @model_validator(mode="after")
+    def complete_listing_has_consistent_counts(self) -> "BgpPeerResponse":
+        """校验覆盖完整的声明与实际邻居集合一致。"""
+        if self.completeness is CoverageCompleteness.COMPLETE and not (
+            self.total_peers == self.displayed_peers == len(self.peers)
+            and len({entry.peer for entry in self.peers}) == len(self.peers)
+        ):
+            raise ValueError("complete BGP listing requires consistent counts and unique peers")
+        return self
 
-_PEER_AFI_SAFI: Mapping[str, str] = {
+    @property
+    def scope_afi_safi(self) -> Literal["ipv4", "ipv6"]:
+        r"""把回显的 AFI/SAFI 组合映射为作用域里的单一 AFI。
+
+        回显写 `ipv4-unicast`，`ReadScope` 写 `ipv4`；两者不是同一个维度。
+        映射表是闭域的，字段本身也已被 `Literal` 限制，因此这里不做前缀猜测，
+        也不接受 `ipv4-multicast` 之类的“看起来像 ipv4”的值。
+        """
+        return _PEER_AFI_SAFI[self.afi_safi]
+
+
+_PEER_AFI_SAFI: Mapping[
+    Literal["ipv4-unicast", "ipv6-unicast"], Literal["ipv4", "ipv6"]
+] = {
     "ipv4-unicast": "ipv4",
     "ipv6-unicast": "ipv6",
 }

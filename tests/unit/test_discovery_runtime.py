@@ -1,13 +1,16 @@
-r"""P3-B3：一次受准入的只读，和一轮有上限的发现。
+r"""P3-C：一次受准入的只读如何提交为可信的上下文增量。
 
-这些测试固定六件事：
+这些测试固定八件事：
 
 1. **观测即计费**：执行成功与失败都占用配额，因为预算买的是尝试；
 2. **没派发就不收费**：网关抛异常、没有观测记录时释放预留；
-3. **观测不是结论**：读到邻居不等于关系视图变化，也不等于需求被回答；
-4. **上限是硬的**：超出本轮读取上限的需求记 `deferred`，不预占额度也不判 `BLOCKED`；
-5. **拒绝原因留痕**：规划挡下与准入挡下分别记录，便于人工复核；
-6. **失败不等于不存在**：网关失败只说明“这次没读到”，关系视图与需求状态都不动。
+3. **四次提交彼此独立**：观测 ≠ 证据 ≠ 关系 ≠ 需求回答；
+4. **关系必须有证据**：关系的 `source_refs` 是真实 `evidence_id`，不是观测 ID；
+5. **只在充分时回答**：只有评估为 `SUFFICIENT` 才把需求提交为 `RESOLVED`；
+6. **上限是硬的，规划是免费的**：读取额度用完后仍有需求被延后，但已有上下文
+   能回答的需求可以零读取提交；
+7. **拒绝原因留痕**：规划挡下与准入挡下分别记录，便于人工复核；
+8. **失败不等于不存在**：网关失败只说明“这次没读到”，不产生证据、关系或负向结论。
 """
 
 from __future__ import annotations
@@ -18,10 +21,13 @@ from anthill.case.admission import DiscoveryAdmissionStatus, admit_discovery
 from anthill.case.budget import BudgetLedger
 from anthill.case.discovery import (
     DiscoveryPass,
+    DiscoveryResolutionCause,
+    commit_discovery,
     execute_discovery,
     run_context_discovery,
 )
 from anthill.case.inventory import attested_inventory
+from anthill.case.need_evaluation import AssessmentReason, NeedCoverage
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.presentation import render_task_initialization
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
@@ -32,9 +38,16 @@ from anthill.contracts.discovery import (
     DiscoveryPlan,
     DiscoveryPlanStatus,
 )
-from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.enums import (
+    BudgetResource,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
+)
 from anthill.contracts.network import ReadScope
+from anthill.contracts.relations import NetworkRelationType, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
+from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
@@ -44,6 +57,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
 )
 from anthill.network.context import initial_network_context
+from anthill.network.derivation import DerivationGapReason
 from anthill.network.gateway import GatekeepingReadGateway
 
 _CASE = "case:runtime"
@@ -251,8 +265,8 @@ async def test_refused_admission_is_recorded_without_a_read() -> None:
 def run(**overrides):
     case = CaseRecord(case_id=_CASE, task=overrides.pop("task_", task("CE")))
     context = overrides.pop("context", case_context(need()))
-    ledger = InMemoryEvidenceLedger()
-    network_view = initial_network_context(_CASE)
+    ledger = overrides.pop("ledger_", InMemoryEvidenceLedger())
+    network_view = overrides.pop("network_view_", initial_network_context(_CASE))
     capabilities = CapabilityRegistry([capability()])
     permissions = ReadPermissionPolicy({READ_BGP_PEER_STATUS})
     budget = overrides.pop("budget", BudgetLedger({BudgetResource.NETWORK_READ: 2}))
@@ -265,7 +279,7 @@ def run(**overrides):
         capabilities=capabilities,
         permissions=permissions,
         budget=budget,
-        gateway=gateway(case=case),
+        gateway=gateway(case=case, responses=overrides.pop("responses_", None)),
         max_reads=overrides.pop("max_reads", 1),
         inventory=overrides.pop("inventory", _INVENTORY),
         query_scope=overrides.pop("query_scope", _QUERY_SCOPE),
@@ -273,40 +287,281 @@ def run(**overrides):
     )
 
 
-async def test_a_pass_executes_one_legal_read_and_leaves_the_need_open() -> None:
+async def test_a_pass_commits_evidence_relation_and_need_resolution() -> None:
     context = case_context(need())
+    scope_ = scope("CE")
 
-    passed = await run(context=context)
+    passed = await run(context=context, scope=scope_)
 
     assert passed.reads == 1
     (execution,) = passed.executions
     assert execution.need_id == "need:1"
     assert execution.succeeded is True
     assert passed.skips == ()
-    # 观测只是观测：需求状态与关系视图都不因一次读取而改变。
+
+    # 观测 → 证据：解释成功并写入账本。
+    (increment,) = passed.increments
+    assert execution.observation is not None
+    assert increment.evidence_status is EvidenceReadStatus.ACQUIRED
+    (evidence_ref,) = increment.evidence_refs
+    assert evidence_ref.startswith(f"ev:{execution.observation.observation_id}:")
+
+    # 证据 → 关系：邻居 → 宿主设备，来源是真实 evidence_id 而不是观测 ID。
+    (relation,) = passed.network_view.relations
+    assert relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE
+    assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert relation.source_refs == (evidence_ref,)
+    assert relation.version_anchor is not None
+    assert increment.relation_refs == (relation.relation_id,)
+    assert increment.added_relation_refs == (relation.relation_id,)
+
+    # 关系 + 证据 → 回答：只有评估 SUFFICIENT 才提交 RESOLVED。
+    assert increment.assessment is not None
+    assert increment.assessment.coverage is NeedCoverage.SUFFICIENT
+    (resolution,) = passed.resolutions
+    assert resolution.need_id == "need:1"
+    assert resolution.cause is DiscoveryResolutionCause.OBSERVATION
+    assert resolution.resolution_refs == (evidence_ref,)
+    assert passed.context.needs[0].status is ContextNeedStatus.RESOLVED
+    assert passed.context.needs[0].resolution_refs == (evidence_ref,)
+
+    # 提交不回头修改输入上下文：旧快照仍是 PENDING。
     assert context.needs[0].status is ContextNeedStatus.PENDING
-    assert context.needs[0].revision == 0
+    assert context.revision == 0
+    # 回答一条需求不改变范围版本。
+    assert scope_.revision == 0
 
 
 async def test_pass_budget_is_a_hard_cap_and_leaves_the_rest_deferred() -> None:
     passed = await run(
         context=case_context(
-            need("need:1", question="Which BGP peers does CE have?"),
-            need("need:2", question="Which BGP peers does PE have?"),
+            need("need:1", hints=("CE",), question="Which BGP peers does CE have?"),
+            need("need:2", hints=("ISP",), question="Which BGP peers does ISP have?"),
             need(
                 "need:3",
-                kind=ContextNeedKind.OBJECT_IDENTITY,
-                question="Which device is CE?",
+                hints=("ISP",),
+                question="Which BGP sessions terminate on ISP?",
             ),
         ),
+        task_=task("CE", "ISP"),
+        scope=scope("CE", "ISP"),
         max_reads=1,
     )
 
     assert passed.reads == 1
     assert len(passed.executions) == 1
+    # need:1 的读取只回答了 CE；ISP 的两条需求还需要新的读取，但额度已用完。
     assert passed.deferred == ("need:2", "need:3")
     # 延后不是阻塞：没有额度不等于没有合法路径。
     assert passed.skips == ()
+    need_2 = passed.context.need("need:2")
+    need_3 = passed.context.need("need:3")
+    assert need_2 is not None and need_2.status is ContextNeedStatus.PENDING
+    assert need_3 is not None and need_3.status is ContextNeedStatus.PENDING
+
+
+async def test_existing_context_can_resolve_a_need_without_a_read() -> None:
+    passed = await run(
+        context=case_context(
+            need(
+                "need:1",
+                kind=ContextNeedKind.OBJECT_IDENTITY,
+                hints=("CE",),
+                question="Which device is CE?",
+            )
+        )
+    )
+
+    # 设备目录已经能回答对象身份：不需要读取，也不消耗读取额度。
+    assert passed.reads == 0
+    assert passed.executions == ()
+    assert passed.increments == ()
+    (resolution,) = passed.resolutions
+    assert resolution.cause is DiscoveryResolutionCause.CURRENT_CONTEXT
+    assert resolution.observation_id is None
+    assert resolution.resolution_refs == (_INVENTORY.source_ref,)
+    assert passed.context.needs[0].status is ContextNeedStatus.RESOLVED
+    assert passed.network_view.revision == 0
+
+
+async def test_interpretation_failure_leaves_a_gap_not_a_fact() -> None:
+    passed = await run(
+        responses_={
+            ("CE", READ_BGP_PEER_STATUS): FakeResponse(payload={"vrf": "default"})
+        }
+    )
+
+    (increment,) = passed.increments
+    assert increment.processing_error is not None
+    assert increment.evidence_status is EvidenceReadStatus.ERROR
+    assert increment.evidence_refs == ()
+    assert increment.relation_refs == ()
+    (gap,) = increment.derivation_gaps
+    assert gap.reason is DerivationGapReason.NO_EVIDENCE
+    assert passed.network_view.relations == ()
+    assert passed.network_view.revision == 0
+    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.resolutions == ()
+
+
+async def test_empty_peer_list_without_absence_proof_yields_no_evidence() -> None:
+    empty = {
+        "vrf": "default",
+        "afi_safi": "ipv4-unicast",
+        "peers": [],
+        "total_peers": 0,
+        "displayed_peers": 0,
+        "completeness": "COMPLETE",
+    }
+
+    passed = await run(responses_={("CE", READ_BGP_PEER_STATUS): empty})
+
+    # 能力默认 `negative_proof=UNKNOWN`：空表 + 完整计数仍不足以宣称“没有邻居”。
+    (increment,) = passed.increments
+    assert increment.evidence_status is EvidenceReadStatus.INCOMPLETE
+    assert increment.evidence_refs == ()
+    assert increment.relation_refs == ()
+    assert passed.network_view.relations == ()
+    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.resolutions == ()
+
+
+async def test_empty_peer_list_with_closed_world_is_evidence_but_not_a_relation() -> None:
+    empty = {
+        "vrf": "default",
+        "afi_safi": "ipv4-unicast",
+        "peers": [],
+        "total_peers": 0,
+        "displayed_peers": 0,
+        "completeness": "COMPLETE",
+    }
+    case = CaseRecord(case_id=_CASE, task=task("CE"))
+    decision, budget = admission(reads=1)
+    execution = await execute_discovery(
+        decision,
+        gateway=gateway(
+            case=case, responses={("CE", READ_BGP_PEER_STATUS): empty}
+        ),
+        budget=budget,
+    )
+    closed_world = BgpPeerStatusCapability(
+        parser_version="frr/1",
+        semantic_model_version="peers/1",
+        negative_proof=NegativeProofStatus.CLOSED_WORLD,
+    )
+
+    commit = commit_discovery(
+        execution,
+        need=need(),
+        context=case_context(need()),
+        network_view=initial_network_context(_CASE),
+        ledger=InMemoryEvidenceLedger(),
+        interpreter=ObservationInterpreter(CapabilityRegistry([closed_world])),
+        inventory=_INVENTORY,
+    )
+
+    # 闭域空表可以成为“没有邻居”的证据，但“没有邻居”不是“某条逻辑关系存在”；
+    # 关系视图没有负向覆盖，需求仍保持开放。
+    assert commit.increment.evidence_status is EvidenceReadStatus.ACQUIRED
+    assert len(commit.increment.evidence_refs) == 1
+    assert commit.increment.relation_refs == ()
+    assert commit.network_view.relations == ()
+    assert commit.context.needs[0].status is ContextNeedStatus.PENDING
+    assert commit.resolution is None
+
+
+@pytest.mark.parametrize(
+    ("hints", "question", "coverage", "reason"),
+    [
+        (
+            ("CE",),
+            "Which BGP peers does CE have?",
+            NeedCoverage.PARTIAL,
+            AssessmentReason.INCOMPLETE_COVERAGE,
+        ),
+        (
+            ("CE", "192.0.2.2"),
+            "Is 192.0.2.2 listed on CE?",
+            NeedCoverage.SUFFICIENT,
+            AssessmentReason.COVERED,
+        ),
+        (
+            ("CE", "192.0.2.6"),
+            "Is 192.0.2.6 listed on CE?",
+            NeedCoverage.PARTIAL,
+            AssessmentReason.CONTEXT_NOT_DECISIVE,
+        ),
+    ],
+)
+async def test_partial_peer_listing_only_answers_a_matching_positive_witness(
+    hints: tuple[str, ...], question: str, coverage: NeedCoverage, reason: AssessmentReason
+) -> None:
+    partial = {
+        "vrf": "default",
+        "afi_safi": "ipv4-unicast",
+        "peers": [{"peer": "192.0.2.2", "remote_as": 65001, "state": "Established"}],
+        "total_peers": 5,
+        "displayed_peers": 1,
+        "completeness": "PARTIAL",
+    }
+
+    passed = await run(
+        context=case_context(need(hints=hints, question=question)),
+        responses_={("CE", READ_BGP_PEER_STATUS): partial},
+    )
+
+    (increment,) = passed.increments
+    # 覆盖不完整不等于“没有看到”：已列出的邻居仍是存在性见证。
+    assert increment.evidence_status is EvidenceReadStatus.INCOMPLETE
+    assert len(increment.evidence_refs) == 1
+    assert len(passed.network_view.relations) == 1
+    assert increment.assessment is not None
+    assert increment.assessment.coverage is coverage
+    assert increment.assessment.reason is reason
+    if coverage is NeedCoverage.SUFFICIENT:
+        assert passed.context.needs[0].status is ContextNeedStatus.RESOLVED
+        assert passed.resolutions[0].resolution_refs == increment.evidence_refs
+    else:
+        assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+        assert passed.resolutions == ()
+
+
+async def test_replayed_observation_is_idempotent_but_keeps_its_provenance() -> None:
+    case = CaseRecord(case_id=_CASE, task=task("CE"))
+    context = case_context(need())
+    ledger = InMemoryEvidenceLedger()
+    view = initial_network_context(_CASE)
+    decision, budget = admission(reads=1)
+    execution = await execute_discovery(
+        decision, gateway=gateway(case=case), budget=budget
+    )
+
+    first = commit_discovery(
+        execution,
+        need=need(),
+        context=context,
+        network_view=view,
+        ledger=ledger,
+        interpreter=ObservationInterpreter(CapabilityRegistry([capability()])),
+        inventory=_INVENTORY,
+    )
+    second = commit_discovery(
+        execution,
+        need=need(),
+        context=context,
+        network_view=first.network_view,
+        ledger=ledger,
+        interpreter=ObservationInterpreter(CapabilityRegistry([capability()])),
+        inventory=_INVENTORY,
+    )
+
+    # 同一条观测重放：证据与关系身份相同，关系不再追加，视图版本不涨。
+    assert second.increment.evidence_refs == first.increment.evidence_refs
+    assert second.increment.relation_refs == first.increment.relation_refs
+    assert second.increment.added_relation_refs == ()
+    assert second.network_view.revision == first.network_view.revision
+    assert second.increment.assessment is not None
+    assert second.increment.assessment.coverage is NeedCoverage.SUFFICIENT
 
 
 async def test_zero_read_budget_plans_but_does_not_execute() -> None:
@@ -315,6 +570,56 @@ async def test_zero_read_budget_plans_but_does_not_execute() -> None:
     assert passed.reads == 0
     assert passed.executions == ()
     assert passed.deferred == ("need:1",)
+
+
+async def test_zero_read_budget_still_commits_existing_context_answers() -> None:
+    passed = await run(
+        context=case_context(
+            need(
+                "need:1",
+                kind=ContextNeedKind.OBJECT_IDENTITY,
+                hints=("CE",),
+                question="Which device is CE?",
+            ),
+            need("need:2", hints=("CE",), question="Which BGP peers does CE have?"),
+        ),
+        max_reads=0,
+    )
+
+    # 不读取设备，但目录已经能回答的对象身份需求仍然可以零成本提交。
+    assert passed.reads == 0
+    assert passed.deferred == ("need:2",)
+    (resolution,) = passed.resolutions
+    assert resolution.need_id == "need:1"
+    assert resolution.cause is DiscoveryResolutionCause.CURRENT_CONTEXT
+    need_1 = passed.context.need("need:1")
+    need_2 = passed.context.need("need:2")
+    assert need_1 is not None and need_1.status is ContextNeedStatus.RESOLVED
+    assert need_2 is not None and need_2.status is ContextNeedStatus.PENDING
+
+
+async def test_planning_after_the_read_budget_is_spent_still_resolves_known_answers() -> None:
+    passed = await run(
+        context=case_context(
+            need("need:1", hints=("CE",), question="Which BGP peers does CE have?"),
+            need(
+                "need:2",
+                kind=ContextNeedKind.OBJECT_IDENTITY,
+                hints=("CE",),
+                question="Which device is CE?",
+            ),
+        ),
+        max_reads=1,
+    )
+
+    assert passed.reads == 1
+    assert passed.deferred == ()
+    assert [resolution.need_id for resolution in passed.resolutions] == [
+        "need:1",
+        "need:2",
+    ]
+    assert passed.resolutions[0].cause is DiscoveryResolutionCause.OBSERVATION
+    assert passed.resolutions[1].cause is DiscoveryResolutionCause.CURRENT_CONTEXT
 
 
 async def test_planning_gaps_are_reported_per_need() -> None:
@@ -372,28 +677,55 @@ async def test_gateway_failure_does_not_change_the_network_view() -> None:
 
     assert passed.reads == 1
     assert passed.executions[0].succeeded is False
-    # 读取失败不是“没有邻居”：视图与需求都保持原样。
+    # 读取失败不是“没有邻居”：提交后的视图与需求都保持原样。
     assert network_view.relations == ()
+    assert passed.network_view.relations == ()
+    assert passed.network_view.revision == 0
     assert context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    (increment,) = passed.increments
+    assert increment.evidence_status is EvidenceReadStatus.ERROR
+    assert increment.evidence_refs == ()
+    assert increment.relation_refs == ()
+    assert increment.processing_error is None
+    assert increment.assessment is not None
+    assert increment.assessment.coverage is not NeedCoverage.SUFFICIENT
+    assert passed.resolutions == ()
 
 
 # --------------------------------------------------------------------- render
 
 
-async def test_rendered_answer_shows_observations_not_conclusions() -> None:
+async def test_rendered_answer_shows_evidence_relations_and_resolution() -> None:
     passed = await run()
 
     rendered = render_task_initialization(
         task=task("CE"),
-        scope=scope("CE"), case_context=case_context(need()), discovery=passed
+        scope=scope("CE"),
+        case_context=passed.context,
+        network_context=passed.network_view,
+        discovery=passed,
     )
 
-    assert "context-discovery (read-only pass; 1 read(s)" in rendered
+    assert (
+        "context-discovery (read-only pass; 1 read(s), 1 evidence record(s), "
+        "1 relation(s) added, 1 need(s) resolved):"
+    ) in rendered
     assert "READ_BGP_PEER_STATUS @ CE (default/ipv4)" in rendered
     assert "charge: NETWORK_READ=1" in rendered
-    assert "no context increment" in rendered
+    assert "evidence: ACQUIRED ev:" in rendered
+    assert "relations: 1 added / 1 derived" in rendered
+    assert "assessment: SUFFICIENT" in rendered
+    assert "resolved:" in rendered
+    assert "resolved-by: ev:" in rendered
+    assert "读取成功不等于需求已回答" in rendered
 
 
 def test_discovery_pass_rejects_inconsistent_counters() -> None:
     with pytest.raises(ValueError, match="reads must equal"):
-        DiscoveryPass(case_id=_CASE, reads=1)
+        DiscoveryPass(
+            case_id=_CASE,
+            reads=1,
+            context=case_context(need()),
+            network_view=initial_network_context(_CASE),
+        )
