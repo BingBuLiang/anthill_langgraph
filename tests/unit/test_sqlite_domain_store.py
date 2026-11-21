@@ -117,7 +117,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2])
+@pytest.mark.parametrize("legacy_version", [1, 2, 3])
 def test_migrate_preserves_previously_saved_case(
     tmp_path: Path, store: SQLiteDomainStore, legacy_version: int
 ) -> None:

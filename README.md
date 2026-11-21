@@ -278,12 +278,21 @@ Host 的 `build_context_pack()` 可按需求身份或对象线索进一步收窄
 按原预留额结算一笔可能已发生的读取费用，并保留结果未知的状态。
 
 ```bash
-uv run python -m anthill resume --case-id <case_id> --state-db .anthill/state.sqlite3
+uv run python -m anthill resume --case-id 'case:example' --state-db .anthill/state.sqlite3
 ```
 
 该命令仅访问 SQLite。加 `--execute` 后，Host 会核对原实验和当前权限，并用剩余预算
 继续处理未决需求。有未过期的租约时，继续执行会被拒绝。F1/F2 旧库也可以离线读取；
 继续派发需要 F3 创建 Case 时保存的实验绑定。
+
+**恢复后的 Context Pack 与事件消费**（P3-F4）。`resume` 会从 SQLite 重建
+`context_pack`。最近一轮尚未结束时，反馈来自该轮已提交的读取。恢复结果保留
+Need、关系、证据和观测的引用，已失效的证据仍可沿来源链查阅。Epoch 匹配以最后
+持久化的会话标记为基准；缺少标记时显示 `UNKNOWN`。
+
+领域消费者可用 `consume_discovery_events()` 按 Case 和消费者身份处理读取事件。
+处理函数使用传入的 SQLite 事务更新领域状态，消费确认随状态一起提交。进程中断时，
+未提交的处理可以重试；同一消费者的已确认事件仍可审计，并从待处理列表中移除。
 
 `--plan` 是可选的 **L3 开发测试入口**。常规初始化路径在遇到未决需求时至多
 执行 `discovery_reads` 次受控只读（默认 1）并提交可信上下文增量。

@@ -13,15 +13,23 @@ r"""诊断入口（CLI -> Case Application -> Verification Agent）的端到端�
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
 
 LAB = "ebgp-evidence-p0"
@@ -713,6 +721,9 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert event.progress.new_evidence_refs == (record.evidence_id,)
         assert event.progress.changed_need_ids == (need.need_id,)
 
+    resume = ["resume", "--case-id", case_id, "--state-db", str(state_db)]
+    assert main(resume) == 0
+    assert json.loads(capsys.readouterr().out)["context_pack"] == pack
     if total_peers == 1:
         with SQLiteDomainStore(state_db).transaction() as tx:
             event = tx.mark_evidence_invalid(case_id, record.evidence_id, "epoch changed")
@@ -720,6 +731,12 @@ def test_open_need_triggers_one_authorized_discovery_read(
             assert tx.evidence(case_id) == ()
             assert tx.evidence(case_id, include_invalid=True) == (record,)
             assert tx.invalidations(case_id, record.evidence_id) == (event,)
+        assert main(resume) == 0
+        rebuilt = json.loads(capsys.readouterr().out)["context_pack"]
+        (historical,) = rebuilt["evidence_summary"]
+        assert historical["evidence_id"] == record.evidence_id
+        assert historical["active"] is False
+        assert rebuilt["context_needs"]["resolved"] == pack["context_needs"]["resolved"]
 
     # 邻居存在不等于物理直连，也不等于会话已被验证。
     assert "PHYSICAL_LINK" not in answer
@@ -804,3 +821,309 @@ def test_resume_releases_undelivered_attempt_then_continues_original_case(
     assert main(resume + ["--execute", "--dotenv", str(dotenv)]) == 0
     assert json.loads(capsys.readouterr().out) == continued
     assert fake_docker.calls() == calls_after_commit
+
+
+_CRASH_WORKER = """
+import sys
+from pathlib import Path
+from threading import Event
+
+from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
+from anthill.case.discovery_state import DiscoveryAttemptStatus
+from anthill.case.sqlite_store import DomainTransaction
+from anthill.entrypoints.cli import main
+
+phase, marker, *arguments = sys.argv[1:]
+
+
+def pause():
+    Path(marker).touch()
+    Event().wait()
+
+
+if phase == "before_reserve":
+    SQLiteDiscoveryPersistence._reserve_attempt = lambda *args: pause()
+elif phase == "after_reserve":
+    SQLiteDiscoveryPersistence._start_attempt = lambda *args: pause()
+elif phase == "after_gateway":
+    SQLiteDiscoveryPersistence._commit_attempt = lambda *args: pause()
+elif phase == "scope_conflict":
+    commit = SQLiteDiscoveryPersistence._commit_attempt
+
+    def wait_and_commit(self, *args):
+        checkpoint = Path(marker)
+        checkpoint.touch()
+        while not checkpoint.with_suffix(".continue").exists():
+            Event().wait(0.02)
+        return commit(self, *args)
+
+    SQLiteDiscoveryPersistence._commit_attempt = wait_and_commit
+elif phase == "inside_commit":
+    advance = DomainTransaction.transition_discovery_attempt
+
+    def transition(tx, attempt, status):
+        advance(tx, attempt, status)
+        if status is DiscoveryAttemptStatus.COMMITTED:
+            pause()
+
+    DomainTransaction.transition_discovery_attempt = transition
+elif phase == "after_commit":
+    commit = SQLiteDiscoveryPersistence.commit_attempt
+
+    async def commit_and_pause(self, *args, **kwargs):
+        await commit(self, *args, **kwargs)
+        pause()
+
+    SQLiteDiscoveryPersistence.commit_attempt = commit_and_pause
+
+raise SystemExit(main(arguments))
+"""
+
+_RESUME_AFTER_EXPIRY = """
+import sys
+from datetime import UTC, datetime, timedelta
+from anthill.entrypoints import cli
+
+recover = cli.recover_discovery
+cli.recover_discovery = lambda store, case: recover(
+    store, case, now=datetime.now(UTC) + timedelta(minutes=10)
+)
+raise SystemExit(cli.main(sys.argv[1:]))
+"""
+
+_CONSUMER_WORKER = """
+import json
+import sys
+from pathlib import Path
+from threading import Event
+
+from anthill.case.discovery_events import consume_discovery_events
+from anthill.case.sqlite_store import SQLiteDomainStore
+
+database, case_id, consumer, mode, marker, start = sys.argv[1:]
+store = SQLiteDomainStore(database)
+if mode == "compete":
+    Path(marker).touch()
+    while not Path(start).exists():
+        Event().wait(0.02)
+
+def apply(tx, event):
+    case = tx.get(case_id)
+    tx.replace(case.model_copy(update={"revision": case.revision + 1}), case.revision)
+    if mode == "interrupt":
+        Path(marker).touch()
+        Event().wait()
+
+print(json.dumps(consume_discovery_events(store, case_id, consumer, apply)))
+"""
+
+
+@contextmanager
+def _child_process(source: str, *arguments: str):
+    with subprocess.Popen(
+        [sys.executable, "-c", source, *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
+
+def _wait_for_marker(proc: subprocess.Popen[str], marker: Path) -> None:
+    deadline = monotonic() + 10
+    while not marker.exists():
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=5)
+            pytest.fail(f"worker exited before its checkpoint\n{out}\n{err}")
+        if monotonic() >= deadline:
+            pytest.fail(f"worker did not reach {marker.name}")
+        sleep(0.02)
+
+
+def _run_child(arguments: list[str]):
+    return subprocess.run(
+        [sys.executable, *arguments],
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+def _crash_case(tmp_path, fake_docker, monkeypatch):
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    (tmp_path / "crash_discovery_agent.py").write_text(_DISCOVERY_AGENT_MODULE, encoding="utf-8")
+    pythonpath = os.environ.get("PYTHONPATH")
+    pythonpath = os.pathsep.join(part for part in (str(tmp_path), pythonpath) if part)
+    monkeypatch.setenv("PYTHONPATH", pythonpath)
+    path = tmp_path / "case.sqlite3"
+    args = diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION) + [
+        "--scoping-agent", "crash_discovery_agent:build", "--state-db", str(path),
+    ]
+    resume = ["resume", "--case-id", "case:entry-test", "--state-db", str(path)]
+    return path, args, resume
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
+@pytest.mark.parametrize(
+    ("phase", "status", "reads", "charged"),
+    [
+        ("before_reserve", None, 0, 0),
+        ("after_reserve", "RELEASED", 0, 0),
+        ("after_gateway", "UNCERTAIN", 1, 1),
+        ("inside_commit", "UNCERTAIN", 1, 1),
+        ("after_commit", "COMMITTED", 1, 1),
+    ],
+)
+def test_discovery_recovers_after_sigkill(
+    tmp_path, fake_docker, monkeypatch, phase, status, reads, charged
+) -> None:
+    path, diagnose, resume = _crash_case(tmp_path, fake_docker, monkeypatch)
+    marker = tmp_path / "checkpoint"
+    with _child_process(_CRASH_WORKER, phase, str(marker), *diagnose) as proc:
+        _wait_for_marker(proc, marker)
+        if phase == "after_gateway":
+            # Another process can inspect the lease but cannot start another query.
+            blocked = _run_child(
+                ["-m", "anthill", *resume, "--execute", "--dotenv", str(tmp_path / ".env")]
+            )
+            assert blocked.returncode == 2
+            assert "DISCOVERY_LEASE_ACTIVE" in blocked.stderr
+        proc.kill()
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode == -signal.SIGKILL, (out, err)
+        assert not out
+
+    calls_after_kill = fake_docker.calls()
+    assert sum("exec" in call for call in calls_after_kill) == reads
+    restored = _run_child(["-c", _RESUME_AFTER_EXPIRY, *resume])
+    assert restored.returncode == 0, restored.stderr
+    state = json.loads(restored.stdout)
+    assert fake_docker.calls() == calls_after_kill
+    assert [item["status"] for item in state["attempts"]] == ([] if status is None else [status])
+    assert state["budget"]["used"] == ({"NETWORK_READ": charged} if charged else {})
+    assert state["budget"]["reservations"] == {}
+
+    case_id = state["case"]["case_id"]
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        budget_revision, _ = tx.budget(case_id, "DISCOVERY")
+        assert tx.discovery_rounds(case_id) == ()
+        assert len(tx.observations(case_id)) == int(status == "COMMITTED")
+    rebuilt = state["context_pack"]
+    assert rebuilt["investigation_scope"]["revision"] == 0
+    assert rebuilt["remaining_budget"] == {"NETWORK_READ": 1 - charged}
+    if status == "COMMITTED":
+        (observation_result,) = state["executions"]
+        (event,) = state["events"]
+        (need,) = rebuilt["context_needs"]["resolved"]
+        (relation,) = rebuilt["network_context"]["relevant_relations"]
+        (evidence,) = rebuilt["evidence_summary"]
+        assert state["attempts"][0]["attempt_id"] == event["request_id"]
+        assert observation_result["observation"]["observation_id"] == evidence["observation_id"]
+        assert need["resolution_refs"] == relation["relation"]["source_refs"] == [
+            evidence["evidence_id"]
+        ]
+        assert relation["epoch_match"] == evidence["epoch_match"] == "MATCH"
+        assert rebuilt["network_context"]["revision"] == 1
+        assert rebuilt["discovery_feedback"]["resolved_need_ids"] == [need["need_id"]]
+    else:
+        assert state["evidence"] == state["executions"] == state["events"] == []
+        assert rebuilt["context_needs"]["open"][0]["status"] == "PENDING"
+        assert rebuilt["network_context"]["revision"] == 0
+        assert rebuilt["discovery_feedback"] is None
+
+    repeated = _run_child(["-m", "anthill", *resume])
+    assert repeated.returncode == 0, repeated.stderr
+    again = json.loads(repeated.stdout)
+    # JSON arrays representing sets can be ordered differently in separate Python processes.
+    assert CaseRecord.model_validate(again.pop("case")) == CaseRecord.model_validate(
+        state.pop("case")
+    )
+    assert InvestigationScope.model_validate(again.pop("scope")) == (
+        InvestigationScope.model_validate(state.pop("scope"))
+    )
+    assert again == state
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        assert tx.budget(case_id, "DISCOVERY")[0] == budget_revision
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
+def test_progress_consumption_survives_crash_and_competing_processes(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    path, diagnose, _ = _crash_case(tmp_path, fake_docker, monkeypatch)
+    completed = _run_child(["-m", "anthill", *diagnose])
+    assert completed.returncode == 0, completed.stderr
+    case_id = "case:entry-test"
+    consumer_id = "diagnosis"
+    common = (str(path), case_id, consumer_id)
+    marker = tmp_path / "consumer-checkpoint"
+    start = tmp_path / "start-consumers"
+
+    with _child_process(_CONSUMER_WORKER, *common, "interrupt", str(marker), str(start)) as proc:
+        _wait_for_marker(proc, marker)
+        proc.kill()
+        proc.communicate(timeout=10)
+        assert proc.returncode == -signal.SIGKILL
+
+    store = SQLiteDomainStore(path)
+    with store.transaction(write=False) as tx:
+        assert tx.get(case_id).revision == 0
+        (pending,) = tx.pending_discovery_events(case_id, consumer_id, limit=10)
+
+    first, second = tmp_path / "consumer-1-ready", tmp_path / "consumer-2-ready"
+    with (
+        _child_process(_CONSUMER_WORKER, *common, "compete", str(first), str(start)) as proc_a,
+        _child_process(_CONSUMER_WORKER, *common, "compete", str(second), str(start)) as proc_b,
+    ):
+        _wait_for_marker(proc_a, first)
+        _wait_for_marker(proc_b, second)
+        start.touch()
+        delivered = []
+        for proc in (proc_a, proc_b):
+            out, err = proc.communicate(timeout=10)
+            assert proc.returncode == 0, err
+            delivered.extend(json.loads(out))
+    assert delivered == [pending.request_id]
+
+    with SQLiteDomainStore(path).transaction(write=False) as tx:
+        assert tx.get(case_id).revision == 1
+        assert tx.discovery_events(case_id) == (pending,)
+        assert tx.pending_discovery_events(case_id, consumer_id, limit=10) == ()
+        assert tx.pending_discovery_events(case_id, "another-consumer", limit=10) == (pending,)
+        assert tx.budget(case_id, "DISCOVERY")[1].used == {BudgetResource.NETWORK_READ: 1}
+
+
+def test_stale_discovery_worker_cannot_commit_after_another_scope_update(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    path, diagnose, resume = _crash_case(tmp_path, fake_docker, monkeypatch)
+    case_id = "case:entry-test"
+    marker = tmp_path / "checkpoint"
+    with _child_process(_CRASH_WORKER, "scope_conflict", str(marker), *diagnose) as proc:
+        _wait_for_marker(proc, marker)
+        with SQLiteDomainStore(path).transaction() as tx:
+            scope = tx.scope(case_id)
+            revised = scope.model_copy(update={"revision": 1, "rationale": "updated by Host"})
+            tx.replace_scope(revised, expected_revision=scope.revision)
+        marker.with_suffix(".continue").touch()
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 2, err
+        assert "SCOPE_REVISION_CONFLICT" in err
+
+    restored = _run_child(["-c", _RESUME_AFTER_EXPIRY, *resume])
+    assert restored.returncode == 0, restored.stderr
+    state = json.loads(restored.stdout)
+    assert state["scope"]["revision"] == 1
+    assert state["scope"]["rationale"] == "updated by Host"
+    assert state["context_pack"]["network_context"]["revision"] == 0
+    assert state["executions"] == state["events"] == state["evidence"] == []
+    assert state["attempts"][0]["status"] == "UNCERTAIN"
+    assert state["budget"]["used"] == {"NETWORK_READ": 1}

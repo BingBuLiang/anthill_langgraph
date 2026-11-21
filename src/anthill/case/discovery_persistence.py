@@ -9,11 +9,8 @@ from uuid import uuid4
 from anthill.case.admission import DiscoveryAdmission
 from anthill.case.budget import BudgetLedger
 from anthill.case.discovery import DiscoveryCommit, DiscoveryExecution, DiscoveryPass
-from anthill.case.discovery_progress import (
-    DiscoveryAttempt,
-    DiscoveryProgress,
-    DiscoveryProgressEvent,
-)
+from anthill.case.discovery_progress import DiscoveryAttempt, DiscoveryProgress
+from anthill.case.discovery_records import DiscoveryProgressEvent, DiscoveryRoundRecord
 from anthill.case.discovery_state import (
     DiscoveryAction,
     DiscoveryAttemptRecord,
@@ -21,8 +18,9 @@ from anthill.case.discovery_state import (
     discovery_action,
 )
 from anthill.case.inventory import AttestedInventory
-from anthill.case.sqlite_store import DiscoveryRoundRecord, DomainTransaction, SQLiteDomainStore
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.context import CaseContext, ContextNeedStatus
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.scopes import InvestigationScope
@@ -40,6 +38,7 @@ class SQLiteDiscoveryPersistence:
         context: CaseContext,
         network_view: NetworkContextView,
         inventory: AttestedInventory | None = None,
+        epochs: ContextEpochs | None = None,
         lease_duration: timedelta = timedelta(minutes=2),
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -53,6 +52,7 @@ class SQLiteDiscoveryPersistence:
         self._context = context
         self._view = network_view
         self._inventory = inventory
+        self._epochs = epochs
 
     async def prepare_attempt(
         self,
@@ -165,6 +165,8 @@ class SQLiteDiscoveryPersistence:
             progress=progress,
             scope_revision=self._scope.revision,
             attempt=attempt,
+            increment=result.increment,
+            epochs=self._epochs,
         )
         committed, written = await to_thread(
             self._commit_attempt, execution, result, event, evidence_before, budget_before
@@ -261,6 +263,10 @@ class SQLiteDiscoveryPersistence:
                     progress=result.progress,
                     attempts=result.attempts,
                     scope_revision=self._scope.revision,
+                    skips=result.skips,
+                    deferred=result.deferred,
+                    resolved_need_ids=tuple(item.need_id for item in result.resolutions),
+                    epochs=self._epochs,
                 ),
             )
 

@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Literal
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.discovery import DiscoveryPass
+from anthill.case.discovery import (
+    DiscoveryExecution,
+    DiscoveryIncrement,
+    DiscoveryPass,
+    DiscoverySkip,
+)
+from anthill.case.discovery_progress import DiscoveryProgress
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -35,9 +42,32 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import NetworkContextView
+
+
+class ContextPackEvidence(Protocol):
+    def active_for_case(self, case_id: str) -> tuple[EvidenceRecord, ...]: ...
+
+    def get(self, evidence_id: str) -> EvidenceRecord | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredDiscoveryFeedback:
+    """Projection inputs available even when the discovery round did not finish."""
+
+    case_id: str
+    round_number: int
+    progress: DiscoveryProgress
+    executions: tuple[DiscoveryExecution, ...]
+    increments: tuple[DiscoveryIncrement, ...]
+    skips: tuple[DiscoverySkip, ...]
+    deferred: tuple[str, ...]
+    resolved_need_ids: tuple[str, ...]
+
+    @property
+    def reads(self) -> int:
+        return len(self.executions)
 
 
 def build_context_pack(
@@ -46,13 +76,13 @@ def build_context_pack(
     scope: InvestigationScope,
     context: CaseContext,
     network_view: NetworkContextView,
-    ledger: InMemoryEvidenceLedger,
+    ledger: ContextPackEvidence,
     capabilities: CapabilityRegistry,
     budget: BudgetLedger,
     budget_stage: Literal["DISCOVERY", "VERIFICATION"],
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
-    discovery: DiscoveryPass | None = None,
+    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None = None,
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
@@ -64,9 +94,10 @@ def build_context_pack(
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
     if scope.task_contract_revision != case.task.revision:
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
-    if discovery is not None and (
-        discovery.case_id != case.case_id
-        or discovery.context != context
+    if discovery is not None and discovery.case_id != case.case_id:
+        raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback belongs to another Case")
+    if isinstance(discovery, DiscoveryPass) and (
+        discovery.context != context
         or discovery.network_view != network_view
         or (discovery.scope is not None and discovery.scope != scope)
     ):
@@ -240,7 +271,7 @@ def _select_needs(
     scope: InvestigationScope,
     context: CaseContext,
     focus: ContextPackFocus,
-    discovery: DiscoveryPass | None,
+    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None,
 ) -> tuple[list[ContextNeed], set[str]]:
     current = [need for need in context.needs if need.status is not ContextNeedStatus.SUPERSEDED]
     explicit = set(focus.need_ids)
@@ -306,7 +337,7 @@ def _epoch_match(
 
 def _select_evidence(
     case_id: str,
-    ledger: InMemoryEvidenceLedger,
+    ledger: ContextPackEvidence,
     active: dict[str, EvidenceRecord],
     hints: set[str],
     source_refs: set[str],
@@ -399,7 +430,7 @@ def _summarize_evidence(
 
 
 def _discovery_feedback(
-    discovery: DiscoveryPass,
+    discovery: DiscoveryPass | RecoveredDiscoveryFeedback,
     needs: Sequence[ContextNeed],
     relations: Sequence[RelationSummary],
     evidence: Sequence[EvidenceSummary],
@@ -409,13 +440,15 @@ def _discovery_feedback(
     visible_evidence = {item.evidence_id for item in evidence}
     remaining = set(discovery.progress.remaining_need_ids)
     skips = {skip.need_id: skip for skip in discovery.skips}
+    executions = {item.need_id: item for item in discovery.executions}
+    increments = {item.need_id: item for item in discovery.increments}
     gaps: list[PackGap] = []
     for need in needs:
         if need.need_id not in remaining:
             continue
-        execution = discovery.execution_for(need.need_id)
+        execution = executions.get(need.need_id)
         observation = None if execution is None else execution.observation
-        increment = discovery.increment_for(need.need_id)
+        increment = increments.get(need.need_id)
         skip = skips.get(need.need_id)
         source = None if observation is None else observation.observation_id
         if need.status is ContextNeedStatus.BLOCKED:
@@ -440,6 +473,11 @@ def _discovery_feedback(
         else:
             code, detail = need.status.value, need.question
         gaps.append(PackGap(need_id=need.need_id, code=code, detail=detail, source_ref=source))
+    resolved = (
+        tuple(item.need_id for item in discovery.resolutions)
+        if isinstance(discovery, DiscoveryPass)
+        else discovery.resolved_need_ids
+    )
     return DiscoveryFeedback(
         round_number=discovery.round_number,
         reads=discovery.reads,
@@ -453,8 +491,6 @@ def _discovery_feedback(
         changed_need_ids=tuple(
             ref for ref in discovery.progress.changed_need_ids if ref in visible_needs
         ),
-        resolved_need_ids=tuple(
-            item.need_id for item in discovery.resolutions if item.need_id in visible_needs
-        ),
+        resolved_need_ids=tuple(need_id for need_id in resolved if need_id in visible_needs),
         remaining_gaps=tuple(gaps),
     )

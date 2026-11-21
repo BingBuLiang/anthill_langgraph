@@ -93,3 +93,4 @@ class DiscoveryBinding(StrictModel):
     lab_name: str = Field(min_length=1)
     config_epoch: str | None
     query_scope: ReadScope | None
+    state_epoch: str | None = None

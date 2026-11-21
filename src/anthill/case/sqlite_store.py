@@ -19,16 +19,12 @@ from sqlite3 import (
 )
 from time import monotonic, sleep
 
-from pydantic import Field, TypeAdapter
+from pydantic import TypeAdapter
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import resolve_context_need
 from anthill.case.discovery import DiscoveryExecution
-from anthill.case.discovery_progress import (
-    DiscoveryAttempt,
-    DiscoveryProgress,
-    DiscoveryProgressEvent,
-)
+from anthill.case.discovery_records import DiscoveryProgressEvent, DiscoveryRoundRecord
 from anthill.case.discovery_state import (
     DiscoveryAction,
     DiscoveryAttemptRecord,
@@ -37,7 +33,6 @@ from anthill.case.discovery_state import (
 )
 from anthill.case.inventory import AttestedInventory
 from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
-from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -60,15 +55,6 @@ _NEED_LIFECYCLE_FIELDS = {
     "block_code",
     "superseded_by",
 }
-
-
-class DiscoveryRoundRecord(StrictModel):
-    """Progress and query-policy state produced by one completed discovery round."""
-
-    round_number: int = Field(ge=1)
-    progress: DiscoveryProgress
-    attempts: tuple[DiscoveryAttempt, ...] = ()
-    scope_revision: int | None = Field(default=None, ge=0)
 
 
 class SQLiteDomainStore:
@@ -622,6 +608,26 @@ class DomainTransaction:
             (case_id,),
         )
         return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
+
+    def pending_discovery_events(
+        self, case_id: str, consumer_id: str, *, limit: int
+    ) -> tuple[DiscoveryProgressEvent, ...]:
+        rows = self._db.execute(
+            """SELECT e.payload FROM discovery_progress_events AS e
+               WHERE e.case_id = ? AND NOT EXISTS (
+                   SELECT 1 FROM discovery_event_receipts AS r
+                   WHERE r.case_id = e.case_id AND r.request_id = e.request_id AND r.consumer_id = ?
+               ) ORDER BY e.rowid LIMIT ?""",
+            (case_id, consumer_id, limit),
+        )
+        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
+
+    def acknowledge_discovery_event(self, case_id: str, consumer_id: str, request_id: str) -> None:
+        self._db.execute(
+            """INSERT INTO discovery_event_receipts VALUES (?, ?, ?, ?)
+               ON CONFLICT (case_id, consumer_id, request_id) DO NOTHING""",
+            (case_id, consumer_id, request_id, datetime.now(UTC).isoformat()),
+        )
 
     def append_discovery_round(self, case_id: str, record: DiscoveryRoundRecord) -> None:
         self._db.execute(

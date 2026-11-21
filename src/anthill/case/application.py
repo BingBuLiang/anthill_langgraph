@@ -98,7 +98,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, CaseStatus, NegativeProofStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
@@ -124,9 +124,8 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
-    BgpPeerStatusCapability,
-    BgpRouteCapability,
     CapabilityRegistry,
+    containerlab_capabilities,
 )
 from anthill.network.context import (
     NetworkContextView,
@@ -137,7 +136,6 @@ from anthill.network.derivation import relations_from_reported_context
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     PARSER_VERSION,
-    PEER_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
 )
 from anthill.network.gateway import GatekeepingReadGateway
@@ -243,7 +241,7 @@ class VerificationCaseApplication:
         draft = draft_interpretation(command.question)
 
         # 2. 能力集合是本地注册表，先确定它能提供哪些只读操作。
-        capabilities = self._capabilities()
+        capabilities = containerlab_capabilities()
 
         # 3. 连接已部署实验，取得可信节点清单。
         session = await self._environment.connect()
@@ -362,6 +360,7 @@ class VerificationCaseApplication:
                     binding=DiscoveryBinding(
                         lab_name=session.topology.lab_name,
                         config_epoch=epochs.config_epoch,
+                        state_epoch=epochs.state_epoch,
                         query_scope=self._discovery_scope,
                     ),
                 )
@@ -512,7 +511,7 @@ class VerificationCaseApplication:
             or binding.config_epoch != session.snapshot.config_epoch
         ):
             raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
-        capabilities = self._capabilities()
+        capabilities = containerlab_capabilities()
         host_policy = self._host_policy or default_lab_host_policy(
             deployed_devices=session.topology.devices,
             registered_operations=capabilities.operations,
@@ -605,33 +604,6 @@ class VerificationCaseApplication:
             for event in ledger.invalidations(evidence.evidence_id):
                 tx.append_invalidation(case_id, event)
 
-    @staticmethod
-    def _capabilities() -> CapabilityRegistry:
-        r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
-
-        两项能力分属不同角色：`READ_BGP_ROUTE` 需要精确前缀，是**检验**工具；
-        `READ_BGP_PEER_STATUS` 枚举邻居，是**发现**工具。注册了后者不等于应当
-        调查 BGP——是否需要邻居清单仍由 Case Context 里的需求决定。
-        """
-        return CapabilityRegistry(
-            [
-                BgpRouteCapability(
-                    parser_version=PARSER_VERSION,
-                    semantic_model_version=SEMANTIC_MODEL_VERSION,
-                    # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
-                    # 运行时仍由 `can_prove_absence` 逐次复核。
-                    negative_proof=NegativeProofStatus.CLOSED_WORLD,
-                ),
-                BgpPeerStatusCapability(
-                    parser_version=PARSER_VERSION,
-                    semantic_model_version=PEER_SEMANTIC_MODEL_VERSION,
-                    # 计数器一致才算 COMPLETE；缺失或不一致时 `can_prove_absence`
-                    # 仍会拒绝把空邻居表解释成“没有邻居”。
-                    negative_proof=NegativeProofStatus.CLOSED_WORLD,
-                ),
-            ]
-        )
-
     async def _discover(
         self,
         *,
@@ -687,6 +659,10 @@ class VerificationCaseApplication:
                 context=case_context,
                 network_view=network_context,
                 inventory=inventory,
+                epochs=ContextEpochs(
+                    config_epoch=inventory.config_epoch,
+                    state_epoch=None if snapshot is None else snapshot.state_epoch,
+                ),
             )
         return await run_context_discovery(
             case=case,

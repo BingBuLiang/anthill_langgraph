@@ -125,6 +125,17 @@ MIGRATIONS = (
         payload TEXT NOT NULL
     );
     """,
+    """
+    CREATE TABLE discovery_event_receipts (
+        case_id TEXT NOT NULL,
+        consumer_id TEXT NOT NULL CHECK (length(trim(consumer_id)) > 0),
+        request_id TEXT NOT NULL,
+        consumed_at TEXT NOT NULL,
+        PRIMARY KEY (case_id, consumer_id, request_id),
+        FOREIGN KEY (case_id, request_id)
+            REFERENCES discovery_progress_events(case_id, request_id)
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

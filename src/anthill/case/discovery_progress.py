@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 
-from pydantic import Field
-
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context import ContextBlockReason
 from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
@@ -52,16 +50,6 @@ class DiscoveryProgress(StrictModel):
             or self.changed_need_ids
             or self.scope_changed
         )
-
-
-class DiscoveryProgressEvent(StrictModel):
-    """Durable progress produced by committing one discovery execution."""
-
-    request_id: str = Field(min_length=1)
-    round_number: int = Field(ge=1)
-    progress: DiscoveryProgress
-    scope_revision: int | None = Field(default=None, ge=0)
-    attempt: DiscoveryAttempt | None = None
 
 
 def query_key(

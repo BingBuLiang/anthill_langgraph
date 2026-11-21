@@ -35,6 +35,11 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import Coverage
 from anthill.contracts.network import ReadRequest
 from anthill.evidence.coverage import can_prove_absence
+from anthill.network.frr import (
+    PARSER_VERSION,
+    PEER_SEMANTIC_MODEL_VERSION,
+    SEMANTIC_MODEL_VERSION,
+)
 
 READ_BGP_ROUTE = "READ_BGP_ROUTE"
 READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
@@ -926,3 +931,30 @@ class BgpPeerStatusCapability(StrictModel):
             ContractViolation: 请求不符合 `READ_BGP_PEER_STATUS` Schema 时。
         """
         self.requested_scope(request)
+
+
+def containerlab_capabilities() -> CapabilityRegistry:
+    r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
+
+    两项能力分属不同角色：`READ_BGP_ROUTE` 需要精确前缀，是**检验**工具；
+    `READ_BGP_PEER_STATUS` 枚举邻居，是**发现**工具。注册了后者不等于应当
+    调查 BGP——是否需要邻居清单仍由 Case Context 里的需求决定。
+    """
+    return CapabilityRegistry(
+        [
+            BgpRouteCapability(
+                parser_version=PARSER_VERSION,
+                semantic_model_version=SEMANTIC_MODEL_VERSION,
+                # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
+                # 运行时仍由 `can_prove_absence` 逐次复核。
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            ),
+            BgpPeerStatusCapability(
+                parser_version=PARSER_VERSION,
+                semantic_model_version=PEER_SEMANTIC_MODEL_VERSION,
+                # 计数器一致才算 COMPLETE；缺失或不一致时 `can_prove_absence`
+                # 仍会拒绝把空邻居表解释成“没有邻居”。
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            ),
+        ]
+    )
