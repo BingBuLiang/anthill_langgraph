@@ -38,11 +38,11 @@ from anthill.contracts.context_pack import (
     RelationSummary,
 )
 from anthill.contracts.enums import ObservationStatus, TruthValue
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope
-from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.context import NetworkContextView
 
 
@@ -89,6 +89,11 @@ def build_context_pack(
 
     默认沿用活动范围和报告对象线索。调用方可指定需求身份或确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
+
+    **协议无关**：证据事实里哪些字段可见、列表怎么裁剪、哪些标识可用于相关性
+    匹配，全部由产出该事实的能力（`ReadCapability.summarize_fact`）决定。
+    本模块只按 `EvidenceRecord.capability` 分派，新增协议不需要改这里；
+    找不到能力时退化为不依赖协议的安全摘要。
     """
     if not scope.case_id == context.case_id == network_view.case_id == case.case_id:
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
@@ -185,7 +190,7 @@ def build_context_pack(
         }
     )
     new_evidence = set(() if discovery is None else discovery.progress.new_evidence_refs)
-    evidence = _select_evidence(case.case_id, ledger, active, hints, source_refs)
+    evidence = _select_evidence(case.case_id, ledger, active, hints, source_refs, capabilities)
     evidence.sort(
         key=lambda record: (
             record.evidence_id not in source_refs,
@@ -196,7 +201,12 @@ def build_context_pack(
     )
     visible_evidence = tuple(
         _summarize_evidence(
-            record, active=record.evidence_id in active, target=target, hints=hints, limit=limit
+            record,
+            capabilities=capabilities,
+            active=record.evidence_id in active,
+            target=target,
+            hints=hints,
+            limit=limit,
         )
         for record in evidence[:limit]
     )
@@ -341,11 +351,12 @@ def _select_evidence(
     active: dict[str, EvidenceRecord],
     hints: set[str],
     source_refs: set[str],
+    capabilities: CapabilityRegistry,
 ) -> list[EvidenceRecord]:
     records = [
         record
         for record in active.values()
-        if record.evidence_id in source_refs or _evidence_matches(record, hints)
+        if record.evidence_id in source_refs or _evidence_matches(record, hints, capabilities)
     ]
     # An invalidated source remains useful for explaining provenance, but is marked inactive.
     for ref in sorted(source_refs - active.keys()):
@@ -355,19 +366,39 @@ def _select_evidence(
     return records
 
 
-def _evidence_matches(record: EvidenceRecord, hints: set[str]) -> bool:
-    kind, *identities = _subject_parts(record.subject_key)
-    if hints & _normalized((record.subject_key, *identities)):
+def _capability_for(
+    record: EvidenceRecord, capabilities: CapabilityRegistry
+) -> ReadCapability | None:
+    """按能力指纹找回产出该事实的能力；缺失或已下线时返回 `None`。
+
+    这里**不能**退化成“按 `subject_key` 前缀猜协议”或“按 `evidence_id` 后缀猜
+    能力”：那正是 T06 要从 Case 层移除的知识。找不到指纹就老实走安全摘要，
+    让缺失可见，而不是猜一个可能解释错字段的能力。
+    """
+    if record.capability is None:
+        return None
+    try:
+        return capabilities.get(record.capability)
+    except UnsupportedCapability:
+        return None
+
+
+def _evidence_matches(
+    record: EvidenceRecord, hints: set[str], capabilities: CapabilityRegistry
+) -> bool:
+    """主体域命中即相关；否则由能力声明该事实内部的额外匹配标识。
+
+    列表型事实（例如邻居清单）里的单个条目不是主体键的一部分，却可能是当前
+    关心的对象。哪些字段可以当匹配依据属于能力的知识，Case 层不解析 `fact`。
+    """
+    if hints & _normalized(_subject_parts(record.subject_key)):
         return True
-    if kind != "BGP_PEER":
+    capability = _capability_for(record, capabilities)
+    if capability is None:
         return False
-    peers = record.fact.get("peers")
-    return isinstance(peers, list) and any(
-        isinstance(row, dict)
-        and isinstance(address := row.get("peer"), str)
-        and address.casefold() in hints
-        for row in peers
-    )
+    # `limit=0` 表示只取匹配标识、不取展示条目，避免为了判断相关性而搬运列表。
+    summary = capability.summarize_fact(record.fact, limit=0, relevant=hints)
+    return bool(hints & _normalized(summary.match_tokens))
 
 
 def _subject_parts(key: str) -> tuple[str, ...]:
@@ -381,38 +412,28 @@ def _subject_parts(key: str) -> tuple[str, ...]:
 
 
 def _summarize_evidence(
-    record: EvidenceRecord, *, active: bool, target: ContextEpochs, hints: set[str], limit: int
+    record: EvidenceRecord,
+    *,
+    capabilities: CapabilityRegistry,
+    active: bool,
+    target: ContextEpochs,
+    hints: set[str],
+    limit: int,
 ) -> EvidenceSummary:
-    """从当前安装能力的规范化字段取出可读事实，限制邻居列表长度。"""
-    kind = _subject_parts(record.subject_key)[0]
+    """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
+
+    没有能力指纹（旧记录）或能力已不在注册表里时，退化为**不依赖协议**的安全摘要：
+    保留类型、主体、来源、覆盖、版本与引用，不展示任何 `fact` 字段，
+    但把未展示的条目数如实记进 `omitted_fact_items`。
+    绝不把原始回显整块塞进 Pack。
+    """
+    capability = _capability_for(record, capabilities)
     fact: dict[str, JsonValue] = {}
-    omitted = 0
-    if kind == "BGP_ROUTE":
-        for key in ("prefix", "present"):
-            if key in record.fact:
-                value = record.fact[key]
-                if isinstance(value, (str, bool)):
-                    fact[key] = value
-    elif kind == "BGP_PEER":
-        for key in ("peer_count", "router_id", "local_as"):
-            value = record.fact.get(key)
-            if isinstance(value, (str, int)):
-                fact[key] = value
-        peers: list[dict[str, JsonValue]] = []
-        raw_peers = record.fact.get("peers")
-        if isinstance(raw_peers, list):
-            for peer in raw_peers:
-                if isinstance(peer, dict):
-                    peers.append(
-                        {
-                            key: value
-                            for key in ("peer", "remote_as", "state")
-                            if isinstance(value := peer.get(key), (str, int))
-                        }
-                    )
-            peers.sort(key=lambda peer: str(peer.get("peer", "")).casefold() not in hints)
-            fact["peers"] = list(peers[:limit])
-            omitted = len(peers) - min(len(peers), limit)
+    omitted = len(record.fact)
+    if capability is not None:
+        summary = capability.summarize_fact(record.fact, limit=limit, relevant=hints)
+        fact = dict(summary.fields)
+        omitted = summary.omitted
     return EvidenceSummary(
         evidence_id=record.evidence_id,
         observation_id=record.observation_id,

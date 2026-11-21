@@ -11,7 +11,7 @@ r"""P3-A2：从需求到发现方向的匹配，不猜参数、不越过授权�
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, ClassVar
 
 import pytest
@@ -32,6 +32,7 @@ from anthill.network.capabilities import (
     BgpRouteCapability,
     CapabilityReadResult,
     CapabilityRegistry,
+    FactSummary,
     ReadCapability,
 )
 from anthill.network.context import initial_network_context
@@ -70,6 +71,12 @@ class _DiscoveryCapability:
         self, request: ReadRequest, payload: Mapping[str, Any]
     ) -> CapabilityReadResult:
         raise NotImplementedError("planning never interprets payloads")
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        # 规划测试不产生证据；摘要接口保持最小实现，避免把展示知识塞回 Case 层。
+        return FactSummary()
 
 
 class _AdjacencyCapability(_DiscoveryCapability):

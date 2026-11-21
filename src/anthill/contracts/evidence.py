@@ -515,14 +515,16 @@ class EvidenceRecord(StrictModel):
     - $\Omega$ 为 `EvidenceOrigin` 空间；
     - $\mathcal V$ 为版本标识字符串空间。
 
-    一条证据记录是十元组
+    一条证据记录是十一元组
 
     \[
     e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}, k_{\mathrm{subj}}, \phi,
-    \kappa_{\mathrm{cov}}, a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}})
+    \kappa_{\mathrm{cov}}, a, \omega, c_{\mathrm{op}},
+    v_{\mathrm{parse}}, v_{\mathrm{model}})
     \in \mathcal I_E \times \mathcal I_O \times \mathcal I_C \times \mathcal K_S
     \times \mathcal D_{\mathrm{fact}} \times \mathcal C \times \mathcal A
-    \times \Omega \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
+    \times \Omega \times (\Sigma^{+} \cup \{\bot\})
+    \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
     \]
 
     其中：
@@ -536,6 +538,7 @@ class EvidenceRecord(StrictModel):
     - $\kappa_{\mathrm{cov}}$ 为该事实的观测覆盖范围、完整度与负向证明条件；
     - $a$ 是采集该证据时的物理时间戳及设备配置/状态 Epoch；
     - $\omega$ 是证据的数据来源途径（运行状态、显式配置、默认值或意图推导）；
+    - $c_{\mathrm{op}}$ 是产出并解释该事实的能力操作标识；$\bot$ 表示“没有能力指纹”；
     - $v_{\mathrm{parse}}$ 是提取该证据所使用的解析器版本；
     - $v_{\mathrm{model}}$ 是关联的语义模型版本（若适用）。
 
@@ -551,6 +554,7 @@ class EvidenceRecord(StrictModel):
     | $\kappa_{\mathrm{cov}}$ | 观测覆盖上下文 | `coverage` |
     | $a$ | 版本与时间锚点 | `version` |
     | $\omega$ | 证据数据来源类型 | `origin` |
+    | $c_{\mathrm{op}}$ | 产出该事实的能力操作标识 | `capability` |
     | $v_{\mathrm{parse}}$ | 解析器版本 | `parser_version` |
     | $v_{\mathrm{model}}$ | 语义模型版本 | `semantic_model_version` |
 
@@ -583,6 +587,27 @@ class EvidenceRecord(StrictModel):
       Finding 记录 Checker 对特定 Claim 的裁决。
     - `fact` 不是自由推理文本：必须是由解析器规范化的键值结构化事实。
     - `subject_key` 不是模糊查询条件：必须是全局唯一且规范化的实体/域标识。
+    - `capability` 不是 `evidence_id` 的一部分：`evidence_id` 里那个后缀是
+      `evidence_kind`（用于构造稳定身份），不能反推出是哪个操作产出的。
+
+    **能力指纹（`capability`）为什么必须记在证据上**
+
+    `fact` 的键空间由产出它的能力定义，跨能力不可比较：一个能力的 `peers`
+    是邻居列表，另一个能力的 `peers` 可能是对端策略引用。因此“这个字段是什么意思、
+    能不能给人看”只有能力自己知道。
+
+    在引入本字段之前，ContextPack 只能靠 `subject_key` 的首段（`BGP_ROUTE` /
+    `BGP_PEER`）反推协议，于是每新增一种协议都要改 Case 层的展示逻辑——
+    展示知识被错放在判定层。把操作标识记进证据后，Case 层只需
+    `registry.get(record.capability)` 找到能力、调用能力自己的摘要接口，
+    新增协议不再触碰 `case/context_pack.py`。
+
+    `None` 的语义是**“没有指纹”**，不是“任意能力”：
+
+    - 任何经 `ObservationInterpreter` 产出的证据都必须携带该字段；
+    - 该字段引入之前已落库的旧记录（SQLite 以 JSON 载荷保存）反序列化后为 `None`；
+    - 没有指纹时，消费方**不得猜字段**，只能退化为“类型 + 主体 + 来源 + 引用”
+      这类不依赖协议的安全摘要，并显式记下未展示的条目数。
 
     **当前实现边界**
 
@@ -600,6 +625,9 @@ class EvidenceRecord(StrictModel):
         coverage: 覆盖范围、完整度与负向证明条件 $\kappa_{\mathrm{cov}}$。
         version: 采集时间与 Epoch 版本锚点 $a$。
         origin: 证据来源途径 $\omega$（`EvidenceOrigin`）。
+        capability: 产出并解释该事实的能力操作标识 $c_{\mathrm{op}}$；
+            `None` 表示没有能力指纹（字段引入前的旧记录或非能力路径构造），
+            不等于“任何能力都可以解释它”。
         parser_version: 提取该证据的解析器版本 $v_{\mathrm{parse}}$，必须非空。
         semantic_model_version: 关联的语义模型版本 $v_{\mathrm{model}}$，可选。
     """
@@ -612,5 +640,6 @@ class EvidenceRecord(StrictModel):
     coverage: Coverage
     version: VersionAnchor
     origin: EvidenceOrigin
+    capability: str | None = Field(default=None, min_length=1)
     parser_version: str = Field(min_length=1)
     semantic_model_version: str | None = Field(default=None, min_length=1)

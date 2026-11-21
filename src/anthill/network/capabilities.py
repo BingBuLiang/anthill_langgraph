@@ -16,10 +16,17 @@ Claim 的真值。
 """
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, ClassVar, Literal, Protocol
 
-from pydantic import Field, IPvAnyAddress, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    IPvAnyAddress,
+    JsonValue,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
@@ -87,6 +94,35 @@ class CapabilityReadResult(StrictModel):
     evidence: CapabilityEvidenceDraft | None = None
 
 
+class FactSummary(StrictModel):
+    r"""能力对自己规范化事实的**展示摘要**（ContextPack 用）。
+
+    这是纯展示层的投影，不参与判定：不改 Coverage、不改真值、不重新解释原始 CLI。
+    它存在的理由是“哪种事实该怎么显示”本来就是能力的知识，
+    不该让 Case 层按 `if kind == "BGP_ROUTE"` 分支去猜。
+
+    **两类成员的可信度不同**
+
+    - `fields` 是可以直接给人看的键值，已经被 `limit` 裁剪过；
+    - `match_tokens` 是“这条事实与哪些对象相关”的完整标识集合，
+      **不随 `limit` 裁剪**：条目被裁剪掉不代表这条证据与目标无关。
+
+    Attributes:
+        fields: 可以直接展示的键值，值必须是标量（`str` / `int` / `bool`）；
+            `None` 会被丢弃——`None` 表示未知，不是“空值”。列表型字段已按
+            `limit` 裁剪。
+        omitted: 因条目上限或值不可展示而省略的条目数；必须能让读者知道
+            “这里还有东西没显示”，不能悄悄丢。
+        match_tokens: 该事实内部**可以用于相关性匹配**的额外标识
+            （例如邻居摘要里的对端地址）。主体键之外的匹配依据由能力声明，
+            避免 Case 层再按协议解析 `fact`。
+    """
+
+    fields: dict[str, JsonValue] = Field(default_factory=dict)
+    omitted: int = Field(default=0, ge=0)
+    match_tokens: tuple[str, ...] = ()
+
+
 class ReadCapability(Protocol):
     r"""已注册只读能力的结构协议（$\mathcal C_t$ 中单个能力的最小公共面）。
 
@@ -108,6 +144,10 @@ class ReadCapability(Protocol):
 
     具体实现可以携带更多字段，但通用 Runtime 只依赖上述最小面。
     这样新增协议能力时，不需要修改 `ObservationInterpreter` 的分支。
+
+    除形式化元组外，能力还必须能回答“自己的事实该怎么展示”（`summarize_fact`）：
+    该接口只影响 ContextPack 的投影，不参与真值判定，但**同样是能力的责任**，
+    不是 Case 层的知识。缺少它时 Case 层只能退化到“不猜字段”的安全摘要。
 
     **不变量**
 
@@ -184,6 +224,36 @@ class ReadCapability(Protocol):
         Raises:
             ContractViolation: 当载荷不符合 `response_model`，或响应作用域、
                 结果语义超出请求契约时。
+        """
+        ...
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        r"""把本能力产生的规范化事实摘要成可展示字段（**纯函数**）。
+
+        ContextPack 通过能力注册表分派到本方法，因此“哪种事实显示哪些字段”
+        由能力拥有，Case 层不再按协议分支拼装。新增协议只需要实现本方法，
+        不需要修改 `case/context_pack.py`。
+
+        实现约束：
+
+        1. 只读 `fact` 的已规范化字段，不解析原始 CLI、不重新判定 Coverage/真值；
+        2. 值必须是标量；未知（`None`）不展示，不补默认值；
+        3. 列表型字段必须按 `limit` 裁剪，并把裁掉的条数写进 `omitted`；
+        4. 不得把原始日志整块塞进 `fields`；
+        5. `match_tokens` 必须完整，不因 `limit` 裁剪而丢失——它用于判断
+           “这条证据与哪个对象相关”，不是展示内容。
+
+        Args:
+            fact: 本能力 `interpret_payload` 产出的规范化事实。
+            limit: 列表型字段最多保留的条目数；`0` 表示只做匹配、不展示条目。
+            relevant: 已做 `casefold` 归一化的相关性标识集合（例如当前 Pack 的
+                对象线索）。能力可以据此把相关条目排在前面，但**不得**因此
+                改变条数上限，也不得因匹配不到而丢弃条目。
+
+        Returns:
+            展示摘要；能力无法识别该事实形状时应返回空摘要，由调用方兜底。
         """
         ...
 
@@ -641,6 +711,25 @@ class BgpRouteCapability(StrictModel):
         """
         self.requested_scope(request)
 
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        r"""BGP 路由事实的展示摘要：`prefix` + `present`。
+
+        只读两个已规范化字段，不重新解释回显，也不根据 `present` 反推覆盖是否完整
+        （那由 `coverage` 独立表达）。`prefix` 同时是主体键的一部分，
+        因此这里不额外提供匹配标识；本事实没有列表型字段，`relevant` 与
+        `limit` 都不改变输出。
+        """
+        fields: dict[str, JsonValue] = {}
+        prefix = fact.get("prefix")
+        if isinstance(prefix, str):
+            fields["prefix"] = prefix
+        present = fact.get("present")
+        if isinstance(present, bool):
+            fields["present"] = present
+        return FactSummary(fields=fields)
+
 
 class BgpPeerScope(StrictModel):
     r"""`READ_BGP_PEER_STATUS` 的规范化查询作用域。
@@ -931,6 +1020,55 @@ class BgpPeerStatusCapability(StrictModel):
             ContractViolation: 请求不符合 `READ_BGP_PEER_STATUS` Schema 时。
         """
         self.requested_scope(request)
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        r"""BGP 邻居摘要事实的展示摘要：计数器 + 邻居明细。
+
+        邻居明细按 `(是否与 `relevant` 相关, 对端地址)` 排序后裁剪到 `limit` 条，
+        裁掉的条数写进 `omitted`——**被裁掉不等于不相关**，因此每个对端地址都会
+        出现在完整的 `match_tokens` 里，让 Case 层靠能力声明判断相关性，
+        而不是自己去解析 `peers`。
+        """
+        fields: dict[str, JsonValue] = {}
+        count = fact.get("peer_count")
+        if type(count) is int:
+            fields["peer_count"] = count
+        router_id = fact.get("router_id")
+        if isinstance(router_id, str):
+            fields["router_id"] = router_id
+        local_as = fact.get("local_as")
+        if type(local_as) is int:
+            fields["local_as"] = local_as
+
+        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
+        tokens: list[str] = []
+        raw_peers = fact.get("peers")
+        total = len(raw_peers) if isinstance(raw_peers, list) else 0
+        if isinstance(raw_peers, list):
+            for position, entry in enumerate(raw_peers):
+                if not isinstance(entry, dict):
+                    continue
+                address = entry.get("peer")
+                if not isinstance(address, str):
+                    continue
+                row: dict[str, JsonValue] = {"peer": address}
+                remote_as = entry.get("remote_as")
+                if type(remote_as) is int:
+                    row["remote_as"] = remote_as
+                state = entry.get("state")
+                if isinstance(state, str):
+                    row["state"] = state
+                # 第三键是原始位置：排序完全确定，不因同址重名而随机。
+                rows.append((address.casefold() not in relevant, position, row))
+                tokens.append(address)
+            rows.sort(key=lambda item: (item[0], str(item[2]["peer"]).casefold(), item[1]))
+            visible: list[JsonValue] = [row for _, _, row in rows[: max(limit, 0)]]
+            fields["peers"] = visible
+            # 条目上限裁掉的和形状不可用的都算省略，不能悄悄少显示。
+            total -= len(visible)
+        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
 
 
 def containerlab_capabilities() -> CapabilityRegistry:

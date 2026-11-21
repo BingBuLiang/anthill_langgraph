@@ -83,7 +83,9 @@ class ObservationInterpreter:
     4. **上下文锚定（Contextual Anchoring）**：
        解释器为能力返回的事实草稿绑定来源观测标识（`observation_id`）、
        精确主体键、覆盖范围（`Coverage`）以及带有物理时间戳与 Epoch 的
-       版本锚点（`VersionAnchor`），并补充解析器/语义模型版本。
+       版本锚点（`VersionAnchor`），并补充**能力指纹**（`capability`）、
+       解析器/语义模型版本。指纹让下游能找回同一个能力去解释这份 `fact`，
+       而不必靠主体键前缀猜协议。
 
     **职责边界**
 
@@ -168,6 +170,9 @@ class ObservationInterpreter:
                 state_epoch=draft.state_epoch,
             ),
             origin=draft.origin,
+            # 能力指纹必须在这里绑定：`fact` 的键空间由能力定义，只有记下
+            # “谁产出的”才能让消费方找回同一个能力去解释/展示它。
+            capability=capability.operation,
             parser_version=capability.parser_version,
             semantic_model_version=capability.semantic_model_version,
         )

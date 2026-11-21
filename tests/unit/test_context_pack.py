@@ -70,6 +70,8 @@ def _evidence(evidence_id: str, device: str, epoch: int, *, case_id: str = _CASE
             observed_at=datetime(2026, 11, 21, tzinfo=UTC),
         ),
         origin=EvidenceOrigin.OBSERVED_STATE,
+        # 能力指纹：ContextPack 靠它找回能力做摘要，不再按主体键前缀猜协议。
+        capability=READ_BGP_PEER_STATUS,
         parser_version="frr/test",
     )
 
