@@ -13,6 +13,7 @@ StartDiagnosisCommand (question + 操作者请求)
   -> CaseRecord            权威外壳
   -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
+  -> [可选] 一轮受控发现    规划 -> 准入 -> 至多 N 次只读 -> 观测（不提交增量）
   -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
 ```
 
@@ -44,6 +45,9 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
   这种 Case 不能直接进入设备级验证，也不会退化成“全部可读设备”；
 - 局部网络关系只从 $\eta$ 的连接陈述派生：节点清单一律不变成边，派生不出的陈述
   记为缺口而不是猜一条边；本次不接 LLDP / VLAN / VRRP 读取；
+- 初始化阶段的发现只做**至多 `discovery_reads` 次合法只读**：没有未决需求时完全不
+  发生设备读取；读到观测后不解释成证据、不派生关系、不改需求状态（P3-C 提交增量），
+  也不把“读不到”当成“不存在”；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
   Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
@@ -59,12 +63,14 @@ from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
+from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.interpretation import (
     TaskInterpretation,
     UserTaskConstraints,
     draft_interpretation,
     extract_seeds,
 )
+from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -81,6 +87,7 @@ from anthill.case.presentation import render_task_initialization, render_verific
 from anthill.case.scoping import grant_exact_targets, initialize_scope
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.contracts.context import CaseContext
 from anthill.contracts.enums import BudgetResource, CaseStatus, NegativeProofStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
@@ -91,6 +98,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationPurpose,
 )
+from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
 from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
@@ -110,7 +118,11 @@ from anthill.network.capabilities import (
     BgpRouteCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import (
+    NetworkContextView,
+    initial_network_context,
+    register_relations,
+)
 from anthill.network.derivation import relations_from_reported_context
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
@@ -126,6 +138,14 @@ DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
     BudgetResource.VERIFY_STEP: 4,
     BudgetResource.NETWORK_READ: 4,
 }
+
+LAB_QUERY_SCOPE = ReadScope(vrf="default", afi_safi="ipv4")
+r"""当前只读模板唯一支持的查询作用域（Containerlab FRR，default VRF / IPv4 unicast）。
+
+它是**读模板的属性**，不是从设备推断出来的默认值：`frr.compile_read` 对其它
+VRF/AFI 一律拒绝。换成支持多 VRF 的适配器时，必须由调用方显式提供作用域，
+而不是沿用这个常量。
+"""
 
 _TargetKey = tuple[str, str | None, str | None, str | None, str | None]
 
@@ -157,6 +177,9 @@ class VerificationCaseApplication:
         quotas: 单个委派的局部预算配额。
         wall_time_seconds: 单个委派的墙钟时限。
         max_rounds: Agent 的最大规划轮数。
+        discovery_reads: 初始化阶段一轮受控发现允许的只读次数；0 表示只规划不执行。
+        discovery_scope: 发现读取使用的查询作用域；默认取当前实验模板的作用域，
+            为空时准入会给出 `MISSING_QUERY_SCOPE`，不会去猜设备默认值。
     """
 
     def __init__(
@@ -169,9 +192,13 @@ class VerificationCaseApplication:
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 120,
         max_rounds: int = 4,
+        discovery_reads: int = 1,
+        discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
+        if discovery_reads < 0:
+            raise ContractViolation("discovery_reads must be non-negative")
         self._environment = environment
         self._plans = [plan.model_copy(deep=True) for plan in plans]
         self._host_policy = host_policy
@@ -179,6 +206,8 @@ class VerificationCaseApplication:
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
         self._max_rounds = max_rounds
+        self._discovery_reads = discovery_reads
+        self._discovery_scope = discovery_scope
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
         r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
@@ -301,6 +330,16 @@ class VerificationCaseApplication:
 
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
         if not self._plans:
+            # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读。
+            #     读到的是观测，不是证据；需求状态与关系视图都不因此改变（P3-C）。
+            discovery = await self._discover(
+                case=case,
+                scope=scope,
+                case_context=case_context,
+                network_context=network_context,
+                session=session,
+                capabilities=capabilities,
+            )
             return CaseRunResult(
                 case_id=case.case_id,
                 status=CaseStatus.CREATED,
@@ -313,6 +352,7 @@ class VerificationCaseApplication:
                     case_context=case_context,
                     network_context=network_context,
                     network_gaps=relation_derivation.gaps,
+                    discovery=discovery,
                 ),
             )
 
@@ -387,6 +427,62 @@ class VerificationCaseApplication:
                     negative_proof=NegativeProofStatus.CLOSED_WORLD,
                 ),
             ]
+        )
+
+    async def _discover(
+        self,
+        *,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        case_context: CaseContext,
+        network_context: NetworkContextView,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
+    ) -> DiscoveryPass | None:
+        r"""有未决需求时做一轮受控发现；没有需求或上限为 0 时返回 `None`。
+
+        **为什么返回 `None` 而不是空结果**
+
+        “本轮什么都没做”和“本轮尝试过但全部被跳过”是两种不同的状态：前者不该在
+        输出里出现任何发现段落，后者必须如实列出每条需求被拦在哪一步。
+
+        **预算与材料**
+
+        - 预算只覆盖本轮：`NETWORK_READ = discovery_reads`，用完即止，不侵占 L3 的
+          委派配额；
+        - 证据账本在这里是**空账本**：观测尚未解释为证据（P3-C），因此“已被回答”
+          的判断只会基于网络视图与目录；
+        - 设备目录来自运行时发现的节点清单，用于把需求里的对象线索解析成设备身份。
+        """
+        if self._discovery_reads == 0 or not case_context.open_needs:
+            return None
+        permissions = ReadPermissionPolicy(
+            set(case.task.allowed_operations), set(case.task.denied_operations)
+        )
+        snapshot = session.snapshot
+        return await run_context_discovery(
+            case=case,
+            scope=scope,
+            context=case_context,
+            network_view=network_context,
+            ledger=InMemoryEvidenceLedger(),
+            capabilities=capabilities,
+            permissions=permissions,
+            budget=BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads}),
+            gateway=session.gateway(
+                case=case,
+                capabilities=capabilities,
+                observations=InMemoryObservationStore(),
+                permissions=permissions,
+            ),
+            max_reads=self._discovery_reads,
+            inventory=attested_inventory(
+                lab_name=session.topology.lab_name,
+                devices=session.topology.devices,
+                config_epoch=None if snapshot is None else snapshot.config_epoch,
+            ),
+            query_scope=self._discovery_scope,
+            request_id_prefix=f"discovery:{case.case_id}",
         )
 
     def _resolve_policy(

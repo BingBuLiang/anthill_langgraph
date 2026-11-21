@@ -19,6 +19,7 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 from collections.abc import Mapping, Sequence
 
 from anthill.case.coordination import ContextRevisions, open_context_gaps
+from anthill.case.discovery import DiscoveryPass
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeedStatus
@@ -48,6 +49,7 @@ def render_task_initialization(
     case_context: CaseContext | None = None,
     network_context: NetworkContextView | None = None,
     network_gaps: Sequence[DerivationGap] = (),
+    discovery: DiscoveryPass | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
@@ -66,6 +68,7 @@ def render_task_initialization(
             展示的每条关系都带来源，且明确标注“不是已验证拓扑”。
         network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
             避免“视图里没有”被读成“网络里没有”。
+        discovery: 一轮受控发现的结果；给出时展示每次读取的观测引用与被跳过的原因。
 
     Returns:
         多行纯文本摘要；不包含任何被解释成事实的报告内容。
@@ -138,6 +141,8 @@ def render_task_initialization(
         )
     if network_context is not None:
         lines.extend(_network_context_lines(network_context, network_gaps))
+    if discovery is not None:
+        lines.extend(_discovery_lines(discovery))
 
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
@@ -313,6 +318,62 @@ def _context_need_lines(
         lines.append(f"    purpose: {need.purpose}")
         if need.related_object_hints:
             lines.append("    objects: " + ", ".join(need.related_object_hints))
+    return lines
+
+
+def _discovery_lines(passed: DiscoveryPass) -> list[str]:
+    r"""渲染一轮受控发现。
+
+    只展示“读到了哪条观测”与“为什么没读”，不把它写成结论：
+
+    \[
+    \text{observation}\ \neq\ \text{evidence}\ \neq\ \text{resolved need}.
+    \]
+
+    失败观测（超时、权限拒绝、回显不可识别）同样列出并标注错误码，因为它们是
+    “这次没读到”，不是“网络里没有”。
+    """
+    lines = [
+        "context-discovery (read-only pass; "
+        f"{passed.reads} read(s), observations only, no context increment yet):"
+    ]
+    for execution in passed.executions:
+        request = execution.admission.request
+        observation = execution.observation
+        if request is None or observation is None:  # 由 DiscoveryExecution 不变量保证
+            continue
+        lines.append(
+            f"  - {execution.need_id} [ADMITTED] {request.operation} @ {request.device} "
+            f"({request.scope.vrf}/{request.scope.afi_safi}) -> "
+            f"{observation.observation_id} {observation.status.value}"
+        )
+        if observation.error_code:
+            lines.append(f"    error: {observation.error_code}")
+        lines.append(
+            "    charge: "
+            + ", ".join(
+                f"{resource.value}={amount}"
+                for resource, amount in sorted(
+                    execution.committed.items(), key=lambda item: item[0].value
+                )
+            )
+        )
+    for skip in passed.skips:
+        reason = (
+            skip.admission_status.value
+            if skip.admission_status is not None
+            else skip.plan_status.value
+        )
+        lines.append(f"  - {skip.need_id} [{reason}] {skip.detail}")
+    if passed.deferred:
+        lines.append(
+            "  deferred (pass read budget spent, not blocked): " + ", ".join(passed.deferred)
+        )
+    if not (passed.executions or passed.skips or passed.deferred):
+        lines.append("  (no open context need)")
+    lines.append(
+        "  note: 观测尚未解释为证据、未派生关系、未改变需求状态（P3-C 提交增量）。"
+    )
     return lines
 
 

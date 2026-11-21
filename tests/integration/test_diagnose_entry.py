@@ -512,3 +512,117 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "context-needs (case context rev" in answer
     assert "[PENDING]" in answer
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
+
+
+# ------------------------------------------------- P3-B 端到端接线（发现真的会跑）
+
+
+_DISCOVERY_AGENT_MODULE = '''\
+"""Test double: an agent that leaves one answerable LOGICAL_RELATION need open."""
+
+from anthill.case.interpretation import UserTaskConstraints
+from anthill.contracts.case import DiagnosisGoal
+from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, ScopePrior
+from anthill.diagnosis.scoping import ScopingAgentProposal
+
+
+class PeerNeedAgent:
+    async def interpret(self, request):
+        return ScopingAgentProposal(
+            goal=DiagnosisGoal.single_symptom(
+                "traffic from the client to 10.10.10.0/24 never arrives",
+                object_hints=("CE",),
+            ),
+            requested_constraints=UserTaskConstraints(),
+            scope_prior=ScopePrior(
+                observation_targets=("CE",),
+                fault_search_targets=("CE",),
+                context_need_proposals=(
+                    ContextNeedProposal(
+                        kind=ContextNeedKind.LOGICAL_RELATION,
+                        question="Which BGP peers are configured on CE?",
+                        purpose="find the logical BGP adjacencies to investigate",
+                        related_object_hints=("CE",),
+                        related_symptom_indices=(0,),
+                    ),
+                ),
+                rationale="the operator wording points at CE BGP peering",
+            ),
+        )
+
+
+def build():
+    return PeerNeedAgent()
+'''
+
+
+def _peer_summary() -> str:
+    r"""READ_BGP_PEER_STATUS 的合法回显；让发现读取能 SUCCEEDED。"""
+    return json.dumps(
+        {
+            "vrfId": 0,
+            "vrfName": "default",
+            "routerId": "10.10.10.1",
+            "localAS": 65000,
+            "peers": {"192.0.2.2": {"remoteAs": 65001, "state": "Established"}},
+            "totalPeers": 1,
+            "displayedPeers": 1,
+        }
+    )
+
+
+def test_open_need_triggers_one_authorized_discovery_read(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    r"""一条可回答的未决需求会让 start() 真正跑一轮受控发现。
+
+    这是接线的端到端证明：Agent 注入的 LOGICAL_RELATION 需求经目录解析出 CE，
+    匹配到 READ_BGP_PEER_STATUS，通过足迹 / 授权 / Schema / 预算准入后真的读了
+    设备；结果只展示为「观测」，需求仍是 PENDING（观测 ≠ 证据 ≠ 已回答）。
+    """
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    (tmp_path / "demo_discovery_agent.py").write_text(
+        _DISCOVERY_AGENT_MODULE, encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    code = main(
+        diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
+        + ["--scoping-agent", "demo_discovery_agent:build"]
+    )
+
+    assert code == 0, capsys.readouterr().err
+    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    # 一轮发现确实发生，而且只发生一次：观测、目标作用域、计费都如实展示。
+    assert "context-discovery (read-only pass; 1 read(s)" in answer
+    assert "READ_BGP_PEER_STATUS @ CE (default/ipv4)" in answer
+    assert "SUCCEEDED" in answer
+    assert "charge: NETWORK_READ=1" in answer
+    # 读到的是观测：需求没有被标成已回答，也没有派生出关系或结论。
+    assert "[PENDING]" in answer
+    assert "observations only, no context increment yet" in answer
+    assert "PHYSICAL_LINK" not in answer
+    # 真的向设备发了一次 docker exec，而不是只在内存里规划。
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert "exec" in verbs
+    assert any("-c" in call for call in fake_docker.calls())
+
+
+def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, monkeypatch) -> None:
+    r"""没有未决需求时不读设备，也不渲染发现段落（接线不该凭空发生）。"""
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    # 无 Agent 的确定性解释不产生需求种子；即使 exec 有合法回显也不会被调用。
+    code = main(diagnose_args(tmp_path, dotenv))
+
+    assert code == 0, capsys.readouterr().err
+    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    assert "context-discovery" not in answer
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert "exec" not in verbs
