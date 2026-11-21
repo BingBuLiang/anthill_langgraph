@@ -160,7 +160,13 @@ VRF/AFI 一律拒绝。换成支持多 VRF 的适配器时，必须由调用方�
 而不是沿用这个常量。
 """
 
-_TargetKey = tuple[str, str | None, str | None, str | None, str | None]
+_TargetKey = InvestigationTarget
+"""计划内精确目标的去重键。
+
+用目标自身做键，而不是手写字段元组：目标一加维度（`interface` / `vrid` /
+`sequence` / `peer` …），手写元组就会把不同目标折叠成同一个键，
+后出现的目标被静默丢弃，最终表现为“计划只验证了其中一台/一个实例”。
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -894,15 +900,7 @@ class VerificationCaseApplication:
                     continue
                 if not task.can_read(target.device) or not scope.admits(target):
                     continue
-                targets[
-                    (
-                        target.device,
-                        target.vrf,
-                        target.afi_safi,
-                        target.table,
-                        target.prefix,
-                    )
-                ] = target
+                targets[target] = target
         if not targets:
             raise ContractViolation(
                 "no verification target inside the authorized scope; "

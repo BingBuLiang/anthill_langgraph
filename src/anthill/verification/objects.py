@@ -311,6 +311,70 @@ _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
 }
 _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
 
+#: 对象身份键 → `InvestigationTarget` 字段名的**显式**映射。
+#:
+#: 只有这里列出的键会被投影到目标上，键名不会跨对象类型复用：`INTERFACE.name`
+#: 在这里改名为 `interface`，而 `ROUTE_MAP_ENTRY` 的 `name`（如果有）不会被
+#: 误当成接口名，因为映射是按 `ObjectType` 查表的。
+_TARGET_SELECTOR_FIELDS: Mapping[ObjectType, Mapping[str, str]] = {
+    ObjectType.DEVICE: {},
+    ObjectType.INTERFACE: {"name": "interface"},
+    ObjectType.BGP_ROUTE: {
+        "vrf": "vrf",
+        "afi_safi": "afi_safi",
+        "table": "table",
+        "prefix": "prefix",
+    },
+    ObjectType.BGP_PEER: {"vrf": "vrf", "afi_safi": "afi_safi", "peer": "peer"},
+    ObjectType.ROUTING_POLICY: {
+        "vrf": "vrf",
+        "afi_safi": "afi_safi",
+        "stage": "stage",
+        "policy_name": "policy_name",
+    },
+    ObjectType.ROUTE_MAP_ENTRY: {"policy_name": "policy_name", "sequence": "sequence"},
+    ObjectType.VRRP_INSTANCE: {"interface": "interface", "vrid": "vrid", "family": "family"},
+}
+
+
+def investigation_selectors(
+    object_type: ObjectType, identity: ObjectIdentity | Mapping[str, object]
+) -> dict[str, object] | None:
+    r"""把对象身份投影成 `InvestigationTarget` 的字段映射。
+
+    投影只改字段名、不改语义：`vrid` / `sequence` 的取值交给
+    `InvestigationTarget` 按与身份一致的约束（`vrid ∈ [1,255]`、`sequence > 0`）
+    校验，不补默认值也不猜。
+
+    Args:
+        object_type: 对象所属类型。
+        identity: 类型化身份，或已规范化的身份映射（`Claim.subject.identity`）。
+
+    Returns:
+        `{"device": ..., <目标字段>: <值>, ...}`；对象类型未登记投影规则时返回
+        `None`，由调用方拒绝该目标，而不是猜一套默认映射。
+    """
+    fields = _TARGET_SELECTOR_FIELDS.get(object_type)
+    if fields is None:
+        return None
+    dumped = (
+        dict(identity.model_dump(mode="json"))
+        if isinstance(identity, ObjectIdentity)
+        else dict(identity)
+    )
+    if not isinstance(dumped.get("device"), str) or not dumped["device"]:
+        # 没有宿主设备就构造不出精确目标；不猜设备，交由调用方走对象发现。
+        return None
+    selectors: dict[str, object] = {"device": dumped["device"]}
+    for source, target_field in fields.items():
+        if source not in dumped:
+            # 身份模型与映射表不一致：这是开发期契约错误，不是“缺字段”。
+            raise ContractViolation(
+                f"{object_type.value}: identity has no selector key {source!r}"
+            )
+        selectors[target_field] = dumped[source]
+    return selectors
+
 
 class IncompleteObjectIdentity(ContractViolation):
     r"""对象身份缺失关键必需键异常（触发对象发现流程）。

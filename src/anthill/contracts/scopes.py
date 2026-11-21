@@ -60,7 +60,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from anthill.contracts.base import StrictModel
 
@@ -98,7 +98,47 @@ class ScopeReadiness(StrEnum):
 
 
 class InvestigationTarget(StrictModel):
-    """A concrete intended network location; None means UNSPECIFIED, not ANY."""
+    r"""一个具体的“打算查看哪里”的精确目标；`None` 表示**未指定**，不是“任意”。
+
+    **为什么要覆盖全部已注册对象的身份键**
+
+    目标授权是**精确匹配**（`matches_exactly()` 逐字段比较，未指定只匹配未指定）。
+    因此目标模型必须能表达对象身份里的每一个身份键；否则一个**完整合法**的对象
+    身份会因为“目标里没有这个字段”而无法构造目标，调用方只能得到一个 `None`，
+    最终被误判成 `OUT_OF_GRANTED_SCOPE` —— 看起来像越权，实际是模型表达力不足。
+
+    身份键到目标字段的映射是**按对象类型显式定义**的，见
+    `verification/objects.py::investigation_selectors()`：
+
+    | `ObjectType` | 身份键 → 目标字段 |
+    | --- | --- |
+    | `DEVICE` | `device` |
+    | `INTERFACE` | `name` → `interface` |
+    | `BGP_ROUTE` | `vrf` / `afi_safi` / `table` / `prefix` |
+    | `BGP_PEER` | `vrf` / `afi_safi` / `peer` |
+    | `ROUTING_POLICY` | `vrf` / `afi_safi` / `stage` / `policy_name` |
+    | `ROUTE_MAP_ENTRY` | `policy_name` / `sequence` |
+    | `VRRP_INSTANCE` | `interface` / `vrid` / `family` |
+
+    **`INTERFACE.name → interface` 是唯一映射，不额外引入 `name` 字段**
+
+    `INTERFACE` 的身份键叫 `name`，但目标里表示“同一件事”的字段叫 `interface`。
+    如果为了省事在目标里再加一个 `name`，同一个概念就会有两个字段，且
+    `name` 在别的对象类型里没有意义（`BGP_ROUTE` 没有 `name`）。所以映射只做
+    一次改名，并限定在 `INTERFACE` 上。
+
+    **类型不做“随手转换”**
+
+    `vrid`、`sequence` 是整数身份键，这里保持整数并沿用与身份一致的取值约束
+    （`vrid ∈ [1, 255]`、`sequence > 0`）；不自动补默认值，也不把它们静默降级成
+    字符串。缺身份键时应在对象 schema 层报 `IncompleteObjectIdentity`，由调用方
+    走对象发现，而不是在这里猜一个接口名或 VRID。
+
+    **表达成功不等于授权**
+
+    Schema 能表达某个目标，**不代表** Host 自动授予读取资格：授权仍由
+    `VerificationAssignment.granted_scope` 与 `InvestigationScope.admits()` 决定。
+    """
 
     device: str = Field(min_length=1)
     vrf: str | None = None
@@ -109,6 +149,30 @@ class InvestigationTarget(StrictModel):
     prefix: str | None = None
     path_ref: str | None = None
     policy_name: str | None = Field(default=None, min_length=1)
+    # INTERFACE 对象的 identities.name，映射到本字段（唯一改名点）。
+    interface: str | None = Field(default=None, min_length=1)
+    # VRRP_INSTANCE 的整数身份键；取值约束与身份模型一致。
+    vrid: int | None = Field(default=None, ge=1, le=255)
+    # VRRP_INSTANCE 的地址族（"ipv4" / "ipv6"），与已注册身份一致。
+    family: str | None = None
+    # ROUTE_MAP_ENTRY 的整数身份键；取值约束与身份模型一致。
+    sequence: int | None = Field(default=None, gt=0)
+
+    @field_validator("family")
+    @classmethod
+    def _normalize_family(cls, value: str | None) -> str | None:
+        r"""与身份模型使用同一套地址族归一化规则。
+
+        身份侧的 `IPFamily` 会把 `IPv4`、`ipv4-unicast` 等都归一成 `ipv4`/`ipv6`。
+        目标侧若照抄原始字面量，同一条 VRRP 实例会出现 `"IPv4" != "ipv4"` 的
+        假不匹配——精确匹配本身没错，错的是两边没走同一套规范化。
+        """
+        if value is None:
+            return None
+        normalized = value.strip().lower().replace("-", "_")
+        if normalized in ("ipv4_unicast", "ipv6_unicast"):
+            return normalized[:4]
+        return normalized
 
     def matches_exactly(self, target: "InvestigationTarget") -> bool:
         """Match each selector dimension. An unspecified dimension matches only itself."""

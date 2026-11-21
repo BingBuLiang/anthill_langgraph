@@ -36,6 +36,7 @@ from anthill.verification.objects import (
     IncompleteObjectIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
+    investigation_selectors,
 )
 from anthill.verification.predicates import PredicateSpec
 from anthill.verification.requirements import (
@@ -461,16 +462,36 @@ def _normalize_claim(
 
 
 def _investigation_target(claim: AtomicClaim) -> InvestigationTarget | None:
-    identity = claim.subject.identity
-    if not InvestigationTarget.model_fields.keys() >= identity.keys():
+    r"""把一条已规范化的 Claim 投影成精确调查目标。
+
+    字段名不是照抄身份键：`INTERFACE` 的 `name` 要改名为 `interface`，改名规则
+    由 `verification/objects.py::investigation_selectors()` 按 `ObjectType` 给出。
+    早期实现用「目标字段是否包含身份键」做包含判断，导致 `INTERFACE` / `VRRP_INSTANCE`
+    / `ROUTE_MAP_ENTRY` 这类对象的完整身份无法表达，只能返回 `None`，最终被误判成
+    `OUT_OF_GRANTED_SCOPE`。
+
+    返回 `None` 表示“这条 Claim 没有可表达的目标”，调用方据此拒绝；不要在这里
+    猜缺失的身份键（那不叫映射，叫伪造授权依据）。
+
+    Args:
+        claim: 已通过 `ObjectSchemaRegistry` 规范化的原子断言。
+
+    Returns:
+        精确目标；对象类型未登记投影规则或目标构造失败时返回 `None`。
+    """
+    selectors = investigation_selectors(claim.subject.object_type, claim.subject.identity)
+    if selectors is None:
         return None
-    parts = claim.scope.model_dump() | identity
+    parts = claim.scope.model_dump() | selectors
     if "input_prefix" in claim.args:
         prefix = claim.args["input_prefix"]
         if "prefix" in parts and parts["prefix"] != prefix:
             return None
         parts["prefix"] = prefix
-    return InvestigationTarget.model_validate(parts)
+    try:
+        return InvestigationTarget.model_validate(parts)
+    except ValidationError:
+        return None
 
 
 def _semantic_preflight(
@@ -535,10 +556,51 @@ def _authorized_option(
     return True
 
 
+#: 只读查询参数中允许出现的选择器名。
+#:
+#: 必须与 `InvestigationTarget` 的目标维度保持同步：授权检验、能力参数与 Claim
+#: Scope 三者只有在使用同一套规范化字段时，精确比对才是可信的。漏一个字段的
+#: 后果不是“更严格”，而是一条合法查询永远匹配不上（误判为 `READ_NOT_AUTHORIZED`）。
+_OPTION_SELECTORS = frozenset(
+    {
+        "vrf",
+        "afi_safi",
+        "stage",
+        "table",
+        "peer",
+        "prefix",
+        "policy_name",
+        "interface",
+        "vrid",
+        "family",
+        "sequence",
+    }
+)
+
+
 def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
-    selectors = {"peer", "prefix", "stage", "policy_name"}
-    if not selectors.issuperset(option.args) or any(
-        not isinstance(value, str) for value in option.args.values()
+    r"""把一个只读查询候选投影成精确目标，用于与 Claim 目标做精确比对。
+
+    允许的选择器必须与 `InvestigationTarget` 的字段集合保持一致：否则一条合法
+    查询会因为“它的参数不在这张白名单里”而永远匹配不上，最终表现为
+    `READ_NOT_AUTHORIZED`，看起来像越权，实际是白名单漏了字段。
+
+    这里只校验“参数名在允许集合内、值是标量”，取值约束交给
+    `InvestigationTarget` 的模型校验（`vrid` 区间、`sequence` 正数），
+    避免在两处各写一套规则。
+
+    Args:
+        option: 需求解析产出的查询候选。
+
+    Returns:
+        精确目标；含未知参数或非标量取值时返回 `None`。
+    """
+    if not _OPTION_SELECTORS.issuperset(option.args):
+        return None
+    # 只接受标量；bool 是 int 的子类，必须单独排除，否则 True 会被当成 1。
+    if any(
+        isinstance(value, bool) or not isinstance(value, str | int)
+        for value in option.args.values()
     ):
         return None
     try:
