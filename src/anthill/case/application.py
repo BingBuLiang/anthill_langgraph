@@ -73,6 +73,7 @@ from anthill.case.discovery_recovery import DiscoveryRecovery, recover_discovery
 from anthill.case.discovery_state import DiscoveryBinding
 from anthill.case.interpretation import (
     TaskInterpretation,
+    TaskInterpretationDraft,
     UserTaskConstraints,
     draft_interpretation,
     extract_seeds,
@@ -132,7 +133,11 @@ from anthill.network.context import (
     initial_network_context,
     register_relations,
 )
-from anthill.network.derivation import relations_from_reported_context
+from anthill.network.derivation import (
+    DerivationGap,
+    RelationDerivation,
+    relations_from_reported_context,
+)
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     PARSER_VERSION,
@@ -237,16 +242,165 @@ class VerificationCaseApplication:
             PermissionDenied: 请求的设备不在运行时节点清单中，或策略核定后无可用授权。
             ContractViolation: 计划无法映射为已授权范围内的调查目标。
         """
-        # 1. 确定性解释：只做规则覆盖得到的部分，允许症状为空。
+        # 1. 确定性解释先跑：它是纯函数，不依赖实验连接，也允许症状为空。
         draft = draft_interpretation(command.question)
 
-        # 2. 能力集合是本地注册表，先确定它能提供哪些只读操作。
+        # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = containerlab_capabilities()
-
-        # 3. 连接已部署实验，取得可信节点清单。
         session = await self._environment.connect()
 
-        # 4. 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
+        # 4-5. 解释与授权。先按 draft 核定一次策略，缺口交给 Scoping Agent 补齐，
+        #      补齐后 π 在新限制上重算（Agent 可能补充了用户限制）。
+        policy, interpretation, notes, scope_prior = await self._interpret(
+            command, draft=draft, session=session, capabilities=capabilities
+        )
+
+        # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
+        task = self._contract(command=command, interpretation=interpretation, policy=policy)
+
+        # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
+        scope, case = self._initialize_scope(
+            task=task, command=command, session=session, prior=scope_prior
+        )
+        # 7b/7c. 需求提议获得身份与状态；局部网络关系只从连接陈述派生，
+        #        节点清单不生成任何边，派生不出的陈述留在 gaps 里随结果展示。
+        case_context, network_context, relation_derivation = self._seed_domain(
+            case=case, scope=scope, task=task, session=session
+        )
+        context = self._context(session, sorted(policy.readable_devices))
+        epochs = ContextEpochs(
+            config_epoch=context.get("config_epoch"), state_epoch=context.get("state_epoch")
+        )
+
+        # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
+        if not self._plans:
+            return await self._initial_result(
+                case=case,
+                scope=scope,
+                case_context=case_context,
+                network_context=network_context,
+                session=session,
+                capabilities=capabilities,
+                task=task,
+                notes=notes,
+                context=context,
+                epochs=epochs,
+                network_gaps=relation_derivation.gaps,
+            )
+
+        # 9. 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）不得执行设备级验证：没有可定位
+        #    对象时，任何 Claim 都只能靠“反正都能读”去猜，而这正是退化路径要避免的事。
+        if not scope.ready:
+            raise ContractViolation(
+                f"SCOPE_NOT_READY: {scope.readiness.value}; device-level verification "
+                f"needs a resolved target ({scope.readiness_detail})"
+            )
+
+        # 10. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
+        return await self._verification_result(
+            case=case,
+            scope=scope,
+            case_context=case_context,
+            network_context=network_context,
+            session=session,
+            capabilities=capabilities,
+            task=task,
+            context=context,
+            epochs=epochs,
+        )
+
+    async def resume_discovery(self, case_id: str) -> DiscoveryRecovery:
+        """Replan open needs after reconciling the stored discovery state."""
+        store = self._domain_store
+        if store is None:
+            raise ContractViolation("discovery recovery requires a SQLite domain store")
+        state = await to_thread(recover_discovery, store, case_id)
+        if any(attempt.status.in_flight for attempt in state.attempts):
+            raise ContractViolation(f"DISCOVERY_LEASE_ACTIVE: {case_id}")
+        if (
+            state.case.status is not CaseStatus.CREATED
+            or not state.context.open_needs
+            or state.budget.available(BudgetResource.NETWORK_READ) == 0
+        ):
+            return state
+        binding = state.binding
+        if binding is None or binding.config_epoch is None:
+            raise ContractViolation(f"DISCOVERY_BINDING_UNAVAILABLE: {case_id}")
+        if binding.query_scope != self._discovery_scope:
+            raise ContractViolation(f"DISCOVERY_QUERY_SCOPE_CHANGED: {case_id}")
+        session = await self._environment.connect()
+        if (
+            session.snapshot is None
+            or binding.lab_name != session.topology.lab_name
+            or binding.config_epoch != session.snapshot.config_epoch
+        ):
+            raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
+        capabilities = containerlab_capabilities()
+        host_policy = self._host_policy or default_lab_host_policy(
+            deployed_devices=session.topology.devices,
+            registered_operations=capabilities.operations,
+        )
+        if (
+            not state.case.task.readable_devices
+            <= host_policy.readable_devices - host_policy.denied_read_devices
+            or not state.case.task.allowed_operations
+            <= host_policy.allowed_operations - host_policy.denied_operations
+        ):
+            raise ContractViolation(f"DISCOVERY_POLICY_CHANGED: {case_id}")
+        ledger = InMemoryEvidenceLedger()
+        for record in state.evidence:
+            ledger.append_once(record)
+        await self._discover(
+            case=state.case,
+            scope=state.scope,
+            case_context=state.context,
+            network_context=state.network_view,
+            session=session,
+            capabilities=capabilities,
+            ledger=ledger,
+            budget=state.budget,
+            resumed_round=state.next_round,
+            recovered_attempts=state.query_history,
+        )
+        return await to_thread(recover_discovery, store, case_id)
+
+    # ------------------------------------------------------------------ steps
+
+    # ---- start() 的分步实现
+    #
+    # start() 只保留顺序、分支与状态移交，每一步的细节在这些方法里。提取的目的是
+    # 让“初始化顺序”一眼可读，而不是引入新的协作对象：它们仍是同一个类的方法，
+    # 共享同一份实例配置，不新增装配层，也不改变任何持久化时机。
+
+    async def _interpret(
+        self,
+        command: StartDiagnosisCommand,
+        draft: TaskInterpretationDraft,
+        *,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
+    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None]:
+        r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐并重新核定。
+
+        `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
+        这样“问题本身无法解释”的失败不会以“先连了一次设备”为前提。
+
+        **为什么先核定再问 Agent**
+
+        Agent 需要知道“现在能读哪些设备”才能给出有意义的候选，所以先把策略核定
+        一次；而它可能补充用户限制，因此补齐后必须在新限制上重算 $\pi$，不能沿用
+        “Agent 参与前”的授权结果。
+
+        **没有 Agent 时只有缺症状是阻塞的**
+
+        没有注入 `ScopingAgent` 时，除“缺症状”以外的缺口都不是拒绝理由：它们写入
+        notes 后继续，让结果如实说明哪些信息是规则推不出来的。
+
+        Returns:
+            `(核定后的策略, 完整解释, 备注, Scope 先验)`；`ScopePrior` 仅在
+            Agent 参与时非空。
+        """
+        # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
         policy = self._resolve_policy(
             session=session,
             capabilities=capabilities,
@@ -259,11 +413,11 @@ class VerificationCaseApplication:
             readable_devices=policy.readable_devices,
         )
 
-        # 5. 有缺口就交给 Scoping Agent 补齐；它的输出仍然只是候选。
         interpretation: TaskInterpretation | None = None
         scope_prior: ScopePrior | None = None
         notes = list(draft.notes)
         if gaps and self._scoping_agent is not None:
+            # 有缺口就交给 Scoping Agent 补齐；它的输出仍然只是候选。
             proposal = await self._scoping_agent.interpret(
                 ScopingAgentRequest(
                     case_id=command.case_id,
@@ -299,9 +453,21 @@ class VerificationCaseApplication:
 
         if interpretation is None:
             interpretation = draft.require_goal(gaps=gaps)
+        return policy, interpretation, notes, scope_prior
 
-        # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
-        task = TaskContract(
+    def _contract(
+        self,
+        *,
+        command: StartDiagnosisCommand,
+        interpretation: TaskInterpretation,
+        policy: EffectivePolicy,
+    ) -> TaskContract:
+        r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
+
+        `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，作为建范围的唯一输入；
+        它不读取任何预设 Claim Plan，否则初始范围会被“要验证什么”反向决定。
+        """
+        return TaskContract(
             question=command.question,
             goal=interpretation.goal,
             readable_devices=policy.readable_devices,
@@ -317,107 +483,159 @@ class VerificationCaseApplication:
             ),
         )
 
-        # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
+    def _initialize_scope(
+        self,
+        *,
+        task: TaskContract,
+        command: StartDiagnosisCommand,
+        session: ContainerlabSession,
+        prior: ScopePrior | None,
+    ) -> tuple[InvestigationScope, CaseRecord]:
+        r"""由 $g,\eta,\pi$ 建立初始范围，并生成 Case 外壳。
+
+        范围只由症状、已报告上下文、授权与已部署节点清单决定；就绪与否在这里定下，
+        调用方不得在非就绪时补一个“全部可读设备”的退化范围。
+        """
         scope = initialize_scope(
             task=task,
             case_id=command.case_id,
             known_topology=session.topology.devices,
-            prior=scope_prior,
+            prior=prior,
         )
-        case = CaseRecord(case_id=command.case_id, task=task)
-        # 7b. 需求提议在这里获得身份与状态：范围只保留不可变快照，回答一条需求
-        #     不会产生新的范围版本（revision(N) 与 revision(ρ) 相互独立）。
-        case_context = initial_case_context(case_id=command.case_id, scope=scope)
-        # 7c. 局部网络关系视图：只有明确的连接陈述才成边。节点清单不生成任何关系，
-        #     派生不出的陈述留在 gaps 里，随结果一起展示，不猜、不补接口。
+        return scope, CaseRecord(case_id=command.case_id, task=task)
+
+    def _seed_domain(
+        self,
+        *,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        task: TaskContract,
+        session: ContainerlabSession,
+    ) -> tuple[CaseContext, NetworkContextView, RelationDerivation]:
+        r"""播种 Case Context 与局部网络关系视图。
+
+        **需求在这里获得身份与状态**：范围只保留不可变快照，回答一条需求不会产生
+        新的范围版本（`revision(N)` 与 `revision(ρ)` 相互独立）。
+
+        **只有明确的连接陈述才成边**：节点清单不生成任何关系，派生不出的陈述留在
+        gaps 里随结果一起展示，不猜、不补接口。
+        """
+        case_context = initial_case_context(case_id=case.case_id, scope=scope)
         relation_derivation = relations_from_reported_context(
-            case_id=command.case_id,
+            case_id=case.case_id,
             reported_context=task.reported_context,
             known_devices=session.topology.devices,
         )
         network_context = register_relations(
-            initial_network_context(command.case_id), relation_derivation.relations
+            initial_network_context(case.case_id), relation_derivation.relations
         ).view
-        context = self._context(session, sorted(policy.readable_devices))
-        epochs = ContextEpochs(
-            config_epoch=context.get("config_epoch"), state_epoch=context.get("state_epoch")
-        )
+        return case_context, network_context, relation_derivation
 
-        # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
-        if not self._plans:
-            ledger = InMemoryEvidenceLedger()
-            budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
-            if self._domain_store is not None:
-                await to_thread(
-                    self._persist_initial,
-                    self._domain_store,
-                    case,
-                    scope,
-                    case_context,
-                    network_context,
-                    budget,
-                    "DISCOVERY",
-                    binding=DiscoveryBinding(
-                        lab_name=session.topology.lab_name,
-                        config_epoch=epochs.config_epoch,
-                        state_epoch=epochs.state_epoch,
-                        query_scope=self._discovery_scope,
-                    ),
-                )
-            # 8b. 有未决需求时，Host 在预算内做一轮受控发现：规划 -> 准入 -> 只读
-            #     -> 证据 -> 关系 -> 需求评估。只有评估为 SUFFICIENT 的需求才会被
-            #     回答；发现停滞与范围就绪状态各自由 Host 评估。
-            discovery = await self._discover(
-                case=case,
+    async def _initial_result(
+        self,
+        *,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        case_context: CaseContext,
+        network_context: NetworkContextView,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
+        task: TaskContract,
+        notes: Sequence[str],
+        context: Mapping[str, str],
+        epochs: ContextEpochs,
+        network_gaps: Sequence[DerivationGap],
+    ) -> CaseRunResult:
+        r"""没有 Claim Plan 时的结果：只提交初始化，可能带一轮受控发现。
+
+        预算只覆盖本轮发现（`NETWORK_READ = discovery_reads`），用完即止，不侵占
+        L3 的委派配额；有未决需求时做一轮「规划 -> 准入 -> 只读 -> 证据 -> 关系 ->
+        需求评估」，只有评估为 `SUFFICIENT` 的需求才被回答。
+
+        状态固定为 `CREATED`：没有 `DiagnosisDecisionProposal`，就不伪造 L5 结论。
+        """
+        ledger = InMemoryEvidenceLedger()
+        budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
+        if self._domain_store is not None:
+            await to_thread(
+                self._persist_initial,
+                self._domain_store,
+                case,
+                scope,
+                case_context,
+                network_context,
+                budget,
+                "DISCOVERY",
+                binding=DiscoveryBinding(
+                    lab_name=session.topology.lab_name,
+                    config_epoch=epochs.config_epoch,
+                    state_epoch=epochs.state_epoch,
+                    query_scope=self._discovery_scope,
+                ),
+            )
+        discovery = await self._discover(
+            case=case,
+            scope=scope,
+            case_context=case_context,
+            network_context=network_context,
+            session=session,
+            capabilities=capabilities,
+            ledger=ledger,
+            budget=budget,
+        )
+        if discovery is not None:
+            case_context = discovery.context
+            network_context = discovery.network_view
+            scope = discovery.scope or scope
+        return CaseRunResult(
+            case_id=case.case_id,
+            status=CaseStatus.CREATED,
+            diagnosis_ref=None,
+            rendered_answer=render_task_initialization(
+                task=task,
                 scope=scope,
+                context=context,
+                notes=notes,
                 case_context=case_context,
                 network_context=network_context,
-                session=session,
-                capabilities=capabilities,
+                network_gaps=network_gaps,
+                discovery=discovery,
+            ),
+            context_pack=build_context_pack(
+                case=case,
+                scope=scope,
+                context=case_context,
+                network_view=network_context,
                 ledger=ledger,
+                capabilities=capabilities,
                 budget=budget,
-            )
-            if discovery is not None:
-                case_context = discovery.context
-                network_context = discovery.network_view
-                scope = discovery.scope or scope
-            return CaseRunResult(
-                case_id=case.case_id,
-                status=CaseStatus.CREATED,
-                diagnosis_ref=None,
-                rendered_answer=render_task_initialization(
-                    task=task,
-                    scope=scope,
-                    context=context,
-                    notes=notes,
-                    case_context=case_context,
-                    network_context=network_context,
-                    network_gaps=relation_derivation.gaps,
-                    discovery=discovery,
-                ),
-                context_pack=build_context_pack(
-                    case=case,
-                    scope=scope,
-                    context=case_context,
-                    network_view=network_context,
-                    ledger=ledger,
-                    capabilities=capabilities,
-                    budget=budget,
-                    budget_stage="DISCOVERY",
-                    epochs=epochs,
-                    discovery=discovery,
-                ),
-            )
+                budget_stage="DISCOVERY",
+                epochs=epochs,
+                discovery=discovery,
+            ),
+        )
 
-        # 9. 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）不得执行设备级验证：没有可定位
-        #    对象时，任何 Claim 都只能靠“反正都能读”去猜，而这正是退化路径要避免的事。
-        if not scope.ready:
-            raise ContractViolation(
-                f"SCOPE_NOT_READY: {scope.readiness.value}; device-level verification "
-                f"needs a resolved target ({scope.readiness_detail})"
-            )
+    async def _verification_result(
+        self,
+        *,
+        case: CaseRecord,
+        scope: InvestigationScope,
+        case_context: CaseContext,
+        network_context: NetworkContextView,
+        session: ContainerlabSession,
+        capabilities: CapabilityRegistry,
+        task: TaskContract,
+        context: Mapping[str, str],
+        epochs: ContextEpochs,
+    ) -> CaseRunResult:
+        r"""有开发用 Claim Plan 时的结果：装配一次委派，跑 Agent，再提交材料。
 
-        # 10. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
+        持久化分两次：委派前写入初始领域状态与 `VERIFICATION` 预算，委派后写入
+        观测、证据、失效事件与 Finding。这样崩溃恢复能看到“已开始但未完成”的
+        真实状态，而不是要么什么都没有、要么全部齐全。
+
+        状态固定为 `ABSTAINED`：即使 Goal 已回答，也没有 L5 决策提案。
+        """
         assembly = self._assemble(
             case=case,
             scope=scope,
@@ -484,63 +702,6 @@ class VerificationCaseApplication:
                 findings=finding_claims,
             ),
         )
-
-    async def resume_discovery(self, case_id: str) -> DiscoveryRecovery:
-        """Replan open needs after reconciling the stored discovery state."""
-        store = self._domain_store
-        if store is None:
-            raise ContractViolation("discovery recovery requires a SQLite domain store")
-        state = await to_thread(recover_discovery, store, case_id)
-        if any(attempt.status.in_flight for attempt in state.attempts):
-            raise ContractViolation(f"DISCOVERY_LEASE_ACTIVE: {case_id}")
-        if (
-            state.case.status is not CaseStatus.CREATED
-            or not state.context.open_needs
-            or state.budget.available(BudgetResource.NETWORK_READ) == 0
-        ):
-            return state
-        binding = state.binding
-        if binding is None or binding.config_epoch is None:
-            raise ContractViolation(f"DISCOVERY_BINDING_UNAVAILABLE: {case_id}")
-        if binding.query_scope != self._discovery_scope:
-            raise ContractViolation(f"DISCOVERY_QUERY_SCOPE_CHANGED: {case_id}")
-        session = await self._environment.connect()
-        if (
-            session.snapshot is None
-            or binding.lab_name != session.topology.lab_name
-            or binding.config_epoch != session.snapshot.config_epoch
-        ):
-            raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
-        capabilities = containerlab_capabilities()
-        host_policy = self._host_policy or default_lab_host_policy(
-            deployed_devices=session.topology.devices,
-            registered_operations=capabilities.operations,
-        )
-        if (
-            not state.case.task.readable_devices
-            <= host_policy.readable_devices - host_policy.denied_read_devices
-            or not state.case.task.allowed_operations
-            <= host_policy.allowed_operations - host_policy.denied_operations
-        ):
-            raise ContractViolation(f"DISCOVERY_POLICY_CHANGED: {case_id}")
-        ledger = InMemoryEvidenceLedger()
-        for record in state.evidence:
-            ledger.append_once(record)
-        await self._discover(
-            case=state.case,
-            scope=state.scope,
-            case_context=state.context,
-            network_context=state.network_view,
-            session=session,
-            capabilities=capabilities,
-            ledger=ledger,
-            budget=state.budget,
-            resumed_round=state.next_round,
-            recovered_attempts=state.query_history,
-        )
-        return await to_thread(recover_discovery, store, case_id)
-
-    # ------------------------------------------------------------------ steps
 
     @staticmethod
     def _persist_initial(
