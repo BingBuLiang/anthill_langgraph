@@ -11,6 +11,7 @@ StartDiagnosisCommand (question + 操作者请求)
   -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
+  -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
 ```
 
@@ -54,6 +55,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.context import initial_case_context
 from anthill.case.interpretation import (
     TaskInterpretation,
     UserTaskConstraints,
@@ -269,6 +271,9 @@ class VerificationCaseApplication:
             prior=scope_prior,
         )
         case = CaseRecord(case_id=command.case_id, task=task)
+        # 7b. 需求提议在这里获得身份与状态：范围只保留不可变快照，回答一条需求
+        #     不会产生新的范围版本（revision(N) 与 revision(ρ) 相互独立）。
+        case_context = initial_case_context(case_id=command.case_id, scope=scope)
         context = self._context(session, sorted(policy.readable_devices))
 
         # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
@@ -282,6 +287,7 @@ class VerificationCaseApplication:
                     scope=scope,
                     context=context,
                     notes=notes,
+                    case_context=case_context,
                 ),
             )
 

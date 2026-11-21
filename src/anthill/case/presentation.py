@@ -16,6 +16,7 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 from collections.abc import Mapping, Sequence
 
 from anthill.contracts.case import OutputSpec, TaskContract
+from anthill.contracts.context import CaseContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.scopes import InvestigationScope
@@ -37,6 +38,7 @@ def render_task_initialization(
     scope: InvestigationScope,
     context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
+    case_context: CaseContext | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
@@ -45,6 +47,8 @@ def render_task_initialization(
         scope: 初始调查范围。
         context: 接入上下文（实验名、可读设备、快照标签），仅用于展示。
         notes: 任务解释阶段的说明，供人工复核。
+        case_context: Case 级需求记录；给出时展示需求状态，否则只展示范围里的
+            初始提议快照。两者不会同时出现，避免同一需求被显示两遍。
 
     Returns:
         多行纯文本摘要；不包含任何被解释成事实的报告内容。
@@ -100,7 +104,7 @@ def render_task_initialization(
         ]
     )
     lines.extend(_candidate_domain_lines(scope))
-    lines.extend(_context_need_lines(scope))
+    lines.extend(_context_need_lines(scope, case_context))
 
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
@@ -187,12 +191,45 @@ def _candidate_domain_lines(scope: InvestigationScope) -> list[str]:
     return lines
 
 
-def _context_need_lines(scope: InvestigationScope) -> list[str]:
-    r"""渲染上下文需求提议 $N$；没有生命周期状态，因此只列“还缺什么”。"""
-    if not scope.context_needs:
+def _context_need_lines(
+    scope: InvestigationScope, case_context: CaseContext | None
+) -> list[str]:
+    r"""渲染上下文需求 $N$。
+
+    有 `CaseContext` 时展示权威记录（身份 + 状态 + 版本）；否则只展示范围里的
+    初始提议快照，并明确标注“尚未纳入跟踪”——提议不是状态记录。
+    """
+    if case_context is not None:
+        if not case_context.needs:
+            return [f"  context-needs (case context rev {case_context.revision}): (none)"]
+        lines = [
+            f"  context-needs (case context rev {case_context.revision}, "
+            f"{len(case_context.open_needs)} open):"
+        ]
+        for need in case_context.needs:
+            symptoms = ",".join(str(index) for index in need.related_symptom_indices)
+            suffix = f" (symptoms: {symptoms})" if symptoms else ""
+            lines.append(
+                f"  - {need.need_id} [{need.status.value}] "
+                f"{need.kind.value}{suffix}: {need.question}"
+            )
+            lines.append(f"    purpose: {need.purpose}")
+            if need.related_object_hints:
+                lines.append("    objects: " + ", ".join(need.related_object_hints))
+            if need.source_refs:
+                lines.append("    source: " + ", ".join(need.source_refs))
+            if need.resolution_refs:
+                lines.append("    resolved-by: " + ", ".join(need.resolution_refs))
+            if need.blocked_reason:
+                lines.append(f"    blocked: {need.blocked_reason}")
+            if need.superseded_by:
+                lines.append(f"    superseded-by: {need.superseded_by}")
+        return lines
+
+    if not scope.context_need_seeds:
         return ["  context-needs: (none)"]
-    lines = ["  context-needs (open questions, not yet resolved):"]
-    for need in scope.context_needs:
+    lines = ["  context-need-seeds (initial proposals, not yet tracked):"]
+    for need in scope.context_need_seeds:
         symptoms = ",".join(str(index) for index in need.related_symptom_indices)
         lines.append(f"  - {need.kind.value} (symptoms: {symptoms}): {need.question}")
         lines.append(f"    purpose: {need.purpose}")

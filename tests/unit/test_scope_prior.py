@@ -4,7 +4,7 @@ r"""P1-B / P1-C：`ScopePrior` 的提议契约与 Host 核定。
 
 1. 提议必须能说明理由、必须关联真实存在的症状下标；
 2. 候选机制领域 $\Phi$ 不是协议域，也不是假设；
-3. 上下文需求 $N$ 没有生命周期状态，也不带 Evidence 引用；
+3. 上下文需求 $N$ 在范围里只是提议快照，没有身份与生命周期状态；
 4. 核定只做结构、身份与去重校验，核定通过不等于“已验证”。
 """
 
@@ -249,7 +249,7 @@ def test_initial_scope_records_proposals_as_unverified_directions() -> None:
 
     # 提议原样保存为调查方向，不是假设，也没有被标成已验证。
     assert scope.candidate_domains == prior.candidate_domains
-    assert scope.context_needs == prior.context_need_proposals
+    assert scope.context_need_seeds == prior.context_need_proposals
     assert "vrrp" in scope.protocol_domains
     assert scope.readiness.value == "READY"
     # 状态空间里没有“已验证”这种取值：候选域不构成诊断结论。
@@ -294,5 +294,5 @@ def test_presentation_marks_proposals_as_open_questions() -> None:
     assert "[VRRP_DUAL_MASTER]" in rendered
     assert "candidate-domains (unverified investigation directions):" in rendered
     assert "FIRST_HOP_REDUNDANCY (symptoms: 0)" in rendered
-    assert "context-needs (open questions, not yet resolved):" in rendered
+    assert "context-need-seeds (initial proposals, not yet tracked):" in rendered
     assert "OBJECT_IDENTITY (symptoms: 0)" in rendered

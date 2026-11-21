@@ -478,5 +478,7 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     # Agent 的候选域与上下文需求只作为“待调查方向 / 开放问题”出现，不是结论。
     assert "candidate-domains (unverified investigation directions):" in answer
     assert "CONNECTIVITY (symptoms: 0)" in answer
-    assert "context-needs (open questions, not yet resolved):" in answer
+    # 需求在 Case Context 里获得身份与状态：提议退化为不可变快照。
+    assert "context-needs (case context rev" in answer
+    assert "[PENDING]" in answer
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer

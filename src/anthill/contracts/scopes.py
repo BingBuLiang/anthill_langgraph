@@ -410,7 +410,9 @@ class InvestigationScope(StrictModel):
       （`fault_search_targets`），已扣除 `excluded_fault_targets`；
     - $\Pi$ 是相关协议 / 功能域（`protocol_domains`），可以为空；
     - $\Phi$ 是候选机制领域（`candidate_domains`），可以为空；
-    - $N$ 是上下文需求提议（`context_needs`），可以为空；
+    - $N$ 是上下文需求提议快照（`context_need_seeds`），可以为空；
+      它**不是**需求的权威状态：身份、状态与版本由 `CaseContext` 持有，
+      回答一条需求不会产生新的范围版本。
     - $F$ 是有关联但尚未纳入调查的对象（`frontier_targets`）；
     - $T$ 是精确目标集合（`targets`），可以为空；
     - $r$ 是范围修订号；
@@ -436,7 +438,13 @@ class InvestigationScope(StrictModel):
     6. **版本单调**：同一 Case 的新范围 $r'=r+1$，旧版本不被原地修改。
     7. **候选域与上下文需求是提议，不是事实**：$\Phi$ 与 $N$ 只说明“值得查哪里、
        还缺什么上下文”，它们既不是 $\mathcal H_t$，也不是 $\mathcal E_t$；
-       范围内也没有它们的生命周期状态（P2 交给 Case Context）。
+       范围内的 $N$ 是**不可变快照**，没有 `status`、没有身份、不会被原地更新。
+       需求的生命周期属于 `CaseContext`（见 `anthill.contracts.context`），
+       因此
+
+       \[
+       \Delta N_t\ \not\Rightarrow\ \Delta\rho_t .
+       \]
 
     **判定 $\operatorname{Admits}(\rho,t)$**
 
@@ -470,7 +478,8 @@ class InvestigationScope(StrictModel):
     - `protocol_domains` 不是能力声明：它不证明存在对应 Checker 或 Capability。
     - 空 `protocol_domains` 不是缺口：协议未知是合法的认知状态，它不阻止范围 `READY`。
     - `candidate_domains` 不是疑似故障：它只说明“这类机制值得看”，不是假设。
-    - `context_needs` 不是待验证断言：它描述“还缺什么上下文”，不是 Claim。
+    - `context_need_seeds` 不是待验证断言：它描述“还缺什么上下文”，不是 Claim；
+    - `context_need_seeds` 也不是需求登记处：回答与阻塞只写进 `CaseContext`。
     - `targets` 不是诊断结论：精确目标只说明“这一处值得看”，不说明它有问题。
 
     Attributes:
@@ -483,8 +492,8 @@ class InvestigationScope(StrictModel):
         fault_search_targets: 允许故障归因的设备 $D_{\mathrm{fault}}$。
         protocol_domains: 相关协议 / 功能域 $\Pi$；可以为空。
         candidate_domains: 经 Host 校验的候选机制领域 $\Phi$；可以为空。
-        context_needs: 经 Host 校验的上下文需求提议 $N$；可以为空，且**没有**
-            生命周期状态（P1 只到这里，P2 由 Case Context 接管）。
+        context_need_seeds: 经 Host 校验的上下文需求提议快照 $N_0$；可以为空。
+            这里只有提议，没有身份与生命周期——它们属于 `CaseContext`。
         frontier_targets: 有关联但尚未纳入调查的对象 $F$。
         rationale: 为什么是这个范围；用于审计初始化与扩域理由。
         readiness: 就绪状态 $\sigma_{\rho}$；默认 `READY`。空足迹必须显式声明
@@ -503,7 +512,7 @@ class InvestigationScope(StrictModel):
     fault_search_targets: frozenset[str] = frozenset()
     protocol_domains: frozenset[str] = frozenset()
     candidate_domains: tuple[CandidateDomainProposal, ...] = ()
-    context_needs: tuple[ContextNeedProposal, ...] = ()
+    context_need_seeds: tuple[ContextNeedProposal, ...] = ()
     frontier_targets: frozenset[str] = frozenset()
     rationale: str = ""
     readiness: ScopeReadiness = ScopeReadiness.READY

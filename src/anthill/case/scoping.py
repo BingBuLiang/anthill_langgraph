@@ -20,8 +20,9 @@ r"""L1 Scoping：由 $g,\eta,\pi$ 初始化并演化调查范围 $\rho_t$。
 - `protocol_domains`：症状与上下文涉及的协议 / 功能域；**可以为空**，
   因为“不知道涉及哪个协议”是合法认知状态，$\omega$ 的故障类别不能反推协议；
 - `frontier_targets`：用户提到、但当前不在足迹内的已知设备（例如未获读取授权）；
-- `candidate_domains` / `context_needs`：经 Host 核定的机制领域与上下文需求提议；
-  它们只说明“值得查哪里、还缺什么上下文”，没有生命周期状态；
+- `candidate_domains` / `context_need_seeds`：经 Host 核定的机制领域与上下文需求
+  提议快照；它们只说明“值得查哪里、还缺什么上下文”，没有身份与生命周期状态
+  （需求状态由 `anthill.case.context` 的 `CaseContext` 持有）；
 - `rationale`：为什么是这个范围。
 
 **Agent 的提议先核定再使用**
@@ -194,7 +195,7 @@ def initialize_scope(
         rationale += "".join(f"; {note}" for note in review.notes)
 
     candidate_domains = reviewed.candidate_domains if reviewed is not None else ()
-    context_needs = reviewed.context_need_proposals if reviewed is not None else ()
+    context_need_seeds = reviewed.context_need_proposals if reviewed is not None else ()
 
     frontier = (*seed_devices, *(d for d in prior_devices if d not in seed_devices))
     return InvestigationScope(
@@ -206,7 +207,7 @@ def initialize_scope(
         fault_search_targets=fault_targets,
         protocol_domains=frozenset(domains),
         candidate_domains=candidate_domains,
-        context_needs=context_needs,
+        context_need_seeds=context_need_seeds,
         frontier_targets=frozenset(
             device for device in frontier if device not in observation
         ),
@@ -237,7 +238,7 @@ def grant_exact_targets(
 
     Returns:
         新的范围记录：足迹等于目标设备，故障范围、协议域、候选机制领域与
-        上下文需求沿用活动范围。
+        上下文需求快照沿用活动范围（需求的生命周期不随范围变化）。
 
     Raises:
         ContractViolation: 精确目标为空，或活动范围尚未就绪（`SCOPE_NOT_READY`）。
@@ -271,7 +272,7 @@ def grant_exact_targets(
         fault_search_targets=active_scope.fault_search_targets & devices,
         protocol_domains=active_scope.protocol_domains,
         candidate_domains=active_scope.candidate_domains,
-        context_needs=active_scope.context_needs,
+        context_need_seeds=active_scope.context_need_seeds,
         frontier_targets=active_scope.frontier_targets - devices,
         rationale=rationale,
         readiness=ScopeReadiness.READY,
@@ -337,7 +338,7 @@ def revise_scope(
         | fault_search_targets(task, proposed),
         protocol_domains=current_scope.protocol_domains,
         candidate_domains=current_scope.candidate_domains,
-        context_needs=current_scope.context_needs,
+        context_need_seeds=current_scope.context_need_seeds,
         frontier_targets=current_scope.frontier_targets - proposed,
         rationale=request.rationale,
         # 扩域请求必须至少给出一个目标，因此新版本一定有可调查对象。
