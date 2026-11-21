@@ -47,15 +47,52 @@ CaseContext (RESOLVED + resolution_refs)
    关系取证**，不做跨关系组合，因此不声称“这些关系同时成立”——需要跨设备时钟模型
    的推断仍不可确认。
 
+**回答条件先于来源检查**
+
+“哪一类材料能回答这条需求”不能由 `ContextNeedKind` 直接决定，也不能由“找到一条
+相关关系”推断出来。本模块因此把回答条件显式化为 `NeedAnswerRequirement`：
+
+\[
+\operatorname{Sufficient}(n,\mathcal E)=
+\mathrm{AnswerMatchesNeed}\land\mathrm{SourceAdmissible}\land\mathrm{ContextApplicable}.
+\]
+
+需求类型只决定**去哪找**，回答条件决定**找到什么才算数**：
+
+| 需求类型 | 可回答的材料 | 第一版是否给出确定性条件 |
+| --- | --- | --- |
+| `OBJECT_IDENTITY` | 设备目录，或端点身份完整的观测关系 | 是 |
+| `PHYSICAL_ADJACENCY` | 端点接口身份完整的 `PHYSICAL_LINK` | 是 |
+| `LOGICAL_RELATION` | `VRRP_INSTANCE_ON_INTERFACE`、`BGP_PEER_CONFIGURED` | 是 |
+| `CONFIG_DEPENDENCY` | `ROUTE_MAP_BOUND_TO_PEER` | 是 |
+| `PROTOCOL_CONTEXT` | 需要实例运行状态，关系视图不携带 | **否** |
+| `INTENT_CLARIFICATION` | 需要用户设计意图，当前没有该来源 | **否** |
+
+`resolve_answer_requirement()` 返回 `None` 的需求**一律停在 `PARTIAL`**，理由记
+`NO_DETERMINISTIC_ANSWER_CRITERION`。这不是缺陷，而是刻意保留：把“还没有判定标准”
+的问题交给 Scoping / General Diagnosis 决定是否值得继续查，好过为了让状态好看而
+临时写一条类型匹配规则。
+
+**对象身份可以由设备目录回答**
+
+“实验环境里哪台设备是 CE”不需要先产生一条网络关系。`AttestedInventory` 携带来源
+引用，满足三条条件即可回答：
+
+1. 需求的对象线索全部落在同一条设备身份上（`{CE}` 可以，`{CE, eth1}` 不行）；
+2. 目录来源可担责（实验设备目录是 Host 核定的工件，不是模型推测）；
+3. 目标版本没有和目录的部署标识冲突。
+
+回答时写进 `resolution_refs` 的是目录的 `source_ref`，不是任何关系记录身份。
+若需求问的是更细的对象（接口、实例），目录不参与：它只覆盖设备级身份。
+
 **第一版支持的场景**
 
-- `OBJECT_IDENTITY`：任意关系类型；一条适用、有证据、两端身份完整的观测关系即可；
-- `PHYSICAL_ADJACENCY`：`PHYSICAL_LINK` 与 `REPORTED_CONNECTIVITY`，只有前者可判
-  充分，且两端接口身份必须完整；
+- `OBJECT_IDENTITY`：设备目录，或任意类型、两端身份完整的观测关系；
+- `PHYSICAL_ADJACENCY`：只接受 `PHYSICAL_LINK`，`REPORTED_CONNECTIVITY` 只算相关；
 - `LOGICAL_RELATION`：`VRRP_INSTANCE_ON_INTERFACE` 与 `BGP_PEER_CONFIGURED`；
 - `CONFIG_DEPENDENCY`：`ROUTE_MAP_BOUND_TO_PEER`；
-- `PROTOCOL_CONTEXT`：任意关系都相关，但第一版不判充分——关系不携带实例运行状态；
-- `INTENT_CLARIFICATION`：第一版不判充分——没有设计意图来源。
+- `PROTOCOL_CONTEXT`：任意关系都相关，但没有确定性条件——关系不携带实例运行状态；
+- `INTENT_CLARIFICATION`：没有确定性条件——没有设计意图来源。
 
 `SUFFICIENT` 也不声称“全部实例都已枚举”：视图没有负向覆盖，本模块只确认
 “存在满足身份的上下文”，不确认“没有其它实例”。需要全集结论的问题仍然要回到
@@ -75,6 +112,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from anthill.case.context import resolve_context_need
+from anthill.case.inventory import AttestedInventory
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind
 from anthill.contracts.errors import ContractViolation
@@ -118,6 +156,8 @@ class AssessmentReason(StrEnum):
         IDENTITY_INCOMPLETE: 关系端点仍是选择器，无法确认它指哪个具体对象。
         VERSION_UNKNOWN: 目标版本已给出，但关系或证据缺少对应 Epoch。
         VERSION_MISMATCH: 关系或证据的 Epoch 与目标版本不一致。
+        NO_DETERMINISTIC_ANSWER_CRITERION: 该类需求还没有确定性回答条件
+            （例如需要运行状态或设计意图），只能交给下游判断。
     """
 
     COVERED = "COVERED"
@@ -127,6 +167,7 @@ class AssessmentReason(StrEnum):
     IDENTITY_INCOMPLETE = "IDENTITY_INCOMPLETE"
     VERSION_UNKNOWN = "VERSION_UNKNOWN"
     VERSION_MISMATCH = "VERSION_MISMATCH"
+    NO_DETERMINISTIC_ANSWER_CRITERION = "NO_DETERMINISTIC_ANSWER_CRITERION"
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,24 +244,7 @@ _TYPE_RELEVANCE: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
     ContextNeedKind.PROTOCOL_CONTEXT: frozenset(NetworkRelationType),
     ContextNeedKind.INTENT_CLARIFICATION: frozenset(),
 }
-r"""每类需求可以看哪些关系类型；空集合表示关系视图无法回答这类问题。"""
-
-_DECISIVE_TYPES: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
-    ContextNeedKind.OBJECT_IDENTITY: frozenset(NetworkRelationType),
-    ContextNeedKind.PHYSICAL_ADJACENCY: frozenset({NetworkRelationType.PHYSICAL_LINK}),
-    ContextNeedKind.LOGICAL_RELATION: frozenset(
-        {
-            NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
-            NetworkRelationType.BGP_PEER_CONFIGURED,
-        }
-    ),
-    ContextNeedKind.CONFIG_DEPENDENCY: frozenset(
-        {NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER}
-    ),
-    ContextNeedKind.PROTOCOL_CONTEXT: frozenset(),
-    ContextNeedKind.INTENT_CLARIFICATION: frozenset(),
-}
-r"""哪些关系类型足以回答该类需求；“相关”比“充分”宽，两个集合刻意分开。"""
+r"""每类需求可以看哪些关系类型；空集合表示关系视图无法提供相关材料。"""
 
 _STATE_BEARING = frozenset(
     {RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED}
@@ -232,29 +256,132 @@ r"""可以支撑“网络现在是什么状态”的来源。
 """
 
 
+@dataclass(frozen=True, slots=True)
+class NeedAnswerRequirement:
+    r"""一条需求的回答条件 $(\mathcal R_\kappa,\mathrm{inv},\mathrm{state})$。
+
+    需求类型只说明“问的是哪一类缺口”，不说明“什么材料能回答”。回答条件把两者
+    分开，避免后面为了新工具反复改判定分支：
+
+    \[
+    \operatorname{Decisive}(n)=\{r\in\mathcal R_\kappa\},
+    \qquad
+    \operatorname{CatalogOK}(n)=\mathrm{inv}.
+    \]
+
+    其中 $\mathcal R_\kappa$ 是足以回答该类需求的关系类型集合，$\mathrm{inv}$
+    表示设备目录能否独立回答。
+
+    **为什么“相关”与“决定性”必须分开**
+
+    `PHYSICAL_ADJACENCY` 需要的是接口级物理邻接；`REPORTED_CONNECTIVITY` 与它
+    相关（都谈连接），但报告来自用户叙述，不能证明当前链路存在。把两者放进同一个
+    集合，等于用“用户说过”回答“现在是不是这样”。
+
+    Attributes:
+        kind: 需求类型。
+        relation_types: 足以回答该类需求的关系类型；空集合表示关系视图不能回答。
+        accepts_inventory: 设备目录能否独立回答（只对设备级身份成立）。
+        requires_state_bearing: 关系是否必须来自观测 / 检查器；为 `False` 时
+            报告类关系也算合法材料（当前没有这种需求类型）。
+        rationale: 一句话说明这条条件的边界，供展示与审计。
+    """
+
+    kind: ContextNeedKind
+    relation_types: frozenset[NetworkRelationType]
+    accepts_inventory: bool
+    requires_state_bearing: bool
+    rationale: str
+
+
+_ANSWER_REQUIREMENTS: dict[ContextNeedKind, NeedAnswerRequirement | None] = {
+    ContextNeedKind.OBJECT_IDENTITY: NeedAnswerRequirement(
+        kind=ContextNeedKind.OBJECT_IDENTITY,
+        relation_types=frozenset(NetworkRelationType),
+        accepts_inventory=True,
+        requires_state_bearing=True,
+        rationale=(
+            "device identity can come from the attested inventory or from an "
+            "observed relation with complete endpoints"
+        ),
+    ),
+    ContextNeedKind.PHYSICAL_ADJACENCY: NeedAnswerRequirement(
+        kind=ContextNeedKind.PHYSICAL_ADJACENCY,
+        relation_types=frozenset({NetworkRelationType.PHYSICAL_LINK}),
+        accepts_inventory=False,
+        requires_state_bearing=True,
+        rationale="only an observed interface-level link proves adjacency",
+    ),
+    ContextNeedKind.LOGICAL_RELATION: NeedAnswerRequirement(
+        kind=ContextNeedKind.LOGICAL_RELATION,
+        relation_types=frozenset(
+            {
+                NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+                NetworkRelationType.BGP_PEER_CONFIGURED,
+            }
+        ),
+        accepts_inventory=False,
+        requires_state_bearing=True,
+        rationale="an instance binding or configured peer is itself the relation asked for",
+    ),
+    ContextNeedKind.CONFIG_DEPENDENCY: NeedAnswerRequirement(
+        kind=ContextNeedKind.CONFIG_DEPENDENCY,
+        relation_types=frozenset({NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER}),
+        accepts_inventory=False,
+        requires_state_bearing=True,
+        rationale="a resolved config reference answers which object a policy binds to",
+    ),
+    ContextNeedKind.PROTOCOL_CONTEXT: None,
+    ContextNeedKind.INTENT_CLARIFICATION: None,
+}
+r"""每类需求的回答条件；`None` 表示第一版还没有确定性条件。"""
+
+
+def resolve_answer_requirement(need: ContextNeed) -> NeedAnswerRequirement | None:
+    r"""取得这条需求的回答条件；没有确定性条件时返回 `None`。
+
+    返回 `None` **不**意味着“无法回答”，而是“本模块不能自动裁决”。调用方应保留
+    需求未决，把已找到的相关材料交给 Scoping / General Diagnosis。
+
+    Args:
+        need: 待回答的需求。
+
+    Returns:
+        回答条件；`PROTOCOL_CONTEXT` 与 `INTENT_CLARIFICATION` 当前返回 `None`。
+    """
+    return _ANSWER_REQUIREMENTS[need.kind]
+
+
 def evaluate_context_need(
     need: ContextNeed,
     *,
     network_view: NetworkContextView,
     ledger: InMemoryEvidenceLedger,
+    inventory: AttestedInventory | None = None,
     context: NeedEvaluationContext | None = None,
 ) -> ContextNeedAssessment:
     r"""评估一条需求是否已被当前上下文回答；**只读**。
 
     步骤：
 
-    1. 按需求类型取相关关系，并用 `related_object_hints` 匹配端点身份值
+    1. 先取回答条件；没有确定性条件的需求直接停在 `PARTIAL`
+       （`NO_DETERMINISTIC_ANSWER_CRITERION`）；
+    2. 若该条件允许设备目录，先试目录：对象线索必须全部落在同一条设备身份上，
+       且版本不与部署标识冲突；
+    3. 再按需求类型取相关关系，用 `related_object_hints` 匹配端点身份值
        （大小写不敏感、精确匹配，不做别名归一化）；
-    2. 逐条检查版本适用性（关系锚点与目标 Epoch）与来源资格；
-    3. 只有找到“适用 + 来源可担责 + 两端身份完整 + 至少一条真实 Evidence”的关系
-       才返回 `SUFFICIENT`，并把那批 `evidence_id` 放进 `supporting_refs`；
-    4. 否则返回 `PARTIAL` 或 `INSUFFICIENT`，并说明原因。
+    4. 逐条检查版本适用性（关系锚点与目标 Epoch）与来源资格；
+    5. 只有找到“适用 + 来源可担责 + 两端身份完整 + 至少一条真实 Evidence”的
+       **决定性**关系才返回 `SUFFICIENT`，并把那批 `evidence_id` 放进
+       `supporting_refs`；
+    6. 否则返回 `PARTIAL` 或 `INSUFFICIENT`，并说明原因。
 
     Args:
         need: 待评估的需求。
         network_view: 当前局部网络关系视图 $\widehat T_t$；它只提供相关关系，
             不提供证据身份。
         ledger: 证据账本 $\mathcal E_t$；`supporting_refs` 只从中取活动证据。
+        inventory: Host 核定的设备目录；它只回答设备级身份，不参与其它需求。
         context: 目标版本；省略表示不指定版本约束。
 
     Returns:
@@ -269,6 +396,23 @@ def evaluate_context_need(
             f"view belongs to {network_view.case_id}"
         )
     target = context or NeedEvaluationContext()
+    requirement = resolve_answer_requirement(need)
+    if requirement is None:
+        return ContextNeedAssessment(
+            need_id=need.need_id,
+            kind=need.kind,
+            coverage=NeedCoverage.PARTIAL,
+            reason=AssessmentReason.NO_DETERMINISTIC_ANSWER_CRITERION,
+            detail=(
+                f"a {need.kind.value} need has no deterministic answer criterion yet; "
+                "keep it open for scoping or general diagnosis"
+            ),
+        )
+
+    answered_by_inventory = _inventory_answer(need, requirement, inventory, target)
+    if answered_by_inventory is not None:
+        return answered_by_inventory
+
     active = {record.evidence_id: record for record in ledger.active_for_case(need.case_id)}
 
     candidates = _relevant_relations(need, network_view)
@@ -281,14 +425,14 @@ def evaluate_context_need(
             detail="no relation in the local view mentions the objects this need asks about",
         )
 
-    decisive = _DECISIVE_TYPES[need.kind]
+    decisive = requirement.relation_types
     for relation in candidates:
         if relation.relation_type not in decisive:
             continue
         version_issue = _version_issue(relation.version_anchor, target)
         if version_issue is not None:
             continue
-        if relation.origin not in _STATE_BEARING:
+        if requirement.requires_state_bearing and relation.origin not in _STATE_BEARING:
             continue
         if not (_specific(relation.source_object) and _specific(relation.target_object)):
             continue
@@ -357,6 +501,86 @@ def resolve_need_if_sufficient(
 
 
 # ------------------------------------------------------------------ internals
+
+
+def _inventory_answer(
+    need: ContextNeed,
+    requirement: NeedAnswerRequirement,
+    inventory: AttestedInventory | None,
+    target: NeedEvaluationContext,
+) -> ContextNeedAssessment | None:
+    r"""设备目录能否直接回答这条需求；不能判断时返回 `None`（交给关系通路）。
+
+    **三条准入条件**
+
+    1. 该需求类型允许目录作答（只有设备级身份成立）；
+    2. 需求的对象线索**全部**落在同一条设备身份上：
+
+       \[
+       \emptyset\neq\operatorname{hints}\subseteq\{\mathrm{device}\}.
+       \]
+
+       线索为空说明不了问的是哪台设备；线索多出一个 `eth1` 说明问的是接口，
+       目录不覆盖。
+    3. 目标版本与目录的部署标识不冲突（目录没有状态版本，因此只比较配置维度）。
+
+    版本冲突时返回 `PARTIAL` 而不是 `None`：目录确实匹配到了对象，只是版本不适用，
+    静默退回关系通路会把原因丢掉。
+    """
+    if not requirement.accepts_inventory or inventory is None:
+        return None
+    hints = {hint.casefold() for hint in need.related_object_hints}
+    if not hints:
+        return None
+    matched = [device for device in sorted(inventory.devices) if device.casefold() in hints]
+    if len(matched) != 1:
+        return None
+    device = matched[0]
+    if hints != {device.casefold()}:
+        # 线索里还有别的键（例如接口名）：这是更细的对象，目录不回答。
+        return None
+
+    issue = _inventory_version_issue(inventory, target)
+    if issue is not None:
+        return ContextNeedAssessment(
+            need_id=need.need_id,
+            kind=need.kind,
+            coverage=NeedCoverage.PARTIAL,
+            reason=issue,
+            detail=(
+                f"inventory {inventory.source_ref} identifies {device} but is not "
+                f"applicable to the target version ({issue.value})"
+            ),
+        )
+    return ContextNeedAssessment(
+        need_id=need.need_id,
+        kind=need.kind,
+        coverage=NeedCoverage.SUFFICIENT,
+        reason=AssessmentReason.COVERED,
+        supporting_refs=(inventory.source_ref,),
+        detail=(
+            f"{device} is a device in lab {inventory.lab_name} according to "
+            f"{inventory.source_ref}"
+        ),
+    )
+
+
+def _inventory_version_issue(
+    inventory: AttestedInventory, target: NeedEvaluationContext
+) -> AssessmentReason | None:
+    r"""目录的部署标识是否适用于目标配置版本。
+
+    目录没有运行状态维度，因此只比较 `config_epoch`：设备是“哪次部署里的设备”
+    与配置版本同源，而“现在是否 UP”与它无关。
+    """
+    expected = target.config_epoch
+    if expected is None:
+        return None
+    if inventory.config_epoch is None:
+        return AssessmentReason.VERSION_UNKNOWN
+    if inventory.config_epoch != expected:
+        return AssessmentReason.VERSION_MISMATCH
+    return None
 
 
 def _relevant_relations(
@@ -487,8 +711,10 @@ def _partial_detail(
 __all__ = [
     "AssessmentReason",
     "ContextNeedAssessment",
+    "NeedAnswerRequirement",
     "NeedCoverage",
     "NeedEvaluationContext",
     "evaluate_context_need",
+    "resolve_answer_requirement",
     "resolve_need_if_sufficient",
 ]

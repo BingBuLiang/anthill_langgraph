@@ -1,12 +1,14 @@
-r"""P2-C2：Context Need Evaluation 的充分性判断与提交边界。
+r"""P2-C2 / P3-A：Context Need 的回答条件、充分性判断与提交边界。
 
-这些测试固定五件事：
+这些测试固定六件事：
 
 1. **评估不改状态**：`evaluate_context_need()` 只返回结论，`CaseContext` 版本不动；
 2. **相关不等于充分**：报告连接、端点不完整、类型不对，都停在 `PARTIAL`；
-3. **证据不是关系 ID**：`supporting_refs` 只包含 Ledger 中真实存在的 `evidence_id`；
-4. **版本不适用就不能回答**：旧 Epoch 或缺失 Epoch 都不可用于证明当前状态；
-5. **提交是单独动作**：只有 `SUFFICIENT` 才会 `RESOLVED`，且引用即评估给出的证据。
+3. **回答条件先于材料**：没有确定性条件的类型（协议上下文、设计意图）一律不判充分；
+4. **对象身份可以由设备目录回答**：但只限设备级身份，且必须带来源、版本不冲突；
+5. **证据不是关系 ID**：`supporting_refs` 只包含 Ledger 中真实存在的 `evidence_id`，
+   或在目录作答时包含目录的来源引用；
+6. **提交是单独动作**：只有 `SUFFICIENT` 才会 `RESOLVED`，且引用即评估给出的材料。
 """
 
 from __future__ import annotations
@@ -15,12 +17,14 @@ from datetime import UTC, datetime
 
 import pytest
 
+from anthill.case.inventory import AttestedInventory, attested_inventory
 from anthill.case.need_evaluation import (
     AssessmentReason,
     ContextNeedAssessment,
     NeedCoverage,
     NeedEvaluationContext,
     evaluate_context_need,
+    resolve_answer_requirement,
     resolve_need_if_sufficient,
 )
 from anthill.contracts.claims import ObjectRef
@@ -240,7 +244,7 @@ def test_relation_without_real_evidence_is_partial() -> None:
     assert assessment.supporting_refs == ()
 
 
-def test_protocol_context_is_never_sufficient_from_relations_alone() -> None:
+def test_protocol_context_has_no_deterministic_answer_criterion() -> None:
     need = _need(ContextNeedKind.PROTOCOL_CONTEXT, hints=("Vlanif120",))
     assessment = evaluate_context_need(
         need,
@@ -248,8 +252,32 @@ def test_protocol_context_is_never_sufficient_from_relations_alone() -> None:
         ledger=_ledger(_evidence("evidence:vrrp:1")),
     )
 
+    # P3-A：这条需求需要实例运行状态，而关系视图不携带它。停在 PARTIAL 并明确
+    # 记录“还没有判定标准”，而不是靠类型匹配谎称已回答。
     assert assessment.coverage is NeedCoverage.PARTIAL
-    assert assessment.reason is AssessmentReason.CONTEXT_NOT_DECISIVE
+    assert assessment.reason is AssessmentReason.NO_DETERMINISTIC_ANSWER_CRITERION
+    assert assessment.supporting_refs == ()
+    assert resolve_answer_requirement(need) is None
+
+
+def test_intent_clarification_has_no_deterministic_answer_criterion() -> None:
+    need = _need(ContextNeedKind.INTENT_CLARIFICATION, hints=())
+    assessment = evaluate_context_need(
+        need, network_view=_view(_link()), ledger=_ledger(_evidence())
+    )
+
+    assert assessment.coverage is NeedCoverage.PARTIAL
+    assert assessment.reason is AssessmentReason.NO_DETERMINISTIC_ANSWER_CRITERION
+
+
+def test_reported_connectivity_is_relevant_but_not_decisive_for_adjacency() -> None:
+    need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
+    requirement = resolve_answer_requirement(need)
+
+    assert requirement is not None
+    # 报告连接与“物理邻接”相关，却不在决定性集合里。
+    assert NetworkRelationType.REPORTED_CONNECTIVITY not in requirement.relation_types
+    assert requirement.relation_types == {NetworkRelationType.PHYSICAL_LINK}
 
 
 def test_no_relation_that_mentions_the_asked_objects_is_insufficient() -> None:
@@ -261,6 +289,113 @@ def test_no_relation_that_mentions_the_asked_objects_is_insufficient() -> None:
     assert assessment.coverage is NeedCoverage.INSUFFICIENT
     assert assessment.reason is AssessmentReason.NO_RELEVANT_CONTEXT
     assert assessment.considered_relation_ids == ()
+
+
+# ------------------------------------------------------- object identity (P3-A)
+
+
+def _inventory(config_epoch: str | None = "cfg-1") -> AttestedInventory:
+    return attested_inventory(
+        lab_name="anthill-lab",
+        devices={"ce", "isp", "origin"},
+        config_epoch=config_epoch,
+    )
+
+
+def test_object_identity_is_answered_by_the_attested_inventory() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
+    assessment = evaluate_context_need(
+        need,
+        network_view=_view(),
+        ledger=_ledger(),
+        inventory=_inventory(),
+    )
+
+    assert assessment.coverage is NeedCoverage.SUFFICIENT
+    assert assessment.reason is AssessmentReason.COVERED
+    # 回答引用是目录工件，不是任何关系记录身份。
+    assert assessment.supporting_refs == ("inventory:clab:anthill-lab",)
+    assert assessment.considered_relation_ids == ()
+
+
+def test_inventory_answer_survives_the_commit_step() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
+    context = _context(need)
+    assessment = evaluate_context_need(
+        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+    )
+
+    resolved = resolve_need_if_sufficient(context, assessment)
+
+    record = resolved.need("need:1")
+    assert record is not None
+    assert record.status.value == "RESOLVED"
+    assert record.resolution_refs == ("inventory:clab:anthill-lab",)
+
+
+def test_inventory_does_not_answer_a_finer_object_identity() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE", "eth1"))
+    assessment = evaluate_context_need(
+        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+    )
+
+    # 线索里带接口名：问的是接口，目录只覆盖设备级身份。
+    assert assessment.coverage is NeedCoverage.INSUFFICIENT
+    assert assessment.supporting_refs == ()
+
+
+def test_inventory_without_the_asked_device_is_not_an_answer() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("SERVER",))
+    assessment = evaluate_context_need(
+        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+    )
+
+    assert assessment.coverage is NeedCoverage.INSUFFICIENT
+    assert assessment.reason is AssessmentReason.NO_RELEVANT_CONTEXT
+
+
+def test_inventory_is_not_used_for_adjacency_needs() -> None:
+    need = _need(ContextNeedKind.PHYSICAL_ADJACENCY, hints=("CE", "ISP"))
+    assessment = evaluate_context_need(
+        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+    )
+
+    # 设备目录知道“有 CE 和 ISP”，不说明它们相连。
+    assert assessment.coverage is NeedCoverage.INSUFFICIENT
+    assert assessment.supporting_refs == ()
+
+
+def test_inventory_answer_must_match_the_target_deployment() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
+    stale = evaluate_context_need(
+        need,
+        network_view=_view(),
+        ledger=_ledger(),
+        inventory=_inventory(config_epoch="cfg-1"),
+        context=NeedEvaluationContext(config_epoch="cfg-2"),
+    )
+    unknown = evaluate_context_need(
+        need,
+        network_view=_view(),
+        ledger=_ledger(),
+        inventory=_inventory(config_epoch=None),
+        context=NeedEvaluationContext(config_epoch="cfg-2"),
+    )
+
+    assert stale.coverage is NeedCoverage.PARTIAL
+    assert stale.reason is AssessmentReason.VERSION_MISMATCH
+    assert unknown.coverage is NeedCoverage.PARTIAL
+    assert unknown.reason is AssessmentReason.VERSION_UNKNOWN
+
+
+def test_object_identity_still_accepts_an_observed_relation() -> None:
+    need = _need(ContextNeedKind.OBJECT_IDENTITY)
+    assessment = evaluate_context_need(
+        need, network_view=_view(_link()), ledger=_ledger(_evidence())
+    )
+
+    assert assessment.coverage is NeedCoverage.SUFFICIENT
+    assert assessment.supporting_refs == ("evidence:lldp:1",)
 
 
 # --------------------------------------------------------------- version gates
