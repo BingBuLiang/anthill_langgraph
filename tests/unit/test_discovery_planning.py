@@ -28,6 +28,7 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
+    BgpPeerStatusCapability,
     BgpRouteCapability,
     CapabilityReadResult,
     CapabilityRegistry,
@@ -84,6 +85,16 @@ class _PeerCapability(_DiscoveryCapability):
         {DiscoveryIntent.LOGICAL_BINDING_LISTING}
     )
     required_parameters: ClassVar[tuple[str, ...]] = ("device", "peer")
+
+
+class _ParameterlessPeerCapability(_DiscoveryCapability):
+    r"""不要求任何操作参数的能力：设备身份因此只能靠 `target_device` 体现。"""
+
+    operation: ClassVar[str] = "READ_FAKE_PEER_TABLE"
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
+        {DiscoveryIntent.LOGICAL_BINDING_LISTING}
+    )
+    required_parameters: ClassVar[tuple[str, ...]] = ()
 
 
 def _task(*readable: str) -> TaskContract:
@@ -278,6 +289,43 @@ def test_admissible_candidate_carries_the_bound_device() -> None:
     assert action.operation == "READ_FAKE_NEIGHBORS"
     assert action.intent is DiscoveryIntent.ADJACENCY_LISTING
     assert action.bound_parameters == {"device": "CE"}
+    assert action.unbound_parameters == ()
+
+
+def test_parameterless_capability_still_needs_a_device_identity() -> None:
+    plan = _plan(
+        _need(ContextNeedKind.LOGICAL_RELATION, hints=("SERVER",)),
+        scope=_scope("CE", "ISP"),
+        task=_task("CE", "ISP"),
+        capabilities=(_ParameterlessPeerCapability(),),
+        inventory=_inventory(),
+    )
+
+    # 没有操作参数不等于可以执行：没有确定的目标设备，请求根本发不出去。
+    assert plan.status is DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY
+    (candidate,) = plan.candidates
+    assert candidate.target_device is None
+    assert candidate.actionable is False
+    assert plan.actionable == ()
+
+
+def test_real_peer_capability_is_offered_with_only_the_device_bound() -> None:
+    plan = _plan(
+        _need(ContextNeedKind.LOGICAL_RELATION),
+        scope=_scope("CE"),
+        task=_task("CE"),
+        capabilities=(
+            BgpPeerStatusCapability(parser_version="frr/1", semantic_model_version="peers/1"),
+        ),
+        inventory=_inventory(),
+    )
+
+    assert plan.status is DiscoveryPlanStatus.OPTIONS_AVAILABLE
+    action = plan.next_action
+    assert action is not None
+    assert action.operation == "READ_BGP_PEER_STATUS"
+    assert action.target_device == "CE"
+    assert action.bound_parameters == {}
     assert action.unbound_parameters == ()
 
 

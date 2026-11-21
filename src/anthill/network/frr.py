@@ -20,6 +20,12 @@ operation    Containerlab 内执行的命令（固定 argv）
 ============ ================================================================
 
 两条命令都通过 ``vtysh -d bgpd -c <command>`` 在目标容器内执行。
+
+**作用域维度按视图区分**
+
+邻居摘要枚举的是“这台设备在该 VRF / AFI-SAFI 下配置的邻居”，不按表划分，因此
+``table`` 不是该操作的必需维度；路由前缀视图则必须声明 ``table``（当前只有
+Loc-RIB）。两者的 `ReadScope` 形状相同，但“可以省略的维度”不同。
 """
 
 from __future__ import annotations
@@ -29,7 +35,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Network, ip_network
 from typing import Any, Final
 
-from anthill.contracts.enums import CoverageCompleteness
+from anthill.contracts.enums import BgpPeerState, CoverageCompleteness
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.network import ReadRequest
 
@@ -42,10 +48,10 @@ SUPPORTED_OPERATIONS: Final = frozenset({READ_BGP_PEER_STATUS, READ_BGP_ROUTE})
 # 修改任何回显字段映射时都必须同步提升 PARSER_VERSION，否则旧证据会被错误复用。
 PARSER_VERSION: Final = "containerlab-frr-v1"
 SEMANTIC_MODEL_VERSION: Final = "bgp-route-v1"
+PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 
-_PEER_STATES: Final = frozenset(
-    {"Idle", "Connect", "Active", "OpenSent", "OpenConfirm", "Established", "Deleted"}
-)
+_PEER_STATES: Final = frozenset(state.value for state in BgpPeerState)
+# 单一定义源：适配器接受的会话状态与能力层解析共用同一个枚举，避免两处漂移。
 _DEFAULT_VRF: Final = "default"
 _SUPPORTED_TABLE: Final = "loc_rib"
 
@@ -100,15 +106,11 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         raise UnsupportedCapability(
             f"Containerlab FRR templates only cover ipv4 unicast, got {scope.afi_safi}"
         )
-    table = "loc_rib" if scope.table == "loc-rib" else scope.table
-    if table is None:
-        raise ContractViolation("BGP reads require an explicit table in scope")
-    if table != _SUPPORTED_TABLE:
-        raise ContractViolation(f"only {_SUPPORTED_TABLE} is supported, got {scope.table}")
 
     if request.operation == READ_BGP_PEER_STATUS:
         if request.args:
             raise ContractViolation(f"{READ_BGP_PEER_STATUS} does not accept arguments")
+        # 邻居摘要不按表划分：作用域里的 table 不参与该操作，也不会被用来解释结果。
         return FrrCommand(
             READ_BGP_PEER_STATUS,
             "bgpd",
@@ -117,6 +119,11 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         )
 
     if request.operation == READ_BGP_ROUTE:
+        table = "loc_rib" if scope.table == "loc-rib" else scope.table
+        if table is None:
+            raise ContractViolation("BGP route reads require an explicit table in scope")
+        if table != _SUPPORTED_TABLE:
+            raise ContractViolation(f"only {_SUPPORTED_TABLE} is supported, got {scope.table}")
         if set(request.args) != {"prefix"}:
             raise ContractViolation(f"{READ_BGP_ROUTE} accepts only the prefix argument")
         prefix = _exact_ipv4_prefix(request.args["prefix"])

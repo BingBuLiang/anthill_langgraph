@@ -102,21 +102,23 @@ class DiscoveryCandidate(StrictModel):
 
     1. **参数不重叠**：`bound_parameters` 与 `unbound_parameters` 的键不相交；
     2. **键值非空**：参数名与已绑定的值都必须非空，空值会被适配器当成“没给”；
-    3. **可执行性由参数完整性决定**：
+    3. **可执行性由参数完整性与设备身份共同决定**：
 
        \[
-       \operatorname{Actionable}(c)\iff \mu=\varnothing .
+       \operatorname{Actionable}(c)
+       \iff \mu=\varnothing\ \land\ d\neq\bot .
        \]
 
-    参数未补齐的候选**保留**在计划里：它说明“能力存在、只差这些信息”，比直接
-    丢弃更有用，也不构成一次查询。
+       设备身份不是“操作参数”，但它是每一次读取的必要前提：没有确定的目标设备，
+       任何能力都发不出请求。把它排除在可执行性之外，会让“缺设备”的候选看起来
+       只差一次调用，从而被交给准入层去构造一个没有 `device` 的请求。
 
     Attributes:
         operation: 候选使用的只读操作标识。
         intent: 该操作提供的观测种类。
         target_device: 已确定的目标设备；`None` 表示设备身份仍是缺口。
         bound_parameters: 已从现有上下文补齐的参数。
-        unbound_parameters: 仍缺的参数名；为空才可执行。
+        unbound_parameters: 仍缺的操作参数名；为空表示参数齐全。
     """
 
     operation: str = Field(min_length=1)
@@ -145,8 +147,11 @@ class DiscoveryCandidate(StrictModel):
 
     @property
     def actionable(self) -> bool:
-        r"""参数是否齐全：$\mu=\varnothing$。可执行也仍需 Host 准入。"""
-        return not self.unbound_parameters
+        r"""参数是否齐全且设备身份已确定：$\mu=\varnothing\land d\neq\bot$。
+
+        可执行也仍需 Host 准入（授权、足迹与预算）。
+        """
+        return not self.unbound_parameters and self.target_device is not None
 
 
 class DiscoveryPlan(StrictModel):
@@ -184,7 +189,7 @@ class DiscoveryPlan(StrictModel):
 
     @property
     def actionable(self) -> tuple[DiscoveryCandidate, ...]:
-        r"""参数齐全、且已经通过足迹与授权过滤的候选。"""
+        r"""参数齐全、设备身份已确定，且已通过足迹与授权过滤的候选。"""
         return tuple(candidate for candidate in self.candidates if candidate.actionable)
 
     @property

@@ -19,12 +19,13 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Literal, Protocol
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, IPvAnyAddress, ValidationError, field_validator, model_validator
 
 from anthill.contracts.addressing import RoutePrefix as RoutePrefix
 from anthill.contracts.base import StrictModel
 from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
+    BgpPeerState,
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
@@ -36,6 +37,7 @@ from anthill.contracts.network import ReadRequest
 from anthill.evidence.coverage import can_prove_absence
 
 READ_BGP_ROUTE = "READ_BGP_ROUTE"
+READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
 
 
 class CapabilityEvidenceDraft(StrictModel):
@@ -628,5 +630,274 @@ class BgpRouteCapability(StrictModel):
         Raises:
             ContractViolation: 请求操作不匹配，或参数/作用域不满足
                 `READ_BGP_ROUTE` Schema 时。
+        """
+        self.requested_scope(request)
+
+
+class BgpPeerScope(StrictModel):
+    r"""`READ_BGP_PEER_STATUS` 的规范化查询作用域。
+
+    \[
+    \sigma_{\mathrm{peer}}=(d,v,\alpha)\in
+    \Sigma^{+}\times\Sigma^{+}\times\{\mathrm{ipv4},\mathrm{ipv6}\}.
+    \]
+
+    **为什么没有 `table`**
+
+    邻居摘要枚举的是“这台设备在该 VRF / AFI-SAFI 下**配置了哪些邻居**及其会话状态”，
+    它不按 RIB/Loc-RIB 这类表划分。把 `table` 当成必需维度会让一个不存在的问题维度
+    出现在域标识里，从而把同一份邻居视图拆成多个互不相认的证据域。
+
+    这与 `BgpRouteScope` 的差别不是实现细节：路由前缀视图必须声明表，邻居视图必须
+    不声明表。两者都用 `ReadScope` 表达请求，但“可以省略哪些维度”不同。
+
+    Attributes:
+        device: 目标设备 $d$，必须非空。
+        vrf: VRF 标识 $v$，必须非空。
+        afi_safi: 地址族标识 $\alpha$，当前只允许 `ipv4` 或 `ipv6`。
+    """
+
+    device: str = Field(min_length=1)
+    vrf: str = Field(min_length=1)
+    afi_safi: Literal["ipv4", "ipv6"]
+
+    @property
+    def domain(self) -> str:
+        r"""生成无歧义的证据覆盖域标识。
+
+        格式为标准紧凑 JSON 数组字符串：
+
+        ```text
+        ["BGP_PEER", device, vrf, afi_safi]
+        ```
+
+        固定字段顺序与紧凑编码使同一作用域在不同组件中产生完全相同的域标识；
+        该字符串是**作用域身份**，不是“有/没有邻居”的结论。
+        """
+        parts = ["BGP_PEER", self.device, self.vrf, self.afi_safi]
+        return json.dumps(parts, separators=(",", ":"))
+
+
+class BgpPeerEntry(StrictModel):
+    r"""邻居摘要中的一条邻居记录。
+
+    Attributes:
+        peer: 邻居地址；必须是规范化 IP 地址（`192.0.2.2`，不带掩码）。
+        remote_as: 对端 AS 号。
+        state: 设备报告的会话状态；取值域见 `BgpPeerState`。
+    """
+
+    peer: IPvAnyAddress
+    remote_as: int = Field(gt=0, lt=2**32)
+    state: BgpPeerState
+
+
+class BgpPeerResponse(StrictModel):
+    r"""`READ_BGP_PEER_STATUS` 适配器成功回显的规范化结果载荷契约。
+
+    **不变量**
+
+    1. **作用域可复核**：`vrf` 与 `afi_safi` 必须与请求一致；否则结果越界；
+    2. **状态封闭**：`state` 只能取 `BgpPeerState` 里的值，自由文本不被接受；
+    3. **计数与集合一致**：`total_peers` / `displayed_peers` 与 `peers` 长度不一致时
+       只能声明 `PARTIAL`，不能声明 `COMPLETE`；
+    4. **空集合不等于无邻居**：能否把空结果解释为“没有邻居”，要同时看覆盖完整度与
+       能力的闭域声明（`can_prove_absence`），不能只看 `peers == []`。
+
+    Attributes:
+        vrf: 回显确认的 VRF 名。
+        afi_safi: 回显确认的 AFI/SAFI（BGP 侧的 `ipv4-unicast` 形式）。
+        peers: 邻居列表。
+        total_peers: 设备报告的邻居总数；`None` 表示未报告。
+        displayed_peers: 设备报告的本次显示条数；`None` 表示未报告。
+        router_id: 设备 BGP Router ID；`None` 表示未报告。
+        local_as: 设备本地 AS；`None` 表示未报告。
+        completeness: 本次观测的覆盖完整度。
+        config_epoch: 观测时的配置版本标签；`None` 表示未知。
+        state_epoch: 观测时的运行状态版本标签；`None` 表示未知。
+    """
+
+    vrf: str = Field(min_length=1)
+    afi_safi: Literal["ipv4-unicast", "ipv6-unicast"]
+    peers: list[BgpPeerEntry]
+    total_peers: int | None = Field(default=None, ge=0)
+    displayed_peers: int | None = Field(default=None, ge=0)
+    router_id: IPvAnyAddress | None = None
+    local_as: int | None = Field(default=None, gt=0, lt=2**32)
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+
+_PEER_AFI_SAFI: Mapping[str, str] = {
+    "ipv4-unicast": "ipv4",
+    "ipv6-unicast": "ipv6",
+}
+r"""BGP 回显的 AFI/SAFI 写法到作用域 AFI 的映射。
+
+两者不是同一个维度：`ipv4-unicast` 是 AFI+SAFI 组合，作用域只记 AFI。映射写死
+在这里而不是做前缀匹配，避免 `ipv4-multicast` 之类被当成 `ipv4` 静默接受。
+"""
+
+
+class BgpPeerStatusCapability(StrictModel):
+    r"""BGP 邻居枚举能力（`READ_BGP_PEER_STATUS`，P3-B 的第一项发现能力）。
+
+    **它回答什么**
+
+    > 这台设备在该 VRF / AFI-SAFI 下有哪些 BGP 邻居，各自处于什么会话状态？
+
+    **它不是“给一个邻居查状态”**
+
+    本能力**不需要** `peer` 参数：它读取的是邻居摘要（全部邻居），因此可以用于
+    *发现*。这也意味着它不能反过来被当成“某个特定邻居存在且 Established”的检验
+    工具——那需要一次带 `peer` 参数的读取，并配套独立的 Operation Schema。用一次
+    枚举的成功去回答“某条特定会话建立了”会把“邻居集合里有它”偷换成“它现在是
+    Established”。
+
+    **为什么声明两种观测种类**
+
+    - `LOGICAL_BINDING_LISTING`：邻居集合是逻辑邻接（谁与谁建会话）的枚举；
+    - `PROTOCOL_STATE_LISTING`：回显同时给出每条会话的状态。
+
+    两者都不表示物理直连：`Established` 只说明会话层可用，路由可达性与转发平面
+    连通性仍要另行取证。
+
+    Attributes:
+        parser_version: 适配器回显解析器版本 $\nu_p$，必须非空。
+        semantic_model_version: 该能力关联的网络语义模型版本 $\nu_m$，必须非空。
+        negative_proof: 空邻居表能否解释为“没有邻居”的闭域声明；默认 `UNKNOWN`
+            是保守选择，实际判定仍由 `can_prove_absence` 逐次复核。
+    """
+
+    operation: ClassVar[str] = READ_BGP_PEER_STATUS
+    response_model: ClassVar[type[StrictModel]] = BgpPeerResponse
+    evidence_kind: ClassVar[str] = "bgp-peer"
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
+        {DiscoveryIntent.LOGICAL_BINDING_LISTING, DiscoveryIntent.PROTOCOL_STATE_LISTING}
+    )
+    # 枚举已有的邻居，不需要任何操作参数；设备与作用域由请求本身确定。
+    required_parameters: ClassVar[tuple[str, ...]] = ()
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
+
+    def requested_scope(self, request: ReadRequest) -> BgpPeerScope:
+        r"""从原始请求提取并校验邻居视图的规范化作用域。
+
+        Args:
+            request: 发起的网络只读请求。
+
+        Returns:
+            校验通过的 `BgpPeerScope`。
+
+        Raises:
+            ContractViolation: 操作不匹配、携带了本能力不接受的操作参数，或
+                作用域缺少 VRF / AFI-SAFI。
+        """
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        if request.args:
+            raise ContractViolation(f"{self.operation} does not accept arguments")
+        try:
+            return BgpPeerScope.model_validate(
+                {
+                    "device": request.device,
+                    "vrf": request.scope.vrf,
+                    "afi_safi": request.scope.afi_safi,
+                }
+            )
+        except ValidationError as exc:
+            raise ContractViolation(
+                f"invalid {self.operation} request parameters"
+            ) from exc
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""把邻居摘要回显解释为“邻居集合 + 会话状态”的事实草稿。
+
+        **查询语义**
+
+        1. 先校验请求作用域，再用 `BgpPeerResponse` 校验结果形状；
+        2. 回显的 VRF 与 AFI/SAFI 必须与请求一致，否则结果越界；
+        3. 有邻居 = 正向事实；空邻居表只有在
+           `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
+        4. 覆盖不完整时即使执行成功也返回 `INCOMPLETE`——`PARTIAL` 的邻居列表可以
+           作为“这些邻居存在”的见证，但不能作为“只有这些邻居”的结论。
+
+        Args:
+            request: 原始 `READ_BGP_PEER_STATUS` 请求。
+            payload: 适配器上报的规范化结果载荷。
+
+        Returns:
+            取证状态、Coverage 与可选事实草稿。
+
+        Raises:
+            ContractViolation: 请求非法、载荷不符合结果 Schema，或回显作用域与请求
+                不一致时。
+        """
+        scope = self.requested_scope(request)
+        try:
+            body = BgpPeerResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid BGP peer response or request") from exc
+        if body.vrf != scope.vrf or _PEER_AFI_SAFI.get(body.afi_safi) != scope.afi_safi:
+            raise ContractViolation(
+                "response outside the requested peer scope: "
+                f"{body.vrf}/{body.afi_safi} is not {scope.vrf}/{scope.afi_safi}"
+            )
+
+        coverage = Coverage(
+            domain=scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        if not body.peers and not can_prove_absence(coverage, scope.domain):
+            # 空邻居表 + 覆盖不足/开域：只能说明“未完成枚举”，不能形成“没有邻居”。
+            return CapabilityReadResult(
+                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+            )
+
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={
+                    "peer_count": len(body.peers),
+                    "peers": [
+                        {
+                            "peer": str(entry.peer),
+                            "remote_as": entry.remote_as,
+                            "state": entry.state.value,
+                        }
+                        for entry in body.peers
+                    ],
+                    "router_id": None if body.router_id is None else str(body.router_id),
+                    "local_as": body.local_as,
+                },
+                coverage=coverage,
+                config_epoch=body.config_epoch,
+                state_epoch=body.state_epoch,
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        r"""校验读取请求（操作标识、参数与作用域）是否符合本能力 Schema。
+
+        Args:
+            request: 待校验的只读请求。
+
+        Raises:
+            ContractViolation: 请求不符合 `READ_BGP_PEER_STATUS` Schema 时。
         """
         self.requested_scope(request)

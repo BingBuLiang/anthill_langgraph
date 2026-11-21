@@ -294,6 +294,18 @@ def test_compile_peer_summary_uses_fixed_template() -> None:
     )
 
 
+def test_peer_summary_does_not_require_a_table_dimension() -> None:
+    # 邻居枚举不按表划分：缺少 table 不能变成“请求非法”，否则发现路径永远发不出请求。
+    command = compile_read(
+        request(
+            READ_BGP_PEER_STATUS,
+            scope=ReadScope(vrf="default", afi_safi="ipv4"),
+        )
+    )
+
+    assert command.command == "show bgp vrf default ipv4 unicast summary json"
+
+
 def test_compile_route_query_uses_exact_prefix() -> None:
     command = compile_read(request(READ_BGP_ROUTE, args={"prefix": "192.0.2.0/24"}))
 
@@ -320,14 +332,10 @@ def test_compile_route_query_uses_exact_prefix() -> None:
         ),
         (
             READ_BGP_PEER_STATUS,
-            {"scope": ReadScope(vrf="default", afi_safi="ipv4")},
-            ContractViolation,
-        ),
-        (
-            READ_BGP_PEER_STATUS,
             {"scope": ReadScope(afi_safi="ipv4", table="loc_rib")},
             ContractViolation,
         ),
+        (READ_BGP_ROUTE, {"scope": ReadScope(vrf="default", afi_safi="ipv4")}, ContractViolation),
         (READ_BGP_ROUTE, {"args": {}}, ContractViolation),
         (READ_BGP_ROUTE, {"args": {"prefix": "192.0.2.1/24"}}, ContractViolation),
         (READ_BGP_ROUTE, {"args": {"prefix": "192.0.2.0"}}, ContractViolation),

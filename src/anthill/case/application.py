@@ -105,11 +105,19 @@ from anthill.diagnosis.scoping import (
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
+from anthill.network.capabilities import (
+    BgpPeerStatusCapability,
+    BgpRouteCapability,
+    CapabilityRegistry,
+)
 from anthill.network.context import initial_network_context, register_relations
 from anthill.network.derivation import relations_from_reported_context
 from anthill.network.environment import ContainerlabSession, LabEnvironment
-from anthill.network.frr import PARSER_VERSION, SEMANTIC_MODEL_VERSION
+from anthill.network.frr import (
+    PARSER_VERSION,
+    PEER_SEMANTIC_MODEL_VERSION,
+    SEMANTIC_MODEL_VERSION,
+)
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.requirements import EvidenceRequirementResolver
@@ -356,7 +364,12 @@ class VerificationCaseApplication:
 
     @staticmethod
     def _capabilities() -> CapabilityRegistry:
-        r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。"""
+        r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
+
+        两项能力分属不同角色：`READ_BGP_ROUTE` 需要精确前缀，是**检验**工具；
+        `READ_BGP_PEER_STATUS` 枚举邻居，是**发现**工具。注册了后者不等于应当
+        调查 BGP——是否需要邻居清单仍由 Case Context 里的需求决定。
+        """
         return CapabilityRegistry(
             [
                 BgpRouteCapability(
@@ -365,7 +378,14 @@ class VerificationCaseApplication:
                     # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
                     # 运行时仍由 `can_prove_absence` 逐次复核。
                     negative_proof=NegativeProofStatus.CLOSED_WORLD,
-                )
+                ),
+                BgpPeerStatusCapability(
+                    parser_version=PARSER_VERSION,
+                    semantic_model_version=PEER_SEMANTIC_MODEL_VERSION,
+                    # 计数器一致才算 COMPLETE；缺失或不一致时 `can_prove_absence`
+                    # 仍会拒绝把空邻居表解释成“没有邻居”。
+                    negative_proof=NegativeProofStatus.CLOSED_WORLD,
+                ),
             ]
         )
 

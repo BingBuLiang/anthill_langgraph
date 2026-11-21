@@ -274,9 +274,8 @@ def _status(
         return DiscoveryPlanStatus.UNAUTHORIZED_TARGET
     if out_of_scope:
         return DiscoveryPlanStatus.OUT_OF_SCOPE_TARGET
-    if candidates and all(
-        _DEVICE_PARAMETER in candidate.unbound_parameters for candidate in candidates
-    ):
+    if candidates and all(candidate.target_device is None for candidate in candidates):
+        # 设备身份仍是缺口：能力已匹配，但没有确定的对象可以读。
         return DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY
     if candidates:
         return DiscoveryPlanStatus.MISSING_PARAMETERS

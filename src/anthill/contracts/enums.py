@@ -453,6 +453,53 @@ class ObjectType(StrEnum):
     """网络物理或逻辑接口对象。"""
 
 
+class BgpPeerState(StrEnum):
+    """BGP 邻居在**观测**中的会话状态。
+
+    状态所属实体:
+        一次邻居枚举观测中某个邻居的会话状态。
+
+    特别不能混同的事:
+        本枚举是**观测域**，不是断言属性域。L3 的 `BgpSessionState` 只列 RFC 4271
+        有限状态机里的状态，用于 Claim 的属性取值；本枚举多一个 `DELETED`——它是
+        设备在邻居被删除后短暂报告的标记，不是 FSM 状态。把 `DELETED` 塞进 FSM
+        会污染断言取值域；把观测硬映射回 FSM 又会丢掉“这个邻居正在消失”这一事实。
+
+        状态值只说明“设备现在这样报告”，不证明邻居曾经建立过会话，也不证明对端
+        可达：`ESTABLISHED` 是会话层面的观测，不是转发平面的连通性结论。
+
+    Attributes:
+        IDLE: 初始状态，拒绝所有入向连接。
+        CONNECT: 等待 TCP 连接建立。
+        ACTIVE: TCP 连接未能建立，正在重试。
+        OPEN_SENT: TCP 已建立，已发送 OPEN 报文。
+        OPEN_CONFIRM: 已收到对端 OPEN 并发送 KEEPALIVE。
+        ESTABLISHED: 会话已建立，可交换 UPDATE。
+        DELETED: 设备报告该邻居刚被删除（短暂标记，不是 FSM 状态）。
+    """
+
+    IDLE = "Idle"
+    """初始状态，拒绝所有入向连接。"""
+
+    CONNECT = "Connect"
+    """等待 TCP 连接建立。"""
+
+    ACTIVE = "Active"
+    """TCP 连接未能建立，正在重试。"""
+
+    OPEN_SENT = "OpenSent"
+    """TCP 已建立，已发送 OPEN 报文。"""
+
+    OPEN_CONFIRM = "OpenConfirm"
+    """已收到对端 OPEN 并发送 KEEPALIVE。"""
+
+    ESTABLISHED = "Established"
+    """会话已建立，可交换 UPDATE。"""
+
+    DELETED = "Deleted"
+    """设备报告该邻居刚被删除（短暂标记，不是 FSM 状态）。"""
+
+
 class PredicateName(StrEnum):
     """声明 Checker 要检查的语义谓词类型。
 

@@ -281,6 +281,10 @@ class BgpSessionState(StrEnum):
     - `OpenSent`：TCP 连接已建立，已发送 OPEN 报文；
     - `OpenConfirm`：已收到对端 OPEN 报文并发送 KEEPALIVE；
     - `Established`：BGP 会话正式建立，可正常交换 UPDATE 报文。
+
+    **这是断言属性域，不是观测域**：设备还可能报告 `Deleted` 这类非 FSM 的短暂
+    标记，它属于观测（`anthill.contracts.enums.BgpPeerState`），不进本枚举。
+    把观测状态直接当属性取值，会让“邻居正在消失”变成一个合法断言值。
     """
 
     IDLE = "Idle"
