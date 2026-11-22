@@ -45,6 +45,7 @@ from anthill.evidence.coverage import can_prove_absence
 from anthill.network.frr import (
     PARSER_VERSION,
     PEER_SEMANTIC_MODEL_VERSION,
+    PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
 )
 
@@ -1212,12 +1213,200 @@ class BgpPeerStatusCapability(StrictModel):
         return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
 
 
+#: 设备回显里**可以进入断言属性域**的会话状态。
+#:
+#: `Deleted` 不在其中：它是观测域里“邻居正在消失”的短暂标记，不是 FSM 状态。
+#: 断言“状态等于 Deleted”没有意义；把一次删除过程写成状态事实，会让后续
+#: 判定建立在一个本就不属于状态机的取值上。该集合与 L3 的
+#: `anthill.verification.objects.BgpSessionState` 等值（有测试守护）。
+_ASSERTABLE_PEER_STATES: frozenset[str] = frozenset(
+    state.value for state in BgpPeerState if state is not BgpPeerState.DELETED
+)
+
+
+class BgpPeerReadCapability(StrictModel):
+    r"""单邻居会话状态读取能力（`READ_BGP_PEER`）。
+
+    **它回答什么（以及不回答什么）**
+
+    > 这台设备、这个 VRF 里，**这个邻居**当前的 BGP 会话状态是什么？
+
+    它**不**回答：
+
+    - 这个地址族是否已协商、是否正在交换路由——`bgpState=Established` 是会话
+      层的事实，不是 AFI/SAFI 能力的事实；
+    - 邻居是否存在——单对象读取没有闭域枚举，查不到不等于不存在；
+    - 会话是否曾经建立过——状态是当前观测，不是历史。
+
+    因此本能力固定声明 `negative_proof = OPEN_WORLD`，且**不接受配置**：
+    一次单对象读取在结构上不可能证明“Peer 不存在”，把它配成 `CLOSED_WORLD`
+    只会制造一个假的负向证明入口。
+
+    **与邻居枚举的分工**
+
+    `READ_BGP_PEER_STATUS` 是发现工具（有哪些邻居），`READ_BGP_PEER` 是检验工具
+    （这个邻居现在什么状态）。两者的证据域不同（四段 vs 五段），因此一次枚举
+    观测不会被当成单 Peer 证据。
+
+    Attributes:
+        parser_version: 适配器回显解析器版本 $\nu_p$，必须非空。
+        semantic_model_version: 会话事实的语义模型版本 $\nu_m$，必须非空。
+            **不等于**路由能力的 `bgp-route-v1`：同一份回显在不同语义模型下
+            解释出的字段不同，混用会让适用性检查形同虚设。
+    """
+
+    operation: ClassVar[str] = READ_BGP_PEER
+    response_model: ClassVar[type[StrictModel]] = BgpPeerDetailResponse
+    evidence_kind: ClassVar[str] = "bgp-peer-session"
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
+    #: 需要先知道具体 Peer 才能读取，因此不是发现工具。空集合是故意声明，
+    #: 不是“忘了填”：允许它参与发现会让规划层以为可以靠它枚举邻居。
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    required_parameters: ClassVar[tuple[str, ...]] = ("peer",)
+    #: 单对象读取不能证明对象不存在；这是能力语义，不是可调开关。
+    negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+
+    def requested_scope(self, request: ReadRequest) -> BgpPeerSessionScope:
+        r"""从请求提取并校验单 Peer 会话作用域。
+
+        `table` 不参与：会话视图没有 RIB 表维度（与邻居摘要一致）。
+
+        Raises:
+            ContractViolation: 操作不匹配，或缺 VRF / AFI-SAFI / peer，
+                或 peer 不是单个地址。
+        """
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        try:
+            args = BgpPeerArgs.model_validate(request.args)
+            return BgpPeerSessionScope.model_validate(
+                {
+                    "device": request.device,
+                    "vrf": request.scope.vrf,
+                    "afi_safi": request.scope.afi_safi,
+                    "peer": str(args.peer),
+                }
+            )
+        except ValidationError as exc:
+            raise ContractViolation(f"invalid {self.operation} request parameters") from exc
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""把单邻居回显解释为一条会话状态事实。
+
+        **查询语义**
+
+        1. 先校验请求作用域，再用 `BgpPeerDetailResponse` 校验结果形状；
+        2. 回显的 `peer` 必须等于请求的地址，VRF / AFI-SAFI 必须与请求一致；
+        3. 只有**可断言**的状态才形成事实：`Deleted` 返回 `INCOMPLETE` 且
+           不产出证据，不能把它写成某个 FSM 状态；
+        4. `completeness` 原样进入 Coverage（截断打捞为 `PARTIAL`）。
+           对 `EQUALS` 而言部分覆盖仍是有效见证；但 `negative_proof=OPEN_WORLD`
+           保证它永远不会被当成“Peer 不存在”的证明。
+
+        Raises:
+            ContractViolation: 请求非法、载荷形状不符、回显 Peer 或作用域与请求
+                不一致时。
+        """
+        scope = self.requested_scope(request)
+        try:
+            body = BgpPeerDetailResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid BGP peer detail response or request") from exc
+        if str(body.peer) != str(scope.peer):
+            raise ContractViolation(
+                f"response peer {body.peer} does not match the requested peer {scope.peer}"
+            )
+        if body.vrf != scope.vrf or body.scope_afi_safi != scope.afi_safi:
+            raise ContractViolation(
+                "response outside the requested peer scope: "
+                f"{body.vrf}/{body.afi_safi} is not {scope.vrf}/{scope.afi_safi}"
+            )
+
+        coverage = Coverage(
+            domain=scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        if body.bgp_state.value not in _ASSERTABLE_PEER_STATES:
+            # 观测到了状态，但它不属于断言属性域：保留 Coverage 供上层判断缺口，
+            # 不造一条“状态 = Deleted”的事实。
+            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={
+                    "peer": str(body.peer),
+                    "session_state": body.bgp_state.value,
+                    # None 表示设备未报告，不是“值为空”；本轮不参与等值裁决。
+                    "remote_as": body.remote_as,
+                    "local_as": body.local_as,
+                    "last_reset_reason": body.last_reset_reason,
+                },
+                coverage=coverage,
+                config_epoch=body.config_epoch,
+                state_epoch=body.state_epoch,
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        r"""校验请求（操作标识、参数与作用域）是否符合本能力 Schema。"""
+        self.requested_scope(request)
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        r"""会话事实的展示摘要：Peer + 状态 + 可选 AS / 重置原因。
+
+        单条事实没有列表字段，`limit` 不改变输出；`peer` 同时作为匹配标识，
+        让 Case 层不必自己解析 `fact` 就知道这条证据与哪个邻居相关。
+        """
+        fields: dict[str, JsonValue] = {}
+        peer = fact.get("peer")
+        if isinstance(peer, str):
+            fields["peer"] = peer
+        state = fact.get("session_state")
+        if isinstance(state, str):
+            fields["session_state"] = state
+        remote_as = fact.get("remote_as")
+        if type(remote_as) is int:
+            fields["remote_as"] = remote_as
+        local_as = fact.get("local_as")
+        if type(local_as) is int:
+            fields["local_as"] = local_as
+        reason = fact.get("last_reset_reason")
+        if isinstance(reason, str):
+            fields["last_reset_reason"] = reason
+        tokens = (peer,) if isinstance(peer, str) else ()
+        return FactSummary(fields=fields, match_tokens=tokens)
+
+
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
-    两项能力分属不同角色：`READ_BGP_ROUTE` 需要精确前缀，是**检验**工具；
-    `READ_BGP_PEER_STATUS` 枚举邻居，是**发现**工具。注册了后者不等于应当
-    调查 BGP——是否需要邻居清单仍由 Case Context 里的需求决定。
+    三项能力分属两种角色：
+
+    - `READ_BGP_ROUTE`：需要精确前缀，是**检验**工具；
+    - `READ_BGP_PEER_STATUS`：枚举邻居，是**发现**工具；
+    - `READ_BGP_PEER`：读取一个已知邻居的会话状态，是**检验**工具。
+
+    注册了枚举能力不等于应当调查 BGP，也不等于可以用它回答单个邻居的状态：
+    是否需要邻居清单仍由 Case Context 里的需求决定，单 Peer 状态只能由
+    `READ_BGP_PEER` 回答。
     """
     return CapabilityRegistry(
         [
@@ -1234,6 +1423,10 @@ def containerlab_capabilities() -> CapabilityRegistry:
                 # 计数器一致才算 COMPLETE；缺失或不一致时 `can_prove_absence`
                 # 仍会拒绝把空邻居表解释成“没有邻居”。
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            ),
+            BgpPeerReadCapability(
+                parser_version=PARSER_VERSION,
+                semantic_model_version=PEER_SESSION_SEMANTIC_MODEL_VERSION,
             ),
         ]
     )

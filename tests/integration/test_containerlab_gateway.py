@@ -28,7 +28,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.network.containerlab import DockerExecTransport, LabConfigurationError
 from anthill.network.environment import LabEnvironment
-from anthill.network.frr import READ_BGP_PEER_STATUS
+from anthill.network.frr import READ_BGP_PEER, READ_BGP_PEER_STATUS
 
 LAB = "ebgp-evidence-p0"
 ENDPOINT = "ssh://server4"
@@ -91,6 +91,18 @@ def summary_json() -> str:
             },
             "totalPeers": 2,
             "displayedPeers": 2,
+        }
+    )
+
+
+def peer_detail_json(peer: str = "192.0.2.2") -> str:
+    return json.dumps(
+        {
+            "peer": peer,
+            "bgpState": "Established",
+            "remoteAs": 65001,
+            "localAs": 65000,
+            "lastResetReason": None,
         }
     )
 
@@ -261,6 +273,57 @@ async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monke
         "-c",
         "show bgp vrf default ipv4 unicast summary json",
     ]
+
+
+async def test_peer_detail_reads_one_container_frr_session(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(stdout=peer_detail_json()))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+    request = ReadRequest(
+        request_id="peer-1",
+        case_id="case-1",
+        device="ce",
+        operation=READ_BGP_PEER,
+        scope=ReadScope(vrf="default", afi_safi="ipv4"),
+        args={"peer": "192.0.2.2"},
+    )
+
+    observation = await session.adapter().read(request)
+
+    assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
+    assert observation.payload["peer"] == "192.0.2.2"
+    assert observation.payload["bgp_state"] == "Established"
+    assert observation.payload["completeness"] == "COMPLETE"
+    # 精确查询必须只查一个邻居：命令里带着被请求的地址，而不是先枚举再挑。
+    assert fake_docker.calls()[-1][-2:] == ["-c", "show bgp neighbors 192.0.2.2 json"]
+
+
+async def test_peer_detail_for_another_peer_is_not_an_observation(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    fake_docker.configure(scenario(stdout=peer_detail_json("192.0.2.9")))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+    request = ReadRequest(
+        request_id="peer-1",
+        case_id="case-1",
+        device="ce",
+        operation=READ_BGP_PEER,
+        scope=ReadScope(vrf="default", afi_safi="ipv4"),
+        args={"peer": "192.0.2.2"},
+    )
+
+    observation = await session.adapter().read(request)
+
+    # 回显讲的是另一个邻居：记为回显不可识别，绝不把它当成目标 Peer 的状态。
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "DEVICE_OUTPUT_UNRECOGNISED"
 
 
 async def test_missing_container_is_an_execution_failure(

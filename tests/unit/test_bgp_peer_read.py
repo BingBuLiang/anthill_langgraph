@@ -16,17 +16,37 @@ import json
 
 import pytest
 
-from anthill.contracts.enums import CoverageCompleteness
+from anthill.contracts.enums import (
+    BgpPeerState,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
+)
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.network.frr import (
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
+from anthill.network.capabilities import (
     READ_BGP_PEER,
+    READ_BGP_PEER_STATUS,
+    BgpPeerReadCapability,
+    BgpPeerScope,
+    BgpPeerSessionScope,
+    CapabilityRegistry,
+    containerlab_capabilities,
+)
+from anthill.network.frr import (
     compile_read,
     parse_read,
     salvage_truncated_read,
 )
+from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES, BgpPeerFact, peer_attribute_snapshot
+from anthill.verification.objects import BgpSessionState
 
 PEER = "192.0.2.2"
+CASE = "case-peer"
 
 
 def request(
@@ -265,3 +285,197 @@ def test_truncated_text_with_several_peer_records_is_ambiguous() -> None:
 
     # 同一段保留文本里出现多条邻居记录：无法判断状态属于哪一条，放弃。
     assert salvage_truncated_read(command, raw) is None
+
+
+# ------------------------------------------------------------------- capability
+
+
+def capability() -> BgpPeerReadCapability:
+    return BgpPeerReadCapability(
+        parser_version="frr/1", semantic_model_version="bgp-peer-session/1"
+    )
+
+
+def detail_payload(**overrides) -> dict:
+    body = {
+        "vrf": "default",
+        "afi_safi": "ipv4-unicast",
+        "peer": PEER,
+        "bgp_state": "Established",
+        "remote_as": 65001,
+        "local_as": 65000,
+        "last_reset_reason": "Cease/Administrative Shutdown",
+        "completeness": "COMPLETE",
+    }
+    body.update(overrides)
+    return body
+
+
+def test_capability_is_a_verification_read_not_a_discovery_tool() -> None:
+    declared = capability()
+
+    assert declared.operation == READ_BGP_PEER
+    assert declared.required_parameters == ("peer",)
+    # 必须先知道 Peer 才能读：允许它参与发现会让规划层以为可以靠它枚举邻居。
+    assert declared.discovery_intents == frozenset()
+    # 单对象读取不能证明对象不存在，这一条不接受配置。
+    assert declared.negative_proof is NegativeProofStatus.OPEN_WORLD
+    assert declared.response_model.__name__ == "BgpPeerDetailResponse"
+
+
+def test_session_domain_is_not_the_neighbour_listing_domain() -> None:
+    listing = BgpPeerScope(device="CE", vrf="default", afi_safi="ipv4")
+    session = BgpPeerSessionScope(
+        device="CE", vrf="default", afi_safi="ipv4", peer=PEER
+    )
+
+    assert session.domain == '["BGP_PEER","CE","default","ipv4","192.0.2.2"]'
+    # 四段 vs 五段：一次枚举观测永远不会落进单 Peer 的证据域。
+    assert session.domain != listing.domain
+    assert listing.domain == '["BGP_PEER","CE","default","ipv4"]'
+
+
+def test_established_peer_becomes_one_observed_session_fact() -> None:
+    result = capability().interpret_payload(request(), detail_payload())
+
+    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.coverage is not None
+    assert result.coverage.completeness is CoverageCompleteness.COMPLETE
+    assert result.coverage.negative_proof is NegativeProofStatus.OPEN_WORLD
+    draft = result.evidence
+    assert draft is not None
+    assert draft.origin is EvidenceOrigin.OBSERVED_STATE
+    assert draft.fact == {
+        "peer": PEER,
+        "session_state": "Established",
+        "remote_as": 65001,
+        "local_as": 65000,
+        "last_reset_reason": "Cease/Administrative Shutdown",
+    }
+    # 事实必须能被 L3 的事实模型解释，否则 Checker 只能猜键。
+    assert peer_attribute_snapshot(draft.fact) == BgpPeerFact(
+        peer=PEER,
+        session_state=BgpSessionState.ESTABLISHED,
+        remote_as=65001,
+        local_as=65000,
+        last_reset_reason="Cease/Administrative Shutdown",
+    )
+
+
+def test_partial_detail_is_a_witness_but_not_a_complete_observation() -> None:
+    result = capability().interpret_payload(
+        request(), detail_payload(completeness="PARTIAL")
+    )
+
+    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.evidence is not None
+    assert result.evidence.fact["session_state"] == "Established"
+    assert result.coverage is not None
+    # 截断不能变成“Peer 不存在”的证明：闭域声明固定为 OPEN_WORLD。
+    assert not result.coverage.can_prove_absence(result.coverage.domain)
+
+
+def test_deleted_peer_does_not_become_a_state_fact() -> None:
+    result = capability().interpret_payload(request(), detail_payload(bgp_state="Deleted"))
+
+    # Deleted 是观测域的短暂标记，不是 FSM 状态；宁可 INCOMPLETE，也不写成状态。
+    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.evidence is None
+    assert result.coverage is not None
+
+
+def test_response_for_another_peer_is_rejected_by_the_capability() -> None:
+    with pytest.raises(ContractViolation, match="does not match the requested peer"):
+        capability().interpret_payload(request(), detail_payload(peer="192.0.2.9"))
+
+
+@pytest.mark.parametrize("overrides", [{"vrf": "blue"}, {"afi_safi": "ipv6-unicast"}])
+def test_response_outside_the_requested_scope_is_rejected(overrides) -> None:
+    with pytest.raises(ContractViolation, match="outside the requested peer scope"):
+        capability().interpret_payload(request(), detail_payload(**overrides))
+
+
+def test_missing_peer_state_is_a_contract_violation_not_an_idle_peer() -> None:
+    body = detail_payload()
+    body.pop("bgp_state")
+
+    with pytest.raises(ContractViolation, match="invalid BGP peer detail response"):
+        capability().interpret_payload(request(), body)
+
+
+def test_request_without_a_peer_is_rejected_before_execution() -> None:
+    with pytest.raises(ContractViolation):
+        capability().validate_request(request(args={}))
+
+
+# ------------------------------------------------------------------ fact schema
+
+
+def test_every_fsm_state_is_assertable_and_deleted_is_not() -> None:
+    assert {state.value for state in BgpSessionState} == {
+        state.value for state in BgpPeerState if state is not BgpPeerState.DELETED
+    }
+
+
+def test_fact_model_is_closed_and_rejects_deleted() -> None:
+    assert peer_attribute_snapshot({"peer": PEER, "session_state": "Established"}) is not None
+    # 多出的键说明产出方与本模型对不上：不静默忽略。
+    assert peer_attribute_snapshot(
+        {"peer": PEER, "session_state": "Established", "uptime": "1d"}
+    ) is None
+    # Deleted 不属于断言属性域。
+    assert peer_attribute_snapshot({"peer": PEER, "session_state": "Deleted"}) is None
+
+
+def test_only_session_state_is_checkable_by_equals_this_round() -> None:
+    assert PEER_EQUALS_ATTRIBUTES == frozenset({"session_state"})
+    # 能保存不等于能裁决：其余字段仍在事实模型里，但不在白名单。
+    assert {"remote_as", "local_as", "last_reset_reason"} <= set(BgpPeerFact.model_fields)
+
+
+# ------------------------------------------------------- observation → evidence
+
+
+async def test_observation_becomes_evidence_in_the_session_domain() -> None:
+    catalog = CapabilityRegistry([capability()])
+    gateway = FakeReadGateway(
+        {("CE", READ_BGP_PEER): FakeResponse(payload=detail_payload())}
+    )
+    read = request()
+
+    observation = await gateway.read(read)
+    result = ObservationInterpreter(catalog).interpret_result(read, observation)
+
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert result.status is EvidenceReadStatus.ACQUIRED
+    (record,) = result.records
+    assert record.subject_key == BgpPeerSessionScope(
+        device="CE", vrf="default", afi_safi="ipv4", peer=PEER
+    ).domain
+    assert record.fact["session_state"] == "Established"
+    assert record.origin is EvidenceOrigin.OBSERVED_STATE
+    # 能力指纹必须绑定：否则下游无法找回同一个能力解释这份 fact。
+    assert record.capability == READ_BGP_PEER
+    assert record.parser_version == "frr/1"
+    assert record.semantic_model_version == "bgp-peer-session/1"
+
+
+async def test_deleted_state_produces_no_evidence_record() -> None:
+    catalog = CapabilityRegistry([capability()])
+    gateway = FakeReadGateway(
+        {("CE", READ_BGP_PEER): FakeResponse(payload=detail_payload(bgp_state="Deleted"))}
+    )
+    read = request()
+
+    observation = await gateway.read(read)
+    result = ObservationInterpreter(catalog).interpret_result(read, observation)
+
+    assert result.status is EvidenceReadStatus.INCOMPLETE
+    assert result.records == ()
+
+
+def test_installed_capabilities_expose_both_peer_operations() -> None:
+    operations = containerlab_capabilities().operations
+
+    assert READ_BGP_PEER in operations
+    assert READ_BGP_PEER_STATUS in operations
