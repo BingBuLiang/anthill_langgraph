@@ -58,7 +58,7 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 from __future__ import annotations
 
 from asyncio import to_thread
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -100,7 +100,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
@@ -142,9 +142,11 @@ from anthill.network.derivation import (
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     PARSER_VERSION,
+    PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
 )
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.requirements import EvidenceRequirementResolver
 
@@ -168,6 +170,59 @@ _TargetKey = InvestigationTarget
 `sequence` / `peer` …），手写元组就会把不同目标折叠成同一个键，
 后出现的目标被静默丢弃，最终表现为“计划只验证了其中一台/一个实例”。
 """
+
+_SEMANTIC_MODEL_BY_OBJECT: Mapping[ObjectType, str] = {
+    ObjectType.BGP_ROUTE: SEMANTIC_MODEL_VERSION,
+    ObjectType.BGP_PEER: PEER_SESSION_SEMANTIC_MODEL_VERSION,
+    ObjectType.ROUTING_POLICY: FRR_PREFIX_MODEL.model_version,
+}
+r"""对象类型 → 该类型 Claim 必须固定进验证上下文 $\chi$ 的网络语义模型版本 $\mu$。
+
+**为什么不能全 Case 一个常量**
+
+`EvaluationContext` 是**每条 Claim** 的验证上下文（设计文档 4.5 的 $\chi$），
+不是 Case 级全局设置。路由证据是按 `bgp-route-v1` 解释出来的，会话证据是按
+`bgp-peer-session-v1` 解释出来的。把一条会话断言放进路由的 $\chi$ 下，需求层会
+在 `capability.semantic_model_version != evaluation.checker_model_version` 这一行
+判成“没有可用读取路径”，于是一条本来可验证的会话状态断言被报成“不可验证”。
+
+反过来的“修复”更糟：为了让需求层通过而放宽版本比较，等于允许
+`bgp-peer-session-v1` 的观测去满足 `bgp-route-v1` 的证据需求——那不是让验证变通，
+而是把语义版本约束整体取消。所以版本必须**按对象类型**固定，未登记的对象类型
+直接拒绝，不退回任何一个默认版本。
+
+**当前实现的边界（T11 之前）**
+
+这张表是静态的：每个对象类型目前只装了一个语义模型版本，所以“这条 Claim 的
+对象类型”足以决定 $\mu$。一旦同一对象类型出现两个同时可用的版本（例如同一实验里
+两种 FRR 大版本各自声明一个会话语义版本），静态查表就不再够用，$\mu$ 必须来自
+Semantics Profile 的解析结果，而不是这张表。
+"""
+
+
+def _evaluation_for(base: EvaluationContext) -> Callable[[AtomicClaim], EvaluationContext]:
+    r"""按 Claim 的对象类型固定 $\mu$，其余上下文（Epoch、目标时间）保持不变。
+
+    目标版本与语义版本是两件事：Epoch 描述“要看哪个时刻/版本的网络”，$\mu$
+    描述“用哪套语义解释这次观测”。前者对整个 Case 相同，后者随对象类型变化，
+    因此只替换 `checker_model_version`，不重算 Epoch。
+
+    Raises:
+        ContractViolation: 对象类型没有登记语义模型版本。宁可让装配失败，
+            也不拿另一个对象类型的版本顶替——那会让证据适用性判据失去意义。
+    """
+
+    def build(claim: AtomicClaim) -> EvaluationContext:
+        object_type = claim.subject.object_type
+        version = _SEMANTIC_MODEL_BY_OBJECT.get(object_type)
+        if version is None:
+            raise ContractViolation(
+                f"no semantic model version for object type {object_type.value}; "
+                "the evaluation context cannot be pinned"
+            )
+        return base.model_copy(update={"checker_model_version": version})
+
+    return build
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,7 +1047,7 @@ class VerificationCaseApplication:
             budget=budget,
             permissions=permissions,
             runtime=runtime,
-            evaluation_for=lambda _claim: evaluation,
+            evaluation_for=_evaluation_for(evaluation),
             # Goal 完成判据由 Host 维护：所有被标为 DECISIVE 的 Claim 都有终局裁决
             # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
             # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。

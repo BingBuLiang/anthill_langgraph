@@ -274,6 +274,24 @@ def test_two_values_from_different_times_are_unknown_not_inconsistent() -> None:
     assert result.unresolved_reason and "cannot be compared" in result.unresolved_reason
 
 
+def test_different_epoch_states_do_not_imply_inconsistent() -> None:
+    r"""不同 Epoch 的两条状态观测不构成矛盾，也不会挑“看起来更新”的那条。
+
+    与 $\chi$ 的 `state_epoch` 不一致的那条在适用性闸就被排除，剩下的一条单独
+    给出确定结论。`INCONSISTENT` 只属于“同一可比较上下文里的两个取值”，
+    把跨 Epoch 的两条记录硬凑成矛盾，等于把一次配置变更读成网络自相矛盾。
+    """
+    current = peer_evidence("Active", evidence_id="ev-current", state_epoch="S1")
+    later = peer_evidence("Established", evidence_id="ev-later", state_epoch="S2")
+
+    result = check((current, later))
+
+    assert result.predicate_truth is TruthValue.FALSE
+    assert result.negative_evidence_refs == ("ev-current",)
+    assert result.positive_evidence_refs == ()
+    assert result.excluded_evidence_refs == ("ev-later",)
+
+
 def test_two_values_in_one_comparable_context_are_inconsistent() -> None:
     up = peer_evidence("Established", evidence_id="ev-up")
     down = peer_evidence("Active", evidence_id="ev-down")
@@ -313,7 +331,13 @@ def test_requirement_plans_exactly_one_exact_peer_read() -> None:
     assert plan.unimplemented is False
 
 
-def test_neighbour_listing_capability_cannot_answer_a_single_peer_claim() -> None:
+def test_peer_enumeration_cannot_satisfy_exact_peer_requirement() -> None:
+    r"""邻居枚举能力无法为单 Peer 会话需求规划出查询候选。
+
+    注意这里 `unimplemented is False`：需求**是**实现了的，只是当前没有任何
+    能力满足它。把这两种情况合并成 `unimplemented=True`，会把“能力缺失”
+    误报成“规则没写”，从而掩盖真正该补的能力。
+    """
     plan = resolve(listing_only())
 
     assert plan.query_options == []

@@ -20,8 +20,8 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 
 | 谓词 / 对象类型 | 是否有 Checker | 说明 |
 | --- | --- | --- |
-| `EXISTS` / `BGP_ROUTE` | ✅ `core.exists.v1` | 唯一端到端可运行的组合 |
-| `EQUALS` / `BGP_PEER` | ❌ `core.equals.v1` 未实现 | 谓词与参数校验已就绪，Checker 未接入 |
+| `EXISTS` / `BGP_ROUTE` | ✅ `core.exists.v1` | 闭域存在性，负向证明需要完整覆盖 |
+| `EQUALS` / `BGP_PEER` | ✅ `core.equals.v1` | 单对象属性型；负向证明是“观测到另一个取值” |
 | `POLICY_EVALUATES_TO` / `ROUTING_POLICY` | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
 | `IN_SET` / `COMPARE` / `RELATION_EXISTS` / `SET_CONTAINS` | ❌ | **枚举预留，未注册任何类型** |
 
@@ -32,6 +32,11 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 因此：**不得在 Capability 列表、规划提示或文档中把这四个谓词显示为可用**。
 它们只是契约层的占位符，等待真实能力（`RELATION_EXISTS` 依赖配置依赖关系生产者，
 见 T14）落地后再注册。
+
+`EQUALS` 只注册到 `BGP_PEER` 上，而且只有 `PEER_EQUALS_ATTRIBUTES` 里的属性可裁决。
+它的证据需求与 `EXISTS` 完全不同：不需要枚举，也就没有“闭域”这个前提
+（详见 `checkers/core.py` 与 `peer_support.py`）。语义模型版本（μ）按对象类型
+固定进验证上下文，否则会话证据会被判为“不适用于路由的语义版本”。
 
 `POLICY_EVALUATES_TO` 虽然已注册且 Checker 存在，但其 Checker 需要
 `SemanticsProfile` 才能工作；`VerificationHost` 当前以空 profile 表构造

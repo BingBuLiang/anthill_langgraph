@@ -13,14 +13,24 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.verification.args import ExistsArgs, PolicyEvaluatesToArgs, PredicateArgs
-from anthill.verification.checkers.core import EvidenceBundle, check_exists
+from anthill.verification.args import (
+    EqualsArgs,
+    ExistsArgs,
+    PolicyEvaluatesToArgs,
+    PredicateArgs,
+)
+from anthill.verification.checkers.core import EvidenceBundle, check_equals, check_exists
 from anthill.verification.checkers.policy import (
     FRR_PREFIX_MODEL,
     PolicyScope,
     check_policy_evaluates_to,
 )
-from anthill.verification.objects import BgpRouteIdentity, ObjectIdentity, RoutingPolicyIdentity
+from anthill.verification.objects import (
+    BgpPeerIdentity,
+    BgpRouteIdentity,
+    ObjectIdentity,
+    RoutingPolicyIdentity,
+)
 from anthill.verification.requirements import EvidenceRequirementPlan, EvidenceRequirementResolver
 from anthill.verification.semantics import SemanticsProfile
 from anthill.verification.truth import assertion_truth
@@ -93,6 +103,36 @@ def _exists(
     )
 
 
+def _equals(
+    subject: ObjectIdentity,
+    args: PredicateArgs,
+    evidence: EvidenceBundle,
+    evaluation: EvaluationContext,
+    parsers: frozenset[str],
+    _profile: SemanticsProfile | None,
+) -> CheckerOutcome:
+    r"""`core.equals.v1` 适配器：只转述判定，不叠加断言极性。
+
+    `check_equals` 返回的 `EqualsCheckResult` **没有** `assertion_truth`，
+    这里也不补一个：极性只由 `verify()` 用
+    `assertion_truth(predicate_truth, claim.polarity)` 叠加一次。
+    适配器若自己翻一次，否定断言会被翻两次，直接回到“负向断言总是成立”。
+
+    `profile` 不参与：属性等值的语义由属性契约（`PEER_EQUALS_ATTRIBUTES`）
+    与能力声明决定，不需要策略语义 Profile。传进来的 `None` 不是缺失。
+    """
+    if not isinstance(subject, BgpPeerIdentity) or not isinstance(args, EqualsArgs):
+        raise ContractViolation("EQUALS checker received an incompatible subject or args")
+    result = check_equals(subject, args, evidence, evaluation, parser_versions=parsers)
+    return CheckerOutcome(
+        result.predicate_truth,
+        result.positive_evidence_refs,
+        result.negative_evidence_refs,
+        result.excluded_evidence_refs,
+        result.unresolved_reason,
+    )
+
+
 def _policy(
     subject: ObjectIdentity,
     args: PredicateArgs,
@@ -152,7 +192,11 @@ class VerificationRuntime:
         self._store = store
         self.parser_versions = parser_versions
         self._checkers: dict[str, Checker] = (
-            {"core.exists.v1": _exists, FRR_PREFIX_MODEL.evaluator_id: _policy}
+            {
+                "core.exists.v1": _exists,
+                "core.equals.v1": _equals,
+                FRR_PREFIX_MODEL.evaluator_id: _policy,
+            }
             if checkers is None
             else dict(checkers)
         )
