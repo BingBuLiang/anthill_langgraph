@@ -47,7 +47,12 @@ from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import EvidenceOrigin, NegativeProofStatus, PredicateName
+from anthill.contracts.enums import (
+    AssertionPolarity,
+    EvidenceOrigin,
+    NegativeProofStatus,
+    PredicateName,
+)
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadRequest, ReadScope
@@ -221,6 +226,8 @@ class EvidenceRequirementPlan(StrictModel):
        若 Atomic Claim 的 `polarity = NEGATIVE`，则正向见证反而反驳完整
        断言，闭域缺失才支持它。调用方必须结合原 Claim 的极性解释计划，
        不能把 `positive_proof_needs` 直接当成“支持该断言”的材料。
+       `assertion_support_needs(polarity)` / `assertion_refute_needs(polarity)`
+       是这条解释的唯一入口：它们只读派生，不新增字段，也不改变取证顺序。
 
     2. **`satisfied_needs` 只表示单个条件被满足**：它不表示这些证据彼此
        兼容，也不表示正反依据已经聚合。不同 Epoch、不同对象或同一回显
@@ -252,8 +259,11 @@ class EvidenceRequirementPlan(StrictModel):
       `AtomicClaim` 与 `EvaluationContext`，以便正确解释极性、时间与版本。
     """
 
-    # TODO(plan-contract): 当前计划不携带 AtomicClaim 身份或 assertion polarity，
-    # 也不在模型层校验 need_id 唯一性、depends_on 引用和 query_options 引用。
+    # TODO(plan-contract): 计划不携带 AtomicClaim 身份或 assertion polarity，也不在
+    # 模型层校验 need_id 唯一性、depends_on 引用和 query_options 引用。
+    # 不携带极性**不是遗漏**：谓词级需求与极性无关，断言级的支持 / 反驳由
+    # `assertion_support_needs(polarity)` / `assertion_refute_needs(polarity)` 派生，
+    # 调用方从 `RequirementResolution.claim.polarity` 取极性即可。
     # `missing_needs` 只表示“当前值得处理的缺口”，不是未满足需求的全集。
     # 计划目前只在单次 resolve 调用内消费；若未来需要持久化或跨组件传递，
     # 应先补齐这些字段与一致性校验，避免把“基础谓词 TRUE/FALSE”误读为
@@ -265,6 +275,56 @@ class EvidenceRequirementPlan(StrictModel):
     query_options: list[EvidenceQueryOption] = Field(default_factory=list)
     unresolved_reason: str | None = None
     unimplemented: bool = False
+
+    def assertion_support_needs(
+        self, polarity: AssertionPolarity
+    ) -> tuple[EvidenceNeed, ...]:
+        r"""支持这条**断言**成立的证据需求。
+
+        \[
+        \operatorname{Support}(p)=
+        \begin{cases}
+        \mathcal N^{+}, & \operatorname{pol}(p)=\mathrm{POSITIVE},\\
+        \mathcal N^{-}, & \operatorname{pol}(p)=\mathrm{NEGATIVE}.
+        \end{cases}
+        \]
+
+        负极性断言 `NOT EXISTS(route)` 由“路由不存在”的闭域证明支持，而不是由
+        一条正向见证支持。极性本身不在计划里：它属于 Claim，调用方应传
+        `RequirementResolution.claim.polarity`，避免出现第二份可修改的真相。
+
+        Args:
+            polarity: 原始 Claim 的断言极性。
+
+        Returns:
+            只读元组；元素仍是谓词级需求本身，不复制、不改写。
+        """
+        if polarity is AssertionPolarity.NEGATIVE:
+            return tuple(self.negative_proof_needs)
+        return tuple(self.positive_proof_needs)
+
+    def assertion_refute_needs(
+        self, polarity: AssertionPolarity
+    ) -> tuple[EvidenceNeed, ...]:
+        r"""反驳这条**断言**（即使其不成立）的证据需求；与支持方向互补。
+
+        \[
+        \operatorname{Refute}(p)=\operatorname{Support}(p^{\neg}).
+        \]
+
+        两个方向都可能结束一次验证：拿到正向见证即可判定负极性断言为假，拿到
+        闭域负向证明即可判定它为真。因此**极性不改变取证顺序**，只改变标签：
+        谁先取得充分证据，由现有上下文、能力可用性与成本决定。
+
+        Args:
+            polarity: 原始 Claim 的断言极性。
+
+        Returns:
+            只读元组；元素仍是谓词级需求本身，不复制、不改写。
+        """
+        if polarity is AssertionPolarity.NEGATIVE:
+            return tuple(self.positive_proof_needs)
+        return tuple(self.negative_proof_needs)
 
     @property
     def unmet_needs(self) -> tuple[EvidenceNeed, ...]:

@@ -404,3 +404,100 @@ def test_rule_query_options_wait_for_their_declared_dependencies() -> None:
     assert [need.need_id for need in after_binding.unmet_needs] == ["referenced-object"]
     assert after_binding.missing_needs == list(after_binding.unmet_needs)
     assert [option.need_ids for option in after_binding.query_options] == [["referenced-object"]]
+
+
+# ------------------------------------- 断言方向：谓词级需求 + Claim 极性
+
+
+def _direction_plan() -> EvidenceRequirementPlan:
+    r"""一份最小计划：两个方向各一条需求，外加一个查询候选。"""
+    return EvidenceRequirementPlan(
+        positive_proof_needs=[
+            EvidenceNeed(
+                need_id=WITNESS,
+                role=RequirementRole.MANDATORY,
+                evidence_kind="BGP_ROUTE_WITNESS",
+                reason="observe the exact route",
+            )
+        ],
+        negative_proof_needs=[
+            EvidenceNeed(
+                need_id=ABSENCE,
+                role=RequirementRole.MANDATORY,
+                evidence_kind="BGP_ROUTE_ABSENCE",
+                reason="prove no matching route in a closed-world domain",
+            )
+        ],
+        query_options=[
+            EvidenceQueryOption(
+                operation=READ_BGP_ROUTE,
+                device=IDENTITY.device,
+                scope=ReadScope(vrf=IDENTITY.vrf, afi_safi=IDENTITY.afi_safi, table=IDENTITY.table),
+                need_ids=[WITNESS, ABSENCE],
+            )
+        ],
+    )
+
+
+def test_positive_claim_support_maps_to_positive_proof() -> None:
+    plan = _direction_plan()
+
+    support = plan.assertion_support_needs(AssertionPolarity.POSITIVE)
+
+    assert [need.need_id for need in support] == [WITNESS]
+
+
+def test_negative_claim_support_maps_to_negative_proof() -> None:
+    r"""`NOT EXISTS(route)` 由闭域缺失支持，而不是由一条正向见证支持。"""
+    plan = _direction_plan()
+
+    support = plan.assertion_support_needs(AssertionPolarity.NEGATIVE)
+
+    assert [need.need_id for need in support] == [ABSENCE]
+
+
+def test_negative_claim_refutation_maps_to_positive_proof() -> None:
+    r"""反驳负极性断言恰好是正向见证：这是同一条规则的互补方向。"""
+    plan = _direction_plan()
+
+    refute = plan.assertion_refute_needs(AssertionPolarity.NEGATIVE)
+
+    assert [need.need_id for need in refute] == [WITNESS]
+
+
+def test_polarity_does_not_change_predicate_proof_needs() -> None:
+    r"""派生视图不重写计划：两个谓词级集合与查询候选都不因极性变化。"""
+    plan = _direction_plan()
+
+    plan.assertion_support_needs(AssertionPolarity.NEGATIVE)
+    plan.assertion_refute_needs(AssertionPolarity.POSITIVE)
+
+    assert [need.need_id for need in plan.positive_proof_needs] == [WITNESS]
+    assert [need.need_id for need in plan.negative_proof_needs] == [ABSENCE]
+    assert [option.operation for option in plan.query_options] == [READ_BGP_ROUTE]
+
+
+def test_polarity_does_not_force_query_order() -> None:
+    r"""两个方向并列：不存在“先查支持方向”的隐式优先级。"""
+    plan = _direction_plan()
+
+    support = plan.assertion_support_needs(AssertionPolarity.POSITIVE)
+    refute = plan.assertion_refute_needs(AssertionPolarity.POSITIVE)
+
+    assert {need.need_id for need in (*support, *refute)} == {WITNESS, ABSENCE}
+    # 查询候选仍按解析顺序给出，与极性无关。
+    assert plan.query_options[0].need_ids == [WITNESS, ABSENCE]
+
+
+def test_assertion_direction_is_derived_not_stored() -> None:
+    r"""方向是派生结果，不是第二份可写真相。"""
+    fields = EvidenceRequirementPlan.model_fields
+    assert "assertion_support_needs" not in fields
+    assert "assertion_refute_needs" not in fields
+
+    plan = _direction_plan()
+    first = plan.assertion_support_needs(AssertionPolarity.POSITIVE)
+    second = plan.assertion_support_needs(AssertionPolarity.POSITIVE)
+    # 每次派生都直接读取同一批需求对象，不复制内容。
+    assert first == second
+    assert first[0] is plan.positive_proof_needs[0]
