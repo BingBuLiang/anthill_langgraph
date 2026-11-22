@@ -4,6 +4,31 @@
 Docker Engine 发现节点，在目标容器内执行固定模板的 FRR 查询，再把结果接回现有
 `GatekeepingReadGateway` / `ObservationRecord` / 能力解释链路。
 
+## 从注册表创建诊断智能体
+
+安装可选依赖 `uv sync --extra agents`。使用仓库根目录的 `.env` 时，设置
+`OPENAI_API_KEY` 和 `OPENAI_BASE_URL`，再运行下面的代码。三种角色默认使用
+`deepseek-flash`。切换模型时可传入 `registry.blueprint(role_id, model="模型 ID")`。
+
+```python
+from dotenv import load_dotenv
+
+from anthill.diagnosis.agents.registry import AgentRoleRegistry
+from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
+
+load_dotenv(".env")
+registry = AgentRoleRegistry.from_package()
+factory = OpenAIAgentsFactory()
+scoping = factory.build(registry.blueprint("diagnosis.scoping"))
+general = factory.build(registry.blueprint("diagnosis.general"))
+verifier = factory.build(registry.blueprint("diagnosis.verifier"))
+```
+
+注册表读取 `src/anthill/diagnosis/agents/definitions/` 顶层的 TOML，每份配置通过
+`prompt_file` 引用同目录的 Markdown 全文。子目录发布后可通过
+`AgentRoleRegistry.from_package(subdirectory="proposed_repair")` 单独加载。
+这段代码只构造 SDK 实例。角色预算保存在蓝图中，供执行层设置运行限制。
+
 ## 接入已部署的 Containerlab 实验
 
 诊断侧**不部署、不重建、不销毁**拓扑。顺序必须是：先在目标 Engine 上部署实验，
