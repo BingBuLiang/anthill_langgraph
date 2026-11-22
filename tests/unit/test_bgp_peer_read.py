@@ -6,7 +6,8 @@ r"""Step 1-a：单邻居精确读取（`READ_BGP_PEER`）。
 2. **VRF 写法分两种**：默认 VRF 用文档化简写，非默认 VRF 用显式选择器；
 3. **命令串不接受自由文本**：VRF 名必须是合法标识符，邻居必须是单个规范 IP；
 4. **回显身份必须对齐**：查询 A 却返回 B 的状态时，不形成任何观测事实；
-5. **截断仍可保留有效见证**：但必须以“目标 Peer 的唯一身份字段”为前提，
+   实测 FRR 以邻居地址作为唯一顶层键，两个键或空对象都拒绝；
+5. **截断仍可保留有效见证**：但必须以“目标 Peer 的唯一顶层键/身份字段”为前提，
    而不是在文本里看见 `Established` 就算数。
 """
 
@@ -62,18 +63,24 @@ def request(
     )
 
 
-def detail(**overrides) -> bytes:
+def detail(*, peer: str = PEER, **overrides) -> bytes:
+    r"""按**实测** FRR 形状构造单邻居详情：顶层键就是 Peer 地址。
+
+    2026-11-22 在 ebgp-evidence-p0 上核对过：没有顶层 ``peer`` 字段，
+    重置原因叫 ``lastResetDueTo``，还带大量与本轮事实无关的计时器/统计字段。
+    """
     body = {
-        "peer": PEER,
-        "vrfName": "default",
-        "vrfId": 0,
-        "bgpState": "Established",
         "remoteAs": 65001,
         "localAs": 65000,
-        "lastResetReason": "Cease/Administrative Shutdown",
+        "bgpState": "Established",
+        "lastResetDueTo": "Cease/Administrative Shutdown",
+        "vrfName": "default",
+        "vrfId": 0,
+        "bgpTimerLastRead": 17857000,
+        "messageStats": {"opensSent": 0},
     }
     body.update(overrides)
-    return json.dumps(body).encode()
+    return json.dumps({peer: body}).encode()
 
 
 # ------------------------------------------------------------------- compilation
@@ -178,7 +185,7 @@ def test_detail_payload_is_normalised_for_the_capability_contract() -> None:
 def test_optional_fields_may_be_absent_but_are_never_invented() -> None:
     command = compile_read(request())
 
-    payload = parse_read(command, json.dumps({"peer": PEER, "bgpState": "Active"}).encode())
+    payload = parse_read(command, json.dumps({PEER: {"bgpState": "Active"}}).encode())
 
     assert payload["remote_as"] is None
     assert payload["local_as"] is None
@@ -189,9 +196,37 @@ def test_optional_fields_may_be_absent_but_are_never_invented() -> None:
 def test_empty_reset_reason_is_not_a_reason() -> None:
     command = compile_read(request())
 
-    payload = parse_read(command, detail(lastResetReason=""))
+    payload = parse_read(command, detail(lastResetDueTo=""))
 
     assert payload["last_reset_reason"] is None
+
+
+def test_deployed_frr_detail_shape_is_accepted() -> None:
+    r"""真实镜像回显（截取关键字段）：顶层键是地址，其余字段必须被忽略。"""
+    raw = json.dumps(
+        {
+            "192.0.2.6": {
+                "remoteAs": 65020,
+                "localAs": 65010,
+                "bgpState": "Active",
+                "lastResetDueTo": "Waiting for NHT",
+                "lastResetCode": 27,
+                "gracefulRestartInfo": {"endOfRibSend": {}},
+                "addressFamilyInfo": {"ipv4Unicast": {"acceptedPrefixCounter": 0}},
+                "messageStats": {"opensSent": 0},
+            }
+        }
+    ).encode()
+    command = compile_read(request(args={"peer": "192.0.2.6"}))
+
+    payload = parse_read(command, raw)
+
+    assert payload["peer"] == "192.0.2.6"
+    assert payload["bgp_state"] == "Active"
+    assert payload["remote_as"] == 65020
+    assert payload["local_as"] == 65010
+    assert payload["last_reset_reason"] == "Waiting for NHT"
+    assert payload["completeness"] == str(CoverageCompleteness.COMPLETE)
 
 
 def test_response_for_another_peer_is_rejected() -> None:
@@ -201,12 +236,19 @@ def test_response_for_another_peer_is_rejected() -> None:
         parse_read(command, detail(peer="192.0.2.9"))
 
 
-def test_missing_peer_echo_is_rejected() -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {PEER: {"bgpState": "Established"}, "192.0.2.9": {"bgpState": "Active"}},
+        {PEER: "Active"},
+    ],
+)
+def test_detail_without_one_unambiguous_peer_is_rejected(body) -> None:
     command = compile_read(request())
-    body = json.loads(detail())
-    body.pop("peer")
 
-    with pytest.raises(ValueError, match="does not echo the peer identity"):
+    # 空对象、两个邻居键、记录体不是对象：三种都不能确定“就是被请求的那一个”。
+    with pytest.raises(ValueError, match="BGP peer detail"):
         parse_read(command, json.dumps(body).encode())
 
 
@@ -218,23 +260,24 @@ def test_missing_peer_echo_is_rejected() -> None:
         {"remoteAs": "65001"},
         {"remoteAs": 0},
         {"localAs": 2**32},
-        {"lastResetReason": 42},
+        {"lastResetDueTo": 42},
         {"vrfName": "blue"},
         {"vrfId": "0"},
+        {"lastResetDueTo": "one", "lastResetReason": "another"},
     ],
 )
 def test_unrecognisable_detail_fields_fail_closed(overrides) -> None:
     command = compile_read(request())
-    body = json.loads(detail())
+    body = json.loads(detail())[PEER]
     body.update(overrides)
 
     with pytest.raises(ValueError):
-        parse_read(command, json.dumps(body).encode())
+        parse_read(command, json.dumps({PEER: body}).encode())
 
 
 def test_vrf_echo_is_optional_but_must_match_when_present() -> None:
     command = compile_read(request(vrf="blue"))
-    body = {"peer": PEER, "bgpState": "Established"}
+    body = {PEER: {"bgpState": "Established"}}
 
     # 单邻居详情不一定回显 VRF；作用域由已校验的 argv 保证，而不是伪造“已确认”。
     assert parse_read(command, json.dumps(body).encode())["vrf"] == "blue"
@@ -245,9 +288,10 @@ def test_vrf_echo_is_optional_but_must_match_when_present() -> None:
 
 def test_truncated_detail_preserves_a_valid_state_witness() -> None:
     command = compile_read(request())
+    # 实测形状：顶层键就是 Peer 地址，后面跟着未闭合的数字字段。
     raw = (
-        b'{"peer":"192.0.2.2","bgpState":"Established","remoteAs":6500'
-        b'1,"lastResetReason":"Cease/Admin'
+        b'{\n  "192.0.2.2":{\n    "bgpState":"Established",\n'
+        b'    "remoteAs":6500'
     )
 
     payload = salvage_truncated_read(command, raw)
@@ -261,30 +305,53 @@ def test_truncated_detail_preserves_a_valid_state_witness() -> None:
     assert payload["last_reset_reason"] is None
 
 
+def test_truncated_closed_reset_reason_is_salvaged() -> None:
+    command = compile_read(request())
+    raw = (
+        b'{\n  "192.0.2.2":{\n    "bgpState":"Active",\n'
+        b'    "lastResetDueTo":"Waiting for NHT",\n    "remoteAs":6500'
+    )
+
+    payload = salvage_truncated_read(command, raw)
+
+    assert payload is not None
+    assert payload["last_reset_reason"] == "Waiting for NHT"
+
+
+def test_truncated_keyed_text_without_the_target_peer_is_not_a_witness() -> None:
+    command = compile_read(request())
+    raw = b'{\n  "192.0.2.9":{\n    "bgpState":"Established",\n'
+
+    # 顶层键是别的 Peer：状态再完整也不能当目标 Peer 的见证。
+    assert salvage_truncated_read(command, raw) is None
+
+
 def test_truncated_text_without_the_target_peer_is_not_a_witness() -> None:
     command = compile_read(request())
     raw = b'{"peer":"192.0.2.9","bgpState":"Established","remoteAs":65001'
 
-    # 别的 Peer 已建立，不能当成目标 Peer 的见证。
+    # 兼容形态（显式 peer 字段）下别的 Peer 已建立，同样不能当成目标 Peer 的见证。
     assert salvage_truncated_read(command, raw) is None
 
 
 def test_truncated_state_without_closing_quote_is_not_a_witness() -> None:
     command = compile_read(request())
-    raw = b'{"peer":"192.0.2.2","bgpState":"Establ'
+    raw = b'{\n  "192.0.2.2":{\n    "bgpState":"Establ'
 
     assert salvage_truncated_read(command, raw) is None
 
 
 def test_truncated_text_with_several_peer_records_is_ambiguous() -> None:
     command = compile_read(request())
-    raw = (
-        b'{"peers":[{"peer":"192.0.2.2","bgpState":"Established"},'
-        b'{"peer":"192.0.2.6","bgpState":"Active"}]'
-    )
 
     # 同一段保留文本里出现多条邻居记录：无法判断状态属于哪一条，放弃。
-    assert salvage_truncated_read(command, raw) is None
+    for raw in (
+        b'{"peers":[{"peer":"192.0.2.2","bgpState":"Established"},'
+        b'{"peer":"192.0.2.6","bgpState":"Active"}]',
+        b'{\n "192.0.2.2":{"bgpState":"Established"},\n'
+        b' "192.0.2.6":{"bgpState":"Active"',
+    ):
+        assert salvage_truncated_read(command, raw) is None
 
 
 # ------------------------------------------------------------------- capability

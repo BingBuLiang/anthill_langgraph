@@ -96,13 +96,15 @@ def summary_json() -> str:
 
 
 def peer_detail_json(peer: str = "192.0.2.2") -> str:
+    r"""按实测 FRR 形状：顶层键是邻居地址，重置原因字段为 ``lastResetDueTo``。"""
     return json.dumps(
         {
-            "peer": peer,
-            "bgpState": "Established",
-            "remoteAs": 65001,
-            "localAs": 65000,
-            "lastResetReason": None,
+            peer: {
+                "bgpState": "Established",
+                "remoteAs": 65001,
+                "localAs": 65000,
+                "lastResetDueTo": None,
+            }
         }
     )
 

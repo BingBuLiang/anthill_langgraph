@@ -61,10 +61,15 @@ def inspect_row(node: str = "ce") -> str:
 
 
 def peer_detail(*, state: str | None = "Established", peer: str = PEER) -> str:
-    payload: dict[str, object] = {"peer": peer, "remoteAs": 65001, "localAs": 65000}
+    r"""按实测 FRR 形状构造回显：顶层键是邻居地址，没有 ``peer`` 字段。"""
+    body: dict[str, object] = {
+        "remoteAs": 65001,
+        "localAs": 65000,
+        "lastResetDueTo": "Waiting for NHT",
+    }
     if state is not None:
-        payload["bgpState"] = state
-    return json.dumps(payload)
+        body["bgpState"] = state
+    return json.dumps({peer: body})
 
 
 def neighbour_listing() -> str:

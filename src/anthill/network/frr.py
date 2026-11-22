@@ -43,12 +43,26 @@ FRRouting 文档给出的是 ``show bgp neighbors <peer> json``，带 VRF 时使
 因此作用域里的 ``afi_safi`` 只是 Claim 上下文，不构成“该地址族已使能/正在交换路由”
 的证据。这一点写在能力与 Checker 的文档里，不靠命令名暗示。
 
-**运行前必须在目标镜像上验证**
+**运行前必须在目标镜像上验证（已实测）**
 
 命令语法有文档依据，但**不等于**目标 FRR 版本一定接受、也不等于 JSON 字段名与形状
 符合本模块的假设。上线前须在真实 Containerlab 镜像上跑
 ``python -m anthill.network.lab_smoke --peer <ip>`` 逐项核对；解析器遇到任何不符
 一律失败（``DEVICE_OUTPUT_UNRECOGNISED``），不猜字段、不补默认值。
+
+2026-11-22 在已部署的 ``ebgp-evidence-p0`` / ``frrouting/frr`` 上实测：
+
+- ``show bgp neighbors 192.0.2.6 json`` **被接受**，但回显是**以邻居地址为顶层键**
+  的对象 ``{"192.0.2.6": {"bgpState": "Active", ..., "lastResetDueTo": "Waiting for NHT"}}``，
+  既没有顶层 ``peer`` 字段，也没有 ``lastResetReason``。最初按“``peer`` 字段回显”写的
+  解析器因此如实报了 ``DEVICE_OUTPUT_UNRECOGNISED``，现已按实测形状修正。
+- ``show bgp vrf default neighbors 192.0.2.6 json`` 在该镜像上也被接受、形状相同；
+  但默认 VRF 仍用文档化简写，不依赖所有版本都接受 ``vrf default``。
+- ``show bgp vrf blue neighbors 192.0.2.6 json``（不存在的 VRF）返回 ``{}``，
+  解析器以“无 Peer 身份”失败关闭，**不会静默回落到 default VRF 的数据**。
+  作用域由 argv 保证这件事，因此在真实设备上得到了验证。
+
+这正是本节要求先跑一次冒烟的原因：**文档里的命令语法不等于回显结构**。
 """
 
 from __future__ import annotations
@@ -378,54 +392,65 @@ def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
 def _parse_peer_detail(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
     r"""解析 ``show bgp [vrf <vrf>] neighbors <peer> json``。
 
-    **只接受一种已文档化的字段形状**
+    **回显形状以目标镜像实测为准**
 
-    ``peer`` / ``bgpState`` / ``remoteAs`` / ``localAs`` / ``lastResetReason``。
-    不做大小写别名、不按前缀猜字段：不同 FRR 版本若改字段名，应当提升
-    ``PARSER_VERSION`` 并显式扩展本函数，而不是让旧证据在新语义下继续被复用。
+    已部署的 Containerlab FRR 返回的是**以邻居地址为顶层键**的对象：
+
+    ```json
+    {"192.0.2.6": {"bgpState": "Active", "remoteAs": 65020,
+                   "localAs": 65010, "lastResetDueTo": "Waiting for NHT", ...}}
+    ```
+
+    它没有 ``peer`` 字段，身份来自**唯一的顶层键**；重置原因字段叫
+    ``lastResetDueTo``，不是 ``lastResetReason``。顶层对象里其余几十个计时器、
+    统计与地址族字段一律忽略——它们不是本轮的事实契约，忽略不等于否认。
+
+    另接受一种**显式回显身份**的兼容形态（``peer`` 字段 + 同层其它字段），供其它
+    FRR 版本使用；两种形态都要求身份逐字等于被请求的地址。这不是按前缀猜字段：
+    别名表是封闭的，改字段名必须显式改代码并评估版本影响。
 
     **三条不可放宽的复核**
 
-    1. **Peer 身份对齐**：回显里的 ``peer`` 必须存在且等于请求的地址。
+    1. **Peer 身份对齐**：顶层键 / ``peer`` 字段必须存在且等于请求的地址。
        查询指定 Peer 却返回另一个 Peer 的状态，不能形成任何有效证据——
-       这正是“精确查询”相对于“枚举后挑一条”的全部价值。
+       这正是“精确查询”相对于“枚举后挑一条”的全部价值。顶层出现两个邻居键
+       同样拒绝：那已经不是单 Peer 查询的回显了。
     2. **会话状态封闭**：``bgpState`` 必须存在且属于 `BgpPeerState`；
        缺失或未知取值一律失败，不能补成 ``Idle``。
     3. **VRF 仅在回显给出时复核**：单邻居详情不一定回显 ``vrfName``。
        给出时必须与编译命令使用的 VRF 一致；未给出时不伪造“已确认”，
        作用域由**已校验的 argv** 保证，而不是由回显文字保证。
 
+    **为什么本次不提升 `PARSER_VERSION`**
+
+    本次是**新增**对实测形状的识别，并为重置原因补一个显式别名；所有旧形状
+    （``peer`` 回显 + ``lastResetReason``）的解释完全没变，归一化载荷的字段与
+    语义也没变。旧证据不会被重新解释成别的意思。若将来**删除**某个形状，或
+    让同一字段指向不同含义，就必须提升版本号，让旧证据因版本不符而停用。
+
     计数器与覆盖：单条详情就是本次请求的完整目标，解析成功即 ``COMPLETE``；
     截断回显由 `salvage_truncated_read` 产出 ``PARTIAL``，不经过本函数。
     """
     if command.peer is None:
         raise ValueError("BGP peer command has no compiled peer")
-    peer = payload.get("peer")
-    if not isinstance(peer, str):
-        raise ValueError("BGP peer detail does not echo the peer identity")
-    if peer != str(command.peer):
-        raise ValueError(
-            f"BGP peer detail reports {peer}, which is not the requested peer {command.peer}"
-        )
+    peer, body = _peer_detail_body(command, payload)
 
-    vrf = payload.get("vrfName")
+    vrf = body.get("vrfName")
     if vrf is not None:
         if not isinstance(vrf, str) or vrf != command.vrf:
             raise ValueError("BGP peer detail echoes a different VRF")
-    vrf_id = payload.get("vrfId")
+    vrf_id = body.get("vrfId")
     if vrf_id is not None and type(vrf_id) is not int:
         raise ValueError("BGP peer detail vrfId is not an integer")
 
-    state = payload.get("bgpState")
+    state = body.get("bgpState")
     if not isinstance(state, str) or state not in _PEER_STATES:
         # 状态是封闭枚举；缺失或自由文本都说明这次回显不能形成状态事实。
         raise ValueError("BGP peer detail does not report a recognised bgpState")
 
-    remote_as = _optional_as(payload, "remoteAs")
-    local_as = _optional_as(payload, "localAs")
-    reason = payload.get("lastResetReason")
-    if reason is not None and not isinstance(reason, str):
-        raise ValueError("BGP peer detail lastResetReason is not a string")
+    remote_as = _optional_as(body, "remoteAs")
+    local_as = _optional_as(body, "localAs")
+    reason = _peer_reset_reason(body)
 
     return {
         "vrf": command.vrf,
@@ -435,9 +460,56 @@ def _parse_peer_detail(command: FrrCommand, payload: dict[str, Any]) -> dict[str
         "remote_as": remote_as,
         "local_as": local_as,
         # 空字符串不是“原因”，等价于设备没报告。
-        "last_reset_reason": reason or None,
+        "last_reset_reason": reason,
         "completeness": str(CoverageCompleteness.COMPLETE),
     }
+
+
+#: 重置原因在不同 FRR 版本里的两个显式字段名。实测镜像用 ``lastResetDueTo``。
+#: 这是一张封闭别名表，不是前缀匹配；两个字段同时出现且不一致时拒绝解析。
+_PEER_RESET_KEYS: Final = ("lastResetDueTo", "lastResetReason")
+
+
+def _peer_detail_body(command: FrrCommand, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    r"""把单邻居回显拆成 ``(peer, body)``，并在这一步完成身份对齐。
+
+    优先按实测的键控形状解包；只有顶层显式带 ``peer`` 字段时才走兼容形态。
+    任何“身份不唯一 / 身份不是字符串 / 身份不等于请求 / 记录体不是对象”的情况
+    都失败，绝不从状态字段里反推身份。
+    """
+    requested = str(command.peer)
+    if "peer" in payload:
+        peer, body = payload["peer"], payload
+    else:
+        if len(payload) != 1:
+            raise ValueError("BGP peer detail does not echo the peer identity")
+        peer, body = next(iter(payload.items()))
+        if not isinstance(body, dict):
+            raise ValueError("BGP peer detail neighbour record is not an object")
+    if not isinstance(peer, str) or peer == "":
+        raise ValueError("BGP peer detail does not echo the peer identity")
+    if peer != requested:
+        raise ValueError(
+            f"BGP peer detail reports {peer}, which is not the requested peer {command.peer}"
+        )
+    return peer, body
+
+
+def _peer_reset_reason(body: dict[str, Any]) -> str | None:
+    r"""读取重置原因：显式别名、封闭校验；空串与 ``None`` 都表示“没报告”。"""
+    found: list[str | None] = []
+    for key in _PEER_RESET_KEYS:
+        if key not in body:
+            continue
+        value = body[key]
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"BGP peer detail {key} is not a string")
+        found.append(value)
+    if not found:
+        return None
+    if any(value != found[0] for value in found[1:]):
+        raise ValueError("BGP peer detail reports conflicting reset reason fields")
+    return found[0] or None
 
 
 def _optional_as(payload: dict[str, Any], key: str) -> int | None:
@@ -521,9 +593,14 @@ _VRF_ID_PATTERN: Final = re.compile(r'"vrfId"\s*:\s*(-?\d+)')
 # 单邻居详情的字段级打捞：只接受**被引号闭合**的字符串值。被截断的值不闭合，
 # 因此不会匹配——这正是不用 `\d+` 打捞 AS 号的原因（`65001` 被切成 `650` 时
 # 仍然“像个数字”，会被静默当成另一个 AS）。
+# 实测 FRR 的顶层键就是 Peer 地址，且必须出现在保留文本的最前面：嵌套对象
+# （`gracefulRestartInfo` / `messageStats` 等）也带 `{`，不能用行首缩进猜顶层。
+_PEER_DETAIL_KEY_PATTERN: Final = re.compile(r'\A\s*\{\s*"([^"]+)"\s*:\s*\{')
 _PEER_FIELD_PATTERN: Final = re.compile(r'"peer"\s*:\s*"([^"]*)"')
 _PEER_STATE_FIELD_PATTERN: Final = re.compile(r'"bgpState"\s*:\s*"([^"]*)"')
-_PEER_RESET_FIELD_PATTERN: Final = re.compile(r'"lastResetReason"\s*:\s*"([^"]*)"')
+_PEER_RESET_FIELD_PATTERN: Final = re.compile(
+    r'"(?:lastResetDueTo|lastResetReason)"\s*:\s*"([^"]*)"'
+)
 
 
 def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | None:
@@ -550,9 +627,9 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
 
     **单邻居详情的打捞边界更窄**
 
-    只回收 ``peer`` / ``bgpState`` / ``lastResetReason`` 三个**闭合字符串**，
+    只回收顶层 Peer 键 / ``peer`` 字段、``bgpState`` 与重置原因三个**闭合字符串**，
     AS 号一律留空：数字没有闭合分隔符，被截断的 `65001` 与 `650` 无法区分。
-    “截断文本里出现了 Established”本身不够——必须同时读到属于目标 Peer 的身份字段。
+    “截断文本里出现了 Established”本身不够——必须同时读到属于目标 Peer 的身份。
 
     Args:
         command: 产生该回显的命令（含已校验的精确前缀或邻居地址）。
@@ -609,19 +686,26 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
 def _salvage_peer_detail(command: FrrCommand, raw: bytes) -> dict[str, Any] | None:
     r"""从截断文本里回收“属于目标 Peer 且状态值闭合”的那一条状态见证。
 
-    只有**唯一**的 ``peer`` 字段且等于请求地址时才继续；``bgpState`` 同样必须唯一、
-    被引号闭合且是已知状态。命中多个或不匹配都返回 `None`——宁可保持失败，
-    也不把“别的 Peer 的状态”当成目标 Peer 的见证。
+    实测 FRR 的回显以邻居地址为顶层键，没有 ``peer`` 字段；因此身份来源有两条：
+    保留文本开头的顶层键，或兼容形态里的 ``peer`` 字段。两者都必须逐字等于
+    被请求的地址，且不能互相冲突。``bgpState`` 同样必须唯一、被引号闭合且是
+    已知状态。命中多个或不匹配都返回 `None`——宁可保持失败，也不把“别的 Peer
+    的状态”当成目标 Peer 的见证。
     """
     if command.peer is None:
         return None
+    requested = str(command.peer)
     text = raw.decode("utf-8", errors="ignore")
-    peers = _PEER_FIELD_PATTERN.findall(text)
+    keyed = _PEER_DETAIL_KEY_PATTERN.match(text)
+    identities = ([keyed.group(1)] if keyed is not None else []) + _PEER_FIELD_PATTERN.findall(
+        text
+    )
+    if not identities or any(identity != requested for identity in identities):
+        return None
     states = _PEER_STATE_FIELD_PATTERN.findall(text)
     reasons = _PEER_RESET_FIELD_PATTERN.findall(text)
     if (
-        peers != [str(command.peer)]
-        or len(states) != 1
+        len(states) != 1
         or states[0] not in _PEER_STATES
         # 多个原因字段说明保留文本里不止一条邻居记录：无法判断哪条属于目标 Peer。
         or len(reasons) > 1
@@ -630,7 +714,7 @@ def _salvage_peer_detail(command: FrrCommand, raw: bytes) -> dict[str, Any] | No
     return {
         "vrf": command.vrf,
         "afi_safi": _AFI_LABEL[command.afi_safi],
-        "peer": peers[0],
+        "peer": requested,
         "bgp_state": states[0],
         # 数字字段在截断文本里无法证明闭合，留空；未报告不是“值为空”。
         "remote_as": None,

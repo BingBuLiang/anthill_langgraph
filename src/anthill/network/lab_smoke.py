@@ -11,9 +11,11 @@ r"""手工冒烟：连接已部署的 Containerlab 实验并做一次只读查�
 Engine、实验名、发现的节点，以及 FRR 查询的观测状态。
 
 ``--peer`` 是**上线前必须跑一次**的核对项：单邻居详情的命令语法有文档依据，
-但目标镜像是否接受、JSON 字段名是否为 ``peer`` / ``bgpState`` / ``remoteAs`` /
-``localAs`` / ``lastResetReason``，只能由真实回显回答。字段不符时适配器会
-明确失败（``DEVICE_OUTPUT_UNRECOGNISED``），不会猜字段。
+但目标镜像是否接受、JSON 是否为预期结构，只能由真实回显回答。2026-11-22 的实测
+已经证明这一步不能省：命令被接受，但回显是**以邻居地址为顶层键**的对象
+（``{"192.0.2.6": {"bgpState": ..., "lastResetDueTo": ...}}``），并没有顶层
+``peer`` 字段、也不叫 ``lastResetReason``。字段不符时适配器会明确失败
+（``DEVICE_OUTPUT_UNRECOGNISED``），不会猜字段；解析器随后按实测形状修正。
 """
 
 from __future__ import annotations
