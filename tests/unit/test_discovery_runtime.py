@@ -669,6 +669,7 @@ async def test_a_declared_protocol_domain_is_required_before_reading_a_protocol_
     (skip,) = passed.skips
     assert skip.plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
     assert "established by the task (none)" in skip.detail
+    assert "failure_stage=DOMAIN_MATCH" in skip.detail
     assert "READ_BGP_PEER_STATUS(bgp)" in skip.detail
     assert passed.reads == 0
     assert passed.executions == passed.increments == ()
@@ -702,6 +703,7 @@ async def test_a_capability_declaring_no_protocol_domain_cannot_prove_relevance(
     (skip,) = passed.skips
     assert skip.plan_status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
     assert "established by the task (bgp)" in skip.detail
+    assert "failure_stage=DOMAIN_MATCH" in skip.detail
     assert "READ_UNSCOPED_PEERS(-)" in skip.detail
     assert passed.reads == 0
     assert passed.executions == ()

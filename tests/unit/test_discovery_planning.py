@@ -121,7 +121,9 @@ def _task(*readable: str) -> TaskContract:
     )
 
 
-def _scope(*devices: str) -> InvestigationScope:
+def _scope(
+    *devices: str, protocol_domains: frozenset[str] = frozenset({"bgp"})
+) -> InvestigationScope:
     # 空足迹是合法的 DISCOVERY_REQUIRED 状态：还不能做设备级调查，但 Case 没失败。
     ready = bool(devices)
     return InvestigationScope(
@@ -131,7 +133,7 @@ def _scope(*devices: str) -> InvestigationScope:
         observation_targets=frozenset(devices),
         fault_search_targets=frozenset(devices),
         # 这些用例的主题都是 BGP：范围必须先确立协议域，能力才可能被选中。
-        protocol_domains=frozenset({"bgp"}),
+        protocol_domains=protocol_domains,
         readiness=ScopeReadiness.READY if ready else ScopeReadiness.DISCOVERY_REQUIRED,
         readiness_detail="" if ready else "no observation target was derived yet",
     )
@@ -216,6 +218,27 @@ def test_capability_that_cannot_discover_is_never_offered() -> None:
     assert route_capability.discovery_intents == frozenset()
     assert plan.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
     assert plan.candidates == ()
+    # 阶段一：连声明对应观察意图的能力都没有。
+    assert "failure_stage=INTENT_MATCH" in plan.detail
+    assert "ADJACENCY_LISTING" in plan.detail
+
+
+def test_a_matching_intent_without_the_protocol_domain_is_a_different_stage() -> None:
+    r"""有意图匹配的能力、但协议域不符：同一状态码，不同的下一步。"""
+    plan = _plan(
+        _need(ContextNeedKind.LOGICAL_RELATION, hints=("CE",)),
+        scope=_scope("CE", protocol_domains=frozenset()),
+        task=_task("CE"),
+        capabilities=(_PeerCapability(),),
+    )
+
+    assert plan.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+    assert plan.candidates == ()
+    # 阶段二：意图匹配，缺的是覆盖该协议域的能力 / 先确立协议域。
+    assert "failure_stage=DOMAIN_MATCH" in plan.detail
+    assert "LOGICAL_BINDING_LISTING" in plan.detail
+    assert "READ_FAKE_PEERS(bgp)" in plan.detail
+    assert "established by the task (none)" in plan.detail
 
 
 # --------------------------------------------------------------- parameter gaps

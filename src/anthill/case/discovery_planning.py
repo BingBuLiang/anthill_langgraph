@@ -43,6 +43,20 @@ ContextNeed ──① 是否已经被回答？──► DiscoveryPlan(ALREADY_AN
 实例参与了双主”会把“某处不通/某个协议异常”偷换成“去看看 BGP”。因此规划要求
 $\operatorname{dom}(c)\cap\Pi_t\neq\varnothing$，两侧任一为空都不匹配，
 宁可给出一条 `NO_SUPPORTED_CAPABILITY` 的结构化阻塞，也不发一次无关的设备读取。
+
+**失败阶段写进 detail，不新增错误码**
+
+| 阶段 | 结果 |
+| --- | --- |
+| 没有确定性回答判据 | `NO_DETERMINISTIC_NEED` |
+| 有判据，但没有能力声明对应的观察意图 | `NO_SUPPORTED_CAPABILITY` + `failure_stage=INTENT_MATCH` |
+| 有意图匹配的能力，但协议域不匹配 | `NO_SUPPORTED_CAPABILITY` + `failure_stage=DOMAIN_MATCH` |
+| 能力与协议域都匹配，但设备 / 参数缺失 | `MISSING_OBJECT_IDENTITY` / `MISSING_PARAMETERS` |
+
+刻意**不**新增 `UNSUPPORTED_OBSERVATION_INTENT`：以“Registry 是否为空”划分错误码
+并不更能说明缺什么——空 Registry 与非空但没有匹配意图，缺的都是“能回答当前需求
+的能力”。两个阶段的差异只体现在下一步（注册能力 vs 先确立协议域），因此写成
+detail 里的一行，而不是一个新的、需要各自维护生产分支的状态。
 """
 
 from __future__ import annotations
@@ -89,6 +103,18 @@ r"""每类需求需要哪种观测；空集合表示“当前没有能力能提�
 
 _DEVICE_PARAMETER = "device"
 r"""设备是唯一可以**从已确认对象身份**补齐的参数；其余参数一律留缺口。"""
+
+_INTENT_STAGE = "INTENT_MATCH"
+r"""规划失败阶段：没有任何能力声明回答这类需求所需的观察意图。"""
+
+_DOMAIN_STAGE = "DOMAIN_MATCH"
+r"""规划失败阶段：有意图匹配的能力，但没有一项覆盖任务已确立的协议域。
+
+两个阶段都映射到 `NO_SUPPORTED_CAPABILITY`（系统缺的确实是能回答当前需求的能力），
+但可执行结论不同：前者要注册能力，后者要么先确立协议域、要么注册覆盖该域的能力。
+阶段写进 `detail`，不新增错误码——每个错误码都必须有真实可达的生产分支，而这个
+区分目前只是同一分支内的下一步差异。
+"""
 
 
 def plan_context_discovery(
@@ -161,14 +187,17 @@ def plan_context_discovery(
         if capability.discovery_intents & intents
     ]
     if not providers:
+        # 失败阶段写进 detail：这一条与“有意图匹配的能力、但协议域不符”是两种
+        # 不同的缺口，需要不同的下一步，不能用同一句“没有能力”盖住。
         return DiscoveryPlan(
             need_id=need.need_id,
             case_id=need.case_id,
             status=DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
             detail=(
-                "no registered capability provides "
+                f"failure_stage={_INTENT_STAGE}: no registered capability provides "
                 + ", ".join(sorted(intent.value for intent in intents))
-                + "; registering one is required, retrying is not"
+                + f" for a {need.kind.value} need; registering one is required, "
+                "retrying is not"
             ),
         )
     matched = [
@@ -181,7 +210,7 @@ def plan_context_discovery(
             need_id=need.need_id,
             case_id=need.case_id,
             status=DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
-            detail=_domain_gap_detail(need.kind, providers, scope),
+            detail=_domain_gap_detail(need.kind, providers, scope, intents),
         )
 
     device = _resolve_device(need, inventory, network_view)
@@ -244,6 +273,7 @@ def _domain_gap_detail(
     kind: ContextNeedKind,
     providers: list[ReadCapability],
     scope: InvestigationScope,
+    intents: frozenset[DiscoveryIntent],
 ) -> str:
     r"""说明“能力有、协议域对不上”，而不是含糊地说没有能力。
 
@@ -263,10 +293,11 @@ def _domain_gap_detail(
         else "; a capability covering that domain has to be registered, retrying is not"
     )
     return (
-        f"a {kind.value} need matches registered observation intent(s) but no capability "
-        f"covers the protocol domain(s) established by the task ({established}): "
-        f"{operations}; reading a protocol table without that evidence would be a guess"
-        + remedy
+        f"failure_stage={_DOMAIN_STAGE}: a {kind.value} need matches registered "
+        f"observation intent(s) ({', '.join(sorted(intent.value for intent in intents))}) "
+        f"but no capability covers the protocol domain(s) established by the task "
+        f"({established}): {operations}; reading a protocol table without that evidence "
+        "would be a guess" + remedy
     )
 
 
