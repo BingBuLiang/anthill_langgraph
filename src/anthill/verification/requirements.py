@@ -542,6 +542,12 @@ class BgpRouteRequirementRule:
         **当前实现边界**
 
         - 只支持精确前缀，不支持分页、多前缀或前缀范围查询；
+        - 只支持 `loc_rib` 视图：`BgpRouteIdentity.table` 已可表达
+          `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`，
+          但没有任何能力声明能观察它们。这类 Claim 返回
+          `unimplemented=True` + `NO_ROUTE_VIEW_CAPABILITY`，**不复用**
+          Loc-RIB 的证明计划——否则会生成一条指向 `READ_BGP_ROUTE` 的查询候选，
+          读回来的证据 domain 必然不匹配，白读一次还给出误导性缺口；
         - 只支持 `ROUTE_SELECTION_CONTRACTS` 中已定义证明条件的 selection；
         - 不判定正反证据之间的冲突，联合一致性留给 Checker。
 
@@ -570,6 +576,22 @@ class BgpRouteRequirementRule:
             reason=f"Confirm no matching path with selection={args.selection} in the complete "
             "closed-world domain.",
         )
+        # 视图闸：能表达不等于能验证。`RouteView` 允许四种视图，但当前注册的能力
+        # 只能观察 `loc_rib`。这里显式标 `unimplemented`，而不是复用 Loc-RIB 的
+        # 证明计划——后者会生成一条指向 `READ_BGP_ROUTE` 的查询候选，真的去读
+        # Loc-RIB，再用 domain 不匹配失败，白读一次并给出误导性的缺口文案。
+        if subject.table != "loc_rib":
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[witness],
+                negative_proof_needs=[absence],
+                missing_needs=[witness, absence],
+                unresolved_reason=(
+                    f"NO_ROUTE_VIEW_CAPABILITY: no registered capability observes "
+                    f"{subject.table}; the claim is expressible but not verifiable "
+                    "until a capability declares that view"
+                ),
+                unimplemented=True,
+            )
         # Γ 只对 selected 定义了证据语义；即使某个能力支持 any，也不能因此
         # 把按 selected 语义采集的证据复用于 any。
         if args.selection not in ROUTE_SELECTION_CONTRACTS:

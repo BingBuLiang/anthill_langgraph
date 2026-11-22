@@ -49,7 +49,8 @@ def route_claim(*, selection: str = "selected", negative: bool = False) -> Atomi
     return AtomicClaim(
         predicate=PredicateName.EXISTS,
         subject=ObjectRef(
-            object_type=ObjectType.BGP_ROUTE, identity=IDENTITY.model_dump(mode="json")
+            object_type=ObjectType.BGP_ROUTE,
+            identity=IDENTITY.model_dump(mode="json", exclude_none=True),
         ),
         scope=ClaimScope(device=IDENTITY.device),
         args={"selection": selection},
@@ -119,7 +120,7 @@ async def test_resolution_reuses_l2_evidence_and_only_reads_when_needed(
     catalog.get(option.operation).validate_request(request)
 
     payload = {
-        "scope": IDENTITY.model_dump(mode="json"),
+        "scope": IDENTITY.model_dump(mode="json", exclude_none=True),
         "routes": [{"prefix": str(IDENTITY.prefix)}] if present else [],
         "completeness": completeness,
         "config_epoch": "C1",
@@ -501,3 +502,82 @@ def test_assertion_direction_is_derived_not_stored() -> None:
     # 每次派生都直接读取同一批需求对象，不复制内容。
     assert first == second
     assert first[0] is plan.positive_proof_needs[0]
+
+
+# ------------------------------------------- 路由视图：可表达 ≠ 可验证
+
+
+def per_peer_view_claim(view: str = "adj_rib_in_post_policy") -> AtomicClaim:
+    r"""构造一条逐 Peer 视图上的存在性断言（身份合法、当前无能力可读）。"""
+    return AtomicClaim(
+        predicate=PredicateName.EXISTS,
+        subject=ObjectRef(
+            object_type=ObjectType.BGP_ROUTE,
+            identity=IDENTITY.model_dump(mode="json", exclude_none=True)
+            | {"table": view, "peer": "192.0.2.1"},
+        ),
+        scope=ClaimScope(device=IDENTITY.device),
+        args={"selection": "selected"},
+    )
+
+
+@pytest.mark.parametrize(
+    "view", ["adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"]
+)
+def test_a_per_peer_view_is_expressible_but_not_verifiable(view) -> None:
+    r"""身份可以表达四种视图，但没有能力观察 `loc_rib` 之外的视图。
+
+    这类 Claim 必须显式标 `unimplemented`，而不是复用 Loc-RIB 的证明计划——
+    后者会生成一条指向 `READ_BGP_ROUTE` 的查询候选，读回来的证据 `domain`
+    必然不匹配（差一个 Peer 段），白白消耗一次读取还给出误导性的缺口文案。
+    """
+    plan = EvidenceRequirementResolver(capabilities()).resolve(
+        per_peer_view_claim(view), EVALUATION, case_id=CASE_ID, evidence=[]
+    )
+
+    assert plan.unimplemented is True
+    assert plan.unresolved_reason is not None
+    assert "NO_ROUTE_VIEW_CAPABILITY" in plan.unresolved_reason
+    assert view in plan.unresolved_reason
+    # 关键：不提供任何查询候选。没有能读该视图的能力，就不该产生读取意图。
+    assert plan.query_options == []
+    # 需求仍然列出来，用于说明"缺的是哪种证据"。
+    assert {need.need_id for need in plan.missing_needs} == {WITNESS, ABSENCE}
+
+
+def test_loc_rib_still_takes_the_verifiable_path() -> None:
+    r"""视图闸只拦非 `loc_rib`：既有 Loc-RIB 链路完全不受影响。"""
+    plan = EvidenceRequirementResolver(capabilities()).resolve(
+        route_claim(), EVALUATION, case_id=CASE_ID, evidence=[]
+    )
+
+    assert plan.unimplemented is False
+    assert plan.query_options != []
+
+
+def test_evidence_from_another_route_view_never_satisfies_a_loc_rib_claim() -> None:
+    r"""跨视图证据不复用：pre-policy 的记录不能当作 Loc-RIB 的存在见证。
+
+    这条钉住的是"视图进 domain"的**用途**，而不只是格式：如果两个视图共享域，
+    Loc-RIB 的断言就会被一条 pre-policy 的观测悄悄满足，反之亦然。当前 pre-policy
+    视图根本没有能力读取，所以这里直接构造该域的证据，模拟"将来某天有了能力、
+    但证据被错误跨域复用"的情形。
+    """
+    record = evidence_record()
+    other_view = IDENTITY.model_copy(
+        update={"table": "adj_rib_in_pre_policy", "peer": "192.0.2.1"}
+    ).domain
+    foreign = record.model_copy(
+        update={
+            "evidence_id": "ev-foreign",
+            "subject_key": other_view,
+            "coverage": record.coverage.model_copy(update={"domain": other_view}),
+        }
+    )
+
+    plan = EvidenceRequirementResolver(capabilities()).resolve(
+        route_claim(), EVALUATION, case_id=CASE_ID, evidence=[foreign, record]
+    )
+
+    # 只有同视图的那条生效；跨视图的 `ev-foreign` 被排除（它用的是另一个域）。
+    assert plan.satisfied_needs == {WITNESS: ["ev-1"]}

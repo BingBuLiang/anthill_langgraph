@@ -1,6 +1,7 @@
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import AssertionPolarity, ObjectType, PredicateName
@@ -123,6 +124,21 @@ class ObjectRef(StrictModel):
 
     object_type: ObjectType
     identity: dict[str, str] = Field(min_length=1)
+
+    @field_validator("identity", mode="before")
+    @classmethod
+    def _drop_unset_selectors(cls, value: object) -> object:
+        r"""剔除值为 `None` 的身份键。
+
+        可空的身份选择子（例如 `loc_rib` 视图下的 `peer`）在 `model_dump()` 里
+        以 `null` 出现。把 `null` 当身份值有两种坏结果：转成字面量 `"None"` 会
+        污染 Claim 身份（并让下一次身份校验把它当成一个非法 IP），原样透传会被
+        `dict[str, str]` 拒绝。两者都不是调用方的本意——**缺键才表示"这个维度
+        没有约束"**，因此这里统一剔除，而不是要求每个调用方各自记得过滤。
+        """
+        if isinstance(value, Mapping):
+            return {key: item for key, item in value.items() if item is not None}
+        return value
 
 
 class ClaimScope(StrictModel):

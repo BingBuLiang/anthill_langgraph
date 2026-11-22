@@ -405,8 +405,11 @@ class BgpRouteScope(BgpRouteArgs):
        失败，而不是被 Gateway 猜测为默认 VRF 或默认表。
     3. **地址族严格匹配**：$\mathrm{prefix}$ 的 IP 版本必须与 $\alpha$
        一致；IPv4 前缀不能配 `ipv6`，反之亦然。
-    4. **当前表类型封闭**：本版只支持 `loc_rib`；`requested_scope` 接受
-       `loc-rib` 作为规范化别名，其他表（如 Adj-RIB-In）尚未声明。
+    4. **本能力只观察 `loc_rib`**：`RouteView`（身份侧）已能表达
+       `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`，
+       但 `READ_BGP_ROUTE` 只能读 Loc-RIB。其他视图上的 Claim 因此是
+       **可表达但不可验证**：需求层返回 `unimplemented + NO_ROUTE_VIEW_CAPABILITY`，
+       不会退化成一次 Loc-RIB 读取。`requested_scope` 接受 `loc-rib` 作为别名。
     5. **域标识不是真值**：`domain` 只用于对齐 Claim/证据的覆盖作用域，
        不证明该作用域内一定存在或不存在路由。
 

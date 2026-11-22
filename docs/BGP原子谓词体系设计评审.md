@@ -429,7 +429,7 @@ Checker、Evidence Producer 或负向证明条件已齐备的任何声明。
 | 编号 | 冻结结论 | 实现状态 |
 | --- | --- | --- |
 | **Q12** | `PredicateRegistry` 改为 `(PredicateName, ObjectType)` 联合键；同名谓词允许多个 Spec；所有运行时分派必须明确对象类型；**不改变已有 Claim ID** | ✅ Step 0-a |
-| **Q13** | 保留 `ClaimScope.table`，作为 `BgpRouteIdentity.table` 的受校验投影；禁止放宽 scope/identity 一致性；扩展 RouteView 时同时检查 Peer/Path 身份完整性 | ⏳ Step 0-b |
+| **Q13** | 保留 `ClaimScope.table`，作为 `BgpRouteIdentity.table` 的受校验投影；禁止放宽 scope/identity 一致性；扩展 RouteView 时同时检查 Peer/Path 身份完整性 | ✅ Step 0-b |
 | **Q14** | 第一版段落读取仅支持 `OPEN_WORLD`；**全文读取也不自动支持 `CLOSED_WORLD`**，必须证明目标配置域完整、权威且可正确解析；将来允许按精确配置域提供闭包 | ⏳ Step 2 |
 | **Q15** | 第一版 `RELATION_EXISTS` 只提供有证据支撑的正向存在性证明；无闭域证明时不存在性保持 `UNKNOWN`；**NEGATIVE Claim 仍可被正向证据反驳** | ⏳ Step 2 |
 
@@ -555,10 +555,28 @@ Step 0 需固定的测试：
 test_same_predicate_different_object_types_allowed          ✅ Step 0-a
 test_duplicate_predicate_object_pair_rejected               ✅ Step 0-a
 test_existing_bgp_route_claim_id_unchanged                   ✅ Step 0-a
-test_claim_scope_table_must_match_identity_table             ✅ 既有（_validate_scope）
-test_adj_rib_route_requires_peer_identity                    ⏳ Step 0-b
-test_evidence_from_other_route_view_not_accepted             ⏳ Step 0-b
+test_claim_scope_table_must_match_identity_table             ✅ Step 0-b（既有约束，新增用例）
+test_adj_rib_route_requires_peer_identity                    ✅ Step 0-b
+test_evidence_from_other_route_view_not_accepted             ✅ Step 0-b
 ```
+
+Step 0-b 的实际落点（`f93a322` 之后的下一个提交）：
+
+- `RouteView` 四值替代 `LocRib`；别名（`adj-rib-in-pre-policy`）在身份与 scope
+  两侧用**同一套**归一化，否则同一个视图会因写法不同被误判为 scope 冲突。
+- `BgpRouteIdentity.peer` 条件必填：`loc_rib` 必须为 `None`，三个逐 Peer 视图必须给出。
+- 缺 `peer` 报 `IncompleteObjectIdentity`（**不是** `ContractViolation`）：前者触发
+  **对象发现**，后者只会被记成一条被拒的断言。"知道要看 pre-policy 的这条前缀、
+  但还没确定是哪个邻居"是真实状态，正确下一步是去发现 Peer。
+- `domain` 对 `loc_rib` 保持六段历史形状，只有逐 Peer 视图追加 Peer 段——历史证据
+  继续匹配，而不同视图 / 不同 Peer 永远不会共用一个覆盖域。
+- 需求层加**视图闸**：非 `loc_rib` 的 `EXISTS(BGP_ROUTE)` 返回
+  `unimplemented=True` + `NO_ROUTE_VIEW_CAPABILITY`，且**不产生任何查询候选**。
+  这是"可表达 ≠ 可执行"的具体落地：不复用 Loc-RIB 的证明计划，避免读一次注定
+  不匹配的 Loc-RIB 再给出误导性缺口。
+- `ObjectRef.identity` 统一剔除 `None` 值：可空选择子在 `model_dump()` 里是 `null`，
+  转成字面量 `"None"` 会污染 Claim 身份，透传会被 `dict[str, str]` 拒绝；缺键才表示
+  "这个维度没有约束"。
 
 Step 2（配置证据的正负不对称）待定的测试：
 

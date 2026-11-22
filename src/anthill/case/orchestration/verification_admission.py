@@ -448,7 +448,14 @@ def _check_assignment(
 def _normalize_claim(
     claim: AtomicClaim, subject: ObjectIdentity, args: dict[str, object]
 ) -> AtomicClaim:
-    identity = {key: str(value) for key, value in subject.model_dump(mode="json").items()}
+    # 跳过 `None`：身份里可有可无的选择子（如 `loc_rib` 的 `peer`）在 JSON 里是
+    # null，`str(None)` 会写出字面量 `"None"`，既污染 Claim 身份，也会让下一次
+    # 身份校验把它当成一个非法 IP。缺键比占位值更诚实。
+    identity = {
+        key: str(value)
+        for key, value in subject.model_dump(mode="json").items()
+        if value is not None
+    }
     scope = ObjectSchemaRegistry.normalized_scope(subject, claim.scope)
     return AtomicClaim.model_validate(
         {

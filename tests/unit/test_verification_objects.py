@@ -45,9 +45,12 @@ def test_route_identity_normalizes_to_the_l2_scope() -> None:
 
     assert isinstance(identity, BgpRouteIdentity)
     assert identity.prefix == IPv4Network("192.0.2.0/24")
-    assert identity.model_dump(mode="json") == ROUTE
+    # 身份模型多了一个可空选择子 `peer`；未设置时不出现在身份映射里。
+    assert identity.peer is None
+    assert identity.model_dump(mode="json", exclude_none=True) == ROUTE
     assert identity.domain == BgpRouteScope.model_validate(ROUTE).domain
-    assert BgpRouteScope.model_validate(identity.model_dump(mode="json")).domain == (
+    dumped = identity.model_dump(mode="json", exclude_none=True)
+    assert BgpRouteScope.model_validate(dumped).domain == (
         BgpRouteScope.model_validate(ROUTE).domain
     )
     assert ref.identity["table"] == "loc-rib"
@@ -186,3 +189,111 @@ def test_claim_scope_can_omit_dimensions_and_cannot_change_vrrp_family() -> None
     assert validate_object(ref, ClaimScope(device="CE")) == validate_object(ref)
     with pytest.raises(ContractViolation, match="claim scope afi_safi conflicts"):
         validate_object(ref, ClaimScope(device="CE", afi_safi="ipv6"))
+
+
+# ------------------------------------------------ 路由视图：条件必填的 Peer
+
+
+def test_adj_rib_route_requires_a_peer_selector() -> None:
+    r"""逐 Peer 视图缺 peer 时报“缺身份键”，让调用方走对象发现而不是被判非法。"""
+    ref = ObjectRef(
+        object_type=ObjectType.BGP_ROUTE,
+        identity=ROUTE | {"table": "adj_rib_in_pre_policy"},
+    )
+
+    with pytest.raises(IncompleteObjectIdentity) as exc_info:
+        validate_object(ref)
+
+    assert exc_info.value.missing_keys == frozenset({"peer"})
+
+
+def test_loc_rib_rejects_a_peer_selector() -> None:
+    r"""Loc-RIB 是最优路径选择结果，不隶属某个 Peer；带上 peer 是语义错误。"""
+    ref = ObjectRef(
+        object_type=ObjectType.BGP_ROUTE,
+        identity=ROUTE | {"peer": "192.0.2.1"},
+    )
+
+    with pytest.raises(ContractViolation, match="best-path selection result"):
+        validate_object(ref)
+
+
+@pytest.mark.parametrize(
+    "view",
+    ["adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"],
+)
+def test_every_per_peer_view_accepts_a_complete_identity(view) -> None:
+    identity = validate_object(
+        ObjectRef(
+            object_type=ObjectType.BGP_ROUTE,
+            identity=ROUTE | {"table": view, "peer": "192.0.2.1"},
+        )
+    )
+
+    assert isinstance(identity, BgpRouteIdentity)
+    assert identity.table == view
+    assert str(identity.peer) == "192.0.2.1"
+
+
+def test_route_view_aliases_normalize_before_the_identity_check() -> None:
+    r"""`adj-rib-in-pre-policy` 与 `adj_rib_in_pre_policy` 是同一个视图。"""
+    identity = validate_object(
+        ObjectRef(
+            object_type=ObjectType.BGP_ROUTE,
+            identity=ROUTE | {"table": "Adj-RIB-In-Pre-Policy", "peer": "192.0.2.1"},
+        )
+    )
+
+    assert identity.table == "adj_rib_in_pre_policy"
+
+
+def test_route_view_domains_are_isolated_from_each_other() -> None:
+    r"""视图进身份、进而进 domain：四个视图与两个 Peer 构成七个互不相等的域。
+
+    这是负向证明的前提——若两个视图共享 domain，Loc-RIB 的"完整覆盖 + 闭域"
+    证据就能被拿去证明 pre-policy 里不存在，反之亦然。
+    """
+    cases: list[dict[str, str]] = [ROUTE]
+    cases.extend(
+        ROUTE | {"table": view, "peer": peer}
+        for view in ("adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy")
+        for peer in ("192.0.2.1", "192.0.2.2")
+    )
+    domains = {
+        validate_object(ObjectRef(object_type=ObjectType.BGP_ROUTE, identity=case)).domain
+        for case in cases
+    }
+
+    # 1 个 loc_rib + 3 个逐 Peer 视图 × 2 个 Peer = 7 个不同的域。
+    assert len(domains) == 7
+    # loc_rib 的域仍是扩展前的六段形状，历史证据继续匹配。
+    assert (
+        validate_object(ObjectRef(object_type=ObjectType.BGP_ROUTE, identity=ROUTE)).domain
+        == '["BGP_ROUTE","CE","default","ipv4","loc_rib","192.0.2.0/24"]'
+    )
+    # 逐 Peer 视图把 Peer 纳入域，因此不同来源永远不会共用一个覆盖域。
+    assert (
+        validate_object(
+            ObjectRef(
+                object_type=ObjectType.BGP_ROUTE,
+                identity=ROUTE | {"table": "adj_rib_in_pre_policy", "peer": "192.0.2.1"},
+            )
+        ).domain
+        == '["BGP_ROUTE","CE","default","ipv4","adj_rib_in_pre_policy",'
+        '"192.0.2.1","192.0.2.0/24"]'
+    )
+
+
+def test_claim_scope_table_must_match_the_identity_view() -> None:
+    r"""I-2：scope 与身份对视图给出不同值时，命题非法。"""
+    claim = AtomicClaim(
+        predicate=PredicateName.EXISTS,
+        subject=ObjectRef(
+            object_type=ObjectType.BGP_ROUTE,
+            identity=ROUTE | {"table": "adj_rib_in_post_policy", "peer": "192.0.2.1"},
+        ),
+        scope=ClaimScope(device="CE", table="loc_rib"),
+    )
+
+    with pytest.raises(ContractViolation, match="scope table conflicts with object identity"):
+        ObjectSchemaRegistry().validate_claim(claim)

@@ -58,11 +58,13 @@ def _normalize_family(value: object) -> object:
 
 
 def _normalize_table(value: object) -> object:
-    r"""将路由表名称归一化（如 'loc-rib' 转换为 'loc_rib'）。"""
-    if isinstance(value, str):
-        normalized = value.strip().lower().replace("-", "_")
-        return "loc_rib" if normalized == "loc_rib" else value
-    return value
+    r"""将 Claim Scope 的表名称归一化（`adj-rib-in-pre-policy` → `adj_rib_in_pre_policy`）。
+
+    与 `RouteView` 共用同一套别名规则。这一点是必需的：scope 里的
+    `adj-rib-in-pre-policy` 若不被归一，就会与身份的 `adj_rib_in_pre_policy`
+    比对失败，同一个视图会因为写法不同被误判成"scope 与身份冲突"。
+    """
+    return _normalize_route_view(value)
 
 
 type IdentityName = Annotated[str, BeforeValidator(_require_name)]
@@ -74,8 +76,45 @@ r"""规范化的整型数字标识（支持纯数字字符串与整数输入）�
 type BgpFamily = Annotated[IPFamily, BeforeValidator(_normalize_family)]
 r"""归一化后的 BGP 单播地址族（'ipv4' 或 'ipv6'）。"""
 
-type LocRib = Annotated[Literal["loc_rib"], BeforeValidator(_normalize_table)]
-r"""归一化后的 Loc-RIB 路由表类型。"""
+#: BGP 路由的可观测量视图。前四个是 RFC 4271 / RFC 9069 明确区分的表阶段：
+#:
+#: - `loc_rib`：本机已选择的路由（Loc-RIB），按前缀唯一，**不隶属于某个 Peer**；
+#: - `adj_rib_out`：向某个 Peer 实际通告的集合，必须带 Peer；
+#: - `adj_rib_in_pre_policy`：从某个 Peer 收到、尚未过入向策略的集合，必须带 Peer；
+#: - `adj_rib_in_post_policy`：过完入向策略后被接纳的集合，必须带 Peer。
+#:
+#: 视图之间**不是同一个物理量**：`pre_policy` 通常依赖 inbound
+#: soft-reconfiguration 才可读，`post_policy` 也不等于 Loc-RIB（后者还要经过
+#: 最优路径选择）。因此视图进身份、进而进 `domain`，负向证明不会跨视图串味。
+_ROUTE_VIEWS: tuple[str, ...] = (
+    "loc_rib",
+    "adj_rib_out",
+    "adj_rib_in_pre_policy",
+    "adj_rib_in_post_policy",
+)
+
+
+def _normalize_route_view(value: object) -> object:
+    r"""归一化路由视图名称（`adj-rib-in-pre-policy` → `adj_rib_in_pre_policy`）。
+
+    只把**已知视图**做大小写与连字符归一；未知字符串原样返回，交给 `Literal`
+    拒绝。这样不会把拼错的视图悄悄折叠成合法值。
+    """
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        if normalized in _ROUTE_VIEWS:
+            return normalized
+        return value.strip().lower()
+    return value
+
+
+type RouteView = Annotated[Literal[
+    "loc_rib",
+    "adj_rib_out",
+    "adj_rib_in_pre_policy",
+    "adj_rib_in_post_policy",
+], BeforeValidator(_normalize_route_view)]
+r"""归一化后的 BGP 路由视图（表阶段）。"""
 
 
 class ObjectIdentity(StrictModel):
@@ -86,6 +125,26 @@ class ObjectIdentity(StrictModel):
     """
 
     device: IdentityName
+
+    @classmethod
+    def conditional_required_keys(cls, identity: Mapping[str, object]) -> frozenset[str]:
+        r"""按**已给出的键**判断还需要哪些身份键；默认没有条件必需键。
+
+        存在的理由：有些身份键只在特定取值下才必需。最典型的是 BGP 路由的
+        `peer`——`loc_rib` 视图下它必须缺席（Loc-RIB 是最优路径选择结果，不隶属
+        某个 Peer），而 `adj_rib_*` 视图下它必须给出，否则无法唯一指定"来自哪个
+        邻居的路由"。
+
+        把这种"条件必需"交给 Schema 自己是唯一可行的位置：`model_fields` 只能
+        表达"永远必需"或"永远可选"，表达不了"当 table 为 X 时必需"。
+
+        Args:
+            identity: 原始身份映射（可能不完整）。
+
+        Returns:
+            在当前已给出的键之下仍然缺失的必需键集合。
+        """
+        return frozenset()
 
 
 class DeviceIdentity(ObjectIdentity):
@@ -139,50 +198,125 @@ class InterfaceIdentity(ObjectIdentity):
 
 
 class BgpRouteIdentity(ObjectIdentity):
-    r"""BGP Loc-RIB 路由条目的确定性唯一身份。
+    r"""某条 BGP 路由在**指定视图**中的确定性唯一身份。
 
     **形式化定义**
 
-    设 BGP 路由条目身份为五元组：
+    设 BGP 路由条目身份为
 
     \[
-    \iota_{\mathrm{route}} = (d, v, \alpha, \theta, \mathrm{prefix})
+    \iota_{\mathrm{route}} = (d, v, \alpha, \theta, \pi, \mathrm{prefix})
     \in \Sigma^{+} \times \Sigma^{+} \times \{\mathrm{ipv4}, \mathrm{ipv6}\}
-    \times \{\mathrm{loc\_rib}\} \times \mathcal P_{\mathrm{prefix}}
+    \times \Theta \times (\mathcal A_{\mathrm{ip}}\cup\{\bot\})
+    \times \mathcal P_{\mathrm{prefix}},
     \]
 
     其中：
+
     - $d$ 为宿主设备名称（`device`）；
     - $v$ 为 VRF 实例名称（`vrf`）；
     - $\alpha$ 为路由单播地址族（`afi_safi`）；
-    - $\theta$ 为路由表类型（`table`，固定为 `loc_rib`）；
+    - $\theta$ 为路由视图（`table`，见 `RouteView`）；
+    - $\pi$ 为 Peer 选择子（`peer`），**仅当视图是逐 Peer 的才存在**；
     - $\mathrm{prefix}$ 为严格对齐地址族且经过 CIDR 校验的路由网络前缀（`prefix`）。
 
+    视图与 Peer 的约束是**条件必填**，不是可选装饰：
+
+    | 视图 | `peer` | 理由 |
+    | --- | --- | --- |
+    | `loc_rib` | 必须为 `None` | Loc-RIB 是最优路径选择的结果，不隶属于某个 Peer |
+    | `adj_rib_out` | **必须给出** | "向哪个 Peer 通告"是该视图的语义 |
+    | `adj_rib_in_pre_policy` | **必须给出** | "从哪个 Peer 收到"是该视图的语义 |
+    | `adj_rib_in_post_policy` | **必须给出** | 同上；受理结果是逐 Peer 计算的 |
+
+    这三条不是格式洁癖。缺 Peer 时
+    `CE + vrf + afi_safi + adj_rib_in_pre_policy + prefix` 无法唯一指定
+    "来自哪个邻居的路由"，多 Peer 场景下会把不同来源的证据混进同一个覆盖域，
+    负向证明因此可能跨来源成立——正是我们要避免的那类错误。
+
     **不变量**
+
     1. **地址族严格匹配**：$\mathrm{prefix}$ 的 IP 版本（4 或 6）必须与 $\alpha$ 严格一致。
-    2. **身份与状态解耦**：本身份模型只包含确定“断言哪条路由”所必须的键，
+    2. **身份与状态解耦**：本身份模型只包含确定"断言哪条路由"所必须的键，
        不包含路由下一跳、AS_PATH、Local Preference 等可变状态属性。
+    3. **视图进身份**：不同视图是不同可观测量，`domain` 因此天然不同。
+
+    **`loc_rib` 的 `domain` 格式保持历史形状**
+
+    六个段 `["BGP_ROUTE", device, vrf, afi_safi, table, prefix]` 与扩展前逐字节相同，
+    已入库的 Loc-RIB 证据继续匹配。只有带 Peer 的视图才追加一段，不会让历史证据失效。
     """
 
     vrf: IdentityName
     afi_safi: BgpFamily
-    table: LocRib
+    table: RouteView
+    peer: Annotated[IPvAnyAddress, BeforeValidator(_require_ip)] | None = None
     prefix: RoutePrefix
 
+    @classmethod
+    def conditional_required_keys(cls, identity: Mapping[str, object]) -> frozenset[str]:
+        r"""逐 Peer 视图缺 `peer` 时，把它报成"缺身份键"而不是"非法 Claim"。
+
+        这个区别决定上层行为：`IncompleteObjectIdentity` 会让调用方走**对象发现**
+        （去查这个 Peer 是谁），而 `ContractViolation` 只会被记成一条被拒的断言。
+        对"我知道要看 pre-policy 的这条前缀，但还没确定是哪个邻居"这种真实状态，
+        前者才是正确的下一步。
+
+        `table` 缺失或非法时返回空集：那是 `RouteView` 的值域问题，交给
+        `Literal` 报错，不要在这里伪装成缺键。
+        """
+        view = identity.get("table")
+        if view is None:
+            return frozenset()
+        normalized = _normalize_route_view(view)
+        if normalized == "loc_rib":
+            return frozenset()
+        # 只有**已知的**逐 Peer 视图才要求 peer。未知视图名不在 `_ROUTE_VIEWS` 里，
+        # 应交给 `Literal` 报值域错误，而不是先被伪装成"缺 peer"。
+        if normalized in _ROUTE_VIEWS and identity.get("peer") in (None, ""):
+            return frozenset({"peer"})
+        return frozenset()
+
     @model_validator(mode="after")
-    def validate_prefix_family(self) -> "BgpRouteIdentity":
+    def validate_view_selector(self) -> "BgpRouteIdentity":
+        r"""校验地址族，以及"视图 ↔ Peer 选择子"的条件必填关系。"""
         if self.afi_safi != f"ipv{self.prefix.version}":
             raise ValueError("prefix address family does not match afi_safi")
+        if self.table == "loc_rib":
+            if self.peer is not None:
+                raise ValueError(
+                    "loc_rib is the best-path selection result, not a per-peer view; "
+                    "assert per-peer presence with adj_rib_in_post_policy or adj_rib_out"
+                )
+        elif self.peer is None:
+            raise ValueError(
+                f"{self.table} is a per-peer view; 'peer' is required to identify the route"
+            )
         return self
 
     @property
     def domain(self) -> str:
-        r"""生成与 L2 BGP 路由覆盖域完全一致的规范化 JSON 域标识。
+        r"""生成与 L2 BGP 路由覆盖域对齐的规范化 JSON 域标识。
 
-        格式严格对齐 `BgpRouteScope.domain`：
-        `["BGP_ROUTE", device, vrf, afi_safi, table, prefix]`
+        `loc_rib`（无 Peer 选择子）：
+
+        ```text
+        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix]
+        ```
+
+        逐 Peer 视图：
+
+        ```text
+        ["BGP_ROUTE", device, vrf, afi_safi, table, peer, prefix]
+        ```
+
+        两种长度并存是刻意的：前者与扩展前的格式完全一致，后者把 Peer 纳入域，
+        因此"从 A 收到的路由"与"从 B 收到的路由"永远不可能落在同一个覆盖域里。
         """
-        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table, str(self.prefix)]
+        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table]
+        if self.peer is not None:
+            parts.append(str(self.peer))
+        parts.append(str(self.prefix))
         return json.dumps(parts, separators=(",", ":"))
 
 
@@ -323,6 +457,8 @@ _TARGET_SELECTOR_FIELDS: Mapping[ObjectType, Mapping[str, str]] = {
         "vrf": "vrf",
         "afi_safi": "afi_safi",
         "table": "table",
+        # 只有逐 Peer 视图才有这个键；`loc_rib` 的身份里没有它，投影时跳过。
+        "peer": "peer",
         "prefix": "prefix",
     },
     ObjectType.BGP_PEER: {"vrf": "vrf", "afi_safi": "afi_safi", "peer": "peer"},
@@ -357,10 +493,9 @@ def investigation_selectors(
     fields = _TARGET_SELECTOR_FIELDS.get(object_type)
     if fields is None:
         return None
+    is_model = isinstance(identity, ObjectIdentity)
     dumped = (
-        dict(identity.model_dump(mode="json"))
-        if isinstance(identity, ObjectIdentity)
-        else dict(identity)
+        dict(identity.model_dump(mode="json")) if is_model else dict(identity)
     )
     if not isinstance(dumped.get("device"), str) or not dumped["device"]:
         # 没有宿主设备就构造不出精确目标；不猜设备，交由调用方走对象发现。
@@ -368,11 +503,20 @@ def investigation_selectors(
     selectors: dict[str, object] = {"device": dumped["device"]}
     for source, target_field in fields.items():
         if source not in dumped:
-            # 身份模型与映射表不一致：这是开发期契约错误，不是“缺字段”。
-            raise ContractViolation(
-                f"{object_type.value}: identity has no selector key {source!r}"
-            )
-        selectors[target_field] = dumped[source]
+            if is_model:
+                # 身份模型必然带全部字段：键缺失是开发期契约错误，不是“缺字段”。
+                raise ContractViolation(
+                    f"{object_type.value}: identity has no selector key {source!r}"
+                )
+            # 规范化后的身份映射允许省略可选选择子（如 `loc_rib` 的 `peer`）：
+            # 缺键与 null 同义，都表示“这个维度没有约束”。
+            continue
+        value = dumped[source]
+        if value is None:
+            # 不把 None 写进目标：`InvestigationTarget` 的默认值就是“未约束”，
+            # 显式塞 None 只会让目标比较多一条无意义的字段。
+            continue
+        selectors[target_field] = value
     return selectors
 
 
@@ -457,6 +601,12 @@ class ObjectSchemaRegistry:
 
         required = {name for name, field in schema.model_fields.items() if field.is_required()}
         missing = required - ref.identity.keys()
+        # 条件必需键（如逐 Peer 视图的 `peer`）按已给出的键判断；键在但值为空也算缺。
+        missing |= {
+            name
+            for name in schema.conditional_required_keys(ref.identity)
+            if ref.identity.get(name) in (None, "")
+        }
         if missing:
             raise IncompleteObjectIdentity(ref.object_type, frozenset(missing))
         extra = ref.identity.keys() - schema.model_fields.keys()

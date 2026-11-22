@@ -120,7 +120,7 @@ async def read_route_evidence(
         {}
         if routes is None
         else {
-            "scope": SUBJECT.model_dump(mode="json"),
+            "scope": SUBJECT.model_dump(mode="json", exclude_none=True),
             "routes": routes,
             "completeness": completeness,
             "config_epoch": "C1",
