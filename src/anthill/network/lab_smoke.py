@@ -5,9 +5,15 @@ r"""手工冒烟：连接已部署的 Containerlab 实验并做一次只读查�
     uv run python -m anthill.network.lab_smoke
     uv run python -m anthill.network.lab_smoke --summary
     uv run python -m anthill.network.lab_smoke --device CE --route 10.10.10.0/24
+    uv run python -m anthill.network.lab_smoke --device CE --peer 192.0.2.2 --vrf blue
 
 输出为 JSON，便于在真实环境（Colima 或 ``ssh://server4``）里逐项核对：
 Engine、实验名、发现的节点，以及 FRR 查询的观测状态。
+
+``--peer`` 是**上线前必须跑一次**的核对项：单邻居详情的命令语法有文档依据，
+但目标镜像是否接受、JSON 字段名是否为 ``peer`` / ``bgpState`` / ``remoteAs`` /
+``localAs`` / ``lastResetReason``，只能由真实回显回答。字段不符时适配器会
+明确失败（``DEVICE_OUTPUT_UNRECOGNISED``），不会猜字段。
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ import sys
 
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabConfigurationError, LabEnvironment
-from anthill.network.frr import READ_BGP_PEER_STATUS, READ_BGP_ROUTE
+from anthill.network.frr import READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_BGP_ROUTE
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -32,6 +38,20 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--summary", action="store_true", help="read the BGP neighbour summary")
     parser.add_argument(
         "--route", metavar="PREFIX", help="read the BGP Loc-RIB for one CIDR prefix"
+    )
+    parser.add_argument(
+        "--peer",
+        metavar="ADDRESS",
+        help="read one BGP neighbour's session state (READ_BGP_PEER)",
+    )
+    parser.add_argument(
+        "--vrf", default="default", help="VRF for --peer (default: default)"
+    )
+    parser.add_argument(
+        "--afi",
+        default="ipv4",
+        choices=("ipv4", "ipv6"),
+        help="address-family context for --peer (default: ipv4)",
     )
     return parser
 
@@ -51,7 +71,7 @@ async def _run(args: argparse.Namespace) -> int:
             ensure_ascii=False,
         )
     )
-    if not (args.summary or args.route):
+    if not (args.summary or args.route or args.peer):
         return 0
 
     devices = [args.device] if args.device else discovered
@@ -77,6 +97,17 @@ async def _run(args: argparse.Namespace) -> int:
                     operation=READ_BGP_ROUTE,
                     scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc-rib"),
                     args={"prefix": args.route},
+                )
+            )
+        if args.peer:
+            requests.append(
+                ReadRequest(
+                    request_id=f"smoke:{device}:peer",
+                    case_id="smoke",
+                    device=device,
+                    operation=READ_BGP_PEER,
+                    scope=ReadScope(vrf=args.vrf, afi_safi=args.afi),
+                    args={"peer": args.peer},
                 )
             )
         for request in requests:

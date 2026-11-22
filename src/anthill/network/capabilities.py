@@ -50,6 +50,7 @@ from anthill.network.frr import (
 
 READ_BGP_ROUTE = "READ_BGP_ROUTE"
 READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
+READ_BGP_PEER = "READ_BGP_PEER"
 
 
 class CapabilityEvidenceDraft(StrictModel):
@@ -871,6 +872,130 @@ r"""BGP 回显的 AFI/SAFI 写法到作用域 AFI 的映射。
 两者不是同一个维度：`ipv4-unicast` 是 AFI+SAFI 组合，作用域只记 AFI。映射写死
 在这里而不是做前缀匹配，避免 `ipv4-multicast` 之类被当成 `ipv4` 静默接受。
 """
+
+
+class BgpPeerArgs(StrictModel):
+    r"""`READ_BGP_PEER` 的操作参数：**恰好一个**邻居地址。
+
+    \[
+    a=(\mathrm{peer}),\qquad \mathrm{peer}\in\mathcal A_{\mathrm{ip}}.
+    \]
+
+    **为什么要有这个参数**
+
+    邻居摘要（`READ_BGP_PEER_STATUS`）回答“有哪些邻居、各自什么状态”，
+    但它不是一个可以顶替精确查询的检验工具：一次摘要命中只证明“集合里出现过它”。
+    “这个邻居现在是不是 Established”必须由一个带 `peer` 的独立读取回答，
+    否则“邻居集合里有它”会被偷换成“它当前处于该状态”。
+
+    **不接受前缀长度**
+
+    `peer` 是单个 IP 地址，不是网络前缀。`192.0.2.2/32` 这类写法会被拒绝：
+    `args` 里混入掩码，会让“请求哪个 Peer”和“回显哪个 Peer”的比较标准不一致。
+    """
+
+    peer: IPvAnyAddress
+
+
+class BgpPeerSessionScope(StrictModel):
+    r"""`READ_BGP_PEER` 的规范化作用域：设备 + VRF + AFI/SAFI + **单个 Peer**。
+
+    \[
+    \sigma_{\mathrm{session}}=(d,v,\alpha,\mathrm{peer})
+    \in\Sigma^{+}\times\Sigma^{+}\times\{\mathrm{ipv4},\mathrm{ipv6}\}
+    \times\mathcal A_{\mathrm{ip}}.
+    \]
+
+    **与 `BgpPeerScope` 只差一段，但语义完全不同**
+
+    邻居摘要的域是 `["BGP_PEER", device, vrf, afi_safi]`——它描述“这张邻居清单”。
+    单 Peer 读取的域是 `["BGP_PEER", device, vrf, afi_safi, peer]`——它描述
+    “这个会话”。两个域**不相等**，因此一次枚举观测不会被当成单 Peer 证据，
+    反之亦然。这不是命名洁癖：如果两者共用一个域，一条“清单里出现过邻居 A”
+    的记录就能满足“A 当前是 Established”的需求，精确查询就白做了。
+
+    **没有 `table`**
+
+    会话状态不分 RIB/Loc-RIB 表阶段。把 `table` 当成必需维度，会在域标识里
+    引入一个不存在的问题维度，把同一份会话视图拆成多个互不相认的证据域。
+
+    **`afi_safi` 是 Claim 上下文，不是 CLI 选择器**
+
+    `show bgp neighbors <peer> json` 不接受 AFI/SAFI 参数。本作用域里的地址族
+    表达“这条断言在哪个地址族上下文里被评估”，**不**表示该地址族已使能或
+    正在交换路由。需要证明“某地址族是否协商可用”时，应另行取证。
+
+    Attributes:
+        device: 目标设备 $d$，必须非空。
+        vrf: 所属 VRF $v$，必须非空。
+        afi_safi: 地址族上下文 $\alpha$，只允许 `ipv4` 或 `ipv6`。
+        peer: 目标邻居地址；传输层地址族与 $\alpha$ 可以不同（RFC 8950）。
+    """
+
+    device: str = Field(min_length=1)
+    vrf: str = Field(min_length=1)
+    afi_safi: Literal["ipv4", "ipv6"]
+    peer: IPvAnyAddress
+
+    @property
+    def domain(self) -> str:
+        r"""生成单 Peer 会话的证据覆盖域标识。
+
+        ```text
+        ["BGP_PEER", device, vrf, afi_safi, peer]
+        ```
+
+        五段而不是四段：最后一段是**对象身份**，不是过滤条件。域相等即
+        “同一个设备、同一个 VRF、同一个地址族上下文里的同一个邻居”。
+        """
+        parts = ["BGP_PEER", self.device, self.vrf, self.afi_safi, str(self.peer)]
+        return json.dumps(parts, separators=(",", ":"))
+
+
+class BgpPeerDetailResponse(StrictModel):
+    r"""`READ_BGP_PEER` 适配器成功回显的规范化结果载荷契约。
+
+    **不变量**
+
+    1. **Peer 身份必须回显并对齐**：`peer` 不是可选装饰。查询指定 Peer 却返回
+       另一个 Peer 的状态时，这次观测不能形成任何有效证据。
+    2. **状态封闭**：`bgp_state` 只能取 `BgpPeerState`；自由文本不被接受，
+       更不能把缺失补成 `Idle`。
+    3. **作用域可复核**：回显的 VRF 与 AFI/SAFI 必须与经校验的请求一致。
+    4. **计数器缺失不等于失败**：`remote_as` / `local_as` / `last_reset_reason`
+       允许缺失。它们只是诊断上下文，不参与本轮的 `EQUALS(session_state)` 裁决。
+    5. **`completeness` 相对于本对象**：`COMPLETE` 只表示“这个 Peer 的目标字段
+       被完整解析”，不表示设备上所有 Peer、所有会话属性都被观测。
+
+    Attributes:
+        vrf: 回显确认（或由已校验命令确定）的 VRF 名。
+        afi_safi: 请求的地址族上下文（BGP 侧的 `ipv4-unicast` 形式）。
+        peer: 回显声明的邻居地址。
+        bgp_state: 设备报告的会话状态；取值域见 `BgpPeerState`。
+        remote_as: 对端 AS 号；`None` 表示设备未报告。
+        local_as: 本地 AS 号；`None` 表示设备未报告。
+        last_reset_reason: 最近一次重置原因；`None` 表示未报告。
+        completeness: 本次观测对本对象的覆盖完整度。
+        config_epoch: 观测时的配置版本标签；`None` 表示未知。
+        state_epoch: 观测时的运行状态版本标签；`None` 表示未知。
+    """
+
+    vrf: str = Field(min_length=1)
+    afi_safi: Literal["ipv4-unicast", "ipv6-unicast"]
+    peer: IPvAnyAddress
+    bgp_state: BgpPeerState
+    remote_as: int | None = Field(default=None, gt=0, lt=2**32)
+    local_as: int | None = Field(default=None, gt=0, lt=2**32)
+    last_reset_reason: str | None = Field(default=None, min_length=1)
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+    @property
+    def scope_afi_safi(self) -> Literal["ipv4", "ipv6"]:
+        r"""把回显的 AFI/SAFI 组合映射为作用域里的单一 AFI（闭域映射）。"""
+        return _PEER_AFI_SAFI[self.afi_safi]
+
 
 
 class BgpPeerStatusCapability(StrictModel):

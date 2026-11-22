@@ -17,15 +17,38 @@ operation    Containerlab 内执行的命令（固定 argv）
 ============ ================================================================
 ``READ_BGP_PEER_STATUS``  ``show bgp vrf default ipv4 unicast summary json``
 ``READ_BGP_ROUTE``        ``show bgp vrf default ipv4 unicast <prefix> longer-prefixes json``
+``READ_BGP_PEER``         ``show bgp neighbors <peer> json``（default VRF）
+``READ_BGP_PEER``         ``show bgp vrf <vrf> neighbors <peer> json``（非默认 VRF）
 ============ ================================================================
 
-两条命令都通过 ``vtysh -d bgpd -c <command>`` 在目标容器内执行。
+以上命令都通过 ``vtysh -d bgpd -c <command>`` 在目标容器内执行。
 
 **作用域维度按视图区分**
 
 邻居摘要枚举的是“这台设备在该 VRF / AFI-SAFI 下配置的邻居”，不按表划分，因此
 ``table`` 不是该操作的必需维度；路由前缀视图则必须声明 ``table``（当前只有
-Loc-RIB）。两者的 `ReadScope` 形状相同，但“可以省略的维度”不同。
+Loc-RIB）。单邻居详情同样是“会话视图”，没有表维度。三者的 `ReadScope` 形状相同，
+但“可以省略的维度”不同。
+
+**单邻居详情为什么按 VRF 分两种写法**
+
+FRRouting 文档给出的是 ``show bgp neighbors <peer> json``，带 VRF 时使用显式选择器
+``show bgp vrf <vrf> neighbors <peer> json``。不强制所有版本都接受
+``vrf default`` 这种统一写法：默认 VRF 用已文档化的简写，非默认 VRF 用显式选择器。
+命令串属于适配器知识，通用契约只记 ``READ_BGP_PEER`` + ``{"peer": ...}``。
+
+**AFI/SAFI 与单邻居详情的关系**
+
+``show bgp neighbors <peer> json`` 读的是 BGP 会话状态，CLI 不接受 AFI/SAFI 选择器。
+因此作用域里的 ``afi_safi`` 只是 Claim 上下文，不构成“该地址族已使能/正在交换路由”
+的证据。这一点写在能力与 Checker 的文档里，不靠命令名暗示。
+
+**运行前必须在目标镜像上验证**
+
+命令语法有文档依据，但**不等于**目标 FRR 版本一定接受、也不等于 JSON 字段名与形状
+符合本模块的假设。上线前须在真实 Containerlab 镜像上跑
+``python -m anthill.network.lab_smoke --peer <ip>`` 逐项核对；解析器遇到任何不符
+一律失败（``DEVICE_OUTPUT_UNRECOGNISED``），不猜字段、不补默认值。
 """
 
 from __future__ import annotations
@@ -33,7 +56,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv4Network, IPv6Network, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Any, Final
 
 from anthill.contracts.enums import BgpPeerState, CoverageCompleteness
@@ -42,19 +65,30 @@ from anthill.contracts.network import ReadRequest
 
 READ_BGP_PEER_STATUS: Final = "READ_BGP_PEER_STATUS"
 READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
+READ_BGP_PEER: Final = "READ_BGP_PEER"
 
-SUPPORTED_OPERATIONS: Final = frozenset({READ_BGP_PEER_STATUS, READ_BGP_ROUTE})
+SUPPORTED_OPERATIONS: Final = frozenset({READ_BGP_PEER_STATUS, READ_BGP_ROUTE, READ_BGP_PEER})
 
 # 能力声明使用的版本标识：前者约束回显解析，后者约束语义解释。
 # 修改任何回显字段映射时都必须同步提升 PARSER_VERSION，否则旧证据会被错误复用。
 PARSER_VERSION: Final = "containerlab-frr-v1"
 SEMANTIC_MODEL_VERSION: Final = "bgp-route-v1"
 PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
+PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
 
 _PEER_STATES: Final = frozenset(state.value for state in BgpPeerState)
 # 单一定义源：适配器接受的会话状态与能力层解析共用同一个枚举，避免两处漂移。
 _DEFAULT_VRF: Final = "default"
 _SUPPORTED_TABLE: Final = "loc_rib"
+_PEER_AFI: Final = frozenset({"ipv4", "ipv6"})
+_AFI_LABEL: Final = {"ipv4": "ipv4-unicast", "ipv6": "ipv6-unicast"}
+
+#: 允许进入 vtysh 命令串的 VRF 名。
+#:
+#: 命令是固定模板拼装后交给 ``vtysh -c`` 的单参数，不经过 shell；但仍不能让
+#: 空格、引号或控制字符进入 CLI 文本——那会把“一个只读查询”变成“客户端自己
+#: 拼了一条命令”。因此只接受标识符字符集，长度设上限，且必须以字母或数字开头。
+_CLI_TOKEN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +100,11 @@ class FrrCommand:
         daemon: ``vtysh -d`` 的目标守护进程（``bgpd``）。
         command: 完整 CLI 文本；由固定模板与已校验参数拼装，不接受外部自由文本。
         device: 目标设备标识，用于构造与请求作用域一致的结果载荷。
-        prefix: 路由查询的精确前缀；邻居摘要查询为 ``None``。
+        prefix: 路由查询的精确前缀；非路由查询为 ``None``。
+        vrf: 本次命令实际作用到的 VRF；解析器据此复核回显作用域。
+        afi_safi: 请求声明的地址族（``ipv4`` / ``ipv6``）。
+            对单邻居详情它只是 Claim 上下文，不是 CLI 选择器。
+        peer: 单邻居详情查询的目标邻居地址；其他操作为 ``None``。
     """
 
     operation: str
@@ -74,6 +112,9 @@ class FrrCommand:
     command: str
     device: str
     prefix: IPv4Network | None = None
+    vrf: str = _DEFAULT_VRF
+    afi_safi: str = "ipv4"
+    peer: IPv4Address | IPv6Address | None = None
 
     def argv(self) -> tuple[str, ...]:
         r"""返回容器内执行的固定 argv。"""
@@ -92,8 +133,12 @@ def compile_read(request: ReadRequest) -> FrrCommand:
     Raises:
         UnsupportedCapability: 操作未注册，或作用域超出当前模板（非 default VRF、
             非 IPv4 unicast、非 Loc-RIB）。
-        ContractViolation: 必需参数缺失、类型不符或前缀非规范 CIDR。
+        ContractViolation: 必需参数缺失、类型不符、VRF 名不是合法 CLI 标识符，
+            或前缀/邻居地址非规范形式。
     """
+    if request.operation == READ_BGP_PEER:
+        return _compile_peer(request)
+
     scope = request.scope
     if scope.vrf is None:
         raise ContractViolation("BGP reads require an explicit VRF in scope")
@@ -139,6 +184,52 @@ def compile_read(request: ReadRequest) -> FrrCommand:
     raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
 
 
+def _compile_peer(request: ReadRequest) -> FrrCommand:
+    r"""编译“精确读取某个邻居会话状态”的命令。
+
+    **为什么不能复用邻居摘要**
+
+    摘要回答“有哪些邻居”，不回答“这个邻居现在是什么状态”。用一次摘要命中某条
+    记录去顶替精确查询，会把“集合里出现过它”偷换成“它现在处于该状态”。
+    因此这是一个独立操作，必须带 ``peer`` 参数。
+
+    **默认 VRF 用简写，非默认 VRF 用显式选择器**
+
+    两种写法都来自 FRR 文档；不要求所有版本都接受 ``vrf default`` 统一写法。
+    ``table`` 不参与：会话视图没有 RIB 维度。
+
+    Raises:
+        ContractViolation: 缺 VRF/AFI-SAFI、参数不是**恰好**一个 ``peer``、
+            VRF 名不是合法 CLI 标识符，或邻居地址不是单个 IP。
+    """
+    scope = request.scope
+    if scope.vrf is None:
+        raise ContractViolation("BGP peer reads require an explicit VRF in scope")
+    vrf = _cli_token(scope.vrf, "VRF")
+    if scope.afi_safi is None:
+        raise ContractViolation("BGP peer reads require an explicit AFI/SAFI in scope")
+    if scope.afi_safi not in _PEER_AFI:
+        raise ContractViolation(f"unsupported AFI/SAFI for {READ_BGP_PEER}: {scope.afi_safi}")
+    if set(request.args) != {"peer"}:
+        raise ContractViolation(f"{READ_BGP_PEER} requires exactly the peer argument")
+    peer = _exact_ip_address(request.args["peer"])
+    command = (
+        f"show bgp neighbors {peer} json"
+        if vrf == _DEFAULT_VRF
+        else f"show bgp vrf {vrf} neighbors {peer} json"
+    )
+    return FrrCommand(
+        READ_BGP_PEER,
+        "bgpd",
+        command,
+        request.device,
+        None,
+        vrf,
+        scope.afi_safi,
+        peer,
+    )
+
+
 def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
     r"""把 FRR JSON 回显解释为能力载荷。
 
@@ -148,7 +239,8 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
 
     Returns:
         - ``READ_BGP_PEER_STATUS``：邻居摘要载荷；
-        - ``READ_BGP_ROUTE``：与 ``BgpRouteResponse`` 对齐的路由载荷。
+        - ``READ_BGP_ROUTE``：与 ``BgpRouteResponse`` 对齐的路由载荷；
+        - ``READ_BGP_PEER``：与 ``BgpPeerDetailResponse`` 对齐的单邻居载荷。
 
     Raises:
         ValueError: 回显不是 JSON 对象、作用域头无法确认或字段不符合设备契约。
@@ -167,7 +259,37 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         if command.prefix is None:
             raise ValueError("BGP route command has no compiled prefix")
         return _parse_bgp_route(command, payload)
+    if command.operation == READ_BGP_PEER:
+        if command.peer is None:
+            raise ValueError("BGP peer command has no compiled peer")
+        return _parse_peer_detail(command, payload)
     raise ValueError(f"no parser for {command.operation}")
+
+
+def _cli_token(value: object, label: str) -> str:
+    r"""校验一个将进入 CLI 命令串的标识符。
+
+    命令虽然不经过 shell，但仍不能让空格、引号或分号进入 ``vtysh -c`` 的文本：
+    那等于允许调用方在固定模板之后追加自己的命令片段。这里只放行标识符字符集。
+    """
+    if not isinstance(value, str) or _CLI_TOKEN.fullmatch(value) is None:
+        raise ContractViolation(f"{label} is not a valid CLI identifier: {value!r}")
+    return value
+
+
+def _exact_ip_address(value: object) -> IPv4Address | IPv6Address:
+    r"""校验并返回单个规范化 IP 地址（不接受前缀长度或掩码写法）。"""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ContractViolation("READ_BGP_PEER requires a single peer IP address")
+    try:
+        address = ip_address(value)
+    except ValueError as exc:
+        raise ContractViolation(f"invalid peer address: {value!r}") from exc
+    if str(address) != value:
+        # 例如 "192.000.002.001"：不静默改写成另一个地址，避免请求与回显对不上。
+        raise ContractViolation(f"peer address is not canonical: {value!r}")
+    return address
+
 
 
 def _exact_ipv4_prefix(value: object) -> IPv4Network:
@@ -253,6 +375,81 @@ def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_peer_detail(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析 ``show bgp [vrf <vrf>] neighbors <peer> json``。
+
+    **只接受一种已文档化的字段形状**
+
+    ``peer`` / ``bgpState`` / ``remoteAs`` / ``localAs`` / ``lastResetReason``。
+    不做大小写别名、不按前缀猜字段：不同 FRR 版本若改字段名，应当提升
+    ``PARSER_VERSION`` 并显式扩展本函数，而不是让旧证据在新语义下继续被复用。
+
+    **三条不可放宽的复核**
+
+    1. **Peer 身份对齐**：回显里的 ``peer`` 必须存在且等于请求的地址。
+       查询指定 Peer 却返回另一个 Peer 的状态，不能形成任何有效证据——
+       这正是“精确查询”相对于“枚举后挑一条”的全部价值。
+    2. **会话状态封闭**：``bgpState`` 必须存在且属于 `BgpPeerState`；
+       缺失或未知取值一律失败，不能补成 ``Idle``。
+    3. **VRF 仅在回显给出时复核**：单邻居详情不一定回显 ``vrfName``。
+       给出时必须与编译命令使用的 VRF 一致；未给出时不伪造“已确认”，
+       作用域由**已校验的 argv** 保证，而不是由回显文字保证。
+
+    计数器与覆盖：单条详情就是本次请求的完整目标，解析成功即 ``COMPLETE``；
+    截断回显由 `salvage_truncated_read` 产出 ``PARTIAL``，不经过本函数。
+    """
+    if command.peer is None:
+        raise ValueError("BGP peer command has no compiled peer")
+    peer = payload.get("peer")
+    if not isinstance(peer, str):
+        raise ValueError("BGP peer detail does not echo the peer identity")
+    if peer != str(command.peer):
+        raise ValueError(
+            f"BGP peer detail reports {peer}, which is not the requested peer {command.peer}"
+        )
+
+    vrf = payload.get("vrfName")
+    if vrf is not None:
+        if not isinstance(vrf, str) or vrf != command.vrf:
+            raise ValueError("BGP peer detail echoes a different VRF")
+    vrf_id = payload.get("vrfId")
+    if vrf_id is not None and type(vrf_id) is not int:
+        raise ValueError("BGP peer detail vrfId is not an integer")
+
+    state = payload.get("bgpState")
+    if not isinstance(state, str) or state not in _PEER_STATES:
+        # 状态是封闭枚举；缺失或自由文本都说明这次回显不能形成状态事实。
+        raise ValueError("BGP peer detail does not report a recognised bgpState")
+
+    remote_as = _optional_as(payload, "remoteAs")
+    local_as = _optional_as(payload, "localAs")
+    reason = payload.get("lastResetReason")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("BGP peer detail lastResetReason is not a string")
+
+    return {
+        "vrf": command.vrf,
+        "afi_safi": _AFI_LABEL[command.afi_safi],
+        "peer": peer,
+        "bgp_state": state,
+        "remote_as": remote_as,
+        "local_as": local_as,
+        # 空字符串不是“原因”，等价于设备没报告。
+        "last_reset_reason": reason or None,
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }
+
+
+def _optional_as(payload: dict[str, Any], key: str) -> int | None:
+    r"""读取可选 AS 号：缺失允许，出现则必须是 1..2^32-1 的整数。"""
+    value = payload.get(key)
+    if value is None:
+        return None
+    if type(value) is not int or not 1 <= value < 2**32:
+        raise ValueError(f"BGP peer detail {key} is not a valid AS number")
+    return value
+
+
 def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
     r"""解析 ``show bgp ... <prefix> longer-prefixes json``。
 
@@ -321,6 +518,12 @@ _MAX_SALVAGED_PATHS: Final = 64
 
 _VRF_NAME_PATTERN: Final = re.compile(r'"vrfName"\s*:\s*"([^"]*)"')
 _VRF_ID_PATTERN: Final = re.compile(r'"vrfId"\s*:\s*(-?\d+)')
+# 单邻居详情的字段级打捞：只接受**被引号闭合**的字符串值。被截断的值不闭合，
+# 因此不会匹配——这正是不用 `\d+` 打捞 AS 号的原因（`65001` 被切成 `650` 时
+# 仍然“像个数字”，会被静默当成另一个 AS）。
+_PEER_FIELD_PATTERN: Final = re.compile(r'"peer"\s*:\s*"([^"]*)"')
+_PEER_STATE_FIELD_PATTERN: Final = re.compile(r'"bgpState"\s*:\s*"([^"]*)"')
+_PEER_RESET_FIELD_PATTERN: Final = re.compile(r'"lastResetReason"\s*:\s*"([^"]*)"')
 
 
 def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | None:
@@ -334,27 +537,32 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
 
     **安全边界**
 
-    1. 只接受**与请求精确匹配**的条目：`network` + `prefixLen` 必须等于请求前缀，
-       且该路径被标为 `bestpath` 与 `valid`；任何一条完整对象形状异常即整体放弃，
+    1. 只接受**与请求精确匹配**的条目：路由条目要求 `network` + `prefixLen` 等于
+       请求前缀且被标为 `bestpath` 与 `valid`；邻居详情要求回显里能读到
+       **唯一的** ``peer`` 字段且等于请求地址。任何一条完整对象形状异常即整体放弃，
        不做“跳过坏记录继续用好的”。
-    2. 必须能在保留文本中确认 default VRF 头（`vrfName` / `vrfId`）；确认不了就放弃，
-       因为无法证明这段回显来自被请求的表。
+    2. 必须能在保留文本中确认作用域头（路由视图的 `vrfName` / `vrfId`）；
+       确认不了就放弃，因为无法证明这段回显来自被请求的表。
     3. 一条完整条目都没有 → 返回 `None`，由调用方保持失败（`OUTPUT_TRUNCATED`）。
        绝不能返回空 `routes`：那会被下游读成“没有这条路由”。
     4. 载荷的 `completeness` 固定为 `PARTIAL`，于是
        `can_prove_absence` 恒为 `False`——截断输出永远不能构成负向证明。
 
-    目前只实现 `READ_BGP_ROUTE`：它的响应里每个前缀键对应一个独立数组，
-    可以逐对象用 `raw_decode` 判定“这个对象收全了没有”。邻居摘要的
-    `peers` 是“地址 → 对象”的映射，逐个打捞需要同时确认键与值，留作后续能力。
+    **单邻居详情的打捞边界更窄**
+
+    只回收 ``peer`` / ``bgpState`` / ``lastResetReason`` 三个**闭合字符串**，
+    AS 号一律留空：数字没有闭合分隔符，被截断的 `65001` 与 `650` 无法区分。
+    “截断文本里出现了 Established”本身不够——必须同时读到属于目标 Peer 的身份字段。
 
     Args:
-        command: 产生该回显的命令（含已校验的精确前缀）。
+        command: 产生该回显的命令（含已校验的精确前缀或邻居地址）。
         raw: 受 `max_stream_bytes` 限制后保留下来的标准输出原始字节。
 
     Returns:
         可交给能力层解释的载荷；无法安全打捞时返回 `None`。
     """
+    if command.operation == READ_BGP_PEER:
+        return _salvage_peer_detail(command, raw)
     if command.operation != READ_BGP_ROUTE or command.prefix is None:
         return None
     prefix = command.prefix
@@ -396,6 +604,41 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
         "routes": selected,
         "completeness": str(CoverageCompleteness.PARTIAL),
     }
+
+
+def _salvage_peer_detail(command: FrrCommand, raw: bytes) -> dict[str, Any] | None:
+    r"""从截断文本里回收“属于目标 Peer 且状态值闭合”的那一条状态见证。
+
+    只有**唯一**的 ``peer`` 字段且等于请求地址时才继续；``bgpState`` 同样必须唯一、
+    被引号闭合且是已知状态。命中多个或不匹配都返回 `None`——宁可保持失败，
+    也不把“别的 Peer 的状态”当成目标 Peer 的见证。
+    """
+    if command.peer is None:
+        return None
+    text = raw.decode("utf-8", errors="ignore")
+    peers = _PEER_FIELD_PATTERN.findall(text)
+    states = _PEER_STATE_FIELD_PATTERN.findall(text)
+    reasons = _PEER_RESET_FIELD_PATTERN.findall(text)
+    if (
+        peers != [str(command.peer)]
+        or len(states) != 1
+        or states[0] not in _PEER_STATES
+        # 多个原因字段说明保留文本里不止一条邻居记录：无法判断哪条属于目标 Peer。
+        or len(reasons) > 1
+    ):
+        return None
+    return {
+        "vrf": command.vrf,
+        "afi_safi": _AFI_LABEL[command.afi_safi],
+        "peer": peers[0],
+        "bgp_state": states[0],
+        # 数字字段在截断文本里无法证明闭合，留空；未报告不是“值为空”。
+        "remote_as": None,
+        "local_as": None,
+        "last_reset_reason": reasons[0] if reasons and reasons[0] else None,
+        "completeness": str(CoverageCompleteness.PARTIAL),
+    }
+
 
 
 def _truncated_confirms_default_vrf(text: str) -> bool:
