@@ -1,4 +1,4 @@
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
@@ -464,10 +464,15 @@ class EvidenceRef(StrictModel):
     - 本类目前**没有任何生产实例化点**：`Evidence` Ledger 落库的是
       `EvidenceRecord`（整条证据 + 结构化事实），`EvidenceRef` 只在文档与
       后续设计中被引用（`grep "EvidenceRef("` 仅命中本类定义）。
-    - 从“一份配置回显”派生出“多条带位置/范围的 EvidenceRef”需要片段选择器
-      （ConfigPath / 行范围 / AST 节点），属于 **T12（最小 EvidenceSpan）** 的范围。
-    - 因此在 T12 完成前，不得把 `EvidenceRef` 展示为可用能力，也不得以
-      “已定义 EvidenceRef”推断“已支持多片段证据”。
+    - 从“一份配置回显”派生出“多条带位置/范围的引用”需要片段选择器
+      （`ConfigPath` / 行范围 / AST 节点），属于 **T12（最小 EvidenceSpan）** 的范围。
+    - **Step 2 / 2-0 的实测决定**：本类明确「不包含内容选择器」，因此**不用它**
+      承载来源片段；片段选择器落在 `EvidenceRecord.source_span`（连同
+      `source_config_digest`），`EvidenceRecord` 仍是 Ledger 中唯一的权威证据记录。
+      本类继续保持轻量引用契约，不新增等价的 Source Reference 类型。
+    - 因此在 T12 的生产实例化完成前，不得把 `EvidenceRef` 展示为可用能力，也不得
+      以“已定义 EvidenceRef”推断“已支持多片段证据”；同理，2-0 落地了
+      `source_span` 也**不等于** 2-c 已完成多 Evidence 派生（解释器仍是单元素产出）。
 
     本类只校验两个 ID 非空以及字段类型。以下内容不在模型内：
 
@@ -497,6 +502,60 @@ class EvidenceRef(StrictModel):
     version: VersionAnchor
 
 
+class ConfigPath(StrictModel):
+    r"""一次配置观测中某个逻辑片段的来源定位（Step 2 / 2-0 冻结）。
+
+    **它是什么**
+
+    指向 `ObservationRecord` 原始回显里的一个片段，供人工复核与谱系追踪。
+    它是**来源元数据**，不是事实本身，也不是 `Coverage`：
+    `section` / `view` 描述「这份配置从哪个视图读来」，`blocks` 描述「这条语句
+    位于哪些配置块之内」，都不参与事实身份。
+
+    **为什么要有双行号**
+
+    `line_start` / `line_end` 相对**剥离 banner 后的规范化配置正文**（解析器使用的
+    行号）；`raw_line_start` / `raw_line_end` 相对**含 banner / 警告的原始 Observation
+    输出**。只保留前者，人工复核时无法准确定位原始采集内容；只保留后者，解析器的
+    块路径与行号又对不上。
+
+    **恒定偏移不变量**
+
+    \[
+    \texttt{raw\_line\_start} - \texttt{line\_start}
+    = \texttt{raw\_line\_end} - \texttt{line\_end}
+    \]
+
+    同一片段的 banner 偏移必须一致。这不只是格式约束：它**强制 2-a 在写入
+    Snapshot 前把 banner / stderr 噪声与配置正文彻底分离并显式记录偏移**，
+    而不是让"跳过前 N 行"这类脆弱规则渗进契约。若 Gateway 把警告混进正文中部，
+    构造 `ConfigPath` 会直接失败，而不是产出一条定位不准的证据。
+
+    **不变量**
+
+    1. 两个行区间都非空且 1-based；
+    2. 偏移恒定（见上）；
+    3. `blocks` 是块头链原样保留（含 ASN / AFI / VRF），不在这里解释语义；
+       语义上下文由 `ConfigContext` 承担，两者不重复维护。
+    """
+
+    blocks: tuple[str, ...]
+    section: str = Field(min_length=1)
+    view: str = Field(min_length=1)
+    line_start: int = Field(ge=1)
+    line_end: int = Field(ge=1)
+    raw_line_start: int = Field(ge=1)
+    raw_line_end: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _line_ranges_are_consistent(self) -> "ConfigPath":
+        if self.line_end < self.line_start or self.raw_line_end < self.raw_line_start:
+            raise ValueError("ConfigPath line ranges must be non-empty")
+        if self.raw_line_start - self.line_start != self.raw_line_end - self.line_end:
+            raise ValueError("ConfigPath banner offset must be constant across the span")
+        return self
+
+
 class EvidenceRecord(StrictModel):
     r"""受版本、覆盖与来源上下文约束的结构化网络证据记录（L2 Evidence Record）。
 
@@ -515,17 +574,22 @@ class EvidenceRecord(StrictModel):
     - $\Omega$ 为 `EvidenceOrigin` 空间；
     - $\mathcal V$ 为版本标识字符串空间。
 
-    一条证据记录是十一元组
+    一条证据记录是十三元组
 
     \[
     e = (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}, k_{\mathrm{subj}}, \phi,
     \kappa_{\mathrm{cov}}, a, \omega, c_{\mathrm{op}},
-    v_{\mathrm{parse}}, v_{\mathrm{model}})
+    v_{\mathrm{parse}}, v_{\mathrm{model}}, \ell, \delta)
     \in \mathcal I_E \times \mathcal I_O \times \mathcal I_C \times \mathcal K_S
     \times \mathcal D_{\mathrm{fact}} \times \mathcal C \times \mathcal A
     \times \Omega \times (\Sigma^{+} \cup \{\bot\})
-    \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\}),
+    \times \Sigma^{+} \times (\Sigma^{+} \cup \{\bot\})
+    \times (\mathcal L \cup \{\bot\}) \times (\mathcal H \cup \{\bot\}),
     \]
+
+    其中 $\mathcal L$ 为配置来源片段空间（`ConfigPath`），$\mathcal H$ 为配置内容
+    摘要空间（`sha256:<64hex>`）。末尾两项是 **Step 2 / 2-0 新增的可选字段**：
+    非配置证据取 $\bot$，历史记录反序列化后同样取 $\bot$，不重算、不重解释。
 
     其中：
 
@@ -557,6 +621,8 @@ class EvidenceRecord(StrictModel):
     | $c_{\mathrm{op}}$ | 产出该事实的能力操作标识 | `capability` |
     | $v_{\mathrm{parse}}$ | 解析器版本 | `parser_version` |
     | $v_{\mathrm{model}}$ | 语义模型版本 | `semantic_model_version` |
+    | $\ell$ | 配置来源片段定位（可选） | `source_span` |
+    | $\delta$ | 配置内容摘要（可选） | `source_config_digest` |
 
     **不变量与关键语义**
 
@@ -579,6 +645,15 @@ class EvidenceRecord(StrictModel):
        当 `fact` 表示某实体不存在（如 `{"present": false}`）时，
        该证据能够成立的前提是其 `coverage` 满足完全覆盖与闭域假定
        （`can_prove_absence(...) == True`），否则解释器只能签发未完成/未知状态。
+
+    5. **配置来源是可选增强，不是第二套权威存储（Step 2 / 2-0）**：
+       `source_span` / `source_config_digest` 只描述「这条事实从哪份配置、哪个片段
+       来」，**不复制** `coverage` / `version` / `origin` / `capability` 等权威字段。
+       一份 Observation 可以派生多条带不同 `source_span` 的 `EvidenceRecord`，
+       它们共享 `observation_id`（不变量 2、3 的 Lineage 约束依然成立）。
+       两者为 `None` 时表示「不是配置片段」，**不是**「与任意配置兼容」；
+       组合配置材料前必须经过 `config_facts_can_be_combined`（`evidence/applicability.py`），
+       不能因为字段存在就假定可组合。
 
     **特别不能混同的事**
 
@@ -630,6 +705,9 @@ class EvidenceRecord(StrictModel):
             不等于“任何能力都可以解释它”。
         parser_version: 提取该证据的解析器版本 $v_{\mathrm{parse}}$，必须非空。
         semantic_model_version: 关联的语义模型版本 $v_{\mathrm{model}}$，可选。
+        source_span: 配置来源片段定位 $\ell$；非配置证据与历史记录为 `None`。
+        source_config_digest: 配置内容摘要 $\delta$，格式固定为
+            `sha256:<64hex>`（规范化配置正文）；`None` 表示未声明，不是通配。
     """
 
     evidence_id: str = Field(min_length=1)
@@ -643,3 +721,7 @@ class EvidenceRecord(StrictModel):
     capability: str | None = Field(default=None, min_length=1)
     parser_version: str = Field(min_length=1)
     semantic_model_version: str | None = Field(default=None, min_length=1)
+    source_span: ConfigPath | None = None
+    source_config_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
+    )

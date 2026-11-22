@@ -145,6 +145,73 @@ def assess_joint_applicability(
     )
 
 
+def config_facts_can_be_combined(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> bool:
+    r"""第一版**保守**的配置事实组合判据（Step 2 / 2-0 冻结）。
+
+    **为什么必须独立存在**
+
+    `assess_joint_applicability` 要求 `left.subject_key == right.subject_key`，且
+    `_compare_versions` 只比较 `config_epoch` / `state_epoch` /
+    `semantic_model_version`。但配置组合恰恰要把 **Peer 配置 / Peer Group /
+    Route-map 定义 / Prefix-list** 这些**不同主体**的事实放在一起；而且
+    `config_epoch = clab:<lab>:<engine>` 是**部署级标识**，同一部署内改配置
+    （例如加入 `FROM-ISP deny 5`）它不会变。仅靠现有判据，10:00 的绑定与 10:05
+    的策略定义会被错误地联合解释。
+
+    **保存 Digest 不等于检查 Digest**：`EvidenceRecord.source_config_digest` 已经
+    落库，本函数才让它在裁决前真正生效。
+
+    **判据**
+
+    \[
+    \operatorname{Combinable}(e_1,e_2) \iff
+    \mathrm{cid}_1=\mathrm{cid}_2
+    \ \land\ \mathrm{oid}_1=\mathrm{oid}_2
+    \ \land\ \delta_1=\delta_2\neq\bot
+    \]
+
+    优先要求两条事实来自**同一份 Configuration Snapshot**：同 Case、同 Observation、
+    同配置内容摘要。这是第一版最保守、最简单的规则。
+
+    **六条语义边界**
+
+    1. **不是通用适用性函数**：它只管「配置材料之间能否组合」，不返回
+       `EvidenceApplicability` 三值，也不替代 `assess_applicability`。
+       - 判断**一条独立的直接绑定**是否存在：可以单独使用它的完整正向见证，
+         **不调用**本函数；
+       - 把多个配置事实**组合**成有效配置语义时：必须先过本函数。
+    2. **不要求同 `subject_key`**（与 `assess_joint_applicability` 的关键区别）：
+       组合对象天然是不同主体的事实。
+    3. **`view` 已由 `observation_id` 覆盖**：2-a 规定一次读取只发一条命令、不同
+       视图不合并成一份 Snapshot，因此同 Observation 隐含同视图。跨 Snapshot
+       组合时 `view` 必须显式参与完整性审查，那是后续扩展，本函数不放宽。
+    4. **Digest 不等 ≠ `INCONSISTENT`**：$\delta$ 是**来源快照身份**，不是任意两份
+       配置的全局等价判据。不同视图的全文 Digest 不等，不表示其中相同的配置事实
+       必然冲突。本函数返回 `False` 的含义只有「**不可组合**」，绝不签发冲突结论。
+       将来跨 Snapshot 组合需按配置版本、读取时间窗口、视图完整性与设备配置
+       变更记录建立兼容规则。
+    5. **`None` 不是通配**：任一 $\delta=\bot$ → 不可组合，不猜「大概是同一份」。
+    6. **不代替 State Epoch**：配置与运行状态之间的因果关系仍由
+       `assess_applicability` 的时间 / Epoch / $\mu$ 判据单独检查；本函数只管
+       配置材料之间。
+
+    Args:
+        left: 第一条配置事实证据。
+        right: 第二条待组合的配置事实证据。
+
+    Returns:
+        `True` 仅当两条事实可安全地在同一配置状态下联合解释。
+    """
+    return (
+        left.case_id == right.case_id
+        and left.observation_id == right.observation_id
+        and left.source_config_digest is not None
+        and left.source_config_digest == right.source_config_digest
+    )
+
+
 def _compare_versions(*pairs: tuple[str | None, str | None]) -> EvidenceApplicability:
     r"""对多组 (实际版本, 目标版本) 元组进行三值对比。
 
