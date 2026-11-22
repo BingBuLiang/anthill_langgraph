@@ -25,9 +25,11 @@ from anthill.case.context import initial_case_context, seed_context_needs
 from anthill.case.interpretation import classify_symptom_type, draft_interpretation
 from anthill.case.scoping import initialize_scope
 from anthill.case.scoping_seed import (
-    AGENT_PROVENANCE,
+    PRIOR_PROVENANCE,
     SEED_PROVENANCE,
+    combine_scope_priors,
     merge_scope_priors,
+    operator_scope_prior,
     seed_initial_scoping,
 )
 from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
@@ -38,6 +40,7 @@ from anthill.contracts.scopes import (
     ContextNeedKind,
     ContextNeedProposal,
     InvestigationScope,
+    NeedAnswerTarget,
     ScopePrior,
     ScopeReadiness,
 )
@@ -162,7 +165,7 @@ def test_seeded_proposals_become_pending_needs_with_a_source() -> None:
     }
     # 来源标记写进范围理由：没有新增枚举或状态模型，但能审计到“谁提的”。
     assert f"{SEED_PROVENANCE}: 2 candidate domain(s) and 1 context need(s)" in scope.rationale
-    assert AGENT_PROVENANCE not in scope.rationale
+    assert PRIOR_PROVENANCE not in scope.rationale
 
 
 def test_replaying_the_same_snapshot_does_not_add_needs_or_bump_revision() -> None:
@@ -265,7 +268,7 @@ def test_agent_proposals_are_added_but_never_erase_the_seed() -> None:
     # 需求是并集：内置两条（对象身份、逻辑关系）+ Agent 一条（问句不同）。
     assert len(scope.context_need_seeds) == 3
     assert f"{SEED_PROVENANCE}:" in scope.rationale
-    assert f"{AGENT_PROVENANCE}: 2 candidate domain(s) and 1 context need(s)" in scope.rationale
+    assert f"{PRIOR_PROVENANCE}: 2 candidate domain(s) and 1 context need(s)" in scope.rationale
 
 
 def test_a_duplicate_question_keeps_the_builtin_version() -> None:
@@ -334,3 +337,113 @@ def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() 
         "READ_BGP_ROUTE",
         "READ_BGP_PEER_STATUS",
     }
+
+
+# --------------------------------------- 协议域已知时的条件化播种
+
+
+def _peer_leads(proposals) -> list[ContextNeedProposal]:
+    return [
+        proposal
+        for proposal in proposals
+        if proposal.answer_target is NeedAnswerTarget.BGP_PEER_LEAD
+    ]
+
+
+def test_an_accepted_bgp_domain_seeds_one_peer_lead_for_the_named_device() -> None:
+    r"""协议域已确立时补一条**精确**的邻居发现需求，而不是模糊的“看看 BGP”。"""
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+
+    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
+
+    assert seeded is not None
+    (lead,) = _peer_leads(seeded.context_need_proposals)
+    assert lead.kind is ContextNeedKind.LOGICAL_RELATION
+    assert lead.related_object_hints == ("CE",)
+    assert "CE" in lead.question
+    # 目的里写清边界：不声称会话 Established，也不声称这条线索解释症状。
+    assert "not claim the session is established" in lead.purpose
+    # 没有确定性判据的协议上下文需求仍在：它不能被这条需求替代。
+    assert any(
+        proposal.kind is ContextNeedKind.PROTOCOL_CONTEXT
+        for proposal in seeded.context_need_proposals
+    )
+
+
+def test_without_an_accepted_domain_nothing_is_seeded_for_bgp() -> None:
+    r"""播种不从问句关键词反推协议：没有已确立的协议域就只有症状级需求。"""
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+
+    seeded = seed_initial_scoping(task)
+
+    assert seeded is not None
+    assert _peer_leads(seeded.context_need_proposals) == []
+
+
+def test_an_unrelated_accepted_domain_does_not_seed_bgp() -> None:
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+
+    seeded = seed_initial_scoping(task, accepted_protocol_domains=("ospf",))
+
+    assert seeded is not None
+    assert _peer_leads(seeded.context_need_proposals) == []
+
+
+def test_a_peer_lead_needs_a_bindable_device() -> None:
+    r"""只有地址线索时不为“所有可读设备”播种：没有对象就没有这次读取。"""
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("10.9.9.9",))
+
+    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
+
+    assert seeded is not None
+    assert _peer_leads(seeded.context_need_proposals) == []
+
+
+def test_operator_protocol_hint_reaches_the_scope_through_review() -> None:
+    r"""操作者的提示和 Agent 提议走同一条核定通路，并真的带来一条可裁决需求。"""
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+    prior = operator_scope_prior((" BGP ", "bgp"), rationale="operator asked for bgp")
+
+    scope = scope_for(task, prior=prior)
+
+    assert scope.protocol_domains == frozenset({"bgp"})
+    (lead,) = _peer_leads(scope.context_need_seeds)
+    assert lead.related_object_hints == ("CE",)
+    assert f"{PRIOR_PROVENANCE}:" in scope.rationale
+
+
+def test_operator_protocol_hint_without_a_reason_is_dropped() -> None:
+    r"""没有理由的协议域与猜测无异：核定阶段丢弃，不留半条方向。"""
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+    prior = operator_scope_prior(("bgp",), rationale="")
+
+    scope = scope_for(task, prior=prior)
+
+    assert scope.protocol_domains == frozenset()
+    assert _peer_leads(scope.context_need_seeds) == []
+    assert "dropped" in scope.rationale
+
+
+def test_operator_and_agent_domains_are_unioned_before_review() -> None:
+    operator = operator_scope_prior(("bgp",), rationale="operator asked for bgp")
+    agent = ScopePrior(
+        protocol_domains=("ospf",),
+        context_need_proposals=(
+            ContextNeedProposal(
+                kind=ContextNeedKind.OBJECT_IDENTITY,
+                question="Which device runs OSPF?",
+                purpose="locate the ospf speaker",
+                related_object_hints=("CE",),
+                related_symptom_indices=(0,),
+            ),
+        ),
+        rationale="the agent reads the report as an ospf adjacency problem",
+    )
+
+    merged = combine_scope_priors(operator, agent)
+
+    assert merged is not None
+    assert merged.protocol_domains == ("bgp", "ospf")
+    # 理由也拼接：任一方都不能“借”另一方的理由过关。
+    assert "operator asked for bgp" in merged.rationale
+    assert "ospf adjacency" in merged.rationale

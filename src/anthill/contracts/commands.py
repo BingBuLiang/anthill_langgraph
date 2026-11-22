@@ -41,6 +41,9 @@ class StartDiagnosisCommand(StrictModel):
         requested_read_devices: 希望授予只读访问的设备；**尚不是授权**，
             必须由 Host 按可信清单与策略核定。
         excluded_fault_targets: 不作为故障定位目标的设备；不自动禁止读取。
+        protocol_domains: 操作者显式指定的协议域提示（例如 `bgp`）。
+            它是**方向**而不是事实，也不是授权：仍需经 `ScopePrior` 核定才进入
+            范围，且不改变 `CanRead`。
     """
 
     case_id: str = Field(min_length=1)
@@ -48,6 +51,7 @@ class StartDiagnosisCommand(StrictModel):
     question: str = Field(min_length=1)
     requested_read_devices: set[str] = Field(min_length=1)
     excluded_fault_targets: set[str] = Field(default_factory=set)
+    protocol_domains: frozenset[str] = Field(default_factory=frozenset)
 
 
 class CaseRunResult(StrictModel):

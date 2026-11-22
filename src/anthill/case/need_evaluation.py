@@ -73,6 +73,20 @@ CaseContext (RESOLVED + resolution_refs)
 的问题交给 Scoping / General Diagnosis 决定是否值得继续查，好过为了让状态好看而
 临时写一条类型匹配规则。
 
+**同一类型的两种问法：存在性与枚举**
+
+`LOGICAL_RELATION` 默认按**枚举**解释：只给设备线索时，问的是“这台设备有哪些
+BGP 邻居”，单条见证不能证明清单完整，因此要求证据覆盖 `COMPLETE`。
+
+“先找到一条邻居线索”是另一个问题，判据更弱：需求携带
+`answer_target=BGP_PEER_LEAD` 时，只要有一条身份完整、来源可担责、有活动证据的
+`BGP_PEER_ON_DEVICE` 就可以回答。两种问法共用同一份关系与证据，差别只在充分性：
+
+| 问法 | 一条正向见证 | 空清单 |
+| --- | --- | --- |
+| `BGP_PEER_LEAD`（存在性） | 足够 | 不足以回答，也不能断言“没有” |
+| 默认（枚举） | 只有覆盖 `COMPLETE` 时足够 | 只能说明本次没列出，仍不是负向证明 |
+
 **对象身份可以由设备目录回答**
 
 “实验环境里哪台设备是 CE”不需要先产生一条网络关系。`AttestedInventory` 携带来源
@@ -91,7 +105,8 @@ CaseContext (RESOLVED + resolution_refs)
 - `PHYSICAL_ADJACENCY`：只接受 `PHYSICAL_LINK`，`REPORTED_CONNECTIVITY` 只算相关；
 - `LOGICAL_RELATION`：`VRRP_INSTANCE_ON_INTERFACE`、`BGP_PEER_CONFIGURED` 与
   `BGP_PEER_ON_DEVICE`。BGP 枚举关系必须匹配全部对象线索；指定邻居地址时可用
-  单条正向见证，只给出设备等作用域线索时则要求枚举覆盖为 `COMPLETE`；
+  单条正向见证，只给出设备等作用域线索时则要求枚举覆盖为 `COMPLETE`——除非需求
+  带 `answer_target=BGP_PEER_LEAD`，此时明确只要求“有一条邻居线索”；
 - `CONFIG_DEPENDENCY`：`ROUTE_MAP_BOUND_TO_PEER`；
 - `PROTOCOL_CONTEXT`：任意关系都相关，但没有确定性条件——关系不携带实例运行状态；
 - `INTENT_CLARIFICATION`：没有确定性条件——没有设计意图来源。
@@ -108,8 +123,8 @@ BGP 枚举的完整性限于证据所覆盖的设备、VRF 和地址族。视图
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from anthill.case.context import resolve_context_need
@@ -124,6 +139,7 @@ from anthill.contracts.relations import (
     NetworkRelationType,
     RelationOrigin,
 )
+from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.context import NetworkContextView
 from anthill.verification.objects import validate_object
@@ -346,6 +362,45 @@ _ANSWER_REQUIREMENTS: dict[ContextNeedKind, NeedAnswerRequirement | None] = {
 r"""每类需求的回答条件；`None` 表示第一版还没有确定性条件。"""
 
 
+@dataclass(frozen=True, slots=True)
+class NeedAnswerTargetCriterion:
+    r"""一条**具名回答目标**的固定判据。
+
+    `ContextNeedKind` 决定“去哪找”，具名目标决定“找到什么才算数”。每个目标在
+    这里写死三件事，而不是让提议方传关系类型集合：
+
+    - 哪些关系类型可以回答（`relation_types`）；
+    - 是否要求枚举覆盖完整（`requires_complete_enumeration`）；
+    - 一句话说明边界（`rationale`），供展示与审计。
+
+    Attributes:
+        target: 对应的封闭枚举值。
+        relation_types: 足以回答该目标的关系类型。
+        requires_complete_enumeration: 为 `True` 时只接受 `COMPLETE` 覆盖的
+            证据；为 `False` 时一条可信正向见证即可（空结果仍不是负向证明）。
+        rationale: 边界说明。
+    """
+
+    target: NeedAnswerTarget
+    relation_types: frozenset[NetworkRelationType]
+    requires_complete_enumeration: bool
+    rationale: str
+
+
+_ANSWER_TARGETS: dict[NeedAnswerTarget, NeedAnswerTargetCriterion] = {
+    NeedAnswerTarget.BGP_PEER_LEAD: NeedAnswerTargetCriterion(
+        target=NeedAnswerTarget.BGP_PEER_LEAD,
+        relation_types=frozenset({NetworkRelationType.BGP_PEER_ON_DEVICE}),
+        requires_complete_enumeration=False,
+        rationale=(
+            "one observed, fully identified BGP peer on the named device is a usable "
+            "lead; it does not claim the listing is complete or the session is up"
+        ),
+    ),
+}
+r"""具名回答目标 → 判据。新增一种问题必须在这里新增一条判据。"""
+
+
 def resolve_answer_requirement(need: ContextNeed) -> NeedAnswerRequirement | None:
     r"""取得这条需求的回答条件；没有确定性条件时返回 `None`。
 
@@ -417,6 +472,10 @@ def evaluate_context_need(
                 "keep it open for scoping or general diagnosis"
             ),
         )
+    criterion = _answer_target_criterion(need)
+    if criterion is not None:
+        # 具名目标只收窄“哪些关系能回答”，不改变来源、身份与版本要求。
+        requirement = replace(requirement, relation_types=criterion.relation_types)
 
     answered_by_inventory = _inventory_answer(need, requirement, inventory, target)
     if answered_by_inventory is not None:
@@ -454,7 +513,7 @@ def evaluate_context_need(
             if not hints or not hints <= _identity_values(relation):
                 continue
             peer = relation.source_object.identity["peer"]
-            if need.kind is ContextNeedKind.LOGICAL_RELATION and peer.casefold() not in hints:
+            if _requires_complete_listing(need, hints, peer):
                 refs = tuple(
                     ref
                     for ref in refs
@@ -529,6 +588,38 @@ def resolve_need_if_sufficient(
 
 
 # ------------------------------------------------------------------ internals
+
+
+def _answer_target_criterion(need: ContextNeed) -> NeedAnswerTargetCriterion | None:
+    r"""取这条需求的具名回答目标判据；`answer_target=None` 时返回 `None`。
+
+    返回 `None` 表示“沿用需求类型的默认条件”，不是“任何材料都算”。枚举是封闭的，
+    因此这里不需要兜底分支：新增取值必须同时新增判据，否则导入期就会失败。
+    """
+    if need.answer_target is None:
+        return None
+    return _ANSWER_TARGETS[need.answer_target]
+
+
+def _requires_complete_listing(
+    need: ContextNeed, hints: Collection[str], peer: str
+) -> bool:
+    r"""`BGP_PEER_ON_DEVICE` 能否只凭一条见证回答这条需求。
+
+    两条来源不同的规则，顺序不能颠倒：
+
+    1. **具名目标优先**：`BGP_PEER_LEAD` 明确只要求“有一条线索”，因此即使线索
+       里只有设备名、没有邻居地址，一条可信见证也足够；
+    2. **默认按枚举语义**：`LOGICAL_RELATION` 没点名邻居时，问的是“有哪些邻居”，
+       单条见证不能证明清单完整，必须要求 `COMPLETE` 覆盖。
+
+    点名了邻居地址时，默认规则本来就不要求穷举：一条正向见证已经回答了
+    “这个邻居在不在”。
+    """
+    criterion = _answer_target_criterion(need)
+    if criterion is not None:
+        return criterion.requires_complete_enumeration
+    return need.kind is ContextNeedKind.LOGICAL_RELATION and peer.casefold() not in hints
 
 
 def _inventory_answer(

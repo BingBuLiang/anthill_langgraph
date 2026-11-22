@@ -93,6 +93,7 @@ from anthill.case.policies.resolution import (
 )
 from anthill.case.presentation import render_task_initialization, render_verification_report
 from anthill.case.scoping import grant_exact_targets, initialize_scope
+from anthill.case.scoping_seed import combine_scope_priors, operator_scope_prior
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
@@ -403,8 +404,8 @@ class VerificationCaseApplication:
         notes 后继续，让结果如实说明哪些信息是规则推不出来的。
 
         Returns:
-            `(核定后的策略, 完整解释, 备注, Scope 先验)`；`ScopePrior` 仅在
-            Agent 参与时非空。
+            `(核定后的策略, 完整解释, 备注, Scope 先验)`；`ScopePrior` 在操作者
+            给出协议域提示或 Agent 参与时非空，两者会先合并再一起核定。
         """
         # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
         policy = self._resolve_policy(
@@ -420,7 +421,17 @@ class VerificationCaseApplication:
         )
 
         interpretation: TaskInterpretation | None = None
-        scope_prior: ScopePrior | None = None
+        # 操作者的协议域提示也只是一条待核定的提议：它不写进 π，也不绕过范围审定。
+        operator_prior = operator_scope_prior(
+            command.protocol_domains,
+            rationale=(
+                "operator explicitly asked to look at "
+                + ", ".join(sorted(command.protocol_domains))
+                if command.protocol_domains
+                else ""
+            ),
+        )
+        scope_prior: ScopePrior | None = operator_prior
         notes = list(draft.notes)
         if gaps and self._scoping_agent is not None:
             # 有缺口就交给 Scoping Agent 补齐；它的输出仍然只是候选。
@@ -436,7 +447,7 @@ class VerificationCaseApplication:
                 )
             )
             interpretation = merge_interpretation(draft, proposal, gaps=gaps)
-            scope_prior = proposal.scope_prior
+            scope_prior = combine_scope_priors(operator_prior, proposal.scope_prior)
             notes = list(interpretation.notes)
             # Agent 可能补充了用户限制，π 必须在新限制上重新核定。
             policy = self._resolve_policy(

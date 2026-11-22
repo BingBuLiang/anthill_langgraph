@@ -80,6 +80,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Device that may be read but must not be blamed as a fault target",
     )
     diagnose.add_argument(
+        "--protocol-domain",
+        action="append",
+        default=[],
+        help=(
+            "Protocol domain the operator wants investigated first (e.g. bgp); this is "
+            "a direction, not authorization or evidence, and still goes through scope review"
+        ),
+    )
+    diagnose.add_argument(
         "--scoping-agent",
         default=None,
         metavar="MODULE:FACTORY",
@@ -139,6 +148,7 @@ def _command_from_args(args: argparse.Namespace, scenario: ScenarioInput) -> Sta
         question=scenario.task.question,
         requested_read_devices=set(args.requested_read_devices),
         excluded_fault_targets=set(args.exclude_fault_target),
+        protocol_domains=frozenset(args.protocol_domain),
     )
 
 

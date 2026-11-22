@@ -807,6 +807,79 @@ def test_open_need_triggers_one_authorized_discovery_read(
     assert any("-c" in call for call in fake_docker.calls())
 
 
+def test_operator_protocol_hint_enables_one_bgp_peer_discovery(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    r"""没有 Agent，只有操作者的 BGP 提示：播种的需求会真的读一次邻居表。
+
+    这条验收把三件事分开：
+
+    1. **有方向就有一次有界发现**：`--protocol-domain bgp` 经范围核定后进入
+       $\Pi_t$，内置播种为 CE 生成一条 `BGP_PEER_LEAD` 需求，规划匹配到
+       `READ_BGP_PEER_STATUS` 并真的执行一次只读；
+    2. **读到的是线索，不是状态**：产物是 `BGP_PEER_ON_DEVICE` 关系与证据，
+       不是“邻居 `Established`”或“不可达根因”的结论；
+    3. **没有 BGP 提示时不读**：同一问题不给提示，协议域为空，读取次数为 0。
+    """
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    code = main(diagnose_args(tmp_path, dotenv) + ["--protocol-domain", "bgp"])
+
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    answer = result["rendered_answer"]
+    pack = result["context_pack"]
+
+    # 一次真实读取：操作者的方向被用来选能力，而不是被记下来就丢掉。
+    assert "READ_BGP_PEER_STATUS @ CE (default/ipv4)" in answer
+    assert "charge: NETWORK_READ=1" in answer
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs.count("exec") == 1
+
+    # 需求被回答，依据是这次观测产生的证据。
+    logical = _need_of_kind(pack["context_needs"]["resolved"], "LOGICAL_RELATION")
+    (evidence,) = pack["evidence_summary"]
+    assert logical["resolution_refs"] == [evidence["evidence_id"]]
+    (relation,) = pack["network_context"]["relevant_relations"]
+    assert relation["relation"]["relation_type"] == "BGP_PEER_ON_DEVICE"
+    assert relation["relation"]["source_refs"] == [evidence["evidence_id"]]
+
+    # 播种的协议上下文需求仍然没有确定性判据：它不该被这次读取“顺带”回答。
+    unresolved = _need_of_kind(pack["context_needs"]["blocked"], "PROTOCOL_CONTEXT")
+    assert unresolved["status"] == "BLOCKED"
+    assert unresolved["block_code"] == "UNSUPPORTED_SEMANTICS"
+
+    # 发现邻居不等于验证邻居状态，也不等于给出根因。
+    assert "PHYSICAL_LINK" not in answer
+    assert "CONFIRMED" not in answer and "REFUTED" not in answer
+
+
+def test_without_a_protocol_hint_the_seeded_need_reads_nothing(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    r"""没有 BGP 提示时不产生协议级需求，也不读设备：方向不能靠猜。"""
+    scenario_data = scenario(present=False)
+    scenario_data["exec"] = {"stdout": _peer_summary()}
+    fake_docker.configure(scenario_data)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+
+    code = main(diagnose_args(tmp_path, dotenv))
+
+    assert code == 0, capsys.readouterr().err
+    result = json.loads(capsys.readouterr().out)
+    pack = result["context_pack"]
+    assert pack["investigation_scope"]["protocol_domains"] == []
+    assert pack["context_needs"]["resolved"] == []
+    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
+    assert verbs.count("exec") == 0
+    # 协议上下文需求仍被记录，只是没有被任何能力拿去读。
+    protocol_context = _need_of_kind(pack["context_needs"]["blocked"], "PROTOCOL_CONTEXT")
+    assert protocol_context["status"] == "BLOCKED"
+
+
 def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, monkeypatch) -> None:
     r"""没有未决需求时不读设备，也不渲染发现段落（接线不该凭空发生）。"""
     scenario_data = scenario(present=False)

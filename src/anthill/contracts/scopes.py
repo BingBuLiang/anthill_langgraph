@@ -270,6 +270,55 @@ class ContextNeedKind(StrEnum):
     """缺少判断配置是否符合预期所需的设计意图。"""
 
 
+class NeedAnswerTarget(StrEnum):
+    r"""一条需求的**精确回答目标**：同一类缺口下“什么材料才算回答”。
+
+    **为什么类型还不够**
+
+    `ContextNeedKind` 只说“缺哪一类上下文”。同一类缺口下至少有三个不同的问题，
+    它们的材料相同、判据不同：
+
+    | 问题 | 需要什么 |
+    | --- | --- |
+    | CE 上是否**有**可用的 BGP 邻居线索 | 一条身份完整的正向见证 |
+    | CE 上的 BGP 邻居**清单** | 枚举覆盖 `COMPLETE` |
+    | CE 上**没有** BGP 邻居 | 闭域负向证明（本版本不提供） |
+
+    若三者共用 `LOGICAL_RELATION` 的默认判据，评估层只能二选一：一律要求完整
+    枚举（发现永远开不了头），或一律接受单条见证（把“没找到”当“没有”）。
+    因此需求可以携带一个**封闭枚举**里的回答目标：
+
+    \[
+    \operatorname{AnswerTarget}(n)\in\mathcal A\cup\{\bot\},
+    \qquad |\mathcal A|<\infty .
+    \]
+
+    每个取值对应 `anthill.case.need_evaluation` 里一条固定判据；新增一种问题必须
+    同时新增判据，评审点只有一个。`None` 表示沿用需求类型的默认条件，**不是**
+    “任何材料都算”。
+
+    **为什么不是“任意关系类型列表”**
+
+    若允许提议方直接给出关系类型集合，提议就等于改写回答标准：一条
+    `LOGICAL_RELATION` 可以自称只由 `REPORTED_CONNECTIVITY` 回答。命名目标把
+    “问什么”与“怎么判”绑定在一起，提议方只能选择已有的问法。
+
+    **边界**
+
+    回答目标不授予能力、不指定工具、不改变范围与预算：它只参与“现有材料够不够”
+    的判定。
+    """
+
+    BGP_PEER_LEAD = "BGP_PEER_LEAD"
+    r"""至少一条可信的 BGP 邻居线索（$\exists$，不要求穷举）。
+
+    判据：存在一条 `BGP_PEER_ON_DEVICE`，其宿主设备由对象线索唯一指定、来源为
+    观测 / 检查器、端点身份完整，且至少有一条活动 Evidence。截断回显里已成功
+    解析出的邻居条目仍然算正向见证——它证明“这个邻居被报告过”，不证明“邻居
+    清单完整”，也不证明会话 `Established`。
+    """
+
+
 class CandidateDomainProposal(StrictModel):
     r"""一条候选机制领域提议，必须带来源理由与关联症状。
 
@@ -320,6 +369,12 @@ class ContextNeedProposal(StrictModel):
 
     P1 只到“经 Host 校验的提议工件”。
 
+    **`answer_target` 不是查询语言**
+
+    它只能取 `NeedAnswerTarget` 里的封闭值，用来表达“哪一类材料算回答”
+    （存在性 / 完整枚举……）；不能写成关系类型集合，也不能借它指定工具或参数。
+    省略它表示沿用需求类型的默认判据。
+
     **开放式提问**
 
     `question` 必须是可调查的问题，而不是预设故障成立的结论：
@@ -336,6 +391,8 @@ class ContextNeedProposal(StrictModel):
         purpose: 这个问题对当前 RCA 有什么价值。
         related_object_hints: 相关对象线索；允许暂时没有唯一身份。
         related_symptom_indices: 关联哪些报告症状；至少一个。
+        answer_target: 精确回答目标；省略表示沿用需求类型的默认判据。
+            `BGP_PEER_LEAD` 只要求“有一条可信邻居线索”，不要求穷举。
     """
 
     kind: ContextNeedKind
@@ -343,6 +400,7 @@ class ContextNeedProposal(StrictModel):
     purpose: str = Field(min_length=1)
     related_object_hints: tuple[str, ...] = ()
     related_symptom_indices: tuple[int, ...] = Field(min_length=1)
+    answer_target: NeedAnswerTarget | None = None
 
     @model_validator(mode="after")
     def unique_references(self) -> Self:

@@ -325,7 +325,7 @@ def test_scope_prior_narrows_fault_targets_and_adds_domains() -> None:
     assert scope.observation_targets == frozenset({"CORE_SW_01", "CORE_SW_02"})
     assert scope.fault_search_targets == frozenset({"CORE_SW_01"})
     assert "vrrp" in scope.protocol_domains
-    assert "scoping agent prior" in scope.rationale
+    assert "scope prior" in scope.rationale
 
 
 def test_scope_prior_must_keep_fault_targets_inside_observation() -> None:

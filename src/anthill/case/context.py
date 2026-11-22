@@ -212,6 +212,7 @@ def add_context_needs(
             purpose=proposal.purpose,
             related_object_hints=proposal.related_object_hints,
             related_symptom_indices=proposal.related_symptom_indices,
+            answer_target=proposal.answer_target,
             origin=origin,
             source_refs=tuple(source_refs),
             status=ContextNeedStatus.PENDING,

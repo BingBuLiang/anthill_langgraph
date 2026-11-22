@@ -35,10 +35,35 @@ ScopingAgent -> ScopePrior -> review_scope_prior -> rho_0
 3. **不生成命题**：产出的是调查方向与开放问题，既没有 TRUE/FALSE，也没有
    Evidence 引用，更没有工具操作。能不能查、查到什么，仍由能力、授权与预算决定。
 
+**症状标签不够时：协议域已知才补一条精确发现需求**
+
+症状标签只能说出“缺哪类上下文”。`REACHABILITY_FAILURE` 播出的
+`PROTOCOL_CONTEXT` 没有确定性回答判据，因此它在规划阶段就停在
+`NO_DETERMINISTIC_NEED`——协议域（$\Pi_t$）补上了，却没有一条**可裁决**的需求
+去用它。
+
+当协议域**已经由合法来源确立**（原文、操作者显式提示、经 Host 核定的 Agent 提议）
+且症状属于不可达时，本模块为**每台可绑定设备**补一条精确需求：
+
+```text
+LOGICAL_RELATION + answer_target=BGP_PEER_LEAD
+question: Which BGP peers does CE report as routing context ...?
+```
+
+四个保护条件：
+
+1. **协议域只能来自已经接受的调查方向**——不从需求问句的关键词反推；
+2. **对象必须可绑定**——设备必须同时出现在症状对象线索与可读集合里，
+   否则不会因为“用户说了 bgp”就去扫描所有可读设备；
+3. **只由对应关系类型回答**——`BGP_PEER_LEAD` 的判据固定为
+   `BGP_PEER_ON_DEVICE`，一条 VRRP 绑定或普通连通性报告不能顶替；
+4. **发现不等于验证**——它只寻找邻居对象线索，既不断言邻居 `Established`，
+   也不断言该邻居解释了不可达。
+
 **来源分界**
 
-内置播种与 Agent 提议在合并前保留来源标记（`DETERMINISTIC_SEED` /
-`AGENT_PROPOSED`），两者随后**走同一个** `review_scope_prior()`：Agent 可以补充
+内置播种与外部提议在合并前保留来源标记（`DETERMINISTIC_SEED` /
+`SCOPE_PRIOR`），两者随后**走同一个** `review_scope_prior()`：Agent 可以补充
 方向，但不能抹掉系统提供的最小合法需求——合并时内置项在前，重复项保留内置版本。
 
 **与 `anthill.diagnosis.scoping` 的分工**
@@ -49,20 +74,28 @@ Agent 侧负责陌生症状、语义歧义与跨域扩展；本模块只处理�
 
 from __future__ import annotations
 
-from anthill.contracts.case import SymptomType, TaskContract
+from collections.abc import Collection
+
+from anthill.case.interpretation import normalize_device_name
+from anthill.contracts.case import ReportedSymptom, SymptomType, TaskContract
 from anthill.contracts.scopes import (
     CandidateDomain,
     CandidateDomainProposal,
     ContextNeedKind,
     ContextNeedProposal,
+    NeedAnswerTarget,
     ScopePrior,
 )
 
 SEED_PROVENANCE = "DETERMINISTIC_SEED"
 r"""内置播种的来源标记；写进范围 `rationale` 供审计，不新增枚举与状态模型。"""
 
-AGENT_PROVENANCE = "AGENT_PROPOSED"
-r"""Scoping Agent 提议的来源标记；与 `SEED_PROVENANCE` 成对使用。"""
+PRIOR_PROVENANCE = "SCOPE_PRIOR"
+r"""外部提议（操作者提示 / Scoping Agent）的来源标记；与 `SEED_PROVENANCE` 成对使用。
+
+操作者提示也走这条通路，因此标记不写 `AGENT`：审计只关心“这条方向来自外部提议
+还是内置规则”，而不是由谁写的。
+"""
 
 _SYMPTOM_DOMAINS: dict[SymptomType, tuple[tuple[CandidateDomain, str], ...]] = {
     SymptomType.REACHABILITY_FAILURE: (
@@ -133,8 +166,33 @@ r"""症状标签 → 仍然缺失的上下文（kind, 开放问句, 目的）。
 身份缺口，用来把“不知道要查谁”显式记录下来。
 """
 
+_PROTOCOL_DOMAIN_NEEDS: dict[
+    tuple[SymptomType, str],
+    tuple[ContextNeedKind, NeedAnswerTarget, str, str],
+] = {
+    (SymptomType.REACHABILITY_FAILURE, "bgp"): (
+        ContextNeedKind.LOGICAL_RELATION,
+        NeedAnswerTarget.BGP_PEER_LEAD,
+        "Which BGP peers does {device} report as routing context for the reported "
+        "unreachability?",
+        "one named peer turns an unreachability report into a concrete neighbour "
+        "object; it does not claim the session is established, that the peer list is "
+        "complete, or that this peer explains the symptom",
+    ),
+}
+r"""（症状标签, 已确立的协议域）→ 一条精确的发现需求。
 
-def seed_initial_scoping(task: TaskContract) -> ScopePrior | None:
+只在协议域**已经由合法来源确立**时生效（原文 / 操作者提示 / 经核定的 Agent
+提议）；本表不做协议推断。问句按设备生成，`{device}` 必须是可绑定设备。
+"""
+
+
+def seed_initial_scoping(
+    task: TaskContract,
+    *,
+    accepted_protocol_domains: Collection[str] = (),
+    bindable_devices: Collection[str] | None = None,
+) -> ScopePrior | None:
     r"""由症状标签构造最小范围提议；没有任何可播内容时返回 `None`。
 
     返回 `None` 与返回空 `ScopePrior` 含义不同：前者表示“本次没有任何内置播种”，
@@ -142,15 +200,29 @@ def seed_initial_scoping(task: TaskContract) -> ScopePrior | None:
 
     Args:
         task: 已核定的任务契约；只读取 `goal.symptoms` 的标签与对象线索。
+        accepted_protocol_domains: **已经核定**的协议域 $\Pi_t$（原文推断、
+            操作者提示或经 Host 审定的 Agent 提议）。为空表示没有确立协议域，
+            此时不会产生任何协议级发现需求——不从问句关键词反推协议。
+        bindable_devices: 可绑定的设备集合；省略时退化为任务的可读设备。
+            协议级需求只为“症状提到了它、且它可读”的设备生成。
 
     Returns:
         只含候选机制领域与上下文需求的提议，不含设备候选、协议域与故障归因候选。
     """
+    domains = {
+        domain.strip().casefold()
+        for domain in accepted_protocol_domains
+        if domain.strip()
+    }
+    devices = _bindable_device_set(task, bindable_devices)
     domain_symptoms: dict[CandidateDomain, list[int]] = {}
     domain_rationales: dict[CandidateDomain, list[str]] = {}
     need_symptoms: dict[tuple[ContextNeedKind, str], list[int]] = {}
     need_hints: dict[tuple[ContextNeedKind, str], list[str]] = {}
-    need_bodies: dict[tuple[ContextNeedKind, str], tuple[ContextNeedKind, str, str]] = {}
+    need_bodies: dict[
+        tuple[ContextNeedKind, str],
+        tuple[ContextNeedKind, str, str, NeedAnswerTarget | None],
+    ] = {}
     for index, symptom in enumerate(task.goal.symptoms):
         for domain, rationale in _SYMPTOM_DOMAINS.get(symptom.symptom_type, ()):
             domain_symptoms.setdefault(domain, []).append(index)
@@ -160,10 +232,18 @@ def seed_initial_scoping(task: TaskContract) -> ScopePrior | None:
         for kind, question, purpose in _SYMPTOM_NEEDS.get(symptom.symptom_type, ()):
             # 去重键与 `CaseContext` 保持一致：(kind, 规范化问句)。
             key = (kind, _normalize(question))
-            need_bodies.setdefault(key, (kind, question, purpose))
+            need_bodies.setdefault(key, (kind, question, purpose, None))
             need_symptoms.setdefault(key, []).append(index)
             hints = need_hints.setdefault(key, [])
             hints.extend(hint for hint in symptom.object_hints if hint not in hints)
+        for tuned in _protocol_domain_needs(symptom, devices, domains):
+            kind, question, purpose, target, device = tuned
+            key = (kind, _normalize(question))
+            need_bodies.setdefault(key, (kind, question, purpose, target))
+            need_symptoms.setdefault(key, []).append(index)
+            hints = need_hints.setdefault(key, [])
+            if device not in hints:
+                hints.append(device)
     if not domain_symptoms and not need_bodies:
         return None
     return ScopePrior(
@@ -184,10 +264,64 @@ def seed_initial_scoping(task: TaskContract) -> ScopePrior | None:
                 purpose=purpose,
                 related_object_hints=tuple(need_hints[key]),
                 related_symptom_indices=tuple(sorted(set(indices))),
+                answer_target=target,
             )
-            for key, (kind, question, purpose) in need_bodies.items()
+            for key, (kind, question, purpose, target) in need_bodies.items()
             for indices in (need_symptoms[key],)
         ),
+    )
+
+
+def _protocol_domain_needs(
+    symptom: ReportedSymptom, devices: frozenset[str], domains: set[str]
+) -> tuple[tuple[ContextNeedKind, str, str, NeedAnswerTarget, str], ...]:
+    r"""协议域已知时，为**每台可绑定设备**生成一条精确发现需求。
+
+    三条门槛在生成阶段就检查，而不是留给后面“读到再判断”：
+
+    - 协议域必须在 `domains` 里（已由合法来源确立）；
+    - 症状标签必须有对应规则；
+    - 设备必须同时出现在症状对象线索与可绑定集合里。
+
+    返回空元组表示“这次不补播”，而不是“补播了但内容为空”。
+    """
+    matched: list[tuple[ContextNeedKind, str, str, NeedAnswerTarget, str]] = []
+    for (symptom_type, protocol), spec in _PROTOCOL_DOMAIN_NEEDS.items():
+        if symptom.symptom_type is not symptom_type or protocol not in domains:
+            continue
+        kind, target, template, purpose = spec
+        for device in _symptom_devices(symptom, devices):
+            matched.append(
+                (kind, template.format(device=device), purpose, target, device)
+            )
+    return tuple(matched)
+
+
+def _symptom_devices(
+    symptom: ReportedSymptom, devices: frozenset[str]
+) -> tuple[str, ...]:
+    r"""症状对象线索里可绑定的设备，保持首次出现顺序且不重复。"""
+    found: list[str] = []
+    for hint in symptom.object_hints:
+        device = normalize_device_name(hint)
+        if device in devices and device not in found:
+            found.append(device)
+    return tuple(found)
+
+
+def _bindable_device_set(
+    task: TaskContract, bindable_devices: Collection[str] | None
+) -> frozenset[str]:
+    r"""可绑定设备集合。
+
+    省略 `bindable_devices` 时退化为“任务允许读取的设备”：调用方（初始化范围）
+    会传入已经与可信拓扑求交的集合，纯函数调用则用可读集合做同样的保守判断。
+    """
+    source = bindable_devices if bindable_devices is not None else task.readable_devices
+    return frozenset(
+        normalize_device_name(device)
+        for device in source
+        if device.strip() and (bindable_devices is not None or task.can_read(device))
     )
 
 
@@ -203,7 +337,7 @@ def merge_scope_priors(
        原文；被保留的是“方向”，不是文案；
     3. **设备与协议域只来自 Agent**：内置播种不产生设备候选、故障归因候选与协议域，
        因此这三项原样取 Agent 的值；
-    4. **`rationale` 只取 Agent 的**：`review_scope_prior()` 用这段文字判断
+    4. **`rationale` 只取提议方的**：`review_scope_prior()` 用这段文字判断
        “协议域有没有理由”，把内置标记混进去会让没有理由的协议域蒙混过关。
 
     Args:
@@ -238,6 +372,87 @@ def merge_scope_priors(
     )
 
 
+def operator_scope_prior(
+    protocol_domains: Collection[str], *, rationale: str
+) -> ScopePrior | None:
+    r"""把操作者显式指定的协议域包装成一条**待核定**的提议。
+
+    操作者是唯一可以凭“我怀疑是 BGP”就指明方向的人，但这仍然只是方向：
+
+    \[
+    \text{operator hint}\ \not\Rightarrow\ \text{protocol fact},
+    \qquad
+    \text{operator hint}\ \not\Rightarrow\ \text{authorization}.
+    \]
+
+    因此它不写进 `TaskContract` 的 $\pi$，也不绕过范围核定——它走与 Agent
+    提议相同的 `review_scope_prior()`（非空、规范化、必须能说明任务相关性），
+    再由 `initialize_scope()` 决定是否进入 $\rho_0$。
+
+    Args:
+        protocol_domains: 操作者给出的协议域；大小写与空白在这里规范化。
+        rationale: 为什么先看这些协议；核定要求它非空。
+
+    Returns:
+        只含协议域与理由的提议；没有任何协议域时返回 `None`。
+    """
+    domains = tuple(
+        dict.fromkeys(
+            domain.strip().casefold()
+            for domain in protocol_domains
+            if domain.strip()
+        )
+    )
+    if not domains:
+        return None
+    return ScopePrior(protocol_domains=domains, rationale=rationale)
+
+
+def combine_scope_priors(
+    operator: ScopePrior | None, agent: ScopePrior | None
+) -> ScopePrior | None:
+    r"""合并操作者提示与 Agent 提议；两者随后一起被核定。
+
+    合并只做集合与序列的拼接，不做语义裁决：
+
+    - 协议域取并集（理由也拼接，任一方都不能“借”另一方的理由过关）；
+    - 设备与故障目标按顺序拼接，随后仍由 `initialize_scope()` 与拓扑、`CanRead`
+      求交；
+    - 候选域与需求按顺序拼接，重复项由 `review_scope_prior()` 统一挡掉。
+
+    Args:
+        operator: 操作者的显式提示；`None` 表示没有。
+        agent: Scoping Agent 的提议；`None` 表示没有 Agent 参与。
+
+    Returns:
+        合并后的提议；两者都为空时返回 `None`。
+    """
+    if operator is None:
+        return agent
+    if agent is None:
+        return operator
+    return ScopePrior(
+        observation_targets=(*operator.observation_targets, *agent.observation_targets),
+        fault_search_targets=(
+            *operator.fault_search_targets,
+            *agent.fault_search_targets,
+        ),
+        protocol_domains=tuple(
+            dict.fromkeys((*operator.protocol_domains, *agent.protocol_domains))
+        ),
+        candidate_domains=(*operator.candidate_domains, *agent.candidate_domains),
+        context_need_proposals=(
+            *operator.context_need_proposals,
+            *agent.context_need_proposals,
+        ),
+        rationale="; ".join(
+            part.strip()
+            for part in (operator.rationale, agent.rationale)
+            if part.strip()
+        ),
+    )
+
+
 def describe_seed(seeded: ScopePrior) -> str:
     r"""生成写进范围 `rationale` 的一行来源说明（数量而非内容）。"""
     return (
@@ -246,8 +461,8 @@ def describe_seed(seeded: ScopePrior) -> str:
     )
 
 
-def describe_agent(proposed: ScopePrior) -> str:
-    r"""生成写进范围 `rationale` 的一行 Agent 提议说明（数量而非内容）。"""
+def describe_prior(proposed: ScopePrior) -> str:
+    r"""生成写进范围 `rationale` 的一行外部提议说明（数量而非内容）。"""
     return (
         f"{len(proposed.candidate_domains)} candidate domain(s) and "
         f"{len(proposed.context_need_proposals)} context need(s) proposed"
@@ -260,10 +475,12 @@ def _normalize(question: str) -> str:
 
 
 __all__ = [
-    "AGENT_PROVENANCE",
+    "PRIOR_PROVENANCE",
     "SEED_PROVENANCE",
-    "describe_agent",
+    "combine_scope_priors",
+    "describe_prior",
     "describe_seed",
     "merge_scope_priors",
+    "operator_scope_prior",
     "seed_initial_scoping",
 ]

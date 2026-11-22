@@ -65,7 +65,7 @@ from typing import Self
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.scopes import ContextNeedKind
+from anthill.contracts.scopes import ContextNeedKind, NeedAnswerTarget
 
 
 class ContextNeedStatus(StrEnum):
@@ -171,6 +171,9 @@ class ContextNeed(StrictModel):
         blocked_reason: 阻塞原因；只在 `BLOCKED` 时非空。
         block_code: 自动判定的原因码；既有或人工阻塞记录可以省略。
         superseded_by: 取代它的 `need_id`；只在 `SUPERSEDED` 时非空。
+        answer_target: 精确回答目标；`None` 表示按 `kind` 的默认判据回答。
+            "有一条邻居线索" 与 "邻居清单完整" 是同一类缺口下的两个问题，
+            判据不同，因此需要这个受控枚举把问题写清楚。
     """
 
     need_id: str = Field(min_length=1)
@@ -180,6 +183,7 @@ class ContextNeed(StrictModel):
     purpose: str = Field(min_length=1)
     related_object_hints: tuple[str, ...] = ()
     related_symptom_indices: tuple[int, ...] = ()
+    answer_target: NeedAnswerTarget | None = None
     origin: ContextNeedOrigin = ContextNeedOrigin.DISCOVERY
     source_refs: tuple[str, ...] = ()
     status: ContextNeedStatus = ContextNeedStatus.PENDING

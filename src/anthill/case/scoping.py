@@ -78,9 +78,9 @@ from anthill.case.interpretation import (
 from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.case.scoping_prior import review_candidate_domains, review_scope_prior
 from anthill.case.scoping_seed import (
-    AGENT_PROVENANCE,
+    PRIOR_PROVENANCE,
     SEED_PROVENANCE,
-    describe_agent,
+    describe_prior,
     describe_seed,
     merge_scope_priors,
     seed_initial_scoping,
@@ -108,14 +108,17 @@ def initialize_scope(
 
     步骤：
 
-    0. 先按症状标签内置播种最小 $\Phi_0/N_0$ 提议（`scoping_seed`）：不注入
-       Scoping Agent 时，这是候选域与上下文需求的唯一来源；Agent 提议随后与之
-       合并，内置项在前，重复项保留内置版本；
+    0. **先核定外部提议，再播种**：操作者提示与 Scoping Agent 提议先经
+       `review_scope_prior()` 核定；随后从 $g,\eta$ 推断协议域并并入已核定的部分，
+       得到 $\Pi_t$。内置播种（`scoping_seed`）以 $\Pi_t$ 与“症状提到且可读”的
+       设备为输入：不注入 Agent 时，它是候选域与上下文需求的唯一来源；协议域已
+       确立时，它还会补一条精确的邻居发现需求（`answer_target`）。
+       Agent 提议随后与之合并，内置项在前，重复项保留内置版本；
     1. 从 $g,\eta$ 提取种子 $S_0$；
     2. 把种子（以及 Scoping Agent 的候选设备）绑定到已知拓扑中的设备；
     3. 与 $R\setminus D_{\mathrm{read}}$ 求交，得到观察足迹；
     4. 扣除 $E$，得到允许故障归因的设备；
-    5. 从 $g,\eta$ 推断协议域（可以为空），并把未能纳入足迹的已知设备记入 frontier。
+    5. 把未能纳入足迹的已知设备记入 frontier。
 
     协议域为空**不影响**就绪状态：只要足迹里有可读设备，范围就是 `READY`。
     “知道查哪台设备、不知道涉及哪个协议”是合法的中间状态，由 General Diagnosis
@@ -143,12 +146,36 @@ def initialize_scope(
     topology = frozenset(
         normalize_device_name(device) for device in known_topology if device.strip()
     )
-    # 内置播种先跑：它是“规则能可靠识别”的最小 Φ₀/N₀，不依赖任何 Agent。
-    # 合并时内置项在前，Agent 只能增补；两者随后走同一套核定。
-    seeded = seed_initial_scoping(task)
+    # 先核定一次外部提议（操作者显式提示 / Scoping Agent），只为确定协议域 $\Pi_t$：
+    # 条件化播种必须知道“哪些协议已经由合法来源确立”。核定是纯函数，因此这一步
+    # 不产生范围，也不改变任何记录；最终的权威核定仍作用在合并后的提议上。
+    preliminary = review_scope_prior(prior, goal=task.goal) if prior is not None else None
+
+    # 协议域可以从 $g,\eta$ 推断，也可以来自经核定的提议；两者都是“已确立”。
+    domains = infer_protocol_domains(
+        goal=task.goal,
+        reported_context=task.reported_context,
+    )
+    if preliminary is not None and preliminary.accepted.protocol_domains:
+        domains = domains | set(preliminary.accepted.protocol_domains)
+
+    # 内置播种：规则能可靠识别的最小 Φ₀/N₀，不依赖任何 Agent。协议域已确立时，
+    # 只为“症状提到且可读”的设备补一条精确发现需求——不因此扫描全部可读设备。
+    seeded = seed_initial_scoping(
+        task,
+        accepted_protocol_domains=domains,
+        bindable_devices=frozenset(
+            device
+            for device in (
+                normalize_device_name(hint)
+                for symptom in task.goal.symptoms
+                for hint in symptom.object_hints
+            )
+            if device in topology and task.can_read(device)
+        ),
+    )
+    # 合并时内置项在前，Agent 只能增补；两者随后走同一套核定（重复问题在这里挡掉）。
     merged = merge_scope_priors(seeded, prior)
-    # 提议先经过 Host 核定：越界的症状下标、没有理由的协议域、重复的需求都在这里挡掉。
-    # 核定结果仍是提议，不是范围，也不是授权。
     review = review_scope_prior(merged, goal=task.goal) if merged is not None else None
     reviewed = review.accepted if review is not None else None
 
@@ -204,13 +231,8 @@ def initialize_scope(
         else:
             rationale += "; scoping agent fault prior dropped (outside readable footprint)"
 
-    domains = infer_protocol_domains(
-        goal=task.goal,
-        reported_context=task.reported_context,
-    )
     if reviewed is not None and reviewed.protocol_domains:
-        domains = domains | set(reviewed.protocol_domains)
-        rationale += f"; scoping agent prior: {reviewed.rationale or 'no rationale given'}"
+        rationale += f"; scope prior: {reviewed.rationale or 'no rationale given'}"
     if review is not None:
         rationale += "".join(f"; {note}" for note in review.notes)
     # 来源分界：没有独立枚举与状态模型，只把两条来源的数量写进范围理由，便于审计
@@ -226,7 +248,7 @@ def initialize_scope(
             prior.context_need_proposals,
         )
     ):
-        rationale += f"; {AGENT_PROVENANCE}: {describe_agent(prior)}"
+        rationale += f"; {PRIOR_PROVENANCE}: {describe_prior(prior)}"
 
     candidate_domains = reviewed.candidate_domains if reviewed is not None else ()
     context_need_seeds = reviewed.context_need_proposals if reviewed is not None else ()

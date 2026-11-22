@@ -43,6 +43,7 @@ from anthill.contracts.relations import (
     NetworkRelationType,
     RelationOrigin,
 )
+from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.context import NetworkContextView, initial_network_context, register_relations
 
@@ -501,3 +502,151 @@ def test_need_and_view_must_belong_to_the_same_case() -> None:
             network_view=foreign_view,
             ledger=_ledger(_evidence()),
         )
+
+
+# ------------------------------------------------- BGP 邻居：存在性 vs 枚举
+
+
+def _bgp_relation(
+    peer: str = "192.0.2.2",
+    *,
+    device: str = "CE",
+    evidence_id: str = "evidence:bgp:1",
+    origin: RelationOrigin = RelationOrigin.OBSERVATION_DERIVED,
+) -> NetworkRelation:
+    return NetworkRelation(
+        relation_id=f"relation:bgp:{device}:{peer}",
+        case_id=_CASE,
+        kind=NetworkRelationKind.LOGICAL,
+        relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+        source_object=ObjectRef(
+            object_type=ObjectType.BGP_PEER,
+            identity={"device": device, "vrf": "default", "afi_safi": "ipv4", "peer": peer},
+        ),
+        target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device}),
+        origin=origin,
+        source_refs=(evidence_id,),
+        version_anchor=_ANCHOR,
+    )
+
+
+def _bgp_evidence(
+    evidence_id: str = "evidence:bgp:1",
+    *,
+    completeness: CoverageCompleteness = CoverageCompleteness.COMPLETE,
+) -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id=evidence_id,
+        observation_id="obs:bgp:1",
+        case_id=_CASE,
+        subject_key='["BGP_PEER","CE","default","ipv4","192.0.2.2"]',
+        fact={"peer": "192.0.2.2", "present": True},
+        coverage=Coverage(
+            domain="CE/default/ipv4/bgp-peer",
+            completeness=completeness,
+            negative_proof=NegativeProofStatus.OPEN_WORLD,
+        ),
+        version=_ANCHOR,
+        origin=EvidenceOrigin.OBSERVED_STATE,
+        parser_version="bgp-peer/1",
+    )
+
+
+def _bgp_lead_need(
+    answer_target: NeedAnswerTarget | None = NeedAnswerTarget.BGP_PEER_LEAD,
+) -> ContextNeed:
+    return ContextNeed(
+        need_id="need:bgp",
+        case_id=_CASE,
+        kind=ContextNeedKind.LOGICAL_RELATION,
+        question="Which BGP peers does CE report?",
+        purpose="find a peer object to investigate",
+        related_object_hints=("CE",),
+        related_symptom_indices=(0,),
+        answer_target=answer_target,
+    )
+
+
+def test_bgp_peer_lead_accepts_one_entry_from_a_partial_listing() -> None:
+    r"""存在性目标：截断回显里已解析出的一条邻居就是可用的线索。"""
+    assessment = evaluate_context_need(
+        _bgp_lead_need(),
+        network_view=_view(_bgp_relation()),
+        ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
+    )
+
+    assert assessment.coverage is NeedCoverage.SUFFICIENT
+    assert assessment.supporting_refs == ("evidence:bgp:1",)
+
+
+def test_the_same_listing_does_not_answer_an_enumeration_need() -> None:
+    r"""同一份材料、同一份证据：默认的“有哪些”问法仍要求覆盖完整。"""
+    assessment = evaluate_context_need(
+        _bgp_lead_need(None),
+        network_view=_view(_bgp_relation()),
+        ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
+    )
+
+    assert assessment.coverage is NeedCoverage.PARTIAL
+    assert assessment.reason is AssessmentReason.INCOMPLETE_COVERAGE
+
+
+def test_bgp_peer_lead_is_not_answered_by_another_logical_relation() -> None:
+    r"""问的是 BGP 邻居，一条 VRRP 绑定关系再完整也不算回答。"""
+    relation = NetworkRelation(
+        relation_id="relation:vrrp:1",
+        case_id=_CASE,
+        kind=NetworkRelationKind.LOGICAL,
+        relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+        source_object=_CE_VRRP,
+        target_object=_CE_ETH1,
+        origin=RelationOrigin.OBSERVATION_DERIVED,
+        source_refs=("evidence:vrrp:1",),
+        version_anchor=_ANCHOR,
+    )
+    evidence = EvidenceRecord(
+        evidence_id="evidence:vrrp:1",
+        observation_id="obs:vrrp:1",
+        case_id=_CASE,
+        subject_key='["VRRP_INSTANCE","CE","Vlanif120","42","ipv4"]',
+        fact={"state": "master"},
+        coverage=Coverage(
+            domain="CE/Vlanif120/vrrp",
+            completeness=CoverageCompleteness.COMPLETE,
+            negative_proof=NegativeProofStatus.OPEN_WORLD,
+        ),
+        version=_ANCHOR,
+        origin=EvidenceOrigin.OBSERVED_STATE,
+        parser_version="vrrp/1",
+    )
+
+    assessment = evaluate_context_need(
+        _bgp_lead_need(), network_view=_view(relation), ledger=_ledger(evidence)
+    )
+
+    assert assessment.coverage is NeedCoverage.PARTIAL
+    assert assessment.reason is AssessmentReason.CONTEXT_NOT_DECISIVE
+    assert assessment.supporting_refs == ()
+
+
+def test_an_empty_listing_is_not_a_negative_proof_for_a_peer_lead() -> None:
+    r"""空回显只说明本次没列出邻居，不能据此断言“没有邻居”。"""
+    assessment = evaluate_context_need(
+        _bgp_lead_need(), network_view=_view(), ledger=_ledger()
+    )
+
+    assert assessment.coverage is NeedCoverage.INSUFFICIENT
+    assert assessment.reason is AssessmentReason.NO_RELEVANT_CONTEXT
+    assert not assessment.sufficient
+
+
+def test_bgp_peer_lead_still_requires_state_bearing_provenance() -> None:
+    r"""报告里说“有个邻居”不算取证：来源不合格时仍停在 PARTIAL。"""
+    assessment = evaluate_context_need(
+        _bgp_lead_need(),
+        network_view=_view(_bgp_relation(origin=RelationOrigin.USER_REPORTED)),
+        ledger=_ledger(_bgp_evidence()),
+    )
+
+    assert assessment.coverage is NeedCoverage.PARTIAL
+    assert assessment.reason is AssessmentReason.SOURCE_NOT_EVIDENCE
