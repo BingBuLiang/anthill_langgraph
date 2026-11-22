@@ -1,31 +1,50 @@
 """Predicate schemas and checker identifiers for verification.
 
+**注册单位是 `(谓词, 对象类型)`，不是一个谓词名。**
+
+同一条逻辑谓词作用在不同对象类型上，证明义务完全不同：
+
+```
+EXISTS(BGP_ROUTE)        →  路由表覆盖 + 闭域条件
+EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
+```
+
+前者可以由一次 BGP 表读取回答，后者只能由配置快照回答。若按谓词名注册，第二个
+组合根本写不进去（重复键）；若强行共用一条 spec，两者的证据需求会互相污染。
+因此注册键是二元组，`PredicateSpec.subject_type` 是单值而不是集合——**一条 spec
+只描述一个对象类型上的证明义务**。
+
 **能力状态（T01 标注）：枚举预留 ≠ 可用谓词。**
 
-`PredicateName` 声明了七种谓词，但 `build_first_registry()` 目前只注册三个：
+`PredicateName` 声明了七种谓词，但 `build_first_registry()` 目前只注册三条 spec：
 
-| 谓词 | 是否注册 | 是否有 Checker | 说明 |
-| --- | --- | --- | --- |
-| `EXISTS` | ✅ | ✅ `core.exists.v1` | 可用于 `BGP_ROUTE` |
-| `EQUALS` | ✅ | ✅ `core.equals.v1` | 可用于 `BGP_PEER` |
-| `POLICY_EVALUATES_TO` | ✅ | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
-| `IN_SET` | ❌ | ❌ | **枚举预留，未注册** |
-| `COMPARE` | ❌ | ❌ | **枚举预留，未注册** |
-| `RELATION_EXISTS` | ❌ | ❌ | **枚举预留，未注册** |
-| `SET_CONTAINS` | ❌ | ❌ | **枚举预留，未注册** |
+| 谓词 / 对象类型 | 是否有 Checker | 说明 |
+| --- | --- | --- |
+| `EXISTS` / `BGP_ROUTE` | ✅ `core.exists.v1` | 唯一端到端可运行的组合 |
+| `EQUALS` / `BGP_PEER` | ❌ `core.equals.v1` 未实现 | 谓词与参数校验已就绪，Checker 未接入 |
+| `POLICY_EVALUATES_TO` / `ROUTING_POLICY` | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
+| `IN_SET` / `COMPARE` / `RELATION_EXISTS` / `SET_CONTAINS` | ❌ | **枚举预留，未注册任何类型** |
 
-未注册的谓词会在 `PredicateRegistry.validate()` 抛 `InvalidClaim`；即使强行注册，
-没有同名 `checker_id` 的 Checker 也会在 Admission 阶段被判 `CHECKER_UNAVAILABLE`。
+未注册的 `(谓词, 对象类型)` 组合会在 `PredicateRegistry.validate()` 抛 `InvalidClaim`；
+即使注册了，没有同名 `checker_id` 的 Checker 也会在 Admission 阶段被判
+`CHECKER_UNAVAILABLE`。
 
 因此：**不得在 Capability 列表、规划提示或文档中把这四个谓词显示为可用**。
 它们只是契约层的占位符，等待真实能力（`RELATION_EXISTS` 依赖配置依赖关系生产者，
 见 T14）落地后再注册。
 
-`POLICY_EVALUATES_TO` 虽然已注册且有 Checker，但其 Checker 需要
+`POLICY_EVALUATES_TO` 虽然已注册且 Checker 存在，但其 Checker 需要
 `SemanticsProfile` 才能工作；`VerificationHost` 当前以空 profile 表构造
 （`case/application.py` 未传 `profiles=`），因此实际运行会返回
 `UNKNOWN` + `SEMANTIC_PROFILE_UNCONFIRMED`（见 `checkers/runtime.py` 的
 `_policy`），而不是得出 True/False 判定。装配与 pin 属于 **T11**。
+
+**注册键不参与 Claim 身份**
+
+`stable_claim_id()` 由规范化后的 `(predicate, subject, args, scope, polarity)` 计算，
+与注册表的字典键无关。二维化只改变"哪个 spec 能被找到"，不改变任何 Claim 的内容，
+因此既有 Claim ID 必须保持不变（`tests/unit/test_verification_predicates.py`
+有一条硬编码基线用例守护这一点）。
 """
 
 
@@ -42,44 +61,92 @@ from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.objects import ObjectSchemaRegistry
 from anthill.verification.semantics import SemanticModelDescriptor
 
+#: 注册键：一条谓词在一个对象类型上的证明义务。
+PredicateKey = tuple[PredicateName, ObjectType]
+
 
 @dataclass(frozen=True)
 class PredicateSpec:
-    """Schema and dispatch identifier for a predicate."""
+    """一条 `(谓词, 对象类型)` 组合的 Schema 与分派标识。
+
+    `subject_type` 是单值：同一条谓词在不同对象类型上需要不同的 Checker 与
+    证据需求，必须分别注册，不能共用一条 spec。
+    """
 
     name: PredicateName
-    subject_types: frozenset[ObjectType]
+    subject_type: ObjectType
     args_model: type[StrictModel]
     checker_id: str
     semantic_model: SemanticModelDescriptor | None = None
 
+    @property
+    def key(self) -> PredicateKey:
+        """注册键；同时用于错误信息与规划提示的排序。"""
+        return (self.name, self.subject_type)
+
 
 class PredicateRegistry:
     def __init__(self, objects: ObjectSchemaRegistry | None = None) -> None:
-        self._specs: dict[PredicateName, PredicateSpec] = {}
+        self._specs: dict[PredicateKey, PredicateSpec] = {}
         self._objects = objects if objects is not None else ObjectSchemaRegistry()
 
     def register(self, spec: PredicateSpec) -> None:
-        if spec.name in self._specs:
-            raise ContractViolation(f"duplicate predicate: {spec.name.value}")
-        self._specs[spec.name] = spec
+        if spec.key in self._specs:
+            raise ContractViolation(
+                "duplicate predicate specification: "
+                f"({spec.name.value}, {spec.subject_type.value})"
+            )
+        self._specs[spec.key] = spec
+
+    def get(self, name: PredicateName, subject_type: ObjectType) -> PredicateSpec | None:
+        """按 `(谓词, 对象类型)` 取 spec；没有就是 `None`。
+
+        刻意**不**提供只按谓词名的查找：同一谓词可能有多条 spec，取第一条会让
+        调用方在不知情的情况下用错证明义务。
+        """
+        return self._specs.get((name, subject_type))
+
+    def registered_types(self, name: PredicateName) -> frozenset[ObjectType]:
+        """某谓词当前注册在哪几个对象类型上；用于生成可执行的错误说明。"""
+        return frozenset(
+            subject_type for (registered, subject_type) in self._specs if registered is name
+        )
+
+    def require(self, name: PredicateName, subject_type: ObjectType) -> PredicateSpec:
+        """取 spec，缺失时抛带下一步说明的 `InvalidClaim`。
+
+        Raises:
+            InvalidClaim: 谓词完全未注册，或该谓词没有注册到这个对象类型上。
+                两种情况的下一步不同（前者要注册谓词，后者要注册这一组合），
+                因此错误信息分开写。
+        """
+        spec = self.get(name, subject_type)
+        if spec is not None:
+            return spec
+        registered = self.registered_types(name)
+        if not registered:
+            raise InvalidClaim(f"predicate not registered: {name.value}")
+        available = ", ".join(sorted(item.value for item in registered))
+        raise InvalidClaim(
+            f"predicate not applicable to object type: {name.value} on {subject_type.value}; "
+            f"registered only for {available}"
+        )
 
     @property
     def specifications(self) -> tuple[PredicateSpec, ...]:
-        """Snapshot of registered predicate schemas for planner prompting."""
-        return tuple(self._specs.values())
+        """按 `(谓词, 对象类型)` 排序的快照，供规划提示使用。
+
+        排序固定，规划提示因此可复现：同一谓词的多个对象类型相邻出现。
+        """
+        return tuple(
+            self._specs[key]
+            for key in sorted(self._specs, key=lambda key: (key[0].value, key[1].value))
+        )
 
     def validate(self, claim: AtomicClaim) -> tuple[PredicateSpec, StrictModel]:
         """Validate predicate applicability and arguments after subject validation."""
-        spec = self._specs.get(claim.predicate)
-        if spec is None:
-            raise InvalidClaim(f"predicate not registered: {claim.predicate.value}")
-
         object_type = claim.subject.object_type
-        if object_type not in spec.subject_types:
-            raise InvalidClaim(
-                f"predicate not applicable to object type: {spec.name.value} on {object_type.value}"
-            )
+        spec = self.require(claim.predicate, object_type)
 
         try:
             args = spec.args_model.model_validate(claim.args)
@@ -89,6 +156,7 @@ class PredicateRegistry:
                 for error in exc.errors()
             )
             raise InvalidClaim(f"invalid predicate args for {spec.name.value}: {details}") from exc
+
 
         if isinstance(args, EqualsArgs):
             try:
@@ -111,7 +179,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
     registry.register(
         PredicateSpec(
             name=PredicateName.EXISTS,
-            subject_types=frozenset({ObjectType.BGP_ROUTE}),
+            subject_type=ObjectType.BGP_ROUTE,
             args_model=ExistsArgs,
             checker_id="core.exists.v1",
         )
@@ -119,7 +187,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
     registry.register(
         PredicateSpec(
             name=PredicateName.EQUALS,
-            subject_types=frozenset({ObjectType.BGP_PEER}),
+            subject_type=ObjectType.BGP_PEER,
             args_model=EqualsArgs,
             checker_id="core.equals.v1",
         )
@@ -127,7 +195,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
     registry.register(
         PredicateSpec(
             name=PredicateName.POLICY_EVALUATES_TO,
-            subject_types=frozenset({ObjectType.ROUTING_POLICY}),
+            subject_type=ObjectType.ROUTING_POLICY,
             args_model=PolicyEvaluatesToArgs,
             checker_id=FRR_PREFIX_MODEL.evaluator_id,
             semantic_model=FRR_PREFIX_MODEL,
