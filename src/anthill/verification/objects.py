@@ -343,12 +343,44 @@ class BgpPeerIdentity(ObjectIdentity):
     BGP 对等体的底层传输层 IP 地址（`peer`）与会话承载的路由地址族（`afi_safi`）是正交的。
     例如可以通过 IPv4 对等体传输 IPv6 路由（IPv6 over IPv4 BGP），因此不强制要求
     `peer` 的 IP 版本与 `afi_safi` 相同。
+
+    **`domain` 是五段，与邻居清单的四段域不同**
+
+    ```text
+    ["BGP_PEER", device, vrf, afi_safi, peer]
+    ```
+
+    邻居枚举的证据域是 `["BGP_PEER", device, vrf, afi_safi]`：它描述“这张清单”。
+    本身份多出最后一段，因为“这个会话”才是可断言的主体。两个域**不相等**，
+    于是：
+
+    - 一次枚举观测不会被当成单 Peer 证据（反之亦然）；
+    - “清单里出现过邻居 A”无法满足“A 当前是 Established”的证据需求。
+
+    这不是命名洁癖，而是 Step 1 里“单对象属性型谓词”的前提：如果两者共用一个域，
+    精确查询就白做了。
+
+    **`afi_safi` 是断言上下文，不证明地址族可用**
+
+    `ESTABLISHED` 描述的是 BGP 会话状态机，不是“该 AFI/SAFI 已协商、正在交换路由”。
+    需要证明后者时应另立属性或 Claim，不能从本对象的取值外推。
     """
 
     vrf: IdentityName
     afi_safi: BgpFamily
     # The neighbor transport can use a different address family.
     peer: Annotated[IPvAnyAddress, BeforeValidator(_require_ip)]
+
+    @property
+    def domain(self) -> str:
+        r"""单 Peer 会话的证据域标识（与 `BgpPeerSessionScope.domain` 逐字节一致）。
+
+        与能力层共用同一段顺序与紧凑编码，使 `EvidenceRecord.subject_key`、
+        `Coverage.domain` 与 Claim 身份可以精确对齐；任何一处改动都必须同步另一处
+        （有测试守护两边的相等关系）。
+        """
+        parts = ["BGP_PEER", self.device, self.vrf, self.afi_safi, str(self.peer)]
+        return json.dumps(parts, separators=(",", ":"))
 
 
 class RoutingPolicyIdentity(ObjectIdentity):

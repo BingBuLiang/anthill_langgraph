@@ -58,8 +58,13 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
 from anthill.evidence.coverage import can_prove_absence
-from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
+from anthill.network.capabilities import (
+    BgpPeerReadCapability,
+    BgpRouteCapability,
+    CapabilityRegistry,
+)
 from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs, PredicateArgs
+from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
@@ -67,6 +72,7 @@ from anthill.verification.objects import (
     ObjectSchemaRegistry,
     RoutingPolicyIdentity,
 )
+from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
 from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
 
@@ -740,16 +746,30 @@ class BgpRouteRequirementRule:
 
 
 class BgpPeerRequirementRule:
-    r"""`EQUALS(BGP_PEER)` 的占位需求规则（当前未实现）。
+    r"""`EQUALS(BGP_PEER, attribute)` 的证据需求规则。
 
-    该规则只声明“需要观测精确会话状态”，但没有定义：
+    **一个需求服务两个方向**
 
-    - peer 会话状态结果的 fact Schema；
-    - 对应的只读能力与响应 Schema；
-    - 正反证明条件与 Checker。
+    与 `EXISTS` 不同，`EQUALS` 的正反证明来自**同一类观测**：
 
-    因此计划显式标记 `unimplemented = True`，调用方不得据此生成 Finding，
-    也不得把已有任意证据误认为满足该需求。
+    - 观测到 `session_state = Established` → 支持 `EQUALS(..., Established)` 为真；
+    - 观测到 `session_state = Active` → 直接支持它为假。
+
+    后者不需要“枚举所有邻居”或“证明这个 Peer 不存在”，因此
+    `positive_proof_needs` 与 `negative_proof_needs` 是同一条需求，只配一次读取。
+    把它拆成“见证需求 + 缺失证明需求”会诱导调用方去补一次没有意义的全表读取。
+
+    **只规划精确读取**
+
+    候选查询固定为 `READ_BGP_PEER` + `{"peer": ...}`。邻居枚举
+    （`READ_BGP_PEER_STATUS`）不在候选里：它的证据域是四段清单域，读回来也
+    落不进本 Claim 的五段会话域，白读一次还会给出误导性缺口。
+
+    **本轮只支持 `session_state`**
+
+    属性契约由 `PEER_EQUALS_ATTRIBUTES` 给出。事实模型能保存 `remote_as` 等字段，
+    但整数/自由文本属性域尚未定义；遇到这类 Claim 时返回 `unimplemented=True`
+    并说明缺的是**属性契约**，不生成查询候选。
     """
 
     rule_id: ClassVar[str] = "bgp-peer.equals.v1"
@@ -763,25 +783,186 @@ class BgpPeerRequirementRule:
         )
 
     def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
-        r"""返回显式未实现的 peer 会话状态需求计划。"""
-        # 当前没有支持 BGP peer 会话状态的只读能力，也没有定义该类证据
-        # 的 fact/结果 Schema；这里只声明“需要观测精确会话状态”，不虚构查询候选。
+        r"""解析精确 Peer 属性比较的正反条件与当前缺口。"""
+        return self._resolve_peer(
+            cast(BgpPeerIdentity, request.subject),
+            cast(EqualsArgs, request.args),
+            request.evaluation,
+            request.case_id,
+            request.evidence,
+            request.parser_version,
+            request.capabilities,
+        )
+
+    def _resolve_peer(
+        self,
+        subject: BgpPeerIdentity,
+        args: EqualsArgs,
+        evaluation: EvaluationContext,
+        case_id: str,
+        evidence: Iterable[EvidenceRecord],
+        parser_version: str | None,
+        capabilities: CapabilityRegistry,
+    ) -> EvidenceRequirementPlan:
+        r"""生成“读一次该 Peer 的该属性”的需求计划。
+
+        Args:
+            subject: 已校验的 BGP Peer 身份（含精确地址与五段域）。
+            args: 已归一化的 `EQUALS` 参数；`expected` 是规范取值。
+            evaluation: 本次验证上下文 $\chi$。
+            case_id: 当前 Case 标识。
+            evidence: 可复用的证据记录集合。
+            parser_version: 可选的目标解析器版本约束。
+            capabilities: 当前已注册只读能力。
+
+        Returns:
+            单条观测需求的计划；缺契约或缺能力时显式标记，不虚构查询。
+        """
         need = EvidenceNeed(
-            need_id="bgp_peer.session_state",
+            need_id=f"bgp_peer.{args.attribute}",
             role=RequirementRole.MANDATORY,
             evidence_kind="BGP_PEER_SESSION_STATE",
-            reason="Observe the exact peer session state in the applicable context.",
+            reason=(
+                f"Observe {args.attribute} of BGP peer {subject.peer} in "
+                f"{subject.device}/{subject.vrf}/{subject.afi_safi}."
+            ),
+        )
+        if args.attribute not in PEER_EQUALS_ATTRIBUTES:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                missing_needs=[need],
+                unresolved_reason=(
+                    f"NO_PEER_ATTRIBUTE_CONTRACT: {args.attribute} is stored in the peer fact "
+                    "but has no attribute domain for EQUALS yet"
+                ),
+                unimplemented=True,
+            )
+
+        peer_capabilities = [
+            capability
+            for operation in sorted(capabilities.operations)
+            if isinstance(capability := capabilities.get(operation), BgpPeerReadCapability)
+        ]
+        # 与路由规则同一口径：白名单只由**已知的** parser 版本构成。
+        # 拿不到就是空集（排除全部），绝不用 `parsers or None` 把“没有解析器”
+        # 降级成“任何解析器都行”。
+        parsers = (
+            {parser_version}
+            if parser_version is not None
+            else {capability.parser_version for capability in peer_capabilities}
+        )
+
+        satisfied: list[str] = []
+        for record in evidence:
+            reading = read_peer_attribute(
+                record,
+                subject,
+                args.attribute,
+                evaluation,
+                case_id=case_id,
+                parser_versions=parsers,
+            )
+            if reading.support is PeerAttributeSupport.OBSERVED:
+                satisfied.append(record.evidence_id)
+
+        if satisfied:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                satisfied_needs={need.need_id: sorted(set(satisfied))},
+            )
+
+        if not evaluation.config_epoch or not evaluation.state_epoch:
+            # 没有目标 Epoch 就无法判断证据适用性；这是上下文绑定，不是对象发现。
+            binding = EvidenceNeed(
+                need_id="evaluation.epochs",
+                role=RequirementRole.UNRESOLVED_BINDING,
+                evidence_kind="EVALUATION_EPOCHS",
+                reason="Bind the target config and state epochs before reading peer state.",
+            )
+            need = need.model_copy(update={"depends_on": [binding.need_id]})
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                missing_needs=[binding],
+                unresolved_reason=binding.reason,
+            )
+
+        query_options, reason = self._peer_queries(
+            subject, evaluation, case_id, parsers, peer_capabilities, need
         )
         return EvidenceRequirementPlan(
             positive_proof_needs=[need],
             negative_proof_needs=[need],
             missing_needs=[need],
-            unresolved_reason=(
-                "UNIMPLEMENTED: no evidence contract or read capability provides "
-                "BGP peer session-state evidence."
-            ),
-            unimplemented=True,
+            query_options=query_options,
+            unresolved_reason=reason,
         )
+
+    @staticmethod
+    def _peer_queries(
+        subject: BgpPeerIdentity,
+        evaluation: EvaluationContext,
+        case_id: str,
+        parsers: set[str],
+        capabilities: Sequence[BgpPeerReadCapability],
+        need: EvidenceNeed,
+    ) -> tuple[list[EvidenceQueryOption], str | None]:
+        """Offer each compatible exact-peer read as a path for the single need."""
+        if evaluation.target_time is not None:
+            return [], "The live peer capability cannot read a fixed target timestamp."
+        if not capabilities:
+            # 先判“有没有能力”，再判“有没有 parser”：只剩枚举能力时，
+            # 真正的原因是“枚举无法回答单 Peer 问题”，而不是解析器白名单为空。
+            return [], (
+                "No supported capability can read one exact BGP peer session; "
+                "listing neighbours cannot answer a single-peer state claim."
+            )
+        if not parsers:
+            return [], (
+                "NO_SUPPORTED_PARSER: no registered capability supplies a parser version "
+                "for this claim, so no evidence may be reused and no read may be planned."
+            )
+
+        # 会话视图没有表维度：作用域只带 VRF 与地址族，避免把不存在的维度写进域。
+        scope = ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi)
+        args = {"peer": str(subject.peer)}
+        options: list[EvidenceQueryOption] = []
+        for capability in capabilities:
+            if (
+                capability.parser_version not in parsers
+                or capability.semantic_model_version != evaluation.checker_model_version
+            ):
+                continue
+            try:
+                capability.validate_request(
+                    ReadRequest(
+                        request_id="requirement-preview",
+                        case_id=case_id,
+                        operation=capability.operation,
+                        device=subject.device,
+                        scope=scope,
+                        args=args,
+                    )
+                )
+            except (ContractViolation, UnsupportedCapability):
+                continue
+            options.append(
+                EvidenceQueryOption(
+                    operation=capability.operation,
+                    device=subject.device,
+                    scope=scope,
+                    args=args,
+                    need_ids=[need.need_id],
+                )
+            )
+        if not options:
+            return [], (
+                "No peer capability accepts the exact peer, parser and semantic model "
+                f"{evaluation.checker_model_version}."
+            )
+        return options, None
 
 
 class PolicyConfigRequirementRule:
@@ -847,7 +1028,7 @@ def build_default_requirement_rules() -> RequirementRuleRegistry:
     r"""构造首个版本的默认 $\Gamma$ 规则表。
 
     Returns:
-        预置 BGP 路由与 BGP peer 占位规则的注册表。
+        预置 BGP 路由、BGP 单 Peer 属性与整策略快照规则的注册表。
     """
     return RequirementRuleRegistry(
         [BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule()]
@@ -879,9 +1060,10 @@ class EvidenceRequirementResolver:
 
     **当前实现边界**
 
-    - 默认规则表只包含 `EXISTS(BGP_ROUTE)` 与占位的 `EQUALS(BGP_PEER)`；
-    - 路由规则只支持 `selection="selected"`；
-    - 对端会话状态规则显式 `unimplemented=True`；
+    - 默认规则表包含 `EXISTS(BGP_ROUTE)`、`EQUALS(BGP_PEER)` 与整策略快照；
+    - 路由规则只支持 `selection="selected"`，且只观察 Loc-RIB；
+    - 对端属性规则只裁决 `PEER_EQUALS_ATTRIBUTES` 内的属性（当前
+      `session_state`），候选查询只有 `READ_BGP_PEER`；
     - 本类不执行 I/O，不判断授权/预算，不生成 Finding。
     """
 

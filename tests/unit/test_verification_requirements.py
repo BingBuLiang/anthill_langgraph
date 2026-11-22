@@ -284,11 +284,13 @@ def test_equals_declares_one_lookup_for_both_directions() -> None:
 
     plan = resolver.resolve(claim, EVALUATION, case_id=CASE_ID)
 
+    # 两个方向共享同一条观测需求：显式不等本身就是 FALSE 的证据。
     assert plan.positive_proof_needs == plan.negative_proof_needs == plan.missing_needs
     assert len(plan.missing_needs) == 1
+    # 这台注册表里只有路由能力：不能拿路由读取去顶替单 Peer 会话读取。
     assert not plan.query_options
-    assert plan.unimplemented is True
-    assert plan.unresolved_reason and "UNIMPLEMENTED" in plan.unresolved_reason
+    assert plan.unimplemented is False
+    assert plan.unresolved_reason and "single-peer state claim" in plan.unresolved_reason
 
 
 class _StubRule:

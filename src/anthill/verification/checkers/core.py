@@ -20,9 +20,19 @@ Checker 只消费 `EvidenceBundle` 中既有记录，不通过设备网关发起
 
 **当前实现范围**
 
-只实现 `EXISTS`（目标：BGP Loc-RIB 精确前缀存在性），
-只支持 `ROUTE_SELECTION_CONTRACTS` 声明的 selection 语义，
-其余谓词（`EQUALS`、`POLICY_EVALUATES_TO` 等）由后续 Checker 实现。
+- `EXISTS`（目标：BGP Loc-RIB 精确前缀存在性），只支持
+  `ROUTE_SELECTION_CONTRACTS` 声明的 selection 语义；
+- `EQUALS`（目标：BGP Peer 的 `session_state`），本轮只覆盖单对象属性型谓词，
+  只有 `PEER_EQUALS_ATTRIBUTES` 里的属性可裁决。
+
+其余谓词（`POLICY_EVALUATES_TO` 等）由后续 Checker 实现。
+
+**两种谓词的证明结构不同，不能互相套用**
+
+`EXISTS` 的负向证明是“完全覆盖 + 闭域下确认缺失”；`EQUALS` 的负向证明是
+“可信观测到另一个取值”。把后者写成前者会要求一次根本不必要的全表枚举；
+把前者写成后者则会把“没查到”误判成“不存在”。`check_equals` 因此不调用
+`can_prove_absence`，也不接受任何闭域参数。
 """
 
 from collections.abc import Set
@@ -31,8 +41,10 @@ from dataclasses import dataclass
 from anthill.contracts.enums import AssertionPolarity, TruthValue
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.evidence.applicability import EvidenceApplicability, assess_joint_applicability
-from anthill.verification.args import ExistsArgs
-from anthill.verification.objects import BgpRouteIdentity
+from anthill.verification.args import EqualsArgs, ExistsArgs
+from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES
+from anthill.verification.objects import BgpPeerIdentity, BgpRouteIdentity
+from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
 from anthill.verification.truth import assertion_truth, truth_from_support
 
@@ -368,4 +380,200 @@ def check_exists(
         negative_evidence_refs=tuple(sorted(negative_refs)),
         excluded_evidence_refs=tuple(sorted(excluded)),
         unresolved_reason=reason,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class EqualsCheckResult:
+    r"""`EQUALS` 谓词的单次判定结果（`VerificationFinding` 的 Checker 侧投影）。
+
+    **只给基础谓词真值，不给断言真值**
+
+    与 `ExistsCheckResult` 不同，本对象**没有** `assertion_truth` 字段：断言极性
+    属于 Claim，叠加规则只有一条（`assertion_truth(predicate, polarity)`），
+    由 Runtime 统一完成。让 Checker 自己再翻一次，是设计文档 4.5 警告的翻转错误的
+    温床——同一份结果被翻两次就回到原点了。
+
+    **正负引用都来自同一类见证**
+
+    | 观测 | `predicate_truth` | `positive_evidence_refs` | `negative_evidence_refs` |
+    | --- | --- | --- | --- |
+    | 可信观测到属性 = 期望值 | `TRUE` | 该观测 | 空 |
+    | 可信观测到属性 = 另一个值 | `FALSE` | 空 | 该观测 |
+    | 属性缺失 / 形状不符 | `UNKNOWN` | 空 | 空 |
+    | 同一可比较上下文出现两个取值 | `INCONSISTENT` | 等于期望的观测 | 不等于期望的观测 |
+    | 不同上下文各观测到一个取值 | `UNKNOWN` | 空 | 空 |
+
+    第 4、5 行的区别是“矛盾”与“无法比较”的区别。不同时间、不同 Epoch、
+    不同解析器版本的两次观测不是对同一瞬态的两次测量，把它们判成
+    `INCONSISTENT` 会把“修复前后各看了一眼”误报成网络自相矛盾。
+
+    **特别不能混同的事**
+
+    - `FALSE` 在这里来自**显式属性不等**，不是“没观察到”。后者只能是 `UNKNOWN`。
+    - `FALSE` 不需要 `CLOSED_WORLD`：`session_state=Active` 已经足以反驳
+      `session_state=Established`，无需证明其它邻居是否存在。
+    - `excluded_evidence_refs` 包含“不适用”和“适用但两个取值无法联合”的记录；
+      后者的原因写在 `unresolved_reason` 里，不能把它读成“这些证据被证伪了”。
+
+    Attributes:
+        predicate_truth: 基础谓词真值，不叠加断言极性。
+        positive_evidence_refs: 支持“属性等于期望值”的观测引用，已排序、去重。
+        negative_evidence_refs: 支持“属性不等于期望值”的观测引用，已排序、去重。
+        excluded_evidence_refs: 进入切片但未参与本次判定的证据引用，已排序、去重。
+        unresolved_reason: `UNKNOWN` 或冲突未消解时的原因；`None` 不证明证据充分。
+    """
+
+    predicate_truth: TruthValue
+    positive_evidence_refs: tuple[str, ...]
+    negative_evidence_refs: tuple[str, ...]
+    excluded_evidence_refs: tuple[str, ...]
+    unresolved_reason: str | None = None
+
+
+def check_equals(
+    subject: BgpPeerIdentity,
+    args: EqualsArgs,
+    evidence: EvidenceBundle,
+    evaluation: EvaluationContext,
+    *,
+    parser_versions: Set[str],
+) -> EqualsCheckResult:
+    r"""判定“目标 Peer 的指定属性是否等于期望值”（单对象属性型谓词）。
+
+    **证明义务（与 `EXISTS` 不同）**
+
+    正向见证：存在一条可信、适用的观测给出 $a(x)=v$。
+    负向见证：存在一条可信、适用的观测给出 $a(x)=v'\ne v$。
+
+    两者都不需要枚举对象集合，也不调用 `can_prove_absence`。反过来说：
+    没读到属性、读到空对象、读取失败，**全部**只能是 `UNKNOWN`——
+    “不知道”不是“不等于”，更不是“对象不存在”。
+
+    **判定流程**
+
+    1. 属性必须在本轮属性契约内（`PEER_EQUALS_ATTRIBUTES`），否则 `UNKNOWN`
+       并说明缺的是契约而不是证据；
+    2. 逐条调用 `read_peer_attribute`，分成「已观测」「适用但属性缺失」「不适用」；
+    3. 没有任何已观测取值时，按“有没有适用证据”给出不同原因；
+    4. 只有一个取值时直接比较：相等 `TRUE`，不等 `FALSE`；
+    5. 多个取值时先判可比较性：能联合的矛盾才 `INCONSISTENT`，
+       不能联合的保持 `UNKNOWN`，不挑“看起来更新”的那条。
+
+    **为什么不需要极性参数**
+
+    断言极性由 Runtime 用 `assertion_truth(predicate, claim.polarity)` 统一叠加。
+    本函数只回答基础谓词真假；`NOT EQUALS(...)` 由调用方翻转。
+
+    Args:
+        subject: 已校验的 BGP Peer 身份；其 `domain` 同时是证据主体键。
+        args: 已通过 `ObjectSchemaRegistry.validate_attribute_value` 归一化的参数。
+            `expected` 必须是规范化取值（如 `Established`），本函数不做二次归一。
+        evidence: 本次可考虑的证据切片。
+        evaluation: 本次验证上下文 $\chi$。
+        parser_versions: 允许复用的 parser 版本白名单；空集排除全部。
+
+    Returns:
+        `EqualsCheckResult`，含基础谓词真值、正/负/排除引用与未知原因。
+
+    Notes:
+        `INCONSISTENT` 的判定沿用 `assess_joint_applicability` 的严格契约
+        （同一 Case、同一主体、同一 `observed_at`、同一 parser 版本）。
+        两次相隔一秒的观测永远无法联合，因此会退化为 `UNKNOWN`——
+        这与“不同时间看到不同状态不算矛盾”的口径一致，也意味着真实的高频震荡
+        不会被判成 `INCONSISTENT`。要区分二者，需要状态版本标签比接入快照更细，
+        那是 Epoch 语义的后续工作，不应由 Checker 猜。
+    """
+    if args.attribute not in PEER_EQUALS_ATTRIBUTES:
+        return EqualsCheckResult(
+            predicate_truth=TruthValue.UNKNOWN,
+            positive_evidence_refs=(),
+            negative_evidence_refs=(),
+            excluded_evidence_refs=tuple(sorted(r.evidence_id for r in evidence.records)),
+            unresolved_reason=(
+                f"NO_ATTRIBUTE_CONTRACT: EQUALS does not yet evaluate BGP_PEER."
+                f"{args.attribute}; only {', '.join(sorted(PEER_EQUALS_ATTRIBUTES))} "
+                "has an attribute domain."
+            ),
+        )
+
+    observed: list[tuple[EvidenceRecord, str]] = []
+    unobserved: list[EvidenceRecord] = []
+    excluded: set[str] = set()
+    for record in evidence.records:
+        reading = read_peer_attribute(
+            record,
+            subject,
+            args.attribute,
+            evaluation,
+            case_id=evidence.case_id,
+            parser_versions=parser_versions,
+        )
+        if reading.support is PeerAttributeSupport.OBSERVED and reading.value is not None:
+            observed.append((record, reading.value))
+        elif reading.support is PeerAttributeSupport.ATTRIBUTE_UNOBSERVED:
+            unobserved.append(record)
+        else:
+            excluded.add(record.evidence_id)
+
+    if not observed:
+        if not evidence.records:
+            reason = "No applicable peer session evidence for this peer scope."
+        elif unobserved:
+            reason = (
+                f"Applicable peer evidence does not observe {args.attribute}; "
+                "a missing attribute is not an inequality."
+            )
+        else:
+            reason = "No applicable peer session evidence for this exact peer and evaluation."
+        return EqualsCheckResult(
+            predicate_truth=TruthValue.UNKNOWN,
+            positive_evidence_refs=(),
+            negative_evidence_refs=(),
+            excluded_evidence_refs=tuple(sorted({r.evidence_id for r in evidence.records})),
+            unresolved_reason=reason,
+        )
+
+    values = {value for _, value in observed}
+    if len(values) > 1:
+        # 只有在同一可比较上下文里出现两个取值时，才是真正的“证据矛盾”。
+        conflicting = any(
+            left_value != right_value
+            and assess_joint_applicability(left, right) is EvidenceApplicability.APPLICABLE
+            for index, (left, left_value) in enumerate(observed)
+            for right, right_value in observed[index + 1 :]
+        )
+        if conflicting:
+            return EqualsCheckResult(
+                predicate_truth=TruthValue.INCONSISTENT,
+                positive_evidence_refs=tuple(
+                    sorted({r.evidence_id for r, value in observed if value == args.expected})
+                ),
+                negative_evidence_refs=tuple(
+                    sorted({r.evidence_id for r, value in observed if value != args.expected})
+                ),
+                excluded_evidence_refs=tuple(sorted(excluded)),
+                unresolved_reason=None,
+            )
+        # 不同时间/不同上下文各看到一个取值：不挑一个当结论，也不判矛盾。
+        return EqualsCheckResult(
+            predicate_truth=TruthValue.UNKNOWN,
+            positive_evidence_refs=(),
+            negative_evidence_refs=(),
+            excluded_evidence_refs=tuple(sorted(excluded | {r.evidence_id for r, _ in observed})),
+            unresolved_reason=(
+                f"Observed {args.attribute} values {', '.join(sorted(values))} come from "
+                "contexts that cannot be compared; refusing to pick one."
+            ),
+        )
+
+    (value,) = values
+    matches = value == args.expected
+    observed_refs = tuple(sorted({record.evidence_id for record, _ in observed}))
+    return EqualsCheckResult(
+        predicate_truth=TruthValue.TRUE if matches else TruthValue.FALSE,
+        positive_evidence_refs=observed_refs if matches else (),
+        negative_evidence_refs=() if matches else observed_refs,
+        excluded_evidence_refs=tuple(sorted(excluded)),
+        unresolved_reason=None,
     )
