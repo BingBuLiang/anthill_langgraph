@@ -107,6 +107,8 @@ class ReadPermissionPolicy:
         self,
         supported_operations: set[str],
         denied_operations: set[str] | None = None,
+        allowed_config_sections: set[str] | None = None,
+        denied_config_sections: set[str] | None = None,
     ) -> None:
         """初始化只读授权策略。
 
@@ -114,9 +116,18 @@ class ReadPermissionPolicy:
             supported_operations: Gateway 当前注册且允许调用的只读能力标识。
             denied_operations: Host 显式禁止的操作标识；默认空集。
                 显式拒绝优先于 `supported_operations`。
+            allowed_config_sections: 允许读取的配置切片（如 'bgp'）；
+                默认为仅允许 'bgp'，'all' 必须经显式授权。
+            denied_config_sections: 显式禁止的配置切片；默认空集。
         """
         self._supported = frozenset(supported_operations)
         self._denied = frozenset(denied_operations or ())
+        self._allowed_sections = (
+            frozenset(allowed_config_sections)
+            if allowed_config_sections is not None
+            else frozenset({"bgp"})
+        )
+        self._denied_sections = frozenset(denied_config_sections or ())
 
     @property
     def supported_operations(self) -> frozenset[str]:
@@ -128,6 +139,16 @@ class ReadPermissionPolicy:
         r"""返回构造时冻结的显式拒绝操作集合 $O_{\mathrm{deny}}$。"""
         return self._denied
 
+    @property
+    def allowed_config_sections(self) -> frozenset[str]:
+        r"""返回允许读取的配置切片集合。"""
+        return self._allowed_sections
+
+    @property
+    def denied_config_sections(self) -> frozenset[str]:
+        r"""返回显式拒绝的配置切片集合。"""
+        return self._denied_sections
+
     def check(self, task: TaskContract, request: ReadRequest) -> None:
         """检查一次读取请求是否满足设备与操作授权。
 
@@ -136,7 +157,8 @@ class ReadPermissionPolicy:
         1. 设备是否被 `TaskContract` 显式拒绝；
         2. 设备是否在可读集合中；
         3. 操作是否被显式拒绝；
-        4. 操作是否在已注册能力集合中。
+        4. 操作是否在已注册能力集合中；
+        5. 对 READ_DEVICE_CONFIG，检查切片范围是否同时满足 Task 与 Policy 授权。
 
         Args:
             task: 当前 Case 的冻结任务契约。
@@ -146,7 +168,8 @@ class ReadPermissionPolicy:
             `None` 表示授权通过。
 
         Raises:
-            PermissionDenied: 设备被显式拒绝、设备不可读，或操作被显式拒绝。
+            PermissionDenied: 设备被显式拒绝、设备不可读、操作被显式拒绝，
+                或配置切片超出授权范围。
             UnsupportedCapability: 操作未在 `supported_operations` 中注册。
         """
         # TaskContract 保证 readable 与 denied 不相交，因此必须先检查显式拒绝，
@@ -159,3 +182,15 @@ class ReadPermissionPolicy:
             raise PermissionDenied(f"operation denied: {request.operation}")
         if request.operation not in self._supported:
             raise UnsupportedCapability(request.operation)
+
+        if request.operation == "READ_DEVICE_CONFIG" and isinstance(request.args, dict):
+            section_val = request.args.get("section")
+            if section_val is not None:
+                if section_val in task.denied_config_sections:
+                    raise PermissionDenied(f"config section denied by task: {section_val}")
+                if section_val not in task.allowed_config_sections:
+                    raise PermissionDenied(f"config section not allowed by task: {section_val}")
+                if section_val in self._denied_sections:
+                    raise PermissionDenied(f"config section denied by policy: {section_val}")
+                if section_val not in self._allowed_sections:
+                    raise PermissionDenied(f"config section not allowed by policy: {section_val}")

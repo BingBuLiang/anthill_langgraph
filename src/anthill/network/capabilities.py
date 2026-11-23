@@ -33,6 +33,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     BgpPeerState,
+    ConfigSection,
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
@@ -43,9 +44,12 @@ from anthill.contracts.evidence import Coverage
 from anthill.contracts.network import ReadRequest
 from anthill.evidence.coverage import can_prove_absence
 from anthill.network.frr import (
+    CONFIG_PARSER_VERSION,
+    CONFIG_SEMANTIC_MODEL_VERSION,
     PARSER_VERSION,
     PEER_SEMANTIC_MODEL_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
+    READ_DEVICE_CONFIG,
     SEMANTIC_MODEL_VERSION,
 )
 
@@ -1395,38 +1399,167 @@ class BgpPeerReadCapability(StrictModel):
         return FactSummary(fields=fields, match_tokens=tokens)
 
 
+class ConfigSectionArgs(StrictModel):
+    r"""`READ_DEVICE_CONFIG` 的操作参数：**必填** section。
+
+    - 显式声明 'bgp' 或 'all'；
+    - 不设置默认值，拒绝通过省略参数默认读取整机配置（§5.1）。
+    """
+
+    section: ConfigSection
+
+
+class ConfigSnapshotResponse(StrictModel):
+    r"""`READ_DEVICE_CONFIG` 适配器成功回显的规范化结果载荷契约（§5.6）。
+
+    Attributes:
+        section: 请求的配置切片（bgp 或 all）。
+        view: 实测视图种类（integrated-vtysh 或 bgpd）。
+        daemon: vtysh -d 指定的目标 daemon；整机配置为 None。
+        command: 实际执行的 argv 命令串（复核用，不进 fact）。
+        raw_lines: 剥离 banner 后的规范化配置正文行元组。
+        banner_offset: 原始输出到规范化正文的行偏移（满足 raw_line == line + banner_offset）。
+        source_config_digest: 规范化配置正文的 sha256 摘要（格式固定为 sha256:<64hex>）。
+        completeness: 覆盖完整性（COMPLETE 或 PARTIAL）。
+        config_epoch: 部署级版本标识，由适配器在留痕时附加。
+        platform_version: 平台版本（例如从回显中识别出的 frr 版本）。
+        diagnostics: 诊断信息元组。
+    """
+
+    section: ConfigSection
+    view: Literal["integrated-vtysh", "bgpd"]
+    daemon: str | None
+    command: str
+    raw_lines: tuple[str, ...]
+    banner_offset: int = Field(ge=0)
+    source_config_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    completeness: CoverageCompleteness
+    config_epoch: str | None = None
+    platform_version: str | None = None
+    diagnostics: tuple[str, ...] = ()
+
+
+class DeviceConfigScope(StrictModel):
+    r"""`READ_DEVICE_CONFIG` 的规范化查询作用域。"""
+
+    device: str
+    section: ConfigSection
+
+    @property
+    def domain(self) -> str:
+        r"""返回用于 Ledger/Coverage 记录的配置域标识。"""
+        return f"{self.device}/config/{self.section.value}"
+
+
+class DeviceConfigCapability(StrictModel):
+    r"""设备运行配置只读读取能力（`READ_DEVICE_CONFIG`，Step 2-a）。
+
+    **它回答什么**
+    > 这台设备在指定 section（bgp 或 all）下的当前运行配置文本是什么？
+
+    **安全边界**
+    - section 必填（'bgp' 或 'all'），无默认值；
+    - 负向证明恒为 `OPEN_WORLD`：配置读取不能做负向闭域证明；
+    - 2-a 阶段仅完成观测与载荷解析（生成 `ConfigSnapshotResponse`）；
+      一份 Observation 派生多个结构化 EvidenceRecord 的工作属于 2-c。
+    """
+
+    operation: ClassVar[str] = READ_DEVICE_CONFIG
+    response_model: ClassVar[type[StrictModel]] = ConfigSnapshotResponse
+    evidence_kind: ClassVar[str] = "device-config"
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"config", "bgp"})
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    required_parameters: ClassVar[tuple[str, ...]] = ("section",)
+    negative_proof: ClassVar[NegativeProofStatus] = NegativeProofStatus.OPEN_WORLD
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+
+    def requested_scope(self, request: ReadRequest) -> DeviceConfigScope:
+        r"""从请求提取并校验配置查询作用域。"""
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        if not isinstance(request.args, dict):
+            raise ContractViolation(f"{self.operation} request args must be a dictionary")
+        try:
+            args = ConfigSectionArgs.model_validate(request.args)
+            return DeviceConfigScope(device=request.device, section=args.section)
+        except (ValidationError, Exception) as exc:
+            raise ContractViolation(f"invalid {self.operation} request parameters: {exc}") from exc
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""把配置回显解释为能力结果。
+
+        2-a 阶段校验載荷契约与覆盖率；细粒度多 EvidenceRecord 生成归入 2-c。
+        """
+        scope = self.requested_scope(request)
+        try:
+            body = ConfigSnapshotResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation(f"invalid device config response: {exc}") from exc
+
+        coverage = Coverage(
+            domain=scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=None,
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        self.requested_scope(request)
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        fields: dict[str, JsonValue] = {}
+        for k in ("section", "view", "source_config_digest"):
+            v = fact.get(k)
+            if isinstance(v, (str, int, float, bool)):
+                fields[k] = v
+        return FactSummary(fields=fields, match_tokens=())
+
+
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
-    三项能力分属两种角色：
+    三项状态能力 + 一项配置能力：
 
     - `READ_BGP_ROUTE`：需要精确前缀，是**检验**工具；
     - `READ_BGP_PEER_STATUS`：枚举邻居，是**发现**工具；
-    - `READ_BGP_PEER`：读取一个已知邻居的会话状态，是**检验**工具。
-
-    注册了枚举能力不等于应当调查 BGP，也不等于可以用它回答单个邻居的状态：
-    是否需要邻居清单仍由 Case Context 里的需求决定，单 Peer 状态只能由
-    `READ_BGP_PEER` 回答。
+    - `READ_BGP_PEER`：读取一个已知邻居的会话状态，是**检验**工具；
+    - `READ_DEVICE_CONFIG`：读取指定切片的设备运行配置（Step 2-a）。
     """
     return CapabilityRegistry(
         [
             BgpRouteCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=SEMANTIC_MODEL_VERSION,
-                # 空结果能否解释为“不存在”由该闭域声明与实际覆盖共同决定，
-                # 运行时仍由 `can_prove_absence` 逐次复核。
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
             ),
             BgpPeerStatusCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=PEER_SEMANTIC_MODEL_VERSION,
-                # 计数器一致才算 COMPLETE；缺失或不一致时 `can_prove_absence`
-                # 仍会拒绝把空邻居表解释成“没有邻居”。
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
             ),
             BgpPeerReadCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=PEER_SESSION_SEMANTIC_MODEL_VERSION,
+            ),
+            DeviceConfigCapability(
+                parser_version=CONFIG_PARSER_VERSION,
+                semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
             ),
         ]
     )

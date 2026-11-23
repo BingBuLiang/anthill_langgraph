@@ -14,12 +14,12 @@ import os
 import pytest
 
 from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus, ObservationStatus
+from anthill.contracts.enums import CaseStatus, CoverageCompleteness, ObservationStatus
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.entrypoints.bootstrap import build_application
 from anthill.network.environment import LabEnvironment
-from anthill.network.frr import READ_BGP_PEER_STATUS
+from anthill.network.frr import READ_BGP_PEER_STATUS, READ_DEVICE_CONFIG
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("ANTHILL_LIVE_LAB") != "1",
@@ -102,3 +102,53 @@ async def test_live_diagnose_entry_returns_a_verification_report() -> None:
     assert "predicate=" in result.rendered_answer
     # 真实验证至少要有一次成功取证，否则应显式写出 read statuses 为失败。
     assert "read statuses:" in result.rendered_answer
+
+
+async def test_live_read_device_config() -> None:
+    r"""真实 Containerlab 容器上读取运行配置（READ_DEVICE_CONFIG 实测）。"""
+    environment = LabEnvironment.from_env()
+    session = await environment.connect()
+    device = "CE"
+
+    # 1. 测试 section=bgp（daemon 视图：stdout 41 行，含 3 行 banner，剥离后 38 行规范化正文）
+    obs_bgp = await session.adapter().read(
+        ReadRequest(
+            request_id="live:cfg:bgp",
+            case_id="live",
+            device=device,
+            operation=READ_DEVICE_CONFIG,
+            args={"section": "bgp"},
+        )
+    )
+    assert obs_bgp.status is ObservationStatus.SUCCEEDED, obs_bgp.payload
+    assert obs_bgp.payload["section"] == "bgp"
+    assert obs_bgp.payload["view"] == "bgpd"
+    assert obs_bgp.payload["daemon"] == "bgpd"
+    assert obs_bgp.payload["command"] == "vtysh -d bgpd -c show running-config bgp"
+    assert obs_bgp.payload["completeness"] == CoverageCompleteness.COMPLETE.value
+    assert obs_bgp.payload["platform_version"] == "8.4_git"
+    assert obs_bgp.payload["banner_offset"] == 3
+    assert len(obs_bgp.payload["raw_lines"]) == 38
+    assert any("router bgp 65010" in line for line in obs_bgp.payload["raw_lines"])
+    assert any("route-map FROM-ISP deny 5" in line for line in obs_bgp.payload["raw_lines"])
+
+    # 2. 测试 section=all（集成视图：stdout 50 行，含 3 行 banner，剥离后 47 行规范化正文）
+    obs_all = await session.adapter().read(
+        ReadRequest(
+            request_id="live:cfg:all",
+            case_id="live",
+            device=device,
+            operation=READ_DEVICE_CONFIG,
+            args={"section": "all"},
+        )
+    )
+    assert obs_all.status is ObservationStatus.SUCCEEDED, obs_all.payload
+    assert obs_all.payload["section"] == "all"
+    assert obs_all.payload["view"] == "integrated-vtysh"
+    assert obs_all.payload["daemon"] is None
+    assert obs_all.payload["command"] == "vtysh -c show running-config"
+    assert obs_all.payload["completeness"] == CoverageCompleteness.COMPLETE.value
+    assert obs_all.payload["banner_offset"] == 3
+    assert len(obs_all.payload["raw_lines"]) == 47
+    assert any("interface eth1" in line for line in obs_all.payload["raw_lines"])
+

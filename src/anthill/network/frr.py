@@ -67,28 +67,36 @@ FRRouting 文档给出的是 ``show bgp neighbors <peer> json``，带 VRF 时使
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Any, Final
 
-from anthill.contracts.enums import BgpPeerState, CoverageCompleteness
+from anthill.contracts.enums import BgpPeerState, ConfigSection, CoverageCompleteness
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.network import ReadRequest
 
 READ_BGP_PEER_STATUS: Final = "READ_BGP_PEER_STATUS"
 READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
 READ_BGP_PEER: Final = "READ_BGP_PEER"
+READ_DEVICE_CONFIG: Final = "READ_DEVICE_CONFIG"
 
-SUPPORTED_OPERATIONS: Final = frozenset({READ_BGP_PEER_STATUS, READ_BGP_ROUTE, READ_BGP_PEER})
+SUPPORTED_OPERATIONS: Final = frozenset(
+    {READ_BGP_PEER_STATUS, READ_BGP_ROUTE, READ_BGP_PEER, READ_DEVICE_CONFIG}
+)
 
 # 能力声明使用的版本标识：前者约束回显解析，后者约束语义解释。
-# 修改任何回显字段映射时都必须同步提升 PARSER_VERSION，否则旧证据会被错误复用。
+# 修改规范化结果的语义契约（输入集合收窄、字段含义变更、字段增删改、缺值语义变化）时
+# 必须同步提升 PARSER_VERSION，否则旧证据会被错误复用；单纯新增兼容输入形态且
+# 归一化后字段与含义不变时不升级（参见《开发规范：版本语义与语义模型装配》§1）。
 PARSER_VERSION: Final = "containerlab-frr-v1"
 SEMANTIC_MODEL_VERSION: Final = "bgp-route-v1"
 PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
+CONFIG_PARSER_VERSION: Final = "containerlab-frr-config-v1"
+CONFIG_SEMANTIC_MODEL_VERSION: Final = "frr-config-v1"
 
 _PEER_STATES: Final = frozenset(state.value for state in BgpPeerState)
 # 单一定义源：适配器接受的会话状态与能力层解析共用同一个枚举，避免两处漂移。
@@ -111,7 +119,7 @@ class FrrCommand:
 
     Attributes:
         operation: 生成该命令的已注册操作标识。
-        daemon: ``vtysh -d`` 的目标守护进程（``bgpd``）。
+        daemon: ``vtysh -d`` 的目标守护进程（如 ``bgpd``）；整机配置时为 ``None``。
         command: 完整 CLI 文本；由固定模板与已校验参数拼装，不接受外部自由文本。
         device: 目标设备标识，用于构造与请求作用域一致的结果载荷。
         prefix: 路由查询的精确前缀；非路由查询为 ``None``。
@@ -119,19 +127,27 @@ class FrrCommand:
         afi_safi: 请求声明的地址族（``ipv4`` / ``ipv6``）。
             对单邻居详情它只是 Claim 上下文，不是 CLI 选择器。
         peer: 单邻居详情查询的目标邻居地址；其他操作为 ``None``。
+        section: 配置查询的切片范围；非配置读取为 ``None``。
     """
 
     operation: str
-    daemon: str
+    daemon: str | None
     command: str
     device: str
     prefix: IPv4Network | None = None
     vrf: str = _DEFAULT_VRF
     afi_safi: str = "ipv4"
     peer: IPv4Address | IPv6Address | None = None
+    section: ConfigSection | None = None
 
     def argv(self) -> tuple[str, ...]:
-        r"""返回容器内执行的固定 argv。"""
+        r"""返回容器内执行的固定 argv。
+
+        - daemon 为 None 时（如 show running-config 整机配置）：省略 -d 参数；
+        - daemon 非 None 时（如 show running-config bgp）：带 -d <daemon>。
+        """
+        if self.daemon is None:
+            return ("vtysh", "-c", self.command)
         return ("vtysh", "-d", self.daemon, "-c", self.command)
 
 
@@ -150,6 +166,9 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         ContractViolation: 必需参数缺失、类型不符、VRF 名不是合法 CLI 标识符，
             或前缀/邻居地址非规范形式。
     """
+    if request.operation == READ_DEVICE_CONFIG:
+        return _compile_device_config(request)
+
     if request.operation == READ_BGP_PEER:
         return _compile_peer(request)
 
@@ -196,6 +215,45 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         )
 
     raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
+
+
+def _compile_device_config(request: ReadRequest) -> FrrCommand:
+    r"""编译设备配置读取命令（READ_DEVICE_CONFIG）。
+
+    - section='bgp' → vtysh -d bgpd -c "show running-config bgp"（daemon 视图，41 行）
+    - section='all' → vtysh -c "show running-config"（集成视图，51 行）
+    - 参数严格校验：section 必填且必须为 ConfigSection，禁止多余参数。
+    """
+    if not isinstance(request.args, dict):
+        raise ContractViolation(f"{READ_DEVICE_CONFIG} args must be a dictionary")
+    raw_section = request.args.get("section")
+    if raw_section is None:
+        raise ContractViolation(f"{READ_DEVICE_CONFIG} requires 'section' parameter")
+    try:
+        section = ConfigSection(raw_section)
+    except (ValueError, TypeError) as exc:
+        raise ContractViolation(f"invalid {READ_DEVICE_CONFIG} section: {raw_section!r}") from exc
+
+    if set(request.args.keys()) != {"section"}:
+        raise ContractViolation(f"{READ_DEVICE_CONFIG} accepts only the 'section' parameter")
+
+    if section is ConfigSection.BGP:
+        return FrrCommand(
+            operation=READ_DEVICE_CONFIG,
+            daemon="bgpd",
+            command="show running-config bgp",
+            device=request.device,
+            section=section,
+        )
+    elif section is ConfigSection.ALL:
+        return FrrCommand(
+            operation=READ_DEVICE_CONFIG,
+            daemon=None,
+            command="show running-config",
+            device=request.device,
+            section=section,
+        )
+    raise UnsupportedCapability(f"unsupported config section: {section}")
 
 
 def _compile_peer(request: ReadRequest) -> FrrCommand:
@@ -245,21 +303,28 @@ def _compile_peer(request: ReadRequest) -> FrrCommand:
 
 
 def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
-    r"""把 FRR JSON 回显解释为能力载荷。
+    r"""把 FRR 回显解释为能力载荷。
+
+    - ``READ_DEVICE_CONFIG``：通过文本解析通道提取规范化配置正文与摘要；
+    - 其他操作：通过 JSON 解析通道提取对应结构化载荷。
 
     Args:
         command: 产生该回显的命令。
         raw: 容器内命令的标准输出。
 
     Returns:
+        - ``READ_DEVICE_CONFIG``：与 ``ConfigSnapshotResponse`` 对齐的配置载荷；
         - ``READ_BGP_PEER_STATUS``：邻居摘要载荷；
         - ``READ_BGP_ROUTE``：与 ``BgpRouteResponse`` 对齐的路由载荷；
         - ``READ_BGP_PEER``：与 ``BgpPeerDetailResponse`` 对齐的单邻居载荷。
 
     Raises:
-        ValueError: 回显不是 JSON 对象、作用域头无法确认或字段不符合设备契约。
+        ValueError: 回显格式不合法、作用域头无法确认或字段不符合设备契约。
             调用方必须把它记为“设备回显不可识别”，不能解释为“不存在”。
     """
+    if command.operation == READ_DEVICE_CONFIG:
+        return parse_device_config(command, raw)
+
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -278,6 +343,186 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
             raise ValueError("BGP peer command has no compiled peer")
         return _parse_peer_detail(command, payload)
     raise ValueError(f"no parser for {command.operation}")
+
+
+def parse_device_config(command: FrrCommand, raw: bytes) -> dict[str, Any]:
+    r"""把 FRR 文本配置回显解释为 ConfigSnapshotResponse 载荷。
+
+    处理步骤（§5.4 - §5.6）：
+    1. 解码 UTF-8，异常时抛出 ValueError（上层转为 DEVICE_OUTPUT_UNRECOGNISED）；
+    2. 寻找 banner 分隔符 'Current configuration:'；
+       若未找到，说明回显格式不合预期或 banner 无法识别，报 ValueError；
+    3. 分隔前为 banner（含可能混入的 stderr 警告与 vtysh 提示），
+       banner 之后的行为规范化配置正文 raw_lines；
+       banner_offset 严格为 banner 包含的行数（满足 raw_line == line + banner_offset）；
+    4. 检查正文完整性：以 end 结尾标 COMPLETE，否则标 PARTIAL；
+    5. 计算 source_config_digest: sha256:<64hex>，对齐规范化正文；
+    6. 提取 platform_version（如包含 frr version）；
+    7. 确定 view: daemon 为 bgpd 时为 'bgpd'，否则为 'integrated-vtysh'。
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("device output is not valid UTF-8 text") from exc
+
+    lines = text.splitlines()
+    marker = "Current configuration:"
+    marker_idx = None
+    for i, line in enumerate(lines):
+        if line.strip() == marker:
+            marker_idx = i
+            break
+
+    if marker_idx is None:
+        raise ValueError(f"device output has unrecognised banner: '{marker}' not found")
+
+    banner_offset = marker_idx + 1
+    raw_lines = tuple(lines[banner_offset:])
+
+    has_end = False
+    for line in reversed(raw_lines):
+        s = line.strip()
+        if not s or s == "!":
+            continue
+        if s == "end":
+            has_end = True
+        break
+
+    completeness = (
+        CoverageCompleteness.COMPLETE
+        if (has_end and raw_lines)
+        else CoverageCompleteness.PARTIAL
+    )
+
+    normalized_text = "\n".join(raw_lines)
+    digest = "sha256:" + hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+
+    platform_version = None
+    for line in raw_lines:
+        s = line.strip()
+        if s.startswith("frr version "):
+            platform_version = s.removeprefix("frr version ").strip()
+            break
+
+    view = "bgpd" if command.daemon == "bgpd" else "integrated-vtysh"
+    section_val = (
+        command.section.value
+        if command.section is not None
+        else ("bgp" if command.daemon == "bgpd" else "all")
+    )
+
+    return {
+        "section": section_val,
+        "view": view,
+        "daemon": command.daemon,
+        "command": " ".join(command.argv()),
+        "raw_lines": raw_lines,
+        "banner_offset": banner_offset,
+        "source_config_digest": digest,
+        "completeness": completeness.value,
+        "config_epoch": None,
+        "platform_version": platform_version,
+        "diagnostics": (),
+    }
+
+
+def salvage_truncated_config(command: FrrCommand, raw: bytes) -> dict[str, Any] | None:
+    r"""从被截断的配置回显中打捞完整闭合的配置块（§5.5）。
+
+    规则：
+    - 只保留完整闭合的配置块（块头到 exit / end 都在保留文本内）与顶层独立单行配置；
+    - 未闭合块一律丢弃，标 PARTIAL；
+    - 若未找到 banner 或一条完整语句都没有，返回 None。
+    """
+    try:
+        text = raw.decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+
+    lines = text.splitlines()
+    marker = "Current configuration:"
+    marker_idx = None
+    for i, line in enumerate(lines):
+        if line.strip() == marker:
+            marker_idx = i
+            break
+
+    if marker_idx is None:
+        return None
+
+    banner_offset = marker_idx + 1
+    config_lines = lines[banner_offset:]
+    if not config_lines:
+        return None
+
+    salvaged: list[str] = []
+    current_block: list[str] = []
+    in_block = False
+
+    for line in config_lines:
+        s = line.strip()
+        if not s:
+            if in_block:
+                current_block.append(line)
+            continue
+
+        if s == "!":
+            if in_block:
+                current_block.append(line)
+            else:
+                salvaged.append(line)
+            continue
+
+        if line.startswith(" ") or line.startswith("\t"):
+            if in_block:
+                current_block.append(line)
+            continue
+
+        if s.startswith(("router bgp", "route-map ", "interface ")):
+            in_block = True
+            current_block = [line]
+            continue
+
+        if in_block:
+            current_block.append(line)
+            if s == "exit":
+                salvaged.extend(current_block)
+                current_block = []
+                in_block = False
+            continue
+
+        if s == "end":
+            salvaged.append(line)
+        else:
+            salvaged.append(line)
+
+    if not salvaged:
+        return None
+
+    raw_lines = tuple(salvaged)
+    normalized_text = "\n".join(raw_lines)
+    digest = "sha256:" + hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+    view = "bgpd" if command.daemon == "bgpd" else "integrated-vtysh"
+    section_val = (
+        command.section.value
+        if command.section is not None
+        else ("bgp" if command.daemon == "bgpd" else "all")
+    )
+
+    return {
+        "section": section_val,
+        "view": view,
+        "daemon": command.daemon,
+        "command": " ".join(command.argv()),
+        "raw_lines": raw_lines,
+        "banner_offset": banner_offset,
+        "source_config_digest": digest,
+        "completeness": CoverageCompleteness.PARTIAL.value,
+        "config_epoch": None,
+        "platform_version": None,
+        "diagnostics": ("salvaged_from_truncated_output",),
+    }
+
 
 
 def _cli_token(value: object, label: str) -> str:
@@ -638,6 +883,8 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
     Returns:
         可交给能力层解释的载荷；无法安全打捞时返回 `None`。
     """
+    if command.operation == READ_DEVICE_CONFIG:
+        return salvage_truncated_config(command, raw)
     if command.operation == READ_BGP_PEER:
         return _salvage_peer_detail(command, raw)
     if command.operation != READ_BGP_ROUTE or command.prefix is None:

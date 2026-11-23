@@ -338,6 +338,7 @@ def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() 
         "READ_BGP_ROUTE",
         "READ_BGP_PEER_STATUS",
         "READ_BGP_PEER",
+        "READ_DEVICE_CONFIG",
     }
 
 

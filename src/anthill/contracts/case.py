@@ -455,6 +455,8 @@ class TaskContract(StrictModel):
     excluded_fault_targets: frozenset[str] = frozenset()
     allowed_operations: frozenset[str] = frozenset()
     denied_operations: frozenset[str] = frozenset()
+    allowed_config_sections: frozenset[str] = frozenset({"bgp"})
+    denied_config_sections: frozenset[str] = frozenset()
 
     output_spec: OutputSpec | None = None
     reported_context: tuple[ReportedContextItem, ...] = ()
@@ -468,6 +470,8 @@ class TaskContract(StrictModel):
             raise ValueError("readable_devices overlaps denied_read_devices")
         if self.allowed_operations & self.denied_operations:
             raise ValueError("allowed_operations overlaps denied_operations")
+        if self.allowed_config_sections & self.denied_config_sections:
+            raise ValueError("allowed_config_sections overlaps denied_config_sections")
         if any(
             not device.strip()
             for device in (

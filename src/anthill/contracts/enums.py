@@ -603,3 +603,20 @@ class BudgetResource(StrEnum):
 
     SCOPE_PIVOT = "SCOPE_PIVOT"
     """诊断调查范围发生轴转/扩域的次数（Token、网络读取、验证步数不能加成一个整数）。"""
+
+
+class ConfigSection(StrEnum):
+    r"""设备配置读取的切片范围选择（Step 2-a 契约）。
+
+    Attributes:
+        ALL: 整机集成配置（``show running-config``，通过 vtysh 读取，集成视图）。
+        BGP: BGP daemon 专属配置（``show running-config bgp``，
+            通过 ``vtysh -d bgpd`` 读取，bgpd 视图）。
+    """
+
+    ALL = "all"
+    """整机集成配置。"""
+
+    BGP = "bgp"
+    """BGP daemon 专属配置。"""
+
