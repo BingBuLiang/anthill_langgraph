@@ -437,6 +437,27 @@ class VrrpInstanceIdentity(ObjectIdentity):
     family: IPFamily
 
 
+class VlanIdentity(ObjectIdentity):
+    r"""某台设备上的一个二层 VLAN 广播域标识。
+
+    \[
+    \iota_{\mathrm{vlan}}=(d, \mathrm{vlan\_id}) \in \Sigma^{+} \times [1, 4094]
+    \]
+
+    其中 $d$ 是宿主设备、$\mathrm{vlan\_id}$ 是三十二位 VLAN 标识
+    （IEEE 802.1Q 合法区间 $[1, 4094]$）。
+
+    **VLAN 不是接口，也不表示转发状态**
+
+    本身份只标识“设备的 VLAN X”这个广播域对象，不说明该 VLAN 被绑在哪个接口、
+    接口是否活着、标签上有没有流量。绑定关系由网络视图关系
+    `VLAN_CONFIGURED_ON_INTERFACE` 表达，其 `caveat` 明确“不证明接口 up /
+    link 承载该标签 / 有流量”。
+    """
+
+    vlan_id: IdentityNumber = Field(ge=1, le=4094)
+
+
 class BgpSessionState(StrEnum):
     r"""BGP 对等体会话状态枚举（RFC 4271 BGP Finite State Machine）。
 
@@ -474,6 +495,7 @@ _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.ROUTE_MAP_ENTRY: RouteMapEntryIdentity,
     ObjectType.ROUTING_POLICY: RoutingPolicyIdentity,
     ObjectType.VRRP_INSTANCE: VrrpInstanceIdentity,
+    ObjectType.VLAN: VlanIdentity,
 }
 _SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
 

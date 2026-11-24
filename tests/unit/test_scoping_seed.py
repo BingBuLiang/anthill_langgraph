@@ -6,9 +6,9 @@ r"""T07：无 Agent 时的最小确定性 $\Phi_0$ / $N_0$ 播种。
    带来源的初始需求；
 2. **不越界**：内置播种只给调查方向与开放问题，不给设备足迹、不给协议域、
    不给任何 TRUE/FALSE；
-3. **不发明规则**：没有内置映射的症状类型（`ROUTE_ABSENCE` /
-   `NEIGHBORSHIP_FAILURE` / `INTERFACE_DOWN`）一条都不产生，避免凭空写死
-   “症状 → 固定诊断流程”；
+3. **不发明诊断流程**：`ROUTE_ABSENCE` / `NEIGHBORSHIP_FAILURE` /
+   `INTERFACE_DOWN`（P1）只得到“候选机制领域 + 开放问题”，协议域、设备与
+   命题仍不会出现——给这些症状设方向不等于写死“症状 → 固定诊断流程”；
 4. **不退化**：绑定不上可读设备时保持空足迹，绝不放开成“全部可读设备”；
 5. **可合并**：Agent 可以增补方向，但不能抹掉系统的最小合法需求，也不能借
    内置播种的理由为自己的协议域背书。
@@ -122,15 +122,34 @@ def test_vrrp_symptom_seeds_redundancy_and_l2_directions() -> None:
         "Interface Vlanif120 on CE is down.",
     ],
 )
-def test_symptom_types_without_a_builtin_rule_seed_nothing(description: str) -> None:
-    r"""内置播种只覆盖两条主线症状；其余类型留给 Agent，不硬编码固定流程。
+def test_extended_symptom_types_seed_directions_but_never_facts(description: str) -> None:
+    r"""P1：这三类症状进入播种，但只给方向与开放问题，不给协议域 / 设备 / 命题。
 
-    这三条分别落到 `ROUTE_ABSENCE`、`NEIGHBORSHIP_FAILURE`、`INTERFACE_DOWN`。
+    分别落到 `ROUTE_ABSENCE`、`NEIGHBORSHIP_FAILURE`、`INTERFACE_DOWN`。给它们
+    方向模板不等于把“症状 → 固定诊断流程”写死：没有协议域、没有设备足迹、
+    没有回答目标、没有任何 TRUE/FALSE，只是把自己不知道的机制层与缺口显式记下。
     """
     task = task_for(description, hints=("CE",))
 
     assert task.goal.symptoms[0].symptom_type.value != "REACHABILITY_FAILURE"
-    assert seed_initial_scoping(task) is None
+    seeded = seed_initial_scoping(task)
+    assert seeded is not None
+    # 只有方向与开放问题：没有设备、没有协议域、没有故障归因。
+    assert seeded.observation_targets == ()
+    assert seeded.fault_search_targets == ()
+    assert seeded.protocol_domains == ()
+    assert seeded.candidate_domains
+    assert seeded.context_need_proposals
+    # 开放问题没有精确回答目标（没有被编程成“可裁决读取”），也没有任何命题。
+    assert all(
+        proposal.answer_target is None
+        for proposal in seeded.context_need_proposals
+    )
+    assert all(
+        proposal.kind is ContextNeedKind.OBJECT_IDENTITY
+        or proposal.kind is ContextNeedKind.PROTOCOL_CONTEXT
+        for proposal in seeded.context_need_proposals
+    )
 
 
 def test_unclassified_symptom_records_only_an_object_identity_gap() -> None:
@@ -334,11 +353,14 @@ def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() 
     )
     # 注册表里也没有任何 NAT 读取：没有操作就无法被规划，更不可能被授权。
     # 这里逐个列出已安装操作（而不是只断言“不含 NAT”），避免新操作悄悄混进来。
+    # LLDP / VRRP 已注册（Part-3），但都没有 NAT 相关能力。
     assert containerlab_capabilities().operations == {
         "READ_BGP_ROUTE",
         "READ_BGP_PEER_STATUS",
         "READ_BGP_PEER",
         "READ_DEVICE_CONFIG",
+        "READ_LLDP_NEIGHBORS",
+        "READ_VRRP_STATUS",
     }
 
 

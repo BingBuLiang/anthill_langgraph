@@ -10,16 +10,25 @@ r"""Containerlab 内 FRR CLI 的只读命令模板与回显解析。
    （``READ_BGP_ROUTE`` 对齐 ``BgpRouteResponse``），无法确认作用域时
    抛错而不是伪造“不存在”。
 
-**当前支持的读操作**
+**当前支持的读操作（作用域参数化）**
 
-============ ================================================================
-operation    Containerlab 内执行的命令（固定 argv）
-============ ================================================================
-``READ_BGP_PEER_STATUS``  ``show bgp vrf default ipv4 unicast summary json``
-``READ_BGP_ROUTE``        ``show bgp vrf default ipv4 unicast <prefix> longer-prefixes json``
+================= =================================================================
+operation         Containerlab 内执行的命令（固定 argv，``<vrf>`` 与 ``<afi>`` 由请求作用域决定）
+================= =================================================================
+``READ_BGP_PEER_STATUS``  ``show bgp vrf <vrf> <afi> unicast summary json``
+``READ_BGP_ROUTE``        ``show bgp vrf <vrf> <afi> unicast <prefix> longer-prefixes json``
 ``READ_BGP_PEER``         ``show bgp neighbors <peer> json``（default VRF）
 ``READ_BGP_PEER``         ``show bgp vrf <vrf> neighbors <peer> json``（非默认 VRF）
-============ ================================================================
+``READ_LLDP_NEIGHBORS``   ``show lldp neighbor json``（设备级，无 VRF/AFI 维度）
+``READ_VRRP_STATUS``      ``show vrrp json``（设备级，无 VRF/AFI 维度）
+================= =================================================================
+
+- ``<vrf>`` 保留显式写法（含 ``default``）：``vrf default`` 是合法且受支持的
+  作用域，不依赖“把默认 VRF 省略掉”的方言；
+- ``<afi>`` 取 ``ipv4`` / ``ipv6``；路由查询的前缀地址族必须与 AFI 一致；
+- 实验环境“默认只读 default VRF / IPv4”是**部署层**的默认作用域
+  （``anthill.case.application.LAB_QUERY_SCOPE``），不是本模板的系统级硬限制：
+  本模板接受任意合法 VRF 标识符与两种地址族，能不能读仍由授权与预算决定。
 
 以上命令都通过 ``vtysh -d bgpd -c <command>`` 在目标容器内执行。
 
@@ -82,9 +91,18 @@ READ_BGP_PEER_STATUS: Final = "READ_BGP_PEER_STATUS"
 READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
 READ_BGP_PEER: Final = "READ_BGP_PEER"
 READ_DEVICE_CONFIG: Final = "READ_DEVICE_CONFIG"
+READ_LLDP_NEIGHBORS: Final = "READ_LLDP_NEIGHBORS"
+READ_VRRP_STATUS: Final = "READ_VRRP_STATUS"
 
 SUPPORTED_OPERATIONS: Final = frozenset(
-    {READ_BGP_PEER_STATUS, READ_BGP_ROUTE, READ_BGP_PEER, READ_DEVICE_CONFIG}
+    {
+        READ_BGP_PEER_STATUS,
+        READ_BGP_ROUTE,
+        READ_BGP_PEER,
+        READ_DEVICE_CONFIG,
+        READ_LLDP_NEIGHBORS,
+        READ_VRRP_STATUS,
+    }
 )
 
 # 能力声明使用的版本标识：前者约束回显解析，后者约束语义解释。
@@ -97,6 +115,10 @@ PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
 CONFIG_PARSER_VERSION: Final = "containerlab-frr-config-v1"
 CONFIG_SEMANTIC_MODEL_VERSION: Final = "frr-config-v1"
+LLDP_PARSER_VERSION: Final = "containerlab-frr-lldp-v1"
+LLDP_SEMANTIC_MODEL_VERSION: Final = "lldp-adjacency-v1"
+VRRP_PARSER_VERSION: Final = "containerlab-frr-vrrp-v1"
+VRRP_SEMANTIC_MODEL_VERSION: Final = "vrrp-instance-v1"
 
 _PEER_STATES: Final = frozenset(state.value for state in BgpPeerState)
 # 单一定义源：适配器接受的会话状态与能力层解析共用同一个枚举，避免两处漂移。
@@ -124,6 +146,7 @@ class FrrCommand:
         device: 目标设备标识，用于构造与请求作用域一致的结果载荷。
         prefix: 路由查询的精确前缀；非路由查询为 ``None``。
         vrf: 本次命令实际作用到的 VRF；解析器据此复核回显作用域。
+            始终保留显式写法（含 ``default``），不依赖“省略即默认”的方言。
         afi_safi: 请求声明的地址族（``ipv4`` / ``ipv6``）。
             对单邻居详情它只是 Claim 上下文，不是 CLI 选择器。
         peer: 单邻居详情查询的目标邻居地址；其他操作为 ``None``。
@@ -134,7 +157,7 @@ class FrrCommand:
     daemon: str | None
     command: str
     device: str
-    prefix: IPv4Network | None = None
+    prefix: IPv4Network | IPv6Network | None = None
     vrf: str = _DEFAULT_VRF
     afi_safi: str = "ipv4"
     peer: IPv4Address | IPv6Address | None = None
@@ -161,10 +184,9 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         可直接交给 `DockerExecTransport.exec_read_only` 的命令。
 
     Raises:
-        UnsupportedCapability: 操作未注册，或作用域超出当前模板（非 default VRF、
-            非 IPv4 unicast、非 Loc-RIB）。
-        ContractViolation: 必需参数缺失、类型不符、VRF 名不是合法 CLI 标识符，
-            或前缀/邻居地址非规范形式。
+        UnsupportedCapability: 操作未注册，或作用域超出当前模板（非 Loc-RIB 表）。
+        ContractViolation: 必需参数缺失、类型不符、VRF 名不是合法 CLI 标识符、
+            AFI/SAFI 不合法、前缀地址族与 AFI 不一致，或前缀/邻居地址非规范形式。
     """
     if request.operation == READ_DEVICE_CONFIG:
         return _compile_device_config(request)
@@ -172,29 +194,54 @@ def compile_read(request: ReadRequest) -> FrrCommand:
     if request.operation == READ_BGP_PEER:
         return _compile_peer(request)
 
+    if request.operation == READ_LLDP_NEIGHBORS:
+        if request.args:
+            raise ContractViolation(f"{READ_LLDP_NEIGHBORS} does not accept arguments")
+        # 命令串来自固定模板；`show lldp neighbor json` 由 vtysh 分发给已集成的
+        # lldpd。作用域只有“设备”一个维度（无 VRF / AFI 维度）。镜像未启 lldpd
+        # 时该命令回显不可识别，由解析层如实报错，不把“LLDP 不可用”当成“无链路”。
+        return FrrCommand(
+            READ_LLDP_NEIGHBORS,
+            None,
+            "show lldp neighbor json",
+            request.device,
+        )
+
+    if request.operation == READ_VRRP_STATUS:
+        if request.args:
+            raise ContractViolation(f"{READ_VRRP_STATUS} does not accept arguments")
+        # VRRP 只按设备读整张实例表（device + vrid + interface 维度在实例身份里）。
+        # 镜像未启 vrrpd 时同样由解析层如实报错。
+        return FrrCommand(
+            READ_VRRP_STATUS,
+            None,
+            "show vrrp json",
+            request.device,
+        )
+
     scope = request.scope
     if scope.vrf is None:
         raise ContractViolation("BGP reads require an explicit VRF in scope")
-    if scope.vrf != _DEFAULT_VRF:
-        raise UnsupportedCapability(
-            f"Containerlab FRR templates only cover VRF {_DEFAULT_VRF}, got {scope.vrf}"
-        )
+    vrf = _cli_token(scope.vrf, "VRF")
     if scope.afi_safi is None:
         raise ContractViolation("BGP reads require an explicit AFI/SAFI in scope")
-    if scope.afi_safi != "ipv4":
-        raise UnsupportedCapability(
-            f"Containerlab FRR templates only cover ipv4 unicast, got {scope.afi_safi}"
+    if scope.afi_safi not in _PEER_AFI:
+        raise ContractViolation(
+            f"unsupported AFI/SAFI for BGP reads: {scope.afi_safi}"
         )
 
     if request.operation == READ_BGP_PEER_STATUS:
         if request.args:
             raise ContractViolation(f"{READ_BGP_PEER_STATUS} does not accept arguments")
         # 邻居摘要不按表划分：作用域里的 table 不参与该操作，也不会被用来解释结果。
+        # VRF 保留显式写法（含 default）：作用域由已校验的 argv 决定，不依赖后退默认值。
         return FrrCommand(
             READ_BGP_PEER_STATUS,
             "bgpd",
-            "show bgp vrf default ipv4 unicast summary json",
+            f"show bgp vrf {vrf} {scope.afi_safi} unicast summary json",
             request.device,
+            vrf=vrf,
+            afi_safi=scope.afi_safi,
         )
 
     if request.operation == READ_BGP_ROUTE:
@@ -205,13 +252,15 @@ def compile_read(request: ReadRequest) -> FrrCommand:
             raise ContractViolation(f"only {_SUPPORTED_TABLE} is supported, got {scope.table}")
         if set(request.args) != {"prefix"}:
             raise ContractViolation(f"{READ_BGP_ROUTE} accepts only the prefix argument")
-        prefix = _exact_ipv4_prefix(request.args["prefix"])
+        prefix = _exact_prefix(request.args["prefix"], scope.afi_safi)
         return FrrCommand(
             READ_BGP_ROUTE,
             "bgpd",
-            f"show bgp vrf default ipv4 unicast {prefix} longer-prefixes json",
+            f"show bgp vrf {vrf} {scope.afi_safi} unicast {prefix} longer-prefixes json",
             request.device,
             prefix,
+            vrf,
+            scope.afi_safi,
         )
 
     raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
@@ -329,11 +378,17 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("device output is not valid JSON") from exc
+
+    if command.operation == READ_VRRP_STATUS:
+        # `show vrrp json` 的顶层形状是实例数组，不是对象；在“必须为 JSON 对象”
+        # 检查之前分派，避免合法数组被当成不可识别的回显。
+        return _parse_vrrp_status(command, payload)
+
     if not isinstance(payload, dict):
         raise ValueError("device output is not a JSON object")
 
     if command.operation == READ_BGP_PEER_STATUS:
-        return _parse_peer_summary(payload)
+        return _parse_peer_summary(command, payload)
     if command.operation == READ_BGP_ROUTE:
         if command.prefix is None:
             raise ValueError("BGP route command has no compiled prefix")
@@ -342,6 +397,10 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         if command.peer is None:
             raise ValueError("BGP peer command has no compiled peer")
         return _parse_peer_detail(command, payload)
+    if command.operation == READ_LLDP_NEIGHBORS:
+        return _parse_lldp_neighbors(command, payload)
+    if command.operation == READ_VRRP_STATUS:
+        return _parse_vrrp_status(command, payload)
     raise ValueError(f"no parser for {command.operation}")
 
 
@@ -551,30 +610,37 @@ def _exact_ip_address(value: object) -> IPv4Address | IPv6Address:
 
 
 
-def _exact_ipv4_prefix(value: object) -> IPv4Network:
-    r"""校验并返回规范化的精确 IPv4 前缀。"""
+def _exact_prefix(value: object, afi_safi: str) -> IPv4Network | IPv6Network:
+    r"""校验并返回规范化精确前缀；地址族必须与 `afi_safi` 严格一致。
+
+    `afi_safi` 决定前缀的合法地址族：IPv6 前缀配 `ipv4`（或反之）是作用域自相矛盾，
+    直接拒绝，避免“声明 ipv4 却拿 ipv6 前缀”这类越界请求进入命令模板。
+    """
     if not isinstance(value, str) or "/" not in value:
         raise ContractViolation("READ_BGP_ROUTE requires a CIDR prefix argument")
     try:
         network = ip_network(value, strict=True)
     except ValueError as exc:
         raise ContractViolation(f"invalid CIDR prefix: {value!r}") from exc
-    if isinstance(network, IPv6Network):
-        raise UnsupportedCapability("Containerlab FRR templates only cover IPv4 prefixes")
+    if afi_safi != f"ipv{network.version}":
+        raise ContractViolation(
+            f"prefix address family {network.version} does not match afi_safi "
+            f"{afi_safi}: {value!r}"
+        )
     if str(network) != value:
         # 例如 192.0.2.1/24：主机位未清零，不能静默改写成 192.0.2.0/24。
         raise ContractViolation(f"prefix must be canonical and have clear host bits: {value!r}")
     return network
 
 
-def _prefix_from_command(command: FrrCommand) -> IPv4Network:
+def _prefix_from_command(command: FrrCommand) -> IPv4Network | IPv6Network:
     if command.prefix is None:
         raise ValueError("BGP route command has no compiled prefix")
     return command.prefix
 
 
-def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
-    r"""解析 ``show bgp ... summary json``。
+def _parse_peer_summary(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析 ``show bgp vrf <vrf> <afi> unicast summary json``。
 
     FRR 在不同版本中可能省略计数器字段，因此：
 
@@ -582,16 +648,19 @@ def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
     - 计数器齐全但与 ``peers`` 数量不一致 → ``PARTIAL``（集合不完整）；
     - 计数器缺失 → ``UNKNOWN``（不能声称覆盖完整）。
 
-    VRF 头（``vrfName``/``vrfId``）必须确认，否则无法证明读的是 default VRF。
+    VRF / AFI 身份与 `_parse_peer_detail` 同一条纪律：回显给出 ``vrfName`` 时
+    必须等于编译命令的 VRF（``command.vrf``）；未给出时不伪造“已确认”，作用域由
+    已校验的 argv 保证。AFI 标签按 ``command.afi_safi`` 输出，peer 地址按地址族
+    校验为规范 IPv4 或 IPv6。
     """
-    _require_default_vrf_header(payload, "BGP summary")
+    _recheck_vrf_header(payload, "BGP summary", command.vrf)
     peers = payload.get("peers")
     if not isinstance(peers, dict):
         raise ValueError("BGP summary does not contain a peer collection")
 
     rows: list[dict[str, Any]] = []
     for address, row in peers.items():
-        if not isinstance(address, str) or str(IPv4Address(address)) != address:
+        if not _canonical_peer_key(address):
             raise ValueError("BGP summary contains a non-canonical peer address")
         if (
             not isinstance(row, dict)
@@ -623,8 +692,8 @@ def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("BGP summary localAS is not an integer")
 
     return {
-        "vrf": _DEFAULT_VRF,
-        "afi_safi": "ipv4-unicast",
+        "vrf": command.vrf,
+        "afi_safi": _AFI_LABEL[command.afi_safi],
         "router_id": router_id,
         "local_as": local_as,
         "peers": sorted(rows, key=lambda item: item["peer"]),
@@ -632,6 +701,20 @@ def _parse_peer_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "displayed_peers": displayed,
         "completeness": str(completeness),
     }
+
+
+def _canonical_peer_key(address: object) -> bool:
+    r"""邻居地址回显必须是**规范**的 IPv4 或 IPv6 地址（不带前缀长度）。
+
+    规范化与 `_exact_ip_address` 同义，但这里是解析回显，不抛 `ContractViolation`：
+    调用方用返回值决定是否整体拒绝这次回显。
+    """
+    if not isinstance(address, str) or not address:
+        return False
+    try:
+        return str(ip_address(address)) == address
+    except ValueError:
+        return False
 
 
 def _parse_peer_detail(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
@@ -768,15 +851,19 @@ def _optional_as(payload: dict[str, Any], key: str) -> int | None:
 
 
 def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
-    r"""解析 ``show bgp ... <prefix> longer-prefixes json``。
+    r"""解析 ``show bgp vrf <vrf> <afi> unicast <prefix> longer-prefixes json``。
 
     只保留与请求完全一致的前缀（能力契约要求结果作用域不越界）。该前缀视图
     在 Loc-RIB 中对该前缀是权威的：没有对应 ``routes`` 键即“无该前缀路由”，
     因此覆盖完整度声明为 ``COMPLETE``；但“选中路径”只由 ``bestpath`` 标记
     确认为 ``true`` 的路径给出，不推断、不补默认值。
+
+    VRF 身份沿用“回显给出才复核”的纪律：给出 ``vrfName`` 时须等于
+    ``command.vrf``，未给出时不伪造确认；地址族由 ``command.afi_safi``
+    决定，路由键的地址族必须与之一致（跨族回显直接拒绝）。
     """
     prefix = _prefix_from_command(command)
-    _require_default_vrf_header(payload, "BGP prefix view")
+    _recheck_vrf_header(payload, "BGP prefix view", command.vrf)
     routes = payload.get("routes")
     if not isinstance(routes, dict):
         raise ValueError("BGP prefix view does not contain a route collection")
@@ -784,6 +871,10 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
     selected: list[dict[str, Any]] = []
     for key, paths in routes.items():
         network = _canonical_network(key)
+        if network.version != prefix.version:
+            raise ValueError(
+                "BGP prefix view returned a route of a different address family"
+            )
         if not network.subnet_of(prefix):
             raise ValueError("BGP prefix view returned a route outside the requested subtree")
         if not isinstance(paths, list) or not paths:
@@ -806,8 +897,8 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
     return {
         "scope": {
             "device": command.device,
-            "vrf": _DEFAULT_VRF,
-            "afi_safi": "ipv4",
+            "vrf": command.vrf,
+            "afi_safi": command.afi_safi,
             "table": _SUPPORTED_TABLE,
             "prefix": str(prefix),
         },
@@ -817,7 +908,9 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
     }
 
 
-def _route_network_matches(path: dict[str, Any], network: IPv4Network) -> bool:
+def _route_network_matches(
+    path: dict[str, Any], network: IPv4Network | IPv6Network
+) -> bool:
     address = str(network.network_address)
     # FRR 8.4 can echo the CIDR in network along with a separate bare prefix.
     return path.get("network") == address or (
@@ -825,12 +918,20 @@ def _route_network_matches(path: dict[str, Any], network: IPv4Network) -> bool:
     )
 
 
-def _require_default_vrf_header(payload: dict[str, Any], label: str) -> None:
-    r"""确认回显确实来自 default VRF。"""
-    if payload.get("vrfName") != _DEFAULT_VRF or type(payload.get("vrfId")) is not int:
-        raise ValueError(f"{label} does not confirm the default VRF")
-    if payload["vrfId"] != 0:
-        raise ValueError(f"{label} reports a non-default VRF id")
+def _recheck_vrf_header(payload: dict[str, Any], label: str, vrf: str) -> None:
+    r"""回显若给出 VRF 身份，必须与编译命令的 VRF 一致；未给出时不伪造确认。
+
+    与 `_parse_peer_detail` 同一条纪律：单次回显不一定带 ``vrfName``，因此
+    只在**给出**时复核是否等于编译命令的 VRF；``vrfId`` 出现则必须是整数。
+    作用域由已校验的 argv 保证，而不是由回显文字保证。
+    """
+    echoed = payload.get("vrfName")
+    if echoed is not None:
+        if not isinstance(echoed, str) or echoed != vrf:
+            raise ValueError(f"{label} reports a different VRF")
+    id_echoed = payload.get("vrfId")
+    if id_echoed is not None and type(id_echoed) is not int:
+        raise ValueError(f"{label} vrfId is not an integer")
 
 
 # --------------------------------------------------------------------------
@@ -899,7 +1000,7 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
         return None
     prefix = command.prefix
     text = raw.decode("utf-8", errors="ignore")
-    if not _truncated_confirms_default_vrf(text):
+    if not _truncated_confirms_vrf(text, command.vrf):
         return None
 
     paths = _decode_complete_paths(text, prefix)
@@ -927,8 +1028,8 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
     return {
         "scope": {
             "device": command.device,
-            "vrf": _DEFAULT_VRF,
-            "afi_safi": "ipv4",
+            "vrf": command.vrf,
+            "afi_safi": command.afi_safi,
             "table": _SUPPORTED_TABLE,
             "prefix": str(prefix),
         },
@@ -980,20 +1081,28 @@ def _salvage_peer_detail(command: FrrCommand, raw: bytes) -> dict[str, Any] | No
 
 
 
-def _truncated_confirms_default_vrf(text: str) -> bool:
-    r"""在截断文本里确认 default VRF 头。
+def _truncated_confirms_vrf(text: str, vrf: str) -> bool:
+    r"""在截断文本里确认请求的 VRF 头。
 
     VRF 头在回显开头，正常截断不会切掉它；切掉了就说明保留部分不足以证明来源，
-    直接放弃打捞。
+    直接放弃打捞。``vrfName`` 必须逐字等于请求的 VRF；``vrfId`` 必须出现且为整数
+    （在截断文本里以字符串形式匹配）。default 的 VRF id 恒为 ``0``，因此对
+    default 还要额外核对 ``vrfId == 0``。
     """
     name = _VRF_NAME_PATTERN.search(text)
     ident = _VRF_ID_PATTERN.search(text)
     if name is None or ident is None:
         return False
-    return name.group(1) == _DEFAULT_VRF and ident.group(1) == "0"
+    if name.group(1) != vrf:
+        return False
+    if vrf == _DEFAULT_VRF and ident.group(1) != "0":
+        return False
+    return True
 
 
-def _decode_complete_paths(text: str, prefix: IPv4Network) -> list[dict[str, Any]] | None:
+def _decode_complete_paths(
+    text: str, prefix: IPv4Network | IPv6Network
+) -> list[dict[str, Any]] | None:
     r"""从请求前缀对应的数组里解码出**完整的**路径对象。
 
     只解码能完整闭合的对象；遇到被切断的对象立即停止，返回此前已收全的部分。
@@ -1037,14 +1146,212 @@ def _decode_complete_paths(text: str, prefix: IPv4Network) -> list[dict[str, Any
     return paths
 
 
-def _canonical_network(key: object) -> IPv4Network:
-    r"""把 FRR 路由键解析为规范化 IPv4 网络。"""
+def _canonical_network(key: object) -> IPv4Network | IPv6Network:
+    r"""把 FRR 路由键解析为规范化的 IPv4 / IPv6 网络。"""
     if not isinstance(key, str):
         raise ValueError("BGP route key is not a string")
     try:
-        network = IPv4Network(key, strict=True)
+        network = ip_network(key, strict=True)
     except ValueError as exc:
-        raise ValueError(f"BGP route key is not a canonical IPv4 network: {key!r}") from exc
+        raise ValueError(f"BGP route key is not a canonical network: {key!r}") from exc
     if str(network) != key:
         raise ValueError(f"BGP route key is not canonical: {key!r}")
     return network
+
+
+# --------------------------------------------------------------------------
+# LLDP / VRRP 观测解析（Part-3 纵向切片）
+# --------------------------------------------------------------------------
+
+
+def _parse_lldp_neighbors(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析 ``show lldp neighbor json`` 并归一化为可复用 `PHYSICAL_LINK` 的载荷。
+
+    **输入布局（尚未在本镜像实测，须冒烟核对）**
+
+    FRR 自身不集成 lldpd（主仓库没有 ``lldpd`` 目录，本镜像的
+    ``show lldp neighbor json`` 也是 Unknown command）。此处按独立 ``lldpd``
+    项目的 ``lldpctl -f json show neighbors`` 布局校验：
+
+    ```json
+    {"lldp": {"interface": {"eth1": [
+        {"chassis": {"name": "peer1", "id": {"value": "00:11:22:33:44:55"}, ...},
+         "port": {"id": {"value": "eth2", ...}, "descr": "..."}, "ttl": 120}
+    ]}}}
+    ```
+
+    **为什么要按实测形状逐项核对**
+
+    解析器对任何未识别的形状一律抛 ``ValueError``（上层转
+    ``DEVICE_OUTPUT_UNRECOGNISED``），不猜字段、不补默认值。在本镜像上该命令
+    根本不可用（传输层按非零退出归类 ``COMMAND_FAILED``），因此本函数只在
+    单元测试里被驱动；真正上线到带 lldpd 的镜像前必须按
+    ``lab_smoke`` 的纪律把上面这段布局跟真实回显逐字段对齐。
+
+    **为什么漏一条邻接就跳过而不是整体失败**
+
+    一条邻居记录没有 ``chassis.name`` 时，两端接口身份凑不齐
+    ``ObservedAdjacency``（remote_device 必须非空）。宁可不派生这条
+    `PHYSICAL_LINK`，也不把 chassis MAC 冒充成设备名——那会把“设备身份未知”
+    悄悄变成“有个叫 MAC 的设备”。其余可表达的邻接照常派生。
+
+    **空邻接表 ≠ 无链路**
+
+    本函数只在命令确实成功且回显 JSON 时被调用。空 ``adjacencies`` 只说明
+    这次没有列出邻居；它能否构成“没有链路”的负向证明由能力 Coverage 与
+    `can_prove_absence` 决定，不由本函数宣布。镜像不支持该命令时根本走不到
+    这里，传输层已按显式失败处理。
+
+    Returns:
+        ``{"device", "adjacencies", "completeness"}`` 载荷；`adjacencies` 里
+        每项是 `ObservedAdjacency` 所需的四元组。
+    """
+    root = payload
+    if isinstance(root.get("lldp"), dict):
+        root = root["lldp"]
+    interfaces = root.get("interface")
+    if not isinstance(interfaces, dict):
+        raise ValueError("LLDP output does not contain an interface collection")
+
+    adjacencies: list[dict[str, Any]] = []
+    for ordinal, (local_interface, records) in enumerate(interfaces.items()):
+        if not isinstance(local_interface, str) or not local_interface:
+            raise ValueError(f"LLDP interface key {ordinal} is not a non-empty name")
+        if isinstance(records, dict):
+            records = [records]
+        if not isinstance(records, list):
+            raise ValueError(f"LLDP neighbors of {local_interface} are not a list")
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError(f"LLDP neighbor of {local_interface} is not an object")
+            chassis = record.get("chassis")
+            port = record.get("port")
+            if not isinstance(chassis, dict) or not isinstance(port, dict):
+                raise ValueError(f"LLDP neighbor of {local_interface} lacks chassis/port")
+
+            remote_device = chassis.get("name")
+            if not isinstance(remote_device, str) or not remote_device:
+                # 远端除了名字没有别的可靠身份来源；跳过，不编造。
+                continue
+
+            port_id = port.get("id")
+            remote_interface = (
+                port_id.get("value") if isinstance(port_id, dict) else port_id
+            )
+            if not isinstance(remote_interface, str) or not remote_interface:
+                raise ValueError(
+                    f"LLDP neighbor of {local_interface} has no remote port id"
+                )
+            adjacencies.append(
+                {
+                    "local_device": command.device,
+                    "local_interface": local_interface,
+                    "remote_device": remote_device,
+                    "remote_interface": remote_interface,
+                }
+            )
+
+    return {
+        "device": command.device,
+        "adjacencies": adjacencies,
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }
+
+
+def _parse_vrrp_status(command: FrrCommand, payload: Any) -> dict[str, Any]:
+    r"""解析 ``show vrrp json``（顶层为**实例数组**）。
+
+    **实测形状（2026-11-24，本镜像开启 vrrpd 后捕获）**
+
+    ```json
+    [{"vrid": 1, "version": 3, "autoconfigured": false, "shutdown": false,
+      "preemptMode": true, "acceptMode": false, "interface": "eth0",
+      "advertisementInterval": 1000,
+      "v4": {"interface": "eth0", "vmac": "00:00:5e:00:01:01",
+             "primaryAddress": "192.0.2.254", "status": "Master",
+             "effectivePriority": 100, "masterAdverInterval": 1000,
+             "skewTime": 0, "masterDownInterval": 3000,
+             "stats": {...}, "addresses": []},
+      "v6": {...}}]
+    ```
+
+    业务语义：每个 ``(interface, vrid, family)`` 是 `VrrpInstanceIdentity` 的
+    一个观测实例；``v4`` / ``v6`` 块存在与否决定这个实例承载哪个地址族的角色。
+    解析不设默认角色：``status`` 缺失或非字符串即整体失败，不能补成 `Backup`。
+
+    **执行失败不会走到这里**
+
+    vrrpd 未运行时 ``show vrrp json`` 非零退出并回显 “vrrpd is not running”，
+    由传输层按 ``COMMAND_FAILED`` 处理；只有命令成功且回显合法 JSON 才进入
+    本函数。因此能到达这里的 ``[]`` 是“vrrpd 正在运行且没有实例”，而“vrrpd
+    未启/命令不可用”绝对不能被解释为空实例表。
+
+    Returns:
+        ``{"device", "instances", "completeness"}`` 载荷；`instances` 里每项含
+        ``vrid`` / ``interface`` / ``family`` / ``status`` /
+        ``effective_priority`` / ``primary_address`` / ``addresses``。
+    """
+    if not isinstance(payload, list):
+        raise ValueError("VRRP status is not a JSON array of instances")
+
+    instances: list[dict[str, Any]] = []
+    for ordinal, item in enumerate(payload):
+        if not isinstance(item, dict):
+            raise ValueError(f"VRRP instance {ordinal} is not an object")
+        vrid = item.get("vrid")
+        interface = item.get("interface")
+        if type(vrid) is not int or not 1 <= vrid <= 255:
+            raise ValueError(f"VRRP instance {ordinal} has an invalid vrid")
+        if not isinstance(interface, str) or not interface:
+            raise ValueError(f"VRRP instance {ordinal} has no interface name")
+        version = item.get("version")
+        if version is not None and type(version) is not int:
+            raise ValueError(f"VRRP instance {ordinal} version is not an integer")
+
+        for family_key, family in (("v4", "ipv4"), ("v6", "ipv6")):
+            block = item.get(family_key)
+            if block is None:
+                continue
+            if not isinstance(block, dict):
+                raise ValueError(
+                    f"VRRP instance {ordinal} {family_key} block is not an object"
+                )
+            status = block.get("status")
+            if not isinstance(status, str) or not status:
+                raise ValueError(
+                    f"VRRP instance {ordinal} {family_key} has no status"
+                )
+            effective_priority = block.get("effectivePriority")
+            if type(effective_priority) is not int:
+                raise ValueError(
+                    f"VRRP instance {ordinal} {family_key} has no integer priority"
+                )
+            primary = block.get("primaryAddress")
+            addresses = block.get("addresses")
+            if addresses is None:
+                addresses = []
+            if not isinstance(addresses, list) or any(
+                not isinstance(address, str) for address in addresses
+            ):
+                raise ValueError(
+                    f"VRRP instance {ordinal} {family_key} addresses are malformed"
+                )
+            instances.append(
+                {
+                    "vrid": vrid,
+                    "interface": interface,
+                    "family": family,
+                    "status": status,
+                    "effective_priority": effective_priority,
+                    "primary_address": (
+                        primary if isinstance(primary, str) and primary else None
+                    ),
+                    "addresses": tuple(addresses),
+                }
+            )
+
+    return {
+        "device": command.device,
+        "instances": instances,
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }

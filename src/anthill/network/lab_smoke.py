@@ -6,6 +6,7 @@ r"""手工冒烟：连接已部署的 Containerlab 实验并做一次只读查�
     uv run python -m anthill.network.lab_smoke --summary
     uv run python -m anthill.network.lab_smoke --device CE --route 10.10.10.0/24
     uv run python -m anthill.network.lab_smoke --device CE --peer 192.0.2.2 --vrf blue
+    uv run python -m anthill.network.lab_smoke --device CE --lldp --vrrp
 
 输出为 JSON，便于在真实环境（Colima 或 ``ssh://server4``）里逐项核对：
 Engine、实验名、发现的节点，以及 FRR 查询的观测状态。
@@ -27,7 +28,13 @@ import sys
 
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabConfigurationError, LabEnvironment
-from anthill.network.frr import READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_BGP_ROUTE
+from anthill.network.frr import (
+    READ_BGP_PEER,
+    READ_BGP_PEER_STATUS,
+    READ_BGP_ROUTE,
+    READ_LLDP_NEIGHBORS,
+    READ_VRRP_STATUS,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -55,6 +62,19 @@ def _parser() -> argparse.ArgumentParser:
         choices=("ipv4", "ipv6"),
         help="address-family context for --peer (default: ipv4)",
     )
+    parser.add_argument(
+        "--lldp",
+        action="store_true",
+        help="read LLDP neighbours (READ_LLDP_NEIGHBORS); the stock FRR image has no "
+        "lldpd, so this is expected to surface COMMAND_FAILED rather than an empty table",
+    )
+    parser.add_argument(
+        "--vrrp",
+        action="store_true",
+        help="read VRRP instance state (READ_VRRP_STATUS); with vrrpd not running this "
+        "is expected to surface an explicit failure (COMMAND_FAILED / CONNECTION_FAILED), "
+        "never an empty instance list",
+    )
     return parser
 
 
@@ -73,11 +93,14 @@ async def _run(args: argparse.Namespace) -> int:
             ensure_ascii=False,
         )
     )
-    if not (args.summary or args.route or args.peer):
+    if not (
+        args.summary or args.route or args.peer or args.lldp or args.vrrp
+    ):
         return 0
 
     devices = [args.device] if args.device else discovered
     adapter = session.adapter()
+    base_scope = ReadScope(vrf="default", afi_safi="ipv4", table="loc-rib")
     for device in devices:
         requests = []
         if args.summary:
@@ -87,7 +110,7 @@ async def _run(args: argparse.Namespace) -> int:
                     case_id="smoke",
                     device=device,
                     operation=READ_BGP_PEER_STATUS,
-                    scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc-rib"),
+                    scope=base_scope,
                 )
             )
         if args.route:
@@ -97,7 +120,7 @@ async def _run(args: argparse.Namespace) -> int:
                     case_id="smoke",
                     device=device,
                     operation=READ_BGP_ROUTE,
-                    scope=ReadScope(vrf="default", afi_safi="ipv4", table="loc-rib"),
+                    scope=base_scope,
                     args={"prefix": args.route},
                 )
             )
@@ -110,6 +133,24 @@ async def _run(args: argparse.Namespace) -> int:
                     operation=READ_BGP_PEER,
                     scope=ReadScope(vrf=args.vrf, afi_safi=args.afi),
                     args={"peer": args.peer},
+                )
+            )
+        if args.lldp:
+            requests.append(
+                ReadRequest(
+                    request_id=f"smoke:{device}:lldp",
+                    case_id="smoke",
+                    device=device,
+                    operation=READ_LLDP_NEIGHBORS,
+                )
+            )
+        if args.vrrp:
+            requests.append(
+                ReadRequest(
+                    request_id=f"smoke:{device}:vrrp",
+                    case_id="smoke",
+                    device=device,
+                    operation=READ_VRRP_STATUS,
                 )
             )
         for request in requests:

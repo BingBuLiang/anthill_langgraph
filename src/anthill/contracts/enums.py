@@ -429,6 +429,7 @@ class ObjectType(StrEnum):
         ROUTE_MAP_ENTRY: 路由策略节点（Route-Map / Routing Policy 规则项）对象。
         VRRP_INSTANCE: VRRP 虚拟路由器冗余协议实例对象（身份键不同于 BGP_ROUTE）。
         INTERFACE: 网络物理或逻辑接口对象（身份键包含 device 与接口名）。
+        VLAN: 二层广播域标识对象（身份键 device + vlan_id）。
     """
 
     DEVICE = "DEVICE"
@@ -451,6 +452,9 @@ class ObjectType(StrEnum):
 
     INTERFACE = "INTERFACE"
     """网络物理或逻辑接口对象。"""
+
+    VLAN = "VLAN"
+    """二层 VLAN 广播域标识对象；不是接口，不表示任何转发状态。"""
 
 
 class BgpPeerState(StrEnum):

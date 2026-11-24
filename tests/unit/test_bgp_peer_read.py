@@ -149,8 +149,9 @@ def test_ipv6_peer_address_is_accepted_without_prefix_guessing() -> None:
     assert command.afi_safi == "ipv6"
 
 
-def test_route_and_summary_templates_stay_restricted_to_default_vrf() -> None:
-    # 扩大单邻居读取的 VRF 支持，不等于顺手放宽其他两个操作。
+def test_summary_accepts_non_default_vrf_with_explicit_selector() -> None:
+    # 邻居摘要与路由查询一样，VRF 保留显式写法（含 default），并接受非默认 VRF：
+    # 模板能力不再是“只写 default VRF / IPv4”，默认作用域属于部署层。
     summary = ReadRequest(
         request_id="s",
         case_id="c",
@@ -158,8 +159,11 @@ def test_route_and_summary_templates_stay_restricted_to_default_vrf() -> None:
         operation="READ_BGP_PEER_STATUS",
         scope=ReadScope(vrf="blue", afi_safi="ipv4"),
     )
-    with pytest.raises(UnsupportedCapability):
-        compile_read(summary)
+
+    command = compile_read(summary)
+
+    assert command.command == "show bgp vrf blue ipv4 unicast summary json"
+    assert command.vrf == "blue"
 
 
 # ---------------------------------------------------------------------- parsing

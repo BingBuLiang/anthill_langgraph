@@ -77,6 +77,7 @@ from anthill.contracts.case import (
     SymptomType,
 )
 from anthill.contracts.errors import TaskInterpretationError
+from anthill.knowledge import protocol_acronyms, protocol_knowledge_for_text
 
 # 确定性解释“识别到了要求，却没能提取出对象”的说明前缀。
 # Scoping Agent 的缺口判定依赖这两个常量，不要改写它们的开头。
@@ -247,69 +248,12 @@ _FUNCTION_WORDS = frozenset(
 )
 
 # 大写缩写里属于协议/格式词而不是节点名的记号。
-_PROTOCOL_ACRONYMS = frozenset(
-    {
-        "VRRP",
-        "BGP",
-        "OSPF",
-        "ISIS",
-        "MPLS",
-        "VLAN",
-        "VXLAN",
-        "NAT",
-        "ACL",
-        "DHCP",
-        "DNS",
-        "TCP",
-        "UDP",
-        "HTTP",
-        "HTTPS",
-        "SSH",
-        "SNMP",
-        "LACP",
-        "STP",
-        "RSTP",
-        "BFD",
-        "ARP",
-        "LLDP",
-        "QOS",
-        "WAN",
-        "LAN",
-        "IP",
-        "IPV4",
-        "IPV6",
-        "AS",
-        "OS",
-        "VM",
-    }
-)
+# 词汇表由 `anthill.knowledge` 的协议知识模型持有（可版本化、可校验），
+# 这里只取并集用于过滤；不再在解释层维护第二份协议词汇。
+_PROTOCOL_ACRONYMS: frozenset[str] = protocol_acronyms()
 
 # 协议域关键词：只用于给 General Diagnosis 一个起点，不是能力声明。
-_DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "bgp",
-        (
-            "bgp",
-            "ebgp",
-            "ibgp",
-            "route-advertisement",
-            "export-policy",
-            "import-policy",
-            "route-selection",
-            "loc-rib",
-            "adj-rib",
-        ),
-    ),
-    ("ospf", ("ospf",)),
-    ("vrrp", ("vrrp", "dual-master", "dual master", "virtual router", "双主")),
-    ("vlan", ("vlan", "vlanif", "trunk")),
-    ("l2", ("stp", "lacp", "eth-trunk", "port-channel", "链路聚合")),
-    ("mpls", ("mpls", "ldp", "vpnv4")),
-    ("nat", ("nat", "地址转换")),
-    ("acl", ("acl", "访问控制")),
-    ("routing-policy", ("route-policy", "route-map", "路由策略")),
-    ("forwarding", ("forwarding", "fib", "转发表")),
-)
+# 匹配逻辑迁到协议知识模型（`protocol_knowledge_for_text`），保持边界语义不变。
 
 # 症状标记：命中即认为该句报告了一个可识别的异常。
 # 症状类型线索：只给症状贴语义标签，不判断根因，也不推断协议事实。
@@ -837,7 +781,8 @@ def infer_protocol_domains(
 
     关键词按字母边界匹配，而不是裸子串：`nat` 不会命中 `destination`
     （`desti-nat-ion`），`vlan` 不会命中 `vlanif`（后者由 `vlanif` 关键词负责），
-    但 `vlanif120` 仍能通过 `vlanif` 命中。
+    但 `vlanif120` 仍能通过 `vlanif` 命中。词汇表与匹配逻辑来自协议知识模型
+    （`anthill.knowledge.protocols`），本函数只负责“取哪几类文本”的限定。
     """
     parts = [symptom.description for symptom in goal.symptoms]
     parts.extend(
@@ -845,21 +790,7 @@ def infer_protocol_domains(
         for item in reported_context
         if item.kind is not ReportedContextKind.INTENT_ASSUMPTION
     )
-    haystack = " ".join(parts).casefold()
-    return frozenset(
-        domain
-        for domain, keywords in _DOMAIN_KEYWORDS
-        if any(_mentions(haystack, keyword) for keyword in keywords)
-    )
-
-
-def _mentions(haystack: str, keyword: str) -> bool:
-    r"""关键词是否作为独立记号出现；前后只排除字母，不排除数字。
-
-    `vlanif120` 中的 `vlanif` 应当命中，`destination` 中的 `nat` 不应命中。
-    """
-    pattern = rf"(?<![a-z]){re.escape(keyword)}(?![a-z])"
-    return re.search(pattern, haystack) is not None
+    return protocol_knowledge_for_text(" ".join(parts))
 
 
 def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:

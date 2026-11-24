@@ -132,6 +132,49 @@ class DiscoveryFeedback(StrictModel):
     remaining_gaps: tuple[PackGap, ...] = ()
 
 
+class PackForensicLead(StrictModel):
+    r"""面向辅助 Agent 的一条主动取证线索（协议知识投影）。
+
+    它只描述“这一协议域可以主动看什么”，不执行任何判定：`object_types` /
+    `relation_types` 用名称给出语义面（可被 Agent 拿去对能力与关系视图），
+    不携带工具操作，也不携带证据。
+    """
+
+    question: str
+    object_types: tuple[str, ...] = ()
+    relation_types: tuple[str, ...] = ()
+    rationale: str
+
+
+class PackProtocolKnowledge(StrictModel):
+    r"""范围已确立协议域的结构化知识投影（供辅助 Agent 直接消费）。
+
+    只投影**已登记**的协议域；未登记协议域的空缺由 `protocol_domains` 表达为
+    “知识不足”，而不是伪造一份知识或声称“协议不存在”。
+
+    Attributes:
+        domain: 协议域规范标识（``"bgp"`` 等）。
+        name: 人类可读名称。
+        version: 该知识条目的语义版本。
+        description: 语义面说明。
+        object_types / operations / relation_types: 与该协议域相关的登记项名称。
+        candidate_domains: 已确立协议域时的候选机制方向 `(方向, 理由)`。
+        forensic_leads: 面向 Agent 的主动取证线索。
+        source: 知识来源。
+    """
+
+    domain: str
+    name: str
+    version: str
+    description: str
+    object_types: tuple[str, ...] = ()
+    operations: tuple[str, ...] = ()
+    relation_types: tuple[str, ...] = ()
+    candidate_domains: tuple[tuple[str, str], ...] = ()
+    forensic_leads: tuple[PackForensicLead, ...] = ()
+    source: str = ""
+
+
 class PackCapabilityTransparency(StrictModel):
     r"""L1 能力透明投影：四个互相独立的面（P0-3）。
 
@@ -170,6 +213,13 @@ class ContextPack(StrictModel):
     target_epochs: ContextEpochs
     network_context: PackNetworkContext
     context_needs: PackContextNeeds
+    protocol_knowledge: tuple[PackProtocolKnowledge, ...] = ()
+    r"""范围已确立协议域的结构化知识投影（供辅助 Agent 消费）。
+
+    `protocol_domains` 只给名字，这份知识给语义面：相关对象 / 观测 / 关系、
+    值得优先调查的机制方向、以及可以主动看什么的取证线索。它的版本与来源
+    随条目记录，使“改了协议知识”可审计；未登记协议域不在这里伪造条目。
+    """
     network_intents: tuple[NetworkIntent, ...] = ()
     r"""$\widehat I_t$：网络意图的分层记录（$\eta$ 的投影，永不写回 $K^{\mathrm{core}}$）。
 

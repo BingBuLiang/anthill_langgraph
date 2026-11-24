@@ -117,7 +117,14 @@ from anthill.contracts.relations import (
     RelationOrigin,
 )
 from anthill.evidence.observations import ObservationRecord
-from anthill.network.capabilities import READ_BGP_PEER_STATUS, BgpPeerResponse
+from anthill.network.capabilities import (
+    READ_BGP_PEER_STATUS,
+    READ_DEVICE_CONFIG,
+    READ_VRRP_STATUS,
+    BgpPeerResponse,
+    ConfigSnapshotResponse,
+    VrrpStatusResponse,
+)
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -166,6 +173,8 @@ class DerivationGapReason(StrEnum):
         OBSERVATION_NOT_SUCCEEDED: 观测执行状态不是 `SUCCEEDED`。
         MALFORMED_ADJACENCY: 观测载荷的邻接条目无法解析。
         MALFORMED_PEER_LISTING: BGP 邻居枚举载荷无法按能力结果 Schema 解析。
+        MALFORMED_VRRP: VRRP 实例表载荷无法按能力结果 Schema 解析。
+        MALFORMED_CONFIG: 设备配置观测载荷缺少可解析的规范化正文。
         NO_EVIDENCE: 观测没有对应的有效证据记录，关系缺少可追溯来源。
         NO_DERIVATION_RULE: 当前没有适用于该操作 / 载荷的派生规则。
     """
@@ -177,6 +186,8 @@ class DerivationGapReason(StrEnum):
     OBSERVATION_NOT_SUCCEEDED = "OBSERVATION_NOT_SUCCEEDED"
     MALFORMED_ADJACENCY = "MALFORMED_ADJACENCY"
     MALFORMED_PEER_LISTING = "MALFORMED_PEER_LISTING"
+    MALFORMED_VRRP = "MALFORMED_VRRP"
+    MALFORMED_CONFIG = "MALFORMED_CONFIG"
     NO_EVIDENCE = "NO_EVIDENCE"
     NO_DERIVATION_RULE = "NO_DERIVATION_RULE"
 
@@ -438,6 +449,210 @@ def relations_from_observation(
     return RelationDerivation(relations=tuple(relations), gaps=tuple(gaps))
 
 
+def relations_from_vrrp_observation(
+    observation: ObservationRecord,
+    refs: Sequence[str],
+) -> RelationDerivation:
+    r"""从 `READ_VRRP_STATUS` 观测派生 `VRRP_INSTANCE_ON_INTERFACE` 关系。
+
+    ```text
+    VRRP_INSTANCE(device/interface/vrid/family) —VRRP_INSTANCE_ON_INTERFACE→ INTERFACE(device/interface)
+    ```
+
+    **实例身份来自观测，不来自角色**
+
+    实据点（source）是 `VrrpInstanceIdentity` 的四元身份键：宿主设备、绑定接口、
+    VRID 与地址族。`status`（Master / Backup / Init）是可变运行状态，属于 fact，
+    不能进对象身份——把角色塞进身份会让一次角色切换变成“不同的对象”。
+
+    **解析失败即缺口，不猜角色**
+
+    `interface` / `vrid` / `family` 任一缺失或非法都报 `MALFORMED_VRRP`，不补
+    默认值、不猜接口、不把缺地址族当成“只承载 ipv4”。空 `instances` 列表派生
+    出零条关系——它不代表“没有 VRRP”，负向语义由 Coverage 决定。
+    """
+    try:
+        body = VrrpStatusResponse.model_validate(observation.payload)
+    except ValidationError as exc:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=f"observation:{observation.observation_id}",
+                    reason=DerivationGapReason.MALFORMED_VRRP,
+                    detail=_first_error(exc),
+                ),
+            )
+        )
+    device = observation.device.strip().upper()
+    anchor = _observation_anchor(observation)
+    relations: list[NetworkRelation] = []
+    for ordinal, entry in enumerate(body.instances):
+        interface = entry.interface.strip()
+        relations.append(
+            NetworkRelation(
+                relation_id=(
+                    f"relation:vrrp-instance:{observation.observation_id}:{ordinal}"
+                ),
+                case_id=observation.case_id,
+                kind=NetworkRelationKind.LOGICAL,
+                relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+                source_object=ObjectRef(
+                    object_type=ObjectType.VRRP_INSTANCE,
+                    identity={
+                        "device": device,
+                        "interface": interface,
+                        "vrid": str(entry.vrid),
+                        "family": entry.family,
+                    },
+                ),
+                target_object=_interface_endpoint(device, interface),
+                origin=RelationOrigin.OBSERVATION_DERIVED,
+                source_refs=refs,
+                version_anchor=anchor,
+            )
+        )
+    return RelationDerivation(relations=tuple(relations))
+
+
+_VLAN_SUBINTERFACE = re.compile(r"^([0-9A-Za-z_-]+)\.([1-9][0-9]{0,3})$")
+r"""子接口命名绑定的 VLAN 号：基名（不含点）+ ``.`` + 十进制 VLAN 号。"""
+
+_VLAN_DOT1Q = re.compile(r"^encapsulation\s+dot1q\s+([1-9][0-9]{0,3})$")
+r"""接口块内显式 dot1q 封装的 VLAN 号。"""
+
+
+def _explicit_vlan_bindings(raw_lines: Sequence[str]) -> list[tuple[str, int]]:
+    r"""从规范化配置正文提取**显式**的接口—VLAN 绑定。
+
+    只认两类确定性写法，不启发式猜：
+
+    1. **子接口命名**：``interface eth0.100`` —— 接口名里的 ``.100`` 是 dot1q
+       标签（1..4094），FRR/Linux 用这类子接口承载 VLAN；
+    2. **块内封装**：在 ``interface <name>`` 块内出现
+       ``encapsulation dot1q <vlan>`` 时，把该接口绑定到 <vlan>。
+
+    **第 2 类优先于第 1 类**：一块里出现显式 ``encapsulation dot1q`` 时，以显式
+    声明为准，忽略该块名尾缀的推断结果——名尾缀是命名约定（推断），封装行是配置
+    事实。两者一致时去重合并；不一致时（如 ``eth0.100`` 里写
+    ``encapsulation dot1q 5``）只保留显式声明，不把名字推断和配置事实凑成两条。
+
+    **严格不猜**：数字越界、名字含 ``.`` 以外的分隔（如 `eth0.10.20`）、块无封装
+    也无子接口尾缀……都**不**产出绑定。名字推断只在没有任何显式封装行的块上作为
+    回退生效。
+
+    Returns:
+        去重后（按接口名、VLAN 号）的绑定列表，保持首次出现顺序。
+    """
+    bindings: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    current_interface: str | None = None
+    explicit: list[int] = []
+    name_candidate: int | None = None
+
+    def _flush() -> None:
+        nonlocal current_interface, explicit, name_candidate
+        if current_interface is None:
+            return
+        candidates = explicit if explicit else ([name_candidate] if name_candidate else [])
+        for vlan in candidates:
+            key = (current_interface, vlan)
+            if key not in seen:
+                seen.add(key)
+                bindings.append(key)
+        current_interface = None
+        explicit = []
+        name_candidate = None
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped or stripped == "!":
+            continue
+        if not line[:1].isspace():
+            # 顶层行：结束上一块，处理 interface 块头或其它顶层配置。
+            _flush()
+            if stripped.startswith("interface "):
+                current_interface = stripped[len("interface ") :].strip() or None
+                if current_interface:
+                    match = _VLAN_SUBINTERFACE.match(current_interface)
+                    if match:
+                        vlan = int(match.group(2))
+                        if vlan <= 4094:
+                            name_candidate = vlan
+            continue
+        # 块内行：显式 dot1q 封装只在当前接口块内计数。
+        if current_interface:
+            match = _VLAN_DOT1Q.match(stripped)
+            if match:
+                vlan = int(match.group(1))
+                if vlan <= 4094:
+                    explicit.append(vlan)
+    _flush()
+    return bindings
+
+
+def relations_from_config_observation(
+    observation: ObservationRecord,
+    refs: Sequence[str],
+) -> RelationDerivation:
+    r"""从 `READ_DEVICE_CONFIG` 观测的配置正文派生 `VLAN_CONFIGURED_ON_INTERFACE`。
+
+    **只从显式配置派生，不做二层观测**
+
+    FRR 当前没有任何 VLAN 观测命令（`show vlan` Unknown command），因此 VLAN
+    材料**只**来自配置正文 `raw_lines` 里显式写明的接口—VLAN 绑定
+    （见 :func:`_explicit_vlan_bindings`）。
+
+    **不变量：查询失败 ≠ 无 VLAN**
+
+    本规则只消化一条**成功**的配置观测。若观测失败，上层在
+    :func:`relations_from_observation_evidence` 已按 `OBSERVATION_NOT_SUCCEEDED`
+    短路；配置里没有显式绑定只派生零条关系，它不构成“该设备没有 VLAN”的负向
+    证明——而且这条负向语义本就不该由关系派生宣布。
+
+    **配置读取切片的限制**
+
+    绑定只在配置正文里出现 `interface <名>` / `encapsulation dot1q` 这类行时
+    才能派生。若请求里的 section 是 'bgp' 而正文不含接口块，自然派生出零条关系；
+    需要完整接口面料时应请求 section='all'。
+    """
+    try:
+        body = ConfigSnapshotResponse.model_validate(observation.payload)
+    except ValidationError as exc:
+        return RelationDerivation(
+            gaps=(
+                DerivationGap(
+                    source_ref=f"observation:{observation.observation_id}",
+                    reason=DerivationGapReason.MALFORMED_CONFIG,
+                    detail=_first_error(exc),
+                ),
+            )
+        )
+    bindings = _explicit_vlan_bindings(body.raw_lines)
+    device = observation.device.strip().upper()
+    anchor = _observation_anchor(observation)
+    relations: list[NetworkRelation] = []
+    for ordinal, (interface, vlan_id) in enumerate(bindings):
+        relations.append(
+            NetworkRelation(
+                relation_id=(
+                    f"relation:vlan-on-interface:{observation.observation_id}:{ordinal}"
+                ),
+                case_id=observation.case_id,
+                kind=NetworkRelationKind.LOGICAL,
+                relation_type=NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE,
+                source_object=ObjectRef(
+                    object_type=ObjectType.VLAN,
+                    identity={"device": device, "vlan_id": str(vlan_id)},
+                ),
+                target_object=_interface_endpoint(device, interface),
+                origin=RelationOrigin.OBSERVATION_DERIVED,
+                source_refs=refs,
+                version_anchor=anchor,
+            )
+        )
+    return RelationDerivation(relations=tuple(relations))
+
+
 def relations_from_bgp_peer_evidence(
     observation: ObservationRecord,
     evidence: Sequence[EvidenceRecord],
@@ -594,7 +809,12 @@ def relations_from_observation_evidence(
     - 没有证据 → `NO_EVIDENCE`，不拿 `observation:<id>` 凑来源；
     - `READ_BGP_PEER_STATUS` → `BGP_PEER_ON_DEVICE`（见
       :func:`relations_from_bgp_peer_evidence`）；
-    - 带规范化 `adjacencies` 载荷的观测 → 现有 `PHYSICAL_LINK` 规则；
+    - 带规范化 `adjacencies` 载荷的观测 → 现有 `PHYSICAL_LINK` 规则
+      （LLDP / 假观测共用）；
+    - `READ_VRRP_STATUS` → `VRRP_INSTANCE_ON_INTERFACE`（见
+      :func:`relations_from_vrrp_observation`）；
+    - `READ_DEVICE_CONFIG` → `VLAN_CONFIGURED_ON_INTERFACE`（见
+      :func:`relations_from_config_observation`）；
     - 其它操作 → `NO_DERIVATION_RULE` 缺口，不猜关系。
 
     缺口是留痕，不是“没有这条关系”的证明；空关系也不会产生负向结论。
@@ -635,6 +855,10 @@ def relations_from_observation_evidence(
         return relations_from_bgp_peer_evidence(observation, evidence)
     if ADJACENCY_PAYLOAD_KEY in observation.payload:
         return relations_from_observation(observation, source_refs=refs)
+    if observation.operation == READ_VRRP_STATUS:
+        return relations_from_vrrp_observation(observation, refs)
+    if observation.operation == READ_DEVICE_CONFIG:
+        return relations_from_config_observation(observation, refs)
     return RelationDerivation(
         gaps=(
             DerivationGap(
@@ -817,7 +1041,9 @@ __all__ = [
     "ObservedAdjacency",
     "RelationDerivation",
     "relations_from_bgp_peer_evidence",
+    "relations_from_config_observation",
     "relations_from_observation",
     "relations_from_observation_evidence",
     "relations_from_reported_context",
+    "relations_from_vrrp_observation",
 ]

@@ -174,10 +174,12 @@ class NetworkRelationType(StrEnum):
     | `BGP_PEER_CONFIGURED` | `LOGICAL` | 有向 | BGP 邻居 → BGP 邻居 |
     | `BGP_PEER_ON_DEVICE` | `LOGICAL` | 有向 | BGP 邻居 → 设备 |
     | `ROUTE_MAP_BOUND_TO_PEER` | `CONFIG_DEPENDENCY` | 有向 | 路由策略 → BGP 邻居 |
+    | `VLAN_CONFIGURED_ON_INTERFACE` | `LOGICAL` | 有向 | VLAN → 接口 |
 
     每种类型**不**证明什么，写在 `RELATION_SPECS` 的 `caveat` 里：报告连接不证明
     直连或链路 UP，物理邻接不证明链路 UP，实例绑定不证明它是 Master，配置邻居
-    不证明会话已建立，策略绑定不证明任何前缀被拒绝或放行。
+    不证明会话已建立，策略绑定不证明任何前缀被拒绝或放行，VLAN 绑定不证明接口
+    活着或标签上有流量。
 
     **报告连接与物理链路是两种类型，不只是两种来源**
 
@@ -201,11 +203,14 @@ class NetworkRelationType(StrEnum):
 
     **刻意没有实现的类型**
 
-    分析文档还提到 `VLAN_CONFIGURED_ON_INTERFACE` 与
-    `ROUTE_MAP_REFERENCES_PREFIX_LIST`。它们需要 `VLAN`、`PREFIX_LIST` 这两类
-    对象身份，而当前 `ObjectType` 注册表里还没有——补对象类型属于 L3 对象注册表
-    的工作，不该在网络视图里临时造一套分类。因此这里先不声明这两个类型：
-    宁可少一种关系，也不要一个端点类型无处校验的“空壳类型”。
+    分析文档还提到 `ROUTE_MAP_REFERENCES_PREFIX_LIST`。它需要 `PREFIX_LIST`
+    这一类对象身份，而当前 `ObjectType` 注册表里没有——补对象类型属于 L3 对象
+    注册表的工作，不该在网络视图里临时造一套分类。因此这里先不声明：宁可少一种
+    关系，也不要一个端点类型无处校验的“空壳类型”。
+
+    （`VLAN_CONFIGURED_ON_INTERFACE` 原先也在第二行，但 `ObjectType.VLAN`
+    已随 Part-3 落地，两端身份都有注册的对象类型可校验，因此它现在是正向实现的
+    关系类型，见 `RELATION_SPECS`。）
 
     **配置声明与运行状态分离**
 
@@ -234,6 +239,7 @@ class NetworkRelationType(StrEnum):
     BGP_PEER_CONFIGURED = "BGP_PEER_CONFIGURED"
     BGP_PEER_ON_DEVICE = "BGP_PEER_ON_DEVICE"
     ROUTE_MAP_BOUND_TO_PEER = "ROUTE_MAP_BOUND_TO_PEER"
+    VLAN_CONFIGURED_ON_INTERFACE = "VLAN_CONFIGURED_ON_INTERFACE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +309,16 @@ RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
         source_types=frozenset({ObjectType.ROUTING_POLICY}),
         target_types=frozenset({ObjectType.BGP_PEER}),
         caveat="a policy binding does not prove which prefixes it accepts or rejects",
+    ),
+    NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE: RelationSpec(
+        kind=NetworkRelationKind.LOGICAL,
+        directed=True,
+        source_types=frozenset({ObjectType.VLAN}),
+        target_types=frozenset({ObjectType.INTERFACE}),
+        caveat=(
+            "a VLAN bound to an interface does not prove the interface is up, that the "
+            "link carries that tag, or that any traffic actually flows"
+        ),
     ),
 }
 

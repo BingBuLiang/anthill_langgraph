@@ -43,15 +43,28 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import Coverage
 from anthill.contracts.network import ReadRequest
 from anthill.evidence.coverage import can_prove_absence
+from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,
+    LLDP_PARSER_VERSION,
+    LLDP_SEMANTIC_MODEL_VERSION,
     PARSER_VERSION,
     PEER_SEMANTIC_MODEL_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
     READ_DEVICE_CONFIG,
+    READ_LLDP_NEIGHBORS,
+    READ_VRRP_STATUS,
     SEMANTIC_MODEL_VERSION,
+    VRRP_PARSER_VERSION,
+    VRRP_SEMANTIC_MODEL_VERSION,
 )
+
+#: 能力声明里属于“功能域”而不是网络协议域的取值。
+#: 协议域词汇表由 `anthill.knowledge` 的协议知识模型持有（可校验、可版本化）；
+#: `config` / `qos` 这类设备功能面不是 L1 协议知识收录的对象，单独放行，避免把
+#: “协议知识没收录”误判成“能力拼错了协议名”。
+_NON_PROTOCOL_CAPABILITY_DOMAINS = frozenset({"config", "qos"})
 
 READ_BGP_ROUTE = "READ_BGP_ROUTE"
 READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
@@ -318,7 +331,31 @@ class CapabilityRegistry:
                 raise ContractViolation("capability operation must be non-empty")
             if operation in self._operations:
                 raise ContractViolation(f"duplicate operation: {operation}")
+            self._validate_declared_protocol_domains(capability, operation)
             self._operations[operation] = capability
+
+    @staticmethod
+    def _validate_declared_protocol_domains(
+        capability: ReadCapability, operation: str
+    ) -> None:
+        r"""能力声明的协议域必须属于协议知识词汇表（与 `InvestigationScope`
+        ``protocol_domains`` 同一份来源），避免拼错协议名后静默失效。
+
+        只校验**协议**域：`_NON_PROTOCOL_CAPABILITY_DOMAINS`（`config` 等设备功能面）
+        不在协议知识模型里，单独放行。漏声明（空集）表示“没有可见的协议证据面”，
+        也是一种合法状态。
+        """
+        declared = getattr(capability, "protocol_domains", None)
+        if not declared:
+            return
+        unknown = validate_protocol_vocabulary(
+            declared - _NON_PROTOCOL_CAPABILITY_DOMAINS
+        )
+        if unknown:
+            raise ContractViolation(
+                f"capability {operation} declares unregistered protocol domain(s): "
+                + ", ".join(unknown)
+            )
 
     @property
     def operations(self) -> frozenset[str]:
@@ -1399,6 +1436,405 @@ class BgpPeerReadCapability(StrictModel):
         return FactSummary(fields=fields, match_tokens=tokens)
 
 
+class LldpNeighborsScope(StrictModel):
+    r"""`READ_LLDP_NEIGHBORS` 的规范化查询作用域：只有设备维度。
+
+    ```text
+    ["LLDP_ADJACENCY", device]
+    ```
+
+    LLDP 邻接表是设备级观测（本机各接口的对端），没有 VRF / AFI 维度；把不存在
+    的维度塞进域标识会把同一份邻接表拆成互不相认的证据域。
+    """
+
+    device: str = Field(min_length=1)
+
+    @property
+    def domain(self) -> str:
+        return json.dumps(["LLDP_ADJACENCY", self.device], separators=(",", ":"))
+
+
+class LldpNeighborEntry(StrictModel):
+    r"""LLDP 观测里一条可表达的接口邻接。
+
+    Attributes:
+        local_device: 本端设备名（观测所属设备）。
+        local_interface: 本端接口名。
+        remote_device: 对端设备名（chassis sysname；无名字的邻接不派生）。
+        remote_interface: 对端接口名（远端 port id）。
+    """
+
+    local_device: str = Field(min_length=1)
+    local_interface: str = Field(min_length=1)
+    remote_device: str = Field(min_length=1)
+    remote_interface: str = Field(min_length=1)
+
+
+class LldpNeighborsResponse(StrictModel):
+    r"""`READ_LLDP_NEIGHBORS` 适配器成功回显的规范化载荷契约。
+
+    **不变量**
+
+    1. `adjacencies` 是 LLDP **报告**到的邻接，不是物理链路清单：LLDP 静默、
+       未收到 TLV、邻居未启用 LLDP 都会让一条真实链路不出现在这里；
+    2. 空 `adjacencies` ≠ 无链路：能否证明“没有链路”由 Coverage 与
+       `can_prove_absence` 决定，而本能力的 `negative_proof` 是 `OPEN_WORLD`，
+       因此空邻接表永远不能构成负向证明；
+    3. 镜像不支持 `show lldp neighbor json` 时该命令根本不会成功（传输层按
+       ``COMMAND_FAILED`` 显式失败），不会走到这里伪造空表。
+    """
+
+    device: str = Field(min_length=1)
+    adjacencies: list[LldpNeighborEntry] = Field(default_factory=list)
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+
+class LldpNeighborsCapability(StrictModel):
+    r"""LLDP 邻接发现能力（`READ_LLDP_NEIGHBORS`，Part-3 纵向切片）。
+
+    **它回答什么**
+
+    > 这台设备通过 LLDP 报告了哪些接口邻接（对端设备 + 对端接口）？
+
+    它**不**声称数出全部物理链路：LLDP 是尽力而为的 L2 发现协议，没有报告
+    不等于没有链路。因此本能力固定 `negative_proof = OPEN_WORLD`，把空表的
+    负向语义完全交给 `can_probe_absence` 的闭域判定，绝不静默生成“无链路”。
+
+    **声明域与真实可用性分离**
+
+    声明 `protocol_domains = {"l2"}` 只是“该能力产出的证据属于二层邻接域”。
+    当前 FRR 镜像没有集成 lldpd，`show lldp neighbor json` 不可用：传输层会
+    以显式失败上报，能力注册、命令模板与解析器仍然如实存在，但成功回显只在
+    带 lldpd 的平台上出现（上线前须按模块纪律用 `lab_smoke` 核对回显布局）。
+    """
+
+    operation: ClassVar[str] = READ_LLDP_NEIGHBORS
+    response_model: ClassVar[type[StrictModel]] = LldpNeighborsResponse
+    evidence_kind: ClassVar[str] = "lldp-neighbors"
+    # LLDP 报告的是二层邻接（物理/直连意义上），归入 l2 协议域而不是单独注册
+    # 一个 lldp 域：协议知识模型里 LLDP 是 l2 域的关键词之一（acronyms）。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"l2"})
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
+        {DiscoveryIntent.ADJACENCY_LISTING}
+    )
+    required_parameters: ClassVar[tuple[str, ...]] = ()
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
+
+    def requested_scope(self, request: ReadRequest) -> LldpNeighborsScope:
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        if request.args:
+            raise ContractViolation(f"{self.operation} does not accept arguments")
+        return LldpNeighborsScope.model_validate({"device": request.device})
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        scope = self.requested_scope(request)
+        try:
+            body = LldpNeighborsResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid LLDP neighbors response") from exc
+        if body.device != scope.device:
+            raise ContractViolation(
+                f"LLDP response device {body.device!r} is not the requested {scope.device!r}"
+            )
+
+        coverage = Coverage(
+            domain=scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        if not body.adjacencies:
+            # LLDP 空表永远不能构成“无链路”的负向证明（开域）。
+            return CapabilityReadResult(
+                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+            )
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={
+                    "device": scope.device,
+                    "adjacency_count": len(body.adjacencies),
+                    "adjacencies": [
+                        {
+                            "local_interface": entry.local_interface,
+                            "remote_device": entry.remote_device,
+                            "remote_interface": entry.remote_interface,
+                        }
+                        for entry in body.adjacencies
+                    ],
+                },
+                coverage=coverage,
+                config_epoch=payload.get("config_epoch"),
+                state_epoch=payload.get("state_epoch"),
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        self.requested_scope(request)
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        fields: dict[str, JsonValue] = {}
+        count = fact.get("adjacency_count")
+        if type(count) is int:
+            fields["adjacency_count"] = count
+        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
+        tokens: list[str] = []
+        raw = fact.get("adjacencies")
+        total = len(raw) if isinstance(raw, list) else 0
+        if isinstance(raw, list):
+            for position, entry in enumerate(raw):
+                if not isinstance(entry, dict):
+                    continue
+                remote = entry.get("remote_device")
+                local_if = entry.get("local_interface")
+                if not isinstance(remote, str) or not isinstance(local_if, str):
+                    continue
+                remote_if = entry.get("remote_interface")
+                row: dict[str, JsonValue] = {
+                    "local_interface": local_if,
+                    "remote_device": remote,
+                    "remote_interface": remote_if if isinstance(remote_if, str) else "",
+                }
+                rows.append((remote.casefold() not in relevant, position, row))
+                tokens.extend([remote, remote_if if isinstance(remote_if, str) else ""])
+            rows.sort(
+                key=lambda item: (
+                    item[0],
+                    str(item[2]["remote_device"]).casefold(),
+                    str(item[2]["local_interface"]).casefold(),
+                    item[1],
+                )
+            )
+            visible = [row for _, _, row in rows[: max(limit, 0)]]
+            fields["adjacencies"] = visible
+            total -= len(visible)
+        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
+
+
+class VrrpStatusScope(StrictModel):
+    r"""`READ_VRRP_STATUS` 的规范化查询作用域：只有设备维度。
+
+    ```text
+    ["VRRP_STATUS", device]
+    ```
+
+    ``show vrrp json`` 读的是整张实例表；``interface`` / ``vrid`` / ``family``
+    属于实例身份维度，不在查询作用域里。设备级作用域让跨实例的关系派生
+    （`VRRP_INSTANCE_ON_INTERFACE`）共享同一个证据域。
+    """
+
+    device: str = Field(min_length=1)
+
+    @property
+    def domain(self) -> str:
+        return json.dumps(["VRRP_STATUS", self.device], separators=(",", ":"))
+
+
+class VrrpInstanceEntry(StrictModel):
+    r"""VRRP 观测里单个 ``(interface, vrid, family)`` 实例的角色事实。
+
+    Attributes:
+        vrid: 虚拟路由器 ID（1..255，协议合法区间）。
+        interface: 实例绑定的接口名。
+        family: 该实例承载的地址族（ipv4 或 ipv6）。
+        status: 设备报告的实例角色（Master / Backup / Init 等，观测原文）。
+        effective_priority: 生效优先级；`None` 表示设备未报告。
+        primary_address: 虚拟地址主地址；`None` 表示未报告。
+        addresses: 虚拟地址列表。
+    """
+
+    vrid: int = Field(ge=1, le=255)
+    interface: str = Field(min_length=1)
+    family: Literal["ipv4", "ipv6"]
+    status: str = Field(min_length=1)
+    effective_priority: int | None = None
+    primary_address: IPvAnyAddress | None = None
+    addresses: tuple[str, ...] = ()
+
+
+class VrrpStatusResponse(StrictModel):
+    r"""`READ_VRRP_STATUS` 适配器成功回显的规范化载荷契约。
+
+    **不变量**
+
+    1. 顶层是实例数组；设备未运行 vrrpd 时命令非零退出（“vrrpd is not
+       running”），由传输层按 ``COMMAND_FAILED`` 显式失败——那**不是**
+       “没有 VRRP 实例”；
+    2. 空 `instances` 只出现在命令确实成功且 vrrpd 确实在运行时；能否据此证明
+       “该设备无 VRRP 实例”由 `can_prove_absence` 决定，而本能力固定
+       `negative_proof = OPEN_WORLD`，因此不做负向证明；
+    3. `v4` / `v6` 块缺失表示该实例不承载那个地址族，不是“地址族状态未知”。
+    """
+
+    device: str = Field(min_length=1)
+    instances: list[VrrpInstanceEntry] = Field(default_factory=list)
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+
+class VrrpStatusCapability(StrictModel):
+    r"""VRRP 实例表读取能力（`READ_VRRP_STATUS`，Part-3 纵向切片）。
+
+    **它回答什么**
+
+    > 这台设备上有哪些 VRRP 实例，各自绑在哪个接口、处于什么角色？
+
+    实例身份 (device, interface, vrid, family) 与 L3 的 `VrrpInstanceIdentity`
+    对齐，因此派生出的 `VRRP_INSTANCE_ON_INTERFACE` 关系能被对象注册表核实。
+
+    **单调与开域**
+
+    一次成功回显只枚举实例状态；空表、角色切换、vrrpd 告警都不能被解读为
+    “没有 VRRP”。固定 `negative_proof = OPEN_WORLD`，负向语义交给闭域判定，
+    本能力永远不生成“该设备没有 VRRP 实例”的事实。
+    """
+
+    operation: ClassVar[str] = READ_VRRP_STATUS
+    response_model: ClassVar[type[StrictModel]] = VrrpStatusResponse
+    evidence_kind: ClassVar[str] = "vrrp-status"
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"vrrp"})
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset(
+        {
+            DiscoveryIntent.LOGICAL_BINDING_LISTING,
+            DiscoveryIntent.PROTOCOL_STATE_LISTING,
+        }
+    )
+    required_parameters: ClassVar[tuple[str, ...]] = ()
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+    negative_proof: NegativeProofStatus = NegativeProofStatus.OPEN_WORLD
+
+    def requested_scope(self, request: ReadRequest) -> VrrpStatusScope:
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        if request.args:
+            raise ContractViolation(f"{self.operation} does not accept arguments")
+        return VrrpStatusScope.model_validate({"device": request.device})
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        scope = self.requested_scope(request)
+        try:
+            body = VrrpStatusResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid VRRP status response") from exc
+        if body.device != scope.device:
+            raise ContractViolation(
+                f"VRRP response device {body.device!r} is not the requested {scope.device!r}"
+            )
+
+        coverage = Coverage(
+            domain=scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        if not body.instances:
+            # 空实例表 + 开域：不能形成“没有 VRRP 实例”。
+            return CapabilityReadResult(
+                status=EvidenceReadStatus.INCOMPLETE, coverage=coverage
+            )
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={
+                    "device": scope.device,
+                    "instance_count": len(body.instances),
+                    "instances": [
+                        {
+                            "interface": entry.interface,
+                            "vrid": entry.vrid,
+                            "family": entry.family,
+                            "status": entry.status,
+                            "effective_priority": entry.effective_priority,
+                            "primary_address": (
+                                None
+                                if entry.primary_address is None
+                                else str(entry.primary_address)
+                            ),
+                        }
+                        for entry in body.instances
+                    ],
+                },
+                coverage=coverage,
+                config_epoch=payload.get("config_epoch"),
+                state_epoch=payload.get("state_epoch"),
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        self.requested_scope(request)
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        fields: dict[str, JsonValue] = {}
+        count = fact.get("instance_count")
+        if type(count) is int:
+            fields["instance_count"] = count
+        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
+        tokens: list[str] = []
+        raw = fact.get("instances")
+        total = len(raw) if isinstance(raw, list) else 0
+        if isinstance(raw, list):
+            for position, entry in enumerate(raw):
+                if not isinstance(entry, dict) or type(entry.get("vrid")) is not int:
+                    continue
+                interface = entry.get("interface")
+                family = entry.get("family")
+                status = entry.get("status")
+                if not isinstance(interface, str) or not isinstance(family, str):
+                    continue
+                identity = f"{interface}:vrid={entry['vrid']}:{family}"
+                row: dict[str, JsonValue] = {"interface": interface, "vrid": entry["vrid"], "family": family}
+                if isinstance(status, str):
+                    row["status"] = status
+                rows.append((identity.casefold() not in relevant, position, row))
+                tokens.append(identity)
+            rows.sort(
+                key=lambda item: (
+                    item[0],
+                    str(item[2].get("interface")).casefold(),
+                    int(item[2]["vrid"]),
+                    str(item[2].get("family")).casefold(),
+                    item[1],
+                )
+            )
+            visible = [row for _, _, row in rows[: max(limit, 0)]]
+            fields["instances"] = visible
+            total -= len(visible)
+        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
+
+
 class ConfigSectionArgs(StrictModel):
     r"""`READ_DEVICE_CONFIG` 的操作参数：**必填** section。
 
@@ -1534,12 +1970,16 @@ class DeviceConfigCapability(StrictModel):
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
-    三项状态能力 + 一项配置能力：
+    六项状态/配置能力：
 
     - `READ_BGP_ROUTE`：需要精确前缀，是**检验**工具；
     - `READ_BGP_PEER_STATUS`：枚举邻居，是**发现**工具；
     - `READ_BGP_PEER`：读取一个已知邻居的会话状态，是**检验**工具；
-    - `READ_DEVICE_CONFIG`：读取指定切片的设备运行配置（Step 2-a）。
+    - `READ_DEVICE_CONFIG`：读取指定切片的设备运行配置（Step 2-a）；
+    - `READ_LLDP_NEIGHBORS`：LLDP 邻接发现（Part-3；当前 FRR 镜像未集成
+      lldpd，命令成功与否由传输层如实上报，空表不作“无链路”）；
+    - `READ_VRRP_STATUS`：VRRP 实例表读取（Part-3；未运行时命令显式失败，
+      空实例表不作“无 VRRP”）。
     """
     return CapabilityRegistry(
         [
@@ -1560,6 +2000,14 @@ def containerlab_capabilities() -> CapabilityRegistry:
             DeviceConfigCapability(
                 parser_version=CONFIG_PARSER_VERSION,
                 semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+            ),
+            LldpNeighborsCapability(
+                parser_version=LLDP_PARSER_VERSION,
+                semantic_model_version=LLDP_SEMANTIC_MODEL_VERSION,
+            ),
+            VrrpStatusCapability(
+                parser_version=VRRP_PARSER_VERSION,
+                semantic_model_version=VRRP_SEMANTIC_MODEL_VERSION,
             ),
         ]
     )

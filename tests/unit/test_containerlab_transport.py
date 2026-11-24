@@ -322,16 +322,6 @@ def test_compile_route_query_uses_exact_prefix() -> None:
         (READ_BGP_PEER_STATUS, {"args": {"prefix": "192.0.2.0/24"}}, ContractViolation),
         (
             READ_BGP_PEER_STATUS,
-            {"scope": ReadScope(vrf="blue", afi_safi="ipv4", table="loc_rib")},
-            UnsupportedCapability,
-        ),
-        (
-            READ_BGP_PEER_STATUS,
-            {"scope": ReadScope(vrf="default", afi_safi="ipv6", table="loc_rib")},
-            UnsupportedCapability,
-        ),
-        (
-            READ_BGP_PEER_STATUS,
             {"scope": ReadScope(afi_safi="ipv4", table="loc_rib")},
             ContractViolation,
         ),
@@ -339,7 +329,8 @@ def test_compile_route_query_uses_exact_prefix() -> None:
         (READ_BGP_ROUTE, {"args": {}}, ContractViolation),
         (READ_BGP_ROUTE, {"args": {"prefix": "192.0.2.1/24"}}, ContractViolation),
         (READ_BGP_ROUTE, {"args": {"prefix": "192.0.2.0"}}, ContractViolation),
-        (READ_BGP_ROUTE, {"args": {"prefix": "2001:db8::/32"}}, UnsupportedCapability),
+        # IPv6 前缀本身被模板支持；配 ipv4 作用域是“地址族矛盾”，属于请求契约违规。
+        (READ_BGP_ROUTE, {"args": {"prefix": "2001:db8::/32"}}, ContractViolation),
         (
             READ_BGP_ROUTE,
             {"args": {"prefix": "192.0.2.0/24", "peer": "192.0.2.2"}},
@@ -388,12 +379,105 @@ def test_parse_peer_summary_without_counters_is_unknown_coverage() -> None:
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"vrfName": "blue"}, {"vrfId": 1}, {"vrfName": None}, {"peers": []}],
+    [{"vrfName": "blue"}, {"peers": []}],
 )
 def test_parse_peer_summary_rejects_unconfirmed_scope(overrides) -> None:
     command = compile_read(request(READ_BGP_PEER_STATUS))
     with pytest.raises(ValueError):
         parse_read(command, summary_response(**overrides))
+
+
+def test_parse_peer_summary_does_not_invent_a_confirmed_vrf_when_header_is_minimal() -> None:
+    # 回显不给 vrfName / vrfId 是“没给出身份”而不是“身份矛盾”：作用域由已校验的
+    # argv 保证，vrf 输出取 command.vrf，不伪造“已确认”（与单邻居详情同一纪律）。
+    command = compile_read(request(READ_BGP_PEER_STATUS))
+
+    payload = parse_read(
+        command, summary_response(vrfName=None, vrfId=None)
+    )
+
+    assert payload["vrf"] == "default"
+    assert payload["afi_safi"] == "ipv4-unicast"
+
+
+def test_parse_peer_summary_reports_non_default_vrf_and_afi() -> None:
+    command = compile_read(
+        request(
+            READ_BGP_PEER_STATUS,
+            scope=ReadScope(vrf="blue", afi_safi="ipv6"),
+        )
+    )
+    raw = json.dumps(
+        {
+            "vrfId": 10,
+            "vrfName": "blue",
+            "routerId": "192.0.2.1",
+            "localAS": 65000,
+            "peers": {
+                "2001:db8::2": {"remoteAs": 65001, "state": "Established"},
+            },
+            "totalPeers": 1,
+            "displayedPeers": 1,
+        }
+    ).encode()
+
+    payload = parse_read(command, raw)
+
+    assert payload["vrf"] == "blue"
+    assert payload["afi_safi"] == "ipv6-unicast"
+    assert payload["peers"] == [
+        {"peer": "2001:db8::2", "remote_as": 65001, "state": "Established"}
+    ]
+
+
+def test_compile_and_parse_non_default_vrf_route() -> None:
+    command = compile_read(
+        request(
+            READ_BGP_ROUTE,
+            scope=ReadScope(vrf="blue", afi_safi="ipv6", table="loc_rib"),
+            args={"prefix": "2001:db8::/32"},
+        )
+    )
+
+    assert command.command == (
+        "show bgp vrf blue ipv6 unicast 2001:db8::/32 longer-prefixes json"
+    )
+    assert str(command.prefix) == "2001:db8::/32"
+    assert command.vrf == "blue"
+    assert command.afi_safi == "ipv6"
+
+    raw = json.dumps(
+        {
+            "vrfId": 10,
+            "vrfName": "blue",
+            "tableVersion": 12,
+            "routerId": "192.0.2.1",
+            "localAS": 65000,
+            "routes": {
+                "2001:db8::/32": [
+                    {
+                        "network": "2001:db8::",
+                        "prefix": "2001:db8::",
+                        "prefixLen": 32,
+                        "bestpath": True,
+                        "valid": True,
+                    }
+                ]
+            },
+        }
+    ).encode()
+
+    payload = parse_read(command, raw)
+
+    assert payload["scope"] == {
+        "device": "CE",
+        "vrf": "blue",
+        "afi_safi": "ipv6",
+        "table": "loc_rib",
+        "prefix": "2001:db8::/32",
+    }
+    assert payload["routes"] == [{"prefix": "2001:db8::/32"}]
+    assert payload["completeness"] == "COMPLETE"
 
 
 def test_parse_route_keeps_only_requested_prefix() -> None:
@@ -464,7 +548,6 @@ def test_parse_route_ignores_non_selected_paths() -> None:
     [
         b"not json",
         b"[]",
-        json.dumps({"vrfName": "default", "routes": {}}).encode(),
         route_response({"10.0.0.0/8": [path("10.0.0.0", 8, bestpath=True)]}),
         route_response({"192.0.2.0/24": [path("192.0.2.0", 24, bestpath=True, valid=False)]}),
     ],
@@ -473,6 +556,20 @@ def test_parse_route_rejects_unrecognised_output(raw: bytes) -> None:
     command = compile_read(request(READ_BGP_ROUTE))
     with pytest.raises(ValueError):
         parse_read(command, raw)
+
+
+def test_parse_route_accepts_a_minimal_empty_view_without_fabricating_identity() -> None:
+    # 回显给出 vrfName 且等于请求 VRF、但没有 vrfId：这不是“身份矛盾”，而是
+    # “身份未逐项确认”。作用域由已校验的 argv 保证，空 routes 仍表达“该前缀无
+    # 路由”（负向事实），其安全性由能力层的闭域声明与 coverage 独立把关。
+    command = compile_read(request(READ_BGP_ROUTE))
+    raw = json.dumps({"vrfName": "default", "routes": {}}).encode()
+
+    payload = parse_read(command, raw)
+
+    assert payload["scope"]["vrf"] == "default"
+    assert payload["routes"] == []
+    assert payload["completeness"] == "COMPLETE"
 
 
 def test_containerlab_adapter_satisfies_read_gateway_protocol() -> None:

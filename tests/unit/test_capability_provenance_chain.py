@@ -72,7 +72,8 @@ class _EchoCapability:
     response_model: ClassVar[type[StrictModel]] = _EchoPayload
     evidence_kind: ClassVar[str] = "echo"
     discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
-    protocol_domains: ClassVar[frozenset[str]] = frozenset({"echo"})
+    # 回声不是任何 L1 协议观测，因此不声明协议域（空集 = 没有可见协议证据面）。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ("device",)
     parser_version = "echo/1"
     semantic_model_version = "echo-model/1"

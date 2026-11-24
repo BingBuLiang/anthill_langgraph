@@ -905,28 +905,42 @@ def test_without_a_protocol_hint_the_seeded_need_reads_nothing(
     assert protocol_context["status"] == "BLOCKED"
 
 
-def test_no_open_need_means_no_discovery_read(tmp_path, capsys, fake_docker, monkeypatch) -> None:
-    r"""没有未决需求时不读设备，也不渲染发现段落（接线不该凭空发生）。"""
+def test_a_seeded_neighborship_need_blocks_before_any_read(
+    tmp_path, capsys, fake_docker, monkeypatch
+) -> None:
+    r"""P1 之后 NEIGHBORSHIP_FAILURE 也进入内置播种，但仍在规划层被安全阻塞。
+
+    T07 的“无规则症状类型”在 P1 里被收窄：`ROUTE_ABSENCE` / `NEIGHBORSHIP_FAILURE`
+    / `INTERFACE_DOWN` 都有了最小方向与开放问题。但播种给的不是“可执行读取”：
+    一段协议无关的邻接抖动报告没有确立任何协议域，其 `PROTOCOL_CONTEXT` 需求
+    在规划层以 `UNSUPPORTED_SEMANTICS` 阻塞，**不触碰任何设备**。这保持了
+    “接线不该凭空发生”的不变量：没有可裁决需求，就不发起设备读取。
+    """
     scenario_data = scenario(present=False)
     scenario_data["exec"] = {"stdout": _peer_summary()}
     fake_docker.configure(scenario_data)
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
-    # T07 之后 REACHABILITY_FAILURE 会被内置播种；这里换成一个**还没有内置规则**的
-    # 症状类型（NEIGHBORSHIP_FAILURE，见 case/scoping_seed.py 的说明），
-    # 才能继续验证“没有未决需求 ⇒ 不读设备”这条不变量。
     code = main(
         diagnose_args(
             tmp_path,
             dotenv,
-            question="The BGP session on CE towards ISP keeps flapping.",
+            question="The adjacency between CE and ISP keeps flapping.",
         )
     )
 
     assert code == 0, capsys.readouterr().err
-    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
-    assert "context-need-seeds" not in answer
-    assert "context-discovery" not in answer
+    result = json.loads(capsys.readouterr().out)
+    answer = result["rendered_answer"]
+    # 邻接症状现在会被播种：方向与开放需求推进到 Case Context（身份 + 状态），
+    # 而不再停留在“提议快照”层面。
+    assert "context-needs (case context rev" in answer
+    assert "PROTOCOL_CONTEXT" in answer
+    pack = result["context_pack"]
+    # 需求被阻塞，而不是被当成“没有需求”或“网络里没有邻接”。
+    protocol_context = _need_of_kind(pack["context_needs"]["blocked"], "PROTOCOL_CONTEXT")
+    assert protocol_context["status"] == "BLOCKED"
+    # 没有任何设备读取。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
 

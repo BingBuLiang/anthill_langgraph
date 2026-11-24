@@ -163,11 +163,13 @@ DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
 }
 
 LAB_QUERY_SCOPE = ReadScope(vrf="default", afi_safi="ipv4")
-r"""当前只读模板唯一支持的查询作用域（Containerlab FRR，default VRF / IPv4 unicast）。
+r"""本实验环境默认的发现查询作用域（Containerlab FRR，default VRF / IPv4 unicast）。
 
-它是**读模板的属性**，不是从设备推断出来的默认值：`frr.compile_read` 对其它
-VRF/AFI 一律拒绝。换成支持多 VRF 的适配器时，必须由调用方显式提供作用域，
-而不是沿用这个常量。
+它是**部署策略**：实验只用 default VRF / IPv4，因此发现期间的默认查询作用域选中它，
+并有明确的来源（`DiscoveryPass` 的 `query_scope` 绑定与恢复校验都以此为准）。
+它**不是**适配器的系统级硬限制：`frr.compile_read` 现在接受任意合法 VRF 与
+`ipv4` / `ipv6`，默认作用域只是被选中的值，换成支持多 VRF 的实验时由调用方换一个
+作用域即可，不需要改 frr 模板。
 """
 
 _TargetKey = InvestigationTarget

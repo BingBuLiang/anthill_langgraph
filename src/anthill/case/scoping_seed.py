@@ -26,9 +26,10 @@ ScopingAgent -> ScopePrior -> review_scope_prior -> rho_0
 
 三点刻意限制：
 
-1. **只覆盖两条主线症状**（`REACHABILITY_FAILURE`、`VRRP_DUAL_MASTER`）。
-   `ROUTE_ABSENCE`、`NEIGHBORSHIP_FAILURE`、`INTERFACE_DOWN` 目前没有内置映射：
-   给它们编规则等于凭空发明“症状 → 固定诊断流程”，这类语义判断仍归 Agent。
+1. **只覆盖规则能可靠识别的症状标签**（`REACHABILITY_FAILURE`、
+   `VRRP_DUAL_MASTER`、`ROUTE_ABSENCE`、`NEIGHBORSHIP_FAILURE`、
+   `INTERFACE_DOWN`）。标签 → 方向只给**机制领域与开放问题**，绝不给协议域、
+   设备足迹或任何 TRUE/FALSE；更细微的语义判断仍归 Agent。
 2. **不从故障类别倒推协议**：`output_spec.allowed_fault_reasons` 是答案空间，
    不是网络事实。播种也不设置 `protocol_domains`——协议域只能来自
    `infer_protocol_domains` 的文本证据（见 `anthill.case.interpretation`）。
@@ -86,6 +87,7 @@ from anthill.contracts.scopes import (
     NeedAnswerTarget,
     ScopePrior,
 )
+from anthill.knowledge import candidate_domains_for, discovery_templates_for
 
 SEED_PROVENANCE = "DETERMINISTIC_SEED"
 r"""内置播种的来源标记；写进范围 `rationale` 供审计，不新增枚举与状态模型。"""
@@ -121,6 +123,48 @@ _SYMPTOM_DOMAINS: dict[SymptomType, tuple[tuple[CandidateDomain, str], ...]] = {
             CandidateDomain.L2_CONNECTIVITY,
             "VRRP advertisements travel inside an L2 domain; a split L2 domain can produce "
             "the same symptom without any redundancy misconfiguration",
+        ),
+    ),
+    SymptomType.ROUTE_ABSENCE: (
+        (
+            CandidateDomain.ROUTE_PROPAGATION,
+            "a reported route absence may be a propagation gap (no advertisement, a "
+            "redistribution gap or a policy filtering it early); whether the route was "
+            "ever produced is unverified",
+        ),
+        (
+            CandidateDomain.ROUTE_SELECTION_INSTALLATION,
+            "the prefix may exist in some RIB view yet fail best-path selection or "
+            "installation into the table named by the report",
+        ),
+        (
+            CandidateDomain.ROUTING_POLICY,
+            "an import/export policy may filter the prefix before it reaches the routing "
+            "table; this is a direction to look at, not a finding",
+        ),
+    ),
+    SymptomType.NEIGHBORSHIP_FAILURE: (
+        (
+            CandidateDomain.CONNECTIVITY,
+            "the session to the neighbor may fail because the path to it is unavailable; "
+            "the report names no protocol, so the broad connectivity domain stays in scope",
+        ),
+        (
+            CandidateDomain.INTERFACE_STATE,
+            "the local interface carrying the session may be down; whether any link is up "
+            "is unverified",
+        ),
+    ),
+    SymptomType.INTERFACE_DOWN: (
+        (
+            CandidateDomain.INTERFACE_STATE,
+            "the interface is reported down; the layer-1/link state mechanism behind it is "
+            "the direct direction to look at",
+        ),
+        (
+            CandidateDomain.L2_CONNECTIVITY,
+            "an interface can read as down because of the L2 domain it belongs to "
+            "(VLAN / trunk / link aggregation); this is a direction, not a finding",
         ),
     ),
 }
@@ -159,6 +203,31 @@ _SYMPTOM_NEEDS: dict[SymptomType, tuple[tuple[ContextNeedKind, str, str], ...]] 
             "recording the gap keeps the scope from degrading to every readable device",
         ),
     ),
+    SymptomType.ROUTE_ABSENCE: (
+        (
+            ContextNeedKind.PROTOCOL_CONTEXT,
+            "In which routing table or protocol view is the reported route missing, and "
+            "on which device?",
+            "a missing route could be absent from many views; naming the view and device "
+            "precedes any device-level read",
+        ),
+    ),
+    SymptomType.NEIGHBORSHIP_FAILURE: (
+        (
+            ContextNeedKind.PROTOCOL_CONTEXT,
+            "Which protocol adjacency does the report say failed, and on which device?",
+            "the report names a failing adjacency but no protocol and no exact object; "
+            "the question keeps the scope from degrading to every readable device",
+        ),
+    ),
+    SymptomType.INTERFACE_DOWN: (
+        (
+            ContextNeedKind.OBJECT_IDENTITY,
+            "Which interface (device and name) does the report say is down?",
+            "the report names no exact interface object; instance identity is needed "
+            "before any interface-state read",
+        ),
+    ),
 }
 r"""症状标签 → 仍然缺失的上下文（kind, 开放问句, 目的）。
 
@@ -166,25 +235,10 @@ r"""症状标签 → 仍然缺失的上下文（kind, 开放问句, 目的）。
 身份缺口，用来把“不知道要查谁”显式记录下来。
 """
 
-_PROTOCOL_DOMAIN_NEEDS: dict[
-    tuple[SymptomType, str],
-    tuple[ContextNeedKind, NeedAnswerTarget, str, str],
-] = {
-    (SymptomType.REACHABILITY_FAILURE, "bgp"): (
-        ContextNeedKind.LOGICAL_RELATION,
-        NeedAnswerTarget.BGP_PEER_LEAD,
-        "Which BGP peers does {device} report as routing context for the reported "
-        "unreachability?",
-        "one named peer turns an unreachability report into a concrete neighbour "
-        "object; it does not claim the session is established, that the peer list is "
-        "complete, or that this peer explains the symptom",
-    ),
-}
-r"""（症状标签, 已确立的协议域）→ 一条精确的发现需求。
-
-只在协议域**已经由合法来源确立**时生效（原文 / 操作者提示 / 经核定的 Agent
-提议）；本表不做协议推断。问句按设备生成，`{device}` 必须是可绑定设备。
-"""
+# 协议域已确立时的精确发现需求不再在本模块内维护第二份映射：
+# 需求模板由 `anthill.knowledge.protocols`（`discovery_templates_for`）按
+# (symptom_type, protocol) 供给，`_protocol_domain_needs` 只做“哪些协议、哪些
+# 症状、哪些可绑定设备”的选择，避免“知识模型里改、播种层忘记改”的漂移。
 
 
 def seed_initial_scoping(
@@ -244,6 +298,18 @@ def seed_initial_scoping(
             hints = need_hints.setdefault(key, [])
             if device not in hints:
                 hints.append(device)
+    # 协议域已确立时，把它携带的候选机制方向也播种进 $\Phi$（方向，不是结论）。
+    # 协议域来自合法来源（文本证据推断 / 操作者提示 / 经核定的 Agent 提议），
+    # 因此可以据此提议“值得查哪类机制”；不据此断言任何故障。
+    if domains:
+        all_symptom_indices = tuple(range(len(task.goal.symptoms)))
+        for protocol in sorted(domains):
+            for domain, rationale in candidate_domains_for(protocol):
+                if domain not in domain_symptoms:
+                    domain_symptoms[domain] = list(all_symptom_indices)
+                rationales = domain_rationales.setdefault(domain, [])
+                if rationale not in rationales:
+                    rationales.append(rationale)
     if not domain_symptoms and not need_bodies:
         return None
     return ScopePrior(
@@ -274,26 +340,35 @@ def seed_initial_scoping(
 
 def _protocol_domain_needs(
     symptom: ReportedSymptom, devices: frozenset[str], domains: set[str]
-) -> tuple[tuple[ContextNeedKind, str, str, NeedAnswerTarget, str], ...]:
-    r"""协议域已知时，为**每台可绑定设备**生成一条精确发现需求。
+) -> tuple[tuple[ContextNeedKind, str, str, NeedAnswerTarget | None, str], ...]:
+    r"""协议域已知时，为**每台可绑定设备**按协议知识模板生成发现需求。
 
     三条门槛在生成阶段就检查，而不是留给后面“读到再判断”：
 
     - 协议域必须在 `domains` 里（已由合法来源确立）；
-    - 症状标签必须有对应规则；
+    - 需求模板必须匹配当前症状标签（模板按 `symptom_type` 声明）；
     - 设备必须同时出现在症状对象线索与可绑定集合里。
+
+    模板来自 `anthill.knowledge` 的协议知识模型（`discovery_templates_for`），
+    这里只负责“哪些协议、哪些症状、哪些设备”的选择，不复制需求内容。
 
     返回空元组表示“这次不补播”，而不是“补播了但内容为空”。
     """
-    matched: list[tuple[ContextNeedKind, str, str, NeedAnswerTarget, str]] = []
-    for (symptom_type, protocol), spec in _PROTOCOL_DOMAIN_NEEDS.items():
-        if symptom.symptom_type is not symptom_type or protocol not in domains:
-            continue
-        kind, target, template, purpose = spec
-        for device in _symptom_devices(symptom, devices):
-            matched.append(
-                (kind, template.format(device=device), purpose, target, device)
-            )
+    matched: list[tuple[ContextNeedKind, str, str, NeedAnswerTarget | None, str]] = []
+    for protocol in sorted(domains):
+        for template in discovery_templates_for(protocol):
+            if template.symptom_type is not symptom.symptom_type:
+                continue
+            for device in _symptom_devices(symptom, devices):
+                matched.append(
+                    (
+                        template.kind,
+                        template.question_template.format(device=device),
+                        template.purpose,
+                        template.answer_target,
+                        device,
+                    )
+                )
     return tuple(matched)
 
 
