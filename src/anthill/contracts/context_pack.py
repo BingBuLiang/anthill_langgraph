@@ -13,6 +13,7 @@ from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import BudgetResource, EvidenceOrigin
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
 
@@ -131,6 +132,34 @@ class DiscoveryFeedback(StrictModel):
     remaining_gaps: tuple[PackGap, ...] = ()
 
 
+class PackCapabilityTransparency(StrictModel):
+    r"""L1 能力透明投影：四个互相独立的面（P0-3）。
+
+    目的是把“模型能表达”与“适配器能读”“策略允许”“本 Case 已观察到”四个
+    维度分开，避免看到空缺就当成“网络上不存在”。
+
+    - `model_expressible_relation_types`：知识语义模型**能表达**的关系类型
+      （固定于 `RELATION_SPECS`）。模型能表达 ≠ 适配器能采集：例如 VRRP 关系
+      模型可表达，但当前注册表没有 VRRP 采集操作。
+    - `adapter_can_read_operations`：注册表中**适配器真正可读**的操作集合。
+    - `policy_allowed_operations`：策略允许 **且** 适配器可读的操作
+      （`allowed_operations ∩ 适配器可读 − denied`）；这是模型被允许请求的集合。
+    - `observed_relation_types`：本 Case 网络视图里**实际观察到**的关系类型。
+    - `observed_evidence_operations`：本 Case 已有证据**实际由**哪些操作产出。
+
+    某类型/操作不在 `observed_*` 里，只表示“本 Case 尚未观察到”，不等于
+    “网络中不存在”。模型的任何请求都需要落到 `policy_allowed_operations`；
+    请求未注册操作由读取授权层以 `UnsupportedCapability` 拒绝，请求被拒操作
+    以 `PermissionDenied` 拒绝，两者都不是“查询结果为空”。
+    """
+
+    model_expressible_relation_types: tuple[str, ...] = ()
+    adapter_can_read_operations: tuple[str, ...] = ()
+    policy_allowed_operations: tuple[str, ...] = ()
+    observed_relation_types: tuple[str, ...] = ()
+    observed_evidence_operations: tuple[str, ...] = ()
+
+
 class ContextPack(StrictModel):
     """面向当前调查问题的快照，各部分沿用原有权威修订号。"""
 
@@ -141,9 +170,16 @@ class ContextPack(StrictModel):
     target_epochs: ContextEpochs
     network_context: PackNetworkContext
     context_needs: PackContextNeeds
+    network_intents: tuple[NetworkIntent, ...] = ()
+    r"""$\widehat I_t$：网络意图的分层记录（$\eta$ 的投影，永不写回 $K^{\mathrm{core}}$）。
+
+    `EXPLICIT` 仅来自可信来源；用户报告与 Agent 推断恒为 `INFERRED` / `UNKNOWN`。
+    """
     evidence_summary: tuple[EvidenceSummary, ...]
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]
+    capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
+    """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
     budget_stage: Literal["DISCOVERY", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int]
     discovery_feedback: DiscoveryFeedback | None = None

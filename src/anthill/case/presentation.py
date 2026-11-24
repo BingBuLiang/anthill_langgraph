@@ -20,12 +20,15 @@ from collections.abc import Mapping, Sequence
 
 from anthill.case.coordination import ContextRevisions, open_context_gaps
 from anthill.case.discovery import DiscoveryPass
+from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeedStatus
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
+from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import NetworkContextView
 from anthill.network.derivation import DerivationGap
 
@@ -50,6 +53,7 @@ def render_task_initialization(
     network_context: NetworkContextView | None = None,
     network_gaps: Sequence[DerivationGap] = (),
     discovery: DiscoveryPass | None = None,
+    capabilities: CapabilityRegistry | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
@@ -69,6 +73,8 @@ def render_task_initialization(
         network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
             避免“视图里没有”被读成“网络里没有”。
         discovery: 一轮受控发现的结果；给出时展示每次读取的观测引用与被跳过的原因。
+        capabilities: 能力注册表；给出时展示能力透明投影（模型可表达 / 适配器
+            可读 / 策略允许 / 案例已观察到），缺省时不展示该投影。
 
     Returns:
         多行纯文本摘要；不包含任何被解释成事实的报告内容。
@@ -104,6 +110,9 @@ def render_task_initialization(
         )
     else:
         lines.append("reported context: (none)")
+
+    lines.extend(_intent_lines(task))
+    lines.extend(_capability_transparency_lines(task, capabilities, network_context))
 
     lines.extend(
         [
@@ -319,6 +328,79 @@ def _context_need_lines(
         lines.append(f"    purpose: {need.purpose}")
         if need.related_object_hints:
             lines.append("    objects: " + ", ".join(need.related_object_hints))
+    return lines
+
+
+def _intent_lines(task: TaskContract) -> list[str]:
+    r"""渲染网络意图 $\widehat I_t$（$\eta$ 的分层投影）。
+
+    每条意图都标明层级与来源：用户报告恒为 `INFERRED`，绝不会显示成
+    `EXPLICIT`；来源与依据引用保留，读者能一路追回 $\eta$ 的原始陈述。
+    """
+    intents = derive_network_intents(task)
+    if not intents:
+        return ["network-intents (projected from reported context): (none)"]
+    lines = ["network-intents (reported or inferred, not authoritative design intent):"]
+    for item in intents:
+        scope = ", ".join(
+            f"{ref.object_type.value}({', '.join(ref.identity.values())})"
+            for ref in item.scope_refs
+        )
+        basis = ", ".join(item.basis_refs)
+        lines.append(
+            f"  - {item.intent_id} [{item.level.value}] [{item.origin.value}] "
+            f"{item.category.value}: {item.statement}"
+        )
+        if scope:
+            lines.append(f"    scope: {scope}")
+        if basis:
+            lines.append(f"    basis: {basis}")
+        if item.version is not None:
+            lines.append(f"    version: {item.version}")
+    return lines
+
+
+def _capability_transparency_lines(
+    task: TaskContract,
+    capabilities: CapabilityRegistry | None,
+    network_context: NetworkContextView | None,
+) -> list[str]:
+    r"""渲染能力透明投影：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。
+
+    四个维度刻意分开：模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP；适配器可读 ≠
+    策略允许；策略允许 ≠ 本 Case 已观察到。缺省给出部分数据时只展示可确证的维度，
+    并在结尾明示“未观察到 ≠ 不存在”。未注册或被拒绝的操作在读取授权层以
+    `UnsupportedCapability` / `PermissionDenied` 显式拒绝，不会变成这里的“空”。
+    """
+    registered = set() if capabilities is None else set(capabilities.operations)
+    allowed = (task.allowed_operations & registered) - task.denied_operations
+    if not registered and not network_context:
+        return ["capability transparency: (capabilities not provided)"]
+    lines = ["capability transparency:"]
+    lines.append(
+        "  model-expressible relation-types: "
+        + _join(rel.value for rel in sorted(RELATION_SPECS, key=lambda rel: rel.value))
+    )
+    lines.append(
+        "  adapter-can-read operations: "
+        + ("(none)" if not registered else _join(sorted(registered)))
+    )
+    if registered:
+        lines.append(
+            "  policy-allowed operations: "
+            + ("(none)" if not allowed else _join(sorted(allowed)))
+        )
+    if network_context is not None:
+        observed = sorted(
+            {record.relation_type.value for record in network_context.relations}
+        )
+        lines.append(
+            "  observed relation-types: " + ("(none yet)" if not observed else _join(observed))
+        )
+    lines.append(
+        "  note: model-expressible ≠ adapter-readable ≠ policy-allowed ≠ case-observed; "
+        "empty observed lists mean not yet observed, not absent from the network"
+    )
     return lines
 
 

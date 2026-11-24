@@ -261,7 +261,7 @@ def test_reported_topology_becomes_a_local_network_context(
         "REPORTED_CONNECTIVITY [USER_REPORTED] DEVICE(device=CLIENT) — DEVICE(device=CE)"
         in answer
     )
-    assert "PHYSICAL_LINK" not in answer
+    _assert_only_model_expressible("PHYSICAL_LINK", answer)
     assert "refs: reported-context:0 | epoch: none" in answer
     assert "gaps: (none)" in answer
     # 这只是初始化：没有设备读取，也没有任何结论。
@@ -667,6 +667,24 @@ def _need_of_kind(needs, kind: str):
     return matched[0]
 
 
+def _assert_only_model_expressible(term: str, answer: str) -> None:
+    r"""P0-3：某关系类型只能出现在“模型可表达”面，绝不能出现在“已观察到”面。
+
+    能力透明投影把“模型能表达”与“本案例已观察到”分成两行：模型能表达
+    `PHYSICAL_LINK` ≠ 本案例观察到了物理链路。该断言锁定这一点。
+    """
+    lines = answer.splitlines()
+    model = [
+        line for line in lines
+        if line.lstrip().startswith("model-expressible relation-types:")
+    ]
+    observed = [
+        line for line in lines if line.lstrip().startswith("observed relation-types:")
+    ]
+    assert model and any(term in line for line in model), f"{term} should be expressible"
+    assert all(term not in line for line in observed), f"{term} must not be listed as observed"
+
+
 def _peer_summary(total_peers: int = 1) -> str:
     r"""READ_BGP_PEER_STATUS 的合法回显；让发现读取能 SUCCEEDED。"""
     return json.dumps(
@@ -807,7 +825,7 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert rebuilt["context_needs"]["resolved"] == pack["context_needs"]["resolved"]
 
     # 邻居存在不等于物理直连，也不等于会话已被验证。
-    assert "PHYSICAL_LINK" not in answer
+    _assert_only_model_expressible("PHYSICAL_LINK", answer)
     # 真的向设备发了一次 docker exec，而不是只在内存里规划。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs.count("exec") == 1
@@ -860,7 +878,7 @@ def test_operator_protocol_hint_enables_one_bgp_peer_discovery(
     assert unresolved["block_code"] == "UNSUPPORTED_SEMANTICS"
 
     # 发现邻居不等于验证邻居状态，也不等于给出根因。
-    assert "PHYSICAL_LINK" not in answer
+    _assert_only_model_expressible("PHYSICAL_LINK", answer)
     assert "CONFIRMED" not in answer and "REFUTED" not in answer
 
 
@@ -1744,3 +1762,124 @@ async def test_goal_reference_repair_and_result_reuse(
         )
         == 1
     )
+
+
+async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revision(
+    tmp_path: Path,
+    fake_docker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r"""P0-1 端到端：真实 L4 循环里，$E$ 设备不能成为根因归因目标。
+
+    模型先越过范围把被排除的 ISP 提为 fault_target；Host 准入返回结构化
+    `EXCLUDED_FAULT_TARGET`（含被拒对象与约束）并记入 `DiagnosisTrace`，
+    诊断不终止；模型下一轮修复后继续，最终 `ABSTAIN`。被拒假设从不进入
+    权威假设集，也不触发任何验证义务。
+    """
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    store = SQLiteDomainStore(tmp_path / "diagnosis.sqlite")
+    case_id = "case:fault-target"
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T]
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
+            if role == "diagnosis.verifier":
+                raise AssertionError("rejected hypothesis must never reach verification")
+
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            assert context.task_constraints.excluded_fault_targets == ("ISP",)
+            if revision == 0:
+                # 越过范围：把被排除的 ISP 作为根因归因目标提议。
+                return schema.model_validate(
+                    {
+                        "hypotheses": [
+                            {
+                                "ref": "H1",
+                                "mechanism": "ISP withdraws the route",
+                                "rationale": "over-reach to test the E gate",
+                                "fault_targets": ["ISP"],
+                            }
+                        ],
+                        "critical_unknowns": [],
+                        "abstain": "suspect ISP attribution",
+                    }
+                )
+            # 拒绝不应终止诊断：模型在下一轮看到结构化反馈并修复。
+            feedback = payload["admission_feedback"]
+            assert isinstance(feedback, dict)
+            assert feedback["code"] == "EXCLUDED_FAULT_TARGET"
+            assert feedback["rejected_fault_targets"] == ["ISP"]
+            assert feedback["constraints"] == ["ISP"]
+            return schema.model_validate(
+                {
+                    "hypotheses": [
+                        {
+                            "ref": "H1",
+                            "mechanism": "CE loses the selected route",
+                            "rationale": "repair after admission rejection",
+                            "fault_targets": ["CE"],
+                        }
+                    ],
+                    "critical_unknowns": [],
+                    "abstain": "CE attribution kept, ISP dropped",
+                }
+            )
+
+    outcome = await VerificationCaseApplication(
+        environment=environment,
+        domain_store=store,
+        model_factory=lambda _: Model(),
+    ).start(
+        StartDiagnosisCommand(
+            case_id=case_id,
+            scenario_id="scenario:fault-target",
+            question=f"Destination {PREFIX} is unreachable from CE. Exclude ISP from fault lookup.",
+            requested_read_devices={"CE", "ISP"},
+        )
+    )
+
+    assert outcome.status is CaseStatus.ABSTAINED
+    assert outcome.rendered_answer == "ABSTAINED: CE attribution kept, ISP dropped"
+
+    rejected = [
+        event["payload"]
+        for event in outcome.diagnosis_trace
+        if event["kind"] == "diagnosis_turn_rejected"
+    ]
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "EXCLUDED_FAULT_TARGET"
+    assert rejected[0]["rejected_hypothesis_refs"] == ["H1"]
+    assert rejected[0]["rejected_fault_targets"] == ["ISP"]
+    assert rejected[0]["constraints"] == ["ISP"]
+    assert rejected[0]["admission_issue"]["code"] == "EXCLUDED_FAULT_TARGET"
+
+    accepted = [
+        event["payload"]
+        for event in outcome.diagnosis_trace
+        if event["kind"] == "diagnosis_turn"
+    ]
+    assert len(accepted) == 1
+    assert accepted[0]["hypotheses"][0]["ref"] == "H1"
+    assert accepted[0]["hypotheses"][0]["fault_targets"] == ["CE"]
+    # 被拒假设的行为（ISP 归因）从未进入权威假设集。
+    assert all("ISP" not in h["fault_targets"] for h in accepted[0]["hypotheses"])
+
+    # 被拒的假设不产生任何验证义务：既没有委派，也没有报告。
+    assert not [
+        event for event in outcome.diagnosis_trace if event["kind"] == "verification_assignment"
+    ]
+    assert not [
+        event for event in outcome.diagnosis_trace if event["kind"] == "verification_report"
+    ]
+
+    recovered = recover_diagnosis_trace(store, case_id)
+    assert recovered["checkpoint_status"] == "COMPLETE"
+    assert recovered["hypothesis_state"] == accepted[0]

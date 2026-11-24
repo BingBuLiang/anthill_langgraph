@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, JsonValue, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
@@ -25,6 +25,55 @@ class Hypothesis(StrictModel):
     )
     rationale: ProposalText = Field(max_length=800)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    fault_targets: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=4,
+        description=(
+            "Structured attribution targets: the devices this hypothesis names as the "
+            "candidate root cause. Distinct from finding_refs (evidence sources) and from "
+            "the mechanism prose. Only devices in this field are subject to the "
+            "excluded-fault-target admission check; an excluded device may still appear as "
+            "an evidence source, propagation node, or dependency in finding_refs or prose."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def unique_fault_targets(self) -> Self:
+        if len(set(self.fault_targets)) != len(self.fault_targets):
+            raise ValueError("fault_targets must be unique")
+        return self
+
+
+class HypothesisAdmissionIssue(StrictModel):
+    r"""L4 假设准入的结构化拒绝反馈，供模型下一轮修复、并完整落进 `DiagnosisTrace`。
+
+    约束轴刻意区分三个**互相独立**的维度（对应 $\pi$ 的三类约束），避免
+    “不能归因”被读成“不能读取/不能引用”：
+
+    - `EXCLUDED_FAULT_TARGET`：被归因目标命中 `excluded_fault_targets`（$E$）。
+      该设备**仍可读、可作证据来源/依赖/传播节点**，只是不能作为根因归因目标。
+    - `DENIED_READ_TARGET`：命中 `denied_read_devices`（$D_{\mathrm{read}}$）。
+      $t\in D_{\mathrm{read}}$ 由读取授权层直接拒绝查询；它**不等于**归因排除，
+      本闸门不因只读限制而拒绝归因（读 ≠ 归因）。
+    - `DENIED_OPERATION`：命中 `denied_operations`（$O_{\mathrm{deny}}$）。
+      被拒绝的能力不会进入模型可见的 `verification_operations`；任何绕过尝试在
+      `authorize` 处以 `UNSUPPORTED` 拒绝。
+
+    Attributes:
+        code: 命中的约束类别。
+        rejected_hypothesis_refs: 需要修复的假设 `ref`。
+        rejected_fault_targets: 被排除的归因目标（规范化后的设备标识）。
+        constraints: 命中的约束本身（例如 `excluded_fault_targets` 的当前取值）。
+        reason: 可读的修复指引。
+        retryable: 是否允许模型修订后重提；本闸门恒为 `True`（单次拒绝不终止诊断）。
+    """
+
+    code: Literal["EXCLUDED_FAULT_TARGET", "DENIED_READ_TARGET", "DENIED_OPERATION"]
+    rejected_hypothesis_refs: tuple[str, ...] = ()
+    rejected_fault_targets: tuple[str, ...] = ()
+    constraints: tuple[str, ...] = ()
+    reason: str = Field(max_length=1200)
+    retryable: bool = True
 
 
 class CriticalUnknown(StrictModel):
@@ -64,7 +113,7 @@ class DiagnosisTurn(StrictModel):
 
 VerifyHypothesis = Callable[[VerificationCall], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
-ReviewTurn = Callable[[DiagnosisTurn, int, str | None], str | None]
+ReviewTurn = Callable[[DiagnosisTurn, int, str | None], JsonValue | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +141,7 @@ class GeneralDiagnosisAgent:
     ) -> DiagnosisStop:
         previous: DiagnosisTurn | None = None
         feedback: VerificationReport | str | None = None
-        admission_feedback: str | None = None
+        admission_feedback: JsonValue | None = None
         for revision in range(self._max_turns):
             pack = context_pack()
             visible_findings = {item.finding.finding_id for item in pack.finding_summary}

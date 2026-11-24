@@ -30,12 +30,13 @@ r"""`excluded_fault_targets` 的生效点。
 | --- | --- | --- |
 | `fault_search_targets()` | `case/scoping.py` | ✅ 已接入 |
 | `ensure_fault_target_allowed()` | 被下面两个函数复用 | ✅ 已实现 |
-| `ensure_hypothesis_fault_targets()` | **无**（仅测试） | ⏳ 等 L4 |
+| `ensure_hypothesis_fault_targets()` | `case/orchestration/diagnosis.py`（L4 准入） | ✅ 已接入 |
 | `ensure_decision_fault_target()` | **无**（仅测试） | ⏳ 等 L5 |
 
-第 2、3 个函数已就绪但**还没有调用者**：L4 的假设提议与 L5 的结案闸门尚未
-存在（本计划明确不实现 L4/L5）。等 `General Diagnosis` 与 L5 Gate 落地后必须
-调用它们，否则 `excluded_fault_targets` 只约束了范围，没有约束最终结论。
+第 2 个函数已在 L4 假设准入闸门接线（见 §5.3 目标）：`_review_turn` 对每个
+`Hypothesis.fault_targets` 调用 `ensure_hypothesis_fault_targets`，拒绝时返回结构化
+`EXCLUDED_FAULT_TARGET` 反馈（含被拒对象与约束）、记入 `DiagnosisTrace`，并允许模型
+修订后重提——单次拒绝不终止诊断。第 3 个函数仍留给 L5 结案闸门（本计划明确不实现 L5）。
 
 **不要把它们塞进 L3 原子验证**：L3 的 Claim/Finding 是“关于设备状态的原子
 验证结果”，不是“故障归因”。在 L3 里调用归因校验会把“读到了被排除设备的
@@ -84,6 +85,19 @@ def ensure_fault_target_allowed(
         )
 
 
+def excluded_fault_targets_named(
+    task: TaskContract, fault_targets: Iterable[str]
+) -> frozenset[str]:
+    r"""返回 `fault_targets` 中被 $E$ 排除的最小集合；不抛异常。
+
+    供 L4 假设准入生成**结构化**拒绝反馈使用（README 明确区分“不能归因”与
+    “不能读取”）：调用方同时拿到被排除的对象与约束本身，而不是解析异常文本。
+    判断依据与 `ensure_fault_target_allowed` / `ensure_hypothesis_fault_targets`
+    完全一致，三者共享同一个 `task.allows_fault_target` 判定。
+    """
+    return frozenset(device for device in fault_targets if not task.allows_fault_target(device))
+
+
 def ensure_hypothesis_fault_targets(
     task: TaskContract,
     fault_targets: Iterable[str],
@@ -95,8 +109,10 @@ def ensure_hypothesis_fault_targets(
     一个假设可以引用被排除设备上的事实作为背景，但不能把该设备作为
     `fault_target`。因此这里只接收**归因目标**，不接收 Evidence 引用。
 
-    **状态（T01 标注）**：无生产调用者，仅被单元测试覆盖；等 L4 假设提议
-    落地后接入。不要在 L3 验证路径里调用（见模块文档）。
+    **接线（P0-1）**：由 `case/orchestration/diagnosis.py::_review_turn` 在每个
+    `Hypothesis.fault_targets` 上调用；拒绝时把本函数抛出的 `PermissionDenied`
+    转成结构化 `EXCLUDED_FAULT_TARGET` 反馈并记入 `DiagnosisTrace`。
+    不要在 L3 验证路径里调用（见模块文档）。
 
     Raises:
         PermissionDenied: 任一归因目标被排除。

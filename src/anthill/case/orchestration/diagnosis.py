@@ -1,6 +1,7 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from ipaddress import ip_address
 from json import dumps
 from typing import TYPE_CHECKING
@@ -12,9 +13,13 @@ from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.orchestration.verification_admission import stable_claim_id
+from anthill.case.policies.fault_targets import (
+    ensure_hypothesis_fault_targets,
+    excluded_fault_targets_named,
+)
 from anthill.case.scoping import revise_scope
 from anthill.case.sqlite_store import DomainTransaction
-from anthill.contracts.case import CaseRecord
+from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
@@ -35,7 +40,11 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
 from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, GeneralDiagnosisAgent
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    DiagnosisTurn,
+    GeneralDiagnosisAgent,
+    HypothesisAdmissionIssue,
+)
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.diagnosis.hypothesis_verification.tool import (
@@ -64,18 +73,83 @@ CAPABILITY_GAP_CODES = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class _AdmissionVerdict:
+    r"""L4 假设准入的拒绝裁决：`feedback` 是模型下一轮可见的反馈。
+
+    - 普通准入错误：`feedback` 保持原有字符串格式（兼容历史契约）；
+    - 归因约束（`EXCLUDED_FAULT_TARGET`）：`feedback` 是结构化的
+      `HypothesisAdmissionIssue`，并额外携带被拒对象与约束，供
+      `DiagnosisTrace` 完整落盘。
+    """
+
+    reason: str
+    feedback: JsonValue
+    rejected_hypothesis_refs: tuple[str, ...] = ()
+    rejected_fault_targets: tuple[str, ...] = ()
+    constraints: tuple[str, ...] = ()
+
+
 def _review_turn(
     turn: DiagnosisTurn,
     *,
     context: ContextPack,
+    task: TaskContract,
     known_hypotheses: set[str],
     revision: int,
     required_stop: str | None,
-) -> str | None:
+) -> _AdmissionVerdict | None:
     if turn.verify_hypothesis and turn.verify_hypothesis.goal.diagnosis_revision != revision:
-        return "DIAGNOSIS_REVISION_MISMATCH"
+        return _AdmissionVerdict(
+            reason="DIAGNOSIS_REVISION_MISMATCH", feedback="DIAGNOSIS_REVISION_MISMATCH"
+        )
     if required_stop is not None and turn.abstain is None:
-        return f"{required_stop}: the final turn must abstain"
+        reason = f"{required_stop}: the final turn must abstain"
+        return _AdmissionVerdict(reason=reason, feedback=reason)
+
+    # L4 归因硬闸门（P0-1）：$E$ 设备不能成为根因归因目标，但仍可作证据来源。
+    # 这里刻意只校验 `fault_targets`，不校验 `finding_refs`：被排除设备上的证据、
+    # 依赖与传播节点依旧合法（读 ≠ 归因）。`ensure_hypothesis_fault_targets` 是
+    # 唯一判定入口，本函数把其 PermissionDenied 转成结构化、可解释、可修复的反馈。
+    excluded_by_ref: dict[str, tuple[str, ...]] = {}
+    for hypothesis in turn.hypotheses:
+        try:
+            ensure_hypothesis_fault_targets(
+                task, hypothesis.fault_targets, hypothesis_id=hypothesis.ref
+            )
+        except PermissionDenied:
+            excluded_by_ref[hypothesis.ref] = tuple(
+                sorted(excluded_fault_targets_named(task, hypothesis.fault_targets))
+            )
+    if excluded_by_ref:
+        refs = tuple(sorted(excluded_by_ref))
+        targets = {
+            target
+            for values in excluded_by_ref.values()
+            for target in values
+        }
+        targets = tuple(sorted(targets))
+        constraints = tuple(sorted(task.excluded_fault_targets))
+        issue = HypothesisAdmissionIssue(
+            code="EXCLUDED_FAULT_TARGET",
+            rejected_hypothesis_refs=refs,
+            rejected_fault_targets=targets,
+            constraints=constraints,
+            reason=(
+                "EXCLUDED_FAULT_TARGET: an excluded device may be used as an evidence "
+                "source, propagation node, or dependency, but may not be named as the "
+                "candidate root cause fault target. Re-propose these hypotheses with "
+                "fault_targets restricted to non-excluded devices, or without naming the "
+                f"excluded device(s): {', '.join(targets)}."
+            ),
+        )
+        return _AdmissionVerdict(
+            reason="EXCLUDED_FAULT_TARGET",
+            feedback=issue.model_dump(mode="json"),
+            rejected_hypothesis_refs=refs,
+            rejected_fault_targets=targets,
+            constraints=constraints,
+        )
 
     available = {
         item.finding.finding_id: item.finding.assertion_truth
@@ -86,13 +160,16 @@ def _review_turn(
     for hypothesis in turn.hypotheses:
         refs = set(hypothesis.finding_refs)
         if not refs <= available.keys():
-            return "INVALID_FINDING_REFS: use current Finding IDs from ContextPack"
+            reason = "INVALID_FINDING_REFS: use current Finding IDs from ContextPack"
+            return _AdmissionVerdict(reason=reason, feedback=reason)
         if hypothesis.assessment == "PROPOSED":
             continue
         if hypothesis.ref not in known_hypotheses:
-            return f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
+            reason = f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
+            return _AdmissionVerdict(reason=reason, feedback=reason)
         if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
-            return "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
+            reason = "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
+            return _AdmissionVerdict(reason=reason, feedback=reason)
     return None
 
 
@@ -269,12 +346,15 @@ async def run_diagnosis(
             }
         )
 
-    def review_turn(turn: DiagnosisTurn, revision: int, required_stop: str | None) -> str | None:
+    def review_turn(
+        turn: DiagnosisTurn, revision: int, required_stop: str | None
+    ) -> JsonValue | None:
         nonlocal approved_turn
         context = pack()
-        reason = _review_turn(
+        verdict = _review_turn(
             turn,
             context=context,
+            task=case.task,
             known_hypotheses=known_hypotheses,
             revision=revision,
             required_stop=required_stop,
@@ -283,9 +363,16 @@ async def run_diagnosis(
         payload.update(
             diagnosis_revision=revision, scope_revision=context.investigation_scope.revision
         )
-        if reason is not None:
-            trace.append("diagnosis_turn_rejected", {**payload, "reason": reason})
-            return reason
+        if verdict is not None:
+            if verdict.rejected_fault_targets or verdict.constraints:
+                payload["rejected_hypothesis_refs"] = list(verdict.rejected_hypothesis_refs)
+                payload["rejected_fault_targets"] = list(verdict.rejected_fault_targets)
+                payload["constraints"] = list(verdict.constraints)
+            if isinstance(verdict.feedback, dict):
+                payload["admission_issue"] = verdict.feedback
+            payload["reason"] = verdict.reason
+            trace.append("diagnosis_turn_rejected", payload)
+            return verdict.feedback
         trace.append("diagnosis_turn", payload)
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
         approved_turn = turn

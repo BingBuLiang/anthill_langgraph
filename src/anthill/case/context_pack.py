@@ -17,6 +17,7 @@ from anthill.case.discovery import (
     DiscoverySkip,
 )
 from anthill.case.discovery_progress import DiscoveryProgress
+from anthill.case.intent import derive_network_intents
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -30,6 +31,7 @@ from anthill.contracts.context_pack import (
     EpochMatch,
     EvidenceSummary,
     FindingSummary,
+    PackCapabilityTransparency,
     PackContextNeeds,
     PackGap,
     PackNetworkContext,
@@ -41,6 +43,7 @@ from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.context import NetworkContextView
@@ -215,6 +218,28 @@ def build_context_pack(
     allowed_operations = (
         task.allowed_operations & capabilities.operations
     ) - task.denied_operations
+    # P0-3 能力透明：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到 四面对齐。
+    # 模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP（注册表无该操作）；被拒绝或未注册
+    # 的操作在读取授权层以 PermissionDenied / UnsupportedCapability 显式拒绝，
+    # 不会回落成本例观测里的“空”。
+    capability_transparency = PackCapabilityTransparency(
+        model_expressible_relation_types=tuple(
+            relation_type.value for relation_type in sorted(RELATION_SPECS, key=lambda t: t.value)
+        ),
+        adapter_can_read_operations=tuple(sorted(capabilities.operations)),
+        policy_allowed_operations=tuple(sorted(allowed_operations)),
+        observed_relation_types=tuple(
+            sorted(
+                {
+                    record.relation_type.value
+                    for record in network_view.relations
+                }
+            )
+        ),
+        observed_evidence_operations=tuple(
+            sorted({record.capability for record in active.values() if record.capability})
+        ),
+    )
     feedback = (
         None
         if discovery is None
@@ -255,6 +280,7 @@ def build_context_pack(
             omitted=len(relation_summaries) - len(relations),
         ),
         context_needs=context_needs,
+        network_intents=derive_network_intents(task),
         evidence_summary=visible_evidence,
         omitted_evidence=len(evidence) - len(visible_evidence),
         finding_summary=tuple(visible_findings),
@@ -267,6 +293,7 @@ def build_context_pack(
             )
             for capability in (capabilities.get(name) for name in sorted(allowed_operations))
         ),
+        capability_transparency=capability_transparency,
         budget_stage=budget_stage,
         remaining_budget={
             resource: budget.available(resource) for resource in sorted(budget.limits)

@@ -101,6 +101,8 @@ A hypothesis does not need to be proven before it can be proposed.
 
 Keep unsupported ideas as exploratory leads, and present specific, testable explanations as verification candidates.
 
+Declare `fault_targets` explicitly on each hypothesis: the canonical device IDs the hypothesis names as the candidate root cause. `fault_targets` is attribution, not evidence: an excluded device (see task_constraints.excluded_fault_targets) may appear in `finding_refs`, in the mechanism prose, or as a propagation node or dependency, but it must NOT be named as a fault target. Naming an excluded device as a fault target is rejected by the Host with structured `EXCLUDED_FAULT_TARGET` admission feedback; revise that hypothesis (restrict `fault_targets` to non-excluded devices, or drop the excluded target) and re-propose. A single admission rejection does not end the diagnosis.
+
 Do not convert the absence of a route into a specific policy cause without additional evidence.
 
 Keep independent faults when a single hypothesis cannot explain all relevant symptoms.
@@ -137,6 +139,7 @@ Return one DiagnosisTurn JSON object using exactly one action from its schema.
 - For verify_hypothesis, select one narrow observable, an exact authorized target, and an operation from runtime verification_operations. Copy the case, scope, evaluation context and diagnosis revision from runtime. Use a new goal ID. Reference the turn's hypothesis and critical unknown refs in their typed fields. Use only current ContextPack IDs for finding_refs and evidence_refs. Structured reference feedback identifies which field to repair before retrying.
 - Set observation_operation on every delegated critical unknown to the operation that directly measures it. Phrase the goal and those unknowns as the observable itself. READ_BGP_ROUTE measures Loc-RIB presence. READ_BGP_PEER measures peer session state. A policy question requires its own capability. If that capability is missing, retain the policy question as a separate unassigned critical unknown. An answered peer or route check cannot resolve it.
 - Use complete registered selectors. READ_BGP_ROUTE uses device, vrf, afi_safi, table=loc_rib, and a task-relevant prefix. READ_BGP_PEER uses device, vrf, afi_safi, and a known device-local peer IP. Use canonical device IDs from the approved scope. Loc-RIB presence does not establish advertisement, and peer state does not establish receipt of a prefix.
+- Trust ContextPack.capability_transparency: policy_allowed_operations is the only operation set you may request. An unregistered operation is denied UNSUPPORTED and a denied operation is denied PERMISSION_DENIED — neither is an empty query result. Treat model-expressible relation types and adapter can-read operations as distinct from what this case actually observed; the absence of a VRRP or policy observation never means VRRP or policy does not exist.
 - Use revise_scope only with a task-authorized target, trustworthy leads and the active scope revision.
 - If final_turn is true or no meaningful authorized action remains, set abstain to the most specific defensible localization and exact remaining uncertainty. The current Host exposes no conclusion approval policy.
 

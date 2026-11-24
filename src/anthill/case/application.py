@@ -723,6 +723,7 @@ class VerificationCaseApplication:
                 network_context=network_context,
                 network_gaps=network_gaps,
                 discovery=discovery,
+                capabilities=capabilities,
             ),
             context_pack=build_context_pack(
                 case=case,
