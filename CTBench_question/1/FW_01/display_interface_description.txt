@@ -1,0 +1,41 @@
+2026-04-25 05:58:09.000 
+PHY: Physical
+*down: administratively down
+(l): loopback
+(s): spoofing
+(b): BFD down
+(d): Dampening Suppressed
+Interface                     PHY     Protocol Description            
+Eth-Trunk1                    up      up       Huawei, USG6000V2 Series, Eth-Tru
+                                               nk1 Interface
+Eth-Trunk2                    up      up       to_Core_SW_01_Eth-Trunk2
+Eth-Trunk3                    up      up       to_Core_SW_02_Eth-Trunk3
+Eth-Trunk4                    up      up       Huawei, USG6000V2 Series, Eth-Tru
+                                               nk4 Interface
+Eth-Trunk5                    up      up       Huawei, USG6000V2 Series, Eth-Tru
+                                               nk5 Interface
+GE0/0/0(10G)                  down    down     Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet0/0/0 Interface
+GE1/0/0                       down    down     Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/0 Interface
+GE1/0/1(10G)                  up      up       to_Core_SW_01_GE1/0/8
+GE1/0/2(10G)                  up      up       to_Core_SW_02_GE1/0/8
+GE1/0/3(10G)                  up      up       to_BJHQ_CSR1000V_GW_01_Gi2
+GE1/0/4(10G)                  up      up       Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/4 Interface
+GE1/0/5(10G)                  up      up       Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/5 Interface
+GE1/0/6(10G)                  up      up       Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/6 Interface
+GE1/0/7                       down    down     Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/7 Interface
+GE1/0/8                       down    down     Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/8 Interface
+GE1/0/9                       down    down     Huawei, USG6000V2 Series, Gigabit
+                                               Ethernet1/0/9 Interface
+Loop0                         up      up(s)    Huawei, USG6000V2 Series, LoopBac
+                                               k0 Interface
+NULL0                         up      up(s)    Huawei, USG6000V2 Series, NULL0 I
+                                               nterface
+Virtual-if0                   up      up(s)    Huawei, USG6000V2 Series, Virtual
+                                               -if0 Interface

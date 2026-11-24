@@ -1,0 +1,5 @@
+2026-04-25 05:58:09.310 
+The total number of vlans is : 1
+VLAN ID Status   Unknown-Unicast Description
+------------------------------------------
+1       enable   forward         VLAN 0001                                                                       

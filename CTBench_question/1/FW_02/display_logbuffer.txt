@@ -1,0 +1,355 @@
+2026-04-25 05:58:34.340 
+Logging buffer configuration and contents : enabled
+Allowed max buffer size : 2048
+Actual buffer size : 1024
+Channel number : 4 , Channel name : logbuffer
+Dropped messages : 0
+Overwritten messages : 0
+Current messages : 346
+
+Apr 25 2026 05:56:20 FW_02 %%01CFM/4/BACKUPCONFIG_SUC(s)[0]:Succeeded in backing up file hda1:/$_backup/running_config/20260425055620.FW_02.zip.
+Apr 25 2026 05:38:12 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[1]:Failed to obtain the information from the data feedback server. (SyslogId=52)
+Apr 25 2026 04:38:12 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[2]:Failed to obtain the information from the data feedback server. (SyslogId=51)
+Apr 25 2026 03:57:20 FW_02 %%01HRPI/4/CORE_STATE(l)[3]:The HRP core state changed due to "Interface change to UP".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 25 2026 03:56:30 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[4]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 25 2026 03:56:30 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[5]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 25 2026 03:56:30 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[6]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 25 2026 03:56:30 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[7]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 25 2026 03:56:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[8]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 25 2026 03:56:20 FW_02 %%01IFNET/4/LINK_STATE(l)[9]:The line protocol IP on the interface Eth-Trunk4 has entered the UP state.
+Apr 25 2026 03:56:20 FW_02 %%01IFNET/4/IF_STATE(l)[10]:Interface Eth-Trunk4 has turned into UP state.
+Apr 25 2026 03:56:20 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[11]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44998, local_new_priority=45000)
+Apr 25 2026 03:56:20 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[12]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44996, local_new_priority=44998)
+Apr 25 2026 03:56:20 FW_02 %%01PHY/4/STATUSUP(l)[13]:GigabitEthernet1/0/4 changed status to up.
+Apr 25 2026 03:56:10 FW_02 %%01HRPI/4/CORE_STATE(l)[14]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=abnormal(standby), local_priority=44996, peer_priority=44998)
+Apr 25 2026 03:44:45 FW_02 %%01HRPI/4/CORE_STATE(l)[15]:The HRP core state changed due to "The object monitored or detected is down".(old_state=abnormal(active), new_state=normal, local_priority=44996, peer_priority=44996)
+Apr 25 2026 03:43:45 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[16]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.5, NeighborAreaId=3, NeighborInterface=Eth-Trunk4, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Physical Interface State Change, NeighborChangeTime=2026-04-25 03:43:45+00:00)
+Apr 25 2026 03:43:45 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[17]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 25 2026 03:43:45 FW_02 %%01IFNET/4/LINK_STATE(l)[18]:The line protocol IP on the interface Eth-Trunk4 has entered the DOWN state.
+Apr 25 2026 03:43:45 FW_02 %%01IFNET/4/IF_STATE(l)[19]:Interface Eth-Trunk4 has turned into DOWN state.
+Apr 25 2026 03:43:45 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[20]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=44998, local_new_priority=44996)
+Apr 25 2026 03:43:45 FW_02 %%01LACP/3/LAG_DOWN_REASON_EVENT(l)[21]:The member of the LACP mode Eth-Trunk interface went down. (TrunkName=Eth-Trunk4, PortName=GigabitEthernet1/0/4, Reason=PortDown)
+Apr 25 2026 03:43:45 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[22]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44998)
+Apr 25 2026 03:43:45 FW_02 %%01PHY/4/STATUSDOWN(l)[23]:GigabitEthernet1/0/4 changed status to down.
+Apr 25 2026 03:41:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[24]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 25 2026 03:41:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[25]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 25 2026 03:41:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[26]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 25 2026 03:41:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[27]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 25 2026 03:41:02 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[28]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 25 2026 03:41:01 FW_02 %%01IFNET/4/LINK_STATE(l)[29]:The line protocol IP on the interface Eth-Trunk4 has entered the UP state.
+Apr 25 2026 03:41:01 FW_02 %%01IFNET/4/IF_STATE(l)[30]:Interface Eth-Trunk4 has turned into UP state.
+Apr 25 2026 03:41:01 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[31]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44998, local_new_priority=45000)
+Apr 25 2026 03:40:58 FW_02 %%01HRPI/4/CORE_STATE(l)[32]:The HRP core state changed due to "Interface change to UP".(old_state=normal, new_state=abnormal(active), local_priority=44998, peer_priority=44996)
+Apr 25 2026 03:40:58 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[33]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44996, local_new_priority=44998)
+Apr 25 2026 03:40:58 FW_02 %%01PHY/4/STATUSUP(l)[34]:GigabitEthernet1/0/4 changed status to up.
+Apr 25 2026 03:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[35]:Failed to obtain the information from the data feedback server. (SyslogId=50)
+Apr 25 2026 03:15:33 FW_02 %%01HRPI/4/CORE_STATE(l)[36]:The HRP core state changed due to "The object monitored or detected is down".(old_state=abnormal(active), new_state=normal, local_priority=44996, peer_priority=44996)
+Apr 25 2026 03:14:33 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[37]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.5, NeighborAreaId=3, NeighborInterface=Eth-Trunk4, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Physical Interface State Change, NeighborChangeTime=2026-04-25 03:14:33+00:00)
+Apr 25 2026 03:14:33 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[38]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 25 2026 03:14:33 FW_02 %%01IFNET/4/LINK_STATE(l)[39]:The line protocol IP on the interface Eth-Trunk4 has entered the DOWN state.
+Apr 25 2026 03:14:33 FW_02 %%01IFNET/4/IF_STATE(l)[40]:Interface Eth-Trunk4 has turned into DOWN state.
+Apr 25 2026 03:14:33 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[41]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=44998, local_new_priority=44996)
+Apr 25 2026 03:14:33 FW_02 %%01LACP/3/LAG_DOWN_REASON_EVENT(l)[42]:The member of the LACP mode Eth-Trunk interface went down. (TrunkName=Eth-Trunk4, PortName=GigabitEthernet1/0/4, Reason=PortDown)
+Apr 25 2026 03:14:33 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[43]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44998)
+Apr 25 2026 03:14:33 FW_02 %%01PHY/4/STATUSDOWN(l)[44]:GigabitEthernet1/0/4 changed status to down.
+Apr 25 2026 02:53:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[45]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 25 2026 02:53:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[46]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 25 2026 02:53:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[47]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 25 2026 02:53:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[48]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 25 2026 02:53:18 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[49]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 25 2026 02:53:17 FW_02 %%01IFNET/4/LINK_STATE(l)[50]:The line protocol IP on the interface Eth-Trunk4 has entered the UP state.
+Apr 25 2026 02:53:17 FW_02 %%01IFNET/4/IF_STATE(l)[51]:Interface Eth-Trunk4 has turned into UP state.
+Apr 25 2026 02:53:17 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[52]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44998, local_new_priority=45000)
+Apr 25 2026 02:53:17 FW_02 %%01HRPI/4/CORE_STATE(l)[53]:The HRP core state changed due to "Interface change to UP".(old_state=normal, new_state=abnormal(active), local_priority=44998, peer_priority=44996)
+Apr 25 2026 02:53:17 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[54]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44996, local_new_priority=44998)
+Apr 25 2026 02:53:17 FW_02 %%01PHY/4/STATUSUP(l)[55]:GigabitEthernet1/0/4 changed status to up.
+Apr 25 2026 02:47:44 FW_02 %%01HRPI/4/CORE_STATE(l)[56]:The HRP core state changed due to "The object monitored or detected is down".(old_state=abnormal(active), new_state=normal, local_priority=44996, peer_priority=44996)
+Apr 25 2026 02:46:44 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[57]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.5, NeighborAreaId=3, NeighborInterface=Eth-Trunk4, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Physical Interface State Change, NeighborChangeTime=2026-04-25 02:46:44+00:00)
+Apr 25 2026 02:46:44 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[58]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 25 2026 02:46:44 FW_02 %%01IFNET/4/LINK_STATE(l)[59]:The line protocol IP on the interface Eth-Trunk4 has entered the DOWN state.
+Apr 25 2026 02:46:44 FW_02 %%01IFNET/4/IF_STATE(l)[60]:Interface Eth-Trunk4 has turned into DOWN state.
+Apr 25 2026 02:46:44 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[61]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=44998, local_new_priority=44996)
+Apr 25 2026 02:46:44 FW_02 %%01LACP/3/LAG_DOWN_REASON_EVENT(l)[62]:The member of the LACP mode Eth-Trunk interface went down. (TrunkName=Eth-Trunk4, PortName=GigabitEthernet1/0/4, Reason=PortDown)
+Apr 25 2026 02:46:44 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[63]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44998)
+Apr 25 2026 02:46:44 FW_02 %%01PHY/4/STATUSDOWN(l)[64]:GigabitEthernet1/0/4 changed status to down.
+Apr 25 2026 02:45:44 FW_02 %%01HRPI/4/CORE_STATE(l)[65]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=abnormal(active), local_priority=45000, peer_priority=44998)
+Apr 25 2026 02:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[66]:Failed to obtain the information from the data feedback server. (SyslogId=49)
+Apr 25 2026 02:37:44 FW_02 %%01HRPI/4/CORE_STATE(l)[67]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 25 2026 02:36:43 FW_02 %%01HRPI/4/CORE_STATE(l)[68]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 25 2026 02:34:11 FW_02 %%01HRPI/2/DOWN(l)[69]:HRP link changes to down due to command disabled.
+Apr 25 2026 02:34:11 FW_02 %%01HRPI/4/CORE_STATE(l)[70]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 25 2026 02:18:57 FW_02 %%01HRPI/4/CORE_STATE(l)[71]:The HRP core state changed due to "Unknown".(old_state=abnormal(active), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 25 2026 01:48:56 FW_02 %%01HRPI/4/CORE_STATE(l)[72]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=abnormal(active), local_priority=45000, peer_priority=44998)
+Apr 25 2026 01:45:27 FW_02 %%01HRPI/4/CORE_STATE(l)[73]:The HRP core state changed due to "Interface change to UP".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 25 2026 01:44:41 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[74]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 25 2026 01:44:41 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[75]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 25 2026 01:44:41 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[76]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 25 2026 01:44:41 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[77]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 25 2026 01:44:33 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[78]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 25 2026 01:44:26 FW_02 %%01IFNET/4/LINK_STATE(l)[79]:The line protocol IP on the interface Eth-Trunk5 has entered the UP state.
+Apr 25 2026 01:44:26 FW_02 %%01IFNET/4/IF_STATE(l)[80]:Interface Eth-Trunk5 has turned into UP state.
+Apr 25 2026 01:44:26 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[81]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44998, local_new_priority=45000)
+Apr 25 2026 01:42:00 FW_02 %%01HRPI/4/CORE_STATE(l)[82]:The HRP core state changed due to "The object monitored or detected is down".(old_state=initial, new_state=abnormal(standby), local_priority=44998, peer_priority=unknown)
+Apr 25 2026 01:42:00 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[83]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44998)
+Apr 25 2026 01:40:49 FW_02 %%01RM/4/IPV4_DEFT_RT_CHG(l)[84]:IPV4 default Route is changed. (ChangeType=Add, InstanceId=0, Protocol=OSPF, ExitIf=Eth-Trunk3, Nexthop=10.1.200.6, Neighbour=0.0.0.0, Preference=150, Label=NULL, Metric=1)
+Apr 25 2026 01:40:49 FW_02 %%01RM/4/IPV4_DEFT_RT_CHG(l)[85]:IPV4 default Route is changed. (ChangeType=Add, InstanceId=0, Protocol=OSPF, ExitIf=Eth-Trunk2, Nexthop=10.1.200.14, Neighbour=0.0.0.0, Preference=150, Label=NULL, Metric=1)
+Apr 25 2026 01:40:49 FW_02 %%01RM/4/IPV4_DEFT_RT_CHG(l)[86]:IPV4 default Route is changed. (ChangeType=Modify, InstanceId=0, Protocol=OSPF, ExitIf=Eth-Trunk2, Nexthop=10.1.200.14, Neighbour=0.0.0.0, Preference=150, Label=NULL, Metric=1)
+Apr 25 2026 01:40:49 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[87]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.6, NeighborAreaId=0, NeighborInterface=GigabitEthernet1/0/3, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Logical Interface State Change, NeighborChangeTime=2026-04-25 01:40:49+00:00)
+Apr 25 2026 01:40:49 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[88]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 25 2026 01:40:49 FW_02 %%01IFNET/4/LINK_STATE(l)[89]:The line protocol IP on the interface GigabitEthernet1/0/3 has entered the DOWN state.
+Apr 25 2026 01:40:28 FW_02 %%01HRPI/2/DOWN(l)[90]:HRP link changes to down due to command disabled.
+Apr 25 2026 01:40:28 FW_02 %%01HRPI/4/CORE_STATE(l)[91]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 25 2026 01:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[92]:Failed to obtain the information from the data feedback server. (SyslogId=48)
+Apr 25 2026 01:36:10 FW_02 %%01HRPI/4/CORE_STATE(l)[93]:The HRP core state changed due to "Unknown".(old_state=abnormal(active), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 25 2026 01:28:39 FW_02 %%01HRPI/4/CORE_STATE(l)[94]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=abnormal(active), local_priority=45000, peer_priority=44998)
+Apr 25 2026 00:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[95]:Failed to obtain the information from the data feedback server. (SyslogId=47)
+Apr 24 2026 23:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[96]:Failed to obtain the information from the data feedback server. (SyslogId=46)
+Apr 24 2026 22:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[97]:Failed to obtain the information from the data feedback server. (SyslogId=45)
+Apr 24 2026 21:38:11 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[98]:Failed to obtain the information from the data feedback server. (SyslogId=44)
+Apr 24 2026 20:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[99]:Failed to obtain the information from the data feedback server. (SyslogId=43)
+Apr 24 2026 19:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[100]:Failed to obtain the information from the data feedback server. (SyslogId=42)
+Apr 24 2026 18:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[101]:Failed to obtain the information from the data feedback server. (SyslogId=41)
+Apr 24 2026 17:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[102]:Failed to obtain the information from the data feedback server. (SyslogId=40)
+Apr 24 2026 16:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[103]:Failed to obtain the information from the data feedback server. (SyslogId=39)
+Apr 24 2026 15:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[104]:Failed to obtain the information from the data feedback server. (SyslogId=38)
+Apr 24 2026 14:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[105]:Failed to obtain the information from the data feedback server. (SyslogId=37)
+Apr 24 2026 13:59:09 FW_02 %%01CFM/4/BACKUPCONFIG_SUC(s)[106]:Succeeded in backing up file hda1:/$_backup/running_config/20260424135909.FW_02.zip.
+Apr 24 2026 13:38:10 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[107]:Failed to obtain the information from the data feedback server. (SyslogId=36)
+Apr 24 2026 12:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[108]:Failed to obtain the information from the data feedback server. (SyslogId=35)
+Apr 24 2026 12:00:10 FW_02 %%01HRPI/4/CORE_STATE(l)[109]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 11:59:09 FW_02 %%01HRPI/4/CORE_STATE(l)[110]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 11:58:54 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[111]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 11:58:54 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[112]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 11:58:54 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[113]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 11:58:54 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[114]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 11:58:54 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[115]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 11:58:51 FW_02 %%01IFNET/4/LINK_STATE(l)[116]:The line protocol IP on the interface Eth-Trunk4 has entered the UP state.
+Apr 24 2026 11:58:41 FW_02 %%01IFNET/4/IF_STATE(l)[117]:Interface Eth-Trunk4 has turned into UP state.
+Apr 24 2026 11:58:17 FW_02 %%01HRPI/2/DOWN(l)[118]:HRP link changes to down due to command disabled.
+Apr 24 2026 11:58:17 FW_02 %%01HRPI/4/CORE_STATE(l)[119]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 24 2026 11:57:52 FW_02 %%01IFNET/4/LINK_STATE(l)[120]:The line protocol IP on the interface GigabitEthernet1/0/4 has entered the DOWN state.
+Apr 24 2026 11:56:56 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[121]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.5, NeighborAreaId=3, NeighborInterface=GigabitEthernet1/0/4, NeighborDownImmediate reason=Neighbor Down Due to Inactivity, NeighborDownPrimeReason=Hello Not Seen, NeighborChangeTime=2026-04-24 11:56:56+00:00)
+Apr 24 2026 11:56:56 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[122]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=InactivityTimer, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 11:54:49 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[123]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 11:54:49 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[124]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 11:54:49 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[125]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 11:54:49 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[126]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 11:54:45 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[127]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=1-Way, NeighborPreviousState=Full, NeighborCurrentState=Init)
+Apr 24 2026 11:54:45 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[128]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.5, NeighborAreaId=3, NeighborInterface=GigabitEthernet1/0/4, NeighborDownImmediate reason=Neighbor Down Due to 1-Wayhello Received, NeighborDownPrimeReason=1-Wayhello Received, NeighborChangeTime=2026-04-24 11:54:45+00:00)
+Apr 24 2026 11:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[129]:Failed to obtain the information from the data feedback server. (SyslogId=34)
+Apr 24 2026 11:01:41 FW_02 %%01HRPI/4/CORE_STATE(l)[130]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 11:00:40 FW_02 %%01HRPI/4/CORE_STATE(l)[131]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 10:58:28 FW_02 %%01HRPI/2/DOWN(l)[132]:HRP link changes to down due to command disabled.
+Apr 24 2026 10:58:28 FW_02 %%01HRPI/4/CORE_STATE(l)[133]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 24 2026 10:40:16 FW_02 %%01HRPI/4/CORE_STATE(l)[134]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 10:39:38 FW_02 %%01CFM/4/SAVE(s)[135]:The user chose Y when deciding whether to save the configuration to the device.
+Apr 24 2026 10:39:15 FW_02 %%01HRPI/4/CORE_STATE(l)[136]:The HRP core state changed due to "Interface change to UP".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 10:39:15 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[137]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44996, local_new_priority=45000)
+Apr 24 2026 10:38:58 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[138]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 10:38:58 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[139]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 10:38:58 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[140]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 10:38:52 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[141]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 10:38:52 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[142]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 10:38:49 FW_02 %%01IFNET/4/LINK_STATE(l)[143]:The line protocol IP on the interface Eth-Trunk3 has entered the UP state.
+Apr 24 2026 10:38:49 FW_02 %%01IFNET/4/IF_STATE(l)[144]:Interface Eth-Trunk3 has turned into UP state.
+Apr 24 2026 10:38:25 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[145]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 10:38:25 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[146]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 10:38:25 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[147]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 10:38:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[148]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 10:38:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[149]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 10:38:17 FW_02 %%01IFNET/4/LINK_STATE(l)[150]:The line protocol IP on the interface Eth-Trunk2 has entered the UP state.
+Apr 24 2026 10:38:17 FW_02 %%01IFNET/4/IF_STATE(l)[151]:Interface Eth-Trunk2 has turned into UP state.
+Apr 24 2026 10:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[152]:Failed to obtain the information from the data feedback server. (SyslogId=33)
+Apr 24 2026 10:37:19 FW_02 %%01HRPI/2/DOWN(l)[153]:HRP link changes to down due to command disabled.
+Apr 24 2026 10:37:19 FW_02 %%01HRPI/4/CORE_STATE(l)[154]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=initial, local_priority=44996, peer_priority=unknown)
+Apr 24 2026 10:30:09 FW_02 %%01HRPI/4/CORE_STATE(l)[155]:The HRP core state changed due to "The object monitored or detected is down".(old_state=abnormal(active), new_state=abnormal(standby), local_priority=44996, peer_priority=44998)
+Apr 24 2026 10:30:09 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[156]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.1, NeighborAreaId=0, NeighborInterface=Eth-Trunk3, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Physical Interface State Change, NeighborChangeTime=2026-04-24 10:30:09+00:00)
+Apr 24 2026 10:30:09 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[157]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 10:30:09 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[158]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.2, NeighborAreaId=0, NeighborInterface=Eth-Trunk2, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Physical Interface State Change, NeighborChangeTime=2026-04-24 10:30:09+00:00)
+Apr 24 2026 10:30:09 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[159]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 10:30:09 FW_02 %%01IFNET/4/LINK_STATE(l)[160]:The line protocol IP on the interface Eth-Trunk3 has entered the DOWN state.
+Apr 24 2026 10:30:09 FW_02 %%01IFNET/4/IF_STATE(l)[161]:Interface Eth-Trunk3 has turned into DOWN state.
+Apr 24 2026 10:30:09 FW_02 %%01IFNET/4/LINK_STATE(l)[162]:The line protocol IP on the interface Eth-Trunk2 has entered the DOWN state.
+Apr 24 2026 10:30:09 FW_02 %%01IFNET/4/IF_STATE(l)[163]:Interface Eth-Trunk2 has turned into DOWN state.
+Apr 24 2026 10:30:09 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[164]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=44998, local_new_priority=44996)
+Apr 24 2026 10:30:09 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[165]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44998)
+Apr 24 2026 10:28:37 FW_02 %%01HRPI/4/CORE_STATE(l)[166]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=abnormal(active), local_priority=45000, peer_priority=44998)
+Apr 24 2026 10:28:37 FW_02 %%01HRPI/4/CORE_STATE(l)[167]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 10:28:26 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[168]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 10:28:26 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[169]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 10:28:26 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[170]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 10:28:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[171]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 10:28:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[172]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 10:28:18 FW_02 %%01CFM/4/SAVE(s)[173]:The user chose Y when deciding whether to save the configuration to the device.
+Apr 24 2026 10:28:14 FW_02 %%01IFNET/4/LINK_STATE(l)[174]:The line protocol IP on the interface Eth-Trunk2 has entered the UP state.
+Apr 24 2026 10:28:04 FW_02 %%01IFNET/4/IF_STATE(l)[175]:Interface Eth-Trunk2 has turned into UP state.
+Apr 24 2026 10:27:54 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[176]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.2, NeighborAreaId=0, NeighborInterface=GigabitEthernet1/0/2, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Logical Interface State Change, NeighborChangeTime=2026-04-24 10:27:54+00:00)
+Apr 24 2026 10:27:54 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[177]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 10:27:54 FW_02 %%01IFNET/4/LINK_STATE(l)[178]:The line protocol IP on the interface GigabitEthernet1/0/2 has entered the DOWN state.
+Apr 24 2026 10:25:06 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[179]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 10:25:06 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[180]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 10:25:06 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[181]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 10:25:01 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[182]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 10:25:01 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[183]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 10:24:33 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[184]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.2, NeighborAreaId=0, NeighborInterface=GigabitEthernet1/0/2, NeighborDownImmediate reason=Neighbor Down Due to Inactivity, NeighborDownPrimeReason=Hello Not Seen, NeighborChangeTime=2026-04-24 10:24:33+00:00)
+Apr 24 2026 10:24:33 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[185]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=InactivityTimer, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 10:14:17 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[186]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 10:14:17 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[187]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 10:14:17 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[188]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 10:14:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[189]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 10:14:12 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[190]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 10:14:08 FW_02 %%01IFNET/4/LINK_STATE(l)[191]:The line protocol IP on the interface Eth-Trunk3 has entered the UP state.
+Apr 24 2026 10:13:29 FW_02 %%01IFNET/4/IF_STATE(l)[192]:Interface Eth-Trunk3 has turned into UP state.
+Apr 24 2026 10:11:31 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[193]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.1, NeighborAreaId=0, NeighborInterface=GigabitEthernet1/0/1, NeighborDownImmediate reason=Neighbor Down Due to Kill Neighbor, NeighborDownPrimeReason=Logical Interface State Change, NeighborChangeTime=2026-04-24 10:11:31+00:00)
+Apr 24 2026 10:11:31 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[194]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=KillNbr, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 10:11:31 FW_02 %%01IFNET/4/LINK_STATE(l)[195]:The line protocol IP on the interface GigabitEthernet1/0/1 has entered the DOWN state.
+Apr 24 2026 09:52:44 FW_02 %%01HRPI/2/DOWN(l)[196]:HRP link changes to down due to command disabled.
+Apr 24 2026 09:52:44 FW_02 %%01HRPI/4/CORE_STATE(l)[197]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 24 2026 09:49:50 FW_02 %%01HRPI/4/CORE_STATE(l)[198]:The HRP core state changed due to "Unknown".(old_state=abnormal(active), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 09:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[199]:Failed to obtain the information from the data feedback server. (SyslogId=32)
+Apr 24 2026 09:01:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[200]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 24 2026 09:01:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[201]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 24 2026 09:01:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[202]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 24 2026 09:01:28 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[203]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 24 2026 09:01:22 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[204]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 24 2026 09:00:18 FW_02 %%01HRPI/4/CORE_STATE(l)[205]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=abnormal(active), local_priority=45000, peer_priority=44998)
+Apr 24 2026 08:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[206]:Failed to obtain the information from the data feedback server. (SyslogId=31)
+Apr 24 2026 08:37:17 FW_02 %%01OSPF/3/NBR_DOWN_REASON(l)[207]:Neighbor state leaves full or changed to Down. (ProcessId=1, NeighborRouterId=10.1.254.1, NeighborAreaId=0, NeighborInterface=GigabitEthernet1/0/1, NeighborDownImmediate reason=Neighbor Down Due to Inactivity, NeighborDownPrimeReason=Hello Not Seen, NeighborChangeTime=2026-04-24 08:37:17+00:00)
+Apr 24 2026 08:37:17 FW_02 %%01OSPF/3/NBR_CHG_DOWN(l)[208]:Neighbor event:neighbor state changed to Down. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=InactivityTimer, NeighborPreviousState=Full, NeighborCurrentState=Down)
+Apr 24 2026 07:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[209]:Failed to obtain the information from the data feedback server. (SyslogId=30)
+Apr 24 2026 07:19:49 FW_02 %%01CFM/4/BACKUPCONFIG_SUC(s)[210]:Succeeded in backing up file hda1:/$_backup/running_config/20260424071949.FW_02.zip.
+Apr 24 2026 06:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[211]:Failed to obtain the information from the data feedback server. (SyslogId=29)
+Apr 24 2026 05:38:09 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[212]:Failed to obtain the information from the data feedback server. (SyslogId=28)
+Apr 24 2026 05:20:50 FW_02 %%01HRPI/4/CORE_STATE(l)[213]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 05:19:49 FW_02 %%01HRPI/4/CORE_STATE(l)[214]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 04:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[215]:Failed to obtain the information from the data feedback server. (SyslogId=27)
+Apr 24 2026 03:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[216]:Failed to obtain the information from the data feedback server. (SyslogId=26)
+Apr 24 2026 02:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[217]:Failed to obtain the information from the data feedback server. (SyslogId=25)
+Apr 24 2026 01:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[218]:Failed to obtain the information from the data feedback server. (SyslogId=24)
+Apr 24 2026 01:33:42 FW_02 %%01HRPI/2/DOWN(l)[219]:HRP link changes to down due to command disabled.
+Apr 24 2026 01:33:42 FW_02 %%01HRPI/4/CORE_STATE(l)[220]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 24 2026 01:09:42 FW_02 %%01HRPI/4/CORE_STATE(l)[221]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 24 2026 01:08:41 FW_02 %%01HRPI/4/CORE_STATE(l)[222]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 24 2026 00:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[223]:Failed to obtain the information from the data feedback server. (SyslogId=23)
+Apr 24 2026 00:22:53 FW_02 %%01UPDATE/4/DOWNLOAD_FAIL(l)[224]:Failed to download the new version. (SyslogId=10, User=SystemTimer, IP=**, Module=FILE-REPUTATION, Status=auto-update, Duration(s)=6, Reason="Failed to perform DNS resolution", Suggestion="Check the Internet settings and try again later")
+Apr 24 2026 00:22:40 FW_02 %%01UPDATE/4/DOWNLOAD_FAIL(l)[225]:Failed to download the new version. (SyslogId=9, User=SystemTimer, IP=**, Module=CNC, Status=auto-update, Duration(s)=3, Reason="Failed to perform DNS resolution", Suggestion="Check the Internet settings and try again later")
+Apr 24 2026 00:22:30 FW_02 %%01UPDATE/4/DOWNLOAD_FAIL(l)[226]:Failed to download the new version. (SyslogId=8, User=SystemTimer, IP=**, Module=SA-SDB, Status=auto-update, Duration(s)=3, Reason="Failed to perform DNS resolution", Suggestion="Check the Internet settings and try again later")
+Apr 24 2026 00:22:23 FW_02 %%01UPDATE/4/DOWNLOAD_FAIL(l)[227]:Failed to download the new version. (SyslogId=7, User=SystemTimer, IP=**, Module=AV-SDB, Status=auto-update, Duration(s)=6, Reason="Failed to perform DNS resolution", Suggestion="Check the Internet settings and try again later")
+Apr 24 2026 00:22:10 FW_02 %%01UPDATE/4/DOWNLOAD_FAIL(l)[228]:Failed to download the new version. (SyslogId=6, User=SystemTimer, IP=**, Module=IPS-SDB, Status=auto-update, Duration(s)=3, Reason="Failed to perform DNS resolution", Suggestion="Check the Internet settings and try again later")
+Apr 23 2026 23:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[229]:Failed to obtain the information from the data feedback server. (SyslogId=22)
+Apr 23 2026 22:38:08 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[230]:Failed to obtain the information from the data feedback server. (SyslogId=21)
+Apr 23 2026 21:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[231]:Failed to obtain the information from the data feedback server. (SyslogId=20)
+Apr 23 2026 20:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[232]:Failed to obtain the information from the data feedback server. (SyslogId=19)
+Apr 23 2026 19:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[233]:Failed to obtain the information from the data feedback server. (SyslogId=18)
+Apr 23 2026 18:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[234]:Failed to obtain the information from the data feedback server. (SyslogId=17)
+Apr 23 2026 17:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[235]:Failed to obtain the information from the data feedback server. (SyslogId=16)
+Apr 23 2026 16:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[236]:Failed to obtain the information from the data feedback server. (SyslogId=15)
+Apr 23 2026 15:38:07 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[237]:Failed to obtain the information from the data feedback server. (SyslogId=14)
+Apr 23 2026 14:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[238]:Failed to obtain the information from the data feedback server. (SyslogId=13)
+Apr 23 2026 13:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[239]:Failed to obtain the information from the data feedback server. (SyslogId=12)
+Apr 23 2026 12:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[240]:Failed to obtain the information from the data feedback server. (SyslogId=11)
+Apr 23 2026 12:32:57 FW_02 %%01CFM/4/BACKUPCONFIG_SUC(s)[241]:Succeeded in backing up file hda1:/$_backup/running_config/20260423123257.FW_02.zip.
+Apr 23 2026 11:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[242]:Failed to obtain the information from the data feedback server. (SyslogId=10)
+Apr 23 2026 10:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[243]:Failed to obtain the information from the data feedback server. (SyslogId=9)
+Apr 23 2026 10:32:57 FW_02 %%01HRPI/2/DOWN(l)[244]:HRP link changes to down due to command disabled.
+Apr 23 2026 10:32:57 FW_02 %%01HRPI/4/CORE_STATE(l)[245]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 10:26:08 FW_02 %%01HRPI/4/CORE_STATE(l)[246]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 10:25:06 FW_02 %%01HRPI/4/CORE_STATE(l)[247]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 10:08:57 FW_02 %%01HRPI/2/DOWN(l)[248]:HRP link changes to down due to command disabled.
+Apr 23 2026 10:08:57 FW_02 %%01HRPI/4/CORE_STATE(l)[249]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 10:07:21 FW_02 %%01HRPI/4/CORE_STATE(l)[250]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 10:06:21 FW_02 %%01HRPI/4/CORE_STATE(l)[251]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 09:53:57 FW_02 %%01HRPI/2/DOWN(l)[252]:HRP link changes to down due to command disabled.
+Apr 23 2026 09:53:57 FW_02 %%01HRPI/4/CORE_STATE(l)[253]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 09:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[254]:Failed to obtain the information from the data feedback server. (SyslogId=8)
+Apr 23 2026 09:09:08 FW_02 %%01HRPI/4/CORE_STATE(l)[255]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 09:08:06 FW_02 %%01HRPI/4/CORE_STATE(l)[256]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 09:06:33 FW_02 %%01HRPI/2/DOWN(l)[257]:HRP link changes to down due to command disabled.
+Apr 23 2026 09:06:33 FW_02 %%01HRPI/4/CORE_STATE(l)[258]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 09:00:28 FW_02 %%01HRPI/4/CORE_STATE(l)[259]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 08:59:27 FW_02 %%01HRPI/4/CORE_STATE(l)[260]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 08:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[261]:Failed to obtain the information from the data feedback server. (SyslogId=7)
+Apr 23 2026 07:50:36 FW_02 %%01HRPI/2/DOWN(l)[262]:HRP link changes to down due to command disabled.
+Apr 23 2026 07:50:36 FW_02 %%01HRPI/4/CORE_STATE(l)[263]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 07:38:06 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[264]:Failed to obtain the information from the data feedback server. (SyslogId=6)
+Apr 23 2026 07:22:57 FW_02 %%01HRPI/4/CORE_STATE(l)[265]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 07:21:56 FW_02 %%01HRPI/4/CORE_STATE(l)[266]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 07:19:58 FW_02 %%01HRPI/2/DOWN(l)[267]:HRP link changes to down due to command disabled.
+Apr 23 2026 07:19:58 FW_02 %%01HRPI/4/CORE_STATE(l)[268]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 06:38:05 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[269]:Failed to obtain the information from the data feedback server. (SyslogId=5)
+Apr 23 2026 06:01:24 FW_02 %%01CFM/4/BACKUPCONFIG_SUC(s)[270]:Succeeded in backing up file hda1:/$_backup/running_config/20260423060124.FW_02.zip.
+Apr 23 2026 05:38:05 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[271]:Failed to obtain the information from the data feedback server. (SyslogId=4)
+Apr 23 2026 04:38:05 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[272]:Failed to obtain the information from the data feedback server. (SyslogId=3)
+Apr 23 2026 04:02:25 FW_02 %%01HRPI/4/CORE_STATE(l)[273]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 04:01:24 FW_02 %%01HRPI/4/CORE_STATE(l)[274]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 03:53:16 FW_02 %%01HRPI/2/DOWN(l)[275]:HRP link changes to down due to command disabled.
+Apr 23 2026 03:53:16 FW_02 %%01HRPI/4/CORE_STATE(l)[276]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 03:38:05 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[277]:Failed to obtain the information from the data feedback server. (SyslogId=2)
+Apr 23 2026 03:37:43 FW_02 %%01HRPI/4/CORE_STATE(l)[278]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 03:36:42 FW_02 %%01HRPI/4/CORE_STATE(l)[279]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)
+Apr 23 2026 02:38:05 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[280]:Failed to obtain the information from the data feedback server. (SyslogId=1)
+Apr 23 2026 02:34:15 FW_02 %%01RM/4/IPV4_DEFT_RT_CHG(l)[281]:IPV4 default Route is changed. (ChangeType=Add, InstanceId=0, Protocol=OSPF, ExitIf=GigabitEthernet1/0/3, Nexthop=10.1.200.22, Neighbour=0.0.0.0, Preference=150, Label=NULL, Metric=1)
+Apr 23 2026 02:34:14 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[282]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 23 2026 02:34:14 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[283]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 23 2026 02:34:14 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[284]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 23 2026 02:34:14 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[285]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 23 2026 02:34:07 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[286]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.22, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 23 2026 02:33:26 FW_02 %%01IFNET/4/LINK_STATE(l)[287]:The line protocol IP on the interface GigabitEthernet0/0/0 has entered the DOWN state.
+Apr 23 2026 02:33:26 FW_02 %%01PHY/4/STATUSDOWN(l)[288]:GigabitEthernet0/0/0 changed status to down.
+Apr 23 2026 02:32:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[289]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 23 2026 02:32:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[290]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 23 2026 02:32:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[291]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 23 2026 02:32:21 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[292]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 23 2026 02:32:20 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[293]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 23 2026 02:32:20 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[294]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 23 2026 02:32:20 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[295]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 23 2026 02:32:20 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[296]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 23 2026 02:32:20 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[297]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.6, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 23 2026 02:32:19 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[298]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.14, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 23 2026 02:32:15 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[299]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=LoadingDone, NeighborPreviousState=Loading, NeighborCurrentState=Full)
+Apr 23 2026 02:32:15 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[300]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=ExchangeDone, NeighborPreviousState=Exchange, NeighborCurrentState=Loading)
+Apr 23 2026 02:32:15 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[301]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=NegotiationDone, NeighborPreviousState=ExStart, NeighborCurrentState=Exchange)
+Apr 23 2026 02:32:15 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[302]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=2WayReceived, NeighborPreviousState=Init, NeighborCurrentState=ExStart)
+Apr 23 2026 02:32:09 FW_02 %%01OSPF/4/NBR_CHANGE_E(l)[303]:Neighbor changes event: neighbor status changed. (ProcessId=1, NeighborAddress=10.1.200.30, NeighborEvent=HelloReceived, NeighborPreviousState=Down, NeighborCurrentState=Init)
+Apr 23 2026 02:32:07 FW_02 %%01HRPI/2/DOWN(l)[304]:HRP link changes to down due to command disabled.
+Apr 23 2026 02:32:07 FW_02 %%01HRPI/4/CORE_STATE(l)[305]:The HRP core state changed due to "Unknown".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)
+Apr 23 2026 02:32:02 FW_02 %%01IFNET/4/LINK_STATE(l)[306]:The line protocol IP on the interface GigabitEthernet0/0/0 has entered the UP state.
+Apr 23 2026 02:32:02 FW_02 %%01PHY/4/STATUSUP(l)[307]:GigabitEthernet0/0/0 changed status to up.
+Apr 23 2026 01:39:17 FW_02 %%01UPDATE/3/LOAD_FAIL(l)[308]:Failed to load the signature database. (SyslogId=2, Module=FILE-REPUTATION, Slot=11, CPU=0, LoadVersion=, Duration(s)=0, Reason="No SDB version is available for loading")
+Apr 23 2026 01:39:16 FW_02 %%01UPDATE/3/LOAD_FAIL(l)[309]:Failed to load the signature database. (SyslogId=1, Module=CNC, Slot=11, CPU=0, LoadVersion=, Duration(s)=0, Reason="No SDB version is available for loading")
+Apr 23 2026 01:39:09 FW_02 %%01UPDATE/3/LOAD_FAIL(l)[310]:Failed to load the signature database. (SyslogId=0, Module=AV-SDB, Slot=11, CPU=0, LoadVersion=, Duration(s)=0, Reason="No SDB version is available for loading")
+Apr 23 2026 01:38:52 FW_02 %%01UM/4/RECOVERSUCCESS(l)[311]:Database recovery succeeded.( Slot = 11, CPU = 0)
+Apr 23 2026 01:38:45 FW_02 %%01FEEDBACK/3/GETSERVERR(l)[312]:Failed to obtain the information from the data feedback server. (SyslogId=0)
+Apr 23 2026 01:38:44 FW_02 %%01CSC/3/CONFERFAIL(l)[313]:Failed to negotiate with the dispatch server. (Module="CSC", Reason="Connecting to the dispatch server failed.")
+Apr 23 2026 01:38:42 FW_02 %%01CSC/3/SPEED(l)[314]:Failed to test the speed of the query server. (Module="CSC", Reason="Connecting to the query server failed.")
+Apr 23 2026 01:38:37 FW_02 %%01HRPI/4/CORE_STATE(l)[315]:The HRP core state changed due to "Unknown".(old_state=abnormal(standby), new_state=normal, local_priority=45000, peer_priority=45000)
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/LINK_STATE(l)[316]:The line protocol IP on the interface Eth-Trunk1 has entered the UP state.
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/IF_STATE(l)[317]:Interface Eth-Trunk1 has turned into UP state.
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[318]:GigabitEthernet1/0/6 changed status to up.
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[319]:GigabitEthernet1/0/5 changed status to up.
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/LINK_STATE(l)[320]:The line protocol IP on the interface GigabitEthernet1/0/4 has entered the UP state.
+Apr 23 2026 01:38:35 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[321]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44998, local_new_priority=45000)
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[322]:GigabitEthernet1/0/4 changed status to up.
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/LINK_STATE(l)[323]:The line protocol IP on the interface GigabitEthernet1/0/3 has entered the UP state.
+Apr 23 2026 01:38:35 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[324]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44996, local_new_priority=44998)
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[325]:GigabitEthernet1/0/3 changed status to up.
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/LINK_STATE(l)[326]:The line protocol IP on the interface GigabitEthernet1/0/2 has entered the UP state.
+Apr 23 2026 01:38:35 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[327]:The priority of the local VGMP group changed.(change_reason="The interface went Up.",local_old_priority=44994, local_new_priority=44996)
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[328]:GigabitEthernet1/0/2 changed status to up.
+Apr 23 2026 01:38:35 FW_02 %%01IFNET/4/LINK_STATE(l)[329]:The line protocol IP on the interface GigabitEthernet1/0/1 has entered the UP state.
+Apr 23 2026 01:38:35 FW_02 %%01HRPI/4/PRIORITY_CHANGE(l)[330]:The priority of the local VGMP group changed.(change_reason="The interface went Down.",local_old_priority=45000, local_new_priority=44994)
+Apr 23 2026 01:38:35 FW_02 %%01PHY/4/STATUSUP(l)[331]:GigabitEthernet1/0/1 changed status to up.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[332]:Interface GigabitEthernet1/0/9 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[333]:Interface GigabitEthernet1/0/8 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[334]:Interface GigabitEthernet1/0/7 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[335]:Interface GigabitEthernet1/0/6 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[336]:Interface GigabitEthernet1/0/5 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[337]:Interface GigabitEthernet1/0/4 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[338]:Interface GigabitEthernet1/0/3 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[339]:Interface GigabitEthernet1/0/2 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[340]:Interface GigabitEthernet1/0/1 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/IF_ENABLE(l)[341]:Interface GigabitEthernet1/0/0 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/BOARD_ENABLE(l)[342]:Board 11 has been available.
+Apr 23 2026 01:38:23 FW_02 %%01IFNET/4/BOARD_ENABLE(l)[343]:Board 1 has been available.
+Apr 23 2026 01:38:08 FW_02 %%01RM/4/ROUTERID_CHANGE(l)[344]:The router ID is 1.1.1.2. (InstanceID=0)
+Apr 23 2026 01:38:08 FW_02 %%01HRPI/4/CORE_STATE(l)[345]:The HRP core state changed due to "Unknown".(old_state=initial, new_state=abnormal(standby), local_priority=45000, peer_priority=unknown)

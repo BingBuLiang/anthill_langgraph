@@ -1,0 +1,7 @@
+IP ADDRESS      MAC ADDRESS     EXPIRE(M) TYPE        INTERFACE   VPN-INSTANCE
+                                          VLAN/CEVLAN PVC
+----------------------------------------------------------------------------------------
+200.200.200.100 3822-3411-0100            I -         Eth1/0/0         
+----------------------------------------------------------------------------------------
+Total:1         Dynamic:0       Static:0    Interface:1    Remote:0
+Redirect:0

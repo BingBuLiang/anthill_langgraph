@@ -1,0 +1,2 @@
+default via 8.8.8.254 dev eth0 
+8.8.8.0/24 dev eth0 proto kernel scope link src 8.8.8.8 

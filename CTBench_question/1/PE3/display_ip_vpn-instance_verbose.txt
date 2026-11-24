@@ -1,0 +1,17 @@
+ Total VPN-Instances configured      : 1
+ Total IPv4 VPN-Instances configured : 1
+ Total IPv6 VPN-Instances configured : 0
+
+ VPN-Instance Name and ID : SZ, 1
+  Interfaces : Ethernet1/0/0
+ Address family ipv4
+  Create date : 2026-04-23 02:32:07+00:00
+  Up time : 2 days, 03 hours, 25 minutes and 40 seconds       
+  Vrf Status : UP
+  Route Distinguisher : 3:3
+  Export VPN Targets : 2:2
+  Import VPN Targets : 1:1
+  Label Policy : label per instance
+  Per-Instance Label : 48000
+  The diffserv-mode Information is : uniform
+  The ttl-mode Information is : pipe

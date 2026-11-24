@@ -1,0 +1,10 @@
+!!! 命令执行异常 !!!
+原因: 命令执行失败: 
+Pattern not detected: '2026\\ Apr\\ 24\\ 15:07:29\\ SZ_Core\\ %AUTHPRIV\\-3\\-SYSTEM_M' in output.
+
+Things you might try to fix this:
+1. Explicitly set your pattern using the expect_string argument.
+2. Increase the read_timeout to a larger value.
+
+You can also look at the Netmiko session_log or debug log for more information.
+

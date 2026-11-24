@@ -1,0 +1,2 @@
+# Replay server only; Agent dependencies are declared in ../pyproject.toml.
+Flask==3.1.3

@@ -1,0 +1,4 @@
+Slot   CPU   Level   Info 
+1      0     ERROR   Fiber is not supported by h3c
+1      0     ERROR   Fiber is not supported by h3c
+1      0     ERROR   Fiber is not supported by h3c

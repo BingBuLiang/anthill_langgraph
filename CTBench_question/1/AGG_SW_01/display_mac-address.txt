@@ -1,0 +1,10 @@
+MAC Address      VLAN ID    State            Port/Nickname            Aging
+0000-5e00-0101   10         Learned          HGE1/0/1                 Y
+3818-0011-1200   10         Learned          HGE1/0/1                 Y
+3819-0011-1200   10         Learned          HGE1/0/1                 Y
+0000-5e00-0105   110        Learned          HGE1/0/1                 Y
+3818-0011-1200   110        Learned          HGE1/0/1                 Y
+3819-0011-1200   110        Learned          HGE1/0/1                 Y
+0000-5e00-0106   120        Learned          HGE1/0/1                 Y
+3818-0011-1200   120        Learned          HGE1/0/1                 Y
+3819-0011-1200   120        Learned          HGE1/0/1                 Y

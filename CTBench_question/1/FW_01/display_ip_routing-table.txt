@@ -1,0 +1,54 @@
+2026-04-25 05:58:10.100 
+Route Flags: R - relay, D - download to fib
+------------------------------------------------------------------------------
+Routing Tables: Public
+         Destinations : 39       Routes : 46       
+
+Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
+
+        0.0.0.0/0   O_ASE   150  1           D   10.1.200.18     Eth-Trunk5
+        1.1.1.0/30  Direct  0    0           D   1.1.1.1         Eth-Trunk1
+        1.1.1.1/32  Direct  0    0           D   127.0.0.1       Eth-Trunk1
+      10.1.10.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+    10.1.10.254/32  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+      10.1.20.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+    10.1.20.254/32  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+      10.1.30.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+    10.1.30.254/32  OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+      10.1.40.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+    10.1.40.254/32  OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+      10.1.50.0/24  OSPF    10   2           D   10.1.200.26     Eth-Trunk4
+      10.1.60.0/24  OSPF    10   2           D   10.1.200.26     Eth-Trunk4
+     10.1.110.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+   10.1.110.254/32  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+     10.1.120.0/24  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+   10.1.120.254/32  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+                    OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+     10.1.200.0/30  Direct  0    0           D   10.1.200.1      Eth-Trunk2
+     10.1.200.1/32  Direct  0    0           D   127.0.0.1       Eth-Trunk2
+     10.1.200.4/30  OSPF    10   2           D   10.1.200.2      Eth-Trunk2
+     10.1.200.8/30  Direct  0    0           D   10.1.200.9      Eth-Trunk3
+     10.1.200.9/32  Direct  0    0           D   127.0.0.1       Eth-Trunk3
+    10.1.200.12/30  OSPF    10   2           D   10.1.200.10     Eth-Trunk3
+    10.1.200.16/30  Direct  0    0           D   10.1.200.17     Eth-Trunk5
+    10.1.200.17/32  Direct  0    0           D   127.0.0.1       Eth-Trunk5
+    10.1.200.20/30  OSPF    10   2           D   10.1.200.18     Eth-Trunk5
+    10.1.200.24/30  Direct  0    0           D   10.1.200.25     Eth-Trunk4
+    10.1.200.25/32  Direct  0    0           D   127.0.0.1       Eth-Trunk4
+    10.1.200.28/30  OSPF    10   2           D   10.1.200.26     Eth-Trunk4
+     10.1.254.3/32  Direct  0    0           D   127.0.0.1       LoopBack0
+     10.1.254.6/32  OSPF    10   2           D   10.1.200.18     Eth-Trunk5
+      10.2.10.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      10.2.20.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      10.2.30.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      10.3.10.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      10.3.20.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      10.3.30.0/24  O_ASE   150  2           D   10.1.200.18     Eth-Trunk5
+      127.0.0.0/8   Direct  0    0           D   127.0.0.1       InLoopBack0
+      127.0.0.1/32  Direct  0    0           D   127.0.0.1       InLoopBack0

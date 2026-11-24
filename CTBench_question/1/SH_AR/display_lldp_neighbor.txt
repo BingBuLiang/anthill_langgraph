@@ -1,0 +1,172 @@
+Ethernet1/0/0 has 1 neighbor(s):
+
+Neighbor index                     :1
+Chassis type                       :macAddress
+Chassis ID                         :3825-0011-1200
+Port ID type                       :interfaceName
+Port ID                            :GE1/0/4
+Port description                   :to_SH_AR_Ethernet1/0/0        
+System name                        :SH_Core                       
+System description                 :Huawei Versatile Routing Platform Software
+VRP (R) software, Version 8.231 (CE12800 V800R023C10SPC100B313)
+Copyright (C) 2012-2023 Huawei Technologies Co., Ltd.
+HUAWEI CE12800
+
+System capabilities supported      :bridge router
+System capabilities enabled        :bridge router
+Management address type            :ipv4
+Management address                 :10.2.10.254
+Expired time                       :93s
+
+Port VLAN ID(PVID)                 :100
+Port and Protocol VLAN ID(PPVID)   :unsupported         
+VLAN name of VLAN 100              :VLAN100
+Protocol identity                  :--
+Auto-negotiation supported         :Yes
+Auto-negotiation enabled           :Yes
+OperMau                            :speed (0-other) /duplex (--)
+Link aggregation supported         :Yes
+Link aggregation enabled           :No
+Aggregation port ID                :0
+Maximum frame Size                 :9216
+Discovered time                    :2026-04-23 02:32:44
+
+Ethernet1/0/1 has 1 neighbor(s):
+
+Neighbor index                     :1
+Chassis type                       :macAddress
+Chassis ID                         :38ba-61d2-b501
+Port ID type                       :interfaceName
+Port ID                            :Ethernet1/0/0
+Port description                   :to_SH_AR_Ethernet1/0/1        
+System name                        :PE2                           
+System description                 :Huawei Versatile Routing Platform Software
+VRP (R) software, Version 8.221 (NE40E-X16 V800R022C10SPC100B315)
+Copyright (C) 2012-2022 Huawei Technologies Co., Ltd.
+HUAWEI NE40E-X16
+
+System capabilities supported      :bridge router
+System capabilities enabled        :bridge router
+Management address type            :ipv4
+Management address                 :2.2.2.2
+Expired time                       :114s
+
+Port VLAN ID(PVID)                 :0
+Port and Protocol VLAN ID(PPVID)   :unsupported         
+VLAN name of VLAN                  :--
+Protocol identity                  :--
+Auto-negotiation supported         :Yes
+Auto-negotiation enabled           :Yes
+OperMau                            :speed (0-other) /duplex (--)
+Link aggregation supported         :Yes
+Link aggregation enabled           :No
+Aggregation port ID                :0
+Maximum frame Size                 :9216
+Discovered time                    :2026-04-24 05:50:36
+
+Ethernet1/0/2 has 0 neighbor(s)
+
+Ethernet1/0/3 has 0 neighbor(s)
+
+Ethernet1/0/4 has 0 neighbor(s)
+
+Ethernet1/0/5 has 0 neighbor(s)
+
+Ethernet1/0/6 has 0 neighbor(s)
+
+Ethernet1/0/7 has 0 neighbor(s)
+
+Ethernet1/0/8 has 0 neighbor(s)
+
+Ethernet1/0/9 has 0 neighbor(s)
+
+Ethernet1/1/0 has 0 neighbor(s)
+
+Ethernet1/1/1 has 0 neighbor(s)
+
+Ethernet1/1/2 has 0 neighbor(s)
+
+Ethernet1/1/3 has 0 neighbor(s)
+
+Ethernet1/1/4 has 0 neighbor(s)
+
+Ethernet1/1/5 has 0 neighbor(s)
+
+Ethernet1/1/6 has 0 neighbor(s)
+
+Ethernet1/1/7 has 0 neighbor(s)
+
+Ethernet1/1/8 has 0 neighbor(s)
+
+Ethernet1/1/9 has 0 neighbor(s)
+
+Ethernet2/0/0 has 0 neighbor(s)
+
+Ethernet2/0/1 has 0 neighbor(s)
+
+Ethernet2/0/2 has 0 neighbor(s)
+
+Ethernet2/0/3 has 0 neighbor(s)
+
+Ethernet2/0/4 has 0 neighbor(s)
+
+Ethernet2/0/5 has 0 neighbor(s)
+
+Ethernet2/0/6 has 0 neighbor(s)
+
+Ethernet2/0/7 has 0 neighbor(s)
+
+Ethernet2/0/8 has 0 neighbor(s)
+
+Ethernet2/0/9 has 0 neighbor(s)
+
+Ethernet2/1/0 has 0 neighbor(s)
+
+Ethernet2/1/1 has 0 neighbor(s)
+
+Ethernet2/1/2 has 0 neighbor(s)
+
+Ethernet2/1/3 has 0 neighbor(s)
+
+Ethernet2/1/4 has 0 neighbor(s)
+
+Ethernet2/1/5 has 0 neighbor(s)
+
+Ethernet2/1/6 has 0 neighbor(s)
+
+Ethernet2/1/7 has 0 neighbor(s)
+
+Ethernet2/1/8 has 0 neighbor(s)
+
+Ethernet2/1/9 has 1 neighbor(s):
+
+Neighbor index                     :1
+Chassis type                       :macAddress
+Chassis ID                         :38ba-61fb-ad01
+Port ID type                       :interfaceName
+Port ID                            :Ethernet2/1/9
+Port description                   :--
+System name                        :SH_AR                         
+System description                 :Huawei Versatile Routing Platform Software
+VRP (R) software, Version 8.221 (NE40E-X16 V800R022C10SPC100B315)
+Copyright (C) 2012-2022 Huawei Technologies Co., Ltd.
+HUAWEI NE40E-X16
+
+System capabilities supported      :bridge router
+System capabilities enabled        :bridge router
+Management address type            :all802
+Management address                 :38ba-61fb-ad01
+Expired time                       :97s
+
+Port VLAN ID(PVID)                 :0
+Port and Protocol VLAN ID(PPVID)   :unsupported         
+VLAN name of VLAN                  :--
+Protocol identity                  :--
+Auto-negotiation supported         :Yes
+Auto-negotiation enabled           :Yes
+OperMau                            :speed (0-other) /duplex (--)
+Link aggregation supported         :Yes
+Link aggregation enabled           :No
+Aggregation port ID                :0
+Maximum frame Size                 :9216
+Discovered time                    :2026-04-23 02:32:39

@@ -1,0 +1,73 @@
+
+(M) Indicates MADJ neighbor
+
+OSPF Process 1 with Router ID 10.1.254.2
+ Area 0.0.0.0 interface 10.1.200.10 (Vlanif203)'s neighbors
+  Router ID: 10.1.254.3             Address : 10.1.200.9       
+  State    : Full                    Mode    : Nbr is Master        Priority: 1
+  DR       : None               BDR     : None               MTU     : 0
+  Dead timer due (in seconds) : 30
+  Retrans timer interval      : 5
+  Neighbor up time            : 19h20m10s
+  Neighbor up time stamp      : 2026-04-24 10:38:29
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.0 interface 10.1.200.14 (Vlanif204)'s neighbors
+  Router ID: 10.1.254.4             Address : 10.1.200.13      
+  State    : Full                    Mode    : Nbr is Master        Priority: 1
+  DR       : None               BDR     : None               MTU     : 0
+  Dead timer due (in seconds) : 37
+  Retrans timer interval      : 5
+  Neighbor up time            : 19h20m18s
+  Neighbor up time stamp      : 2026-04-24 10:38:21
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.1 interface 10.1.10.252 (Vlanif10)'s neighbors
+  Router ID: 10.1.254.1             Address : 10.1.10.253      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : 10.1.10.252        BDR     : 10.1.10.253        MTU     : 0
+  Dead timer due (in seconds) : 37
+  Retrans timer interval      : 5
+  Neighbor up time            : 51h25m48s
+  Neighbor up time stamp      : 2026-04-23 02:32:51
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.1 interface 10.1.20.252 (Vlanif20)'s neighbors
+  Router ID: 10.1.254.1             Address : 10.1.20.253      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : 10.1.20.252        BDR     : 10.1.20.253        MTU     : 0
+  Dead timer due (in seconds) : 36
+  Retrans timer interval      : 5
+  Neighbor up time            : 51h25m52s
+  Neighbor up time stamp      : 2026-04-23 02:32:47
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.1 interface 10.1.30.252 (Vlanif30)'s neighbors
+  Router ID: 10.1.254.1             Address : 10.1.30.253      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : 10.1.30.252        BDR     : 10.1.30.253        MTU     : 0
+  Dead timer due (in seconds) : 32
+  Retrans timer interval      : 5
+  Neighbor up time            : 51h25m51s
+  Neighbor up time stamp      : 2026-04-23 02:32:48
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.1 interface 10.1.40.252 (Vlanif40)'s neighbors
+  Router ID: 10.1.254.1             Address : 10.1.40.253      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : 10.1.40.252        BDR     : 10.1.40.253        MTU     : 0
+  Dead timer due (in seconds) : 34
+  Retrans timer interval      : 5
+  Neighbor up time            : 51h25m50s
+  Neighbor up time stamp      : 2026-04-23 02:32:49
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.2 interface 10.1.110.252 (Vlanif110)'s neighbors
+  Router ID: 10.1.254.1             Address : 10.1.110.253     
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : 10.1.110.252       BDR     : 10.1.110.253       MTU     : 0
+  Dead timer due (in seconds) : 30
+  Retrans timer interval      : 5
+  Neighbor up time            : 00h08m44s
+  Neighbor up time stamp      : 2026-04-25 05:49:55
+  Authentication Sequence     : 0 

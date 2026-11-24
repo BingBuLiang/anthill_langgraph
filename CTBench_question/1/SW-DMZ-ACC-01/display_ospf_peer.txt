@@ -1,0 +1,23 @@
+
+(M) Indicates MADJ neighbor
+
+OSPF Process 1 with Router ID 10.1.254.5
+ Area 0.0.0.3 interface 10.1.200.26 (Vlanif210)'s neighbors
+  Router ID: 10.1.254.3             Address : 10.1.200.25      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : None               BDR     : None               MTU     : 0
+  Dead timer due (in seconds) : 32
+  Retrans timer interval      : 5
+  Neighbor up time            : 02h02m33s
+  Neighbor up time stamp      : 2026-04-25 03:56:15
+  Authentication Sequence     : 0 
+
+ Area 0.0.0.3 interface 10.1.200.30 (Vlanif211)'s neighbors
+  Router ID: 10.1.254.4             Address : 10.1.200.29      
+  State    : Full                    Mode    : Nbr is Slave         Priority: 1
+  DR       : None               BDR     : None               MTU     : 0
+  Dead timer due (in seconds) : 31
+  Retrans timer interval      : 5
+  Neighbor up time            : 02h02m24s
+  Neighbor up time stamp      : 2026-04-25 03:56:24
+  Authentication Sequence     : 0 

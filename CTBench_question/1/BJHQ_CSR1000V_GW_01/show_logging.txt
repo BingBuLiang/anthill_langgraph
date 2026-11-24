@@ -1,0 +1,353 @@
+Syslog logging: enabled (0 messages dropped, 6 messages rate-limited, 0 flushes, 0 overruns, xml disabled, filtering disabled)
+
+No Active Message Discriminator.
+
+
+
+No Inactive Message Discriminator.
+
+
+    Console logging: disabled
+    Monitor logging: level debugging, 0 messages logged, xml disabled,
+                     filtering disabled
+    Buffer logging:  level debugging, 318 messages logged, xml disabled,
+                    filtering disabled
+    Exception Logging: size (4096 bytes)
+    Count and timestamp logging messages: disabled
+    Persistent logging: disabled
+
+No active filter modules.
+
+    Trap logging: level informational, 313 message lines logged
+        Logging Source-Interface:       VRF Name:
+
+Log Buffer (131072 bytes):
+
+*Apr 23 01:40:00.996: %VUDI-6-EVENT: [serial number: 99VR20ABDMI], [vUDI: ], vUDI is successfully retrieved from license file
+*Apr 23 01:40:01.085: %SMART_LIC-6-EXPORT_CONTROLLED: Usage of export controlled features is not allowed
+*Apr 23 01:40:01.566: %IOSXE_RP_NV-3-NV_ACCESS_FAIL: Initial read of NVRAM contents failed
+*Apr 23 01:40:01.585: VXE-CSL-DBG:Unable to open the postFR backup file/file not present 
+
+*Apr 23 01:40:01.880: %SMART_LIC-6-AGENT_READY: Smart Agent for Licensing is initialized
+*Apr 23 01:40:01.880: %SMART_LIC-6-AGENT_ENABLED: Smart Agent for Licensing is enabled 
+*Apr 23 01:40:01.881: %SMART_LIC-6-EXPORT_CONTROLLED: Usage of export controlled features is not allowed
+*Apr 23 01:40:01.922: %VXE_THROUGHPUT-6-LEVEL: Throughput level has been set to 1000 kbps
+*Apr 23 01:40:04.882: %VUDI-6-EVENT: [serial number: 99VR20ABDMI], [vUDI: CSR1000V:99VR20ABDMI], vUDI initialization is now complete
+*Apr 23 01:40:04.952: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to down
+*Apr 23 01:40:04.958: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to down
+*Apr 23 01:40:04.965: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet3, changed state to down
+*Apr 23 01:40:04.972: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet4, changed state to down
+*Apr 23 01:40:04.980: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet5, changed state to down
+*Apr 23 01:40:04.986: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet6, changed state to down
+*Apr 23 01:40:04.993: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet7, changed state to down
+*Apr 23 01:40:05.000: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet8, changed state to down
+*Apr 23 01:40:05.006: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet9, changed state to down
+*Apr 23 01:40:05.013: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet10, changed state to down
+*Apr 23 01:40:05.020: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet11, changed state to down
+*Apr 23 01:40:05.027: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet12, changed state to down
+*Apr 23 01:40:05.033: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet13, changed state to down
+*Apr 23 01:40:05.040: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet14, changed state to down
+*Apr 23 01:40:05.047: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet15, changed state to down
+*Apr 23 01:40:05.054: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet16, changed state to down
+*Apr 23 01:40:05.060: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet17, changed state to down
+*Apr 23 01:40:05.067: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet18, changed state to down
+*Apr 23 01:40:05.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet19, changed state to down
+*Apr 23 01:40:05.081: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet20, changed state to down
+*Apr 23 01:40:05.088: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet21, changed state to down
+*Apr 23 01:40:05.095: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet22, changed state to down
+*Apr 23 01:40:05.102: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet23, changed state to down
+*Apr 23 01:40:05.110: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet24, changed state to down
+*Apr 23 01:40:08.858: %SPANTREE-5-EXTENDED_SYSID: Extended SysId enabled for type vlan
+*Apr 23 01:40:08.952: %SMART_LIC-6-AGENT_READY: Smart Agent for Licensing is initialized
+*Apr 23 01:40:08.952: %SMART_LIC-6-AGENT_ENABLED: Smart Agent for Licensing is enabled 
+*Apr 23 01:40:08.953: %SMART_LIC-6-EXPORT_CONTROLLED: Usage of export controlled features is not allowed
+*Apr 23 01:40:09.100: %VOICE_HA-7-STATUS: CUBE HA-supported platform detected.
+*Apr 23 01:40:09.931: %LINK-3-UPDOWN: Interface Lsmpi0, changed state to up
+*Apr 23 01:40:10.105: %LINK-3-UPDOWN: Interface EOBC0, changed state to up
+*Apr 23 01:40:10.106: %LINEPROTO-5-UPDOWN: Line protocol on Interface VoIP-Null0, changed state to up
+*Apr 23 01:40:10.107: %LINEPROTO-5-UPDOWN: Line protocol on Interface LI-Null0, changed state to up
+*Apr 23 01:40:10.107: %LINK-3-UPDOWN: Interface LIIN0, changed state to up
+*Apr 23 01:40:10.108: %LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to down
+*Apr 23 01:40:10.119: %LINK-3-UPDOWN: Interface GigabitEthernet2, changed state to down
+*Apr 23 01:40:10.124: %LINK-3-UPDOWN: Interface GigabitEthernet3, changed state to down
+*Apr 23 01:40:10.133: %LINK-3-UPDOWN: Interface GigabitEthernet4, changed state to down
+*Apr 23 01:40:10.140: %LINK-3-UPDOWN: Interface GigabitEthernet5, changed state to down
+*Apr 23 01:37:54.421: %IOSXE-3-PLATFORM: R0/0: kernel: Warning: unable to open an initial console.
+*Apr 23 01:38:21.648: %IOSXE-3-PLATFORM: R0/0: kernel: netmap: unloaded module.
+*Apr 23 01:39:39.532: %CPPDRV-4-CPU_FEATURE: R0/0: cpp_driver: CPP0: CPU lacks feature (Population Count HW-Assist (POPCNT)).  Performance may be sub-optimal.
+*Apr 23 01:39:39.532: %CPPDRV-4-CPU_FEATURE: R0/0: cpp_driver: CPP0: CPU lacks feature (AES HW-Assist (AES-NI)).  Performance may be sub-optimal.
+*Apr 23 01:39:39.532: %CPPDRV-3-GUEST_CPU_FEATURE: R0/0: cpp_driver: CPP0: Guest CPU lacks feature (Supplemental Streaming SIMD Extensions 3 (SSSE3)).
+*Apr 23 01:39:39.532: %CPPDRV-4-CPU_FEATURE: R0/0: cpp_driver: CPP0: CPU lacks feature (Streaming SIMD Extensions 4.1 (SSE4.1)).  Performance may be sub-optimal.
+*Apr 23 01:39:39.532: %CPPDRV-4-CPU_FEATURE: R0/0: cpp_driver: CPP0: CPU lacks feature (Streaming SIMD Extensions 4.2 (SSE4.2)).  Performance may be sub-optimal.
+*Apr 23 01:40:05.988: %IOSXE-3-PLATFORM: R0/0: cpp_cp: QFP:0.0 Thread:000 TS:00000000025106685836 %POSIX_PMD-3-MBUF_REDUCE: Failed to allocate 65536 packet buffers. Reduced to 51240.
+*Apr 23 01:40:11.141: %SMART_LIC-6-HA_ROLE_CHANGED: Smart Agent HA role changed to Active.
+*Apr 23 01:40:12.906: %LINK-3-UPDOWN: Interface GigabitEthernet6, changed state to down
+*Apr 23 01:40:12.920: %LINK-3-UPDOWN: Interface GigabitEthernet7, changed state to down
+*Apr 23 01:40:12.934: %LINK-3-UPDOWN: Interface GigabitEthernet8, changed state to down
+*Apr 23 01:40:12.942: %LINK-3-UPDOWN: Interface GigabitEthernet9, changed state to down
+*Apr 23 01:40:12.949: %LINK-3-UPDOWN: Interface GigabitEthernet10, changed state to down
+*Apr 23 01:40:12.968: %LINK-3-UPDOWN: Interface GigabitEthernet11, changed state to down
+*Apr 23 01:40:12.979: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet1 Physical Port Link Down 
+*Apr 23 01:40:12.980: %LINK-3-UPDOWN: Interface GigabitEthernet12, changed state to down
+*Apr 23 01:40:12.988: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet2 Physical Port Link Down 
+*Apr 23 01:40:12.988: %LINK-3-UPDOWN: Interface GigabitEthernet13, changed state to down
+*Apr 23 01:40:12.996: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet3 Physical Port Link Down 
+*Apr 23 01:40:12.997: %LINK-3-UPDOWN: Interface GigabitEthernet14, changed state to down
+*Apr 23 01:40:13.004: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet4 Physical Port Link Down 
+*Apr 23 01:40:13.005: %LINK-3-UPDOWN: Interface GigabitEthernet15, changed state to down
+*Apr 23 01:40:13.019: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet5 Physical Port Link Down 
+*Apr 23 01:40:13.021: %LINK-3-UPDOWN: Interface GigabitEthernet16, changed state to down
+*Apr 23 01:40:13.036: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet6 Physical Port Link Down 
+*Apr 23 01:40:13.038: %LINK-3-UPDOWN: Interface GigabitEthernet17, changed state to down
+*Apr 23 01:40:13.050: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet7 Physical Port Link Down 
+*Apr 23 01:40:13.053: %LINK-3-UPDOWN: Interface GigabitEthernet18, changed state to down
+*Apr 23 01:40:13.063: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet8 Physical Port Link Down 
+*Apr 23 01:40:13.063: %LINK-3-UPDOWN: Interface GigabitEthernet19, changed state to down
+*Apr 23 01:40:13.068: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet9 Physical Port Link Down 
+*Apr 23 01:40:13.068: %LINK-3-UPDOWN: Interface GigabitEthernet20, changed state to down
+*Apr 23 01:40:13.078: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet10 Physical Port Link Down 
+*Apr 23 01:40:13.078: %LINK-3-UPDOWN: Interface GigabitEthernet21, changed state to down
+*Apr 23 01:40:13.086: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet11 Physical Port Link Down 
+*Apr 23 01:40:13.086: %LINK-3-UPDOWN: Interface GigabitEthernet22, changed state to down
+*Apr 23 01:40:13.094: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet12 Physical Port Link Down 
+*Apr 23 01:40:13.096: %LINK-3-UPDOWN: Interface GigabitEthernet23, changed state to down
+*Apr 23 01:40:13.104: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet13 Physical Port Link Down 
+*Apr 23 01:40:13.104: %LINK-3-UPDOWN: Interface GigabitEthernet24, changed state to down
+*Apr 23 01:40:13.114: %IOSXE_RP_ALARM-6-INFO: ASSERT CRITICAL GigabitEthernet14 Physical Port Link Down 
+*Apr 23 01:40:13.118: %LINEPROTO-5-UPDOWN: Line protocol on Interface Lsmpi0, changed state to up
+*Apr 23 01:40:13.121: %LINEPROTO-5-UPDOWN: Line protocol on Interface EOBC0, changed state to up
+*Apr 23 01:40:13.123: %LINEPROTO-5-UPDOWN: Line protocol on Interface LIIN0, changed state to up
+*Apr 23 01:40:13.126: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to down
+*Apr 23 01:40:13.127: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to down
+*Apr 23 01:40:13.128: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet3, changed state to down
+*Apr 23 01:40:13.133: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet4, changed state to down
+*Apr 23 01:40:13.134: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet5, changed state to down
+*Apr 23 01:40:13.990: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet6, changed state to down
+*Apr 23 01:40:13.990: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet7, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet8, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet9, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet10, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet11, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet12, changed state to down
+*Apr 23 01:40:13.991: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet13, changed state to down
+*Apr 23 01:40:14.073: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet14, changed state to down
+*Apr 23 01:40:14.073: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet15, changed state to down
+*Apr 23 01:40:14.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet16, changed state to down
+*Apr 23 01:40:14.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet17, changed state to down
+*Apr 23 01:40:14.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet18, changed state to down
+*Apr 23 01:40:14.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet19, changed state to down
+*Apr 23 01:40:14.074: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet20, changed state to down
+*Apr 23 01:40:14.401: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet21, changed state to down
+*Apr 23 01:40:14.402: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet22, changed state to down
+*Apr 23 01:40:14.402: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet23, changed state to down
+*Apr 23 01:40:14.402: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet24, changed state to down
+*Apr 23 01:40:14.409: %SYS-7-NVRAM_INIT_WAIT_TIME: Waited 0 seconds for NVRAM to be available
+*Apr 23 01:40:14.615: %ONEP_BASE-6-SS_ENABLED: ONEP: Service set Base was enabled by Default
+*Apr 23 02:02:51.241: %LINK-5-CHANGED: Interface GigabitEthernet2, changed state to administratively down
+*Apr 23 02:02:51.350: %LINK-5-CHANGED: Interface GigabitEthernet4, changed state to administratively down
+*Apr 23 02:02:51.352: %LINK-5-CHANGED: Interface GigabitEthernet5, changed state to administratively down
+*Apr 23 02:02:51.389: %LINK-5-CHANGED: Interface GigabitEthernet3, changed state to administratively down
+*Apr 23 02:02:51.399: %SYS-5-CONFIG_P: Configured programmatically by process Setup from console as vty0
+*Apr 23 02:02:51.535: %LINK-5-CHANGED: Interface GigabitEthernet1, changed state to administratively down
+*Apr 23 02:02:53.181: %LINK-5-CHANGED: Interface GigabitEthernet6, changed state to administratively down
+*Apr 23 02:02:53.184: %LINK-5-CHANGED: Interface GigabitEthernet7, changed state to administratively down
+*Apr 23 02:02:53.186: %LINK-5-CHANGED: Interface GigabitEthernet8, changed state to administratively down
+*Apr 23 02:02:53.187: %LINK-5-CHANGED: Interface GigabitEthernet9, changed state to administratively down
+*Apr 23 02:02:53.189: %LINK-5-CHANGED: Interface GigabitEthernet10, changed state to administratively down
+*Apr 23 02:02:53.190: %LINK-5-CHANGED: Interface GigabitEthernet11, changed state to administratively down
+*Apr 23 02:02:53.192: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet1 Physical Port Link Down 
+*Apr 23 02:02:53.192: %LINK-5-CHANGED: Interface GigabitEthernet12, changed state to administratively down
+*Apr 23 02:02:53.194: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet2 Physical Port Link Down 
+*Apr 23 02:02:53.194: %LINK-5-CHANGED: Interface GigabitEthernet13, changed state to administratively down
+*Apr 23 02:02:53.195: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet3 Physical Port Link Down 
+*Apr 23 02:02:53.197: %LINK-5-CHANGED: Interface GigabitEthernet14, changed state to administratively down
+*Apr 23 02:02:53.198: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet4 Physical Port Link Down 
+*Apr 23 02:02:53.198: %LINK-5-CHANGED: Interface GigabitEthernet15, changed state to administratively down
+*Apr 23 02:02:53.200: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet5 Physical Port Link Down 
+*Apr 23 02:02:53.200: %LINK-5-CHANGED: Interface GigabitEthernet16, changed state to administratively down
+*Apr 23 02:02:53.201: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet6 Physical Port Link Down 
+*Apr 23 02:02:53.201: %LINK-5-CHANGED: Interface GigabitEthernet17, changed state to administratively down
+*Apr 23 02:02:53.203: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet7 Physical Port Link Down 
+*Apr 23 02:02:53.203: %LINK-5-CHANGED: Interface GigabitEthernet18, changed state to administratively down
+*Apr 23 02:02:53.204: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet8 Physical Port Link Down 
+*Apr 23 02:02:53.205: %LINK-5-CHANGED: Interface GigabitEthernet19, changed state to administratively down
+*Apr 23 02:02:53.206: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet9 Physical Port Link Down 
+*Apr 23 02:02:53.207: %LINK-5-CHANGED: Interface GigabitEthernet20, changed state to administratively down
+*Apr 23 02:02:53.209: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet10 Physical Port Link Down 
+*Apr 23 02:02:53.209: %LINK-5-CHANGED: Interface GigabitEthernet21, changed state to administratively down
+*Apr 23 02:02:53.210: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet11 Physical Port Link Down 
+*Apr 23 02:02:53.210: %LINK-5-CHANGED: Interface GigabitEthernet22, changed state to administratively down
+*Apr 23 02:02:53.212: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet12 Physical Port Link Down 
+*Apr 23 02:02:53.212: %LINK-5-CHANGED: Interface GigabitEthernet23, changed state to administratively down
+*Apr 23 02:02:53.213: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet13 Physical Port Link Down 
+*Apr 23 02:02:53.214: %LINK-5-CHANGED: Interface GigabitEthernet24, changed state to administratively down
+*Apr 23 02:02:53.215: %IOSXE_RP_ALARM-6-INFO: CLEAR CRITICAL GigabitEthernet14 Physical Port Link Down 
+*Apr 23 02:02:53.576: %SYS-5-RESTART: System restarted --
+Cisco IOS Software [Gibraltar], Virtual XE Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 16.12.3, RELEASE SOFTWARE (fc5)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2020 by Cisco Systems, Inc.
+Compiled Mon 09-Mar-20 21:50 by mcpre
+*Apr 23 02:02:53.594: %IOSXE_OIR-6-INSCARD: Card (rp) inserted in slot R1
+*Apr 23 02:02:53.595: %IOSXE_OIR-6-INSCARD: Card (fp) inserted in slot F0
+*Apr 23 02:02:53.595: %IOSXE_OIR-6-ONLINECARD: Card (fp) online in slot F0
+*Apr 23 02:02:53.718: %AN-6-AN_ABORTED_BY_CONSOLE_INPUT: Autonomic disabled due to User intervention on console. configure 'autonomic' to enable it.
+*Apr 23 02:02:54.532: %CRYPTO-6-ISAKMP_ON_OFF: ISAKMP is OFF
+*Apr 23 02:02:54.532: %CRYPTO-6-GDOI_ON_OFF: GDOI is OFF
+*Apr 23 02:02:59.631: %PNP-6-PNP_SAVING_TECH_SUMMARY: Saving PnP tech summary (pnp-tech-discovery-summary)... Please wait. Do not interrupt.
+*Apr 23 02:03:01.004: %SYS-5-CONFIG_P: Configured programmatically by process PnP Agent Discovery from console as vty0
+*Apr 23 02:03:02.027: %SYS-5-CONFIG_P: Configured programmatically by process PnP Agent Discovery from console as vty0
+*Apr 23 02:03:03.065: %SYS-5-CONFIG_P: Configured programmatically by process PnP Agent Discovery from console as vty0
+*Apr 23 02:03:14.137: %PKI-2-NON_AUTHORITATIVE_CLOCK: PKI functions can not be initialized until an authoritative time source, like NTP, can be obtained.
+*Apr 23 02:03:14.178: %SYS-5-CONFIG_P: Configured programmatically by process PnP Agent Discovery from console as vty0
+*Apr 23 02:03:15.146: %CRYPTO_ENGINE-5-KEY_ADDITION: A key named TP-self-signed-1590416503 has been generated or imported by crypto-engine
+*Apr 23 02:03:15.147: %SSH-5-ENABLED: SSH 1.99 has been enabled
+*Apr 23 02:03:15.181: %PNP-6-PNP_TECH_SUMMARY_SAVED_OK: PnP tech summary (pnp-tech-discovery-summary) saved successfully.
+*Apr 23 02:03:15.181: %PNP-6-PNP_DISCOVERY_STOPPED: PnP Discovery stopped (Config Wizard)
+*Apr 23 02:03:15.188: %PKI-4-NOCONFIGAUTOSAVE: Configuration was modified.  Issue "write memory" to save new IOS PKI configuration
+*Apr 23 02:03:15.352: %CRYPTO_ENGINE-5-KEY_ADDITION: A key named TP-self-signed-1590416503.server has been generated or imported by crypto-engine
+*Apr 23 02:03:24.844: %PKI-4-NOCONFIGAUTOSAVE: Configuration was modified.  Issue "write memory" to save new IOS PKI configuration
+*Apr 23 02:03:24.844: %SMART_LIC-6-EXPORT_CONTROLLED: Usage of export controlled features is not allowed
+*Apr 23 02:03:24.851: %CALL_HOME-6-CALL_HOME_ENABLED: Call-home is enabled by Smart Agent for Licensing.
+*Apr 23 02:16:44.257: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 02:33:20.381: %SYS-5-LOG_CONFIG_CHANGE: Console logging disabled
+*Apr 23 02:33:21.880: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 02:33:30.891: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 02:33:37.134: %LINK-3-UPDOWN: Interface GigabitEthernet23, changed state to up
+*Apr 23 02:33:38.134: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet23, changed state to up
+*Apr 23 02:33:55.941: % Multiple self signed certificates in config
+    certificate for trust point TP-self-signed-1590416503 ignored
+
+*Apr 23 02:33:56.000: %LINEPROTO-5-UPDOWN: Line protocol on Interface Loopback0, changed state to up
+*Apr 23 02:33:56.427: %OSPF-6-DFT_OPT: Protocol timers for fast convergence are Enabled.
+*Apr 23 02:33:56.739: %SYS-5-CONFIG_P: Configured programmatically by process Exec from console as console
+*Apr 23 02:33:56.739: %SYS-5-CONFIG_I: Configured from ftp://ftpuser:*@20.0.0.1/93ea47b6-7113-4dbc-bade-7e7831485a24.cfg by console
+*Apr 23 02:33:56.739: %SYS-5-CONFIG_C: Running-config file is Modified 
+*Apr 23 02:34:06.972: %LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up
+*Apr 23 02:34:06.989: %LINK-3-UPDOWN: Interface GigabitEthernet2, changed state to up
+*Apr 23 02:34:06.993: %LINK-3-UPDOWN: Interface GigabitEthernet3, changed state to up
+*Apr 23 02:34:07.018: %LINK-3-UPDOWN: Interface GigabitEthernet4, changed state to up
+*Apr 23 02:34:07.023: %LINK-3-UPDOWN: Interface GigabitEthernet5, changed state to up
+*Apr 23 02:34:07.134: %LINK-3-UPDOWN: Interface GigabitEthernet23, changed state to down
+*Apr 23 02:34:07.972: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to up
+*Apr 23 02:34:07.989: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to up
+*Apr 23 02:34:07.994: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet3, changed state to up
+*Apr 23 02:34:08.019: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet4, changed state to up
+*Apr 23 02:34:08.023: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet5, changed state to up
+*Apr 23 02:34:08.134: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet23, changed state to down
+*Apr 23 02:34:14.369: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on GigabitEthernet2 from LOADING to FULL, Loading Done
+*Apr 23 02:34:14.804: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Up 
+*Apr 23 02:34:15.235: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.4 on GigabitEthernet3 from LOADING to FULL, Loading Done
+*Apr 23 02:34:16.110: %BGP-5-ADJCHANGE: neighbor 10.10.100.13 Up 
+*Apr 23 02:43:57.630: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 03:36:37.905: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 03:54:45.196: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 04:00:31.781: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on GigabitEthernet2 from LOADING to FULL, Loading Done
+*Apr 23 04:00:31.868: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 04:10:32.124: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 05:44:42.876: %BGP-3-NOTIFICATION: sent to neighbor 10.10.100.1 4/0 (hold time expired) 0 bytes 
+*Apr 23 05:44:42.876: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 reset (BGP Notification sent)
+*Apr 23 05:44:42.877: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Down BGP Notification sent
+*Apr 23 05:44:42.877: %BGP_SESSION-5-ADJCHANGE: neighbor 10.10.100.1 IPv4 Unicast topology base removed from session  BGP Notification sent
+*Apr 23 05:52:59.991: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 active reset (BGP Notification sent)
+*Apr 23 05:52:59.991: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Up 
+*Apr 23 06:55:35.926: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 06:57:37.234: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 23 07:23:41.013: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 07:37:29.949: %BGP-3-NOTIFICATION: sent to neighbor 10.10.100.1 4/0 (hold time expired) 0 bytes 
+*Apr 23 07:37:29.950: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 reset (BGP Notification sent)
+*Apr 23 07:37:29.950: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Down BGP Notification sent
+*Apr 23 07:37:29.950: %BGP_SESSION-5-ADJCHANGE: neighbor 10.10.100.1 IPv4 Unicast topology base removed from session  BGP Notification sent
+*Apr 23 07:46:36.459: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 active reset (BGP Notification sent)
+*Apr 23 07:46:36.459: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Up 
+*Apr 23 07:53:48.298: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 10:16:42.763: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 23 10:35:35.968: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 01:21:01.801: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 01:35:03.943: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 01:38:19.889: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 24 01:55:27.135: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 05:51:51.598: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 06:15:37.826: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 07:12:03.069: %BGP-3-NOTIFICATION: sent to neighbor 10.10.100.1 4/0 (hold time expired) 0 bytes 
+*Apr 24 07:12:03.070: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 reset (BGP Notification sent)
+*Apr 24 07:12:03.070: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Down BGP Notification sent
+*Apr 24 07:12:03.070: %BGP_SESSION-5-ADJCHANGE: neighbor 10.10.100.1 IPv4 Unicast topology base removed from session  BGP Notification sent
+*Apr 24 07:20:23.903: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 active reset (BGP Notification sent)
+*Apr 24 07:20:23.903: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Up 
+*Apr 24 07:27:24.575: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 07:30:42.386: %BGP-3-NOTIFICATION: sent to neighbor 10.10.100.1 4/0 (hold time expired) 0 bytes 
+*Apr 24 07:30:42.387: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 reset (BGP Notification sent)
+*Apr 24 07:30:42.387: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Down BGP Notification sent
+*Apr 24 07:30:42.387: %BGP_SESSION-5-ADJCHANGE: neighbor 10.10.100.1 IPv4 Unicast topology base removed from session  BGP Notification sent
+*Apr 24 07:47:53.771: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 07:58:01.532: %BGP-5-NBR_RESET: Neighbor 10.10.100.1 active reset (Peer closed the session)
+*Apr 24 07:58:01.532: %BGP_SESSION-5-ADJCHANGE: neighbor 10.10.100.1 IPv4 Unicast topology base removed from session  Peer closed the session
+*Apr 24 07:58:05.280: %BGP-5-ADJCHANGE: neighbor 10.10.100.1 Up 
+*Apr 24 10:53:20.598: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 11:13:41.794: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 24 12:04:28.211: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 24 12:19:11.444: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 25 01:10:10.856: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on GigabitEthernet2 from LOADING to FULL, Loading Done
+*Apr 25 01:19:51.263: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:22:37.745: %SYS-5-CONFIG_P: Configured programmatically by process Exec from console as console
+*Apr 25 01:22:46.900: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:24:29.317: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on GigabitEthernet2 from FULL to DOWN, Neighbor Down: Interface down or detached
+*Apr 25 01:24:29.332: %SYS-5-CONFIG_P: Configured programmatically by process Exec from console as console
+*Apr 25 01:25:59.441: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel1, changed state to down
+*Apr 25 01:26:02.131: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel2, changed state to down
+*Apr 25 01:26:46.414: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to down
+*Apr 25 01:26:48.436: %LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up
+*Apr 25 01:26:49.436: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to up
+*Apr 25 01:29:48.515: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:34:09.234: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:34:53.005: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to down
+*Apr 25 01:34:58.454: %LINK-3-UPDOWN: Interface GigabitEthernet2, changed state to up
+*Apr 25 01:34:59.454: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to up
+*Apr 25 01:35:00.856: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:35:04.304: %EC-5-MINLINKS_MET: Port-channel Port-channel1 is up as its bundled ports (1) meets min-links
+*Apr 25 01:35:04.313: GigabitEthernet2 added as member-1 to port-channel1
+ 
+*Apr 25 01:35:06.313: %LINK-3-UPDOWN: Interface Port-channel1, changed state to up
+*Apr 25 01:35:07.313: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel1, changed state to up
+*Apr 25 01:35:19.851: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on Port-channel1 from LOADING to FULL, Loading Done
+*Apr 25 01:37:51.463: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:41:20.390: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.4 on GigabitEthernet3 from FULL to DOWN, Neighbor Down: Dead timer expired
+*Apr 25 01:43:04.501: %SYS-5-CONFIG_P: Configured programmatically by process Exec from console as console
+*Apr 25 01:43:47.612: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet3, changed state to down
+*Apr 25 01:43:58.502: %LINK-3-UPDOWN: Interface GigabitEthernet3, changed state to up
+*Apr 25 01:43:59.502: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet3, changed state to up
+*Apr 25 01:44:21.075: %EC-5-MINLINKS_MET: Port-channel Port-channel2 is up as its bundled ports (1) meets min-links
+*Apr 25 01:44:21.081: GigabitEthernet3 added as member-1 to port-channel2
+ 
+*Apr 25 01:44:23.081: %LINK-3-UPDOWN: Interface Port-channel2, changed state to up
+*Apr 25 01:44:24.081: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel2, changed state to up
+*Apr 25 01:44:35.365: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.4 on Port-channel2 from LOADING to FULL, Loading Done
+*Apr 25 01:44:51.181: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:47:29.994: %LINK-5-CHANGED: Interface GigabitEthernet2, changed state to administratively down
+*Apr 25 01:47:29.997: %EC-5-MINLINKS_NOTMET: Port-channel Port-channel1 is down bundled ports (0) doesn't meet min-links
+*Apr 25 01:47:30.000: GigabitEthernet2 taken out of port-channel1
+
+*Apr 25 01:47:30.994: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to down
+*Apr 25 01:47:32.001: %LINK-3-UPDOWN: Interface Port-channel1, changed state to down
+*Apr 25 01:47:32.002: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on Port-channel1 from FULL to DOWN, Neighbor Down: Interface down or detached
+*Apr 25 01:47:33.001: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel1, changed state to down
+*Apr 25 01:53:19.475: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:54:59.659: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 01:56:41.305: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to down
+*Apr 25 01:56:41.315: %SYS-5-CONFIG_P: Configured programmatically by process Exec from console as console
+*Apr 25 01:56:48.458: %LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up
+*Apr 25 01:56:49.459: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet1, changed state to up
+*Apr 25 01:56:52.079: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 02:17:48.472: %LINK-3-UPDOWN: Interface GigabitEthernet2, changed state to up
+*Apr 25 02:17:49.473: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet2, changed state to up
+*Apr 25 02:17:50.455: %EC-5-MINLINKS_MET: Port-channel Port-channel1 is up as its bundled ports (1) meets min-links
+*Apr 25 02:17:50.459: GigabitEthernet2 added as member-1 to port-channel1
+ 
+*Apr 25 02:17:52.459: %LINK-3-UPDOWN: Interface Port-channel1, changed state to up
+*Apr 25 02:17:53.459: %LINEPROTO-5-UPDOWN: Line protocol on Interface Port-channel1, changed state to up
+*Apr 25 02:18:03.289: %SYS-5-CONFIG_I: Configured from console by console
+*Apr 25 02:18:05.429: %OSPF-5-ADJCHG: Process 1, Nbr 10.1.254.3 on Port-channel1 from LOADING to FULL, Loading Done
+*Apr 25 02:45:44.590: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 25 03:00:10.736: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 25 04:04:33.446: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 
+*Apr 25 05:51:45.525: %SYS-6-TTY_EXPIRE_TIMER: (exec timer expired, tty 0 (0.0.0.0)), user 

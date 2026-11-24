@@ -1,0 +1,28 @@
+Interface              IP-Address      OK? Method Status                Protocol
+GigabitEthernet1       100.100.100.253 YES manual up                    up      
+GigabitEthernet2       unassigned      YES TFTP   up                    up      
+GigabitEthernet3       unassigned      YES TFTP   up                    up      
+GigabitEthernet4       10.10.100.2     YES TFTP   up                    up      
+GigabitEthernet5       10.10.100.14    YES TFTP   up                    up      
+GigabitEthernet6       unassigned      YES unset  administratively down down    
+GigabitEthernet7       unassigned      YES unset  administratively down down    
+GigabitEthernet8       unassigned      YES unset  administratively down down    
+GigabitEthernet9       unassigned      YES unset  administratively down down    
+GigabitEthernet10      unassigned      YES unset  administratively down down    
+GigabitEthernet11      unassigned      YES unset  administratively down down    
+GigabitEthernet12      unassigned      YES unset  administratively down down    
+GigabitEthernet13      unassigned      YES unset  administratively down down    
+GigabitEthernet14      unassigned      YES unset  administratively down down    
+GigabitEthernet15      unassigned      YES unset  administratively down down    
+GigabitEthernet16      unassigned      YES unset  administratively down down    
+GigabitEthernet17      unassigned      YES unset  administratively down down    
+GigabitEthernet18      unassigned      YES unset  administratively down down    
+GigabitEthernet19      unassigned      YES unset  administratively down down    
+GigabitEthernet20      unassigned      YES unset  administratively down down    
+GigabitEthernet21      unassigned      YES unset  administratively down down    
+GigabitEthernet22      unassigned      YES unset  administratively down down    
+GigabitEthernet23      20.0.0.2        YES manual down                  down    
+GigabitEthernet24      unassigned      YES unset  administratively down down    
+Loopback0              10.1.254.6      YES TFTP   up                    up      
+Port-channel1          10.1.200.18     YES manual up                    up      
+Port-channel2          10.1.200.22     YES manual up                    up      

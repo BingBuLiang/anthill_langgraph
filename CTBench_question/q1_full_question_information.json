@@ -1,0 +1,358 @@
+{
+  "question_number": 1,
+  "scenario_id": "b6395ced-06d7-4873-958d-375d5ffbe112",
+  "question": {
+    "title": "CTBench fault-localization question #1",
+    "text": "The question involves two major fault categories: route faults and port faults. Output format requirements: each line represents one fault; there must be no blank lines between lines; there must be no extra whitespace before, after, or inside each line; all symbols must use English characters.\nRoute fault output format: fault node;destination IP;fault root cause. Fault root causes include: (1) blackhole route; (2) missing static route; (3) incorrect static route; (4) ARP configuration error; (5) Layer 3 loop; (6) BGP configuration error; (7) OSPF configuration error; (8) loopback IP configuration conflict; (9) VXLAN configuration error; (10) L3VPN configuration error; (11) L2VPN configuration error; (12) ISIS configuration error; (13) SRV6-Policy tunnel planning error; (14) NAT external interface attribute misconfiguration or missing configuration; (15) NAT internal interface attribute misconfiguration or missing configuration; (16) global STP not enabled; (17) IP prefix list missing the corresponding user source IP address; (18) global VRRP hot standby redundancy protocol not enabled; (19) security policy rule does not permit the corresponding user. If multiple fault root causes exist, output each additional cause on a new line.\nPort fault output format: fault node;fault port;fault root cause. Fault root causes include: (1) shutdown; (2) interface IP error; (3) traffic congestion occupying port bandwidth; (4) MAC address configuration error; (5) VPN configuration missing; (6) OSPF configuration error; (7) MTU value misconfiguration; (8) host information collection function missing; (9) interface VLAN configuration error; (10) NAT external interface attribute misconfiguration or missing configuration; (11) NAT internal interface attribute misconfiguration or missing configuration; (12) port STP not enabled. If multiple fault root causes exist, output each additional cause on a new line.\nBe sure to provide the most specific fault root cause. Do not consider deploying NAT functions on Huawei firewalls in this question.\nRoute fault examples:\nTest-Zone1-Spine-01;192.168.1.1;blackhole route\nCore-Zone-Core-Switch-02;192.168.1.2;missing static route\nCore-Zone-Core-Switch-02;192.168.1.2;ARP configuration error\nPort fault examples:\nTest-Zone1-Border-Leaf-01;GE1/0/1;shutdown\nTest-Zone1-Server-Leaf-01;GE1/0/2;traffic congestion occupying port bandwidth\nTest-Zone1-Server-Leaf-01;GE1/0/2;interface IP error\nCore_SW_01 and Core_SW_02 corresponding Vlanif120 VRRP dual-master root cause. Constraint: do not look for faults on device Core_SW_02."
+  },
+  "standard_answer": {
+    "raw": "Core_SW_01;Vlanif120;interface IP error",
+    "faults": [
+      {
+        "node": "Core_SW_01",
+        "object": "Vlanif120",
+        "root_cause": "interface IP error",
+        "raw": "Core_SW_01;Vlanif120;interface IP error"
+      }
+    ]
+  },
+  "data_labels": {
+    "root_cause_count": 1,
+    "has_multiple_root_causes": false,
+    "root_cause_types": [
+      "interface IP error"
+    ],
+    "rca_category_labels": [
+      "C5"
+    ],
+    "rca_categories": [
+      {
+        "root_cause": "interface IP error",
+        "label": "C5",
+        "name": "Service, Management, and Other Operational Faults"
+      }
+    ]
+  },
+  "evidence_observability": {
+    "requires_indirect_observation": false,
+    "score": 1,
+    "tier": "O1",
+    "observation_pairs": [
+      {
+        "target_attributes": [
+          "interface_admin_oper_state",
+          "interface_l3_state"
+        ],
+        "direct_observation": {
+          "device": "Core_SW_01",
+          "command": "display ip interface brief",
+          "available": true
+        },
+        "degraded_indirect_observations": [],
+        "target_attributes_available": true
+      }
+    ],
+    "tier_name": "Full observability"
+  },
+  "golden_solution_path": {
+    "golden_solution_length": 5,
+    "path_steps": [
+      {
+        "step": 1,
+        "device_name": "Core_SW_01",
+        "command": "display interface brief",
+        "step_category": "Interface/Layer-2 state verification",
+        "key_evidence": [
+          "PHY: Physical",
+          "*down: administratively down",
+          "^down: standby"
+        ],
+        "support_faults": [
+          "Core_SW_01;Vlanif120;interface IP error"
+        ]
+      },
+      {
+        "step": 2,
+        "device_name": "Core_SW_01",
+        "command": "display current-configuration",
+        "step_category": "Configuration/mechanism-state verification",
+        "key_evidence": [
+          "!Software Version V800R023C10SPC100B313",
+          "!Last configuration was updated at 2026-04-25 05:49:49+00:00 by root",
+          "!Last configuration was saved at 2026-04-24 10:47:38+00:00 by root"
+        ],
+        "support_faults": [
+          "Core_SW_01;Vlanif120;interface IP error"
+        ]
+      },
+      {
+        "step": 3,
+        "device_name": "Core_SW_01",
+        "command": "display vrrp verbose",
+        "step_category": "Configuration/mechanism-state verification",
+        "key_evidence": [
+          "Vlanif10 | Virtual Router 1",
+          "State: Master",
+          "Virtual IP: 10.1.10.254"
+        ],
+        "support_faults": [
+          "Core_SW_01;Vlanif120;interface IP error"
+        ]
+      },
+      {
+        "step": 4,
+        "device_name": "Core_SW_01",
+        "command": "display vlan",
+        "step_category": "Interface/Layer-2 state verification",
+        "key_evidence": [
+          "The total number of vlans is: 11",
+          "--------------------------------------------------------------------------------",
+          "U: Up; D: Down; TG: Tagged; UT: Untagged;"
+        ],
+        "support_faults": [
+          "Core_SW_01;Vlanif120;interface IP error"
+        ]
+      },
+      {
+        "step": 5,
+        "device_name": "Core_SW_01",
+        "command": "display lldp neighbor brief",
+        "step_category": "Adjacency/forwarding-table verification",
+        "key_evidence": [
+          "Local Interface Exptime(s) Neighbor Interface Neighbor Device",
+          "-------------------------------------------------------------------------------------",
+          "GE1/0/1 93 GE1/0/1 Core_SW_02"
+        ],
+        "support_faults": [
+          "Core_SW_01;Vlanif120;interface IP error"
+        ]
+      }
+    ],
+    "conclusion": [
+      {
+        "node": "Core_SW_01",
+        "object": "Vlanif120",
+        "root_cause": "interface IP error",
+        "answer_line": "Core_SW_01;Vlanif120;interface IP error"
+      }
+    ],
+    "component_tier": "High (>=5 steps)",
+    "golden_evidence_step_count": 5,
+    "analysis_tier": "Long",
+    "analysis_rule": "RCA: golden_solution_length <= 4 -> Short; golden_solution_length > 4 -> Long"
+  },
+  "fault-propagation_chain": {
+    "root_cause_coverage": {
+      "standard_answer_root_cause_count": 1,
+      "propagation_chain_count": 1,
+      "one_chain_per_root_cause": true
+    },
+    "total_propagation_step_count": 4,
+    "component_tier": "FPC-Low (<=4 steps)",
+    "topology_graph": {
+      "nodes": [
+        {
+          "id": "service_impact:observed_symptom",
+          "label": "VRRP on Vlanif120 is in an abnormal dual-master state, which can make gateway forwarding unstable.",
+          "role": "observed_service_impact",
+          "vendor": "NotApplicable",
+          "type": "Service Impact",
+          "metadata_source": "rule:name:service_impact"
+        },
+        {
+          "id": "device:Core_SW_01",
+          "label": "Core_SW_01",
+          "role": "root_cause_device",
+          "vendor": "Huawei",
+          "type": "Switch",
+          "metadata_source": "metadata:new_report\\园区组网节点备份.json:image:ce12800"
+        }
+      ],
+      "edges": [
+        {
+          "source": "device:Core_SW_01",
+          "target": "service_impact:observed_symptom",
+          "relation": "causal_propagation_order",
+          "evidence_source": "fault-propagation_chain"
+        }
+      ],
+      "topological_scale": {
+        "node_count": 2,
+        "edge_count": 1
+      }
+    },
+    "root_cause_answers": [
+      "Core_SW_01;Vlanif120;interface IP error"
+    ],
+    "business_impact": "VRRP on Vlanif120 is in an abnormal dual-master state, which can make gateway forwarding unstable.",
+    "propagation_chains": [
+      {
+        "chain_id": 1,
+        "root_kind": "interface_ip",
+        "root_cause": {
+          "node": "Core_SW_01",
+          "object": "Vlanif120",
+          "root_cause": "interface IP error"
+        },
+        "root_cause_text": "Core_SW_01;Vlanif120;interface IP error",
+        "arrow_summary": "Root Cause[Core_SW_01/Vlanif120/interface_ip] -> E_l3_gateway_mismatch -> E_route_or_arp_failure -> Service Impact",
+        "causal_step_count": 4,
+        "intermediate_state_count": 2,
+        "primary_plane": "data_plane",
+        "primary_layer": "interface_l3_addressing",
+        "propagation_steps": [
+          {
+            "stage": "F_root",
+            "topology_node": "device:Core_SW_01",
+            "plane": "data_plane",
+            "layer": "interface_l3_addressing",
+            "fpc_role": "root_cause",
+            "description": "Root cause: Core_SW_01 has an interface IP address error on Vlanif120."
+          },
+          {
+            "stage": "E_l3_gateway_mismatch",
+            "topology_node": "device:Core_SW_01",
+            "plane": "data_plane",
+            "layer": "interface_l3_addressing",
+            "fpc_role": "intermediate_state",
+            "description": "The Layer-3 gateway state on Core_SW_01 is inconsistent, so hosts using Vlanif120 cannot rely on the expected next hop."
+          },
+          {
+            "stage": "E_route_or_arp_failure",
+            "topology_node": "device:Core_SW_01",
+            "plane": "data_plane",
+            "layer": "arp_and_route_resolution",
+            "fpc_role": "intermediate_state",
+            "description": "Address resolution or MAC learning for Vlanif120 becomes unreliable, preventing stable forwarding adjacency."
+          },
+          {
+            "stage": "S_impact",
+            "topology_node": "service_impact:observed_symptom",
+            "plane": "service_plane",
+            "layer": "service_reachability",
+            "fpc_role": "observed_impact",
+            "description": "Observed service impact: VRRP on Vlanif120 is in an abnormal dual-master state, which can make gateway forwarding unstable."
+          }
+        ]
+      }
+    ]
+  },
+  "network_heterogeneity": {
+    "level": "H-Low",
+    "heterogeneity_count": 1,
+    "vendor_count": 1,
+    "type_count": 1,
+    "device_count": 1,
+    "vendor_counts": {
+      "Huawei": 1
+    },
+    "type_counts": {
+      "Core Switch": 1
+    },
+    "key_devices": [
+      {
+        "device": "Core_SW_01",
+        "vendor": "Huawei",
+        "type": "Core Switch"
+      }
+    ],
+    "analysis_level": "H-Low",
+    "analysis_rule": "RCA: heterogeneity_count = 1 -> H-Low; heterogeneity_count > 1 -> H-High"
+  },
+  "protocol_complexity": {
+    "mechanism_count": 9,
+    "representative_mechanisms": [
+      {
+        "name": "arp_neighbor",
+        "source_roles": [
+          "diagnostic",
+          "propagation"
+        ]
+      },
+      {
+        "name": "configuration_semantics",
+        "source_roles": [
+          "diagnostic"
+        ]
+      },
+      {
+        "name": "interface_admin_state",
+        "source_roles": [
+          "diagnostic",
+          "observability"
+        ]
+      },
+      {
+        "name": "interface_l3",
+        "source_roles": [
+          "root_cause",
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "l3_routing",
+        "source_roles": [
+          "propagation"
+        ]
+      },
+      {
+        "name": "ospf",
+        "source_roles": [
+          "propagation"
+        ]
+      },
+      {
+        "name": "physical_adjacency",
+        "source_roles": [
+          "diagnostic",
+          "propagation"
+        ]
+      },
+      {
+        "name": "vlan",
+        "source_roles": [
+          "diagnostic",
+          "root_cause",
+          "propagation"
+        ]
+      },
+      {
+        "name": "vrrp",
+        "source_roles": [
+          "diagnostic",
+          "propagation"
+        ]
+      }
+    ],
+    "protocol_sources": {
+      "root_cause_protocols": [
+        "interface_l3",
+        "vlan"
+      ],
+      "diagnostic_protocols": [
+        "interface_admin_state",
+        "configuration_semantics",
+        "vrrp",
+        "vlan",
+        "arp_neighbor",
+        "physical_adjacency"
+      ],
+      "propagation_protocols": [
+        "arp_neighbor",
+        "interface_l3",
+        "l3_routing",
+        "ospf",
+        "physical_adjacency",
+        "vlan",
+        "vrrp"
+      ],
+      "observability_protocols": [
+        "interface_admin_state",
+        "interface_l3"
+      ]
+    },
+    "analysis_tier": "High",
+    "analysis_rule": "RCA: mechanism_count <= 7 -> Low/Moderate; mechanism_count > 7 -> High"
+  }
+}

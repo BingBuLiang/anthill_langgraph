@@ -1,0 +1,13 @@
+2026-04-25 05:58:35.140 
+ Memory utilization statistics at 2026-04-25 05:58:35+00:00
+ System Total Memory Is: 440401920 bytes
+ Total Memory Used Is: 247439912 bytes
+ Memory Using Percentage Is: 56%
+ (The statistics count only management-plane memory resources.)
+ --------------------------slot 11------------------------------------
+ Device Total Memory Is: 4137697280 bytes
+ Total Memory Used Is: 2203137024 bytes
+ Memory Using Percentage Is: 53%
+ Device Total Dynamic Memory Is: 2711633920 bytes
+ Total Dynamic Memory Used Is: 1124093952 bytes
+ Dynamic Memory Using Percentage Is: 41%

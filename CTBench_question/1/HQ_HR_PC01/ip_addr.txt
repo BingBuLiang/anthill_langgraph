@@ -1,0 +1,12 @@
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host 
+       valid_lft forever preferred_lft forever
+78: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/ether fe:6d:a1:b6:64:ba brd ff:ff:ff:ff:ff:ff
+    inet 10.1.30.225/24 brd 10.1.30.255 scope global dynamic eth0
+       valid_lft 160688sec preferred_lft 160688sec
+    inet6 fe80::fc6d:a1ff:feb6:64ba/64 scope link 
+       valid_lft forever preferred_lft forever

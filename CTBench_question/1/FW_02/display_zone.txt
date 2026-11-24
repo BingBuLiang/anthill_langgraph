@@ -1,0 +1,26 @@
+2026-04-25 05:58:38.950 
+local
+ priority is 100
+ interface of the zone is (0):
+#
+trust
+ priority is 85
+ interface of the zone is (3):
+    GigabitEthernet0/0/0
+    Eth-Trunk3
+    Eth-Trunk2
+#
+untrust
+ priority is 5
+ interface of the zone is (1):
+    Eth-Trunk5
+#
+dmz
+ priority is 50
+ interface of the zone is (1):
+    Eth-Trunk4
+#
+Heartbeat
+ priority is 1
+ interface of the zone is (1):
+    Eth-Trunk1

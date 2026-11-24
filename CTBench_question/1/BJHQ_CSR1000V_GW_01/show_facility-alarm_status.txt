@@ -1,0 +1,18 @@
+System Totals  Critical: 1  Major: 0  Minor: 0
+
+Source                     Time                   Severity      Description [Index]
+------                     ------                 --------      -------------------
+GigabitEthernet1           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet2           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet3           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet4           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet5           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet6           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet7           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet8           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet9           Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet10          Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet11          Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet12          Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]
+GigabitEthernet13          Apr 23 2026 02:34:07   CRITICAL      Physical Port Link Down [1]
+GigabitEthernet14          Apr 23 2026 02:02:53   INFO          Physical Port Administrative State Down [2]

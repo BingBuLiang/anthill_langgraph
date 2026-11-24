@@ -1,0 +1,17 @@
+Flags: * - Backup  
+BD   : bridge-domain   Age : dynamic MAC learned time in seconds
+-------------------------------------------------------------------------------
+MAC Address    VLAN/VSI/BD   Learned-From        Type                Age
+-------------------------------------------------------------------------------
+f69d-1d37-6365 60/-/-        GE1/0/6             dynamic                  -
+46b3-e709-45dd 60/-/-        GE1/0/4             dynamic                  -
+3899-4011-0100 50/-/-        GE1/0/3             dynamic                  -
+0cd2-62e3-0000 211/-/-       Eth-Trunk2          dynamic                  -
+0c60-609b-0000 210/-/-       Eth-Trunk1          dynamic                  -
+f69d-1d37-6365 60/-/-        GE1/0/6             dynamic                  -
+46b3-e709-45dd 60/-/-        GE1/0/4             dynamic                  -
+3899-4011-0100 50/-/-        GE1/0/3             dynamic                  -
+0cd2-62e3-0000 211/-/-       Eth-Trunk2          dynamic                  -
+0c60-609b-0000 210/-/-       Eth-Trunk1          dynamic                  -
+-------------------------------------------------------------------------------
+Total items: 10

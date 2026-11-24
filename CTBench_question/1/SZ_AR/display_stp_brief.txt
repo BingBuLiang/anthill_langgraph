@@ -1,0 +1,9 @@
+ Protocol Status       :Disabled 
+ Protocol Standard     :IEEE 802.1s
+ Version               :3
+ CIST Bridge Priority  :32768
+ MAC address           :38ba-6105-5801
+ Max age(s)            :20
+ Forward delay(s)      :15
+ Hello time(s)         :2
+ Max hops              :20

@@ -1,0 +1,1 @@
+Info: The configuration takes effect on the current user terminal interface only.

@@ -1,0 +1,14 @@
+
+Destinations : 3	Routes : 3
+
+Destination: ::1/128                                     Protocol  : Direct
+NextHop    : ::1                                         Preference: 0
+Interface  : InLoop0                                     Cost      : 0
+
+Destination: FE80::/10                                   Protocol  : Direct
+NextHop    : ::                                          Preference: 0
+Interface  : InLoop0                                     Cost      : 0
+
+Destination: FF00::/8                                    Protocol  : Direct
+NextHop    : ::                                          Preference: 0
+Interface  : NULL0                                       Cost      : 0

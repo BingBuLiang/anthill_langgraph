@@ -1,0 +1,2 @@
+                                     ^
+Error: Incomplete command found at '^' position.

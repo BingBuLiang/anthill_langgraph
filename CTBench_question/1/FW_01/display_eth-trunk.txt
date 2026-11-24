@@ -1,0 +1,83 @@
+2026-04-25 05:58:09.140 
+Eth-Trunk1's state information is:
+Local:
+LAG ID: 1                   WorkingMode: STATIC                               
+Preempt Delay: Disabled     Hash arithmetic: According to flow                
+System Priority: 32768      System ID: 0c60-609b-0000                         
+Least Active-linknumber: 1  Max Active-linknumber: 8                          
+Operate status: up          Number Of Up Port In Trunk: 2                     
+--------------------------------------------------------------------------------
+ActorPortName          Status   PortType PortPri PortNo PortKey PortState Weight
+GigabitEthernet1/0/5   Selected 10GE     32768   1      321     10111100  1     
+GigabitEthernet1/0/6   Selected 10GE     32768   2      321     10111100  1     
+
+Partner:
+--------------------------------------------------------------------------------
+ActorPortName          SysPri   SystemID        PortPri PortNo PortKey PortState
+GigabitEthernet1/0/5   32768    0cd2-62e3-0000  32768   1      321     10111100
+GigabitEthernet1/0/6   32768    0cd2-62e3-0000  32768   2      321     10111100
+    
+Eth-Trunk2's state information is:
+Local:
+LAG ID: 2                   WorkingMode: STATIC                               
+Preempt Delay: Disabled     Hash arithmetic: According to flow                
+System Priority: 32768      System ID: 0c60-609b-0000                         
+Least Active-linknumber: 1  Max Active-linknumber: 8                          
+Operate status: up          Number Of Up Port In Trunk: 1                     
+--------------------------------------------------------------------------------
+ActorPortName          Status   PortType PortPri PortNo PortKey PortState Weight
+GigabitEthernet1/0/1   Selected 10GE     32768   3      577     10111100  1     
+
+Partner:
+--------------------------------------------------------------------------------
+ActorPortName          SysPri   SystemID        PortPri PortNo PortKey PortState
+GigabitEthernet1/0/1   32768    3818-0011-1200  32768   3      545     10111100
+    
+Eth-Trunk3's state information is:
+Local:
+LAG ID: 3                   WorkingMode: STATIC                               
+Preempt Delay: Disabled     Hash arithmetic: According to flow                
+System Priority: 32768      System ID: 0c60-609b-0000                         
+Least Active-linknumber: 1  Max Active-linknumber: 8                          
+Operate status: up          Number Of Up Port In Trunk: 1                     
+--------------------------------------------------------------------------------
+ActorPortName          Status   PortType PortPri PortNo PortKey PortState Weight
+GigabitEthernet1/0/2   Selected 10GE     32768   4      833     10111100  1     
+
+Partner:
+--------------------------------------------------------------------------------
+ActorPortName          SysPri   SystemID        PortPri PortNo PortKey PortState
+GigabitEthernet1/0/2   32768    3819-0011-1200  32768   4      801     10111100
+    
+Eth-Trunk4's state information is:
+Local:
+LAG ID: 4                   WorkingMode: STATIC                               
+Preempt Delay: Disabled     Hash arithmetic: According to flow                
+System Priority: 32768      System ID: 0c60-609b-0000                         
+Least Active-linknumber: 1  Max Active-linknumber: 8                          
+Operate status: up          Number Of Up Port In Trunk: 1                     
+--------------------------------------------------------------------------------
+ActorPortName          Status   PortType PortPri PortNo PortKey PortState Weight
+GigabitEthernet1/0/4   Selected 10GE     32768   5      1089    10111100  1     
+
+Partner:
+--------------------------------------------------------------------------------
+ActorPortName          SysPri   SystemID        PortPri PortNo PortKey PortState
+GigabitEthernet1/0/4   32768    381a-0011-1200  32768   1      289     10111100
+    
+Eth-Trunk5's state information is:
+Local:
+LAG ID: 5                   WorkingMode: STATIC                               
+Preempt Delay: Disabled     Hash arithmetic: According to flow                
+System Priority: 32768      System ID: 0c60-609b-0000                         
+Least Active-linknumber: 1  Max Active-linknumber: 8                          
+Operate status: up          Number Of Up Port In Trunk: 1                     
+--------------------------------------------------------------------------------
+ActorPortName          Status   PortType PortPri PortNo PortKey PortState Weight
+GigabitEthernet1/0/3   Selected 10GE     32768   6      1345    10111100  1     
+
+Partner:
+--------------------------------------------------------------------------------
+ActorPortName          SysPri   SystemID        PortPri PortNo PortKey PortState
+GigabitEthernet1/0/3   32768    001e-f624-de00  32768   1      1       10111100
+    

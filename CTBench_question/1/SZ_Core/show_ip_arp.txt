@@ -1,0 +1,13 @@
+
+Flags: * - Adjacencies learnt on non-active FHRP router
+       + - Adjacencies synced via CFSoE
+       # - Adjacencies Throttled for Glean
+       D - Static Adjacencies attached to down interface
+
+IP ARP Table for context default
+Total number of entries: 4
+Address         Age       MAC Address     Interface
+10.3.10.1       00:09:12  fa08.e368.c332  Vlan10          
+10.3.20.1       00:02:26  aa66.cf27.0c7f  Vlan20          
+10.3.30.1       00:00:16  aee5.fb42.c83b  Vlan30          
+10.3.100.1      00:15:02  3888.0511.0100  Vlan100         

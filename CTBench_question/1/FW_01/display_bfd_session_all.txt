@@ -1,0 +1,2 @@
+2026-04-25 05:58:11.500 
+Error: Please enable BFD in global mode first.

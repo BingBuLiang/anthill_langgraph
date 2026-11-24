@@ -1,0 +1,4 @@
+Local Intf                     Neighbor Dev         Neighbor Intf        Exptime (sec)
+--------------------------------------------------------------------------------------
+Ethernet1/0/0                  SW-DMZ-ACC-01        GE1/0/3                        116
+Ethernet2/1/9                  HQ-DHCP-Server       Ethernet2/1/9                  113
