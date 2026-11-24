@@ -399,8 +399,6 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         return _parse_peer_detail(command, payload)
     if command.operation == READ_LLDP_NEIGHBORS:
         return _parse_lldp_neighbors(command, payload)
-    if command.operation == READ_VRRP_STATUS:
-        return _parse_vrrp_status(command, payload)
     raise ValueError(f"no parser for {command.operation}")
 
 
