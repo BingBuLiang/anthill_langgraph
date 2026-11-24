@@ -1,46 +1,18 @@
-r"""Composition Root：把入口依赖组装成 `DiagnosisApplication`。
-
-**装配内容**
-
-```text
-.env (python-dotenv)
-  -> LabEnvironment.from_env()        # 已部署实验的 Engine / 实验名
-  -> VerificationCaseApplication      # 解释 + 核定 + Scoping + L2/L3 (+ 可选验证)
-```
-
-**为什么在这里组装**
-
-只有组合根允许依赖具体实现（Containerlab 适配器、内存账本、Fake/脚本 Planner）。
-业务模块只依赖自己的 Port，不 import 入口模块。装配失败（例如 ``.env`` 缺项）
-直接抛 `LabConfigurationError`，由 CLI 报告，不会创建半个 Case。
-
-**关于 plans**
-
-`plans` 是可选参数：它是 L3 的开发测试入口，用于在没有 General Diagnosis 的情况下
-单独驱动 Verifier / Registry / Checker。正常诊断不传它——那时 `start()` 只完成
-“解释 → 核定 → 建范围”。
-
-**关于 scoping_agent**
-
-`scoping_agent` 是可选的：确定性解释处理不了的自然语言部分交给它补齐。
-仓库里还没有具体模型适配器，因此默认不注入；此时缺症状的任务会被明确拒绝，
-其他缺口只记录在 notes 里。接入 LLM 时在这里构造实现即可，
-`VerificationCaseApplication` 与 CLI 都不需要改。
-
-**尚未装配**
-
-General Diagnosis Agent、L5 决策与 LangGraph 工作流都还没有
-实现，因此这里不伪造它们的构造方式。等这些模块落地后，只需替换本函数，
-CLI 与 `DiagnosisApplication` 契约保持不变。
-"""
+"""Composition root for initialization, scripted verification and live diagnosis."""
 
 from collections.abc import Sequence
+from os import environ
 from pathlib import Path
 
-from anthill.case.application import VerificationCaseApplication
+from dotenv import dotenv_values
+
+from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
+from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.diagnosis.scoping import ScopingAgent
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
 
 
@@ -50,6 +22,8 @@ def build_application(
     dotenv_path: str | Path = DEFAULT_DOTENV_PATH,
     scoping_agent: ScopingAgent | None = None,
     state_db: str | Path | None = None,
+    live_agents: bool = False,
+    model: str | None = None,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -67,9 +41,24 @@ def build_application(
             或 endpoint / 实验名非法。
     """
     environment = LabEnvironment.from_env(dotenv_path=dotenv_path)
+    config = {**dotenv_values(dotenv_path), **environ} if live_agents else {}
+    if live_agents and not config.get("OPENAI_API_KEY"):
+        raise ValueError("OPENAI_API_KEY is required for live diagnosis")
+    if live_agents and state_db is None:
+        raise ValueError("live diagnosis requires --state-db for the audit trace")
+
+    def model_factory(trace: DiagnosisTrace) -> OpenAIStructuredModel:
+        return OpenAIStructuredModel(
+            trace, api_key=config.get("OPENAI_API_KEY"), base_url=config.get("OPENAI_BASE_URL"),
+            model=model,
+        )
+
     return VerificationCaseApplication(
         environment=environment,
         plans=plans,
+        quotas={**DEFAULT_QUOTAS, BudgetResource.VERIFY_STEP: 8} if live_agents else DEFAULT_QUOTAS,
+        model_factory=model_factory if live_agents else None,
+        max_rounds=2 if live_agents else 4,
         scoping_agent=scoping_agent,
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
     )

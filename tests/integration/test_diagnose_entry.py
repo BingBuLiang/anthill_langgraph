@@ -23,14 +23,20 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from pydantic import BaseModel
 
+from anthill.case.application import VerificationCaseApplication
+from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.context_pack import ContextPack
+from anthill.contracts.enums import BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
+from anthill.network.environment import LabEnvironment
 
 LAB = "ebgp-evidence-p0"
 ENDPOINT = "ssh://server4"
@@ -1032,6 +1038,7 @@ from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_state import DiscoveryAttemptStatus
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.entrypoints.cli import main
+from anthill.network.environment import LabEnvironment
 
 phase, marker, *arguments = sys.argv[1:]
 
@@ -1329,3 +1336,101 @@ def test_stale_discovery_worker_cannot_commit_after_another_scope_update(
     assert state["executions"] == state["events"] == state["evidence"] == []
     assert state["attempts"][0]["status"] == "UNCERTAIN"
     assert state["budget"]["used"] == {"NETWORK_READ": 1}
+
+
+async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
+    tmp_path: Path, fake_docker, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    store = SQLiteDomainStore(tmp_path / "diagnosis.sqlite")
+    case_id = "case:supervisor"
+    selector = {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T]
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                # ISP is installed; the proposal cannot bypass the operator's read ceiling.
+                return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
+            if role == "diagnosis.verifier":
+                return schema.model_validate({
+                    "goal_id": payload["goal"].goal_id,
+                    "claims": [{
+                        "claim": {
+                            "subject": {
+                                "object_type": "BGP_ROUTE",
+                                "identity": {"device": "CE", **selector},
+                            },
+                            "predicate": "EXISTS",
+                            "scope": {"device": "CE"},
+                        },
+                        "role": "DECISIVE",
+                        "relevance": "Tests the CE selected route.",
+                    }],
+                })
+
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            hypothesis = {"ref": "H1", "mechanism": "CE has no selected route",
+                          "rationale": "The symptom is consistent with a missing route."}
+            if revision == 3:
+                finding = context.finding_summary[0].finding
+                assert finding.assertion_truth is TruthValue.FALSE
+                assert finding.finding_id in payload["feedback"].finding_refs
+                with store.transaction(write=False) as tx:
+                    assert finding in tx.findings(case_id)
+                return schema.model_validate({
+                    "hypotheses": [{
+                        **hypothesis, "assessment": "STRENGTHENED",
+                        "finding_refs": [finding.finding_id],
+                    }],
+                    "critical_unknowns": [],
+                    "abstain": "The cause of the missing route is unknown.",
+                })
+            if revision in {1, 2}:
+                expected = "ASSIGNMENT_REJECTED" if revision == 1 else "UNSUPPORTED"
+                assert payload["feedback"].stop_reason == expected
+                assert not payload["feedback"].observation_refs
+            return schema.model_validate({
+                "hypotheses": [hypothesis],
+                "critical_unknowns": [{
+                    "ref": "U1", "question": "Does the selected route exist?",
+                    "hypothesis_refs": ["H1"],
+                }],
+                "verify_hypothesis": {
+                    "requested_operation": (
+                        "READ_BGP_PRE_POLICY" if revision == 1 else "READ_BGP_ROUTE"
+                    ),
+                    "goal": {
+                        "goal_id": f"goal:{revision}", "case_id": case_id,
+                        "diagnosis_revision": revision, "question": "Does the route exist?",
+                        "purpose": "RESOLVE_CAUSAL_LINK",
+                        "requested_scope_ref": context.investigation_scope.scope_id,
+                        "evaluation_context_ref": f"eval:{case_id}",
+                        "expected_decision_impact": "Distinguish route absence.",
+                        "critical_unknown_refs": ["U1"],
+                    },
+                    "targets": [{"device": "ISP" if revision == 0 else "CE", **selector}],
+                },
+            })
+
+    app = VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+    )
+    outcome = await app.start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="scenario:supervisor",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+        requested_read_devices={"CE"},
+    ))
+
+    assert outcome.status is CaseStatus.ABSTAINED
+    assert outcome.context_pack is not None
+    assert len([argv for argv in fake_docker.calls() if argv[2] == "exec"]) == 1
+    recovered = recover_diagnosis_trace(store, case_id)
+    assert recovered["checkpoint_status"] == "COMPLETE"
+    assert recovered["events"] == list(outcome.diagnosis_trace)

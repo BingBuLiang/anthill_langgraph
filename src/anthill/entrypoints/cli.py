@@ -33,6 +33,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
+from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -57,15 +58,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnose = commands.add_parser("diagnose", help="Start or preview an RCA Case")
     diagnose.add_argument("--input", type=Path, required=True, help="Scenario JSON path")
-    diagnose.add_argument(
+    agents = diagnose.add_mutually_exclusive_group()
+    agents.add_argument(
         "--plan",
         type=Path,
         default=None,
         help=(
-            "Optional development-only verification plan JSON; "
-            "without it the run stops after task interpretation, policy resolution and scoping"
+            "Optional development-only verification plan JSON. "
+            "Use --live-agents for model-backed diagnosis or omit both to initialize only"
         ),
     )
+    agents.add_argument(
+        "--live-agents", action="store_true",
+        help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
+    )
+    diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
     diagnose.add_argument(
         "--request-device",
         action="append",
@@ -119,11 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Actually invoke the wired Case application (otherwise preview only)",
     )
-    resume = commands.add_parser("resume", help="Recover a persisted discovery Case")
+    resume = commands.add_parser("resume", help="Recover a persisted Case")
     resume.add_argument("--case-id", required=True)
     resume.add_argument("--state-db", type=Path, required=True)
     resume.add_argument("--dotenv", type=Path, default=Path(".env"))
-    resume.add_argument(
+    recovery = resume.add_mutually_exclusive_group()
+    recovery.add_argument(
+        "--diagnosis", action="store_true", help="Export a diagnosis checkpoint and audit trace"
+    )
+    recovery.add_argument(
         "--execute", action="store_true", help="Continue open needs against the original lab"
     )
     return parser
@@ -222,7 +233,8 @@ async def _diagnose(args: argparse.Namespace) -> int:
 
     agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
     app = build_application(
-        plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db
+        plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
+        live_agents=args.live_agents, model=args.model,
     )
     outcome = await app.start(command)
     print(outcome.model_dump_json(indent=2))
@@ -232,6 +244,11 @@ async def _diagnose(args: argparse.Namespace) -> int:
 async def _resume(args: argparse.Namespace) -> int:
     if not args.state_db.is_file():
         raise ValueError(f"state database does not exist: {args.state_db}")
+    if args.diagnosis:
+        store = SQLiteDomainStore(args.state_db)
+        snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return 0
     if args.execute:
         app = build_application(dotenv_path=args.dotenv, state_db=args.state_db)
         result = await app.resume_discovery(args.case_id)

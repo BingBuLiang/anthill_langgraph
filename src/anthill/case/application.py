@@ -5,16 +5,17 @@ r"""Case Application：把一次 `StartDiagnosisCommand` 变成一次受约束�
 ```text
 StartDiagnosisCommand (question + 操作者请求)
   -> DraftInterpretation   u -> (ĝ?, π̂_u, ω̂, η̂)          # 确定性规则，允许无症状
-  -> [有缺口且有 Agent] ScopingAgent.interpret            # 自然语言兜底
   -> 连接已部署实验（Containerlab，只读）                  # 可信节点清单
   -> ResolvePolicy         π = f(π_host, π̂_u, C_t)       # 核定真实授权
+  -> [可选] ScopingAgent.interpret                        # 提议后重新核定授权
   -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
   -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
   -> [可选] 一轮受控发现    规划 -> 准入 -> 至多 N 次只读 -> 证据 -> 关系 -> 需求评估
-  -> [可选] 开发用 Claim Plan -> Host 收窄出 granted_scope -> Verification Agent
+  -> [可选] Supervisor -> verify_hypothesis 工具 -> Verification Agent
+  -> [开发入口] 预置 Claim Plan -> Verification Agent
 ```
 
 **为什么解释分成两步**
@@ -52,7 +53,7 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
 - 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
   Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
-- 没有 Claim Plan 时不跑验证，只完成解释、核定与建范围，结果记为 `CREATED`。
+- 没有配置诊断 Agent 或 Claim Plan 时完成初始化，结果记为 `CREATED`。
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ from uuid import uuid4
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
+from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_progress import DiscoveryAttempt
@@ -79,6 +81,7 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
+from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -101,7 +104,7 @@ from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -112,6 +115,8 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
@@ -122,6 +127,7 @@ from anthill.diagnosis.scoping import (
     detect_gaps,
     merge_interpretation,
 )
+from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -148,6 +154,7 @@ from anthill.network.frr import (
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
@@ -239,7 +246,7 @@ class _Assembly:
 
 
 class VerificationCaseApplication:
-    r"""装配 L1 初始化链路；若提供 Claim Plan，再委派一次 L3/L4 验证。
+    r"""装配初始化、模型驱动诊断或开发用预置计划验证。
 
     Attributes:
         environment: 已部署实验的接入配置（从 ``.env`` 读出）。
@@ -272,6 +279,7 @@ class VerificationCaseApplication:
         discovery_reads: int = 1,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
+        model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -286,7 +294,10 @@ class VerificationCaseApplication:
         self._max_rounds = max_rounds
         self._discovery_reads = discovery_reads
         self._discovery_scope = discovery_scope
+        if model_factory is not None and (plans or scoping_agent is not None):
+            raise ContractViolation("live diagnosis and development agent overrides are exclusive")
         self._domain_store = domain_store
+        self._model_factory = model_factory
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
         r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
@@ -311,10 +322,16 @@ class VerificationCaseApplication:
         capabilities = containerlab_capabilities()
         session = await self._environment.connect()
 
+        trace = DiagnosisTrace(command.case_id, self._domain_store)
+        model = self._model_factory(trace) if self._model_factory is not None else None
+        if model is not None:
+            trace.append("diagnosis_started", {"scenario_id": command.scenario_id})
+
         # 4-5. 解释与授权。先按 draft 核定一次策略，缺口交给 Scoping Agent 补齐，
         #      补齐后 π 在新限制上重算（Agent 可能补充了用户限制）。
         policy, interpretation, notes, scope_prior = await self._interpret(
-            command, draft=draft, session=session, capabilities=capabilities
+            command, draft=draft, session=session, capabilities=capabilities,
+            model=model, trace=trace
         )
 
         # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
@@ -334,7 +351,7 @@ class VerificationCaseApplication:
             config_epoch=context.get("config_epoch"), state_epoch=context.get("state_epoch")
         )
 
-        # 8. 没有 Claim Plan：只提交初始化结果，不伪造任何验证或结论。
+        # 8. 正常路径先执行受控发现，再按装配选择是否启动 Supervisor。
         if not self._plans:
             return await self._initial_result(
                 case=case,
@@ -348,6 +365,8 @@ class VerificationCaseApplication:
                 context=context,
                 epochs=epochs,
                 network_gaps=relation_derivation.gaps,
+                model=model,
+                trace=trace,
             )
 
         # 9. 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）不得执行设备级验证：没有可定位
@@ -441,6 +460,8 @@ class VerificationCaseApplication:
         *,
         session: ContainerlabSession,
         capabilities: CapabilityRegistry,
+        model: StructuredModel | None = None,
+        trace: DiagnosisTrace | None = None,
     ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None]:
         r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐并重新核定。
 
@@ -488,23 +509,34 @@ class VerificationCaseApplication:
         )
         scope_prior: ScopePrior | None = operator_prior
         notes = list(draft.notes)
-        if gaps and self._scoping_agent is not None:
-            # 有缺口就交给 Scoping Agent 补齐；它的输出仍然只是候选。
-            proposal = await self._scoping_agent.interpret(
-                ScopingAgentRequest(
-                    case_id=command.case_id,
-                    question=command.question,
-                    draft=draft,
-                    gaps=gaps,
-                    known_devices=tuple(sorted(session.topology.devices)),
-                    readable_devices=tuple(sorted(policy.readable_devices)),
-                    allowed_operations=tuple(sorted(policy.allowed_operations)),
-                )
+        scoping_agent = ModelScopingAgent(model) if model is not None else self._scoping_agent
+        proposal = None
+        if scoping_agent is not None and (gaps or model is not None):
+            request = ScopingAgentRequest(
+                case_id=command.case_id,
+                question=command.question,
+                draft=draft,
+                gaps=gaps,
+                known_devices=tuple(sorted(session.topology.devices)),
+                readable_devices=tuple(sorted(policy.readable_devices)),
+                allowed_operations=tuple(sorted(policy.allowed_operations)),
+                preliminary_task=(
+                    self._contract(
+                        command=command, interpretation=draft.require_goal(), policy=policy,
+                    ) if model is not None and draft.goal is not None else None
+                ),
             )
+            try:
+                proposal = await scoping_agent.interpret(request)
+            except (ModelCallFailed, BudgetExceeded) as exc:
+                notes.append(f"scoping model unavailable: {exc}")
+            if proposal is not None and model is not None and trace is not None:
+                trace.record("scoping_proposal", proposal)
+
+        if proposal is not None:
             interpretation = merge_interpretation(draft, proposal, gaps=gaps)
             scope_prior = combine_scope_priors(operator_prior, proposal.scope_prior)
             notes = list(interpretation.notes)
-            # Agent 可能补充了用户限制，π 必须在新限制上重新核定。
             policy = self._resolve_policy(
                 session=session,
                 capabilities=capabilities,
@@ -516,11 +548,14 @@ class VerificationCaseApplication:
         elif gaps:
             for gap in gaps:
                 if gap.blocking:
-                    # 没有症状就没有诊断任务；把缺口码写进拒绝理由。
                     draft.require_goal(gaps=gaps)
+                explanation = (
+                    "no scoping agent configured" if scoping_agent is None
+                    else "no usable Scoping Agent proposal"
+                )
                 notes.append(
                     f"gap: {gap.value} (deterministic interpreter could not resolve it; "
-                    "no scoping agent configured)"
+                    f"{explanation})"
                 )
 
         if interpretation is None:
@@ -617,8 +652,10 @@ class VerificationCaseApplication:
         context: Mapping[str, str],
         epochs: ContextEpochs,
         network_gaps: Sequence[DerivationGap],
+        model: StructuredModel | None,
+        trace: DiagnosisTrace,
     ) -> CaseRunResult:
-        r"""没有 Claim Plan 时的结果：只提交初始化，可能带一轮受控发现。
+        r"""正式入口先提交初始化和发现结果，再按装配选择是否运行 Supervisor。
 
         预算只覆盖本轮发现（`NETWORK_READ = discovery_reads`），用完即止，不侵占
         L3 的委派配额；有未决需求时做一轮「规划 -> 准入 -> 只读 -> 证据 -> 关系 ->
@@ -659,6 +696,20 @@ class VerificationCaseApplication:
             case_context = discovery.context
             network_context = discovery.network_view
             scope = discovery.scope or scope
+        if model is not None:
+            trace.record("scoping_approved", scope)
+            return await run_diagnosis(
+                case=case, scope=scope, case_context=case_context,
+                network_context=network_context, capabilities=capabilities,
+                epochs=epochs, ledger=ledger, model=model, trace=trace, discovery=discovery,
+                quotas=self._quotas, max_rounds=self._max_rounds,
+                assemble=lambda active, goal, targets, budget, operation: self._assemble(
+                    case=case, scope=active, session=session, capabilities=capabilities,
+                    goal=goal, targets=targets, budget=budget, ledger=ledger,
+                    requested_operation=operation,
+                ),
+                persist_material=self._persist_material,
+            )
         return CaseRunResult(
             case_id=case.case_id,
             status=CaseStatus.CREATED,
@@ -981,21 +1032,34 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         session: ContainerlabSession,
         capabilities: CapabilityRegistry,
+        goal: VerificationGoal | None = None,
+        targets: Sequence[InvestigationTarget] = (),
+        budget: BudgetLedger | None = None,
+        ledger: InMemoryEvidenceLedger | None = None,
+        requested_operation: str | None = None,
     ) -> _Assembly:
         r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
+        live = goal is not None
+        assignment_ref = f"assignment:{uuid4()}" if live else f"assignment:{case.case_id}"
         granted_scope = grant_exact_targets(
             scope,
-            self._exact_targets(scope=scope, task=case.task),
-            scope_id=f"{scope.scope_id}:grant",
-            rationale="development verification plan inside the initialized scope",
+            targets if live else self._exact_targets(scope=scope, task=case.task),
+            scope_id=f"{assignment_ref}:grant",
+            rationale="exact verification selectors reviewed against the active scope",
         )
         permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations)
         )
-        ledger = InMemoryEvidenceLedger()
+        ledger = ledger if ledger is not None else InMemoryEvidenceLedger()
         findings = MemoryFindingStore()
-        resolver = EvidenceRequirementResolver(capabilities)
+        predicates = None
+        if live:
+            predicates = PredicateRegistry()
+            for spec in build_first_registry().specifications:
+                if spec.subject_type in {ObjectType.BGP_ROUTE, ObjectType.BGP_PEER}:
+                    predicates.register(spec)
+        resolver = EvidenceRequirementResolver(capabilities, predicates=predicates)
         runtime = VerificationRuntime(
             resolver=resolver,
             ledger=ledger,
@@ -1008,8 +1072,15 @@ class VerificationCaseApplication:
             state_epoch=snapshot.state_epoch if snapshot is not None else None,
             checker_model_version=SEMANTIC_MODEL_VERSION,
         )
-        budget = BudgetLedger(dict(self._quotas))
-        goal = VerificationGoal(
+        budget = budget if budget is not None else BudgetLedger(dict(self._quotas))
+        local_quotas = {
+            resource: amount
+            for resource in self._quotas
+            if (amount := budget.available(resource)) > 0
+        }
+        if not local_quotas:
+            raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
+        goal = goal if goal is not None else VerificationGoal(
             goal_id=f"goal:{case.case_id}",
             case_id=case.case_id,
             diagnosis_revision=0,
@@ -1027,12 +1098,14 @@ class VerificationCaseApplication:
             requested_scope=scope,
             active_scope=scope,
             granted_scope=granted_scope,
-            requested_operations=case.task.allowed_operations,
+            requested_operations=(
+                (requested_operation,) if requested_operation else case.task.allowed_operations
+            ),
             host_authorized_operations=case.task.allowed_operations,
             installed_operations=capabilities.operations,
             case_budget=budget,
-            quotas=self._quotas,
-            assignment_ref=f"assignment:{case.case_id}",
+            quotas=local_quotas,
+            assignment_ref=assignment_ref,
             authorization_ref=f"lab:{session.topology.lab_name}",
             budget_lease_ref=f"lease:{uuid4()}",
             now=now,
@@ -1042,7 +1115,7 @@ class VerificationCaseApplication:
         host = VerificationHost(
             case=case,
             active_scope=scope,
-            diagnosis_revision=0,
+            diagnosis_revision=goal.diagnosis_revision,
             assignments={assignment.assignment_ref: assignment},
             budget=budget,
             permissions=permissions,
@@ -1052,7 +1125,7 @@ class VerificationCaseApplication:
             # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
             # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。
             parser_version=PARSER_VERSION,
-            now=lambda: now,
+            now=lambda: datetime.now(UTC),
         )
         observations = InMemoryObservationStore()
         gateway = session.gateway(

@@ -1100,6 +1100,11 @@ class EvidenceRequirementResolver:
         """The read registry shared by requirement rules and Host preflight."""
         return self._capabilities
 
+    @property
+    def predicates(self) -> PredicateRegistry:
+        """The predicate specifications used during claim admission."""
+        return self._predicates
+
     def validate_claim(
         self, claim: AtomicClaim
     ) -> tuple[ObjectIdentity, PredicateSpec, PredicateArgs]:

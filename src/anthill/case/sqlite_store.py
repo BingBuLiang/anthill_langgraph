@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-from json import loads
+from json import dumps, loads
 from pathlib import Path
 from sqlite3 import (
     SQLITE_BUSY,
@@ -19,7 +19,7 @@ from sqlite3 import (
 )
 from time import monotonic, sleep
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import resolve_context_need
@@ -376,6 +376,21 @@ class DomainTransaction:
         )
         if VerificationFinding.model_validate_json(row["payload"]) != finding:
             raise ContractViolation(f"conflicting finding ID: {finding.finding_id}")
+
+    def append_diagnosis_event(
+        self, case_id: str, sequence: int, event: dict[str, JsonValue]
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO diagnosis_events VALUES (?, ?, ?)",
+            (case_id, sequence, dumps(event, sort_keys=True)),
+        )
+
+    def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence",
+            (case_id,),
+        )
+        return tuple(loads(row["payload"]) for row in rows)
 
     def findings(self, case_id: str) -> tuple[VerificationFinding, ...]:
         rows = self._db.execute(

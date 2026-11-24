@@ -82,6 +82,10 @@ class MemoryFindingStore:
             finding = self._findings.get(finding_id)
             return finding.model_copy(deep=True) if finding is not None else None
 
+    def all(self) -> tuple[VerificationFinding, ...]:
+        with self._lock:
+            return tuple(finding.model_copy(deep=True) for finding in self._findings.values())
+
 
 def _exists(
     subject: ObjectIdentity,

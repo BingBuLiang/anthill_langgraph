@@ -9,3 +9,7 @@ class InvalidRoleConfiguration(DomainError, ValueError):
 
 class AgentBackendUnavailable(DomainError):
     """The requested agent SDK could not be imported."""
+
+
+class ModelCallFailed(DomainError, ValueError):
+    """A bounded model request failed or produced an invalid proposal."""

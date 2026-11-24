@@ -15,6 +15,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationReport,
 )
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.hypothesis_verification.planner import (
     PlannerExhausted,
     VerificationPlanner,
@@ -33,6 +34,7 @@ class HypothesisVerificationAgent:
         gateway: ReadGateway,
         interpreter: ObservationInterpreter,
         max_rounds: int = 12,
+        retry_rejected_claims: bool = False,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -41,6 +43,7 @@ class HypothesisVerificationAgent:
         self._gateway = gateway
         self._interpreter = interpreter
         self._max_rounds = max_rounds
+        self._retry_rejected_claims = retry_rejected_claims
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
         self._host.begin(assignment)
@@ -63,6 +66,7 @@ class HypothesisVerificationAgent:
         collected_ids: set[str] = set()
         attempted: set[str] = set()
         gaps: set[str] = set()
+        acquisition_gaps: set[str] = set()
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
@@ -91,7 +95,7 @@ class HypothesisVerificationAgent:
             return VerificationProgress(
                 rounds,
                 tuple(item.model_copy(deep=True) for item in current),
-                tuple(sorted(gaps | _finding_gaps(current))),
+                tuple(sorted(gaps | acquisition_gaps | _finding_gaps(current))),
                 tuple(
                     record
                     for record in ledger.active_for_case(goal.case_id)
@@ -110,6 +114,10 @@ class HypothesisVerificationAgent:
                 except PlannerExhausted:
                     rounds -= 1
                     stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
+                    break
+                except ModelCallFailed as exc:
+                    gaps.add(str(exc))
+                    stop = "PLANNER_MODEL_FAILED"
                     break
                 except ValueError as exc:
                     gaps.add(str(exc))
@@ -135,6 +143,13 @@ class HypothesisVerificationAgent:
                     assignment, admission.accepted, admission.discovery_intent, attempted
                 )
                 if request is None:
+                    if (
+                        self._retry_rejected_claims
+                        and admission.rejected
+                        and not admission.accepted
+                    ):
+                        stop = "CLAIMS_REJECTED"
+                        continue
                     stop = reason or "NO_ELIGIBLE_NEXT_READ"
                     if admission.discovery_intent is not None:
                         gaps.add(stop)
@@ -146,11 +161,13 @@ class HypothesisVerificationAgent:
                 try:
                     interpreted = self._interpreter.interpret_result(request, observation)
                 except ObservationProcessingError as exc:
-                    gaps.add(str(exc))
+                    acquisition_gaps.add(str(exc))
                     statuses.append("ERROR")
                     coverages.append(None)
                     new_evidence = False
                     continue
+                if observation.error_code is not None:
+                    acquisition_gaps.add(f"READ_FAILED: {observation.error_code}")
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
                 new_evidence = False
@@ -217,7 +234,7 @@ class HypothesisVerificationAgent:
                 sorted({ref for item in findings.values() for ref in item.evidence_refs})
             ),
             unresolved_unknown_refs=(() if stop == "GOAL_ANSWERED" else goal.critical_unknown_refs),
-            unresolved_conditions=tuple(sorted(gaps | _finding_gaps(current))),
+            unresolved_conditions=tuple(sorted(gaps | acquisition_gaps | _finding_gaps(current))),
             contradiction_refs=contradictions,
             observation_refs=tuple(observations),
             read_statuses=tuple(statuses),

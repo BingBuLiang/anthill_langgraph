@@ -6,7 +6,9 @@ from anthill.contracts.goals import VerificationPlanProposal
 from anthill.verification.predicates import PredicateRegistry
 
 
-def build_verification_plan_prompt(predicates: PredicateRegistry) -> str:
+def build_verification_plan_prompt(
+    predicates: PredicateRegistry, *, include_output_schema: bool = True
+) -> str:
     """Build the planner instructions using the current predicate registry.
 
     **每条注册项是一个 `(谓词, 对象类型)` 组合**
@@ -45,7 +47,10 @@ def build_verification_plan_prompt(predicates: PredicateRegistry) -> str:
             "Use stopping_rationale alone when proposing a stop. The upper-layer Host decides.",
             "Registered predicate and argument schemas",
             json.dumps(supported, sort_keys=True),
-            "Required output JSON Schema",
-            json.dumps(VerificationPlanProposal.model_json_schema(), sort_keys=True),
+            *(
+                ("Required output JSON Schema",
+                 json.dumps(VerificationPlanProposal.model_json_schema(), sort_keys=True))
+                if include_output_schema else ()
+            ),
         )
     )

@@ -13,7 +13,7 @@ r"""应用命令与运行结果（入口与 Case Application 之间的边界模�
 ``resume --case-id``，不能用 ``start`` 冒充恢复。
 """
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
@@ -71,3 +71,4 @@ class CaseRunResult(StrictModel):
     diagnosis_ref: str | None = None
     rendered_answer: str | None = None
     context_pack: ContextPack | None = None
+    diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()

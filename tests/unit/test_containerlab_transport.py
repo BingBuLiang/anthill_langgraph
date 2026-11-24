@@ -419,6 +419,23 @@ def test_parse_route_keeps_only_requested_prefix() -> None:
     assert payload["completeness"] == "COMPLETE"
 
 
+@pytest.mark.parametrize("reported_prefix", ["192.0.2.0", "192.0.3.0"])
+def test_parse_route_validates_frr_cidr_echo(reported_prefix: str) -> None:
+    command = compile_read(request(READ_BGP_ROUTE))
+    raw = route_response({
+        "192.0.2.0/24": [{
+            **path("192.0.2.0/24", 24, bestpath=True),
+            "prefix": reported_prefix,
+        }],
+    })
+
+    if reported_prefix != "192.0.2.0":
+        with pytest.raises(ValueError, match="not recognisable"):
+            parse_read(command, raw)
+        return
+    assert parse_read(command, raw)["routes"] == [{"prefix": "192.0.2.0/24"}]
+
+
 def test_parse_route_absence_is_reported_as_empty_collection() -> None:
     command = compile_read(request(READ_BGP_ROUTE))
 

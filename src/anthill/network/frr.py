@@ -791,7 +791,7 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
         for path in paths:
             if (
                 not isinstance(path, dict)
-                or path.get("network") != str(network.network_address)
+                or not _route_network_matches(path, network)
                 or type(path.get("prefixLen")) is not int
                 or path["prefixLen"] != network.prefixlen
                 or ("bestpath" in path and type(path["bestpath"]) is not bool)
@@ -815,6 +815,14 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
         "routes": selected,
         "completeness": str(CoverageCompleteness.COMPLETE),
     }
+
+
+def _route_network_matches(path: dict[str, Any], network: IPv4Network) -> bool:
+    address = str(network.network_address)
+    # FRR 8.4 can echo the CIDR in network along with a separate bare prefix.
+    return path.get("network") == address or (
+        path.get("network") == str(network) and path.get("prefix") == address
+    )
 
 
 def _require_default_vrf_header(payload: dict[str, Any], label: str) -> None:
@@ -901,7 +909,7 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
     selected: list[dict[str, Any]] = []
     for path in paths:
         if (
-            path.get("network") != str(prefix.network_address)
+            not _route_network_matches(path, prefix)
             or type(path.get("prefixLen")) is not int
             or path["prefixLen"] != prefix.prefixlen
             or ("bestpath" in path and type(path["bestpath"]) is not bool)

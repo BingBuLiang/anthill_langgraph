@@ -136,6 +136,14 @@ MIGRATIONS = (
             REFERENCES discovery_progress_events(case_id, request_id)
     );
     """,
+    """
+    CREATE TABLE diagnosis_events (
+        case_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, sequence)
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

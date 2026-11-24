@@ -1,0 +1,42 @@
+"""The supervisor's typed tool for invoking the verification worker."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from pydantic import Field
+
+from anthill.contracts.base import StrictModel
+from anthill.contracts.goals import VerificationAssignment, VerificationGoal, VerificationReport
+from anthill.contracts.scopes import InvestigationTarget
+from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
+
+
+class VerificationCall(StrictModel):
+    goal: VerificationGoal
+    requested_operation: str = Field(min_length=1, max_length=80)
+    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationWork:
+    assignment: VerificationAssignment
+    worker: HypothesisVerificationAgent
+    commit: Callable[[VerificationReport | None], None]
+
+
+class VerifyHypothesisTool:
+    def __init__(
+        self, authorize: Callable[[VerificationCall], VerificationWork | VerificationReport]
+    ) -> None:
+        self._authorize = authorize
+
+    async def __call__(self, call: VerificationCall) -> VerificationReport:
+        work = self._authorize(call)
+        if isinstance(work, VerificationReport):
+            return work
+        report = None
+        try:
+            report = await work.worker.run(work.assignment)
+            return report
+        finally:
+            work.commit(report)

@@ -92,7 +92,7 @@ async def test_live_diagnose_entry_returns_a_verification_report() -> None:
         StartDiagnosisCommand(
             case_id="case:live-entry",
             scenario_id="scenario:live",
-            question="Destination 10.10.10.0/24 is unreachable.",
+            question="Destination 10.10.10.0/24 is unreachable from CE.",
             requested_read_devices={"CE"},
         )
     )

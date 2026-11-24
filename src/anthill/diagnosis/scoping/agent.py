@@ -36,9 +36,8 @@ Agent 输出的每一条仍然只是候选，必须再经过 `ResolvePolicy` 与
 
 **当前实现边界**
 
-仓库里还没有装配具体模型，因此这里只有端口与契约。接入 LLM 时实现
-`ScopingAgent` 即可（提示词里必须包含 `gaps` 与 `known_devices`，
-并要求模型只返回 `ScopingAgentProposal` 的字段）。
+`ModelScopingAgent` 使用结构化模型接口生成 `ScopingAgentProposal`。
+模型读取已部署设备、核定后的权限和可用解释。Host 审查输出并提交活动范围。
 """
 
 from __future__ import annotations
@@ -49,8 +48,15 @@ from pydantic import Field, model_validator
 
 from anthill.case.interpretation import TaskInterpretationDraft, UserTaskConstraints
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import DiagnosisGoal, OutputSpec, ReportedContextItem, SymptomType
+from anthill.contracts.case import (
+    DiagnosisGoal,
+    OutputSpec,
+    ReportedContextItem,
+    SymptomType,
+    TaskContract,
+)
 from anthill.contracts.scopes import ScopePrior
+from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.scoping.gaps import InterpretationGap
 
 
@@ -74,10 +80,11 @@ class ScopingAgentRequest(StrictModel):
     case_id: str = Field(min_length=1)
     question: str = Field(min_length=1)
     draft: TaskInterpretationDraft
-    gaps: tuple[InterpretationGap, ...] = Field(min_length=1)
+    gaps: tuple[InterpretationGap, ...] = ()
     known_devices: tuple[str, ...] = ()
     readable_devices: tuple[str, ...] = ()
     allowed_operations: tuple[str, ...] = ()
+    preliminary_task: TaskContract | None = None
 
     @model_validator(mode="after")
     def readable_is_known(self) -> ScopingAgentRequest:
@@ -162,3 +169,31 @@ class ScopingAgent(Protocol):
     """
 
     async def interpret(self, request: ScopingAgentRequest) -> ScopingAgentProposal: ...
+
+
+class ModelScopingAgent:
+    """Fill interpretation gaps and propose an initial scope using the configured model."""
+
+    def __init__(self, model: StructuredModel) -> None:
+        self._model = model
+
+    async def interpret(self, request: ScopingAgentRequest) -> ScopingAgentProposal:
+        return await self._model.propose(
+            "diagnosis.scoping",
+            "Use the deterministic draft and trusted inventory to propose scope_prior, "
+            "candidate domains and context needs. Fill missing interpretation when useful. "
+            "Use supported enum values. Preserve reported origin and existing constraints. "
+            "Return scope_prior with observation_targets and candidate_domains. "
+            "Omit optional fields that add no information. Omit requested_constraints unless "
+            "the question explicitly imposes a new restriction. Omit goal if draft.goal exists. "
+            "Choose authorized observation anchors for the reported path. If BGP is a "
+            "plausible protocol, include bgp in protocol_domains as an investigation lead "
+            "and put a non-empty explanation in scope_prior.rationale for Host review. "
+            "To discover an unknown BGP peer, propose LOGICAL_RELATION with answer_target "
+            "BGP_PEER_LEAD and exactly one relevant device in related_object_hints. "
+            "Prioritize the router nearest the reported failing observation point. "
+            "List only plausible targets and needs. Avoid inventing peer IPs, evidence, "
+            "permissions or root causes. Return one JSON object.",
+            request.model_dump(mode="json", exclude_defaults=True),
+            ScopingAgentProposal,
+        )
