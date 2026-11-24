@@ -873,7 +873,7 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
             raise ValueError(
                 "BGP prefix view returned a route of a different address family"
             )
-        if not network.subnet_of(prefix):
+        if not _same_family_subnet(network, prefix):
             raise ValueError("BGP prefix view returned a route outside the requested subtree")
         if not isinstance(paths, list) or not paths:
             raise ValueError(f"BGP prefix view route {key} has no paths")
@@ -1155,6 +1155,23 @@ def _canonical_network(key: object) -> IPv4Network | IPv6Network:
     if str(network) != key:
         raise ValueError(f"BGP route key is not canonical: {key!r}")
     return network
+
+
+def _same_family_subnet(
+    network: IPv4Network | IPv6Network, prefix: IPv4Network | IPv6Network
+) -> bool:
+    r"""判断 `network` 是否被 `prefix` 包含（仅在同一地址族内良定义）。
+
+    调用方必须先保证两者版本一致（`network.version == prefix.version`），跨族回显
+    由调用方按“回显不可识别”处理。这里是纯类型问题：`ipaddress` 的
+    ``subnet_of(Self)`` 要求两个实参是**同一具体类型**，而两个参数的静态类型都是
+    ``IPv4Network | IPv6Network`` 的并集，检查器无法从“版本已相等”推知具体族。
+    用 `isinstance` 把两侧同时收窄到同一具体类型再比较，运行期行为与直接调用
+    ``subnet_of`` 完全一致。
+    """
+    if isinstance(network, IPv4Network):
+        return isinstance(prefix, IPv4Network) and network.subnet_of(prefix)
+    return isinstance(prefix, IPv6Network) and network.subnet_of(prefix)
 
 
 # --------------------------------------------------------------------------
