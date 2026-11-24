@@ -338,9 +338,14 @@ class DomainTransaction:
         return event
 
     def append_invalidation(self, case_id: str, event: EvidenceInvalidation) -> None:
+        payload = event.model_dump_json()
         self._db.execute(
-            "INSERT INTO evidence_invalidations VALUES (?, ?, ?)",
-            (case_id, event.evidence_id, event.model_dump_json()),
+            """INSERT INTO evidence_invalidations SELECT ?, ?, ?
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM evidence_invalidations
+                   WHERE case_id = ? AND evidence_id = ? AND payload = ?
+               )""",
+            (case_id, event.evidence_id, payload, case_id, event.evidence_id, payload),
         )
 
     def invalidations(self, case_id: str, evidence_id: str) -> tuple[EvidenceInvalidation, ...]:

@@ -2,12 +2,16 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from ipaddress import ip_address
+from json import dumps
 from typing import TYPE_CHECKING
+
+from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
+from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.scoping import revise_scope
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
@@ -15,7 +19,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, EpochMatch
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.enums import AssertionPolarity, BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
@@ -23,10 +27,15 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import GoalResolutionStatus, VerificationGoal, VerificationReport
+from anthill.contracts.goals import (
+    GoalResolutionStatus,
+    VerificationGoal,
+    VerificationReferenceIssue,
+    VerificationReport,
+)
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
 from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, GeneralDiagnosisAgent
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.diagnosis.hypothesis_verification.tool import (
@@ -42,6 +51,155 @@ from anthill.network.context import NetworkContextView
 
 if TYPE_CHECKING:
     from anthill.case.application import _Assembly
+
+MAX_NO_PROGRESS = 3
+TERMINAL_TRUTHS = frozenset({TruthValue.TRUE, TruthValue.FALSE})
+VERIFICATION_OPERATIONS = frozenset({READ_BGP_ROUTE, READ_BGP_PEER})
+CAPABILITY_GAP_CODES = frozenset(
+    {
+        "CAPABILITY_UNAVAILABLE",
+        "CHECKER_UNAVAILABLE",
+        "REQUIREMENT_RULE_UNAVAILABLE",
+    }
+)
+
+
+def _review_turn(
+    turn: DiagnosisTurn,
+    *,
+    context: ContextPack,
+    known_hypotheses: set[str],
+    revision: int,
+    required_stop: str | None,
+) -> str | None:
+    if turn.verify_hypothesis and turn.verify_hypothesis.goal.diagnosis_revision != revision:
+        return "DIAGNOSIS_REVISION_MISMATCH"
+    if required_stop is not None and turn.abstain is None:
+        return f"{required_stop}: the final turn must abstain"
+
+    available = {
+        item.finding.finding_id: item.finding.assertion_truth
+        for item in context.finding_summary
+        if item.epoch_match is EpochMatch.MATCH and not item.unavailable_evidence_refs
+    }
+    terminal = {ref for ref, truth in available.items() if truth in TERMINAL_TRUTHS}
+    for hypothesis in turn.hypotheses:
+        refs = set(hypothesis.finding_refs)
+        if not refs <= available.keys():
+            return "INVALID_FINDING_REFS: use current Finding IDs from ContextPack"
+        if hypothesis.assessment == "PROPOSED":
+            continue
+        if hypothesis.ref not in known_hypotheses:
+            return f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
+        if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
+            return "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
+    return None
+
+
+def _goal_reference_issue(
+    goal: VerificationGoal, turn: DiagnosisTurn, context: ContextPack, goal_ids: set[str]
+) -> VerificationReferenceIssue | None:
+    if not goal.critical_unknown_refs:
+        return VerificationReferenceIssue(
+            field="goal.critical_unknown_refs",
+            code="MISSING_GOAL_REFERENCE",
+            invalid_refs=(),
+            reference_source="reference at least one critical_unknown in the Host-approved turn",
+        )
+    active_evidence = {
+        item.evidence_id: item.subject_key
+        for item in context.evidence_summary
+        if item.active and item.epoch_match is EpochMatch.MATCH
+    }
+    for field, requested, allowed, source in (
+        ("case_id", (goal.case_id,), {context.case_id}, "context_pack.case_id"),
+        (
+            "requested_scope_ref",
+            (goal.requested_scope_ref,),
+            {context.investigation_scope.scope_id},
+            "context_pack.investigation_scope.scope_id",
+        ),
+        (
+            "evaluation_context_ref",
+            (goal.evaluation_context_ref,),
+            {f"eval:{context.case_id}"},
+            "evaluation_context_ref in the runtime input",
+        ),
+        (
+            "hypothesis_refs",
+            goal.hypothesis_refs,
+            {item.ref for item in turn.hypotheses},
+            "hypotheses in the Host-approved turn",
+        ),
+        (
+            "critical_unknown_refs",
+            goal.critical_unknown_refs,
+            {item.ref for item in turn.critical_unknowns},
+            "critical_unknowns in the approved turn",
+        ),
+        (
+            "finding_refs",
+            goal.finding_refs,
+            {item.finding.finding_id for item in context.finding_summary},
+            "current context_pack.finding_summary",
+        ),
+        (
+            "evidence_refs",
+            goal.evidence_refs,
+            active_evidence.keys(),
+            "active, epoch-matched context_pack.evidence_summary",
+        ),
+        (
+            "object_refs",
+            goal.object_refs,
+            set(active_evidence.values()),
+            "subject_key in the active, epoch-matched context_pack.evidence_summary",
+        ),
+        (
+            "causal_link_refs",
+            goal.causal_link_refs,
+            set(),
+            "omit causal_link_refs when no causal link registry is supplied",
+        ),
+        (
+            "parent_goal_ref",
+            (goal.parent_goal_ref,) if goal.parent_goal_ref else (),
+            goal_ids,
+            "previously issued goals for this Case",
+        ),
+    ):
+        if invalid := tuple(sorted(set(requested) - allowed)):
+            return VerificationReferenceIssue(
+                field=f"goal.{field}",
+                code="INVALID_GOAL_REFERENCE",
+                invalid_refs=invalid,
+                reference_source=source,
+            )
+    return None
+
+
+def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...]:
+    goal = call.goal
+    return (
+        context.investigation_scope.revision,
+        context.task_constraints.revision,
+        context.target_epochs.config_epoch,
+        context.target_epochs.state_epoch,
+        call.requested_operation,
+        tuple(
+            sorted(dumps(target.model_dump(mode="json"), sort_keys=True) for target in call.targets)
+        ),
+        goal.purpose,
+        tuple(sorted(goal.hypothesis_refs)),
+        tuple(sorted(goal.critical_unknown_refs)),
+        tuple(sorted(goal.causal_link_refs)),
+        tuple(sorted(goal.object_refs)),
+        tuple(sorted(goal.finding_refs)),
+        tuple(sorted(goal.evidence_refs)),
+        goal.parent_goal_ref,
+        # A peer selector alone does not express which property the verifier should check.
+        goal.question,
+    )
 
 
 async def run_diagnosis(
@@ -70,7 +228,14 @@ async def run_diagnosis(
     store = trace.store
     budget_revision = 0
     current: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
+    known_hypotheses: set[str] = set()
     goal_ids: set[str] = set()
+    answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
+    approved_turn: DiagnosisTurn | None = None
+    known_results: set[tuple[str, TruthValue]] = set()
+    known_gaps: set[tuple[int, str]] = set()
+    known_resolved: set[tuple[object, ...]] = set()
+    no_progress = 0
     if store is not None:
         with store.transaction() as tx:
             tx.create_budget(case.case_id, "VERIFICATION", budget)
@@ -104,6 +269,99 @@ async def run_diagnosis(
             }
         )
 
+    def review_turn(turn: DiagnosisTurn, revision: int, required_stop: str | None) -> str | None:
+        nonlocal approved_turn
+        context = pack()
+        reason = _review_turn(
+            turn,
+            context=context,
+            known_hypotheses=known_hypotheses,
+            revision=revision,
+            required_stop=required_stop,
+        )
+        payload = turn.model_dump(mode="json")
+        payload.update(
+            diagnosis_revision=revision, scope_revision=context.investigation_scope.revision
+        )
+        if reason is not None:
+            trace.append("diagnosis_turn_rejected", {**payload, "reason": reason})
+            return reason
+        trace.append("diagnosis_turn", payload)
+        known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
+        approved_turn = turn
+        return None
+
+    def active_evidence_ids() -> frozenset[str]:
+        return frozenset(item.evidence_id for item in ledger.active_for_case(case.case_id))
+
+    def trusted_context(context: ContextPack) -> set[tuple[str, str]]:
+        return {
+            ("object", item.subject_key)
+            for item in context.evidence_summary
+            if item.active and item.epoch_match is EpochMatch.MATCH
+        } | {
+            ("relation", item.relation.relation_id)
+            for item in context.network_context.relevant_relations
+            if item.epoch_match is EpochMatch.MATCH
+        }
+
+    known_context = trusted_context(pack())
+    cited_findings: set[str] = set()
+
+    def record_progress(
+        *,
+        scope_changed: bool = False,
+        capability_gaps: tuple[str, ...] = (),
+        resolved_goal: tuple[object, ...] | None = None,
+        outcome: str = "SCOPE_REVIEW",
+        turn: DiagnosisTurn | None = None,
+    ) -> None:
+        nonlocal no_progress
+        context = pack()
+        turn = turn or approved_turn
+        results = {
+            (
+                stable_claim_id(
+                    case.case_id,
+                    item.claim.model_copy(update={"polarity": AssertionPolarity.POSITIVE}),
+                ),
+                item.finding.predicate_truth,
+            )
+            for item in context.finding_summary
+            if item.finding.predicate_truth is not TruthValue.UNKNOWN
+        }
+        trusted = trusted_context(context)
+        gaps = {(scope.revision, gap) for gap in capability_gaps}
+        visible = {item.finding.finding_id for item in context.finding_summary}
+        cited = {ref for h in turn.hypotheses for ref in h.finding_refs} if turn else set()
+        changes: list[JsonValue] = [
+            code
+            for code, changed in (
+                ("SCOPE_CHANGED", scope_changed),
+                ("NEW_FINDING_RESULT", bool(results - known_results)),
+                ("NEW_TRUSTED_CONTEXT", bool(trusted - known_context)),
+                ("SUPPORT_UNAVAILABLE", bool(cited - visible - cited_findings)),
+                (
+                    "CRITICAL_UNKNOWN_RESOLVED",
+                    resolved_goal is not None and resolved_goal not in known_resolved,
+                ),
+                ("NEW_CAPABILITY_GAP", bool(gaps - known_gaps)),
+            )
+            if changed
+        ]
+        if outcome != "INVALID_REFERENCE":
+            no_progress = 0 if changes else no_progress + 1
+        known_results.update(results)
+        known_context.update(trusted)
+        cited_findings.update(cited - visible)
+        if resolved_goal is not None:
+            known_resolved.add(resolved_goal)
+        known_gaps.update(gaps)
+        trace.append(
+            "diagnosis_progress",
+            {"outcome": outcome, "changes": changes, "consecutive_no_progress": no_progress},
+        )
+
     async def review_scope(request: ScopeExpansionRequest) -> str:
         nonlocal scope
         lease = f"scope:{request.request_id}"
@@ -111,30 +369,96 @@ async def run_diagnosis(
         try:
             candidate = revise_scope(scope, request, task=case.task)
             if candidate == scope:
+                record_progress()
                 return "SCOPE_UNCHANGED"
             budget.reserve(lease, quota)
             budget.commit(lease, quota)
         except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
             trace.append("scope_review", {"request_id": request.request_id, "reason": str(exc)})
+            record_progress()
             return str(exc)
-        if store is not None:
-            with store.transaction() as tx:
-                tx.replace_scope(candidate, expected_revision=scope.revision)
-                persist_budget(tx)
+
+        def persist_scope(tx: DomainTransaction) -> None:
+            tx.replace_scope(candidate, expected_revision=scope.revision)
+            persist_budget(tx)
+
+        trace.append("scope_revised", candidate.model_dump(mode="json"), commit=persist_scope)
         scope = candidate
         current.clear()
-        trace.record("scope_revised", scope)
+        record_progress(scope_changed=True)
         return f"SCOPE_REVISED: {scope.scope_id} revision {scope.revision}"
 
     def authorize(call: VerificationCall) -> VerificationWork | VerificationReport:
+        nonlocal approved_turn
         goal = call.goal
+        turn, approved_turn = approved_turn, None
+        if turn is None or turn.verify_hypothesis != call:
+            raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
+        context = pack()
+
+        def blocked(
+            stop: str,
+            reason: str,
+            issue: VerificationReferenceIssue | None = None,
+        ) -> VerificationReport:
+            report = VerificationReport(
+                case_id=case.case_id,
+                goal_id=goal.goal_id,
+                assignment_ref=f"unissued:{goal.goal_id}",
+                status=GoalResolutionStatus.BLOCKED,
+                answer=stop,
+                stop_reason=stop,
+                rounds=0,
+                decision_impact=goal.expected_decision_impact,
+                reason_codes=(stop,),
+                unresolved_conditions=(reason,),
+                unresolved_unknown_refs=goal.critical_unknown_refs,
+                reference_issues=(issue,) if issue else (),
+            )
+            trace.record("verification_report", report)
+            record_progress(
+                capability_gaps=(call.requested_operation,) if stop == "UNSUPPORTED" else (),
+                outcome=stop,
+                turn=turn,
+            )
+            return report
+
+        issue = _goal_reference_issue(goal, turn, context, goal_ids)
+        if issue is not None:
+            return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
+        addressed = tuple(
+            item for item in turn.critical_unknowns if item.ref in goal.critical_unknown_refs
+        )
+        mismatched = tuple(
+            item.ref
+            for item in addressed
+            if item.observation_operation not in {None, call.requested_operation}
+        )
+        if mismatched:
+            return blocked(
+                "INVALID_REFERENCE",
+                "Requested operation cannot address the declared observable",
+                VerificationReferenceIssue(
+                    field="goal.critical_unknown_refs",
+                    code="OBSERVATION_OPERATION_MISMATCH",
+                    invalid_refs=mismatched,
+                    reference_source="match critical_unknowns[].observation_operation to "
+                    "verify_hypothesis.requested_operation or propose a separate observable",
+                ),
+            )
+        if goal.goal_id in goal_ids:
+            return blocked(
+                "INVALID_REFERENCE",
+                "Goal ID already issued",
+                VerificationReferenceIssue(
+                    field="goal.goal_id",
+                    code="DUPLICATE_GOAL_ID",
+                    invalid_refs=(goal.goal_id,),
+                    reference_source="provide a new goal ID for the current Case",
+                ),
+            )
         try:
-            if goal.goal_id in goal_ids:
-                raise ContractViolation("DUPLICATE_GOAL_ID")
-            goal_ids.add(goal.goal_id)
-            if goal.evaluation_context_ref != f"eval:{case.case_id}":
-                raise ContractViolation("EVALUATION_CONTEXT_MISMATCH")
-            if call.requested_operation not in {READ_BGP_ROUTE, READ_BGP_PEER}:
+            if call.requested_operation not in VERIFICATION_OPERATIONS:
                 raise UnsupportedCapability(
                     f"No end-to-end checker and read path for {call.requested_operation}"
                 )
@@ -146,41 +470,43 @@ async def run_diagnosis(
                         raise ContractViolation(
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
-            context = pack()
-            if not set(goal.finding_refs).issubset(
-                item.finding.finding_id for item in context.finding_summary
-            ):
-                raise ContractViolation("UNAVAILABLE_FINDING_REF")
-            if not set(goal.evidence_refs).issubset(
-                item.evidence_id
-                for item in context.evidence_summary
-                if item.active and item.epoch_match is EpochMatch.MATCH
-            ):
-                raise ContractViolation("UNAVAILABLE_EVIDENCE_REF")
+            key = _goal_key(call, context)
+            if previous := answered_goals.get(key):
+                report, evidence_ids = previous
+                visible = {item.finding.finding_id for item in context.finding_summary}
+                if evidence_ids == active_evidence_ids() and visible.issuperset(
+                    report.finding_refs
+                ):
+                    reused = report.model_copy(
+                        update={
+                            "goal_id": goal.goal_id,
+                            "stop_reason": "REUSED_RESULT",
+                            "reason_codes": ("REUSED_RESULT",),
+                            "rounds": 0,
+                            "observation_refs": (),
+                            "read_statuses": (),
+                            "read_coverages": (),
+                            "reference_issues": (),
+                            "decision_impact": goal.expected_decision_impact,
+                        }
+                    )
+                    goal_ids.add(goal.goal_id)
+                    trace.record("verification_report", reused)
+                    record_progress(outcome="REUSED_RESULT", turn=turn)
+                    return reused
             assembly = assemble(scope, goal, call.targets, budget, call.requested_operation)
-        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-            stop = (
-                "UNSUPPORTED" if isinstance(exc, UnsupportedCapability) else "ASSIGNMENT_REJECTED"
-            )
-            report = VerificationReport(
-                case_id=case.case_id,
-                goal_id=goal.goal_id,
-                assignment_ref=f"unissued:{goal.goal_id}",
-                status=GoalResolutionStatus.BLOCKED,
-                answer=stop,
-                stop_reason=stop,
-                rounds=0,
-                decision_impact=goal.expected_decision_impact,
-                reason_codes=(stop,),
-                unresolved_conditions=(str(exc),),
-                unresolved_unknown_refs=goal.critical_unknown_refs,
-            )
-            trace.record("verification_report", report)
-            return report
-        if store is not None:
-            with store.transaction() as tx:
-                persist_budget(tx)
-        trace.record("verification_assignment", assembly.assignment)
+        except UnsupportedCapability as exc:
+            return blocked("UNSUPPORTED", str(exc))
+        except BudgetExceeded as exc:
+            return blocked("BUDGET_EXCEEDED", str(exc))
+        except (ContractViolation, PermissionDenied) as exc:
+            return blocked("ASSIGNMENT_REJECTED", str(exc))
+        trace.append(
+            "verification_assignment",
+            assembly.assignment.model_dump(mode="json"),
+            commit=persist_budget,
+        )
+        goal_ids.add(goal.goal_id)
         planner = ModelVerificationPlanner(
             model,
             assembly.assignment,
@@ -197,15 +523,23 @@ async def run_diagnosis(
             retry_rejected_claims=True,
         )
 
+        def persist_verification(tx: DomainTransaction) -> None:
+            persist_material(tx, case.case_id, assembly.observations, ledger)
+            persist_budget(tx)
+            for finding in assembly.findings.all():
+                tx.append_finding(case.case_id, finding)
+
         def commit(report: VerificationReport | None) -> None:
-            if store is not None:
-                with store.transaction() as tx:
-                    persist_material(tx, case.case_id, assembly.observations, ledger)
-                    persist_budget(tx)
-                    for finding in assembly.findings.all():
-                        tx.append_finding(case.case_id, finding)
             if report is None:
+                trace.append(
+                    "verification_interrupted",
+                    {"assignment_ref": assembly.assignment.assignment_ref},
+                    commit=persist_verification,
+                )
                 return
+            trace.append(
+                "verification_report", report.model_dump(mode="json"), commit=persist_verification
+            )
             pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
             for ref in report.finding_refs:
                 claim = assembly.host.claim_for_finding(ref)
@@ -215,42 +549,104 @@ async def run_diagnosis(
             for claim, finding in pairs.values():
                 if assembly.host.current_findings(assembly.assignment, ((claim, finding),)):
                     current[finding.claim_id] = (claim, finding)
-            trace.record("verification_report", report)
+            answered = report.status is GoalResolutionStatus.ANSWERED
+            resolved_goal = None
+            if answered:
+                findings = [
+                    finding
+                    for _, finding in current.values()
+                    if finding.finding_id in report.finding_refs
+                ]
+                required = assembly.host.required_claim_ids(assembly.assignment)
+                if (
+                    required
+                    and not report.unresolved_conditions
+                    and required <= {finding.claim_id for finding in findings}
+                ):
+                    reusable = report.model_copy(
+                        update={
+                            "finding_refs": tuple(finding.finding_id for finding in findings),
+                            "evidence_refs": tuple(
+                                sorted(
+                                    {ref for finding in findings for ref in finding.evidence_refs}
+                                )
+                            ),
+                        }
+                    )
+                    answered_goals[key] = (reusable, active_evidence_ids())
+                    if all(
+                        item.observation_operation == call.requested_operation for item in addressed
+                    ):
+                        resolved_goal = (
+                            scope.revision,
+                            tuple(
+                                sorted(
+                                    stable_claim_id(
+                                        case.case_id,
+                                        current[ref][0].model_copy(
+                                            update={"polarity": AssertionPolarity.POSITIVE}
+                                        ),
+                                    )
+                                    for ref in required
+                                )
+                            ),
+                        )
+            record_progress(
+                resolved_goal=resolved_goal,
+                capability_gaps=tuple(
+                    f"{call.requested_operation}:{code}"
+                    for code in report.reason_codes
+                    if code in CAPABILITY_GAP_CODES
+                ),
+                outcome=(
+                    "INVALID_REFERENCE"
+                    if report.stop_reason == "CLAIMS_REJECTED" and report.reference_issues
+                    else report.stop_reason
+                ),
+                turn=turn,
+            )
 
         return VerificationWork(assembly.assignment, worker, commit)
+
+    def required_stop() -> str | None:
+        if budget.available(BudgetResource.VERIFY_STEP) == 0:
+            return "VERIFICATION_BUDGET_EXHAUSTED"
+        return "NO_PROGRESS" if no_progress >= MAX_NO_PROGRESS else None
 
     stop = await GeneralDiagnosisAgent(model).run(
         context_pack=pack,
         verify_hypothesis=VerifyHypothesisTool(authorize),
         revise_scope=review_scope,
-        record=trace.record,
+        review_turn=review_turn,
+        required_stop=required_stop,
+        verification_operations=VERIFICATION_OPERATIONS,
     )
+
+    def persist_stop(tx: DomainTransaction) -> None:
+        persist_material(tx, case.case_id, InMemoryObservationStore(), ledger)
+        tx.replace(
+            case.model_copy(update={"status": CaseStatus.ABSTAINED, "revision": case.revision + 1}),
+            expected_revision=case.revision,
+        )
+
     trace.append(
         "diagnosis_stopped",
         {
-            "reason": stop,
+            "reason": stop.reason,
+            "stop_code": stop.code,
+            "consecutive_no_progress": no_progress,
             "verification_budget_used": {key.value: value for key, value in budget.used.items()},
             "verification_budget_limits": {
                 key.value: value for key, value in budget.limits.items()
             },
         },
+        commit=persist_stop,
     )
-    if store is not None:
-        with store.transaction() as tx:
-            tx.replace(
-                case.model_copy(
-                    update={
-                        "status": CaseStatus.ABSTAINED,
-                        "revision": case.revision + 1,
-                    }
-                ),
-                expected_revision=case.revision,
-            )
     return CaseRunResult(
         case_id=case.case_id,
         status=CaseStatus.ABSTAINED,
         diagnosis_ref=f"diagnosis-trace:{case.case_id}",
-        rendered_answer=f"ABSTAINED: {stop}",
+        rendered_answer=f"ABSTAINED: {stop.reason}",
         context_pack=pack(),
         diagnosis_trace=tuple(trace.events),
     )

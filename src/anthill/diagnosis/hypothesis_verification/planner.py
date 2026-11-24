@@ -11,6 +11,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationGoal,
     VerificationPlanProposal,
+    VerificationReferenceIssue,
 )
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.verification.plan_prompt import build_verification_plan_prompt
@@ -24,6 +25,7 @@ class VerificationProgress:
     gaps: tuple[str, ...]
     observed_evidence: tuple[EvidenceRecord, ...] = ()
     read_statuses: tuple[str, ...] = ()
+    reference_issues: tuple[VerificationReferenceIssue, ...] = ()
 
 
 class PlannerExhausted(Exception):
@@ -79,19 +81,24 @@ class ModelVerificationPlanner:
                 "\nFor this experiment propose only EXISTS for BGP_ROUTE in loc_rib and "
                 "EQUALS on BGP_PEER session_state. Match exact granted targets. Prefer one "
                 "decisive claim per goal. If the question requires unsupported checks, "
-                "describe the missing capability in stopping_rationale. When proposing a "
-                "proxy check, label its relevance and preserve causal gaps. "
+                "describe the missing capability in stopping_rationale. A proxy check is "
+                "DEPENDENCY or AUXILIARY. Only a direct measurement of the goal observable "
+                "can be DECISIVE. Peer state and Loc-RIB presence are both proxies for policy "
+                "binding, policy evaluation, or advertisement. "
                 "Copy every identity key from the exact target into subject.identity, including "
                 "device, vrf and afi_safi even if also in scope. For BGP_ROUTE this includes "
                 "table and prefix. For BGP_PEER this includes peer. "
                 "Use an empty args object for EXISTS and claim.scope.device for the device. "
                 "Do not propose wildcards or discovery: this worker has exact targets. "
-                "Use goal critical_unknown_refs in addresses_refs when applicable. "
+                "Copy addresses_refs only from allowed_addresses_refs. Goal evidence_refs, "
+                "finding_refs, object_refs and goal_id are context, never addresses_refs. "
+                "If progress contains reference_issues, repair those fields before retrying. "
                 'For an unanswerable goal return {"goal_id":"<copy the goal id>",'
                 '"stopping_rationale":"<specific missing capability>"} alone.'
             ),
             {
                 "goal": goal,
+                "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
                 "allowed_operations": sorted(self._assignment.allowed_operations),
                 "exact_targets": [
                     target.model_dump(mode="json", exclude_none=True)

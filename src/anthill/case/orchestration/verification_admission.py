@@ -29,6 +29,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationGoal,
     VerificationPlanProposal,
+    VerificationReferenceIssue,
 )
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -136,6 +137,7 @@ class AdmissionIssue:
     reason: str
     index: int | None = None
     missing_keys: tuple[str, ...] = ()
+    reference_issue: VerificationReferenceIssue | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +247,7 @@ def admit_verification_plan(
     seen: dict[str, AdmittedClaim] = {}
     evidence = tuple(available_evidence)
     goal = assignment.goal
-    allowed_refs = set(goal.hypothesis_refs + goal.critical_unknown_refs + goal.causal_link_refs)
+    allowed_refs = goal.plan_addressable_refs
 
     for index, candidate in enumerate(candidates):
         try:
@@ -272,10 +274,18 @@ def admit_verification_plan(
             rejected.append(AdmissionIssue("INVALID_CLAIM", _error_reason(exc), index))
             continue
 
-        if not allowed_refs.issuperset(proposal.addresses_refs):
+        if invalid_refs := tuple(sorted(set(proposal.addresses_refs) - allowed_refs)):
             rejected.append(
                 AdmissionIssue(
-                    "INVALID_GOAL_REFERENCE", "Use references from the assigned goal.", index
+                    "INVALID_GOAL_REFERENCE",
+                    "Use only assigned hypothesis, critical unknown, or causal link references.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"claims[{index}].addresses_refs",
+                        code="INVALID_GOAL_REFERENCE",
+                        invalid_refs=invalid_refs,
+                        reference_source="allowed_addresses_refs in the Verifier input",
+                    ),
                 )
             )
             continue

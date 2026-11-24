@@ -49,6 +49,11 @@ class VerificationGoal(StrictModel):
     expected_decision_impact: str = Field(min_length=1)
     parent_goal_ref: Ref | None = None
 
+    @property
+    def plan_addressable_refs(self) -> frozenset[str]:
+        """Diagnostic obligations a ClaimProposal can address."""
+        return frozenset(self.hypothesis_refs + self.critical_unknown_refs + self.causal_link_refs)
+
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoal":
         for name in (
@@ -198,6 +203,16 @@ class ClaimProposal(StrictModel):
     addresses_refs: tuple[ProposalText, ...] = ()
 
 
+class VerificationReferenceIssue(StrictModel):
+    """Host feedback for a rejected reference, separate from claim truth."""
+
+    field: Ref
+    code: Ref
+    invalid_refs: tuple[Ref, ...]
+    retryable: bool = True
+    reference_source: Ref
+
+
 class _PlanEnvelope(StrictModel):
     goal_id: ProposalText
     discovery_intent: ProposalText | None = None
@@ -242,3 +257,4 @@ class VerificationReport(VerificationGoalResult):
     observation_refs: tuple[Ref, ...] = ()
     read_statuses: tuple[Ref, ...] = ()
     read_coverages: tuple[Coverage | None, ...] = ()
+    reference_issues: tuple[VerificationReferenceIssue, ...] = ()

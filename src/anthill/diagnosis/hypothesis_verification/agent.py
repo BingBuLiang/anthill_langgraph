@@ -13,6 +13,7 @@ from anthill.contracts.goals import (
     GoalResolutionStatus,
     VerificationAssignment,
     VerificationPlanProposal,
+    VerificationReferenceIssue,
     VerificationReport,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -66,12 +67,23 @@ class HypothesisVerificationAgent:
         collected_ids: set[str] = set()
         attempted: set[str] = set()
         gaps: set[str] = set()
+        admission_codes: set[str] = set()
         acquisition_gaps: set[str] = set()
+        reference_issues: list[VerificationReferenceIssue] = []
+        latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
 
         def evaluate(admission: PlanAdmissionResult) -> None:
+            nonlocal latest_reference_issues
+            latest_reference_issues = tuple(
+                item.reference_issue
+                for item in admission.rejected
+                if item.reference_issue is not None
+            )
+            reference_issues.extend(latest_reference_issues)
+            admission_codes.update(item.code for item in admission.blocked)
             gaps.update(
                 f"{item.code}: {item.reason}" for item in admission.rejected + admission.blocked
             )
@@ -102,6 +114,7 @@ class HypothesisVerificationAgent:
                     if record.evidence_id in collected_ids
                 ),
                 tuple(statuses),
+                latest_reference_issues,
             )
 
         try:
@@ -226,7 +239,7 @@ class HypothesisVerificationAgent:
             status=status,
             answer=stop,
             decision_impact=goal.expected_decision_impact,
-            reason_codes=(stop,),
+            reason_codes=(stop, *sorted(admission_codes - {stop})),
             stop_reason=stop,
             rounds=rounds,
             finding_refs=tuple(findings),
@@ -239,6 +252,7 @@ class HypothesisVerificationAgent:
             observation_refs=tuple(observations),
             read_statuses=tuple(statuses),
             read_coverages=tuple(coverages),
+            reference_issues=tuple(reference_issues),
         )
 
 

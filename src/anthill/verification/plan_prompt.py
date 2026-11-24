@@ -39,7 +39,8 @@ def build_verification_plan_prompt(
             "Use complete object identities. If a peer, VRID, VRF, or other key is unknown, "
             "describe the discovery in discovery_intent.",
             "Explain role and relevance for each claim. "
-            "Use addresses_refs for applicable goal refs.",
+            "Use addresses_refs only for assigned hypothesis, critical unknown, or causal "
+            "link refs. Omit it if none applies.",
             "DECISIVE describes expected diagnostic value and carries no verification status.",
             "Return proposal JSON only. Omit Findings, evidence IDs, claim truth, "
             "execution approvals, and raw CLI commands.",

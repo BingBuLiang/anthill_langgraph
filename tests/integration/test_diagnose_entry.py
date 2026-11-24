@@ -36,6 +36,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.environment import LabEnvironment
 
 LAB = "ebgp-evidence-p0"
@@ -1338,8 +1339,16 @@ def test_stale_discovery_worker_cannot_commit_after_another_scope_update(
     assert state["budget"]["used"] == {"NETWORK_READ": 1}
 
 
+@pytest.mark.parametrize(
+    ("try_invalid_assessment", "force_no_progress"),
+    [(False, False), (True, False), (False, True)],
+)
 async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
-    tmp_path: Path, fake_docker, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_docker,
+    monkeypatch: pytest.MonkeyPatch,
+    try_invalid_assessment: bool,
+    force_no_progress: bool,
 ) -> None:
     fake_docker.configure(scenario(present=False))
     environment = LabEnvironment.from_env(
@@ -1358,79 +1367,380 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 # ISP is installed; the proposal cannot bypass the operator's read ceiling.
                 return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
             if role == "diagnosis.verifier":
-                return schema.model_validate({
-                    "goal_id": payload["goal"].goal_id,
-                    "claims": [{
-                        "claim": {
-                            "subject": {
-                                "object_type": "BGP_ROUTE",
-                                "identity": {"device": "CE", **selector},
-                            },
-                            "predicate": "EXISTS",
-                            "scope": {"device": "CE"},
-                        },
-                        "role": "DECISIVE",
-                        "relevance": "Tests the CE selected route.",
-                    }],
-                })
+                return schema.model_validate(
+                    {
+                        "goal_id": payload["goal"].goal_id,
+                        "claims": [
+                            {
+                                "claim": {
+                                    "subject": {
+                                        "object_type": "BGP_ROUTE",
+                                        "identity": {"device": "CE", **selector},
+                                    },
+                                    "predicate": "EXISTS",
+                                    "scope": {"device": "CE"},
+                                },
+                                "role": "DECISIVE",
+                                "relevance": "Tests the CE selected route.",
+                            }
+                        ],
+                    }
+                )
 
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
-            hypothesis = {"ref": "H1", "mechanism": "CE has no selected route",
-                          "rationale": "The symptom is consistent with a missing route."}
-            if revision == 3:
+            hypothesis = {
+                "ref": "H1",
+                "mechanism": "CE has no selected route",
+                "rationale": "The symptom is consistent with a missing route.",
+            }
+            if revision == 0 and try_invalid_assessment:
+                return schema.model_validate(
+                    {
+                        "hypotheses": [
+                            {
+                                **hypothesis,
+                                "assessment": "SUPPORTED",
+                                "finding_refs": ["finding:invented"],
+                            }
+                        ],
+                        "critical_unknowns": [],
+                        "abstain": "A fabricated reference must not be accepted.",
+                    }
+                )
+            step = revision - int(try_invalid_assessment)
+            if step == 0 and try_invalid_assessment:
+                assert payload["previous_turn"] is None
+                assert payload["admission_feedback"].startswith("INVALID_FINDING_REFS")
+            if force_no_progress:
+                assert payload["required_stop"] == ("NO_PROGRESS" if revision == 4 else None)
+            if step == 3 and not force_no_progress:
                 finding = context.finding_summary[0].finding
                 assert finding.assertion_truth is TruthValue.FALSE
                 assert finding.finding_id in payload["feedback"].finding_refs
                 with store.transaction(write=False) as tx:
                     assert finding in tx.findings(case_id)
-                return schema.model_validate({
-                    "hypotheses": [{
-                        **hypothesis, "assessment": "STRENGTHENED",
-                        "finding_refs": [finding.finding_id],
-                    }],
-                    "critical_unknowns": [],
-                    "abstain": "The cause of the missing route is unknown.",
-                })
-            if revision in {1, 2}:
-                expected = "ASSIGNMENT_REJECTED" if revision == 1 else "UNSUPPORTED"
+                return schema.model_validate(
+                    {
+                        "hypotheses": [
+                            {
+                                **hypothesis,
+                                "assessment": "SUPPORTED",
+                                "finding_refs": [finding.finding_id],
+                            }
+                        ],
+                        "critical_unknowns": [],
+                        "abstain": "The cause of the missing route is unknown.",
+                    }
+                )
+            if step in {1, 2}:
+                expected = (
+                    "ASSIGNMENT_REJECTED" if step == 1 and not force_no_progress else "UNSUPPORTED"
+                )
                 assert payload["feedback"].stop_reason == expected
                 assert not payload["feedback"].observation_refs
-            return schema.model_validate({
-                "hypotheses": [hypothesis],
-                "critical_unknowns": [{
-                    "ref": "U1", "question": "Does the selected route exist?",
-                    "hypothesis_refs": ["H1"],
-                }],
-                "verify_hypothesis": {
-                    "requested_operation": (
-                        "READ_BGP_PRE_POLICY" if revision == 1 else "READ_BGP_ROUTE"
-                    ),
-                    "goal": {
-                        "goal_id": f"goal:{revision}", "case_id": case_id,
-                        "diagnosis_revision": revision, "question": "Does the route exist?",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "requested_scope_ref": context.investigation_scope.scope_id,
-                        "evaluation_context_ref": f"eval:{case_id}",
-                        "expected_decision_impact": "Distinguish route absence.",
-                        "critical_unknown_refs": ["U1"],
+            return schema.model_validate(
+                {
+                    "hypotheses": [hypothesis],
+                    "critical_unknowns": [
+                        {
+                            "ref": "U1",
+                            "question": "Does the selected route exist?",
+                            "hypothesis_refs": ["H1"],
+                        }
+                    ],
+                    "verify_hypothesis": {
+                        "requested_operation": (
+                            "READ_BGP_PRE_POLICY"
+                            if step == 1 or force_no_progress
+                            else "READ_BGP_ROUTE"
+                        ),
+                        "goal": {
+                            "goal_id": f"goal:{revision}",
+                            "case_id": case_id,
+                            "diagnosis_revision": revision,
+                            "question": "Does the route exist?",
+                            "purpose": "RESOLVE_CAUSAL_LINK",
+                            "requested_scope_ref": context.investigation_scope.scope_id,
+                            "evaluation_context_ref": f"eval:{case_id}",
+                            "expected_decision_impact": "Distinguish route absence.",
+                            "critical_unknown_refs": ["U1"],
+                        },
+                        "targets": [{"device": "ISP" if step == 0 else "CE", **selector}],
                     },
-                    "targets": [{"device": "ISP" if revision == 0 else "CE", **selector}],
-                },
-            })
+                }
+            )
 
     app = VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment,
+        domain_store=store,
+        model_factory=lambda _: Model(),
     )
-    outcome = await app.start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id="scenario:supervisor",
-        question=f"Destination {PREFIX} is unreachable from CE.",
-        requested_read_devices={"CE"},
-    ))
+    outcome = await app.start(
+        StartDiagnosisCommand(
+            case_id=case_id,
+            scenario_id="scenario:supervisor",
+            question=f"Destination {PREFIX} is unreachable from CE.",
+            requested_read_devices={"CE"},
+        )
+    )
 
     assert outcome.status is CaseStatus.ABSTAINED
     assert outcome.context_pack is not None
-    assert len([argv for argv in fake_docker.calls() if argv[2] == "exec"]) == 1
+    assert len([argv for argv in fake_docker.calls() if argv[2] == "exec"]) == int(
+        not force_no_progress
+    )
     recovered = recover_diagnosis_trace(store, case_id)
     assert recovered["checkpoint_status"] == "COMPLETE"
     assert recovered["events"] == list(outcome.diagnosis_trace)
+    accepted = [
+        event["payload"] for event in outcome.diagnosis_trace if event["kind"] == "diagnosis_turn"
+    ]
+    assert isinstance(accepted[-1], dict)
+    assert recovered["hypothesis_state"] == accepted[-1]
+    if force_no_progress:
+        assert accepted[-1]["diagnosis_revision"] == 3
+        reports = [
+            event for event in outcome.diagnosis_trace if event["kind"] == "verification_report"
+        ]
+        assert len(reports) == 4
+        progress = [
+            event["payload"]
+            for event in outcome.diagnosis_trace
+            if event["kind"] == "diagnosis_progress"
+        ]
+        assert isinstance(progress[0], dict)
+        assert progress[0]["changes"] == ["NEW_CAPABILITY_GAP"]
+        assert isinstance(progress[1], dict)
+        assert progress[1]["changes"] == []
+        stopped = outcome.diagnosis_trace[-1]["payload"]
+        assert isinstance(stopped, dict)
+        assert stopped["stop_code"] == "NO_PROGRESS"
+        assert stopped["consecutive_no_progress"] == 3
+    else:
+        assert accepted[-1]["diagnosis_revision"] == 3 + int(try_invalid_assessment)
+        assert outcome.rendered_answer == "ABSTAINED: The cause of the missing route is unknown."
+
+
+@pytest.mark.parametrize(
+    ("invalidate_before_reuse", "invalid_goal_field"),
+    [
+        (False, "finding_refs"),
+        (True, "finding_refs"),
+        (False, "hypothesis_refs"),
+        (False, "critical_unknown_refs"),
+    ],
+)
+async def test_goal_reference_repair_and_result_reuse(
+    tmp_path: Path,
+    fake_docker,
+    monkeypatch: pytest.MonkeyPatch,
+    invalidate_before_reuse: bool,
+    invalid_goal_field: str,
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    store = SQLiteDomainStore(tmp_path / "diagnosis.sqlite")
+    case_id = "case:reference-repair"
+    selector = {
+        "device": "CE",
+        "vrf": "default",
+        "afi_safi": "ipv4",
+        "table": "loc_rib",
+        "prefix": PREFIX,
+    }
+    verifier_calls: list[str] = []
+    ledger = InMemoryEvidenceLedger()
+    monkeypatch.setattr("anthill.case.application.InMemoryEvidenceLedger", lambda: ledger)
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T]
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                goal = payload["goal"]
+                verifier_calls.append(goal.goal_id)
+                refs = list(goal.critical_unknown_refs)
+                assert payload["allowed_addresses_refs"] == sorted(goal.plan_addressable_refs)
+                events = recover_diagnosis_trace(store, case_id)["events"]
+                assert isinstance(events, list)
+                assert any(
+                    isinstance(event, dict)
+                    and event["kind"] == "diagnosis_turn"
+                    and isinstance(event["payload"], dict)
+                    and event["payload"]["diagnosis_revision"] == goal.diagnosis_revision
+                    for event in events
+                )
+                if goal.goal_id == "goal:2":
+                    evidence_ref = goal.evidence_refs[0]
+                    if verifier_calls.count(goal.goal_id) == 1:
+                        refs.append(evidence_ref)
+                    else:
+                        (issue,) = payload["progress"].reference_issues
+                        assert issue.field == "claims[0].addresses_refs"
+                        assert issue.invalid_refs == (evidence_ref,)
+                        assert (
+                            issue.retryable and "allowed_addresses_refs" in issue.reference_source
+                        )
+                        assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
+                return schema.model_validate(
+                    {
+                        "goal_id": goal.goal_id,
+                        "claims": [
+                            {
+                                "claim": {
+                                    "subject": {"object_type": "BGP_ROUTE", "identity": selector},
+                                    "predicate": "EXISTS",
+                                    "scope": {"device": "CE"},
+                                },
+                                "role": "DECISIVE",
+                                "relevance": "Tests selected route presence.",
+                                "addresses_refs": refs,
+                            }
+                        ],
+                    }
+                )
+
+            assert "Delegate bounded verification through VerifyHypothesisTool" in instructions
+            assert "Supervisor has no direct device-read tools" in instructions
+            assert "initial audit report" not in instructions
+            assert set(payload["verification_operations"]) <= {"READ_BGP_ROUTE", "READ_BGP_PEER"}
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            unknown = "U1" if revision < 2 else "U2"
+            hypothesis = "H1" if revision < 2 else "H2"
+            turn = {
+                "hypotheses": [
+                    {
+                        "ref": hypothesis,
+                        "mechanism": "The selected route may be missing.",
+                        "rationale": "The symptom is consistent with a missing route.",
+                    }
+                ],
+                "critical_unknowns": [
+                    {
+                        "ref": unknown,
+                        "question": "Does the selected route exist?",
+                        "hypothesis_refs": [hypothesis],
+                        "observation_operation": (
+                            "READ_BGP_PEER"
+                            if revision == 0 and invalid_goal_field == "critical_unknown_refs"
+                            else "READ_BGP_ROUTE"
+                        ),
+                    }
+                ],
+            }
+            if revision == 1:
+                (issue,) = payload["feedback"].reference_issues
+                assert issue.field == f"goal.{invalid_goal_field}"
+                if invalid_goal_field == "critical_unknown_refs":
+                    assert issue.code == "OBSERVATION_OPERATION_MISMATCH"
+                    assert issue.invalid_refs == ("U1",)
+                else:
+                    assert issue.invalid_refs == ("invented",)
+                assert not verifier_calls
+                assert all(call[2] != "exec" for call in fake_docker.calls())
+            if revision == 3:
+                assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
+                assert len(payload["feedback"].reference_issues) == 1
+                if invalidate_before_reuse:
+                    finding = context.finding_summary[0].finding
+                    ledger.mark_invalid(finding.evidence_refs[0], "test invalidation")
+                    turn["hypotheses"][0].update(
+                        assessment="SUPPORTED", finding_refs=[finding.finding_id]
+                    )
+                    return schema.model_validate(
+                        {**turn, "abstain": "Rely on invalidated support."}
+                    )
+            if revision == 4:
+                if invalidate_before_reuse:
+                    assert not context.finding_summary
+                    assert payload["unavailable_hypothesis_findings"]["H2"]
+                    assert payload["admission_feedback"].startswith("INVALID_FINDING_REFS")
+                else:
+                    assert payload["feedback"].stop_reason == "REUSED_RESULT"
+                return schema.model_validate({**turn, "abstain": "Route absence has many causes."})
+            if revision == 2:
+                turn["hypotheses"][0]["finding_refs"] = [
+                    context.finding_summary[0].finding.finding_id
+                ]
+            return schema.model_validate(
+                {
+                    **turn,
+                    "verify_hypothesis": {
+                        "requested_operation": "READ_BGP_ROUTE",
+                        "targets": [selector],
+                        "goal": {
+                            "goal_id": f"goal:{revision}",
+                            "case_id": case_id,
+                            "diagnosis_revision": revision,
+                            "question": "Does the route exist?",
+                            "purpose": "RESOLVE_CAUSAL_LINK",
+                            "requested_scope_ref": context.investigation_scope.scope_id,
+                            "evaluation_context_ref": f"eval:{case_id}",
+                            "expected_decision_impact": "Measure the selected route.",
+                            "hypothesis_refs": (
+                                ["invented"]
+                                if revision == 0 and invalid_goal_field == "hypothesis_refs"
+                                else [hypothesis]
+                            ),
+                            "critical_unknown_refs": [unknown],
+                            "finding_refs": (
+                                ["invented"]
+                                if revision == 0 and invalid_goal_field == "finding_refs"
+                                else []
+                            ),
+                            "evidence_refs": (
+                                list(context.finding_summary[0].finding.evidence_refs)
+                                if revision >= 2
+                                else []
+                            ),
+                        },
+                    },
+                }
+            )
+
+    outcome = await VerificationCaseApplication(
+        environment=environment,
+        domain_store=store,
+        model_factory=lambda _: Model(),
+    ).start(
+        StartDiagnosisCommand(
+            case_id=case_id,
+            scenario_id="scenario:reference-repair",
+            question=f"Destination {PREFIX} is unreachable from CE.",
+            requested_read_devices={"CE"},
+        )
+    )
+    assert outcome.status is CaseStatus.ABSTAINED
+    assert verifier_calls == ["goal:1", "goal:2", "goal:2"]
+    assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
+    if invalidate_before_reuse:
+        recovered = recover_diagnosis_trace(store, case_id)
+        invalidations = recovered["evidence_invalidations"]
+        assert isinstance(invalidations, list)
+        assert len(invalidations) == 1
+        assert not outcome.context_pack or not outcome.context_pack.finding_summary
+        return
+    progress = [
+        event["payload"]
+        for event in outcome.diagnosis_trace
+        if event["kind"] == "diagnosis_progress"
+    ]
+    assert isinstance(progress[-1], dict)
+    assert progress[-1]["outcome"] == "REUSED_RESULT"
+    assert progress[-1]["changes"] == []
+    assert (
+        sum(
+            isinstance(step, dict)
+            and isinstance(step["changes"], list)
+            and "CRITICAL_UNKNOWN_RESOLVED" in step["changes"]
+            for step in progress
+        )
+        == 1
+    )
