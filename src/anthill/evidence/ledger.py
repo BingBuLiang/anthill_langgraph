@@ -10,8 +10,11 @@ from threading import Lock
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.enums import CoverageCompleteness, EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
+from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import READ_DEVICE_CONFIG, ConfigSnapshotResponse
 
 
 class InvalidationKind(StrEnum):
@@ -270,10 +273,14 @@ def supersede_stale_evidence(
     new_records: Iterable[EvidenceRecord],
     source: str | None = None,
     recorded_at: AwareDatetime | None = None,
+    observation: ObservationRecord | None = None,
 ) -> tuple[EvidenceInvalidation, ...]:
     r"""对已提交的新证据做“被取代而不再代表当前状态”的失效判定（P1-5 生产触发）。
 
-    **只对确认的变化发事件**：
+    成功且完整的新配置观测接替同设备、同 section 和视图的旧配置记录。
+    这条规则也适用于新快照没有对应切片的情况，旧来源只退出当前复用，历史照常保留。
+
+    未传入配置观测时，沿用逐主体的版本比较：
 
     - 配置证据（`source_config_digest` 非空）：同主体、同能力、同来源方式下，
       旧证据的 digest 非空且**与新 digest 不同** → 旧证据被新证据取代；
@@ -298,6 +305,33 @@ def supersede_stale_evidence(
     Returns:
         本次新产生的失效事件元组（常为空——绝大多数读取不构成版本变化）。
     """
+    if observation is not None and observation.operation == READ_DEVICE_CONFIG:
+        if observation.case_id != case_id or observation.status is not ObservationStatus.SUCCEEDED:
+            return ()
+        snapshot = ConfigSnapshotResponse.model_validate(observation.payload)
+        if snapshot.completeness is not CoverageCompleteness.COMPLETE:
+            return ()
+        device = observation.device.strip().upper()
+        return tuple(
+            ledger.mark_invalid(
+                old.evidence_id,
+                "superseded by a newer complete read of the same configuration view",
+                kind=InvalidationKind.SUPERSEDED,
+                source=source,
+                scope=old.subject_key,
+                effective_at=observation.collected_at,
+                old_version=old.version,
+                related_observation_id=observation.observation_id,
+            )
+            for old in ledger.active_for_case(case_id)
+            if old.capability == READ_DEVICE_CONFIG
+            and old.origin is EvidenceOrigin.EXPLICIT_CONFIG
+            and old.fact.get("device") == device
+            and old.source_span is not None
+            and old.source_span.view == snapshot.view
+            and old.source_span.section == snapshot.section
+            and old.version.observed_at < observation.collected_at
+        )
     now = recorded_at or datetime.now(UTC)
     events: list[EvidenceInvalidation] = []
     for new_record in new_records:

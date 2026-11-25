@@ -4,7 +4,6 @@ from ipaddress import IPv4Network
 import pytest
 
 from anthill.contracts.enums import (
-    AssertionPolarity,
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
@@ -121,18 +120,10 @@ async def test_exists_uses_evidence_from_successful_l2_observations(
         EvidenceBundle("case", ledger.find("case", SUBJECT.domain)),
         EVALUATION,
         parser_versions={"parser-1"},
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
     assert result.predicate_truth is expected
-    assert (
-        result.assertion_truth
-        is {
-            TruthValue.TRUE: TruthValue.FALSE,
-            TruthValue.FALSE: TruthValue.TRUE,
-            TruthValue.UNKNOWN: TruthValue.UNKNOWN,
-        }[expected]
-    )
+
 
 
 @pytest.mark.parametrize(
@@ -183,9 +174,8 @@ def test_compatible_opposing_records_are_inconsistent() -> None:
         EvidenceBundle("case", (observation_evidence(True), observation_evidence(False))),
         EVALUATION,
         parser_versions={"parser-1"},
-        polarity=AssertionPolarity.NEGATIVE,
     )
-    assert result.predicate_truth is result.assertion_truth is TruthValue.INCONSISTENT
+    assert result.predicate_truth is TruthValue.INCONSISTENT
     assert result.positive_evidence_refs == ("witness",)
     assert result.negative_evidence_refs == ("absence",)
 

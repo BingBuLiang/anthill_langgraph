@@ -42,28 +42,36 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from graphlib import CycleError, TopologicalSorter
 from typing import Any, ClassVar, Protocol, cast
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     AssertionPolarity,
-    CoverageCompleteness,
-    EvidenceOrigin,
     NegativeProofStatus,
     PredicateName,
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.scopes import InvestigationTarget
+from anthill.evidence.applicability import config_facts_can_be_combined
 from anthill.network.capabilities import (
+    CONFIG_SEMANTIC_MODEL_VERSION,
+    READ_DEVICE_CONFIG,
     BgpPeerReadCapability,
     BgpRouteCapability,
     CapabilityRegistry,
+    DeviceConfigCapability,
 )
 from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs, PredicateArgs
+from anthill.verification.checkers.policy import (
+    policy_config_fragment_applies,
+    policy_sequences_complete,
+)
 from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES
 from anthill.verification.objects import (
     BgpPeerIdentity,
@@ -139,8 +147,7 @@ class EvidenceNeed(StrictModel):
 
     **当前实现边界**
 
-    模型暂不校验 `depends_on` 是否真的引用同一计划中的其他需求，也不校验
-    `need_id` 在计划内唯一；这些一致性由构造计划的责任方保证。
+    需求标识及依赖由 EvidenceRequirementPlan 在所属计划内校验。
     """
 
     need_id: str = Field(min_length=1)
@@ -194,6 +201,7 @@ class EvidenceQueryOption(StrictModel):
     device: str = Field(min_length=1)
     scope: ReadScope
     args: dict[str, Any] = Field(default_factory=dict)
+    claim_target: InvestigationTarget | None = None
     need_ids: list[str] = Field(min_length=1)
 
 
@@ -282,6 +290,45 @@ class EvidenceRequirementPlan(StrictModel):
     unresolved_reason: str | None = None
     unimplemented: bool = False
 
+    @model_validator(mode="after")
+    def validate_references(self) -> "EvidenceRequirementPlan":
+        self._check_references()
+        return self
+
+    def _check_references(self) -> dict[str, EvidenceNeed]:
+        needs: dict[str, EvidenceNeed] = {}
+        for group in (self.positive_proof_needs, self.negative_proof_needs, self.missing_needs):
+            seen: set[str] = set()
+            for need in group:
+                if need.need_id in seen or (need.need_id in needs and needs[need.need_id] != need):
+                    raise ValueError(f"duplicate need_id: {need.need_id}")
+                seen.add(need.need_id)
+                needs[need.need_id] = need
+        for need in needs.values():
+            if need.need_id in need.depends_on:
+                raise ValueError(f"self dependency: {need.need_id}")
+            if not set(need.depends_on) <= needs.keys():
+                raise ValueError(f"unknown dependency for {need.need_id}")
+        try:
+            dependencies = {key: need.depends_on for key, need in needs.items()}
+            tuple(TopologicalSorter(dependencies).static_order())
+        except CycleError as exc:
+            raise ValueError("evidence need dependency cycle") from exc
+        declarations = {need.need_id for need in (
+            *self.positive_proof_needs, *self.negative_proof_needs,
+        )}
+        for key, refs in self.satisfied_needs.items():
+            if key not in declarations or not refs or any(not ref.strip() for ref in refs):
+                raise ValueError(f"invalid satisfied_needs reference: {key}")
+            if not set(needs[key].depends_on) <= self.satisfied_needs.keys():
+                raise ValueError(f"satisfied need {key} has an unmet dependency")
+        for option in self.query_options:
+            if not set(option.need_ids) <= needs.keys():
+                raise ValueError("query option references an unknown need")
+        if self.unimplemented and (self.query_options or self.satisfied_needs):
+            raise ValueError("unimplemented requirement cannot execute or be satisfied")
+        return needs
+
     def assertion_support_needs(
         self, polarity: AssertionPolarity
     ) -> tuple[EvidenceNeed, ...]:
@@ -345,22 +392,33 @@ class EvidenceRequirementPlan(StrictModel):
         }
         return tuple(need for key, need in needs.items() if not self.satisfied_needs.get(key))
 
-    def ready_for_acquisition(self) -> "EvidenceRequirementPlan":
-        """Keep query targets whose nominated gaps have satisfied prerequisites."""
-        missing = [
-            need for need in self.missing_needs if not self.satisfied_needs.get(need.need_id)
-        ]
+    def ready_for_acquisition(
+        self, available_refs: set[str] | None = None
+    ) -> "EvidenceRequirementPlan":
+        """Keep authorized candidates eligible for currently unsatisfied needs."""
+        needs = self._check_references()
+        satisfied: dict[str, list[str]] = {}
+        ordered = TopologicalSorter({key: need.depends_on for key, need in needs.items()})
+        for key in ordered.static_order():
+            refs = self.satisfied_needs.get(key)
+            if (
+                refs and (available_refs is None or set(refs) <= available_refs)
+                and set(needs[key].depends_on) <= satisfied.keys()
+            ):
+                satisfied[key] = refs
+        missing = [need for need in self.missing_needs if need.need_id not in satisfied]
         ready_ids = {
-            need.need_id
-            for need in missing
-            if all(self.satisfied_needs.get(dependency) for dependency in need.depends_on)
+            need.need_id for need in missing
+            if set(need.depends_on) <= satisfied.keys()
         }
         options = []
         for option in self.query_options:
             need_ids = [need_id for need_id in option.need_ids if need_id in ready_ids]
             if need_ids:
                 options.append(option.model_copy(update={"need_ids": need_ids}))
-        return self.model_copy(update={"missing_needs": missing, "query_options": options})
+        return self.model_copy(update={
+            "satisfied_needs": satisfied, "missing_needs": missing, "query_options": options,
+        })
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,7 +531,16 @@ class RequirementRuleRegistry:
         """
         for rule in self._rules.values():
             if rule.supports(request.claim, request.subject, request.args):
-                return rule.resolve(request).ready_for_acquisition()
+                plan = rule.resolve(request)
+                available_refs = {
+                    record.evidence_id for record in request.evidence
+                    if record.case_id == request.case_id
+                }
+                if any(set(refs) - available_refs for refs in plan.satisfied_needs.values()):
+                    raise ContractViolation(
+                        "requirement plan satisfied by evidence outside its input"
+                    )
+                return plan.ready_for_acquisition()
         raise MissingRequirementRule(
             f"no evidence requirement contract for {request.claim.predicate.value}"
         )
@@ -705,7 +772,7 @@ class BgpRouteRequirementRule:
         for capability in capabilities:
             if (
                 capability.parser_version not in parsers
-                or capability.semantic_model_version != evaluation.checker_model_version
+                or capability.semantic_model_version != evaluation.evidence_model_version
             ):
                 continue
             try:
@@ -932,7 +999,7 @@ class BgpPeerRequirementRule:
         for capability in capabilities:
             if (
                 capability.parser_version not in parsers
-                or capability.semantic_model_version != evaluation.checker_model_version
+                or capability.semantic_model_version != evaluation.evidence_model_version
             ):
                 continue
             try:
@@ -960,35 +1027,13 @@ class BgpPeerRequirementRule:
         if not options:
             return [], (
                 "No peer capability accepts the exact peer, parser and semantic model "
-                f"{evaluation.checker_model_version}."
+                f"{evaluation.evidence_model_version}."
             )
         return options, None
 
 
 class PolicyConfigRequirementRule:
-    """Require a complete policy closure for whole-policy evaluation.
-
-    Acquisition is deliberately not invented: no READ_POLICY_CONFIG capability
-    is registered in this repository. A compatible complete closure may be
-    verified from existing `READ_DEVICE_CONFIG` evidence; gaps are reported as
-    explicit evidence needs.
-
-    **Step 2-c / P0 之后的整闭包语义**
-
-    一次 `READ_DEVICE_CONFIG` 观测被 `network/config_slicer.py` 切成逐对象的
-    `EXPLICIT_CONFIG` 事实（route-map 序列 / prefix-list）。本规则按
-    `RoutingPolicyIdentity.domain`（`(vrf, afi_safi, stage, policy)` 作用域）
-    判断**整闭包**证据是否齐备：
-
-    1. 该作用域下的全部 route-map 序列记录必须都存在；
-    2. 每条序列 `match` 引用的 prefix-list 必须同属于**同一次观测 + 同一
-       `source_config_digest`**；
-    3. 任一缺失 → `missing_needs`（"部分读取满足部分证据 ≠ 满足全部需求"）；
-      跨越多个快照的满足候选 → 歧义，同样视为未满足。
-
-    Platform/profile 认证不在本层裁决（Checker 装配时收紧；
-    `PolicySnapshot` 的 provenance 由 Slicer 常量 + Profile 锁死）。
-    """
+    """Require one current or historical config observation with a local policy closure."""
 
     rule_id: ClassVar[str] = "routing-policy.evaluate.v1"
 
@@ -1001,6 +1046,7 @@ class PolicyConfigRequirementRule:
 
     def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
         subject = cast(RoutingPolicyIdentity, request.subject)
+        args = cast(PolicyEvaluatesToArgs, request.args)
         need = EvidenceNeed(
             need_id="routing_policy.complete_snapshot",
             role=RequirementRole.MANDATORY,
@@ -1011,34 +1057,54 @@ class PolicyConfigRequirementRule:
             ),
         )
         records = request.evidence
+        capability = (
+            request.capabilities.get(READ_DEVICE_CONFIG)
+            if READ_DEVICE_CONFIG in request.capabilities.operations else None
+        )
+        parser_version = request.parser_version or (
+            capability.parser_version if capability is not None else None
+        )
+        options = []
+        if (
+            isinstance(capability, DeviceConfigCapability)
+            and capability.parser_version == parser_version
+            and capability.semantic_model_version == CONFIG_SEMANTIC_MODEL_VERSION
+            and request.evaluation.target_time is None
+            and request.evaluation.target_time_end is None
+        ):
+            options.append(EvidenceQueryOption(
+                operation=READ_DEVICE_CONFIG,
+                device=subject.device,
+                scope=ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi),
+                args={"section": "bgp"},
+                claim_target=InvestigationTarget(
+                    device=subject.device, vrf=subject.vrf, afi_safi=subject.afi_safi,
+                    stage=subject.stage, policy_name=subject.policy_name, prefix=args.input_prefix,
+                ),
+                need_ids=[need.need_id],
+            ))
 
-        # 1) 该策略作用域的 route-map 序列片段（EXPLICIT_CONFIG、闭合、case/parser 过滤）。
-        seq = [
-            record
-            for record in records
-            if (
-                record.case_id == request.case_id
-                and record.subject_key == subject.domain
-                and record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                and record.coverage.completeness is CoverageCompleteness.COMPLETE
-                and record.fact.get("kind") == "route_map_sequence"
-                and record.fact.get("normalization_complete") is True
-                and (
-                    request.parser_version is None
-                    or record.parser_version == request.parser_version
+        def applies(record: EvidenceRecord, subject_key: str) -> bool:
+            return (
+                (parser_version is None or record.parser_version == parser_version)
+                and policy_config_fragment_applies(
+                    record, case_id=request.case_id, subject_key=subject_key,
+                    evaluation=request.evaluation,
                 )
             )
+
+        seq = [
+            record for record in records
+            if applies(record, subject.domain) and record.fact.get("kind") == "route_map_sequence"
         ]
-        if not seq:
+        if not seq or any(record.fact.get("normalization_complete") is not True for record in seq):
             return EvidenceRequirementPlan(
                 positive_proof_needs=[need],
                 negative_proof_needs=[need],
                 satisfied_needs={},
                 missing_needs=[need],
-                unresolved_reason=(
-                    "MISSING_POLICY_SNAPSHOT: no eligible complete policy closure; "
-                    "no policy read capability is registered."
-                ),
+                query_options=options,
+                unresolved_reason="MISSING_POLICY_SNAPSHOT: no eligible complete policy closure.",
             )
 
         # 2) 同一次观测 + 同一摘要才是同一份快照；跨快照满足 → 歧义。
@@ -1058,7 +1124,17 @@ class PolicyConfigRequirementRule:
                     "distinct snapshots."
                 ),
             )
-        (_, digest), seq_group = next(iter(groups.items()))
+        (seq_group,) = groups.values()
+        if not policy_sequences_complete(seq_group):
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                missing_needs=[need],
+                query_options=options,
+                unresolved_reason=(
+                    "INCOMPLETE_POLICY_SNAPSHOT: route-map sequence inventory is incomplete."
+                ),
+            )
         used = {record.evidence_id for record in seq_group}
 
         # 3) 引用的 prefix-list 必须与序列同（观测, 摘要）到场，否则闭包不完整。
@@ -1066,7 +1142,8 @@ class PolicyConfigRequirementRule:
             match["name"]
             for record in seq_group
             for match in [record.fact.get("match") or {}]
-            if match.get("kind") == "PREFIX_LIST_REF"
+            if isinstance(match, dict) and match.get("kind") == "PREFIX_LIST_REF"
+            and isinstance(match.get("name"), str)
         }
         missing_lists: list[str] = []
         for name in sorted(referenced):
@@ -1075,15 +1152,11 @@ class PolicyConfigRequirementRule:
                 record
                 for record in records
                 if (
-                    record.case_id == request.case_id
-                    and record.subject_key == pl_key
-                    and record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                    and record.coverage.completeness is CoverageCompleteness.COMPLETE
+                    applies(record, pl_key)
                     and record.fact.get("kind") == "prefix_list"
                     and record.fact.get("name") == name
                     and record.fact.get("normalization_complete") is True
-                    and record.observation_id == seq_group[0].observation_id
-                    and record.source_config_digest == digest
+                    and config_facts_can_be_combined(seq_group[0], record)
                 )
             ]
             if not pl:
@@ -1097,6 +1170,7 @@ class PolicyConfigRequirementRule:
                 negative_proof_needs=[need],
                 satisfied_needs={},
                 missing_needs=[need],
+                query_options=options,
                 unresolved_reason=(
                     "MISSING_PREFIX_LIST: referenced prefix-list evidence is missing "
                     f"({', '.join(missing_lists)})."

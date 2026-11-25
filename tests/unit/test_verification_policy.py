@@ -5,13 +5,18 @@ from pathlib import Path
 import pytest
 
 from anthill.contracts.enums import (
-    AssertionPolarity,
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
     TruthValue,
 )
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence import (
+    ConfigPath,
+    Coverage,
+    EvaluationContext,
+    EvidenceRecord,
+    VersionAnchor,
+)
 from anthill.network.config_slicer import POLICY_NORMALIZER_ID, POLICY_NORMALIZER_VERSION
 from anthill.network.frr import CONFIG_PARSER_VERSION, CONFIG_SEMANTIC_MODEL_VERSION
 from anthill.verification.args import PolicyEvaluatesToArgs
@@ -54,6 +59,7 @@ def _fact(sequence, action, match_name, **updates) -> dict:
         "device": "CE",
         "route_map": POLICY,
         "sequence": sequence,
+        "policy_sequences": [5, 10, 20],
         "action": action,
         "match": {"kind": "PREFIX_LIST_REF", "name": match_name} if match_name else None,
         "vrf": "default",
@@ -94,6 +100,11 @@ def seq_record(
         parser_version=CONFIG_PARSER_VERSION,
         semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
         source_config_digest=digest,
+        capability="READ_DEVICE_CONFIG",
+        source_span=ConfigPath(
+            blocks=(), section="bgp", view="bgpd", line_start=1, line_end=1,
+            raw_line_start=1, raw_line_end=1,
+        ),
     )
 
 
@@ -134,6 +145,11 @@ def prefix_record(
         parser_version=CONFIG_PARSER_VERSION,
         semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
         source_config_digest=digest,
+        capability="READ_DEVICE_CONFIG",
+        source_span=ConfigPath(
+            blocks=(), section="bgp", view="bgpd", line_start=1, line_end=1,
+            raw_line_start=1, raw_line_end=1,
+        ),
     )
 
 
@@ -177,9 +193,10 @@ def check(
             {"policy_name": POLICY, "input_prefix": prefix, "expected_action": expected}
         ),
         EvidenceBundle("case", records),
-        evaluation,
+        evaluation.model_copy(update={
+            "semantics_profile_id": profile.profile_id, "semantics_profile_digest": profile.digest
+        }),
         profile=profile,
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
 
@@ -224,7 +241,6 @@ def test_f1_route_map_orders_entries_and_checks_exact_prefixes(prefix, action, s
         "prefix-list:Q",
     )
     assert result.predicate_truth is (TruthValue.TRUE if action == "DENY" else TruthValue.FALSE)
-    assert result.assertion_truth is (TruthValue.FALSE if action == "DENY" else TruthValue.TRUE)
 
 
 def test_prefix_list_deny_skips_rule_and_next_matching_route_map_rule_can_permit() -> None:
@@ -234,6 +250,9 @@ def test_prefix_list_deny_skips_rule_and_next_matching_route_map_rule_can_permit
         "P", [{"sequence": 5, "action": "DENY", "prefix": "10.10.10.0/24"}]
     )
     records.append(seq_record(25, "PERMIT", None))
+    for record in records:
+        if record.fact["kind"] == "route_map_sequence":
+            record.fact["policy_sequences"] = [5, 10, 20, 25]
 
     result = evaluate(tuple(records))
 
@@ -246,7 +265,7 @@ def test_missing_list_is_reported_even_when_an_earlier_entry_would_match() -> No
 
     result = evaluate(tuple(records))
 
-    assert result.predicate_truth is result.assertion_truth is TruthValue.UNKNOWN
+    assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "MISSING_PREFIX_LIST"
     assert result.missing_facts == ("prefix-list:Q",)
     assert result.actual_action is None
@@ -271,7 +290,7 @@ def test_partial_prefix_list_cannot_satisfy_the_full_closure() -> None:
 
     result = evaluate(tuple(records))
 
-    assert result.predicate_truth is result.assertion_truth is TruthValue.UNKNOWN
+    assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "MISSING_PREFIX_LIST"
     assert result.missing_facts == ("prefix-list:P",)
 
@@ -295,7 +314,7 @@ def test_unsupported_or_ambiguous_later_rule_blocks_the_entire_policy(rule_updat
 
     result = evaluate(tuple(records))
 
-    assert result.predicate_truth is result.assertion_truth is TruthValue.UNKNOWN
+    assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "UNSUPPORTED_SEMANTICS"
     assert result.actual_action is None
 
@@ -323,6 +342,13 @@ def test_unapproved_versions_are_unsupported(version) -> None:
 def test_shipped_profile_approves_no_platform_version() -> None:
     assert DISABLED_PROFILE.platform_versions == ()
     result = evaluate(f1_records(), profile=DISABLED_PROFILE)
+
+    assert result.predicate_truth is TruthValue.UNKNOWN
+    assert result.reason_code == "UNSUPPORTED_SEMANTICS"
+
+
+def test_checker_rejects_another_platform_even_with_a_valid_pin() -> None:
+    result = evaluate(f1_records(), profile=PROFILE.model_copy(update={"platform": "other"}))
 
     assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "UNSUPPORTED_SEMANTICS"
@@ -461,3 +487,54 @@ def test_normalizer_reported_unsupported_features_are_preserved_in_the_result() 
 
     assert result.reason_code == "UNSUPPORTED_SEMANTICS"
     assert result.unresolved_reason and "on-match goto 20" in result.unresolved_reason
+
+
+def test_runtime_rejects_claimed_policy_action_with_a_missing_sequence() -> None:
+    from anthill.contracts.claims import AtomicClaim
+    from anthill.contracts.errors import ContractViolation
+    from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.network.capabilities import containerlab_capabilities
+    from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+    from anthill.verification.requirements import (
+        EvidenceRequirementPlan,
+        EvidenceRequirementResolver,
+    )
+
+    ledger = InMemoryEvidenceLedger()
+    records = [record for record in f1_records() if record.fact.get("sequence") != 5]
+    for record in records:
+        ledger.append_once(record)
+
+    def incomplete_checker(*_):
+        return PolicyCheckResult(
+            predicate_truth=TruthValue.TRUE,
+            positive_evidence_refs=tuple(record.evidence_id for record in records),
+            actual_action="DENY",
+        )
+
+    store = MemoryFindingStore()
+    runtime = VerificationRuntime(
+        resolver=EvidenceRequirementResolver(containerlab_capabilities()),
+        ledger=ledger, store=store, parser_versions=frozenset({CONFIG_PARSER_VERSION}),
+        checkers={PROFILE.implementation.evaluator_id: incomplete_checker},
+        profiles=SemanticsProfileRegistry((PROFILE,)),
+    )
+    claim = AtomicClaim.model_validate({
+        "predicate": "POLICY_EVALUATES_TO",
+        "subject": {"object_type": "ROUTING_POLICY", "identity": {
+            **SCOPE.model_dump(), "policy_name": POLICY,
+        }},
+        "args": {
+            "policy_name": POLICY, "input_prefix": "10.10.10.0/24", "expected_action": "DENY",
+        },
+        "scope": {"device": SCOPE.device},
+    })
+    evaluation = EVALUATION.model_copy(update={
+        "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest,
+    })
+    with pytest.raises(ContractViolation, match="ungrounded policy"):
+        runtime.verify(
+            claim, evaluation, case_id="case", claim_id="claim",
+            requirements=EvidenceRequirementPlan(),
+        )
+    assert not store.all()

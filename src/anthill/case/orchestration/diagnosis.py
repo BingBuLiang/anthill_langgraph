@@ -61,15 +61,20 @@ from anthill.diagnosis.hypothesis_verification.tool import (
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import READ_BGP_PEER, READ_BGP_ROUTE, CapabilityRegistry
-from anthill.network.context import NetworkContextView
+from anthill.network.capabilities import (
+    READ_BGP_PEER,
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    CapabilityRegistry,
+)
+from anthill.network.context import NetworkContextView, register_relations
 
 if TYPE_CHECKING:
     from anthill.case.application import _Assembly
 
 MAX_NO_PROGRESS = 3
 TERMINAL_TRUTHS = frozenset({TruthValue.TRUE, TruthValue.FALSE})
-VERIFICATION_OPERATIONS = frozenset({READ_BGP_ROUTE, READ_BGP_PEER})
+VERIFICATION_OPERATIONS = frozenset({READ_BGP_ROUTE, READ_BGP_PEER, READ_DEVICE_CONFIG})
 CAPABILITY_GAP_CODES = frozenset(
     {
         "CAPABILITY_UNAVAILABLE",
@@ -351,7 +356,7 @@ async def run_diagnosis(
     budget = BudgetLedger({**quotas, BudgetResource.SCOPE_PIVOT: 1})
     store = trace.store
     budget_revision = 0
-    current: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
+    current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = {}
     known_hypotheses: set[str] = set()
     goal_ids: set[str] = set()
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
@@ -369,6 +374,9 @@ async def run_diagnosis(
         tx.replace_budget(case.case_id, "VERIFICATION", budget, expected_revision=budget_revision)
         budget_revision, _ = tx.budget(case.case_id, "VERIFICATION")
 
+    def current_pairs() -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
+        return tuple((claim, finding) for claim, finding, applies in current.values() if applies())
+
     def pack() -> ContextPack:
         result = build_context_pack(
             case=case,
@@ -380,7 +388,7 @@ async def run_diagnosis(
             budget=budget,
             budget_stage="VERIFICATION",
             epochs=epochs,
-            findings=tuple(current.values()),
+            findings=current_pairs(),
             discovery=discovery if discovery is None or discovery.scope == scope else None,
             # Phase 2：把当前已受理假设的 E-C-H 引用交给打包器，投影出**假设级**
             # 谱系去重视图（仅描述支撑来源的物理采样次数，不删除同源事实、不生成
@@ -420,7 +428,7 @@ async def run_diagnosis(
                         finding=finding,
                         epoch_match=EpochMatch.MATCH,
                     )
-                    for claim, finding in current.values()
+                    for claim, finding in current_pairs()
                 ),
                 tuple(ledger.active_for_case(case.case_id)),
             )
@@ -687,10 +695,15 @@ async def run_diagnosis(
         def persist_verification(tx: DomainTransaction) -> None:
             persist_material(tx, case.case_id, assembly.observations, ledger)
             persist_budget(tx)
+            tx.register_relations(
+                case.case_id, assembly.host.relations,
+                expected_revision=tx.network_view(case.case_id).revision,
+            )
             for finding in assembly.findings.all():
                 tx.append_finding(case.case_id, finding)
 
         def commit(report: VerificationReport | None) -> None:
+            nonlocal network_context
             if report is None:
                 trace.append(
                     "verification_interrupted",
@@ -701,21 +714,27 @@ async def run_diagnosis(
             trace.append(
                 "verification_report", report.model_dump(mode="json"), commit=persist_verification
             )
+            network_context = register_relations(network_context, assembly.host.relations).view
             pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
-            for ref in report.finding_refs:
+            for ref in report.current_finding_refs:
                 claim = assembly.host.claim_for_finding(ref)
                 finding = assembly.findings.get(ref)
                 if claim is not None and finding is not None:
                     pairs[finding.claim_id] = (claim, finding)
             for claim, finding in pairs.values():
-                if assembly.host.current_findings(assembly.assignment, ((claim, finding),)):
-                    current[finding.claim_id] = (claim, finding)
+                def applies(claim=claim, finding=finding) -> bool:
+                    return bool(assembly.host.current_findings(
+                        assembly.assignment, ((claim, finding),)
+                    ))
+
+                if applies():
+                    current[finding.claim_id] = (claim, finding, applies)
             answered = report.status is GoalResolutionStatus.ANSWERED
             resolved_goal = None
             if answered:
                 findings = [
                     finding
-                    for _, finding in current.values()
+                    for _, finding in current_pairs()
                     if finding.finding_id in report.finding_refs
                 ]
                 required = assembly.host.required_claim_ids(assembly.assignment)
@@ -727,6 +746,9 @@ async def run_diagnosis(
                     reusable = report.model_copy(
                         update={
                             "finding_refs": tuple(finding.finding_id for finding in findings),
+                            "current_finding_refs": tuple(
+                                finding.finding_id for finding in findings
+                            ),
                             "evidence_refs": tuple(
                                 sorted(
                                     {ref for finding in findings for ref in finding.evidence_refs}

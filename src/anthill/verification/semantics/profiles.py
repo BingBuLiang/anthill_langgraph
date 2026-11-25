@@ -50,6 +50,9 @@ class ParserCompatibility(StrictModel):
     parser_versions: tuple[str, ...] = Field(min_length=1)
     normalizer_id: str = Field(min_length=1)
     normalizer_versions: tuple[str, ...] = Field(min_length=1)
+    config_views: frozenset[Literal["bgpd", "integrated-vtysh"]] = Field(
+        default=frozenset({"bgpd"}), min_length=1
+    )
 
 
 class SemanticImplementation(StrictModel):
@@ -117,6 +120,7 @@ class SemanticsProfile(StrictModel):
             canonical["scope"][name] = sorted(canonical["scope"][name])
         for name in ("parser_versions", "normalizer_versions"):
             canonical["parser"][name] = sorted(canonical["parser"][name])
+        canonical["parser"]["config_views"] = sorted(canonical["parser"]["config_views"])
         canonical["implementation"]["supported_features"] = sorted(
             self.implementation.supported_features
         )
@@ -134,7 +138,10 @@ class SemanticsProfile(StrictModel):
         if path.stat().st_size > 1024 * 1024:
             raise ValueError("SemanticsProfile YAML exceeds size limit")
         with path.open("r", encoding="utf-8") as fh:
-            document = yaml.load(fh, Loader=_NoDuplicateSafeLoader)
+            try:
+                document = yaml.load(fh, Loader=_NoDuplicateSafeLoader)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"Invalid SemanticsProfile YAML: {path.name}") from exc
         if not isinstance(document, dict):
             raise ValueError("SemanticsProfile YAML must be a mapping")
         return cls.model_validate(document)
@@ -175,36 +182,7 @@ class ProfileResolution:
 
 
 class SemanticsProfileRegistry:
-    """No fallback on conflict, unsupported versions, or digest mismatch.
-
-    **能力状态（T01/T11 标注）：已实现，P0 已完成生产装配。**
-
-    - 本类与 `load_directory()` 完整实现并覆盖单元测试；
-    - **P0（Step 2-c）之后** `CaseApplication._assemble` 通过
-      `SemanticsProfileRegistry.load_directory("config/semantics")` 装配，并把
-      `{implementation.evaluator_id: profile}` 传进 `VerificationHost(profiles=...)`，
-      于是 `POLICY_EVALUATES_TO` 的 Checker 拿到非 None 的 `SemanticsProfile`，
-      不再返回 `SEMANTIC_PROFILE_UNCONFIRMED`（`all_profiles()` 提供遍历出口）。
-    - 认证边界：只有 `platform_versions` 内的**精确版本**才被接受；空表 = 禁用档。
-      出厂 YAML 是否认证某版本属于**外部一致性测试（conformance-声明）边界**，
-      不是 YAML 单方面提升信任。
-
-    依赖关系（谁来喂它）：
-
-    ```text
-    SemanticsProfile YAML  ──load_directory()──▶  Registry
-                                                    │ all_profiles()
-                                                    ▼
-                                     CaseApplication _assemble（按 evaluator_id）
-                                                    │
-                                                    ▼
-                                     VerificationHost(profiles={checker_id: profile})
-                                                    │
-                                                    ▼
-                                     Checker(_policy) —— 需要非 None 的 profile
-    ```
-    """
-
+    """Resolve an approved profile without falling back across conflicts or versions."""
 
     def __init__(self, profiles: tuple[SemanticsProfile, ...] = ()) -> None:
         self._profiles: dict[tuple[str, str], SemanticsProfile] = {}
@@ -241,6 +219,10 @@ class SemanticsProfileRegistry:
         afi_safi: str,
         stage: str,
         model_version: str,
+        model: SemanticModelDescriptor | None = None,
+        config_view: str | None = None,
+        normalizer_id: str | None = None,
+        normalizer_version: str | None = None,
         pinned_profile_id: str | None = None,
         pinned_digest: str | None = None,
     ) -> ProfileResolution:
@@ -248,6 +230,8 @@ class SemanticsProfileRegistry:
             profile
             for profile in self._profiles.values()
             if profile.platform == platform
+            and (model is None or model.accepts(profile))
+            and (config_view is None or config_view in profile.parser.config_views)
             and platform_version in profile.platform_versions
             and parser_version in profile.parser.parser_versions
             and predicate in profile.scope.predicates
@@ -255,17 +239,38 @@ class SemanticsProfileRegistry:
             and stage in profile.scope.stages
             and profile.implementation.model_version == model_version
         ]
-        if not candidates:
-            return ProfileResolution(None, "UNSUPPORTED_SEMANTICS", "No approved matching profile")
-        if len(candidates) != 1:
-            return ProfileResolution(
-                None, "AMBIGUOUS_SEMANTICS_PROFILE", "Multiple profiles match; choose none"
+        matching_scope = bool(candidates)
+        candidates = [
+            profile for profile in candidates
+            if (normalizer_id is None or profile.parser.normalizer_id == normalizer_id)
+            and (
+                normalizer_version is None
+                or normalizer_version in profile.parser.normalizer_versions
             )
-        selected = candidates[0]
+        ]
         if (pinned_profile_id is None) != (pinned_digest is None):
             return ProfileResolution(
                 None, "PROFILE_PIN_MISSING", "Both profile ID and digest must be pinned"
             )
+        if not candidates:
+            if pinned_profile_id is not None:
+                return ProfileResolution(
+                    None, "PROFILE_PIN_MISMATCH", "Pinned profile no longer applies"
+                )
+            if matching_scope:
+                return ProfileResolution(
+                    None, "PROFILE_PROVENANCE_MISMATCH", "Config normalizer is not approved"
+                )
+            return ProfileResolution(None, "UNSUPPORTED_SEMANTICS", "No approved matching profile")
+        if len(candidates) != 1:
+            if pinned_profile_id is not None:
+                return ProfileResolution(
+                    None, "PROFILE_PIN_MISMATCH", "Profile resolution is now ambiguous"
+                )
+            return ProfileResolution(
+                None, "AMBIGUOUS_SEMANTICS_PROFILE", "Multiple profiles match; choose none"
+            )
+        selected = candidates[0]
         if pinned_profile_id is not None and (
             selected.profile_id != pinned_profile_id or selected.digest != pinned_digest
         ):

@@ -583,3 +583,62 @@ def test_evidence_from_another_route_view_never_satisfies_a_loc_rib_claim() -> N
 
     # 只有同视图的那条生效；跨视图的 `ev-foreign` 被排除（它用的是另一个域）。
     assert plan.satisfied_needs == {WITNESS: ["ev-1"]}
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("duplicate", "duplicate need_id"),
+        ("dangling", "unknown dependency"),
+        ("self", "self dependency"),
+        ("cycle", "dependency cycle"),
+        ("option", "unknown need"),
+        ("satisfaction", "invalid satisfied_needs"),
+        ("forged-satisfaction", "unmet dependency"),
+    ],
+)
+def test_plan_rejects_invalid_references(case: str, message: str) -> None:
+    from pydantic import ValidationError
+
+    first = EvidenceNeed(
+        need_id="first", role=RequirementRole.MANDATORY, evidence_kind="proof", reason="First"
+    )
+    second = first.model_copy(update={"need_id": "second"})
+    options = []
+    satisfied = {}
+    if case == "duplicate":
+        second = first
+    elif case == "dangling":
+        second = second.model_copy(update={"depends_on": ["missing"]})
+    elif case == "self":
+        second = second.model_copy(update={"depends_on": ["second"]})
+    elif case == "cycle":
+        first = first.model_copy(update={"depends_on": ["second"]})
+        second = second.model_copy(update={"depends_on": ["first"]})
+    elif case == "option":
+        options = [EvidenceQueryOption(
+            operation=READ_BGP_ROUTE, device="CE", scope=ReadScope(), need_ids=["missing"]
+        )]
+    elif case == "satisfaction":
+        satisfied = {"missing": ["ev"]}
+    elif case == "forged-satisfaction":
+        second = second.model_copy(update={"depends_on": ["first"]})
+        satisfied = {"second": ["ev"]}
+
+    with pytest.raises(ValidationError, match=message):
+        EvidenceRequirementPlan(
+            positive_proof_needs=[first, second], satisfied_needs=satisfied, query_options=options
+        )
+
+
+def test_active_evidence_rechecks_a_previously_satisfied_query_dependency() -> None:
+    record = evidence_record()
+    resolver = EvidenceRequirementResolver(
+        capabilities(), rules=RequirementRuleRegistry([_StagedRule()])
+    )
+    plan = resolver.resolve(route_claim(), EVALUATION, case_id=CASE_ID, evidence=[record])
+    assert plan.ready_for_acquisition({record.evidence_id}).query_options
+    stale = plan.ready_for_acquisition(set())
+    assert not stale.query_options
+    assert not stale.satisfied_needs
+    assert {need.need_id for need in stale.unmet_needs} == {"binding", "referenced-object"}

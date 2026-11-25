@@ -31,12 +31,16 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationReferenceIssue,
 )
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.capabilities import READ_DEVICE_CONFIG
+from anthill.verification.args import PredicateArgs
+from anthill.verification.checkers.runtime import resolve_policy_profile
 from anthill.verification.objects import (
     IncompleteObjectIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
+    RoutingPolicyIdentity,
     investigation_selectors,
 )
 from anthill.verification.predicates import PredicateSpec
@@ -47,7 +51,7 @@ from anthill.verification.requirements import (
     MissingRequirementRule,
     RequirementResolution,
 )
-from anthill.verification.semantics import SemanticsProfile
+from anthill.verification.semantics import ProfileResolution, SemanticsProfileRegistry
 
 
 def issue_verification_assignment(
@@ -199,8 +203,12 @@ def admit_verification_plan(
     resolver: EvidenceRequirementResolver,
     evaluation_for: Callable[[AtomicClaim], EvaluationContext],
     available_evidence: Iterable[EvidenceRecord] = (),
+    evidence_for: Callable[
+        [ObjectIdentity, PredicateArgs, EvaluationContext], Iterable[EvidenceRecord]
+    ] | None = None,
     parser_version: str | None = None,
-    profiles: Mapping[str, SemanticsProfile] | None = None,
+    profiles: SemanticsProfileRegistry | None = None,
+    approved_parsers: frozenset[str] = frozenset(),
     known_claim_ids: Mapping[str, str] | None = None,
     lease_usage: Mapping[BudgetResource, int] | None = None,
 ) -> PlanAdmissionResult:
@@ -245,7 +253,7 @@ def admit_verification_plan(
     blocked: list[AdmissionIssue] = []
     duplicates: list[DuplicateClaim] = []
     seen: dict[str, AdmittedClaim] = {}
-    evidence = tuple(available_evidence)
+    default_evidence = tuple(available_evidence)
     goal = assignment.goal
     allowed_refs = goal.plan_addressable_refs
 
@@ -321,10 +329,30 @@ def admit_verification_plan(
             )
             continue
         evaluation = evaluation_for(claim)
-        profile = profiles.get(spec.checker_id) if profiles is not None else None
-        if issue := _semantic_preflight(spec, target, evaluation, profile, parser_version, index):
-            blocked.append(issue)
-            continue
+        evidence = (
+            tuple(evidence_for(subject, args, evaluation)) if evidence_for else default_evidence
+        )
+        semantic_issue = None
+        if spec.semantic_model is not None:
+            resolution = _semantic_preflight(
+                spec, subject, evaluation, profiles, evidence,
+                case_id=case.case_id,
+                parsers=(
+                    approved_parsers if parser_version is None
+                    else approved_parsers & {parser_version}
+                ),
+            )
+            if (profile := resolution.profile) is not None:
+                evaluation = evaluation.model_copy(update={
+                    "semantics_profile_id": profile.profile_id,
+                    "semantics_profile_digest": profile.digest,
+                })
+            elif resolution.reason_code != "PLATFORM_VERSION_UNCONFIRMED":
+                semantic_issue = AdmissionIssue(
+                    resolution.reason_code or "SEMANTIC_PROFILE_UNAVAILABLE",
+                    resolution.detail or "No applicable semantic profile.",
+                    index,
+                )
 
         try:
             preview = resolver.preview(
@@ -353,6 +381,9 @@ def admit_verification_plan(
             continue
 
         usable_evidence = bool(preview.satisfied_needs and not preview.missing_needs)
+        if semantic_issue is not None and not usable_evidence:
+            blocked.append(semantic_issue)
+            continue
         options = (
             []
             if usable_evidence
@@ -374,7 +405,7 @@ def admit_verification_plan(
         resources = (BudgetResource.VERIFY_STEP,)
         if not usable_evidence:
             resources += (BudgetResource.NETWORK_READ,)
-        if not _budget_covers(assignment, case_budget, resources, accepted, lease_usage):
+        if not _budget_covers(assignment, case_budget, resources, accepted, options, lease_usage):
             blocked.append(
                 AdmissionIssue(
                     "BUDGET_EXCEEDED", "The active assignment lease has insufficient quota.", index
@@ -395,7 +426,8 @@ def admit_verification_plan(
         )
         claim_id = known_claim_ids.get(key, key) if known_claim_ids is not None else key
         admitted = AdmittedClaim(
-            index, claim_id, proposal, evaluation, plan, spec.semantic_model is not None
+            index, claim_id, proposal, evaluation, plan,
+            spec.semantic_model is not None and evaluation.semantics_profile_id is None,
         )
         accepted.append(admitted)
         seen[key] = admitted
@@ -513,35 +545,21 @@ def _investigation_target(claim: AtomicClaim) -> InvestigationTarget | None:
 
 def _semantic_preflight(
     spec: PredicateSpec,
-    target: InvestigationTarget,
+    subject: ObjectIdentity,
     evaluation: EvaluationContext,
-    profile: SemanticsProfile | None,
-    parser_version: str | None,
-    index: int,
-) -> AdmissionIssue | None:
-    model = spec.semantic_model
-    if model is None:
-        return None
-    if (
-        target.afi_safi not in model.afi_safi
-        or target.stage not in model.stages
-        or evaluation.checker_model_version != model.model_version
-        or (
-            profile is not None
-            and (
-                not model.accepts(profile)
-                or not profile.platform_versions
-                or (
-                    parser_version is not None
-                    and parser_version not in profile.parser.parser_versions
-                )
-            )
+    profiles: SemanticsProfileRegistry | None,
+    evidence: tuple[EvidenceRecord, ...],
+    *,
+    case_id: str,
+    parsers: frozenset[str],
+) -> ProfileResolution:
+    if profiles is None or not isinstance(subject, RoutingPolicyIdentity):
+        return ProfileResolution(
+            None, "SEMANTIC_PROFILE_UNAVAILABLE", "No profile source for this subject."
         )
-    ):
-        return AdmissionIssue(
-            "SEMANTIC_PROFILE_UNAVAILABLE", "No compatible evaluator profile for this scope.", index
-        )
-    return None
+    return resolve_policy_profile(
+        profiles, spec, subject, evaluation, evidence, case_id=case_id, parsers=parsers
+    )
 
 
 def _authorized_option(
@@ -612,6 +630,20 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
     Returns:
         精确目标；含未知参数或非标量取值时返回 `None`。
     """
+    if option.operation == READ_DEVICE_CONFIG:
+        target = option.claim_target
+        if (
+            target is None
+            or target.policy_name is None
+            or target.stage is None
+            or target.device != option.device
+            or option.scope != ReadScope(vrf=target.vrf, afi_safi=target.afi_safi)
+            or option.args != {"section": "bgp"}
+        ):
+            return None
+        return target
+    if option.claim_target is not None:
+        return None
     if not _OPTION_SELECTORS.issuperset(option.args):
         return None
     # 只接受标量；bool 是 int 的子类，必须单独排除，否则 True 会被当成 1。
@@ -628,22 +660,32 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
         return None
 
 
+def read_option_key(request: ReadRequest | EvidenceQueryOption) -> str:
+    # A BGP config read fetches a device section regardless of the serving Claim's selectors.
+    scope = None if request.operation == READ_DEVICE_CONFIG else request.scope.model_dump()
+    return json.dumps([request.operation, request.device, scope, request.args or {}],
+                      sort_keys=True, separators=(",", ":"))
+
+
 def _budget_covers(
     assignment: VerificationAssignment,
     ledger: BudgetLedger,
     resources: tuple[BudgetResource, ...],
     accepted: list[AdmittedClaim],
+    options: list[EvidenceQueryOption],
     lease_usage: Mapping[BudgetResource, int] | None,
 ) -> bool:
     reserved = ledger.reservations.get(assignment.budget.lease_ref, {})
     quotas = {quota.resource: quota.limit for quota in assignment.budget.quotas}
     # Project the minimum demand within this response. The lease is unchanged.
+    read_groups = {
+        frozenset(read_option_key(option) for option in group)
+        for group in [*(item.evidence_plan.query_options for item in accepted), options]
+        if group
+    }
     projected = {
         BudgetResource.VERIFY_STEP: len(accepted) + 1,
-        BudgetResource.NETWORK_READ: sum(
-            bool(item.evidence_plan.query_options) for item in accepted
-        )
-        + 1,
+        BudgetResource.NETWORK_READ: len(read_groups),
     }
     usage = lease_usage or {}
     return all(

@@ -149,6 +149,7 @@ from anthill.network.derivation import (
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
+    CONFIG_SEMANTIC_MODEL_VERSION,
     PARSER_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
@@ -158,7 +159,7 @@ from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
-from anthill.verification.semantics import SemanticsProfile, SemanticsProfileRegistry
+from anthill.verification.semantics import SemanticsProfileRegistry
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
     BudgetResource.VERIFY_STEP: 4,
@@ -188,41 +189,11 @@ _SEMANTIC_MODEL_BY_OBJECT: Mapping[ObjectType, str] = {
     ObjectType.BGP_PEER: PEER_SESSION_SEMANTIC_MODEL_VERSION,
     ObjectType.ROUTING_POLICY: FRR_PREFIX_MODEL.model_version,
 }
-r"""对象类型 → 该类型 Claim 必须固定进验证上下文 $\chi$ 的网络语义模型版本 $\mu$。
-
-**为什么不能全 Case 一个常量**
-
-`EvaluationContext` 是**每条 Claim** 的验证上下文（设计文档 4.5 的 $\chi$），
-不是 Case 级全局设置。路由证据是按 `bgp-route-v1` 解释出来的，会话证据是按
-`bgp-peer-session-v1` 解释出来的。把一条会话断言放进路由的 $\chi$ 下，需求层会
-在 `capability.semantic_model_version != evaluation.checker_model_version` 这一行
-判成“没有可用读取路径”，于是一条本来可验证的会话状态断言被报成“不可验证”。
-
-反过来的“修复”更糟：为了让需求层通过而放宽版本比较，等于允许
-`bgp-peer-session-v1` 的观测去满足 `bgp-route-v1` 的证据需求——那不是让验证变通，
-而是把语义版本约束整体取消。所以版本必须**按对象类型**固定，未登记的对象类型
-直接拒绝，不退回任何一个默认版本。
-
-**当前实现的边界（T11 之前）**
-
-这张表是静态的：每个对象类型目前只装了一个语义模型版本，所以“这条 Claim 的
-对象类型”足以决定 $\mu$。一旦同一对象类型出现两个同时可用的版本（例如同一实验里
-两种 FRR 大版本各自声明一个会话语义版本），静态查表就不再够用，$\mu$ 必须来自
-Semantics Profile 的解析结果，而不是这张表。
-"""
+"""Built-in checker model versions for the supported object types."""
 
 
 def _evaluation_for(base: EvaluationContext) -> Callable[[AtomicClaim], EvaluationContext]:
-    r"""按 Claim 的对象类型固定 $\mu$，其余上下文（Epoch、目标时间）保持不变。
-
-    目标版本与语义版本是两件事：Epoch 描述“要看哪个时刻/版本的网络”，$\mu$
-    描述“用哪套语义解释这次观测”。前者对整个 Case 相同，后者随对象类型变化，
-    因此只替换 `checker_model_version`，不重算 Epoch。
-
-    Raises:
-        ContractViolation: 对象类型没有登记语义模型版本。宁可让装配失败，
-            也不拿另一个对象类型的版本顶替——那会让证据适用性判据失去意义。
-    """
+    """Set the per-claim checker and evidence models while preserving target epochs."""
 
     def build(claim: AtomicClaim) -> EvaluationContext:
         object_type = claim.subject.object_type
@@ -232,7 +203,12 @@ def _evaluation_for(base: EvaluationContext) -> Callable[[AtomicClaim], Evaluati
                 f"no semantic model version for object type {object_type.value}; "
                 "the evaluation context cannot be pinned"
             )
-        return base.model_copy(update={"checker_model_version": version})
+        evidence_version = (
+            CONFIG_SEMANTIC_MODEL_VERSION if object_type is ObjectType.ROUTING_POLICY else version
+        )
+        return base.model_copy(update={
+            "checker_model_version": version, "semantic_model_version": evidence_version
+        })
 
     return build
 
@@ -285,6 +261,7 @@ class VerificationCaseApplication:
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
+        semantics_directory: Path | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -303,6 +280,14 @@ class VerificationCaseApplication:
             raise ContractViolation("live diagnosis and development agent overrides are exclusive")
         self._domain_store = domain_store
         self._model_factory = model_factory
+        directory = (
+            semantics_directory if semantics_directory is not None
+            else Path(__file__).resolve().parents[3] / "config/semantics"
+        )
+        try:
+            self._semantics_profiles = SemanticsProfileRegistry.load_directory(directory)
+        except (OSError, ValueError):
+            self._semantics_profiles = SemanticsProfileRegistry()
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
         r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
@@ -793,6 +778,7 @@ class VerificationCaseApplication:
         )
 
         report = await assembly.host.delegate(assembly.assignment.assignment_ref, agent)
+        network_context = register_relations(network_context, assembly.host.relations).view
         committed: dict[str, VerificationFinding] = {}
         finding_claims: list[tuple[AtomicClaim, VerificationFinding]] = []
         for ref in report.finding_refs:
@@ -867,6 +853,10 @@ class VerificationCaseApplication:
             )
             tx.replace_budget(
                 case.case_id, "VERIFICATION", assembly.host.budget, expected_revision=0
+            )
+            tx.register_relations(
+                case.case_id, assembly.host.relations,
+                expected_revision=tx.network_view(case.case_id).revision,
             )
             for finding in findings.values():
                 tx.append_finding(case.case_id, finding)
@@ -1081,6 +1071,7 @@ class VerificationCaseApplication:
             ledger=ledger,
             store=findings,
             parser_versions=parser_versions,
+            profiles=self._semantics_profiles,
         )
         snapshot = session.snapshot
         evaluation = EvaluationContext(
@@ -1128,22 +1119,6 @@ class VerificationCaseApplication:
             deadline=now + timedelta(seconds=self._wall_time_seconds),
             wall_time_seconds=self._wall_time_seconds,
         )
-        # T11 装配：把 config/semantics 下已认证（platform_versions 非空）的语义档
-        # 按 evaluator_id 装进 Host，使 POLICY_EVALUATES_TO 的 Checker 拿到非 None 的
-        # SemanticsProfile（否则 _policy 恒返回 SEMANTIC_PROFILE_UNCONFIRMED）。目录缺失
-        # 或没有 YAML 时优雅退化为空表，政策检查保持在 UNKNOWN，不阻断运行状态验证。
-        profiles: dict[str, SemanticsProfile] = {}
-        try:
-            semantics = SemanticsProfileRegistry.load_directory(
-                Path(__file__).resolve().parents[3] / "config/semantics"
-            )
-            profiles = {
-                profile.implementation.evaluator_id: profile
-                for profile in semantics.all_profiles()
-            }
-        except (FileNotFoundError, ValueError):
-            profiles = {}
-
         host = VerificationHost(
             case=case,
             active_scope=scope,
@@ -1158,7 +1133,6 @@ class VerificationCaseApplication:
             # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。
             # parser_version 保持 None：策略闭包由配置解析器（CONFIG_PARSER_VERSION）
             # 供给侧证据驱动，若收窄到 {PARSER_VERSION} 会把配置片段全部滤掉。
-            profiles=profiles,
             parser_version=None,
             now=lambda: datetime.now(UTC),
         )

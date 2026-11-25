@@ -650,3 +650,86 @@ def test_annotation_never_touches_decisive_or_truth_fields() -> None:
     assert updated.positive_evidence_refs == []
     assert updated.negative_evidence_refs == []
     assert _decisive_content(updated) == _decisive_content(base)
+
+
+async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation() -> None:
+    from anthill.evidence.ledger import InvalidationKind
+
+    plan = _plan(prefixes=(PREFIX_A,))
+    host, _, store, assignment = _harness([plan], FakeReadGateway({}))
+    host.begin(assignment)
+    interpreter = ObservationInterpreter(host.runtime.resolver.capabilities)
+    request = _read_request(PREFIX_A)
+    adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): _payload(PREFIX_A, present=True)})
+    observation = await adapter.read(request)
+    (witness,) = interpreter.interpret(request, observation)
+    host.record_observation(observation, (witness,))
+    (admitted,) = host.admit(assignment, plan).accepted
+    finding = host.verify(assignment, admitted)
+    current = ((admitted.proposal.claim, finding),)
+    assert finding.assertion_truth is TruthValue.TRUE
+    assert host.current_findings(assignment, current) == (finding,)
+    assert host.goal_answered(assignment, (finding,))
+    forged = finding.model_copy(update={"assertion_truth": TruthValue.FALSE})
+    assert not host.goal_answered(assignment, (forged,))
+    tampered = finding.model_copy(update={"checker_version": "unexpected"})
+    assert not host.current_findings(assignment, ((admitted.proposal.claim, tampered),))
+
+    opposing = witness.model_copy(update={
+        "evidence_id": "opposing", "fact": {**witness.fact, "present": False},
+    })
+    host.runtime.ledger.append_once(opposing)
+    assert not host.current_findings(assignment, current)
+    assert not host.goal_answered(assignment, (finding,))
+    (updated,) = host.admit(assignment, plan).accepted
+    conflict = host.verify(assignment, updated)
+    assert conflict.assertion_truth is TruthValue.INCONSISTENT
+    assert not host.goal_answered(assignment, (conflict,))
+
+    host.runtime.ledger.mark_invalid(
+        witness.evidence_id, "source error", kind=InvalidationKind.RELIABILITY,
+    )
+    assert not host.current_findings(assignment, current)
+    assert store.get(finding.finding_id) == finding
+    assert store.get(conflict.finding_id) == conflict
+    (refreshed,) = host.admit(assignment, plan).accepted
+    current_result = host.verify(assignment, refreshed)
+    assert current_result.assertion_truth is TruthValue.FALSE
+    assert current_result.evidence_reasons[witness.evidence_id] == "LEDGER.EVIDENCE_INVALID"
+    assert current_result.claim_id == finding.claim_id
+    historical = host.runtime.verify(
+        admitted.proposal.claim,
+        admitted.evaluation.model_copy(update={"target_time": witness.version.observed_at}),
+        case_id="case", claim_id=finding.claim_id, requirements=refreshed.evidence_plan,
+    )
+    assert historical.assertion_truth is TruthValue.FALSE
+    assert historical.evidence_reasons[witness.evidence_id] == "LEDGER.EVIDENCE_INVALID"
+
+
+async def test_historical_admission_reuses_only_a_scoped_superseded_observation() -> None:
+    from anthill.evidence.ledger import InvalidationKind
+
+    plan = _plan(prefixes=(PREFIX_A,))
+    host, _, _, assignment = _harness([plan], FakeReadGateway({}))
+    host.begin(assignment)
+    request = _read_request(PREFIX_A)
+    adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): _payload(PREFIX_A, present=True)})
+    observation = await adapter.read(request)
+    interpreter = ObservationInterpreter(host.runtime.resolver.capabilities)
+    (record,) = interpreter.interpret(request, observation)
+    host.record_observation(observation, (record,))
+    host.runtime.ledger.mark_invalid(
+        record.evidence_id, "replaced", kind=InvalidationKind.SUPERSEDED,
+    )
+    (current,) = host.admit(assignment, plan).accepted
+    assert host.verify(assignment, current).assertion_truth is TruthValue.UNKNOWN
+
+    host.evaluation_for = lambda _: CONTEXT.model_copy(
+        update={"target_time": record.version.observed_at}
+    )
+    (historical,) = host.admit(assignment, plan).accepted
+    assert not historical.evidence_plan.query_options
+    result = host.verify(assignment, historical)
+    assert result.assertion_truth is TruthValue.TRUE
+    assert result.evidence_refs == [record.evidence_id]
+    assert host.goal_answered(assignment, (result,))

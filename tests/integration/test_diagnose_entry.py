@@ -1641,7 +1641,9 @@ async def test_goal_reference_repair_and_result_reuse(
             assert "Delegate bounded verification through VerifyHypothesisTool" in instructions
             assert "Supervisor has no direct device-read tools" in instructions
             assert "initial audit report" not in instructions
-            assert set(payload["verification_operations"]) <= {"READ_BGP_ROUTE", "READ_BGP_PEER"}
+            assert set(payload["verification_operations"]) <= {
+                "READ_BGP_ROUTE", "READ_BGP_PEER", "READ_DEVICE_CONFIG"
+            }
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
             unknown = "U1" if revision < 2 else "U2"
@@ -1897,3 +1899,200 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
     recovered = recover_diagnosis_trace(store, case_id)
     assert recovered["checkpoint_status"] == "COMPLETE"
     assert recovered["hypothesis_state"] == accepted[0]
+
+
+@pytest.mark.parametrize(
+    ("change", "prefix", "expected_action", "polarity", "truth", "reason"),
+    [
+        ("", PREFIX, "DENY", "POSITIVE", TruthValue.TRUE, None),
+        ("shared", PREFIX, "DENY", "POSITIVE", TruthValue.TRUE, None),
+        ("", "10.20.20.0/24", "PERMIT", "POSITIVE", TruthValue.TRUE, None),
+        ("", "203.0.113.0/24", "DENY", "POSITIVE", TruthValue.TRUE, None),
+        ("", PREFIX, "PERMIT", "NEGATIVE", TruthValue.TRUE, None),
+        ("missing-list", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, "MISSING_PREFIX_LIST"),
+        ("unsupported", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, "UNSUPPORTED_SEMANTICS"),
+        ("partial", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, "PLATFORM_VERSION_UNCONFIRMED"),
+        ("wrong-version", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, "UNSUPPORTED_SEMANTICS"),
+        (
+            "unknown-version", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN,
+            "PLATFORM_VERSION_UNCONFIRMED",
+        ),
+        (
+            "missing-profile", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN,
+            "SEMANTIC_PROFILE_UNAVAILABLE",
+        ),
+        (
+            "ambiguous-profile", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN,
+            "AMBIGUOUS_SEMANTICS_PROFILE",
+        ),
+        ("profile-drift", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, "PROFILE_PIN_MISMATCH"),
+        ("denied", PREFIX, "DENY", "POSITIVE", TruthValue.UNKNOWN, None),
+    ],
+)
+async def test_policy_verification_through_case_application(
+    tmp_path, monkeypatch, fake_docker, change, prefix, expected_action, polarity, truth, reason
+) -> None:
+    from fixtures.config_evidence import SAMPLE_BGP_RAW
+
+    from anthill.case.orchestration.verification_host import VerificationHost
+    from anthill.case.policies.resolution import HostPolicy
+    from anthill.contracts.goals import VerificationPlanProposal
+    from anthill.contracts.relations import NetworkRelationType
+    from anthill.verification.semantics import SemanticsProfileRegistry
+
+    _, raw = SAMPLE_BGP_RAW.decode().split("\n", 1)
+    if change == "missing-list":
+        raw = "\n".join(
+            line for line in raw.splitlines() if not line.startswith("ip prefix-list Q")
+        )
+    elif change == "unsupported":
+        raw = raw.replace(" match ip address prefix-list P", " match as-path 99", 1)
+    elif change == "partial":
+        raw = raw.removesuffix("\n").removesuffix("end")
+    elif change == "wrong-version":
+        raw = raw.replace("frr version 8.4_git", "frr version 999.0")
+    elif change == "unknown-version":
+        raw = raw.replace("frr version 8.4_git\n", "")
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    environment = LabEnvironment.from_env(dotenv_path=dotenv)
+    store = SQLiteDomainStore(tmp_path / "policy.sqlite3")
+    plan = VerificationPlanProposal.model_validate({
+        "goal_id": "pending",
+        "claims": [{
+            "role": "DECISIVE",
+            "relevance": "Evaluate the policy against the destination prefix.",
+            "claim": {
+                "predicate": "POLICY_EVALUATES_TO",
+                "subject": {"object_type": "ROUTING_POLICY", "identity": {
+                    "device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                    "stage": "bgp_import", "policy_name": "FROM-ISP",
+                }},
+                "args": {
+                    "policy_name": "FROM-ISP", "input_prefix": prefix,
+                    "expected_action": expected_action,
+                },
+                "scope": {"device": "CE"},
+                "polarity": polarity,
+            },
+        }],
+    })
+    app_options = {}
+    if change == "shared":
+        (first,) = plan.claims
+        second = first.model_copy(update={
+            "claim": first.claim.model_copy(update={"args": {
+                **first.claim.args, "expected_action": "PERMIT",
+            }})
+        })
+        plan = plan.model_copy(update={"claims": [first, second]})
+        app_options["quotas"] = {BudgetResource.NETWORK_READ: 1, BudgetResource.VERIFY_STEP: 6}
+    policy = None
+    if change == "denied":
+        policy = HostPolicy(
+            readable_devices={"CE"},
+            allowed_operations={"READ_BGP_ROUTE"},
+            denied_operations={"READ_DEVICE_CONFIG"},
+        )
+    semantics_directory = None
+    if change in {"missing-profile", "ambiguous-profile"}:
+        semantics_directory = tmp_path / "semantics"
+        semantics_directory.mkdir()
+        if change == "ambiguous-profile":
+            shipped = Path(__file__).resolve().parents[2] / "config/semantics"
+            content = next(shipped.glob("*.yaml")).read_text()
+            (semantics_directory / "original.yaml").write_text(content)
+            (semantics_directory / "alternate.yaml").write_text(
+                content.replace('revision: "1"', 'revision: "2"')
+            )
+    if change == "profile-drift":
+        verify = VerificationHost.verify
+
+        def change_profile_before_execution(host, assignment, admitted):
+            if admitted.evaluation.semantics_profile_id is not None:
+                (profile,) = host.runtime.profiles.all_profiles()
+                host.runtime.profiles = SemanticsProfileRegistry((
+                    profile.model_copy(update={"revision": "2"}),
+                ))
+            return verify(host, assignment, admitted)
+
+        monkeypatch.setattr(VerificationHost, "verify", change_profile_before_execution)
+
+    result = await VerificationCaseApplication(
+        environment=environment, plans=[plan], domain_store=store, host_policy=policy,
+        semantics_directory=semantics_directory,
+        **app_options,
+    ).start(StartDiagnosisCommand(
+        case_id="case:policy-test", scenario_id="policy-test",
+        question=f"Destination {prefix.split('/')[0]} is unreachable from CE.",
+        requested_read_devices={"CE"}, protocol_domains={"bgp"},
+    ))
+
+    assert result.context_pack is not None
+    with store.transaction(write=False) as tx:
+        records = tx.evidence(result.case_id)
+        observations = tx.observations(result.case_id)
+        findings = tx.findings(result.case_id)
+        relations = tx.network_view(result.case_id).relations
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+        reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
+    if change in {"denied", "missing-profile"}:
+        assert not observations and not records and not relations and not findings and reads == 0
+        assert (reason or "READ_NOT_AUTHORIZED") in (result.rendered_answer or "")
+        return
+
+    (observation,) = observations
+    assert reads == 1
+    assert observation.operation == "READ_DEVICE_CONFIG"
+    assert fake_docker.calls()[-1][-2:] == ["-c", "show running-config bgp"]
+    assert len(records) > 1
+    assert {record.observation_id for record in records} == {observation.observation_id}
+    assert {record.coverage.negative_proof.value for record in records} == {"OPEN_WORLD"}
+    if change == "shared":
+        assert len({finding.claim_id for finding in findings}) == 2
+        resolved = {item.assertion_truth: item for item in findings
+                    if item.assertion_truth is not TruthValue.UNKNOWN}
+        assert set(resolved) == {TruthValue.TRUE, TruthValue.FALSE}
+        assert resolved[TruthValue.TRUE].evidence_refs == resolved[TruthValue.FALSE].evidence_refs
+        assert "status: ANSWERED" in (result.rendered_answer or "")
+        return
+    assert len({finding.claim_id for finding in findings}) == 1
+    if truth is TruthValue.TRUE:
+        (finding,) = [item for item in findings if item.assertion_truth is TruthValue.TRUE]
+        assert finding.predicate_truth is (
+            TruthValue.FALSE if polarity == "NEGATIVE" else TruthValue.TRUE
+        )
+        assert finding.evaluation.semantics_profile_id == "frr.bgp-import.prefix-exact"
+        assert finding.evaluation.semantics_profile_digest
+        assert finding.evaluation.semantic_model_version == records[0].semantic_model_version
+        assert finding.evaluation.checker_model_version == "frr-route-map-prefix-v1"
+        assert finding.checker_identity == "frr.route-map-prefix-exact.v1"
+        assert finding.checker_implementation_version == "2"
+        assert finding.policy_action == ("PERMIT" if prefix == "10.20.20.0/24" else "DENY")
+        assert finding.policy_sequence == {PREFIX: 5, "10.20.20.0/24": 20}.get(prefix)
+        assert set(finding.evidence_refs) <= {record.evidence_id for record in records}
+        binding = [
+            relation for relation in relations
+            if relation.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER
+        ]
+        assert {relation.source_object.identity["stage"] for relation in binding} == {
+            "bgp_import", "bgp_export",
+        }
+        assert {summary.relation.relation_id
+                for summary in result.context_pack.network_context.relevant_relations} >= {
+            relation.relation_id for relation in binding
+        }
+        for relation in binding:
+            (evidence_ref,) = relation.source_refs
+            source = next(record for record in records if record.evidence_id == evidence_ref)
+            assert source.fact["kind"] == "peer_policy_binding"
+            assert source.source_span is not None
+            assert relation.version_anchor == source.version
+    else:
+        assert findings and all(item.assertion_truth is TruthValue.UNKNOWN for item in findings)
+        assert reason in {item.reason_code for item in findings}
+        assert all(item == next(row.finding for row in result.context_pack.finding_summary
+                               if row.finding.finding_id == item.finding_id) for item in findings)
+        if change == "missing-list":
+            assert any("CHECKER.DEPENDENCY_MISSING" in item.evidence_reasons.values()
+                       for item in findings)

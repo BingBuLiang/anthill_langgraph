@@ -91,6 +91,11 @@ def produce_sample_records(
     返回一次观测派生出的全部 `EvidenceRecord`（10 条：1 bgp_peer + 2 绑定 +
     4 route-map 序列 + 3 prefix-list），**不手造任何记录**。
     """
+    return produce_config_material(SAMPLE_BGP_RAW, case_id, observation_id, device)[1]
+
+
+def produce_config_material(raw, case_id, observation_id, device, *, collected_at=None):
+    """Interpret FRR output using the production capability and return observation plus evidence."""
     capabilities = containerlab_capabilities()
     request = ReadRequest(
         request_id="cfg-sample",
@@ -99,7 +104,7 @@ def produce_sample_records(
         operation=READ_DEVICE_CONFIG,
         args={"section": "bgp"},
     )
-    payload = sample_config_payload(device=device)
+    payload = parse_read(compile_read(request), raw) | {"config_epoch": "C1", "state_epoch": "S1"}
     interpreter = ObservationInterpreter(capabilities)
     observation = ObservationRecord(
         observation_id=observation_id,
@@ -108,9 +113,9 @@ def produce_sample_records(
         device=device,
         operation=READ_DEVICE_CONFIG,
         status=ObservationStatus.SUCCEEDED,
-        collected_at=datetime.now(UTC),
+        collected_at=collected_at or datetime.now(UTC),
         payload=payload,
         request=request,
     )
     result = interpreter.interpret_result(request, observation)
-    return result.records
+    return observation, result.records

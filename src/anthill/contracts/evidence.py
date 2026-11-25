@@ -265,7 +265,10 @@ class EvaluationContext(StrictModel):
             `None` 表示未指定，不是通配符。
         state_epoch: 目标运行状态版本约束 $\nu^{target}_{state}$；
             `None` 表示未指定，不是通配符。
-        checker_model_version: Checker/模型/语义版本要求 $\mu$，必须非空。
+        checker_model_version: Checker 语义模型版本。
+        semantic_model_version: 本次验证接受的网络事实或证据模型版本。
+        semantics_profile_id: 预检选定的语义档身份。
+        semantics_profile_digest: 预检选定的语义档内容摘要。
     """
 
     target_time: AwareDatetime | None = None
@@ -274,6 +277,16 @@ class EvaluationContext(StrictModel):
     config_epoch: str | None = None
     state_epoch: str | None = None
     checker_model_version: str = Field(min_length=1)
+    semantic_model_version: str | None = Field(default=None, min_length=1)
+    semantics_profile_id: str | None = Field(default=None, min_length=1)
+    semantics_profile_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[a-f0-9]{64}$"
+    )
+
+    @property
+    def evidence_model_version(self) -> str:
+        """Read legacy contexts whose evidence and checker model versions shared a field."""
+        return self.semantic_model_version or self.checker_model_version
 
     @model_validator(mode="after")
     def _target_window_is_ordered(self) -> "EvaluationContext":
@@ -286,10 +299,6 @@ class EvaluationContext(StrictModel):
             raise ValueError("target window must start at or before it ends")
         return self
 
-    # Optional for older predicates; POLICY_EVALUATES_TO requires both fields.
-    # This identity is pinned with EvaluationContext and persisted in Finding.
-    # semantics_profile_id: str | None = Field(default=None, min_length=1)
-    # semantics_profile_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class Coverage(StrictModel):

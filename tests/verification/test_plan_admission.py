@@ -15,11 +15,8 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     BudgetResource,
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
 )
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import VerificationGoal, VerificationPlanProposal
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
@@ -227,7 +224,7 @@ def test_f1_raw_plan_is_processed_by_index_and_only_accepted_claim_reaches_resol
     ]
     assert result.rejected[1].missing_keys == ("peer",)
     assert [(issue.index, issue.code) for issue in result.blocked] == [
-        (3, "CAPABILITY_UNAVAILABLE"),
+        (3, "SEMANTIC_PROFILE_UNAVAILABLE"),
         (7, "OUT_OF_GRANTED_SCOPE"),
     ]
     (duplicate_feedback,) = result.deduplicated
@@ -372,100 +369,32 @@ def test_envelope_error_is_separate_from_invalid_claim(host) -> None:
     assert not result.rejected
 
 
-def test_policy_with_existing_snapshot_is_admitted_pending_semantic_confirmation(host) -> None:
-    from anthill.network.frr import CONFIG_PARSER_VERSION, CONFIG_SEMANTIC_MODEL_VERSION
+def test_policy_with_existing_snapshot_is_admitted_with_a_profile_pin(host) -> None:
+    from pathlib import Path
 
-    domain = json.dumps(
-        ["ROUTING_POLICY", "CE", "default", "ipv4", "bgp_import", "FROM-ISP"],
-        separators=(",", ":"),
+    from fixtures.config_evidence import produce_sample_records
+
+    from anthill.network.frr import CONFIG_PARSER_VERSION
+    from anthill.verification.semantics import SemanticsProfileRegistry
+
+    profiles = SemanticsProfileRegistry.load_directory(
+        Path(__file__).resolve().parents[2] / "config/semantics"
     )
-    digest = "sha256:" + "a" * 64
-
-    def seq(evidence_id, sequence, action, match_name) -> EvidenceRecord:
-        return EvidenceRecord(
-            evidence_id=evidence_id,
-            observation_id="config-read",
-            case_id=host["case"].case_id,
-            subject_key=domain,
-            fact={
-                "kind": "route_map_sequence",
-                "device": "CE",
-                "route_map": "FROM-ISP",
-                "sequence": sequence,
-                "action": action,
-                "match": {"kind": "PREFIX_LIST_REF", "name": match_name},
-                "vrf": "default",
-                "afi_safi": "ipv4",
-                "stage": "bgp_import",
-                "normalization_complete": True,
-                "unsupported_features": [],
-                "platform_version": "8.4_git",
-            },
-            coverage=Coverage(
-                domain=domain,
-                completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.OPEN_WORLD,
-            ),
-            version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
-            origin=EvidenceOrigin.EXPLICIT_CONFIG,
-            parser_version=CONFIG_PARSER_VERSION,
-            semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-            source_config_digest=digest,
-        )
-
-    def plist(evidence_id, name) -> EvidenceRecord:
-        return EvidenceRecord(
-            evidence_id=evidence_id,
-            observation_id="config-read",
-            case_id=host["case"].case_id,
-            subject_key=json.dumps(["PREFIX_LIST", "CE", name], separators=(",", ":")),
-            fact={
-                "kind": "prefix_list",
-                "device": "CE",
-                "name": name,
-                "afi_safi": "ipv4",
-                "entries": [{"sequence": 5, "action": "PERMIT", "prefix": PREFIX}],
-                "normalization_complete": True,
-                "unsupported_features": [],
-                "platform_version": "8.4_git",
-            },
-            coverage=Coverage(
-                domain=f"CE/default/prefix-list:{name}",
-                completeness=CoverageCompleteness.COMPLETE,
-                negative_proof=NegativeProofStatus.OPEN_WORLD,
-            ),
-            version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
-            origin=EvidenceOrigin.EXPLICIT_CONFIG,
-            parser_version=CONFIG_PARSER_VERSION,
-            semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-            source_config_digest=digest,
-        )
-
-    # 一次配置观测切成逐对象 EXPLICIT_CONFIG 事实：3 条 route-map 序列 + 2 张 prefix-list。
-    host["available_evidence"] = (
-        seq("seq-5", 5, "DENY", "P"),
-        seq("seq-10", 10, "PERMIT", "P"),
-        seq("seq-20", 20, "PERMIT", "Q"),
-        plist("plist-P", "P"),
-        plist("plist-Q", "Q"),
-    )
+    host["profiles"] = profiles
+    host["approved_parsers"] = frozenset({CONFIG_PARSER_VERSION})
+    host["available_evidence"] = produce_sample_records(case_id=host["case"].case_id)
     host["permissions"] = ReadPermissionPolicy(set())
 
     result = admit_verification_plan({"goal_id": "goal-f1", "claims": [policy()]}, **host)
 
     (accepted,) = result.accepted
-    assert accepted.semantic_confirmation_pending
-    assert accepted.evidence_plan.satisfied_needs == {
-        "routing_policy.complete_snapshot": [
-            "plist-P",
-            "plist-Q",
-            "seq-10",
-            "seq-20",
-            "seq-5",
-        ],
-    }
+    assert not accepted.semantic_confirmation_pending
+    assert accepted.evidence_plan.satisfied_needs["routing_policy.complete_snapshot"]
     assert not accepted.evidence_plan.query_options
     assert accepted.evaluation.checker_model_version == FRR_PREFIX_MODEL.model_version
+    (profile,) = profiles.all_profiles()
+    assert accepted.evaluation.semantics_profile_id == profile.profile_id
+    assert accepted.evaluation.semantics_profile_digest == profile.digest
 
 
 @pytest.mark.parametrize("steps", [1, 2])
@@ -488,3 +417,71 @@ def test_batch_checks_minimum_lease_demand_without_charging_budget(host, steps) 
     )
     assert ledger.used == {}
     assert ledger.reservations == {"lease": quotas}
+
+
+def test_readmission_changes_profile_digest_and_preserves_claim_and_previous_finding(host) -> None:
+    from pathlib import Path
+
+    from fixtures.config_evidence import produce_sample_records
+
+    from anthill.contracts.enums import TruthValue
+    from anthill.contracts.findings import VerificationFinding
+    from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.network.frr import CONFIG_PARSER_VERSION
+    from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+    from anthill.verification.semantics import SemanticsProfileRegistry
+
+    first_registry = SemanticsProfileRegistry.load_directory(
+        Path(__file__).resolve().parents[2] / "config/semantics"
+    )
+    (profile,) = first_registry.all_profiles()
+    next_registry = SemanticsProfileRegistry((profile.model_copy(update={"revision": "2"}),))
+    case_id = host["case"].case_id
+    evidence = produce_sample_records(case_id=case_id)
+    ledger = InMemoryEvidenceLedger()
+    for record in evidence:
+        ledger.append_once(record)
+    parsers = frozenset({CONFIG_PARSER_VERSION})
+    host.update(available_evidence=evidence, approved_parsers=parsers, profiles=first_registry)
+    proposal = {"goal_id": "goal-f1", "claims": [policy()]}
+    (first,) = admit_verification_plan(proposal, **host).accepted
+    store = MemoryFindingStore()
+    runtime = VerificationRuntime(
+        resolver=host["resolver"], ledger=ledger, store=store, parser_versions=parsers,
+        profiles=first_registry,
+    )
+
+    def verify(admitted) -> VerificationFinding:
+        return runtime.verify(
+            admitted.proposal.claim, admitted.evaluation, case_id=case_id,
+            claim_id=admitted.claim_id, requirements=admitted.evidence_plan,
+        )
+
+    historical = verify(first)
+    assert historical.assertion_truth is TruthValue.TRUE
+    runtime.profiles = next_registry
+    host["profiles"] = next_registry
+    drift = verify(first)
+    assert drift.predicate_truth is TruthValue.UNKNOWN
+    assert drift.reason_code == "PROFILE_PIN_MISMATCH"
+    (refreshed,) = admit_verification_plan(proposal, **host).accepted
+    current = verify(refreshed)
+    assert current.assertion_truth is TruthValue.TRUE
+    assert current.claim_id == historical.claim_id
+    assert current.finding_id != historical.finding_id
+    assert current.evaluation.semantics_profile_id == historical.evaluation.semantics_profile_id
+    assert (
+        current.evaluation.semantics_profile_digest
+        != historical.evaluation.semantics_profile_digest
+    )
+    assert store.get(historical.finding_id) == historical
+
+    legacy = historical.model_dump(mode="json", exclude={"checker_id", "reason_code"})
+    legacy["checker_version"] = historical.checker_id
+    for key in ("semantics_profile_id", "semantics_profile_digest", "semantic_model_version"):
+        del legacy["evaluation"][key]
+    restored = VerificationFinding.model_validate(legacy)
+    assert restored.finding_id == historical.finding_id
+    assert restored.checker_identity == historical.checker_id
+    assert restored.checker_implementation_version is None
+    assert restored.evaluation.semantics_profile_digest is None

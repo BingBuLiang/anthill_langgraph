@@ -33,7 +33,7 @@ from enum import StrEnum
 
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
+from anthill.evidence.applicability import assess_applicability_detail
 from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES, peer_attribute_snapshot
 from anthill.verification.objects import BgpPeerIdentity
 
@@ -57,6 +57,7 @@ class PeerAttributeReading:
 
     support: PeerAttributeSupport
     value: str | None = None
+    reason_code: str | None = None
 
 
 def read_peer_attribute(
@@ -96,23 +97,29 @@ def read_peer_attribute(
     Returns:
         `PeerAttributeReading`；只有 `OBSERVED` 才带有可用于裁决的取值。
     """
-    if attribute not in PEER_EQUALS_ATTRIBUTES:
-        return PeerAttributeReading(PeerAttributeSupport.NOT_APPLICABLE)
     domain = subject.domain
-    if (
-        record.origin is not EvidenceOrigin.OBSERVED_STATE
-        or record.coverage.domain != domain
-        or (parser_versions is not None and record.parser_version not in parser_versions)
-        or assess_applicability(record, evaluation, case_id=case_id, subject_key=domain)
-        is not EvidenceApplicability.APPLICABLE
-    ):
-        return PeerAttributeReading(PeerAttributeSupport.NOT_APPLICABLE)
+    _, reason = assess_applicability_detail(
+        record, evaluation, case_id=case_id, subject_key=domain
+    )
+    if (reason is None and parser_versions is not None
+            and record.parser_version not in parser_versions):
+        reason = "APPLICABILITY.PARSER_UNSUPPORTED"
+    if reason is None and record.origin is not EvidenceOrigin.OBSERVED_STATE:
+        reason = "CHECKER.ORIGIN_NOT_SUPPORTED"
+    if reason is None and record.coverage.domain != domain:
+        reason = "CHECKER.SCOPE_MISMATCH"
+    if reason is None and attribute not in PEER_EQUALS_ATTRIBUTES:
+        reason = "CHECKER.UNSUPPORTED_SEMANTIC_FEATURE"
+    if reason is not None:
+        return PeerAttributeReading(PeerAttributeSupport.NOT_APPLICABLE, reason_code=reason)
 
     fact = peer_attribute_snapshot(record.fact)
-    if fact is None or str(fact.peer) != str(subject.peer):
-        # 适用但读不出目标属性：这是缺口，不是“不适用”，也不是 FALSE。
-        return PeerAttributeReading(PeerAttributeSupport.ATTRIBUTE_UNOBSERVED)
-    if attribute == "session_state":
-        return PeerAttributeReading(PeerAttributeSupport.OBSERVED, fact.session_state.value)
-    # 白名单与取值提取必须同步扩展：新增属性时在这里给出规范化取值。
-    return PeerAttributeReading(PeerAttributeSupport.ATTRIBUTE_UNOBSERVED)
+    if fact is None:
+        return PeerAttributeReading(
+            PeerAttributeSupport.ATTRIBUTE_UNOBSERVED, reason_code="CHECKER.UNSUPPORTED_FACT_SHAPE"
+        )
+    if fact.peer != subject.peer:
+        return PeerAttributeReading(
+            PeerAttributeSupport.NOT_APPLICABLE, reason_code="CHECKER.OBJECT_IDENTITY_MISMATCH"
+        )
+    return PeerAttributeReading(PeerAttributeSupport.OBSERVED, fact.session_state.value)

@@ -109,19 +109,71 @@ def assess_applicability(
     Returns:
         三值适用性结论 `EvidenceApplicability`。
     """
-    if record.case_id != case_id or record.subject_key != subject_key:
-        return EvidenceApplicability.NOT_APPLICABLE
+    return assess_applicability_detail(
+        record, evaluation, case_id=case_id, subject_key=subject_key,
+        parser_version=parser_version,
+    )[0]
+
+
+def assess_applicability_detail(
+    record: EvidenceRecord,
+    evaluation: EvaluationContext,
+    *,
+    case_id: str,
+    subject_key: str,
+    parser_version: str | None = None,
+    config_only: bool = False,
+) -> tuple[EvidenceApplicability, str | None]:
+    """Return the existing applicability verdict and its first decisive cause."""
+    no = EvidenceApplicability.NOT_APPLICABLE
+    unknown = EvidenceApplicability.UNKNOWN
+    if record.case_id != case_id:
+        return no, "APPLICABILITY.CASE_MISMATCH"
+    if record.subject_key != subject_key:
+        return no, "APPLICABILITY.SUBJECT_MISMATCH"
     temporal = _temporal_alignment(record, evaluation)
-    if temporal is EvidenceApplicability.NOT_APPLICABLE:
-        return EvidenceApplicability.NOT_APPLICABLE
+    if temporal is no:
+        return no, "APPLICABILITY.TEMPORAL_MISMATCH"
     if parser_version is not None and record.parser_version != parser_version:
-        return EvidenceApplicability.NOT_APPLICABLE
-    version = _compare_versions(
-        (record.version.config_epoch, evaluation.config_epoch),
-        (record.version.state_epoch, evaluation.state_epoch),
-        (record.semantic_model_version, evaluation.checker_model_version),
+        return no, "APPLICABILITY.PARSER_UNSUPPORTED"
+    pairs = ((record.version.config_epoch, evaluation.config_epoch),)
+    if not config_only:
+        pairs += ((record.version.state_epoch, evaluation.state_epoch),)
+    elif evaluation.config_epoch is None:
+        # With no explicit target, a config snapshot still needs its own anchored version.
+        pairs = ((record.version.config_epoch, record.version.config_epoch),)
+    version = _compare_versions(*pairs)
+    model = _compare_versions((record.semantic_model_version, evaluation.evidence_model_version))
+    if version is no:
+        return no, "APPLICABILITY.VERSION_CONFLICT"
+    if model is no:
+        return no, "APPLICABILITY.SEMANTIC_MODEL_MISMATCH"
+    if version is unknown or model is unknown:
+        return unknown, "APPLICABILITY.VERSION_UNKNOWN"
+    if temporal is unknown or (
+        config_only and evaluation.target_time_end is not None
+        and evaluation.target_time_semantics is TargetTimeSemantics.HOLDS_THROUGHOUT
+    ):
+        return unknown, "APPLICABILITY.TEMPORAL_UNKNOWN"
+    return EvidenceApplicability.APPLICABLE, None
+
+
+def config_snapshot_applies(
+    record: EvidenceRecord, evaluation: EvaluationContext, *, semantic_model_version: str
+) -> bool:
+    """Check a config-only snapshot against time and any explicit config epoch.
+
+    Runtime state epochs do not identify configuration. A configured target epoch
+    requires a matching attestation. Current evidence is selected by the ledger.
+    """
+    config_evaluation = evaluation.model_copy(
+        update={"semantic_model_version": semantic_model_version}
     )
-    return _merge(temporal, version)
+    verdict, _ = assess_applicability_detail(
+        record, config_evaluation, case_id=record.case_id, subject_key=record.subject_key,
+        config_only=True,
+    )
+    return verdict is EvidenceApplicability.APPLICABLE
 
 
 def _temporal_alignment(
@@ -540,7 +592,7 @@ def _historical_alignment(
     return _compare_versions(
         (record.version.config_epoch, evaluation.config_epoch),
         (record.version.state_epoch, evaluation.state_epoch),
-        (record.semantic_model_version, evaluation.checker_model_version),
+        (record.semantic_model_version, evaluation.evidence_model_version),
     )
 
 

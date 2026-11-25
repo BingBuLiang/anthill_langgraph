@@ -38,12 +38,9 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 （详见 `checkers/core.py` 与 `peer_support.py`）。语义模型版本（μ）按对象类型
 固定进验证上下文，否则会话证据会被判为“不适用于路由的语义版本”。
 
-`POLICY_EVALUATES_TO` 已注册且 Checker 存在；其 Checker 需要 `SemanticsProfile`
-才能工作。**P0（Step 2-c）之后** `case/application.py` 的 `_assemble` 已把
-`config/semantics` 下已认证档按 `evaluator_id` 注入 `VerificationHost(profiles=...)`，
-`_policy` 因此拿到非 None 的 Profile，不再返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
-出厂 YAML 认证某版本仍属**外部一致性测试（conformance-声明）边界**（见
-`config/semantics/frr_bgp_import_prefix_exact_v1.yaml` 注释）。
+`POLICY_EVALUATES_TO` 的语义档由 Runtime Registry 解析。预检依据可信配置证据、
+设备版本及视图绑定 Profile，Runtime 与 Checker 核验 pin。YAML 中的平台版本
+认证依赖相应的外部一致性测试。
 
 **注册键不参与 Claim 身份**
 
@@ -84,6 +81,7 @@ class PredicateSpec:
     args_model: type[StrictModel]
     checker_id: str
     semantic_model: SemanticModelDescriptor | None = None
+    checker_version: str = "1"  # Implementation release, independent of model and dispatch ID.
 
     @property
     def key(self) -> PredicateKey:
@@ -188,6 +186,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.BGP_ROUTE,
             args_model=ExistsArgs,
             checker_id="core.exists.v1",
+            checker_version="2",
         )
     )
     registry.register(
@@ -196,6 +195,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.BGP_PEER,
             args_model=EqualsArgs,
             checker_id="core.equals.v1",
+            checker_version="2",
         )
     )
     registry.register(
@@ -204,6 +204,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.ROUTING_POLICY,
             args_model=PolicyEvaluatesToArgs,
             checker_id=FRR_PREFIX_MODEL.evaluator_id,
+            checker_version="2",
             semantic_model=FRR_PREFIX_MODEL,
         )
     )

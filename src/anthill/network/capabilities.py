@@ -59,6 +59,7 @@ from anthill.network.frr import (
     SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
     VRRP_SEMANTIC_MODEL_VERSION,
+    config_body_digest,
 )
 
 #: 能力声明里属于“功能域”而不是网络协议域的取值。
@@ -1966,6 +1967,17 @@ class DeviceConfigCapability(StrictModel):
         except ValidationError as exc:
             raise ContractViolation(f"invalid device config response: {exc}") from exc
 
+        expected_view = "bgpd" if scope.section is ConfigSection.BGP else "integrated-vtysh"
+        if body.section is not scope.section or body.view != expected_view:
+            raise ContractViolation("device config response does not match the requested view")
+        if body.source_config_digest != config_body_digest(body.raw_lines):
+            raise ContractViolation("device config response body does not match its digest")
+        if body.completeness is CoverageCompleteness.COMPLETE and next(
+            (line.strip() for line in reversed(body.raw_lines) if line.strip() not in ("", "!")),
+            None,
+        ) != "end":
+            raise ContractViolation("complete device config response is missing its end marker")
+
         slices = slice_running_config(
             body, device=request.device, section=scope.section.value, view=body.view
         )
@@ -2004,12 +2016,13 @@ class DeviceConfigCapability(StrictModel):
     def summarize_fact(
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
-        fields: dict[str, JsonValue] = {}
-        for k in ("section", "view", "source_config_digest"):
-            v = fact.get(k)
-            if isinstance(v, (str, int, float, bool)):
-                fields[k] = v
-        return FactSummary(fields=fields, match_tokens=())
+        keys = ("kind", "device", "vrf", "afi_safi", "stage", "peer", "policy",
+                "direction", "route_map", "sequence", "name")
+        fields = {key: fact[key] for key in keys if key in fact}
+        return FactSummary(
+            fields=fields,
+            match_tokens=tuple(str(value) for value in fields.values() if isinstance(value, str)),
+        )
 
 
 def containerlab_capabilities() -> CapabilityRegistry:

@@ -640,6 +640,7 @@ def commit_discovery(
         new_records=records,
         source=f"observation:{observation.observation_id}",
         recorded_at=observation.collected_at,
+        observation=observation if processing_error is None else None,
     )
 
     evidence_refs = tuple(record.evidence_id for record in records)

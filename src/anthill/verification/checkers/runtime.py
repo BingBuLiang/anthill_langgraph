@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import replace
 from hashlib import sha256
 from threading import Lock
 from typing import Protocol
@@ -10,20 +10,33 @@ from typing import Protocol
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.evidence.applicability import EvidenceApplicability, assess_joint_applicability
+from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind
+from anthill.network.capabilities import CONFIG_SEMANTIC_MODEL_VERSION
+from anthill.network.config_slicer import POLICY_NORMALIZER_ID, POLICY_NORMALIZER_VERSION
 from anthill.verification.args import (
     EqualsArgs,
     ExistsArgs,
     PolicyEvaluatesToArgs,
     PredicateArgs,
 )
-from anthill.verification.checkers.core import EvidenceBundle, check_equals, check_exists
+from anthill.verification.checkers.core import (
+    CheckerOutcome,
+    EvidenceBundle,
+    check_equals,
+    check_exists,
+)
 from anthill.verification.checkers.policy import (
     FRR_PREFIX_MODEL,
+    PolicyCheckResult,
     PolicyScope,
     check_policy_evaluates_to,
+    policy_candidates,
+    policy_config_fragment_applies,
+    policy_fragment_reason,
+    prepare_policy_proof,
 )
 from anthill.verification.objects import (
     BgpPeerIdentity,
@@ -31,22 +44,16 @@ from anthill.verification.objects import (
     ObjectIdentity,
     RoutingPolicyIdentity,
 )
+from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
+from anthill.verification.predicates import PredicateSpec
 from anthill.verification.requirements import EvidenceRequirementPlan, EvidenceRequirementResolver
-from anthill.verification.semantics import SemanticsProfile
-from anthill.verification.truth import assertion_truth
-
-
-@dataclass(frozen=True, slots=True)
-class CheckerOutcome:
-    """Polarity-neutral result shared by installed checker adapters."""
-
-    predicate_truth: TruthValue
-    positive_evidence_refs: tuple[str, ...] = ()
-    negative_evidence_refs: tuple[str, ...] = ()
-    excluded_evidence_refs: tuple[str, ...] = ()
-    unresolved_reason: str | None = None
-    missing_facts: tuple[str, ...] = ()
-
+from anthill.verification.route_support import route_support
+from anthill.verification.semantics import (
+    ProfileResolution,
+    SemanticsProfile,
+    SemanticsProfileRegistry,
+)
+from anthill.verification.truth import assertion_truth, truth_from_support
 
 type Checker = Callable[
     [
@@ -62,6 +69,8 @@ type Checker = Callable[
 
 
 class FindingStore(Protocol):
+    def get(self, finding_id: str) -> VerificationFinding | None: ...
+
     def put_if_absent(self, finding: VerificationFinding) -> VerificationFinding: ...
 
     def replace(self, finding: VerificationFinding) -> VerificationFinding: ...
@@ -132,7 +141,24 @@ def _decisive_content(finding: VerificationFinding) -> dict[str, object]:
     编进 ID 自身），保证“ID 相同 ⇔ 决定性内容相同”这个契约在 store 比较路径上
     与运行时哈希路径逐字对齐。
     """
-    return finding.model_dump(mode="json", exclude={"finding_id", "unresolved_reason"})
+    content = finding.model_dump(mode="json", exclude={"finding_id", "unresolved_reason"})
+    for optional_field in ("evidence_reasons", "policy_action", "policy_sequence"):
+        if not content[optional_field]:
+            content.pop(optional_field)
+    if finding.checker_id is None and finding.reason_code is None:
+        # Pre-P0 findings used the old shape when computing their persisted IDs.
+        content.pop("checker_id")
+        content.pop("reason_code")
+        if (
+            finding.evaluation.semantic_model_version is None
+            and finding.evaluation.semantics_profile_id is None
+            and finding.evaluation.semantics_profile_digest is None
+        ):
+            for field in (
+                "semantic_model_version", "semantics_profile_id", "semantics_profile_digest",
+            ):
+                content["evaluation"].pop(field)
+    return content
 
 
 def _exists(
@@ -145,14 +171,7 @@ def _exists(
 ) -> CheckerOutcome:
     if not isinstance(subject, BgpRouteIdentity) or not isinstance(args, ExistsArgs):
         raise ContractViolation("EXISTS checker received an incompatible subject or args")
-    result = check_exists(subject, args, evidence, evaluation, parser_versions=parsers)
-    return CheckerOutcome(
-        result.predicate_truth,
-        result.positive_evidence_refs,
-        result.negative_evidence_refs,
-        result.excluded_evidence_refs,
-        result.unresolved_reason,
-    )
+    return check_exists(subject, args, evidence, evaluation, parser_versions=parsers)
 
 
 def _equals(
@@ -163,26 +182,9 @@ def _equals(
     parsers: frozenset[str],
     _profile: SemanticsProfile | None,
 ) -> CheckerOutcome:
-    r"""`core.equals.v1` 适配器：只转述判定，不叠加断言极性。
-
-    `check_equals` 返回的 `EqualsCheckResult` **没有** `assertion_truth`，
-    这里也不补一个：极性只由 `verify()` 用
-    `assertion_truth(predicate_truth, claim.polarity)` 叠加一次。
-    适配器若自己翻一次，否定断言会被翻两次，直接回到“负向断言总是成立”。
-
-    `profile` 不参与：属性等值的语义由属性契约（`PEER_EQUALS_ATTRIBUTES`）
-    与能力声明决定，不需要策略语义 Profile。传进来的 `None` 不是缺失。
-    """
     if not isinstance(subject, BgpPeerIdentity) or not isinstance(args, EqualsArgs):
         raise ContractViolation("EQUALS checker received an incompatible subject or args")
-    result = check_equals(subject, args, evidence, evaluation, parser_versions=parsers)
-    return CheckerOutcome(
-        result.predicate_truth,
-        result.positive_evidence_refs,
-        result.negative_evidence_refs,
-        result.excluded_evidence_refs,
-        result.unresolved_reason,
-    )
+    return check_equals(subject, args, evidence, evaluation, parser_versions=parsers)
 
 
 def _policy(
@@ -215,15 +217,182 @@ def _policy(
         evaluation,
         profile=profile,
     )
-    refs = outcome.evidence_refs
-    reasons = (outcome.reason_code, outcome.unresolved_reason)
-    return CheckerOutcome(
-        outcome.predicate_truth,
-        refs if outcome.predicate_truth is TruthValue.TRUE else (),
-        refs if outcome.predicate_truth is TruthValue.FALSE else (),
-        tuple(sorted({record.evidence_id for record in evidence.records} - set(refs))),
-        " - ".join(reason for reason in reasons if reason) or None,
-        outcome.missing_facts,
+    reasons = {}
+    for record in evidence.records:
+        if record.evidence_id in outcome.evidence_refs:
+            continue
+        reason = (
+            "APPLICABILITY.PARSER_UNSUPPORTED" if record.parser_version not in parsers
+            else policy_fragment_reason(
+                record, case_id=evidence.case_id, subject_key=record.subject_key,
+                profile=profile, evaluation=evaluation,
+            )
+        )
+        code = {
+            "MISSING_PREFIX_LIST": "DEPENDENCY_MISSING",
+            "MISSING_POLICY_SNAPSHOT": "LOCAL_CLOSURE_INCOMPLETE",
+            "INCOMPLETE_POLICY_SNAPSHOT": "LOCAL_CLOSURE_INCOMPLETE",
+            "AMBIGUOUS_POLICY_SNAPSHOT": "JOINT_COMPATIBILITY_CONFLICT",
+            "UNSUPPORTED_SEMANTICS": "UNSUPPORTED_SEMANTIC_FEATURE",
+        }.get(outcome.reason_code or "", "NON_DECISIVE_EVIDENCE")
+        reasons[record.evidence_id] = reason or f"CHECKER.{code}"
+    details = (outcome.reason_code, outcome.unresolved_reason)
+    return replace(
+        outcome, excluded_evidence_refs=tuple(sorted(reasons)), evidence_reasons=reasons,
+        unresolved_reason=" - ".join(detail for detail in details if detail) or None,
+    )
+
+
+def _validate_outcome(
+    outcome: CheckerOutcome,
+    subject: ObjectIdentity,
+    args: PredicateArgs,
+    bundle: EvidenceBundle,
+    evaluation: EvaluationContext,
+    parsers: frozenset[str],
+    profile: SemanticsProfile | None,
+) -> None:
+    """Check references and proof conditions without evaluating a policy's action again."""
+    records = {record.evidence_id: record for record in bundle.records}
+    positive = set(outcome.positive_evidence_refs)
+    negative = set(outcome.negative_evidence_refs)
+    excluded = set(outcome.excluded_evidence_refs)
+    if (
+        positive & negative or (positive | negative) & excluded
+        or not (positive | negative | excluded) <= records.keys()
+        or not outcome.evidence_reasons.keys() <= excluded
+        or outcome.predicate_truth is not truth_from_support(bool(positive), bool(negative))
+        or any(records[ref].case_id != bundle.case_id for ref in positive | negative)
+    ):
+        raise ContractViolation("checker returned an ungrounded result")
+    if not (positive or negative):
+        if isinstance(outcome, PolicyCheckResult) and (
+            outcome.actual_action is not None or outcome.matched_sequence is not None
+        ):
+            raise ContractViolation("unknown policy result declares a decision")
+        return
+    if isinstance(subject, RoutingPolicyIdentity) and isinstance(args, PolicyEvaluatesToArgs):
+        if profile is None or not isinstance(outcome, PolicyCheckResult):
+            raise ContractViolation("checker returned an ungrounded policy result")
+        scope = PolicyScope(
+            device=subject.device, vrf=subject.vrf, afi_safi=subject.afi_safi, stage=subject.stage,
+        )
+        approved = EvidenceBundle(
+            bundle.case_id,
+            tuple(record for record in bundle.records if record.parser_version in parsers),
+        )
+        proof = prepare_policy_proof(scope, args, approved, evaluation, profile=profile)
+        if (
+            proof.snapshot is None
+            or (positive | negative) != set(proof.evidence_refs)
+            or outcome.actual_action not in ("PERMIT", "DENY")
+            or bool(positive) != (outcome.actual_action == args.expected_action)
+            or bool(negative) != (outcome.actual_action != args.expected_action)
+            or (
+                outcome.matched_sequence is None
+                and outcome.actual_action != profile.implementation.default_action
+            )
+            or (
+                outcome.matched_sequence is not None
+                and not any(
+                    entry.sequence == outcome.matched_sequence
+                    and entry.action == outcome.actual_action
+                    for entry in proof.snapshot.entries
+                )
+            )
+        ):
+            raise ContractViolation("checker returned an ungrounded policy result")
+        return
+    for refs, expected in ((positive, True), (negative, False)):
+        for ref in refs:
+            support = None
+            if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
+                support = route_support(records[ref], subject, args, evaluation,
+                                        case_id=bundle.case_id, parser_versions=parsers)
+            elif isinstance(subject, BgpPeerIdentity) and isinstance(args, EqualsArgs):
+                reading = read_peer_attribute(records[ref], subject, args.attribute, evaluation,
+                                              case_id=bundle.case_id, parser_versions=parsers)
+                if reading.support is PeerAttributeSupport.OBSERVED:
+                    support = reading.value == args.expected
+            if support is not expected:
+                raise ContractViolation("checker returned evidence outside its proof conditions")
+    if positive and negative and not all(
+        assess_joint_applicability(records[left], records[right], evaluation=evaluation)
+        is EvidenceApplicability.APPLICABLE
+        for left in positive for right in negative
+    ):
+        raise ContractViolation("checker returned incomparable opposing proofs")
+
+
+
+def resolve_policy_profile(
+    registry: SemanticsProfileRegistry,
+    spec: PredicateSpec,
+    subject: RoutingPolicyIdentity,
+    evaluation: EvaluationContext,
+    records: tuple[EvidenceRecord, ...],
+    *,
+    case_id: str,
+    parsers: frozenset[str],
+) -> ProfileResolution:
+    """Resolve against trusted, applicable FRR configuration evidence."""
+    model = spec.semantic_model
+    if (
+        model is None
+        or spec.checker_id != model.evaluator_id
+        or subject.afi_safi not in model.afi_safi
+        or subject.stage not in model.stages
+        or evaluation.checker_model_version != model.model_version
+        or evaluation.semantic_model_version not in (None, CONFIG_SEMANTIC_MODEL_VERSION)
+    ):
+        return ProfileResolution(None, "UNSUPPORTED_SEMANTICS", "No evaluator for this scope.")
+    if (evaluation.semantics_profile_id is None) != (evaluation.semantics_profile_digest is None):
+        return ProfileResolution(
+            None, "PROFILE_PIN_MISSING", "Both profile ID and digest must be pinned."
+        )
+    if not registry.all_profiles():
+        return ProfileResolution(
+            None, "SEMANTIC_PROFILE_UNAVAILABLE", "No loaded profile registry entries."
+        )
+
+    inputs = {
+        (record.fact.get("platform_version"), record.parser_version, record.source_span.view)
+        for record in records
+        if record.parser_version in parsers
+        and record.source_span is not None
+        and record.fact.get("kind") == "route_map_sequence"
+        and policy_config_fragment_applies(
+            record, case_id=case_id, subject_key=subject.domain, evaluation=evaluation
+        )
+        and isinstance(record.fact.get("platform_version"), str)
+        and record.fact["platform_version"]
+    }
+    if not inputs:
+        return ProfileResolution(
+            None, "PLATFORM_VERSION_UNCONFIRMED",
+            "No applicable FRR config attests the device version.",
+        )
+    if len(inputs) != 1:
+        return ProfileResolution(
+            None, "AMBIGUOUS_PLATFORM_SEMANTICS",
+            "Applicable config records disagree on version, parser or view.",
+        )
+    ((version, parser, view),) = inputs
+    assert isinstance(version, str)
+    return registry.resolve(
+        platform="frr",
+        platform_version=version,
+        parser_version=parser,
+        predicate=spec.name.value,
+        afi_safi=subject.afi_safi,
+        stage=subject.stage,
+        model_version=model.model_version,
+        model=model,
+        config_view=view,
+        normalizer_id=POLICY_NORMALIZER_ID,
+        normalizer_version=POLICY_NORMALIZER_VERSION,
+        pinned_profile_id=evaluation.semantics_profile_id,
+        pinned_digest=evaluation.semantics_profile_digest,
     )
 
 
@@ -238,11 +407,13 @@ class VerificationRuntime:
         store: FindingStore,
         parser_versions: frozenset[str],
         checkers: Mapping[str, Checker] | None = None,
+        profiles: SemanticsProfileRegistry | None = None,
     ) -> None:
         self.resolver = resolver
         self.ledger = ledger
         self._store = store
         self.parser_versions = parser_versions
+        self.profiles = profiles if profiles is not None else SemanticsProfileRegistry()
         self._checkers: dict[str, Checker] = (
             {
                 "core.exists.v1": _exists,
@@ -257,6 +428,39 @@ class VerificationRuntime:
     def checker_ids(self) -> frozenset[str]:
         return frozenset(self._checkers)
 
+    def is_committed(self, finding: VerificationFinding) -> bool:
+        stored = self._store.get(finding.finding_id)
+        return stored is not None and _decisive_content(stored) == _decisive_content(finding)
+
+    def prepare_evidence(
+        self, subject: ObjectIdentity, args: PredicateArgs, evaluation: EvaluationContext,
+        *, case_id: str,
+    ) -> tuple[tuple[EvidenceRecord, ...], dict[str, str]]:
+        """Use scoped candidates and distinguish lifecycle exclusion from applicability."""
+        domain = getattr(subject, "domain", None)
+        historical = evaluation.target_time is not None or evaluation.target_time_end is not None
+        if isinstance(subject, RoutingPolicyIdentity) and isinstance(args, PolicyEvaluatesToArgs):
+            scope = PolicyScope(
+                device=subject.device, vrf=subject.vrf,
+                afi_safi=subject.afi_safi, stage=subject.stage,
+            )
+            records = policy_candidates(self.ledger.all_for_case(case_id), scope, args)
+        elif isinstance(domain, str):
+            records = self.ledger.find(case_id, domain, include_invalid=True)
+        else:
+            records = ()
+        invalid = {}
+        eligible = []
+        for record in records:
+            events = self.ledger.invalidations(record.evidence_id)
+            if any(event.kind is not InvalidationKind.SUPERSEDED for event in events):
+                invalid[record.evidence_id] = "LEDGER.EVIDENCE_INVALID"
+            elif events and not historical:
+                invalid[record.evidence_id] = "LEDGER.EVIDENCE_SUPERSEDED"
+            else:
+                eligible.append(record)
+        return tuple(eligible), invalid
+
     def verify(
         self,
         claim: AtomicClaim,
@@ -265,45 +469,57 @@ class VerificationRuntime:
         case_id: str,
         claim_id: str,
         requirements: EvidenceRequirementPlan,
-        profile: SemanticsProfile | None = None,
         parser_version: str | None = None,
     ) -> VerificationFinding:
         subject, spec, args = self.resolver.validate_claim(claim)
         checker = self._checkers.get(spec.checker_id)
         if checker is None:
             raise UnsupportedCapability(spec.checker_id)
-        domain = getattr(subject, "domain", None)
-        # 历史（非 CURRENT）声明允许复用已被取代/失效的历史证据（事后归因）；当前
-        # 快照只读活跃证据。`include_invalid` 只放开“历史复用”，绝不把失效证据当当前状态。
-        historical = evaluation.target_time is not None or evaluation.target_time_end is not None
-        records = (
-            (
-                self.ledger.all_for_case(case_id)
-                if historical
-                else self.ledger.active_for_case(case_id)
-            )
-            if isinstance(subject, RoutingPolicyIdentity)
-            else (
-                self.ledger.find(case_id, domain, include_invalid=historical)
-                if isinstance(domain, str)
-                else ()
-            )
-        )
+        records, invalid = self.prepare_evidence(subject, args, evaluation, case_id=case_id)
         parsers = (
             self.parser_versions
             if parser_version is None
             else (self.parser_versions & {parser_version})
         )
-        outcome = checker(
-            subject, args, EvidenceBundle(case_id, records), evaluation, parsers, profile
-        )
-        positive = outcome.positive_evidence_refs
-        negative = outcome.negative_evidence_refs
+        profile = None
+        reason = None
+        detail = None
+        if spec.semantic_model is not None and isinstance(subject, RoutingPolicyIdentity):
+            resolution = resolve_policy_profile(
+                self.profiles, spec, subject, evaluation, records,
+                case_id=case_id, parsers=parsers,
+            )
+            profile = resolution.profile
+            if profile is None:
+                reason = resolution.reason_code
+                detail = resolution.detail
+            elif (evaluation.semantics_profile_id is None
+                  or evaluation.semantics_profile_digest is None):
+                reason = "PROFILE_PIN_MISSING"
+        bundle = EvidenceBundle(case_id, records)
+        if reason is None:
+            outcome = checker(
+                subject, args, bundle, evaluation, parsers, profile
+            )
+        else:
+            outcome = CheckerOutcome(
+                TruthValue.UNKNOWN,
+                excluded_evidence_refs=tuple(sorted({record.evidence_id for record in records})),
+                unresolved_reason=f"{reason} - {detail}" if detail else reason,
+                reason_code=reason,
+                evidence_reasons={
+                    record.evidence_id: f"PROFILE.{reason}" for record in records
+                },
+            )
+        positive = sorted(set(outcome.positive_evidence_refs))
+        negative = sorted(set(outcome.negative_evidence_refs))
         proof_refs = set(positive + negative)
-        if not proof_refs.issubset(record.evidence_id for record in records) or (
-            outcome.predicate_truth is not TruthValue.UNKNOWN and not proof_refs
-        ):
-            raise ContractViolation("checker returned an ungrounded result")
+        _validate_outcome(outcome, subject, args, bundle, evaluation, parsers, profile)
+        unreported = {record.evidence_id for record in records} - proof_refs
+        reasons = {
+            ref: outcome.evidence_reasons.get(ref, "CHECKER.NON_DECISIVE_EVIDENCE")
+            for ref in unreported
+        } | invalid
         finding = VerificationFinding(
             finding_id="pending",
             claim_id=claim_id,
@@ -313,13 +529,20 @@ class VerificationRuntime:
             evidence_refs=sorted(proof_refs),
             positive_evidence_refs=list(positive),
             negative_evidence_refs=list(negative),
-            excluded_evidence_refs=list(outcome.excluded_evidence_refs),
+            excluded_evidence_refs=sorted(reasons),
+            evidence_reasons=reasons,
+            policy_action=outcome.actual_action if isinstance(outcome, PolicyCheckResult) else None,
+            policy_sequence=(
+                outcome.matched_sequence if isinstance(outcome, PolicyCheckResult) else None
+            ),
             missing_requirements=[need.need_id for need in requirements.missing_needs]
             if outcome.predicate_truth is TruthValue.UNKNOWN
             else [],
             missing_facts=list(outcome.missing_facts),
             unresolved_reason=outcome.unresolved_reason,
-            checker_version=spec.checker_id,
+            reason_code=outcome.reason_code,
+            checker_id=spec.checker_id,
+            checker_version=spec.checker_version,
         )
         # Finding 身份由**决定性内容**内容寻址：`unresolved_reason` 不在其中。
         # 原因（Phase 3 §6.6）：`unresolved_reason` 会被 P2-3/Phase 3 的取证失败注解
@@ -327,10 +550,7 @@ class VerificationRuntime:
         # 内容哈希漂移”的自相矛盾。这里的决定性字段 = claim + 上下文 + 真值 +
         # 正/负/排除证据引用 + 结构化缺口 + Checker 版本；人类可读的 `unresolved_reason`
         # 只作辅助说明，不改变这条 Finding 的身份。
-        decisive = finding.model_dump(
-            mode="json",
-            exclude={"finding_id", "unresolved_reason"},
-        )
+        decisive = _decisive_content(finding)
         payload = json.dumps(
             [case_id, decisive],
             sort_keys=True,

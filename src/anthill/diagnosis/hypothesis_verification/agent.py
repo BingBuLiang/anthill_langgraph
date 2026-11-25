@@ -1,11 +1,10 @@
 """Bounded Goal execution using Host authority and deterministic verification."""
 
-import json
 from asyncio import timeout
 
 from anthill.case.orchestration.verification_admission import (
-    AdmittedClaim,
     PlanAdmissionResult,
+    read_option_key,
 )
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
@@ -56,28 +55,11 @@ def _claims_served_by(
     Returns:
         所有其证据义务包含该查询的被准入 Claim 身份集合。
     """
-    relevant = {
-        (
-            request.operation,
-            request.device,
-            json.dumps(request.scope.model_dump(), sort_keys=True, separators=(",", ":")),
-            json.dumps(request.args or {}, sort_keys=True, separators=(",", ":")),
-        )
-    }
-
-    def serves(item: AdmittedClaim) -> bool:
-        return any(
-            (
-                option.operation,
-                option.device,
-                json.dumps(option.scope.model_dump(), sort_keys=True, separators=(",", ":")),
-                json.dumps(option.args or {}, sort_keys=True, separators=(",", ":")),
-            )
-            in relevant
-            for option in item.evidence_plan.query_options
-        )
-
-    return frozenset(item.claim_id for item in admission.accepted if serves(item))
+    key = read_option_key(request)
+    return frozenset(
+        item.claim_id for item in admission.accepted
+        if any(read_option_key(option) == key for option in item.evidence_plan.query_options)
+    )
 
 
 class HypothesisVerificationAgent:
@@ -152,7 +134,9 @@ class HypothesisVerificationAgent:
             for item in admission.accepted:
                 key = (item.claim_id, item.evaluation, version)
                 finding = evaluations.get(key)
-                if finding is None:
+                if finding is None or not self._host.current_findings(
+                    assignment, ((item.proposal.claim, finding),)
+                ):
                     finding = self._host.verify(assignment, item)
                     evaluations[key] = finding
                 findings[finding.finding_id] = finding
@@ -313,12 +297,8 @@ class HypothesisVerificationAgent:
                     )
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
-                new_evidence = False
-                for record in interpreted.records:
-                    is_new = ledger.get(record.evidence_id) is None
-                    ledger.append_once(record)
-                    collected_ids.add(record.evidence_id)
-                    new_evidence |= is_new
+                new_evidence = self._host.record_observation(observation, interpreted.records)
+                collected_ids.update(record.evidence_id for record in interpreted.records)
 
                 if new_evidence and admission.accepted:
                     # Readmission refreshes authority and requirements against the new evidence.
@@ -362,6 +342,7 @@ class HypothesisVerificationAgent:
             status = GoalResolutionStatus.BLOCKED
         else:
             status = GoalResolutionStatus.UNRESOLVED
+        finding_codes = {item.reason_code for item in current if item.reason_code is not None}
         return VerificationReport(
             goal_id=goal.goal_id,
             case_id=goal.case_id,
@@ -369,10 +350,11 @@ class HypothesisVerificationAgent:
             status=status,
             answer=stop,
             decision_impact=goal.expected_decision_impact,
-            reason_codes=(stop, *sorted(admission_codes - {stop})),
+            reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),
             stop_reason=stop,
             rounds=rounds,
             finding_refs=tuple(findings),
+            current_finding_refs=tuple(item.finding_id for item in current),
             evidence_refs=tuple(
                 sorted({ref for item in findings.values() for ref in item.evidence_refs})
             ),
@@ -383,6 +365,9 @@ class HypothesisVerificationAgent:
             read_statuses=tuple(statuses),
             read_coverages=tuple(coverages),
             reference_issues=tuple(reference_issues),
+            evidence_reason_codes=tuple(sorted({
+                code for item in current for code in item.evidence_reasons.values()
+            })),
         )
 
 

@@ -26,9 +26,9 @@ from pathlib import Path
 import pytest
 
 from anthill.contracts.enums import (
-    AssertionPolarity,
     CoverageCompleteness,
     EvidenceOrigin,
+    TruthValue,
 )
 from anthill.contracts.evidence import EvaluationContext
 from anthill.network.config_slicer import ConfigSliceKind
@@ -87,9 +87,10 @@ def check(records, prefix, expected):
             }
         ),
         EvidenceBundle(CASE, records),
-        EVALUATION,
+        EVALUATION.model_copy(update={
+            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
+        }),
         profile=PROFILE,
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
 
@@ -273,3 +274,89 @@ def test_p7_real_chain_assembles_policy_closure_and_evaluates(records) -> None:
     permit = check(records, "10.20.20.0/24", expected="DENY")
     assert permit.actual_action == "PERMIT"
     assert permit.matched_sequence == 20
+
+
+def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sources() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from fixtures.config_evidence import produce_config_material
+
+    from anthill.contracts.relations import NetworkRelationType
+    from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
+    from anthill.network.context import initial_network_context, register_relations
+    from anthill.network.derivation import relations_from_observation_evidence
+
+    alternate_router = b"""router bgp 65010 vrf blue
+ address-family ipv4 unicast
+  neighbor 192.0.2.6 route-map FROM-ISP out
+ exit-address-family
+ address-family ipv6 unicast
+  neighbor 2001:db8::6 route-map FROM-ISP in
+ exit-address-family
+ address-family ipv4 multicast
+  neighbor 192.0.2.7 route-map FROM-ISP in
+ exit-address-family
+exit
+!
+"""
+    raw = SAMPLE_BGP_RAW.replace(
+        b"ip prefix-list CLIENT", alternate_router + b"ip prefix-list CLIENT"
+    )
+    now = datetime.now(UTC)
+    observation, evidence = produce_config_material(raw, CASE, OBS, "CE", collected_at=now)
+    bindings = relations_from_observation_evidence(observation, evidence).relations
+    assert all(
+        item.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER for item in bindings
+    )
+    assert {
+        (item.target_object.identity["vrf"], item.target_object.identity["afi_safi"],
+         item.target_object.identity["peer"], item.source_object.identity["stage"])
+        for item in bindings
+    } == {
+        ("default", "ipv4", "192.0.2.6", "bgp_import"),
+        ("default", "ipv4", "192.0.2.6", "bgp_export"),
+        ("blue", "ipv4", "192.0.2.6", "bgp_export"),
+        ("blue", "ipv6", "2001:db8::6", "bgp_import"),
+    }
+    source_ids = {ref for item in bindings for ref in item.source_refs}
+    assert source_ids == {
+        item.evidence_id for item in evidence if item.fact["kind"] == "peer_policy_binding"
+    }
+    view = register_relations(initial_network_context(CASE), bindings).view
+    assert register_relations(view, bindings).view == view
+
+    ledger = InMemoryEvidenceLedger()
+    for record in evidence:
+        ledger.append_once(record)
+    partial, partial_records = produce_config_material(
+        b"Building configuration...\nCurrent configuration:\n!\n",
+        CASE, "partial", "CE", collected_at=now + timedelta(seconds=1),
+    )
+    assert not relations_from_observation_evidence(partial, partial_records).relations
+    assert not supersede_stale_evidence(
+        ledger, case_id=CASE, new_records=partial_records, observation=partial,
+    )
+    assert source_ids.issubset({item.evidence_id for item in ledger.active_for_case(CASE)})
+
+    newer, newer_records = produce_config_material(
+        b"Building configuration...\nCurrent configuration:\n!\nend\n",
+        CASE, "newer", "CE", collected_at=now + timedelta(seconds=2),
+    )
+    assert not relations_from_observation_evidence(newer, newer_records).relations
+    invalidations = supersede_stale_evidence(
+        ledger, case_id=CASE, new_records=newer_records, observation=newer,
+    )
+    assert source_ids <= {item.evidence_id for item in invalidations}
+    assert not source_ids & {item.evidence_id for item in ledger.active_for_case(CASE)}
+    assert source_ids <= {item.evidence_id for item in ledger.all_for_case(CASE)}
+    assert all(item.relation_id in {row.relation_id for row in view.relations} for item in bindings)
+
+
+def test_missing_route_map_sequence_cannot_change_a_complete_policy_result(records) -> None:
+    without_first_rule = tuple(
+        item for item in records
+        if not (item.fact["kind"] == "route_map_sequence" and item.fact["sequence"] == 5)
+    )
+    result = check(without_first_rule, "10.10.10.0/24", "PERMIT")
+    assert result.predicate_truth is TruthValue.UNKNOWN
+    assert result.reason_code == "INCOMPLETE_POLICY_SNAPSHOT"

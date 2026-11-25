@@ -48,7 +48,7 @@ from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.relations import RELATION_SPECS
+from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge import knowledge_for_domains
@@ -100,6 +100,7 @@ def build_context_pack(
 
     默认沿用活动范围和报告对象线索。调用方可指定需求身份或确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
+    可见 Finding 携带裁决时的逐证据原因，投影不会为历史记录重新生成原因。
 
     **协议无关**：证据事实里哪些字段可见、列表怎么裁剪、哪些标识可用于相关性
     匹配，全部由产出该事实的能力（`ReadCapability.summarize_fact`）决定。
@@ -140,9 +141,15 @@ def build_context_pack(
         omitted=len(selected_needs) - len(needs),
     )
 
+    active = {record.evidence_id: record for record in ledger.active_for_case(case.case_id)}
     new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
     relation_summaries: list[RelationSummary] = []
     for relation in network_view.relations:
+        if (
+            relation.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER
+            and not set(relation.source_refs).issubset(active)
+        ):
+            continue
         identities = (
             *relation.source_object.identity.values(),
             *relation.target_object.identity.values(),
@@ -161,7 +168,6 @@ def build_context_pack(
     )
     relations = relation_summaries[:limit]
 
-    active = {record.evidence_id: record for record in ledger.active_for_case(case.case_id)}
     finding_summaries: list[FindingSummary] = []
     for claim, finding in findings:
         if stable_claim_id(case.case_id, claim) != finding.claim_id:

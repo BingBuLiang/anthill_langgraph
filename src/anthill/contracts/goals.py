@@ -253,6 +253,8 @@ class VerificationReport(VerificationGoalResult):
     stop_reason: Ref
     rounds: int = Field(ge=0)
     unresolved_conditions: tuple[Ref, ...] = ()
+    evidence_reason_codes: tuple[Ref, ...] = ()
+    current_finding_refs: tuple[Ref, ...] = ()
     contradiction_refs: tuple[Ref, ...] = ()
     observation_refs: tuple[Ref, ...] = ()
     read_statuses: tuple[Ref, ...] = ()

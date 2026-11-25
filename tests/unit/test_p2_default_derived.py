@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from anthill.contracts.enums import (
-    AssertionPolarity,
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
@@ -206,14 +205,14 @@ def test_policy_checker_rejects_default_derived_as_config() -> None:
             {"policy_name": POLICY, "input_prefix": "10.10.10.0/24", "expected_action": "DENY"}
         ),
         EvidenceBundle("case-p2-4", (forged,)),
-        EVALUATION,
+        EVALUATION.model_copy(update={
+            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
+        }),
         profile=PROFILE,
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
     # 不拿缺省当配置：无决策（UNKNOWN），绝不以伪造记录为据判 FALSE/TRUE。
     assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.assertion_truth is TruthValue.UNKNOWN
 
 
 def test_absent_explicit_config_stays_unknown_not_false() -> None:
@@ -224,13 +223,13 @@ def test_absent_explicit_config_stays_unknown_not_false() -> None:
             {"policy_name": POLICY, "input_prefix": "10.10.10.0/24", "expected_action": "DENY"}
         ),
         EvidenceBundle("case-p2-4", ()),
-        EVALUATION,
+        EVALUATION.model_copy(update={
+            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
+        }),
         profile=PROFILE,
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
     assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.assertion_truth is TruthValue.UNKNOWN
 
 
 # --------------------------------------------------------------------------- #

@@ -43,7 +43,7 @@ from __future__ import annotations
 import json as _json
 import re
 from enum import StrEnum
-from ipaddress import IPv4Network, ip_network
+from ipaddress import IPv4Network, ip_address, ip_network
 from typing import Any, Final
 
 from pydantic import Field
@@ -109,9 +109,8 @@ class ConfigSlice(StrictModel):
 _PREFIX_LIST_RE: Final = re.compile(
     r"^ip prefix-list\s+(\S+)\s+(?:seq\s+(\d+)\s+)?(permit|deny)\s+(\S+)\s*$"
 )
-_BGP_BLOCK_RE: Final = re.compile(r"^router\s+bgp\s+(\d+)\s*$")
+_BGP_BLOCK_RE: Final = re.compile(r"^router\s+bgp\s+(\d+)(?:\s+vrf\s+(\S+))?\s*$")
 _ADDRESS_FAMILY_RE: Final = re.compile(r"^address-family\s+(\S+)\s+(\S+)\s*$")
-_INTERFACE_RE: Final = re.compile(r"^interface\s+\S+\s*$")
 _ROUTE_MAP_HEAD_RE: Final = re.compile(
     r"^route-map\s+(\S+)\s+(permit|deny)\s+(\d+)\s*$"
 )
@@ -129,22 +128,19 @@ _MATCH_IPV6_PREFIX_LIST_REF_RE: Final = re.compile(
 )
 _ANY_INDENTED_RE: Final = re.compile(r"^[ \t].*$")
 
-#: 顶层块头（成为 `ConfigPath.blocks` 的一员）：router bgp / route-map / interface。
-_TOP_LEVEL_BLOCK_HEAD_RE: Final = re.compile(
-    r"^(router\s+bgp\s+\d+|route-map\s+\S+\s+(?:permit|deny)\s+\d+|interface\s+\S+)\s*$"
-)
-
-
 class _RouteMapBlock:
     """一个 route-map 序列条目（块头行 + 缩进子句）。"""
 
-    __slots__ = ("name", "action", "sequence", "header_line", "unsupported", "explicit_match")
+    __slots__ = (
+        "name", "action", "sequence", "header_line", "last_line", "unsupported", "explicit_match",
+    )
 
     def __init__(self, *, name: str, action: str, sequence: int, header_line: int) -> None:
         self.name = name
         self.action = action
         self.sequence = sequence
         self.header_line = header_line
+        self.last_line = header_line
         self.unsupported: list[str] = []
         self.explicit_match: str | None = None
 
@@ -152,7 +148,9 @@ class _RouteMapBlock:
 class _Binding:
     """bgp 块内的一条 neighbor 绑定（remote-as 或 route-map）。"""
 
-    __slots__ = ("peer", "remote_as", "policy", "direction", "afi_safi", "line_no", "block_stack")
+    __slots__ = (
+        "peer", "remote_as", "policy", "direction", "afi_safi", "vrf", "line_no", "block_stack",
+    )
 
     def __init__(
         self,
@@ -162,6 +160,7 @@ class _Binding:
         policy: str | None,
         direction: str | None,
         afi_safi: str,
+        vrf: str,
         line_no: int,
         block_stack: list[str],
     ) -> None:
@@ -170,6 +169,7 @@ class _Binding:
         self.policy = policy
         self.direction = direction
         self.afi_safi = afi_safi
+        self.vrf = vrf
         self.line_no = line_no
         # 复制栈快照，避免被后续进出块改动影响。
         self.block_stack = list(block_stack)
@@ -243,13 +243,14 @@ def slice_running_config(
         platform_version=platform_version,
     )
 
-    # 扫描状态
     block_stack: list[str] = []
-    bgp_asn: int | None = None
-    bgp_af: str = "ipv4"
+    bgp_vrf: str | None = None
+    bgp_af: str | None = "ipv4"
     route_map_blocks: list[_RouteMapBlock] = []
     current_rm: _RouteMapBlock | None = None
     prefix_lists: dict[str, list[dict[str, Any]]] = {}
+    unsupported_maps: set[str] = set()
+    unsupported_lists: set[str] = set()
     peer_bindings: list[_Binding] = []
     policy_bindings: list[_Binding] = []
 
@@ -259,113 +260,85 @@ def slice_running_config(
             continue
         if stripped == "end":
             break
-        if stripped == "exit":
-            # 退出当前顶层块：route-map 序列或 router bgp。
-            if current_rm is not None:
-                current_rm = None
-            elif bgp_asn is not None:
-                bgp_asn = None
-            if block_stack:
-                block_stack.pop()
-            continue
         if stripped == "exit-address-family":
             bgp_af = "ipv4"
-            if block_stack and block_stack[-1].startswith("address-family"):
-                block_stack.pop()
+            block_stack = block_stack[:1]
+            continue
+        if stripped == "exit":
+            current_rm = None
+            bgp_vrf = None
+            block_stack = []
             continue
 
-        indented = bool(_ANY_INDENTED_RE.match(raw_line))
+        family = _ADDRESS_FAMILY_RE.fullmatch(stripped)
+        if bgp_vrf is not None and family is not None:
+            bgp_af = _AFI_LABEL.get(family[1]) if family[2] == "unicast" else None
+            block_stack = [*block_stack[:1], stripped]
+            continue
 
-        if not indented:
-            # ---------------- 顶层句子 ----------------
-            m_af = _ADDRESS_FAMILY_RE.match(stripped)
-            if m_af is not None and bgp_asn is not None:
-                if m_af.group(1) in _AFI_LABEL:
-                    bgp_af = _AFI_LABEL[m_af.group(1)]
-                block_stack.append(stripped)
-                continue
-            m_bgp = _BGP_BLOCK_RE.match(stripped)
-            if m_bgp is not None:
-                bgp_asn = int(m_bgp.group(1))
+        if not _ANY_INDENTED_RE.match(raw_line):
+            current_rm = None
+            bgp_vrf = None
+            block_stack = [stripped]
+            if router := _BGP_BLOCK_RE.fullmatch(stripped):
+                bgp_vrf = router[2] or "default"
                 bgp_af = "ipv4"
-                block_stack.append(stripped)
-                continue
-            m_rm = _ROUTE_MAP_HEAD_RE.match(stripped)
-            if m_rm is not None:
-                block = _RouteMapBlock(
-                    name=m_rm.group(1),
-                    action=m_rm.group(2).upper(),
-                    sequence=int(m_rm.group(3)),
-                    header_line=line_no,
+            elif header := _ROUTE_MAP_HEAD_RE.fullmatch(stripped):
+                current_rm = _RouteMapBlock(
+                    name=header[1], action=header[2].upper(),
+                    sequence=int(header[3]), header_line=line_no,
                 )
-                route_map_blocks.append(block)
-                current_rm = block
-                block_stack.append(stripped)
-                continue
-            if _INTERFACE_RE.match(stripped):
-                # 接口块不是本闭包的语义对象；进出一个"忽略"栈元素。
-                block_stack.append(stripped)
-                continue
-            if _PREFIX_LIST_RE.match(stripped):
-                entry = _parse_prefix_list_entry(stripped)
-                if entry is None:
-                    continue
+                route_map_blocks.append(current_rm)
+            elif entry := _parse_prefix_list_entry(stripped):
                 prefix_lists.setdefault(entry["name"], []).append(
                     {"entry": entry, "line_no": line_no}
                 )
-                continue
-            # 其它顶层单行（hostname / frr version / service / no ... / ipv6 prefix-list）：忽略。
+            else:
+                words = stripped.split()
+                if words[0] == "route-map" and len(words) >= 2:
+                    unsupported_maps.add(words[1])
+                if words[:2] == ["ip", "prefix-list"] and len(words) >= 3:
+                    unsupported_lists.add(words[2])
             continue
 
-        # ---------------- 缩进行：属于当前块 ----------------
         if current_rm is not None:
+            current_rm.last_line = line_no
             _consume_route_map_line(current_rm, stripped)
             continue
-        if _MATCH_PREFIX_LIST_REF_RE.match(stripped):
-            # 理论上不会走到这里（有 current_rm 的 route-map 缩进行已被消费）。
+        if bgp_vrf is None or bgp_af is None:
             continue
-        if bgp_asn is not None:
-            m_neigh = _NEIGHBOR_REMOTE_AS_RE.match(stripped)
-            if m_neigh is not None:
-                peer_bindings.append(
-                    _Binding(
-                        peer=m_neigh.group(1),
-                        remote_as=int(m_neigh.group(2)),
-                        policy=None,
-                        direction=None,
-                        afi_safi=bgp_af,
-                        line_no=line_no,
-                        block_stack=block_stack,
-                    )
-                )
-                continue
-            m_pol = _NEIGHBOR_ROUTE_MAP_RE.match(stripped)
-            if m_pol is not None:
-                policy_bindings.append(
-                    _Binding(
-                        peer=m_pol.group(1),
-                        remote_as=None,
-                        policy=m_pol.group(2),
-                        direction=m_pol.group(3),
-                        afi_safi=bgp_af,
-                        line_no=line_no,
-                        block_stack=block_stack,
-                    )
-                )
-                continue
-            m_af = _ADDRESS_FAMILY_RE.match(stripped)
-            if m_af is not None and m_af.group(1) in _AFI_LABEL:
-                bgp_af = _AFI_LABEL[m_af.group(1)]
-                block_stack.append(stripped)
-                continue
-        # bgp router-id / no bgp ... / network ... 等：忽略，不影响其它切片。
+        neighbor = _NEIGHBOR_REMOTE_AS_RE.fullmatch(stripped)
+        policy = _NEIGHBOR_ROUTE_MAP_RE.fullmatch(stripped)
+        peer_statement = neighbor or policy
+        if peer_statement is None:
+            continue
+        try:
+            peer = str(ip_address(peer_statement[1]))
+        except ValueError:
+            # Peer-groups and unnumbered interfaces do not identify an IP peer.
+            continue
+        binding = _Binding(
+            peer=peer,
+            remote_as=int(neighbor[2]) if neighbor else None,
+            policy=policy[2] if policy else None,
+            direction=policy[3] if policy else None,
+            afi_safi=bgp_af,
+            vrf=bgp_vrf,
+            line_no=line_no,
+            block_stack=block_stack,
+        )
+        (policy_bindings if policy else peer_bindings).append(binding)
+
+    for block in route_map_blocks:
+        if block.name in unsupported_maps:
+            block.unsupported.append("unsupported route-map sequence header")
 
     slices: list[ConfigSlice] = []
     slices.extend(
         _peer_slices(slicer, peer_bindings)
         + _binding_slices(slicer, policy_bindings)
         + _route_map_slices(slicer, route_map_blocks, policy_bindings)
-        + _prefix_list_slices(slicer, prefix_lists)
+        + _prefix_list_slices(slicer, prefix_lists, unsupported_lists)
     )
     return tuple(slices)
 
@@ -379,7 +352,7 @@ def _peer_slices(slicer: _Slicer, bindings: list[_Binding]) -> list[ConfigSlice]
             "device": slicer.device,
             "peer": binding.peer,
             "remote_as": binding.remote_as,
-            "vrf": "default",
+            "vrf": binding.vrf,
             "afi_safi": afi_safi,
             "normalization_complete": slicer.complete,
             "unsupported_features": [],
@@ -389,10 +362,10 @@ def _peer_slices(slicer: _Slicer, bindings: list[_Binding]) -> list[ConfigSlice]
             ConfigSlice(
                 slice_type=ConfigSliceKind.BGP_PEER,
                 subject_key=json_domain(
-                    ["BGP_PEER", slicer.device, "default", afi_safi, binding.peer]
+                    ["BGP_PEER", slicer.device, binding.vrf, afi_safi, binding.peer]
                 ),
                 coverage_domain=(
-                    f"{slicer.device}/default/{afi_safi}/{binding.peer}/bgp-peer-config"
+                    f"{slicer.device}/{binding.vrf}/{afi_safi}/{binding.peer}/bgp-peer-config"
                 ),
                 fact=fact,
                 source_span=slicer.span(
@@ -417,7 +390,7 @@ def _binding_slices(slicer: _Slicer, bindings: list[_Binding]) -> list[ConfigSli
             "peer": binding.peer,
             "policy": binding.policy,
             "direction": direction,
-            "vrf": "default",
+            "vrf": binding.vrf,
             "afi_safi": afi_safi,
             "normalization_complete": slicer.complete,
             "unsupported_features": [],
@@ -428,10 +401,10 @@ def _binding_slices(slicer: _Slicer, bindings: list[_Binding]) -> list[ConfigSli
                 slice_type=ConfigSliceKind.PEER_POLICY_BINDING,
                 # 关系证据的主体键与对端域对齐，避免 `find()` 精确匹配失败（§4.7）。
                 subject_key=json_domain(
-                    ["BGP_PEER", slicer.device, "default", afi_safi, binding.peer]
+                    ["BGP_PEER", slicer.device, binding.vrf, afi_safi, binding.peer]
                 ),
                 coverage_domain=(
-                    f"{slicer.device}/default/{afi_safi}/{binding.peer}/"
+                    f"{slicer.device}/{binding.vrf}/{afi_safi}/{binding.peer}/"
                     f"{domain_direction}/route-map-binding"
                 ),
                 fact=fact,
@@ -459,15 +432,20 @@ def _route_map_slices(
             continue
         stage = "bgp_import" if binding.direction == "in" else "bgp_export"
         scopes = scope_by_policy.setdefault(binding.policy, [])
-        if (binding.afi_safi, stage, binding.direction or "in") not in scopes:
-            scopes.append((binding.afi_safi, stage, binding.direction or "in"))
+        scope = (binding.vrf, binding.afi_safi, stage)
+        if scope not in scopes:
+            scopes.append(scope)
+
+    sequences_by_policy: dict[str, list[int]] = {}
+    for block in blocks:
+        sequences_by_policy.setdefault(block.name, []).append(block.sequence)
 
     out: list[ConfigSlice] = []
     for block in blocks:
         scopes = scope_by_policy.get(block.name, [])
-        for afi_safi, stage, _direction in scopes:
+        for vrf, afi_safi, stage in scopes:
             subject_key = json_domain(
-                ["ROUTING_POLICY", slicer.device, "default", afi_safi, stage, block.name]
+                ["ROUTING_POLICY", slicer.device, vrf, afi_safi, stage, block.name]
             )
             match = (
                 {"kind": "PREFIX_LIST_REF", "name": block.explicit_match}
@@ -479,9 +457,10 @@ def _route_map_slices(
                 "device": slicer.device,
                 "route_map": block.name,
                 "sequence": block.sequence,
+                "policy_sequences": sorted(sequences_by_policy[block.name]),
                 "action": block.action,
                 "match": match,
-                "vrf": "default",
+                "vrf": vrf,
                 "afi_safi": afi_safi,
                 "stage": stage,
                 "normalization_complete": slicer.complete,
@@ -493,14 +472,14 @@ def _route_map_slices(
                     slice_type=ConfigSliceKind.ROUTE_MAP_SEQUENCE,
                     subject_key=subject_key,
                     coverage_domain=(
-                        f"{slicer.device}/default/{afi_safi}/{stage}/"
+                        f"{slicer.device}/{vrf}/{afi_safi}/{stage}/"
                         f"route-map:{block.name}/sequence:{block.sequence}"
                     ),
                     fact=fact,
                     source_span=slicer.span(
                         [f"route-map {block.name} {block.action} {block.sequence}"],
                         block.header_line,
-                        block.header_line,
+                        block.last_line,
                     ),
                     normalization_complete=slicer.complete,
                     unsupported_features=tuple(block.unsupported),
@@ -511,7 +490,7 @@ def _route_map_slices(
 
 
 def _prefix_list_slices(
-    slicer: _Slicer, groups: dict[str, list[dict[str, Any]]]
+    slicer: _Slicer, groups: dict[str, list[dict[str, Any]]], unsupported: set[str]
 ) -> list[ConfigSlice]:
     out: list[ConfigSlice] = []
     for name in sorted(groups):
@@ -524,8 +503,8 @@ def _prefix_list_slices(
             }
             for item in items
         ]
-        first_line = items[0]["line_no"]
-        last_line = items[-1]["line_no"]
+        first_line = min(item["line_no"] for item in items)
+        last_line = max(item["line_no"] for item in items)
         fact: dict[str, Any] = {
             "kind": "prefix_list",
             "device": slicer.device,
@@ -533,7 +512,9 @@ def _prefix_list_slices(
             "afi_safi": "ipv4",
             "entries": entries,
             "normalization_complete": slicer.complete,
-            "unsupported_features": [],
+            "unsupported_features": (
+                ["unsupported prefix-list entry"] if name in unsupported else []
+            ),
             "platform_version": slicer.platform_version,
         }
         out.append(

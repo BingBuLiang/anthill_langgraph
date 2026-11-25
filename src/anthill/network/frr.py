@@ -402,6 +402,11 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
     raise ValueError(f"no parser for {command.operation}")
 
 
+def config_body_digest(raw_lines: tuple[str, ...]) -> str:
+    """Hash the normalized config body shared by the parser and capability."""
+    return "sha256:" + hashlib.sha256("\n".join(raw_lines).encode("utf-8")).hexdigest()
+
+
 def parse_device_config(command: FrrCommand, raw: bytes) -> dict[str, Any]:
     r"""把 FRR 文本配置回显解释为 ConfigSnapshotResponse 载荷。
 
@@ -451,15 +456,14 @@ def parse_device_config(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         else CoverageCompleteness.PARTIAL
     )
 
-    normalized_text = "\n".join(raw_lines)
-    digest = "sha256:" + hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+    digest = config_body_digest(raw_lines)
 
-    platform_version = None
-    for line in raw_lines:
-        s = line.strip()
-        if s.startswith("frr version "):
-            platform_version = s.removeprefix("frr version ").strip()
-            break
+    versions = {
+        line.removeprefix("frr version ").strip()
+        for raw_line in raw_lines
+        if (line := raw_line.strip()).startswith("frr version ")
+    }
+    platform_version = next(iter(versions)) if len(versions) == 1 else None
 
     view = "bgpd" if command.daemon == "bgpd" else "integrated-vtysh"
     section_val = (
@@ -557,8 +561,7 @@ def salvage_truncated_config(command: FrrCommand, raw: bytes) -> dict[str, Any] 
         return None
 
     raw_lines = tuple(salvaged)
-    normalized_text = "\n".join(raw_lines)
-    digest = "sha256:" + hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+    digest = config_body_digest(raw_lines)
     view = "bgpd" if command.daemon == "bgpd" else "integrated-vtysh"
     section_val = (
         command.section.value

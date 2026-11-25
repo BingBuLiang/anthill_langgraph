@@ -120,7 +120,7 @@ from collections.abc import Set
 
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
+from anthill.evidence.applicability import assess_applicability_detail
 from anthill.evidence.coverage import can_prove_absence
 from anthill.verification.args import ExistsArgs
 from anthill.verification.objects import BgpRouteIdentity
@@ -209,48 +209,44 @@ def route_support(
         （见 T03），不再经过 `parsers or None` 的真假值转换。
         因此“没有已注册解析器”不会被降级成“任何解析器都行”。
     """
-    # 目标精确路由域：编码 device/vrf/afi_safi/table/prefix，域相等即身份相等。
+    return route_support_detail(
+        record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions
+    )[0]
+
+
+def route_support_detail(
+    record: EvidenceRecord,
+    subject: BgpRouteIdentity,
+    args: ExistsArgs,
+    evaluation: EvaluationContext,
+    *,
+    case_id: str,
+    parser_versions: Set[str] | None,
+) -> tuple[bool | None, str | None]:
     domain = subject.domain
-
+    _, reason = assess_applicability_detail(
+        record, evaluation, case_id=case_id, subject_key=domain
+    )
+    if reason is not None:
+        return None, reason
+    if parser_versions is not None and record.parser_version not in parser_versions:
+        return None, "APPLICABILITY.PARSER_UNSUPPORTED"
+    if record.origin is not EvidenceOrigin.OBSERVED_STATE:
+        return None, "CHECKER.ORIGIN_NOT_SUPPORTED"
+    if record.coverage.domain != domain:
+        return None, "CHECKER.SCOPE_MISMATCH"
+    if record.fact.get("prefix") != str(subject.prefix):
+        return None, "CHECKER.OBJECT_IDENTITY_MISMATCH"
     if (
-        # (1) 命题对齐：只有具备证明契约的 selection 才能参与判定。
-        #     例如 selection="any" 目前没有负向契约，整体返回 None（→ UNKNOWN）。
         args.selection not in ROUTE_SELECTION_CONTRACTS
-        # (2) 来源对齐：只有运行状态观测可以裁决 Loc-RIB 事实。
-        #     EXPLICIT_CONFIG（配置中有该前缀）与 DEFAULT/INTENT 推导都不能
-        #     证明“表里存在该路由”，也不能证明“表里没有”。
-        or record.origin is not EvidenceOrigin.OBSERVED_STATE
-        # (3) 域对齐：避免跨 VRF、跨地址族、跨 RIB 阶段（如 adj_rib_in）复用。
-        #     此处与 can_prove_absence 内部的域检查重复，属于纵深防御：
-        #     正向见证分支不经过 can_prove_absence，仍需此行拦截跨域证据。
-        or record.coverage.domain != domain
-        # (4) 前缀对齐：域相同并不免除对事实载荷的核对，防止域与 fact 错配的记录。
-        or record.fact.get("prefix") != str(subject.prefix)
-        # (5) 选取语义对齐：早期 L2 记录产生于 selected-only 响应契约，
-        #     缺失该键时按 "selected" 解释；若显式给出 other selection 则拒绝。
-        #     这是一个**向后兼容假设**，不应推广为“缺失即默认正确”。
-        # Older L2 records were emitted under the selected-only response contract.
         or record.fact.get("selection", "selected") != args.selection
-        # (6) parser 白名单：解析器语义不兼容的记录不得复用。
-        #     None 表示本次不施加该约束（空集则会排除全部）。
-        or (parser_versions is not None and record.parser_version not in parser_versions)
-        # (7) 时空与语义版本适用性：Case、主体键、目标时间、配置/状态 Epoch、
-        #     语义模型版本必须兼容。UNKNOWN（任一版本未声明）同样不予采纳，
-        #     因为“未声明”不等于“与任意版本兼容”。
-        or assess_applicability(record, evaluation, case_id=case_id, subject_key=domain)
-        is not EvidenceApplicability.APPLICABLE
     ):
-        return None
-
-    # 以下分支只在记录完全适用时执行：命题对齐与版本适用性均已通过。
+        return None, "CHECKER.UNSUPPORTED_SEMANTIC_FEATURE"
     present = record.fact.get("present")
     if present is True:
-        # 正向见证：单条明确匹配即足以支持存在性，允许 PARTIAL 覆盖。
-        return True
-    if present is False and can_prove_absence(record.coverage, domain):
-        # 负向证明：必须同时满足“确认无匹配”与“完全覆盖 + 闭域语义”。
-        # 仅 present=False 而未满足闭域契约时，只能说明“没查到”，不得推出不存在。
-        return False
-    # 其余情况：记录适用，但对任一方向都不足（如 PARTIAL 覆盖下的空结果）。
-    # 调用方应把它计入缺口，而不是计入排除，也不得据此形成 FALSE。
-    return None
+        return True, None
+    if present is False:
+        if can_prove_absence(record.coverage, domain):
+            return False, None
+        return None, "CHECKER.COVERAGE_INSUFFICIENT"
+    return None, "CHECKER.UNSUPPORTED_FACT_SHAPE"

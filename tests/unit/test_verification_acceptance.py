@@ -38,7 +38,13 @@ from anthill.contracts.enums import (
     TruthValue,
 )
 from anthill.contracts.errors import ContractViolation, InvalidClaim
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence import (
+    ConfigPath,
+    Coverage,
+    EvaluationContext,
+    EvidenceRecord,
+    VersionAnchor,
+)
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
@@ -46,7 +52,7 @@ from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.network.frr import CONFIG_PARSER_VERSION, CONFIG_SEMANTIC_MODEL_VERSION
 from anthill.verification.args import ExistsArgs, PolicyEvaluatesToArgs
-from anthill.verification.checkers.core import EvidenceBundle, ExistsCheckResult, check_exists
+from anthill.verification.checkers.core import CheckerOutcome, EvidenceBundle, check_exists
 from anthill.verification.checkers.policy import (
     POLICY_MODEL_VERSION,
     PolicyCheckResult,
@@ -61,6 +67,7 @@ from anthill.verification.objects import (
 from anthill.verification.predicates import build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
 from anthill.verification.semantics import SemanticsProfile
+from anthill.verification.truth import assertion_truth
 
 TIME = datetime(2026, 2, 1, tzinfo=UTC)
 CASE_ID = "case"
@@ -169,9 +176,8 @@ def route_record(
 def run_exists(
     records: tuple[EvidenceRecord, ...],
     *,
-    polarity: AssertionPolarity = AssertionPolarity.POSITIVE,
     evaluation: EvaluationContext = EVALUATION,
-) -> ExistsCheckResult:
+) -> CheckerOutcome:
     return check_exists(
         SUBJECT,
         # selection 只允许 selected/any；默认值即 selected。
@@ -179,7 +185,6 @@ def run_exists(
         EvidenceBundle(CASE_ID, records),
         evaluation,
         parser_versions={PARSER_VERSION},
-        polarity=polarity,
     )
 
 
@@ -199,7 +204,6 @@ async def test_01_partial_coverage_witness_is_true() -> None:
     result = run_exists(records)
 
     assert result.predicate_truth is TruthValue.TRUE
-    assert result.assertion_truth is TruthValue.TRUE
     assert result.positive_evidence_refs == (records[0].evidence_id,)
     # 单条见证已足够，不需要额外的负向依据。
     assert result.negative_evidence_refs == ()
@@ -225,7 +229,6 @@ async def test_02_partial_coverage_without_witness_is_unknown() -> None:
     result = run_exists(records)
 
     assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.assertion_truth is TruthValue.UNKNOWN
     assert result.positive_evidence_refs == ()
     assert result.negative_evidence_refs == ()
     assert result.excluded_evidence_refs == ()
@@ -249,7 +252,6 @@ async def test_03_complete_closed_world_absence_is_false() -> None:
     result = run_exists(records)
 
     assert result.predicate_truth is TruthValue.FALSE
-    assert result.assertion_truth is TruthValue.FALSE
     assert result.positive_evidence_refs == ()
     assert result.negative_evidence_refs == (records[0].evidence_id,)
     assert result.excluded_evidence_refs == ()
@@ -260,21 +262,18 @@ async def test_03_complete_closed_world_absence_is_false() -> None:
 # --------------------------------------------------------------------------- #
 
 
-async def test_04_not_exists_flips_only_the_assertion() -> None:
-    """基础谓词为假，正是否定式断言成立的依据；两个字段不能合并。
-
-    `polarity` 若被忘记传成 NEGATIVE，这里的 assertion 会静默变成 FALSE——
-    这正是设计文档 4.5 第三步警告的翻转错误。
-    """
-    records = await read_route_evidence([], "COMPLETE")
-
-    positive = run_exists(records, polarity=AssertionPolarity.POSITIVE)
-    negated = run_exists(records, polarity=AssertionPolarity.NEGATIVE)
-
-    # 两份结果描述的是同一个物理事实，基础谓词必须完全一致。
-    assert positive.predicate_truth is negated.predicate_truth is TruthValue.FALSE
-    assert positive.assertion_truth is TruthValue.FALSE
-    assert negated.assertion_truth is TruthValue.TRUE
+@pytest.mark.parametrize(
+    ("predicate", "expected"),
+    [
+        (TruthValue.TRUE, TruthValue.FALSE),
+        (TruthValue.FALSE, TruthValue.TRUE),
+        (TruthValue.UNKNOWN, TruthValue.UNKNOWN),
+        (TruthValue.INCONSISTENT, TruthValue.INCONSISTENT),
+    ],
+)
+def test_04_not_exists_flips_only_the_assertion(predicate, expected) -> None:
+    assert assertion_truth(predicate, AssertionPolarity.NEGATIVE) is expected
+    assert assertion_truth(predicate, AssertionPolarity.POSITIVE) is predicate
 
 
 # --------------------------------------------------------------------------- #
@@ -465,6 +464,7 @@ def make_policy_records(
             "device": "CE",
             "route_map": POLICY_NAME,
             "sequence": 5,
+            "policy_sequences": [5],
             "action": action,
             "match": {"kind": "PREFIX_LIST_REF", "name": "P"},
             "vrf": "default",
@@ -484,6 +484,11 @@ def make_policy_records(
         parser_version=CONFIG_PARSER_VERSION,
         semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
         source_config_digest=digest,
+        capability="READ_DEVICE_CONFIG",
+        source_span=ConfigPath(
+            blocks=(), section="bgp", view="bgpd", line_start=1, line_end=1,
+            raw_line_start=1, raw_line_end=1,
+        ),
     )
     pl = EvidenceRecord(
         evidence_id="policy-prefix:P",
@@ -510,6 +515,11 @@ def make_policy_records(
         parser_version=CONFIG_PARSER_VERSION,
         semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
         source_config_digest=digest,
+        capability="READ_DEVICE_CONFIG",
+        source_span=ConfigPath(
+            blocks=(), section="bgp", view="bgpd", line_start=1, line_end=1,
+            raw_line_start=1, raw_line_end=1,
+        ),
     )
     return (seq, pl)
 
@@ -527,7 +537,9 @@ def check_policy(
             }
         ),
         EvidenceBundle(CASE_ID, records),
-        POLICY_EVALUATION,
+        POLICY_EVALUATION.model_copy(update={
+            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
+        }),
         profile=PROFILE,
     )
 
@@ -541,7 +553,6 @@ def test_08_unsupported_route_map_semantics_is_unknown_not_deny() -> None:
     result = check_policy(make_policy_records(unsupported=["route_map.set.community"]))
 
     assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.assertion_truth is TruthValue.UNKNOWN
     assert result.reason_code == "UNSUPPORTED_SEMANTICS"
     assert result.unresolved_reason is not None
     assert "Unsupported policy clauses" in result.unresolved_reason
@@ -644,5 +655,6 @@ def test_10_two_spans_from_one_observation_are_one_sampling() -> None:
     # Checker 的正向引用数不是"独立印证次数"，两者不能互相替代。
     result = run_exists(stored)
     assert result.predicate_truth is TruthValue.TRUE
-    assert len(result.positive_evidence_refs) == 2
+    assert result.positive_evidence_refs == ("ev:span-a",)
+    assert result.evidence_reasons == {"ev:span-b": "CHECKER.ALTERNATIVE_PROOF_NOT_SELECTED"}
     assert len(source_observation_ids(stored)) == 1

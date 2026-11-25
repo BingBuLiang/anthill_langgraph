@@ -174,7 +174,7 @@ def test_missing_attribute_is_unknown_not_false() -> None:
     assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.positive_evidence_refs == result.negative_evidence_refs == ()
     assert result.excluded_evidence_refs == (record.evidence_id,)
-    assert result.unresolved_reason and "does not observe session_state" in result.unresolved_reason
+    assert result.reason_code == "PROOF_INSUFFICIENT"
 
 
 def test_empty_bundle_is_unknown_with_its_own_reason() -> None:
@@ -194,7 +194,7 @@ def test_fact_about_another_peer_is_not_a_witness() -> None:
 
     # 域相同、事实却写着别的地址：宁可当成缺口，也不用它裁决。
     assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.unresolved_reason and "does not observe session_state" in result.unresolved_reason
+    assert result.reason_code == "PROOF_INSUFFICIENT"
 
 
 # ------------------------------------------------------------ applicability gates
@@ -421,3 +421,92 @@ def test_unregistered_peer_attribute_is_rejected_at_claim_validation() -> None:
         EvidenceRequirementResolver(capabilities()).resolve(
             claim(attribute="remote_as", expected="65001"), EVALUATION, case_id=CASE_ID
         )
+
+
+def test_distinct_unequal_values_both_refute_the_same_atomic_claim() -> None:
+    idle = peer_evidence("Idle", evidence_id="idle")
+    active = peer_evidence("Active", evidence_id="active")
+    result = check((idle, active, active))
+
+    assert result.predicate_truth is TruthValue.FALSE
+    assert result.positive_evidence_refs == ()
+    assert result.negative_evidence_refs == ("active",)
+    assert result.evidence_reasons == {"idle": "CHECKER.ALTERNATIVE_PROOF_NOT_SELECTED"}
+    assert result == check((active, idle))
+
+
+def test_conflict_uses_only_a_comparable_opposing_pair() -> None:
+    yes = peer_evidence("Established", evidence_id="yes")
+    no = peer_evidence("Active", evidence_id="no")
+    later = peer_evidence("Idle", evidence_id="earlier-id", observed_at=TIME + timedelta(seconds=1))
+    result = check((later, yes, no))
+
+    assert result.predicate_truth is TruthValue.INCONSISTENT
+    assert result.positive_evidence_refs == ("yes",)
+    assert result.negative_evidence_refs == ("no",)
+    assert result.evidence_reasons == {"earlier-id": "CHECKER.ALTERNATIVE_PROOF_NOT_SELECTED"}
+
+
+def test_evidence_reasons_distinguish_epoch_unknown_and_conflict() -> None:
+    base = peer_evidence("Established")
+    candidates = tuple(
+        base.model_copy(update={
+            "evidence_id": evidence_id,
+            "version": base.version.model_copy(update={"config_epoch": epoch}),
+        })
+        for evidence_id, epoch in (("unknown", None), ("conflict", "different"))
+    )
+
+    result = check(candidates)
+    assert result.predicate_truth is TruthValue.UNKNOWN
+    assert result.evidence_reasons == {
+        "unknown": "APPLICABILITY.VERSION_UNKNOWN",
+        "conflict": "APPLICABILITY.VERSION_CONFLICT",
+    }
+
+
+@pytest.mark.parametrize(
+    ("truth", "positive", "negative", "excluded", "case"),
+    [
+        (TruthValue.TRUE, (), (), (), "structure"),
+        (TruthValue.FALSE, ("yes",), (), (), "structure"),
+        (TruthValue.INCONSISTENT, ("yes",), (), (), "structure"),
+        (TruthValue.INCONSISTENT, ("yes",), ("no",), (), "temporal"),
+        (TruthValue.TRUE, ("missing",), (), (), "membership"),
+        (TruthValue.TRUE, ("other-case",), (), (), "membership"),
+        (TruthValue.TRUE, ("yes",), (), ("yes",), "overlap"),
+        (TruthValue.TRUE, ("no",), (), (), "direction"),
+        (TruthValue.UNKNOWN, ("yes",), (), (), "structure"),
+    ],
+)
+def test_runtime_rejects_ungrounded_checker_outcomes(
+    truth, positive, negative, excluded, case,
+) -> None:
+    from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.verification.checkers.core import CheckerOutcome
+    from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+    from anthill.verification.requirements import EvidenceRequirementPlan
+
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(peer_evidence("Established", evidence_id="yes"))
+    ledger.append_once(peer_evidence(
+        "Active", evidence_id="no", observed_at=TIME + timedelta(seconds=int(case == "temporal")),
+    ))
+    ledger.append_once(peer_evidence("Established", evidence_id="other-case").model_copy(
+        update={"case_id": "other-case"}
+    ))
+
+    def checker(*_):
+        return CheckerOutcome(truth, positive, negative, excluded)
+
+    store = MemoryFindingStore()
+    runtime = VerificationRuntime(
+        resolver=EvidenceRequirementResolver(capabilities()), ledger=ledger, store=store,
+        parser_versions=frozenset({PARSER}), checkers={"core.equals.v1": checker},
+    )
+    with pytest.raises(ContractViolation, match="ungrounded|proof conditions|incomparable"):
+        runtime.verify(
+            claim(), EVALUATION, case_id=CASE_ID, claim_id="claim",
+            requirements=EvidenceRequirementPlan(),
+        )
+    assert not store.all()

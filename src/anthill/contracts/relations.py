@@ -308,7 +308,10 @@ RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
         directed=True,
         source_types=frozenset({ObjectType.ROUTING_POLICY}),
         target_types=frozenset({ObjectType.BGP_PEER}),
-        caveat="a policy binding does not prove which prefixes it accepts or rejects",
+        caveat=(
+            "an explicit binding records a configured reference only; policy definition, "
+            "validity, evaluation, runtime processing and causal impact require separate evidence"
+        ),
     ),
     NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE: RelationSpec(
         kind=NetworkRelationKind.LOGICAL,

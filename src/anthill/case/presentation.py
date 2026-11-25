@@ -190,6 +190,9 @@ def render_verification_report(
     if report.read_statuses:
         lines.append("read statuses: " + ", ".join(report.read_statuses))
 
+    if report.evidence_reason_codes:
+        lines.append("evidence selection: " + ", ".join(report.evidence_reason_codes))
+
     lines.append("findings:")
     if not report.finding_refs:
         lines.append("- (none)")

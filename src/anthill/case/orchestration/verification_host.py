@@ -1,7 +1,6 @@
 """In-process Host orchestration for a single Case's verification assignments."""
 
-import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import uuid4
@@ -15,13 +14,15 @@ from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     _option_target,
     admit_verification_plan,
+    read_option_key,
+    stable_claim_id,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource, TruthValue
 from anthill.contracts.errors import BudgetExceeded, PermissionDenied
-from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     VerificationAssignment,
@@ -29,10 +30,15 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.network import ReadRequest
+from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.verification.checkers.runtime import VerificationRuntime
+from anthill.evidence.ledger import supersede_stale_evidence
+from anthill.evidence.observations import ObservationRecord
+from anthill.network.derivation import relations_from_observation_evidence
+from anthill.verification.checkers.runtime import VerificationRuntime, resolve_policy_profile
+from anthill.verification.objects import RoutingPolicyIdentity
 from anthill.verification.requirements import EvidenceQueryOption
-from anthill.verification.semantics import SemanticsProfile
+from anthill.verification.truth import assertion_truth
 
 
 class _VerificationRunner(Protocol):
@@ -75,12 +81,11 @@ def goal_is_answered(
     required = frozenset(required_claim_ids)
     if not required:
         return False
-    by_claim = {item.claim_id: item for item in findings}
-    return all(
-        (finding := by_claim.get(claim_id)) is not None
-        and finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
-        for claim_id in required
-    )
+    by_claim: dict[str, set[TruthValue]] = {}
+    for item in findings:
+        by_claim.setdefault(item.claim_id, set()).add(item.assertion_truth)
+    return all(by_claim.get(claim_id) in ({TruthValue.TRUE}, {TruthValue.FALSE})
+               for claim_id in required)
 
 
 class VerificationHost:
@@ -96,7 +101,6 @@ class VerificationHost:
         runtime: VerificationRuntime,
         evaluation_for: Callable[[AtomicClaim], EvaluationContext],
         discovery_reads: Mapping[str, EvidenceQueryOption] | None = None,
-        profiles: Mapping[str, SemanticsProfile] | None = None,
         parser_version: str | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -115,7 +119,6 @@ class VerificationHost:
         self._discovery_reads = {
             key: option.model_copy(deep=True) for key, option in (discovery_reads or {}).items()
         }
-        self.profiles = dict(profiles or {})
         if parser_version is not None and parser_version not in runtime.parser_versions:
             raise ValueError("Host parser version must be approved by the runtime")
         self.parser_version = parser_version
@@ -123,6 +126,7 @@ class VerificationHost:
         self._usage: dict[str, dict[BudgetResource, int]] = {}
         self.reports: dict[str, VerificationReport] = {}
         self._finding_claims: dict[str, AtomicClaim] = {}
+        self._relations: dict[str, NetworkRelation] = {}
 
     async def delegate(self, assignment_ref: str, agent: _VerificationRunner) -> VerificationReport:
         assignment = self._assignments.get(assignment_ref)
@@ -189,11 +193,12 @@ class VerificationHost:
             resolver=self.runtime.resolver,
             evaluation_for=self.evaluation_for,
             parser_version=self.parser_version,
-            profiles=self.profiles,
-            available_evidence=(
-                record
-                for record in self.runtime.ledger.active_for_case(self.case.case_id)
-                if record.parser_version in self.runtime.parser_versions
+            profiles=self.runtime.profiles,
+            approved_parsers=self.runtime.parser_versions,
+            evidence_for=lambda subject, args, evaluation: (
+                record for record in self.runtime.prepare_evidence(
+                    subject, args, evaluation, case_id=self.case.case_id,
+                )[0] if record.parser_version in self.runtime.parser_versions
             ),
             lease_usage=self._usage[assignment.budget.lease_ref],
         )
@@ -239,18 +244,40 @@ class VerificationHost:
         if not self._target_allowed(assignment, target):
             raise PermissionDenied("OUT_OF_GRANTED_SCOPE")
         self._charge(assignment, BudgetResource.VERIFY_STEP)
-        _, spec, _ = self.runtime.resolver.validate_claim(claim)
         finding = self.runtime.verify(
             claim,
             admitted.evaluation,
             case_id=self.case.case_id,
             claim_id=admitted.claim_id,
             requirements=admitted.evidence_plan,
-            profile=self.profiles.get(spec.checker_id),
             parser_version=self.parser_version,
         )
         self._finding_claims[finding.finding_id] = claim.model_copy(deep=True)
         return finding
+
+    def record_observation(
+        self, observation: ObservationRecord, records: Sequence[EvidenceRecord]
+    ) -> bool:
+        ledger = self.runtime.ledger
+        new_records = [record for record in records if ledger.get(record.evidence_id) is None]
+        for record in records:
+            ledger.append_once(record)
+        invalidations = supersede_stale_evidence(
+            ledger, case_id=self.case.case_id, new_records=new_records,
+            source=f"observation:{observation.observation_id}",
+            recorded_at=observation.collected_at,
+            observation=observation,
+        )
+        derivation = relations_from_observation_evidence(observation, records)
+        self._relations.update(
+            (relation.relation_id, relation) for relation in derivation.relations
+        )
+        return bool(new_records or invalidations)
+
+    @property
+    def relations(self) -> tuple[NetworkRelation, ...]:
+        """Relation records staged for the Case's normal NetworkContext commit."""
+        return tuple(self._relations.values())
 
     def claim_for_finding(self, finding_id: str) -> AtomicClaim | None:
         """读取已完成验证对应的规范化命题，供上下文投影使用。"""
@@ -290,10 +317,14 @@ class VerificationHost:
         attempted: set[str],
     ) -> tuple[ReadRequest | None, str | None]:
         self._check(assignment)
+        active = {
+            record.evidence_id for record in self.runtime.ledger.active_for_case(self.case.case_id)
+            if record.parser_version in self.runtime.parser_versions
+        }
         options = [
             (option, _investigation_target(item.proposal.claim), True)
             for item in admitted
-            for option in item.evidence_plan.query_options
+            for option in item.evidence_plan.ready_for_acquisition(active).query_options
         ]
         discovery = self._discovery_reads.get(discovery_intent) if discovery_intent else None
         if discovery is not None:
@@ -314,11 +345,7 @@ class VerificationHost:
                 and capability.parser_version not in self.runtime.parser_versions
             ):
                 continue
-            key = json.dumps(
-                [option.operation, option.device, option.scope.model_dump(), option.args],
-                sort_keys=True,
-                separators=(",", ":"),
-            )
+            key = read_option_key(option)
             if key in attempted:
                 repeated = True
                 continue
@@ -362,7 +389,13 @@ class VerificationHost:
         再也不会被检查——报告看起来是 `ANSWERED`，实际只回答了一部分。
         """
         self._check(assignment)
-        return goal_is_answered(self.required_claim_ids(assignment), findings)
+        candidates = tuple(
+            (claim, finding) for finding in findings
+            if (claim := self._finding_claims.get(finding.finding_id)) is not None
+        )
+        return goal_is_answered(
+            self.required_claim_ids(assignment), self.current_findings(assignment, candidates),
+        )
 
     def current_findings(
         self,
@@ -370,15 +403,60 @@ class VerificationHost:
         candidates: tuple[tuple[AtomicClaim, VerificationFinding], ...],
     ) -> tuple[VerificationFinding, ...]:
         """Exclude superseded evidence, scope and evaluation context from goal decisions."""
-        active_refs = {
-            record.evidence_id for record in self.runtime.ledger.active_for_case(self.case.case_id)
-        }
         return tuple(
-            finding
-            for claim, finding in candidates
+            finding for claim, finding in candidates
             if self._target_allowed(assignment, _investigation_target(claim))
-            and finding.evaluation == self.evaluation_for(claim)
-            and active_refs.issuperset(finding.evidence_refs)
+            and self._is_current_evaluation(claim, finding)
+        )
+
+    def _is_current_evaluation(self, claim: AtomicClaim, finding: VerificationFinding) -> bool:
+        evaluation = finding.evaluation
+        subject, spec, args = self.runtime.resolver.validate_claim(claim)
+        if (
+            not self.runtime.is_committed(finding)
+            or stable_claim_id(self.case.case_id, claim) != finding.claim_id
+            or finding.checker_id != spec.checker_id
+            or finding.checker_implementation_version != spec.checker_version
+            or spec.checker_id not in self.runtime.checker_ids
+            or assertion_truth(finding.predicate_truth, claim.polarity)
+            is not finding.assertion_truth
+        ):
+            return False
+        records, invalid = self.runtime.prepare_evidence(
+            subject, args, evaluation, case_id=self.case.case_id,
+        )
+        eligible = {record.evidence_id for record in records}
+        if not set(finding.evidence_refs) <= eligible:
+            return False
+        if finding.assertion_truth is not TruthValue.UNKNOWN and (
+            eligible | invalid.keys() != set(finding.evidence_refs + finding.excluded_evidence_refs)
+            or invalid != {
+                ref: code for ref, code in finding.evidence_reasons.items()
+                if code.startswith("LEDGER.")
+            }
+        ):
+            return False
+        base = self.evaluation_for(claim)
+        if spec.semantic_model is None:
+            return evaluation == base
+        if not isinstance(subject, RoutingPolicyIdentity):
+            return False
+        if base != evaluation.model_copy(update={
+            "semantics_profile_id": None, "semantics_profile_digest": None
+        }):
+            return False
+        if evaluation.semantics_profile_id is None or evaluation.semantics_profile_digest is None:
+            return finding.assertion_truth is TruthValue.UNKNOWN and evaluation == base
+        resolution = resolve_policy_profile(
+            self.runtime.profiles, spec, subject, evaluation,
+            records,
+            case_id=self.case.case_id,
+            parsers=self.runtime.parser_versions if self.parser_version is None
+            else self.runtime.parser_versions & {self.parser_version},
+        )
+        return resolution.profile is not None or (
+            finding.assertion_truth is TruthValue.UNKNOWN
+            and finding.reason_code == resolution.reason_code
         )
 
     def receive_report(self, report: VerificationReport) -> None:

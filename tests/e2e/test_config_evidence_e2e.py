@@ -47,7 +47,7 @@ from anthill.verification.checkers.policy import (
 )
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.requirements import EvidenceRequirementResolver
-from anthill.verification.semantics import SemanticsProfile
+from anthill.verification.semantics import SemanticsProfile, SemanticsProfileRegistry
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from fixtures.config_evidence import produce_sample_records  # noqa: E402
@@ -173,9 +173,10 @@ async def test_e3_requirement_plan_sees_complete_closure() -> None:
     plan = resolver.resolve(
         make_claim(),
         EvaluationContext(
-            config_epoch="C1",
-            state_epoch="S1",
+            config_epoch=records[0].version.config_epoch,
             checker_model_version=POLICY_MODEL_VERSION,
+            semantics_profile_id=PROFILE.profile_id,
+            semantics_profile_digest=PROFILE.digest,
         ),
         case_id=CASE_ID,
         evidence=ledger.active_for_case(CASE_ID),
@@ -204,9 +205,10 @@ async def test_e4_verify_commits_policy_finding() -> None:
         ledger=ledger,
         store=store,
         parser_versions=frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION}),
+        profiles=SemanticsProfileRegistry((PROFILE,)),
     )
     evaluation = EvaluationContext(
-        config_epoch="C1", state_epoch="S1", checker_model_version=POLICY_MODEL_VERSION
+        config_epoch=records[0].version.config_epoch, checker_model_version=POLICY_MODEL_VERSION
     )
     claim = make_claim()
     plan = runtime.resolver.resolve(
@@ -215,11 +217,12 @@ async def test_e4_verify_commits_policy_finding() -> None:
 
     finding = runtime.verify(
         claim,
-        evaluation,
+        evaluation.model_copy(update={
+            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
+        }),
         case_id=CASE_ID,
         claim_id="claim:from-isp",
         requirements=plan,
-        profile=PROFILE,
     )
 
     # 真实设备上 FROM-ISP import 对 10.10.10.0/24 求值为 DENY（seq 5 match P）。
@@ -252,9 +255,10 @@ async def test_e5_real_and_simulated_chains_agree() -> None:
             ),
             EvidenceBundle(CASE_ID, records),
             EvaluationContext(
-                config_epoch="C1",
-                state_epoch="S1",
+                config_epoch=records[0].version.config_epoch,
                 checker_model_version=POLICY_MODEL_VERSION,
+                semantics_profile_id=PROFILE.profile_id,
+                semantics_profile_digest=PROFILE.digest,
             ),
             profile=PROFILE,
         )
@@ -288,7 +292,10 @@ async def test_e6_real_chain_missing_prefix_list_is_unknown() -> None:
         ),
         EvidenceBundle(CASE_ID, trimmed),
         EvaluationContext(
-            config_epoch="C1", state_epoch="S1", checker_model_version=POLICY_MODEL_VERSION
+            config_epoch=records[0].version.config_epoch,
+            checker_model_version=POLICY_MODEL_VERSION,
+            semantics_profile_id=PROFILE.profile_id,
+            semantics_profile_digest=PROFILE.digest,
         ),
         profile=PROFILE,
     )
@@ -296,3 +303,129 @@ async def test_e6_real_chain_missing_prefix_list_is_unknown() -> None:
     assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.reason_code == "MISSING_PREFIX_LIST"
     assert "prefix-list:Q" in (result.missing_facts or ())
+
+
+async def test_e7_case_application_pins_profile_and_commits_binding(tmp_path) -> None:
+    from anthill.case.application import VerificationCaseApplication
+    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.goals import ClaimProposal, VerificationPlanProposal
+    from anthill.contracts.relations import NetworkRelationType
+
+    store = SQLiteDomainStore(tmp_path / "live-policy.sqlite3")
+    plan = VerificationPlanProposal(
+        goal_id="pending",
+        claims=[ClaimProposal(
+            role="DECISIVE",
+            relevance="Evaluate the policy for the target prefix.",
+            claim=make_claim(),
+        )],
+    )
+    result = await VerificationCaseApplication(
+        environment=LabEnvironment.from_env(), plans=[plan], domain_store=store,
+    ).start(StartDiagnosisCommand(
+        case_id=CASE_ID,
+        scenario_id="e2e-live-policy",
+        question="Destination 10.10.10.0 is unreachable from CE.",
+        requested_read_devices={"CE"},
+        protocol_domains={"bgp"},
+    ))
+
+    assert "status: ANSWERED" in (result.rendered_answer or "")
+    with store.transaction(write=False) as tx:
+        (finding,) = [
+            item for item in tx.findings(CASE_ID) if item.assertion_truth is TruthValue.TRUE
+        ]
+        records = {record.evidence_id: record for record in tx.evidence(CASE_ID)}
+        relations = tx.network_view(CASE_ID).relations
+    assert finding.evaluation.semantics_profile_id == PROFILE.profile_id
+    assert finding.evaluation.semantics_profile_digest == PROFILE.digest
+    assert len({records[ref].observation_id for ref in finding.evidence_refs}) == 1
+    assert any(relation.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER
+               and relation.source_object.identity["policy_name"] == "FROM-ISP"
+               and set(relation.source_refs) <= records.keys() for relation in relations)
+
+
+async def native_frr_read(session, device: str, command: str) -> str:
+    """Independent read-only reference for the deployed FRR test fixture."""
+    inspected = await session.transport.inspect(session.topology.name_for(device))
+    assert inspected.status == "SUCCESS"
+    node = session.topology.parse_inspect(device, inspected.stdout)
+    output = await session.transport.exec_read_only(
+        node.container_id, ("vtysh", "-d", "bgpd", "-c", command),
+    )
+    assert output.status == "SUCCESS", output.stderr
+    return output.stdout.decode()
+
+
+def model_decision(records, prefix: str):
+    return check_policy_evaluates_to(
+        SCOPE,
+        PolicyEvaluatesToArgs(
+            policy_name="FROM-ISP", input_prefix=prefix, expected_action="PERMIT",
+        ),
+        EvidenceBundle(CASE_ID, records),
+        EvaluationContext(
+            config_epoch=records[0].version.config_epoch,
+            checker_model_version=POLICY_MODEL_VERSION,
+            semantics_profile_id=PROFILE.profile_id,
+            semantics_profile_digest=PROFILE.digest,
+        ),
+        profile=PROFILE,
+    )
+
+
+async def test_e8_policy_decisions_against_native_frr_rules_and_prefix_list_lookup() -> None:
+    """Compare selected sequences with FRR's live BGP rule order and native list lookups."""
+    import re
+
+    session = await LabEnvironment.from_env().connect()
+    config = await read_real_config()
+    payload = json.loads(await native_frr_read(session, "CE", "show route-map FROM-ISP json"))
+    rules = payload["BGP"]["FROM-ISP"]["rules"]
+    assert [rule["sequenceNumber"] for rule in rules] == [5, 10, 20]
+    for prefix in ("10.10.10.0/24", "10.20.20.0/24", "10.10.10.0/25", "203.0.113.0/24"):
+        matching = set()
+        for name in ("P", "Q"):
+            text = await native_frr_read(
+                session, "CE", f"show ip prefix-list {name} {prefix} first-match",
+            )
+            matches = re.findall(r"\bseq \d+ (permit|deny)\b", text)
+            if matches and matches[0] == "permit":
+                matching.add(f"ip address prefix-list {name}")
+        first = next(
+            (rule for rule in rules if set(rule["matchClauses"]) <= matching), None
+        )
+        model = model_decision(config, prefix)
+        assert model.actual_action == (first["type"].upper() if first else "DENY")
+        assert model.matched_sequence == (first["sequenceNumber"] if first else None)
+    after = await read_real_config()
+    assert {record.source_config_digest for record in config} == {
+        record.source_config_digest for record in after
+    }
+
+
+async def test_e9_policy_actions_against_advertised_and_accepted_routes() -> None:
+    """Observe runtime processing only when the fixture offers both inputs on the same edge."""
+    session = await LabEnvironment.from_env().connect()
+    config = await read_real_config()
+    prefixes = ("10.10.10.0/24", "10.20.20.0/24")
+    summary = json.loads(await native_frr_read(session, "CE", "show bgp ipv4 unicast summary json"))
+    if summary["peers"]["192.0.2.6"]["state"] != "Established":
+        pytest.skip("CE–ISP BGP session is not Established; no input route processing to compare")
+    advertised = json.loads(await native_frr_read(
+        session, "ISP", "show bgp ipv4 unicast neighbors 192.0.2.5 advertised-routes json",
+    ))["advertisedRoutes"]
+    if not set(prefixes) <= advertised.keys():
+        pytest.skip("ISP does not currently advertise both differential input prefixes")
+    accepted = json.loads(await native_frr_read(
+        session, "CE", "show bgp ipv4 unicast neighbors 192.0.2.6 routes json",
+    ))["routes"]
+    recheck = json.loads(await native_frr_read(
+        session, "ISP", "show bgp ipv4 unicast neighbors 192.0.2.5 advertised-routes json",
+    ))["advertisedRoutes"]
+    assert all(advertised[prefix] == recheck.get(prefix) for prefix in prefixes)
+    for prefix in prefixes:
+        assert model_decision(config, prefix).actual_action == (
+            "PERMIT" if prefix in accepted else "DENY"
+        )

@@ -107,7 +107,7 @@ from pydantic import Field, ValidationError
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import ReportedContextItem, ReportedContextKind
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType, ObservationStatus
+from anthill.contracts.enums import EvidenceOrigin, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
@@ -118,6 +118,7 @@ from anthill.contracts.relations import (
 )
 from anthill.evidence.observations import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
+    CONFIG_SEMANTIC_MODEL_VERSION,
     READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
     READ_VRRP_STATUS,
@@ -125,6 +126,7 @@ from anthill.network.capabilities import (
     ConfigSnapshotResponse,
     VrrpStatusResponse,
 )
+from anthill.network.config_slicer import json_domain
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -456,7 +458,8 @@ def relations_from_vrrp_observation(
     r"""从 `READ_VRRP_STATUS` 观测派生 `VRRP_INSTANCE_ON_INTERFACE` 关系。
 
     ```text
-    VRRP_INSTANCE(device/interface/vrid/family) —VRRP_INSTANCE_ON_INTERFACE→ INTERFACE(device/interface)
+    VRRP_INSTANCE(device/interface/vrid/family)
+      —VRRP_INSTANCE_ON_INTERFACE→ INTERFACE(device/interface)
     ```
 
     **实例身份来自观测，不来自角色**
@@ -653,6 +656,63 @@ def relations_from_config_observation(
     return RelationDerivation(relations=tuple(relations))
 
 
+def _policy_bindings_from_config(
+    observation: ObservationRecord, evidence: Sequence[EvidenceRecord]
+) -> tuple[NetworkRelation, ...]:
+    """Project each explicit binding statement using its own evidence and anchor."""
+    relations = []
+    device = observation.device.strip().upper()
+    for record in evidence:
+        fact = record.fact
+        if (
+            record.case_id != observation.case_id
+            or record.observation_id != observation.observation_id
+            or record.origin is not EvidenceOrigin.EXPLICIT_CONFIG
+            or record.capability != READ_DEVICE_CONFIG
+            or record.semantic_model_version != CONFIG_SEMANTIC_MODEL_VERSION
+            or record.source_span is None
+            or record.source_config_digest is None
+            or record.source_config_digest != observation.payload.get("source_config_digest")
+            or fact.get("kind") != "peer_policy_binding"
+            or fact.get("device") != device
+        ):
+            continue
+        direction = fact.get("direction")
+        vrf, family, peer, policy = (
+            fact.get("vrf"), fact.get("afi_safi"), fact.get("peer"), fact.get("policy")
+        )
+        if (
+            not isinstance(vrf, str)
+            or not isinstance(family, str)
+            or not isinstance(peer, str)
+            or not isinstance(policy, str)
+            or direction not in ("in", "out")
+            or record.subject_key != json_domain(["BGP_PEER", device, vrf, family, peer])
+        ):
+            continue
+        relations.append(NetworkRelation(
+            relation_id=f"relation:route-map-binding:{record.evidence_id}",
+            case_id=record.case_id,
+            kind=NetworkRelationKind.CONFIG_DEPENDENCY,
+            relation_type=NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
+            source_object=ObjectRef(
+                object_type=ObjectType.ROUTING_POLICY,
+                identity={
+                    "device": device,
+                    "vrf": vrf,
+                    "afi_safi": family,
+                    "stage": "bgp_import" if direction == "in" else "bgp_export",
+                    "policy_name": policy,
+                },
+            ),
+            target_object=_bgp_peer_endpoint(device=device, vrf=vrf, afi_safi=family, peer=peer),
+            origin=RelationOrigin.OBSERVATION_DERIVED,
+            source_refs=(record.evidence_id,),
+            version_anchor=record.version,
+        ))
+    return tuple(relations)
+
+
 def relations_from_bgp_peer_evidence(
     observation: ObservationRecord,
     evidence: Sequence[EvidenceRecord],
@@ -813,8 +873,8 @@ def relations_from_observation_evidence(
       （LLDP / 假观测共用）；
     - `READ_VRRP_STATUS` → `VRRP_INSTANCE_ON_INTERFACE`（见
       :func:`relations_from_vrrp_observation`）；
-    - `READ_DEVICE_CONFIG` → `VLAN_CONFIGURED_ON_INTERFACE`（见
-      :func:`relations_from_config_observation`）；
+    - `READ_DEVICE_CONFIG` → `VLAN_CONFIGURED_ON_INTERFACE` 和
+      `ROUTE_MAP_BOUND_TO_PEER`；
     - 其它操作 → `NO_DERIVATION_RULE` 缺口，不猜关系。
 
     缺口是留痕，不是“没有这条关系”的证明；空关系也不会产生负向结论。
@@ -858,7 +918,11 @@ def relations_from_observation_evidence(
     if observation.operation == READ_VRRP_STATUS:
         return relations_from_vrrp_observation(observation, refs)
     if observation.operation == READ_DEVICE_CONFIG:
-        return relations_from_config_observation(observation, refs)
+        vlan = relations_from_config_observation(observation, refs)
+        return RelationDerivation(
+            relations=(*vlan.relations, *_policy_bindings_from_config(observation, evidence)),
+            gaps=vlan.gaps,
+        )
     return RelationDerivation(
         gaps=(
             DerivationGap(

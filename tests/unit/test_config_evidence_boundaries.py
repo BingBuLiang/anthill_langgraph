@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.contracts.enums import AssertionPolarity, TruthValue
+from anthill.contracts.enums import TruthValue
 from anthill.contracts.evidence import EvaluationContext
 from anthill.verification.args import PolicyEvaluatesToArgs
 from anthill.verification.checkers.core import EvidenceBundle
@@ -77,9 +77,10 @@ def check(records, prefix="10.10.10.0/24", *, expected="DENY", profile=PROFILE):
             }
         ),
         EvidenceBundle(CASE, records),
-        EVALUATION,
+        EVALUATION.model_copy(update={
+            "semantics_profile_id": profile.profile_id, "semantics_profile_digest": profile.digest
+        }),
         profile=profile,
-        polarity=AssertionPolarity.NEGATIVE,
     )
 
 

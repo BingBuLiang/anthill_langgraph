@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
@@ -305,8 +307,10 @@ class VerificationFinding(StrictModel):
             例如尚未发现的对象身份、未取得的配置项。
         unresolved_reason: 结果为 `UNKNOWN`、`INCONSISTENT` 或其他状态的原因 $r$；
             `None` 表示没有记录原因，不证明证据充分。
-        checker_version: 实际产生该结果的 Checker 版本 $\mu_{chk}$，必须非空；
-            应与 `evaluation.checker_model_version` 兼容。
+        checker_id: 新记录的 Checker 分派身份。
+        checker_version: 新记录中实际 Checker 实现版本。旧记录中保存 Checker 身份；
+            `checker_identity` 和 `checker_implementation_version` 兼容读取两种记录。
+        reason_code: 结构化裁决原因，可用于区分预检和执行阶段的语义缺口。
     """
 
     finding_id: str = Field(min_length=1)
@@ -321,4 +325,18 @@ class VerificationFinding(StrictModel):
     missing_requirements: list[str] = Field(default_factory=list)
     missing_facts: list[str] = Field(default_factory=list)
     unresolved_reason: str | None = Field(default=None, min_length=1)
+    reason_code: str | None = Field(default=None, min_length=1)
+    evidence_reasons: dict[str, str] = Field(default_factory=dict)
+    policy_action: Literal["PERMIT", "DENY"] | None = None
+    policy_sequence: int | None = Field(default=None, gt=0)
+    checker_id: str | None = Field(default=None, min_length=1)
     checker_version: str = Field(min_length=1)
+
+    @property
+    def checker_identity(self) -> str:
+        """Legacy Runtime stored the checker ID in checker_version."""
+        return self.checker_id or self.checker_version
+
+    @property
+    def checker_implementation_version(self) -> str | None:
+        return self.checker_version if self.checker_id is not None else None

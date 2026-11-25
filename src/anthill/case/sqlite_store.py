@@ -296,7 +296,8 @@ class DomainTransaction:
             record.case_id,
             record.observation_id,
         )
-        if ObservationRecord.model_validate_json(row["payload"]) != record:
+        stored = ObservationRecord.model_validate_json(row["payload"])
+        if stored.model_dump(mode="json") != record.model_dump(mode="json"):
             raise ContractViolation(f"conflicting observation ID: {record.observation_id}")
 
     def evidence(

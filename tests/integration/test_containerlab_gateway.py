@@ -386,12 +386,12 @@ async def test_engine_id_mismatch_stops_before_discovery(
 async def test_command_timeout_is_not_reported_as_absence(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    fake_docker.configure(scenario(stdout=json.dumps({"routes": {}}), delay=2))
+    fake_docker.configure(scenario(stdout=json.dumps({"routes": {}}), delay=3))
     environment = LabEnvironment(
         lab_name=LAB,
         docker_endpoint=ENDPOINT,
         engine_id=None,
-        timeout=0.5,
+        timeout=1.5,
         docker_cli=str(fake_docker.binary),
     )
     session = await environment.connect()
