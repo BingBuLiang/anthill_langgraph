@@ -92,6 +92,7 @@ from anthill.verification.objects import (
     ObjectSchemaRegistry,
     RoutingPolicyIdentity,
     VrrpInstanceIdentity,
+    default_route_query_semantics,
 )
 from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
@@ -668,7 +669,9 @@ class BgpRouteRequirementRule:
 
         **当前实现边界**
 
-        - 只支持精确前缀，不支持分页、多前缀或前缀范围查询；
+        - 只支持单前缀查询，不支持分页或多前缀查询；查询语义按前缀性质确定：
+          宿主前缀（IPv4 `/32`、IPv6 `/128`）按 `COVERING_PREFIXES` 读、
+          真实网络前缀按 `EXACT_PREFIX` 读；
         - 只支持 `loc_rib` 视图：`BgpRouteIdentity.table` 已可表达
           `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`，
           但没有任何能力声明能观察它们。这类 Claim 返回
@@ -805,7 +808,7 @@ class BgpRouteRequirementRule:
         witness: EvidenceNeed,
         absence: EvidenceNeed,
     ) -> tuple[list[EvidenceQueryOption], str | None]:
-        """Offer each compatible exact-prefix read as a separate path."""
+        """Offer each compatible prefix-semantics read as a separate path."""
         if evaluation.target_time is not None or evaluation.target_time_end is not None:
             return [], "The live route capability cannot read a fixed target timestamp or window."
         if not parsers:
@@ -819,8 +822,12 @@ class BgpRouteRequirementRule:
         if not capabilities:
             return [], "No supported capability can read the exact selected route."
 
+        # 查询语义按目标前缀做确定性推导：宿主前缀（/32、/128）是可达性断言，
+        # 必须按 COVERING_PREFIXES 读（否则 /32 longer-prefixes 是退化查询，
+        # 空结果会被错读成“不存在”）；真实网络前缀按 EXACT_PREFIX 读。
+        semantics = default_route_query_semantics(subject.prefix)
         scope = ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi, table=subject.table)
-        args = {"prefix": str(subject.prefix)}
+        args = {"prefix": str(subject.prefix), "semantics": semantics.value}
         options: list[EvidenceQueryOption] = []
         proof_statuses: set[NegativeProofStatus] = set()
         for capability in capabilities:

@@ -3,7 +3,7 @@ from ipaddress import IPv4Address, IPv4Network
 import pytest
 
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
-from anthill.contracts.enums import ObjectType, PredicateName
+from anthill.contracts.enums import ObjectType, PredicateName, PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
 from anthill.network.capabilities import BgpRouteScope
 from anthill.verification.objects import (
@@ -48,7 +48,12 @@ def test_route_identity_normalizes_to_the_l2_scope() -> None:
     # 身份模型多了一个可空选择子 `peer`；未设置时不出现在身份映射里。
     assert identity.peer is None
     assert identity.model_dump(mode="json", exclude_none=True) == ROUTE
-    assert identity.domain == BgpRouteScope.model_validate(ROUTE).domain
+    # 身份域（6 段）不含查询语义；证明/覆盖域（7 段）把语义作为判别维度。
+    assert identity.domain != BgpRouteScope.model_validate(ROUTE).domain
+    # /24 是真实网络前缀：EXACT_PREFIX 证明域必须与覆盖域逐字节一致。
+    assert BgpRouteScope.model_validate(ROUTE).domain == identity.proof_domain(
+        PrefixQuerySemantics.EXACT_PREFIX
+    )
     dumped = identity.model_dump(mode="json", exclude_none=True)
     assert BgpRouteScope.model_validate(dumped).domain == (
         BgpRouteScope.model_validate(ROUTE).domain

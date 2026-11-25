@@ -475,6 +475,7 @@ def test_compile_and_parse_non_default_vrf_route() -> None:
         "afi_safi": "ipv6",
         "table": "loc_rib",
         "prefix": "2001:db8::/32",
+        "semantics": "exact_prefix",
     }
     assert payload["routes"] == [{"prefix": "2001:db8::/32"}]
     assert payload["completeness"] == "COMPLETE"
@@ -497,6 +498,7 @@ def test_parse_route_keeps_only_requested_prefix() -> None:
         "afi_safi": "ipv4",
         "table": "loc_rib",
         "prefix": "192.0.2.0/24",
+        "semantics": "exact_prefix",
     }
     assert payload["selection"] == "selected"
     assert payload["routes"] == [{"prefix": "192.0.2.0/24"}]

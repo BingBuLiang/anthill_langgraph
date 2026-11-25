@@ -39,7 +39,7 @@ from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceReco
 from anthill.network.capabilities import BgpRouteCapability, CapabilityRegistry
 from anthill.verification.args import ExistsArgs
 from anthill.verification.checkers.core import EvidenceBundle, check_exists
-from anthill.verification.objects import BgpRouteIdentity
+from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 from anthill.verification.requirements import EvidenceRequirementResolver
 from anthill.verification.route_support import route_support
 
@@ -53,6 +53,8 @@ SUBJECT = BgpRouteIdentity(
     prefix=IPv4Network("192.0.2.0/24"),
 )
 EVALUATION = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1")
+# 实时校验键 = 身份域 + 前缀查询语义（/24 → EXACT_PREFIX）。
+PROOF = SUBJECT.proof_domain(default_route_query_semantics(SUBJECT.prefix))
 
 
 def _record(*, present: bool) -> EvidenceRecord:
@@ -61,10 +63,10 @@ def _record(*, present: bool) -> EvidenceRecord:
         evidence_id=label,
         observation_id=f"obs-{label}",
         case_id=CASE_ID,
-        subject_key=SUBJECT.domain,
+        subject_key=PROOF,
         fact={"prefix": str(SUBJECT.prefix), "present": present},
         coverage=Coverage(
-            domain=SUBJECT.domain,
+            domain=PROOF,
             completeness=(
                 CoverageCompleteness.PARTIAL if present else CoverageCompleteness.COMPLETE
             ),

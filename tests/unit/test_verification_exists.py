@@ -18,7 +18,7 @@ from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.verification.args import ExistsArgs
 from anthill.verification.checkers.core import EvidenceBundle, check_exists
-from anthill.verification.objects import BgpRouteIdentity
+from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 from anthill.verification.truth import truth_from_support
 
 TIME = datetime(2026, 2, 1, tzinfo=UTC)
@@ -30,6 +30,8 @@ SUBJECT = BgpRouteIdentity(
     prefix=IPv4Network("192.0.2.0/24"),
 )
 EVALUATION = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1")
+# 实时校验键 = 身份域 + 前缀查询语义（/24 → EXACT_PREFIX）。
+PROOF = SUBJECT.proof_domain(default_route_query_semantics(SUBJECT.prefix))
 
 
 def observation_evidence(present: bool) -> EvidenceRecord:
@@ -38,10 +40,10 @@ def observation_evidence(present: bool) -> EvidenceRecord:
         evidence_id=label,
         observation_id=f"obs-{label}",
         case_id="case",
-        subject_key=SUBJECT.domain,
+        subject_key=PROOF,
         fact={"prefix": str(SUBJECT.prefix), "present": present},
         coverage=Coverage(
-            domain=SUBJECT.domain,
+            domain=PROOF,
             completeness=CoverageCompleteness.PARTIAL if present else CoverageCompleteness.COMPLETE,
             negative_proof=NegativeProofStatus.CLOSED_WORLD,
         ),
@@ -117,7 +119,7 @@ async def test_exists_uses_evidence_from_successful_l2_observations(
     result = check_exists(
         SUBJECT,
         ExistsArgs(),
-        EvidenceBundle("case", ledger.find("case", SUBJECT.domain)),
+        EvidenceBundle("case", ledger.find("case", PROOF)),
         EVALUATION,
         parser_versions={"parser-1"},
     )
@@ -136,8 +138,10 @@ async def test_exists_uses_evidence_from_successful_l2_observations(
         {"fact": {"prefix": "192.0.2.0/24", "present": 0}},
         {"fact": {"prefix": "192.0.2.0/24", "present": False, "selection": "any"}},
         {"fact": {"prefix": "192.0.2.0/25", "present": False}},
-        {"subject_key": SUBJECT.model_copy(update={"vrf": "blue"}).domain},
-        {"subject_key": SUBJECT.domain.replace("loc_rib", "adj_rib_in")},
+        {"subject_key": SUBJECT.model_copy(update={"vrf": "blue"}).proof_domain(
+            default_route_query_semantics(SUBJECT.prefix)
+        )},
+        {"subject_key": PROOF.replace("loc_rib", "adj_rib_in")},
         {"version": VersionAnchor(observed_at=TIME, config_epoch="C1", state_epoch="S2")},
         {"version": VersionAnchor(observed_at=TIME, config_epoch=None, state_epoch="S1")},
         {

@@ -4,6 +4,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from pydantic import ValidationError
+
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
@@ -14,6 +16,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationReferenceIssue,
 )
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.verification.checkers.runtime import VerificationRuntime
 from anthill.verification.plan_prompt import build_verification_plan_prompt
@@ -68,7 +71,10 @@ class ModelVerificationPlanner:
         context: ContextPack,
         *,
         record: Callable[[str, VerificationPlanProposal], None],
+        structured_retries: int = 1,
     ) -> None:
+        if structured_retries < 0:
+            raise ValueError("structured_retries must be non-negative")
         self._model = model
         self._assignment = assignment
         self._runtime = runtime
@@ -77,12 +83,51 @@ class ModelVerificationPlanner:
         )
         self._context = context
         self._record = record
+        self._structured_retries = structured_retries
 
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
     ) -> VerificationPlanProposal:
-        proposal = await self._model.propose(
-            "diagnosis.verifier",
+        payload = {
+            "goal": goal,
+            "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
+            "allowed_operations": sorted(self._assignment.allowed_operations),
+            "exact_targets": [
+                target.model_dump(mode="json", exclude_none=True)
+                for target in self._assignment.granted_scope.targets
+            ],
+            "context": self._context.model_dump(mode="json", exclude_defaults=True),
+            "progress": progress,
+            "verification_capabilities": self._capabilities(),
+        }
+        # 结构化输出的**有界纠正重试**：默认“首次尝试 + 1 次纠正”（`structured_retries=1`）。
+        # 只在可纠正的失败（输出没通过 Schema 校验型号、不完整响应、瞬时模型调用失败）
+        # 上重试，且每次都把前一次失败信息追加进指令，让模型真正修理而不是空转。
+        corrections: list[tuple[str, str]] = []
+        total = 1 + self._structured_retries
+        for attempt in range(1, total + 1):
+            instructions = self._instructions_for(corrections)
+            try:
+                proposal = await self._model.propose(
+                    "diagnosis.verifier",
+                    instructions,
+                    payload,
+                    VerificationPlanProposal,
+                )
+            except (ModelCallFailed, ValidationError) as exc:
+                if not _retryable_failure(exc) or attempt >= total:
+                    raise
+                marker = _failure_code(exc)
+                if any(marker == existing for existing, _ in corrections):
+                    raise
+                corrections.append((marker, _failure_hint(exc)))
+                continue
+            self._record("verification_plan", proposal)
+            return proposal
+        raise PlannerExhausted  # pragma: no cover — 循环必然在 attempt >= total 时抛出/返回
+
+    def _instructions_for(self, corrections: list[tuple[str, str]]) -> str:
+        base = (
             self._instructions
             + (
                 "\nMatch exact granted targets and use schema identity keys and typed args. "
@@ -95,23 +140,22 @@ class ModelVerificationPlanner:
                 "allowed_addresses_refs. Repair structured reference issues before retrying. "
                 "Consult obligations, remaining budget and requirement gaps to choose work. "
                 "For an unanswerable goal, submit goal_id and a specific stopping_rationale."
-            ),
-            {
-                "goal": goal,
-                "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
-                "allowed_operations": sorted(self._assignment.allowed_operations),
-                "exact_targets": [
-                    target.model_dump(mode="json", exclude_none=True)
-                    for target in self._assignment.granted_scope.targets
-                ],
-                "context": self._context.model_dump(mode="json", exclude_defaults=True),
-                "progress": progress,
-                "verification_capabilities": self._capabilities(),
-            },
-            VerificationPlanProposal,
+            )
         )
-        self._record("verification_plan", proposal)
-        return proposal
+        if not corrections:
+            return base
+        lines = [
+            "",
+            "CORRECTIONS REQUIRED FROM A PRIOR PROPOSAL:",
+            *[f"- {hint}" for _, hint in corrections],
+            (
+                "Repair the proposal, do not repeat it. Do not invent addresses_refs, "
+                "permissions, evidence, operations or targets: reuse only the allowed sets "
+                "already provided. Submit a schema-valid VerificationPlanProposal; "
+                "an unanswerable goal is a stopping_rationale, not fabricated work."
+            ),
+        ]
+        return base + "\n".join(lines)
 
     def _capabilities(self) -> list[dict[str, object]]:
         installed = self._runtime.checker_ids
@@ -151,3 +195,33 @@ class ModelVerificationPlanner:
                 },
             })
         return capabilities
+
+
+def _failure_code(exc: Exception) -> str:
+    """提取失败事件的稳定判别码，用于纠正去重（同一失败不重复纠正）。"""
+    if isinstance(exc, ModelCallFailed):
+        text = str(exc)
+        return text.split(":", 1)[0] if text else "MODEL_CALL_FAILED"
+    return "MODEL_PYDANTIC_VALIDATION"
+
+
+def _retryable_failure(exc: Exception) -> bool:
+    """判断结构化输出失败是否值得有界纠正重试。
+
+    - `LLM_INPUT_LIMIT` / `LLM_CASE_DEADLINE` 是终局性（输入超限 / 案件期限），
+      追加纠正提示无法修复，不重试；
+    - 其余（Schema 校验失败、不完整响应、瞬时 API/超时）都可重试且纠正提示
+      能改变输入哈希，让第二次尝试成为一次真正不同的模型调用。
+    """
+    if not isinstance(exc, ModelCallFailed):
+        # 非后端转换的原始 pydantic ValidationError：属可纠正的结构化输出失败。
+        return True
+    return not str(exc).startswith("LLM_")
+
+
+def _failure_hint(exc: Exception) -> str:
+    """把失败转成给模型看的精简纠正指令（不泄露任何受保护数据）。"""
+    if isinstance(exc, ModelCallFailed):
+        text = str(exc)
+        return text[:600] if text else "model call failed; submit a schema-valid proposal"
+    return "previous structured output failed model validation; repair and resubmit"

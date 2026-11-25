@@ -321,6 +321,41 @@ class NegativeProofStatus(StrEnum):
     """否定推导上下文或语义未知（完整度和闭域语义不是一个字段）。"""
 
 
+class PrefixQuerySemantics(StrEnum):
+    """BGP 路由前缀查询的语义维度（决定“看到什么”以及“没看到意味着什么”）。
+
+    上游查询对象（`READ_BGP_ROUTE`）必须显式声明本次查询的语义；语义进入
+    证据覆盖域（Coverage Domain），因此不同语义的证据**不能**互相顶替。
+
+    Attributes:
+        EXACT_PREFIX: 只观测“目标前缀本身”是否在表中。空结果（闭域+完整）只能
+            证明“该前缀自身缺席”，不能证明“没有覆盖它的更大前缀”。
+        COVERING_PREFIXES: 观测“所有覆盖目标前缀的路由”（目标 ⊆ 路由）。空结果
+            （闭域+完整）证明“没有任何前缀覆盖目标”，可回答宿主/目标可达性。
+        LONGEST_PREFIX_MATCH: 观测“覆盖目标前缀的最长（最具体）前缀”。唯一确定
+            数据面选路结果；注意最长匹配前缀缺席不代表覆盖集合为空。
+        MORE_SPECIFIC_PREFIXES: 观测“严格更具体于目标前缀的路由”（路由 ⊂ 目标）。
+            空结果只证明“目标下没有更具体路由”，不证明目标自身缺席。
+        FULL_TABLE: 观测整张 Loc-RIB 表。可回答任意前缀的相对关系问题；覆盖完整度
+            由表是否全量读回决定。
+    """
+
+    EXACT_PREFIX = "exact_prefix"
+    """只观测目标前缀本身是否在表中。"""
+
+    COVERING_PREFIXES = "covering_prefixes"
+    """观测所有覆盖目标前缀的路由（目标 ⊆ 路由）。"""
+
+    LONGEST_PREFIX_MATCH = "longest_prefix_match"
+    """观测覆盖目标前缀的最长（最具体）前缀。"""
+
+    MORE_SPECIFIC_PREFIXES = "more_specific_prefixes"
+    """观测严格更具体于目标前缀的路由（路由 ⊂ 目标）。"""
+
+    FULL_TABLE = "full_table"
+    """观测整张 Loc-RIB 表。"""
+
+
 class EvidenceValidity(StrEnum):
     """证据的时效有效性。
 

@@ -206,6 +206,10 @@ class HypothesisVerificationAgent:
                     stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
                     break
                 except ModelCallFailed as exc:
+                    # 结构化输出失败已在 `ModelVerificationPlanner.propose_next` 内做过
+                    # **有界纠正重试**（默认首次 + 1 次纠正，可配置；不重置预算、不扩权、
+                    # 去重）。走到这里意味着纠正次数用尽或失败不可纠正：如实记入 gaps
+                    # 并以 PLANNER_MODEL_FAILED 停止，不再把单次瞬态失败当作整轮终止。
                     gaps.add(str(exc))
                     stop = "PLANNER_MODEL_FAILED"
                     break

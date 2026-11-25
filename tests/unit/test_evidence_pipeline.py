@@ -155,7 +155,7 @@ async def test_response_outside_requested_scope_is_rejected(dimension, value) ->
     request = route_request()
     observation = await gateway.read(request)
 
-    with pytest.raises(ObservationProcessingError, match="route response|exact route scope"):
+    with pytest.raises(ObservationProcessingError, match="route response|route scope|query semantics"):
         interpreter.interpret(request, observation)
     assert observations.get(observation.observation_id) == observation
 

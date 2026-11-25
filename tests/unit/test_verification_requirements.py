@@ -20,7 +20,7 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
-from anthill.verification.objects import BgpRouteIdentity
+from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 from anthill.verification.requirements import (
     EvidenceNeed,
     EvidenceQueryOption,
@@ -43,6 +43,8 @@ IDENTITY = BgpRouteIdentity(
 EVALUATION = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1")
 WITNESS = "bgp_route.witness"
 ABSENCE = "bgp_route.absence"
+# 实时校验键 = 身份域 + 前缀查询语义（/24 → EXACT_PREFIX）。
+PROOF = IDENTITY.proof_domain(default_route_query_semantics(IDENTITY.prefix))
 
 
 def route_claim(*, selection: str = "selected", negative: bool = False) -> AtomicClaim:
@@ -77,10 +79,10 @@ def evidence_record() -> EvidenceRecord:
         evidence_id="ev-1",
         observation_id="obs-1",
         case_id=CASE_ID,
-        subject_key=IDENTITY.domain,
+        subject_key=PROOF,
         fact={"prefix": str(IDENTITY.prefix), "present": True},
         coverage=Coverage(
-            domain=IDENTITY.domain,
+            domain=PROOF,
             completeness=CoverageCompleteness.PARTIAL,
             negative_proof=NegativeProofStatus.CLOSED_WORLD,
         ),
@@ -133,7 +135,7 @@ async def test_resolution_reuses_l2_evidence_and_only_reads_when_needed(
         ledger.append_once(record)
 
     resolved = resolver.resolve(
-        claim, EVALUATION, case_id=CASE_ID, evidence=ledger.find(CASE_ID, IDENTITY.domain)
+        claim, EVALUATION, case_id=CASE_ID, evidence=ledger.find(CASE_ID, PROOF)
     )
     assert len(fake.calls) == 1
     assert [need.need_id for need in resolved.positive_proof_needs] == [WITNESS]
@@ -566,9 +568,12 @@ def test_evidence_from_another_route_view_never_satisfies_a_loc_rib_claim() -> N
     但证据被错误跨域复用"的情形。
     """
     record = evidence_record()
-    other_view = IDENTITY.model_copy(
+    other_identity = IDENTITY.model_copy(
         update={"table": "adj_rib_in_pre_policy", "peer": "192.0.2.1"}
-    ).domain
+    )
+    other_view = other_identity.proof_domain(
+        default_route_query_semantics(other_identity.prefix)
+    )
     foreign = record.model_copy(
         update={
             "evidence_id": "ev-foreign",

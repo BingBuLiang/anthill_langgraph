@@ -46,6 +46,7 @@ from anthill.verification.objects import (
     BgpRouteIdentity,
     ObjectIdentity,
     RoutingPolicyIdentity,
+    default_route_query_semantics,
 )
 from anthill.verification.predicates import PredicateSpec
 from anthill.verification.requirements import EvidenceRequirementPlan, EvidenceRequirementResolver
@@ -463,6 +464,10 @@ class VerificationRuntime:
     ) -> tuple[tuple[EvidenceRecord, ...], dict[str, str]]:
         """Use scoped candidates and distinguish lifecycle exclusion from applicability."""
         domain = getattr(subject, "domain", None)
+        # BGP 路由的检索键使用带查询语义的证明域：证据按覆盖域入库
+        # （subject_key = 覆盖域），检索与 `route_support` 的判定域必须一致。
+        if isinstance(subject, BgpRouteIdentity):
+            domain = subject.proof_domain(default_route_query_semantics(subject.prefix))
         historical = evaluation.target_time is not None or evaluation.target_time_end is not None
         if isinstance(subject, RoutingPolicyIdentity) and isinstance(args, PolicyEvaluatesToArgs):
             scope = PolicyScope(

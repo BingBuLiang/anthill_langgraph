@@ -123,7 +123,10 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.evidence.applicability import assess_applicability_detail
 from anthill.evidence.coverage import can_prove_absence
 from anthill.verification.args import ExistsArgs
-from anthill.verification.objects import BgpRouteIdentity
+from anthill.verification.objects import (
+    BgpRouteIdentity,
+    default_route_query_semantics,
+)
 
 # 当前**已定义证明契约**的路由选取语义集合（设计文档 4.4 的 $\mathcal C_{\mathrm{sel}}$）。
 #
@@ -223,7 +226,9 @@ def route_support_detail(
     case_id: str,
     parser_versions: Set[str] | None,
 ) -> tuple[bool | None, str | None]:
-    domain = subject.domain
+    # 证明域 = 对象身份域 + 按空前缀性质确定的前缀查询语义。语义进入域后，
+    # EXACT 空结果与 COVERING 空结果落在不同证明域，永远不能互相顶替。
+    domain = subject.proof_domain(default_route_query_semantics(subject.prefix))
     _, reason = assess_applicability_detail(
         record, evaluation, case_id=case_id, subject_key=domain
     )

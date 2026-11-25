@@ -16,7 +16,7 @@ from pydantic import BeforeValidator, Field, IPvAnyAddress, ValidationError, mod
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.contracts.enums import ObjectType, PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
 
 type IPFamily = Literal["ipv4", "ipv6"]
@@ -318,6 +318,61 @@ class BgpRouteIdentity(ObjectIdentity):
             parts.append(str(self.peer))
         parts.append(str(self.prefix))
         return json.dumps(parts, separators=(",", ":"))
+
+    def proof_domain(self, semantics: PrefixQuerySemantics) -> str:
+        r"""生成带前缀查询语义的**证明域**（Coverage Domain）。
+
+        与 `domain`（对象身份域，6/7 段）不同，证明域把查询语义作为
+        判别维度追加到末尾：
+
+        ```text
+        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix, semantics]
+        ```
+
+        （带 Peer 的逐 Peer 视图在 `prefix` 前含 `peer` 段。）
+
+        同一前缀在不同语义下的证据落在不同证明域：`EXACT_PREFIX` 的“空结果”
+        与 `COVERING_PREFIXES` 的“空结果”含义不同，永远不能互相顶替。
+        需求层、Support 判定与能力层都必须用同一个证明域对齐。
+
+        Args:
+            semantics: 本次验证采用的查询语义。
+
+        Returns:
+            规范化后的证明域字符串。
+        """
+        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table]
+        if self.peer is not None:
+            parts.append(str(self.peer))
+        parts.append(str(self.prefix))
+        parts.append(semantics.value)
+        return json.dumps(parts, separators=(",", ":"))
+
+
+def default_route_query_semantics(prefix: RoutePrefix) -> PrefixQuerySemantics:
+    r"""按前缀性质确定 `EXISTS(BGP_ROUTE, ...)` 的概率语义（确定性规则）。
+
+    - **宿主前缀**（IPv4 `/32`、IPv6 `/128`）：断言的是“目标（主机/地址）是否
+      被 Loc-RIB 覆盖/可达”，不是“存在一条 `/32` 的精确路由”。因此采用
+      `COVERING_PREFIXES` 语义：只要存在任意覆盖该地址的前缀（含 `/32` 本身）
+      即成立。这**既不是**把主机推断成某个具体 `/24`（不做任意前缀推断），
+      **也不是**把主机查询降级成一次只能证明 `/32` 缺席的精确查询。
+    - **真实网络前缀**（如 `/24`、`/30`）：断言的是“该网络自身作为一条路由
+      存在”，采用 `EXACT_PREFIX` 语义。
+
+    该规则对前缀本身确定性判定（`prefixlen == max_prefixlen` 即宿主前缀），
+    不依赖 LLM、不读取 Ground Truth，前景规划层与 Checker 据此推导出**相同**
+    的证明域。
+
+    Args:
+        prefix: 已规范化的路由网络前缀。
+
+    Returns:
+        该前缀在 `EXISTS(BGP_ROUTE)` 下应采用的查询语义。
+    """
+    if prefix.prefixlen == prefix.max_prefixlen:
+        return PrefixQuerySemantics.COVERING_PREFIXES
+    return PrefixQuerySemantics.EXACT_PREFIX
 
 
 class BgpPeerIdentity(ObjectIdentity):

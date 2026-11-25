@@ -63,6 +63,7 @@ from anthill.verification.objects import (
     BgpRouteIdentity,
     IncompleteObjectIdentity,
     ObjectSchemaRegistry,
+    default_route_query_semantics,
 )
 from anthill.verification.predicates import build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
@@ -82,6 +83,8 @@ SUBJECT = BgpRouteIdentity(
     table="loc_rib",
     prefix=IPv4Network(PREFIX),
 )
+# 实时校验键 = 身份域 + 前缀查询语义（/24 → EXACT_PREFIX）。
+PROOF = SUBJECT.proof_domain(default_route_query_semantics(SUBJECT.prefix))
 EVALUATION = EvaluationContext(
     config_epoch="C1", state_epoch="S1", checker_model_version=MODEL_VERSION
 )
@@ -159,10 +162,10 @@ def route_record(
         evidence_id=evidence_id,
         observation_id=observation_id or f"obs-{evidence_id}",
         case_id=CASE_ID,
-        subject_key=SUBJECT.domain,
+        subject_key=PROOF,
         fact={"prefix": PREFIX, "present": present, "selection": "selected"},
         coverage=Coverage(
-            domain=SUBJECT.domain,
+            domain=PROOF,
             completeness=completeness,
             negative_proof=NegativeProofStatus.CLOSED_WORLD,
         ),
@@ -379,15 +382,16 @@ def test_06_missing_identity_keys_require_object_discovery() -> None:
 def _cross_vrf_absence() -> EvidenceRecord:
     """同一前缀在另一个 VRF 里的空结果：不是对同一张表的两次测量。"""
     other = SUBJECT.model_copy(update={"vrf": "blue"})
+    other_proof = other.proof_domain(default_route_query_semantics(other.prefix))
     return route_record(
         evidence_id="absence-blue",
         present=False,
         completeness=CoverageCompleteness.COMPLETE,
     ).model_copy(
         update={
-            "subject_key": other.domain,
+            "subject_key": other_proof,
             "coverage": Coverage(
-                domain=other.domain,
+                domain=other_proof,
                 completeness=CoverageCompleteness.COMPLETE,
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
             ),
@@ -645,7 +649,7 @@ def test_10_two_spans_from_one_observation_are_one_sampling() -> None:
     ledger = InMemoryEvidenceLedger()
     ledger.append_once(span_a)
     ledger.append_once(span_b)
-    stored = ledger.find(CASE_ID, SUBJECT.domain)
+    stored = ledger.find(CASE_ID, PROOF)
 
     # 两条 span 都会被保留，身份不同。
     assert len(stored) == 2

@@ -38,6 +38,7 @@ from anthill.contracts.enums import (
     EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
+    PrefixQuerySemantics,
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import ConfigPath, Coverage
@@ -403,12 +404,14 @@ class CapabilityRegistry:
 class BgpRouteArgs(StrictModel):
     r"""`READ_BGP_ROUTE` 操作的操作参数（`ReadRequest.args` 的类型化 Schema）。
 
-    当前操作只接受一个精确 CIDR 前缀：
+    当前操作接受一个精确 CIDR 前缀与一个查询语义：
 
     \[
-    a=(\mathrm{prefix}),
+    a=(\mathrm{prefix},\mathrm{semantics}),
     \qquad
-    \mathrm{prefix}\in\mathcal P_{\mathrm{CIDR}}.
+    \mathrm{prefix}\in\mathcal P_{\mathrm{CIDR}},
+    \qquad
+    \mathrm{semantics}\in\mathcal S_{\mathrm{query}}.
     \]
 
     **参数不是作用域**
@@ -418,34 +421,41 @@ class BgpRouteArgs(StrictModel):
       参数合并后统一校验。
 
     两者不能互相替代：只给前缀而缺少 VRF/AFI/表，无法确定查询的
-    精确作用域；只给作用域而缺少前缀，也无法表达本次精确前缀查询。
+    精确作用域；只给作用域而缺少前缀，也无法表达本次前缀查询。
 
     **不变量**
 
     1. **显式 CIDR**：`prefix` 必须带斜杠前缀长度；裸 IP 不会被静默
        推导为 `/32`，以免破坏路由身份与覆盖域的精确性。
-    2. **封闭参数**：`StrictModel` 拒绝未声明的额外键，防止把自由文本
+   2. **语义必须显式**：`semantics` 缺省为 `EXACT_PREFIX`（兼容历史
+       请求），但除了真正的精确前缀断言外，调用方应显式声明语义——
+       宿主前缀（`/32`、`/128`）的可达性断言必须用 `COVERING_PREFIXES`，
+       否则一次 `EXACT_PREFIX` 空结果会被错读成“不存在”。
+   3. **封闭参数**：`StrictModel` 拒绝未声明的额外键，防止把自由文本
        或猜测字段传入适配器。
-    3. **参数合法不等于覆盖完整**：本模型只校验请求形状，不证明查询
+   4. **参数合法不等于覆盖完整**：本模型只校验请求形状，不证明查询
        结果完整或具备负向证明能力。
 
     Attributes:
-        prefix: 待查询的目标精确网络前缀（如 `192.0.2.0/24`）。
+        prefix: 待查询的目标网络前缀（如 `192.0.2.0/24`、宿主 `10.0.0.1/32`）。
+        semantics: 本次查询的前缀查询语义，缺省 `EXACT_PREFIX`。
     """
 
     prefix: RoutePrefix
+    semantics: PrefixQuerySemantics = PrefixQuerySemantics.EXACT_PREFIX
 
 
 class BgpRouteScope(BgpRouteArgs):
     r"""BGP 路由查询规范化后的完整多维确定性作用域。
 
-    形式化表达为五元组：
+    形式化表达为六元组：
 
     \[
-    \sigma_{\mathrm{bgp}} = (d, v, \alpha, \theta, \mathrm{prefix})
+    \sigma_{\mathrm{bgp}} = (d, v, \alpha, \theta, \mathrm{prefix}, s)
     \in
     \Sigma^{+}\times\Sigma^{+}\times\{\mathrm{ipv4},\mathrm{ipv6}\}
-    \times\{\mathrm{loc\_rib}\}\times\mathcal P_{\mathrm{CIDR}},
+    \times\{\mathrm{loc\_rib}\}\times\mathcal P_{\mathrm{CIDR}}
+    \times\mathcal S_{\mathrm{query}},
     \]
 
     其中：
@@ -453,7 +463,8 @@ class BgpRouteScope(BgpRouteArgs):
     - $v$ 为 VRF 标识；
     - $\alpha$ 为地址族（`ipv4` 或 `ipv6`）；
     - $\theta$ 为表类型（当前固定为 `loc_rib`）；
-    - $\mathrm{prefix}$ 为严格对齐地址族的网络前缀。
+    - $\mathrm{prefix}$ 为严格对齐地址族的网络前缀；
+    - $s$ 为前缀查询语义（决定“看到什么”与“没看到意味着什么”）。
 
     **作用域语义**
 
@@ -477,6 +488,7 @@ class BgpRouteScope(BgpRouteArgs):
         afi_safi: 地址族标识 $\alpha$，当前只允许 `ipv4` 或 `ipv6`。
         table: 表类型 $\theta$，当前固定为 `loc_rib`。
         prefix: 精确 CIDR 前缀，必须与 `afi_safi` 的地址族一致。
+        semantics: 前缀查询语义（继承自 `BgpRouteArgs`），缺省 `EXACT_PREFIX`。
     """
 
     device: str = Field(min_length=1)
@@ -503,12 +515,15 @@ class BgpRouteScope(BgpRouteArgs):
         格式为标准紧凑 JSON 数组字符串：
 
         ```text
-        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix]
+        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix, semantics]
         ```
 
         固定的字段顺序与紧凑编码使同一作用域在不同组件中产生完全相同的
         域标识，从而支持 `Coverage.domain`、`EvidenceRecord.subject_key`
         与 Claim 身份之间的精确对齐。
+
+        查询语义是**判别维度**：`EXACT_PREFIX` 与 `COVERING_PREFIXES` 对
+        同一前缀产生不同域标识，两者的空结果永远不能互相顶替。
 
         Returns:
             规范化后的覆盖域字符串。
@@ -517,7 +532,15 @@ class BgpRouteScope(BgpRouteArgs):
             该字符串是作用域身份，不是“路由存在/不存在”的结论。
         """
         # 逐维编码并固定顺序，避免字符串拼接在设备/VRF 含分隔符时产生歧义。
-        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table, str(self.prefix)]
+        parts = [
+            "BGP_ROUTE",
+            self.device,
+            self.vrf,
+            self.afi_safi,
+            self.table,
+            str(self.prefix),
+            self.semantics.value,
+        ]
         return json.dumps(parts, separators=(",", ":"))
 
 
@@ -587,6 +610,38 @@ class BgpRouteResponse(StrictModel):
     state_epoch: str | None = Field(default=None, min_length=1)
 
 
+def _route_matches_semantics(
+    scope: BgpRouteScope, route_prefix: RoutePrefix
+) -> bool:
+    r"""判断单条路由前缀是否满足请求所声明查询语义的相对位置关系。
+
+    Bounds-check 用：解析层已经按语义过滤，这里只防止适配器把“越界”的
+    前缀塞进结果载荷（如 `EXACT_PREFIX` 响应里出现一条覆盖前缀）。
+
+    Args:
+        scope: 规范化后的请求作用域（含目标前缀与查询语义）。
+        route_prefix: 结果载荷中的单条路由前缀。
+
+    Returns:
+        该前缀是否落在当前语义允许的相对位置集合内。
+    """
+    target = scope.prefix
+    semantics = scope.semantics
+    if semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        return route_prefix == target
+    if semantics is PrefixQuerySemantics.MORE_SPECIFIC_PREFIXES:
+        return route_prefix.subnet_of(target) and route_prefix != target
+    if semantics in (
+        PrefixQuerySemantics.COVERING_PREFIXES,
+        PrefixQuerySemantics.LONGEST_PREFIX_MATCH,
+    ):
+        # 覆盖语义：目标 ⊆ 路由；目标自身（如 /32 被 /32 覆盖）亦合法。
+        return target.subnet_of(route_prefix)
+    if semantics is PrefixQuerySemantics.FULL_TABLE:
+        return True
+    return False
+
+
 class BgpRouteCapability(StrictModel):
     r"""BGP Loc-RIB 精确前缀只读查询能力（`READ_BGP_ROUTE`）。
 
@@ -652,7 +707,13 @@ class BgpRouteCapability(StrictModel):
     # 本能力不能用于发现：它必须知道精确前缀才能发出请求。
     # 因此“CE 上有哪些 BGP 邻居”不能靠重复调用 READ_BGP_ROUTE 来回答，
     # 也不能解释为“没有邻居”——那需要另一项枚举能力（P3-B）。
-    required_parameters: ClassVar[tuple[str, ...]] = ("prefix",)
+    required_parameters: ClassVar[tuple[str, ...]] = ("prefix", "semantics")
+    # 当前能力声明的查询语义集合：宿主/网络/整表查询都能回答。若未来某能力
+    # 只支持精确前缀（例如不支持整表读回），收窄此集合即可，需求层会据此把
+    # “查询能力不足”的 Claim 归为 UNKNOWN，而不是错误地给出缺席结论。
+    supported_semantics: ClassVar[frozenset[PrefixQuerySemantics]] = frozenset(
+        PrefixQuerySemantics
+    )
     parser_version: str = Field(min_length=1)
     semantic_model_version: str = Field(min_length=1)
     # UNKNOWN 是保守默认值：未声明闭域能力时，空结果不能解释为“不存在”。
@@ -666,11 +727,11 @@ class BgpRouteCapability(StrictModel):
         \[
         (\mathrm{args},\mathrm{scope})
         \longmapsto
-        (d,v,\alpha,\theta,\mathrm{prefix}),
+        (d,v,\alpha,\theta,\mathrm{prefix},s),
         \]
 
-        其中设备、VRF、AFI/SAFI 与表来自 `request.scope`，精确前缀来自
-        `request.args`。任一必需维度缺失或类型不符都会失败，而不是被
+        其中设备、VRF、AFI/SAFI 与表来自 `request.scope`，精确前缀与查询
+        语义来自 `request.args`。任一必需维度缺失或类型不符都会失败，而不是被
         补成默认值或通配范围。
 
         Args:
@@ -693,6 +754,7 @@ class BgpRouteCapability(StrictModel):
             return BgpRouteScope.model_validate(
                 {
                     "prefix": str(args.prefix),
+                    "semantics": args.semantics,
                     "device": request.device,
                     "vrf": request.scope.vrf,
                     "afi_safi": request.scope.afi_safi,
@@ -711,11 +773,14 @@ class BgpRouteCapability(StrictModel):
         **查询语义**
 
         1. 先校验请求作用域，再用 `BgpRouteResponse` 校验结果 Schema；
-        2. 结果作用域必须与请求作用域完全一致，且所有条目前缀必须等于请求前缀；
+        2. 结果作用域必须与请求作用域完全一致，且每条条目的前缀必须满足
+           请求所声明查询语义的相对关系（精确相等 / 覆盖 / 更具体 / 整表）；
         3. `selection` 必须是 `selected`，路由条目必须是 selected 路径；
         4. 有路由 = 正向存在见证；无路由只有在
            `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
-        5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失。
+        5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失；
+        6. 语义进入 `scope.domain` 与事实的 `Coverage`：不同语义的空结果
+           落在不同域，永远不能互相顶替。
 
         Args:
             request: 原始 `READ_BGP_ROUTE` 请求。
@@ -737,8 +802,19 @@ class BgpRouteCapability(StrictModel):
             raise ContractViolation(
                 f"invalid BGP route response or request: selection must be {self.selection}"
             )
-        if body.scope != scope or any(route.prefix != scope.prefix for route in body.routes):
-            raise ContractViolation("response outside the exact route scope")
+        if body.scope != scope:
+            raise ContractViolation("response outside the requested route scope")
+        if any(not _route_matches_semantics(scope, route.prefix) for route in body.routes):
+            raise ContractViolation(
+                "response routes violate the requested prefix query semantics"
+            )
+        if (
+            scope.semantics is PrefixQuerySemantics.LONGEST_PREFIX_MATCH
+            and body.routes
+            and len({route.prefix.prefixlen for route in body.routes}) != 1
+        ):
+            # 最长匹配语义只允许返回唯一的“最长（最具体）覆盖前缀”。
+            raise ContractViolation("longest-prefix-match response is not a single longest route")
 
         coverage = Coverage(
             domain=body.scope.domain,
@@ -782,7 +858,11 @@ class BgpRouteCapability(StrictModel):
             ContractViolation: 请求操作不匹配，或参数/作用域不满足
                 `READ_BGP_ROUTE` Schema 时。
         """
-        self.requested_scope(request)
+        scope = self.requested_scope(request)
+        if scope.semantics not in self.supported_semantics:
+            raise UnsupportedCapability(
+                f"{self.operation} does not support query semantics {scope.semantics.value}"
+            )
 
     def summarize_fact(
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()

@@ -634,6 +634,10 @@ def _authorized_option(
 #: 必须与 `InvestigationTarget` 的目标维度保持同步：授权检验、能力参数与 Claim
 #: Scope 三者只有在使用同一套规范化字段时，精确比对才是可信的。漏一个字段的
 #: 后果不是“更严格”，而是一条合法查询永远匹配不上（误判为 `READ_NOT_AUTHORIZED`）。
+#:
+#: `semantics` 是刻意排除在外的：它是**查询语义**（怎么读），不是**目标维度**
+#: （读什么）。它参与请求/去重键（`read_option_key`），但不投影进
+#: `InvestigationTarget`，也不与 Claim 目标比对。
 _OPTION_SELECTORS = frozenset(
     {
         "vrf",
@@ -694,17 +698,19 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
         return target
     if option.claim_target is not None:
         return None
-    if not _OPTION_SELECTORS.issuperset(option.args):
+    # `semantics` 是查询语义（怎么读），不参与目标身份比对，先摘出去。
+    selectors = {key: value for key, value in option.args.items() if key != "semantics"}
+    if not _OPTION_SELECTORS.issuperset(selectors):
         return None
     # 只接受标量；bool 是 int 的子类，必须单独排除，否则 True 会被当成 1。
     if any(
         isinstance(value, bool) or not isinstance(value, str | int)
-        for value in option.args.values()
+        for value in selectors.values()
     ):
         return None
     try:
         return InvestigationTarget.model_validate(
-            option.scope.model_dump() | {"device": option.device} | option.args
+            option.scope.model_dump() | {"device": option.device} | selectors
         )
     except ValidationError:
         return None

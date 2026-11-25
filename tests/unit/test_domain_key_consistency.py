@@ -9,13 +9,18 @@ r"""跨模块 Domain Key 一致性测试。
 - 策略检查器：`PolicyScope.subject_key`
   （`anthill/verification/checkers/policy.py`）。
 
-三处必须逐字节相同，因为写入端与比对端分处不同模块：
+写入端与比对端分处不同模块，编码必须逐字节一致：
 
-- `BgpRouteCapability.interpret_payload` 用 `scope.domain` 写入
-  `EvidenceRecord.subject_key` / `coverage.domain`；
-- `check_exists` 用 `subject.domain` 作为 `subject_key` 调 `assess_applicability`；
+- `BgpRouteCapability.interpret_payload` 用 `scope.domain`（覆盖域，含查询语义）
+  写入 `EvidenceRecord.subject_key` / `coverage.domain`；
+- `check_exists` / `route_support` 用 `subject.proof_domain(semantics)`（= 覆盖域）
+  作为 `subject_key` 调 `assess_applicability`；
 - `VerificationRuntime._policy` 把 `RoutingPolicyIdentity` 转成 `PolicyScope`，
   再由 `subject_key(policy_name)` 反查策略证据。
+
+对 BGP 路由，`BgpRouteScope.domain`（覆盖域）比 `BgpRouteIdentity.domain`
+（身份域）多一个前缀查询语义段：不同语义的空结果必须落进不同域，
+防止 `EXACT_PREFIX` 的空结果被当成 `COVERING_PREFIXES` 的缺席证明。
 
 **为什么必须用测试钉住**：编码漂移不会抛异常，也不会被类型检查发现——字符串
 依旧合法，只是永远等不上一份证据，最终表现成静默的 `UNKNOWN`（"证据不足"），
@@ -32,7 +37,11 @@ import pytest
 
 from anthill.network.capabilities import BgpPeerScope, BgpRouteScope
 from anthill.verification.checkers.policy import PolicyScope
-from anthill.verification.objects import BgpRouteIdentity, RoutingPolicyIdentity
+from anthill.verification.objects import (
+    BgpRouteIdentity,
+    RoutingPolicyIdentity,
+    default_route_query_semantics,
+)
 
 # 相邻的自由文本维度 (device, vrf) 是"朴素拼接"最容易碰撞的位置，
 # 三个族都必须在这种输入下保持无歧义。
@@ -62,10 +71,22 @@ def test_bgp_route_scope_and_identity_share_one_domain(
     identity = BgpRouteIdentity(
         device=device, vrf=vrf, afi_safi=afi_safi, table="loc_rib", prefix=ip_network(prefix)
     )
+    semantics = default_route_query_semantics(ip_network(prefix))
 
-    assert scope.domain == identity.domain
+    # L2 覆盖域 = L3 身份域 + 查询语义（判别维度）；比对端用 proof_domain 重建。
+    assert scope.domain == identity.proof_domain(semantics)
+    assert scope.domain != identity.domain
     # 同时钉住编码形状本身：紧凑 JSON 数组、字段顺序固定。
     assert json.loads(scope.domain) == [
+        "BGP_ROUTE",
+        device,
+        vrf,
+        afi_safi,
+        "loc_rib",
+        prefix,
+        semantics.value,
+    ]
+    assert json.loads(identity.domain) == [
         "BGP_ROUTE",
         device,
         vrf,

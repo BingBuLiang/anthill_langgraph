@@ -238,8 +238,9 @@ async def test_route_read_reaches_existing_evidence_pipeline(
     result = ObservationInterpreter(capabilities).interpret_result(request, observation)
     assert result.status is EvidenceReadStatus.ACQUIRED
     assert len(result.records) == 1
+    # /24 是真实网络前缀 → EXACT_PREFIX 证明域（身份域 + 查询语义段）。
     assert result.records[0].subject_key == json.dumps(
-        ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24"],
+        ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24", "exact_prefix"],
         separators=(",", ":"),
     )
     assert result.records[0].fact == {"prefix": "10.10.10.0/24", "present": True}

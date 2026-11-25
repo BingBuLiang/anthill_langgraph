@@ -83,7 +83,12 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Any, Final
 
-from anthill.contracts.enums import BgpPeerState, ConfigSection, CoverageCompleteness
+from anthill.contracts.enums import (
+    BgpPeerState,
+    ConfigSection,
+    CoverageCompleteness,
+    PrefixQuerySemantics,
+)
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.network import ReadRequest
 
@@ -109,8 +114,12 @@ SUPPORTED_OPERATIONS: Final = frozenset(
 # 修改规范化结果的语义契约（输入集合收窄、字段含义变更、字段增删改、缺值语义变化）时
 # 必须同步提升 PARSER_VERSION，否则旧证据会被错误复用；单纯新增兼容输入形态且
 # 归一化后字段与含义不变时不升级（参见《开发规范：版本语义与语义模型装配》§1）。
-PARSER_VERSION: Final = "containerlab-frr-v1"
-SEMANTIC_MODEL_VERSION: Final = "bgp-route-v1"
+#
+# v2：引入前缀查询语义维度（PrefixQuerySemantics）并把它纳入覆盖域。宿主前缀
+# （/32、/128）的读取从“退化精确查询”改为“覆盖前缀语义”，空结果的语义发生
+# 实质变化，故两个版本号都必须提升——旧证据（v1、无语义域）不得被复用。
+PARSER_VERSION: Final = "containerlab-frr-v2"
+SEMANTIC_MODEL_VERSION: Final = "bgp-route-v2"
 PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
 CONFIG_PARSER_VERSION: Final = "containerlab-frr-config-v1"
@@ -151,6 +160,9 @@ class FrrCommand:
             对单邻居详情它只是 Claim 上下文，不是 CLI 选择器。
         peer: 单邻居详情查询的目标邻居地址；其他操作为 ``None``。
         section: 配置查询的切片范围；非配置读取为 ``None``。
+        semantics: 路由查询的前缀查询语义（``EXACT_PREFIX`` / ``COVERING_PREFIXES`` /
+            ``MORE_SPECIFIC_PREFIXES`` / ``LONGEST_PREFIX_MATCH`` / ``FULL_TABLE``）；
+            非路由查询为 ``EXACT_PREFIX``。解析器据此决定保留哪些前缀。
     """
 
     operation: str
@@ -162,6 +174,7 @@ class FrrCommand:
     afi_safi: str = "ipv4"
     peer: IPv4Address | IPv6Address | None = None
     section: ConfigSection | None = None
+    semantics: PrefixQuerySemantics = PrefixQuerySemantics.EXACT_PREFIX
 
     def argv(self) -> tuple[str, ...]:
         r"""返回容器内执行的固定 argv。
@@ -250,17 +263,35 @@ def compile_read(request: ReadRequest) -> FrrCommand:
             raise ContractViolation("BGP route reads require an explicit table in scope")
         if table != _SUPPORTED_TABLE:
             raise ContractViolation(f"only {_SUPPORTED_TABLE} is supported, got {scope.table}")
-        if set(request.args) != {"prefix"}:
-            raise ContractViolation(f"{READ_BGP_ROUTE} accepts only the prefix argument")
+        if set(request.args) not in ({"prefix"}, {"prefix", "semantics"}):
+            raise ContractViolation(
+                f"{READ_BGP_ROUTE} accepts only the prefix and semantics arguments"
+            )
         prefix = _exact_prefix(request.args["prefix"], scope.afi_safi)
+        semantics = _route_semantics_arg(request.args.get("semantics"))
+        if semantics in (
+            PrefixQuerySemantics.COVERING_PREFIXES,
+            PrefixQuerySemantics.LONGEST_PREFIX_MATCH,
+            PrefixQuerySemantics.FULL_TABLE,
+        ):
+            # 覆盖 / 最长匹配 / 整表：读回整张 Loc-RIB 表，解析层按语义局部过滤。
+            command = f"show bgp vrf {vrf} {scope.afi_safi} unicast json"
+        else:
+            # 精确 / 更具体：读“<prefix> 及其更具体子前缀”视图，解析层按语义过滤。
+            # 注意：`longer-prefixes` 只枚举更具体前缀，对 /32 退化为只含 /32 本身，
+            # 因此除非请求语义就是 EXACT/MORE_SPECIFIC，否则宿主查询不能走此命令。
+            command = (
+                f"show bgp vrf {vrf} {scope.afi_safi} unicast {prefix} longer-prefixes json"
+            )
         return FrrCommand(
             READ_BGP_ROUTE,
             "bgpd",
-            f"show bgp vrf {vrf} {scope.afi_safi} unicast {prefix} longer-prefixes json",
+            command,
             request.device,
             prefix,
             vrf,
             scope.afi_safi,
+            semantics=semantics,
         )
 
     raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
@@ -634,6 +665,32 @@ def _exact_prefix(value: object, afi_safi: str) -> IPv4Network | IPv6Network:
     return network
 
 
+def _route_semantics_arg(value: object) -> PrefixQuerySemantics:
+    r"""规范化 `READ_BGP_ROUTE` 请求中的查询语义参数。
+
+    Args:
+        value: `request.args["semantics"]` 的原始值；缺省为 `EXACT_PREFIX`，
+            收到 `PrefixQuerySemantics` 枚举成员或规范化字符串均可。
+
+    Returns:
+        规范化的 `PrefixQuerySemantics`。
+
+    Raises:
+        ContractViolation: 值不是已知语义时。绝不把未知语义静默降级成精确查询——
+            那会把一次“应该查覆盖”的请求错当成“只查精确”，重现退化查询陷阱。
+    """
+    if value is None:
+        return PrefixQuerySemantics.EXACT_PREFIX
+    if isinstance(value, PrefixQuerySemantics):
+        return value
+    if isinstance(value, str):
+        try:
+            return PrefixQuerySemantics(value)
+        except ValueError as exc:
+            raise ContractViolation(f"unknown prefix query semantics: {value!r}") from exc
+    raise ContractViolation(f"invalid prefix query semantics: {value!r}")
+
+
 def _prefix_from_command(command: FrrCommand) -> IPv4Network | IPv6Network:
     if command.prefix is None:
         raise ValueError("BGP route command has no compiled prefix")
@@ -851,13 +908,51 @@ def _optional_as(payload: dict[str, Any], key: str) -> int | None:
     return value
 
 
-def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
-    r"""解析 ``show bgp vrf <vrf> <afi> unicast <prefix> longer-prefixes json``。
+def _route_in_semantics(
+    semantics: PrefixQuerySemantics,
+    target: IPv4Network | IPv6Network,
+    network: IPv4Network | IPv6Network,
+) -> bool:
+    r"""判断路由键 `network` 是否属于请求语义要求的相对位置集合。
 
-    只保留与请求完全一致的前缀（能力契约要求结果作用域不越界）。该前缀视图
-    在 Loc-RIB 中对该前缀是权威的：没有对应 ``routes`` 键即“无该前缀路由”，
-    因此覆盖完整度声明为 ``COMPLETE``；但“选中路径”只由 ``bestpath`` 标记
-    确认为 ``true`` 的路径给出，不推断、不补默认值。
+    Args:
+        semantics: 本次查询的语义。
+        target: 请求的目标前缀。
+        network: 回显中的一条路由键。
+
+    Returns:
+        该路由是否应被纳入本语义的结果集合。整表视图里与目标无关的前缀
+        返回 `False`（跳过而不是报错）；关系判断只在同族内良定义，跨族
+        由调用方先以“回显不可识别”处理。
+    """
+    if semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        return network == target
+    if semantics is PrefixQuerySemantics.MORE_SPECIFIC_PREFIXES:
+        return network != target and _same_family_subnet(network, target)
+    if semantics in (
+        PrefixQuerySemantics.COVERING_PREFIXES,
+        PrefixQuerySemantics.LONGEST_PREFIX_MATCH,
+    ):
+        # 覆盖语义：目标 ⊆ 路由（目标自身如 /32 被 /32 覆盖亦合法）。
+        return _same_family_subnet(target, network)
+    if semantics is PrefixQuerySemantics.FULL_TABLE:
+        return True
+    return False
+
+
+def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析 ``READ_BGP_ROUTE`` 回显并按查询语义过滤。
+
+    两种命令形态（按请求语义选择）都返回 ``{vrfId, vrfName, ..., routes: {...}}``：
+
+    - ``... unicast <prefix> longer-prefixes json``（`EXACT_PREFIX` & `MORE_SPECIFIC_PREFIXES`）
+    - ``... unicast json``（`COVERING_PREFIXES`、`LONGEST_PREFIX_MATCH`、`FULL_TABLE`）
+
+    **语义过滤**：只保留落在 `_route_in_semantics` 相对位置集合里的路由键做
+    bestpath 校验。整表视图里的无关前缀被跳过而不是报错；`EXACT_PREFIX` 空结果
+    在该前缀子树上权威（``COMPLETE``），`COVERING`/`FULL_TABLE` 空结果在整表上
+    权威（表已全量读回时 ``COMPLETE``）。“选中路径”只由 ``bestpath`` 标记确认为
+    ``true`` 的路径给出，不推断、不补默认值。
 
     VRF 身份沿用“回显给出才复核”的纪律：给出 ``vrfName`` 时须等于
     ``command.vrf``，未给出时不伪造确认；地址族由 ``command.afi_safi``
@@ -869,15 +964,26 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
     if not isinstance(routes, dict):
         raise ValueError("BGP prefix view does not contain a route collection")
 
-    selected: list[dict[str, Any]] = []
+    # 子树视图（EXACT / MORE_SPECIFIC）读的是“<前缀> 及其更具体子前缀”：
+    # 回显若出现目标子树之外的前缀，说明读到了错误的表/VRF，必须整体拒绝。
+    # 整表视图（COVERING / LONGEST / FULL_TABLE）天然包含无关前缀，按语义跳过。
+    subtree_scope = command.semantics in (
+        PrefixQuerySemantics.EXACT_PREFIX,
+        PrefixQuerySemantics.MORE_SPECIFIC_PREFIXES,
+    )
+
+    matched: list[IPv4Network | IPv6Network] = []
     for key, paths in routes.items():
         network = _canonical_network(key)
         if network.version != prefix.version:
             raise ValueError(
                 "BGP prefix view returned a route of a different address family"
             )
-        if not _same_family_subnet(network, prefix):
+        if subtree_scope and network != prefix and not _same_family_subnet(network, prefix):
             raise ValueError("BGP prefix view returned a route outside the requested subtree")
+        if not _route_in_semantics(command.semantics, prefix, network):
+            # 整表/覆盖视图里与目标相对位置无关的前缀：跳过，不属于本语义结果。
+            continue
         if not isinstance(paths, list) or not paths:
             raise ValueError(f"BGP prefix view route {key} has no paths")
         for path in paths:
@@ -889,11 +995,20 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
                 or ("bestpath" in path and type(path["bestpath"]) is not bool)
             ):
                 raise ValueError(f"BGP prefix view path for {key} is not recognisable")
-            if network != prefix or path.get("bestpath") is not True:
+            if path.get("bestpath") is not True:
                 continue
             if path.get("valid") is not True:
                 raise ValueError("selected BGP path is not valid; refusing to report it")
-            selected.append({"prefix": str(prefix)})
+            matched.append(network)
+            break
+
+    if (
+        command.semantics is PrefixQuerySemantics.LONGEST_PREFIX_MATCH
+        and matched
+    ):
+        # 最长匹配语义只保留最具体（prefixlen 最大）的覆盖前缀。
+        longest = max(network.prefixlen for network in matched)
+        matched = [network for network in matched if network.prefixlen == longest]
 
     return {
         "scope": {
@@ -902,9 +1017,10 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
             "afi_safi": command.afi_safi,
             "table": _SUPPORTED_TABLE,
             "prefix": str(prefix),
+            "semantics": command.semantics.value,
         },
         "selection": "selected",
-        "routes": selected,
+        "routes": [{"prefix": str(network)} for network in matched],
         "completeness": str(CoverageCompleteness.COMPLETE),
     }
 
@@ -999,6 +1115,11 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
         return _salvage_peer_detail(command, raw)
     if command.operation != READ_BGP_ROUTE or command.prefix is None:
         return None
+    if command.semantics is not PrefixQuerySemantics.EXACT_PREFIX:
+        # 截断打捞只处理“恰好等于目标前缀”的单条记录；其余语义（覆盖/整表/
+        # 更具体/最长匹配）要求整表或子树完整性，截断文本既不能证明“覆盖集合
+        # 无缺失”，也不能证明“唯一最长”，因此一律保持失败（OUTPUT_TRUNCATED）。
+        return None
     prefix = command.prefix
     text = raw.decode("utf-8", errors="ignore")
     if not _truncated_confirms_vrf(text, command.vrf):
@@ -1033,6 +1154,7 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
             "afi_safi": command.afi_safi,
             "table": _SUPPORTED_TABLE,
             "prefix": str(prefix),
+            "semantics": command.semantics.value,
         },
         "selection": "selected",
         "routes": selected,
