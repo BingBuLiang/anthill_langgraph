@@ -642,3 +642,36 @@ def test_active_evidence_rechecks_a_previously_satisfied_query_dependency() -> N
     assert not stale.query_options
     assert not stale.satisfied_needs
     assert {need.need_id for need in stale.unmet_needs} == {"binding", "referenced-object"}
+
+
+@pytest.mark.parametrize("activation", ["TRUE", "FALSE", "UNKNOWN"])
+def test_conditional_activation_and_proof_alternatives(activation) -> None:
+    base = EvidenceNeed(
+        need_id="one", role=RequirementRole.ALTERNATIVE, alternative_group="path",
+        evidence_kind="WITNESS", reason="First proof path",
+    )
+    other = base.model_copy(update={"need_id": "other"})
+    optional = base.model_copy(update={
+        "need_id": "optional", "role": RequirementRole.OPTIONAL, "alternative_group": None,
+    })
+    conditional = base.model_copy(update={
+        "need_id": "conditional", "role": RequirementRole.CONDITIONAL,
+        "alternative_group": None, "activation": activation, "depends_on": ["one"],
+    })
+    option = EvidenceQueryOption(
+        operation=READ_BGP_ROUTE, device=IDENTITY.device, scope=ReadScope(),
+        args={"prefix": str(IDENTITY.prefix)}, need_ids=["other", "optional", "conditional"],
+    )
+    plan = EvidenceRequirementPlan(
+        positive_proof_needs=[base, other, optional, conditional],
+        satisfied_needs={"one": ["confirmed"]}, missing_needs=[other, optional, conditional],
+        query_options=[option],
+    )
+    ready = plan.ready_for_acquisition({"confirmed"})
+    assert ready.has_proof_inputs == (activation == "FALSE")
+    assert [q.need_ids for q in ready.query_options] == (
+        [["conditional"]] if activation == "TRUE" else []
+    )
+    if activation == "UNKNOWN":
+        assert conditional in ready.unmet_needs
+    assert not plan.ready_for_acquisition(set()).has_proof_inputs

@@ -1,12 +1,15 @@
 """In-process Host orchestration for a single Case's verification assignments."""
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Protocol
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import (
+    AdmissionIssue,
     AdmittedClaim,
     PlanAdmissionResult,
     _authorized_option,
@@ -20,13 +23,19 @@ from anthill.case.orchestration.verification_admission import (
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import BudgetResource, TruthValue
-from anthill.contracts.errors import BudgetExceeded, PermissionDenied
+from anthill.contracts.enums import BudgetResource, ObservationStatus, TruthValue
+from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    ClaimProposal,
+    GoalResolutionStatus,
+    ObligationStatus,
+    ObligationTransition,
     VerificationAssignment,
+    VerificationObligation,
     VerificationPlanProposal,
+    VerificationReferenceIssue,
     VerificationReport,
 )
 from anthill.contracts.network import ReadRequest
@@ -34,11 +43,26 @@ from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.ledger import supersede_stale_evidence
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import READ_DEVICE_CONFIG
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.verification.checkers.runtime import VerificationRuntime, resolve_policy_profile
 from anthill.verification.objects import RoutingPolicyIdentity
 from anthill.verification.requirements import EvidenceQueryOption
 from anthill.verification.truth import assertion_truth
+
+type ReadAttemptKey = tuple[str, str | None, str | None]
+
+
+_TRANSITIONS = {
+    ObligationStatus.OPEN: {ObligationStatus.RUNNING, ObligationStatus.BLOCKED},
+    ObligationStatus.RUNNING: {
+        ObligationStatus.OPEN, ObligationStatus.DISCHARGED, ObligationStatus.BLOCKED,
+    },
+    ObligationStatus.DISCHARGED: {ObligationStatus.INVALIDATED},
+    ObligationStatus.BLOCKED: {ObligationStatus.OPEN, ObligationStatus.RUNNING},
+    ObligationStatus.INVALIDATED: {ObligationStatus.OPEN, ObligationStatus.BLOCKED},
+    ObligationStatus.WAIVED: set(),
+}
 
 
 class _VerificationRunner(Protocol):
@@ -113,9 +137,13 @@ class VerificationHost:
         self.permissions = permissions
         self.runtime = runtime
         self.evaluation_for = evaluation_for
-        # Goal 完成判据由 Host 自己维护（见 goal_answered / _record_required_claims），
-        # 不再接受外部注入的“任意 Finding 即视为已回答”式回调。
-        self._required_claims: dict[str, set[str]] = {}
+        self._obligations: dict[str, dict[str, VerificationObligation]] = {}
+        self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
+        self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
+        self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
+        self._attempted: dict[str, set[ReadAttemptKey]] = {}
+        self._retried: dict[str, set[ReadAttemptKey]] = {}
+        self._retry_requested: dict[str, set[str]] = {}
         self._discovery_reads = {
             key: option.model_copy(deep=True) for key, option in (discovery_reads or {}).items()
         }
@@ -133,7 +161,11 @@ class VerificationHost:
         if assignment is None:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
         self._check(assignment)
-        return await agent.run(assignment.model_copy(deep=True))
+        report = await agent.run(assignment.model_copy(deep=True))
+        if report.assignment_ref != assignment_ref:
+            raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
+        self.receive_report(report)
+        return report
 
     def _check(self, assignment: VerificationAssignment) -> None:
         authoritative = self._assignments.get(assignment.assignment_ref)
@@ -160,8 +192,15 @@ class VerificationHost:
         self._usage[lease] = {}
 
     def close(self, assignment: VerificationAssignment) -> None:
+        for item in self.obligations(assignment):
+            if item.status is ObligationStatus.RUNNING:
+                self._transition(assignment, item.claim_id, ObligationStatus.BLOCKED,
+                                 "EXECUTION_INTERRUPTED")
         lease = assignment.budget.lease_ref
         usage = self._usage[lease]
+        for request_id, pending in tuple(self._reads.items()):
+            if pending[0] == assignment.assignment_ref:
+                del self._reads[request_id]
         self.budget.commit(lease, usage)
         del self._usage[lease]
 
@@ -173,6 +212,31 @@ class VerificationHost:
             assignment.issued_at + timedelta(seconds=assignment.budget.wall_time_seconds),
         )
         return max(0.0, (deadline - self.now()).total_seconds())
+
+    def _dependency_issue(
+        self, assignment: VerificationAssignment, index: int, claim_id: str,
+        proposal: ClaimProposal,
+    ) -> AdmissionIssue | None:
+        states = self._obligations.get(assignment.assignment_ref, {})
+        earlier = {item.obligation_id for key, item in states.items() if key != claim_id}
+        refs = proposal.requires_true
+        invalid = tuple(ref for ref in refs if ref not in earlier)
+        previous = states.get(claim_id)
+        if not invalid and len(set(refs)) == len(refs) and (
+            previous is None or set(refs) == set(previous.requires_true)
+        ):
+            return None
+        return AdmissionIssue(
+            "INVALID_OBLIGATION_DEPENDENCY",
+            "Use earlier Host-issued obligation refs and preserve admitted dependencies.",
+            index,
+            reference_issue=VerificationReferenceIssue(
+                field=f"claims[{index}].requires_true",
+                code="INVALID_OBLIGATION_DEPENDENCY",
+                invalid_refs=invalid or refs,
+                reference_source="progress.obligations for this assignment",
+            ),
+        )
 
     def admit(
         self, assignment: VerificationAssignment, proposal: VerificationPlanProposal
@@ -200,28 +264,337 @@ class VerificationHost:
                     subject, args, evaluation, case_id=self.case.case_id,
                 )[0] if record.parser_version in self.runtime.parser_versions
             ),
+            dependency_issue=lambda index, claim_id, claim: self._dependency_issue(
+                assignment, index, claim_id, claim,
+            ),
+            can_reuse=lambda claim_id, evaluation: self._can_reuse(
+                assignment, claim_id, evaluation,
+            ),
             lease_usage=self._usage[assignment.budget.lease_ref],
         )
-        self._record_required_claims(assignment, result)
-        return result
+        if result.plan_error is not None:
+            return result
+        return self._register_admission(assignment, result, proposal)
 
-    def _record_required_claims(
-        self, assignment: VerificationAssignment, result: PlanAdmissionResult
-    ) -> None:
-        r"""登记本 Goal 的**必需 Claim**：被方案标为 `DECISIVE` 的那些。
+    def _can_reuse(
+        self, assignment: VerificationAssignment, claim_id: str, evaluation: EvaluationContext,
+    ) -> bool:
+        states = self._obligations.get(assignment.assignment_ref, {})
+        item = states.get(claim_id)
+        if item is None:
+            return False
+        self._refresh_current(assignment, item)
+        return (
+            states[claim_id].status is ObligationStatus.DISCHARGED
+            and item.evaluation == evaluation
+        )
 
-        Goal 本身不携带 Claim 列表（Claim 由 Agent 每轮提出），所以“这个 Goal 需要
-        回答哪些命题”只能在 Admission 接受方案时累积下来。只把 `DECISIVE` 计入必需：
-        `DEPENDENCY` / `AUXILIARY` 是支撑材料，它们出结果不等于问题被回答。
-
-        这是**只增不减**的集合：后续轮次提出新的决定性 Claim 时，Goal 的完成条件随之
-        变严，而不是被新方案“重置”成一条件就够。
-        """
-        required = self._required_claims.setdefault(assignment.goal.goal_id, set())
+    def _register_admission(
+        self, assignment: VerificationAssignment, result: PlanAdmissionResult,
+        proposal: VerificationPlanProposal,
+    ) -> PlanAdmissionResult:
+        states = self._obligations.setdefault(assignment.assignment_ref, {})
+        admitted = self._admitted.setdefault(assignment.assignment_ref, {})
+        known = {item.obligation_id: item.claim_id for item in states.values()}
+        accepted = []
+        rejected = list(result.rejected)
         for item in result.accepted:
-            if item.proposal.role == "DECISIVE":
-                required.add(item.claim_id)
+            previous = states.get(item.claim_id)
+            refs = item.proposal.requires_true
+            role = item.proposal.role
+            if (previous and previous.role == "DECISIVE") or any(
+                duplicate.claim_id == item.claim_id and duplicate.proposal.role == "DECISIVE"
+                and set(duplicate.proposal.requires_true) == set(refs)
+                for duplicate in result.deduplicated
+            ):
+                role = "DECISIVE"
+            if role != item.proposal.role:
+                item = replace(item, proposal=item.proposal.model_copy(update={"role": role}))
+            if previous is None:
+                identity = "\0".join((
+                    self.case.case_id, assignment.goal.goal_id, assignment.assignment_ref,
+                    item.claim_id,
+                ))
+                states[item.claim_id] = VerificationObligation(
+                    obligation_id=f"ob-{sha256(identity.encode()).hexdigest()}",
+                    goal_id=assignment.goal.goal_id, assignment_ref=assignment.assignment_ref,
+                    claim_id=item.claim_id, role=role, evaluation=item.evaluation,
+                    requires_true=refs, reason_code="ADMITTED",
+                    transitions=(ObligationTransition(
+                        previous=None, status=ObligationStatus.OPEN, reason_code="ADMITTED",
+                        basis_ref=assignment.authorization_ref, recorded_at=self.now(),
+                    ),),
+                )
+            else:
+                self._refresh_current(assignment, previous)
+                previous = states[item.claim_id]
+                if previous.evaluation != item.evaluation:
+                    if previous.status is ObligationStatus.DISCHARGED:
+                        self._transition(
+                            assignment, item.claim_id, ObligationStatus.INVALIDATED,
+                            "CONTEXT_CHANGED", basis_ref=previous.finding_ref, finding_ref=None,
+                        )
+                    self._transition(
+                        assignment, item.claim_id, ObligationStatus.OPEN, "CONTEXT_REVISED",
+                        evaluation=item.evaluation, role=role, finding_ref=None,
+                        basis_ref=(
+                            item.evaluation.semantics_profile_digest or assignment.authorization_ref
+                        ),
+                    )
+                elif previous.role != role:
+                    self._transition(assignment, item.claim_id, previous.status, "ROLE_REVISED",
+                                     role=role, basis_ref=assignment.authorization_ref)
+                elif previous.status is ObligationStatus.INVALIDATED or (
+                    previous.status is ObligationStatus.BLOCKED
+                    and not previous.reason_code.startswith("DEPENDENCY_")
+                    and admitted[item.claim_id].evidence_plan != item.evidence_plan
+                ):
+                    self._transition(
+                        assignment, item.claim_id, ObligationStatus.OPEN, "READMITTED",
+                        basis_ref=assignment.authorization_ref,
+                    )
+            admitted[item.claim_id] = replace(
+                item, proposal=item.proposal.model_copy(deep=True),
+                evidence_plan=item.evidence_plan.model_copy(deep=True),
+            )
+            accepted.append(item)
+        # Earlier obligations keep their identity and Finding history.
+        if result.blocked:
+            for issue in result.blocked:
+                if issue.index is None:
+                    continue
+                candidate = proposal.claims[issue.index]
+                for item in admitted.values():
+                    if item.proposal.claim == candidate.claim:
+                        self._refresh_current(assignment, states[item.claim_id])
+                        if states[item.claim_id].status is not ObligationStatus.DISCHARGED:
+                            self._transition(
+                                assignment, item.claim_id, ObligationStatus.BLOCKED, issue.code,
+                            )
 
+        timeouts = self._timeouts.get(assignment.assignment_ref, {})
+        retries = self._retried.get(assignment.assignment_ref, set())
+        requested = self._retry_requested.setdefault(assignment.assignment_ref, set())
+        for ref in proposal.retry_obligation_refs:
+            if any(key not in retries and known.get(ref) in claim_ids
+                   for key, claim_ids in timeouts.items()):
+                requested.add(ref)
+            else:
+                rejected.append(AdmissionIssue(
+                    "RETRY_NOT_ELIGIBLE", f"No retryable timeout for {ref}.",
+                ))
+        return replace(result, accepted=tuple(accepted), rejected=tuple(rejected))
+
+    def _transition(
+        self, assignment: VerificationAssignment, claim_id: str, status: ObligationStatus,
+        reason: str, *, basis_ref: str | None = None, **updates: object,
+    ) -> None:
+        states = self._obligations[assignment.assignment_ref]
+        previous = states[claim_id]
+        if (
+            previous.status is status and previous.reason_code == reason
+            and previous.transitions[-1].basis_ref == basis_ref and not updates
+        ):
+            return
+        if status is not previous.status and status not in _TRANSITIONS[previous.status]:
+            raise ContractViolation(f"Illegal obligation transition {previous.status} → {status}")
+        event = ObligationTransition(
+            previous=previous.status, status=status, reason_code=reason,
+            basis_ref=basis_ref, recorded_at=self.now(),
+        )
+        states[claim_id] = previous.model_copy(update={
+            "status": status, "reason_code": reason,
+            "transitions": (*previous.transitions, event), **updates,
+        })
+
+    def _refresh_current(
+        self, assignment: VerificationAssignment, item: VerificationObligation,
+    ) -> None:
+        if item.status is not ObligationStatus.DISCHARGED:
+            return
+        admitted = self._admitted[assignment.assignment_ref][item.claim_id]
+        finding = self.runtime.committed_finding(item.finding_ref) if item.finding_ref else None
+        dependency, dependency_ref = self._dependency_state(assignment, item)
+        reason = dependency
+        if reason is None and not self._target_allowed(
+            assignment, _investigation_target(admitted.proposal.claim)
+        ):
+            reason = "SCOPE_REVISED"
+        if reason is None and (finding is None or not self._is_current_evaluation(
+            admitted.proposal.claim, finding
+        )):
+            reason = "FINDING_CONTEXT_CHANGED"
+        if reason:
+            self._transition(
+                assignment, item.claim_id, ObligationStatus.INVALIDATED, reason,
+                basis_ref=dependency_ref or item.finding_ref, finding_ref=None,
+            )
+
+    def revise_scope(
+        self, scope: InvestigationScope,
+    ) -> tuple[VerificationObligation, ...]:
+        """Retire grants superseded by a Host-approved scope revision."""
+        if scope.case_id != self.case.case_id or scope.revision <= self.active_scope.revision:
+            raise PermissionDenied("INVALID_SCOPE_REVISION")
+        self.active_scope = scope
+        revised = []
+        for assignment in self._assignments.values():
+            self.revoked.add(assignment.assignment_ref)
+            for item in self._obligations.get(assignment.assignment_ref, {}).values():
+                status = (
+                    ObligationStatus.INVALIDATED
+                    if item.status in (ObligationStatus.DISCHARGED, ObligationStatus.INVALIDATED)
+                    else ObligationStatus.BLOCKED
+                )
+                self._transition(
+                    assignment, item.claim_id, status, "SCOPE_REVISED",
+                    basis_ref=f"{scope.scope_id}@{scope.revision}", finding_ref=None,
+                )
+            revised.extend(self.obligations(assignment))
+        return tuple(revised)
+
+    def obligations(self, assignment: VerificationAssignment) -> tuple[VerificationObligation, ...]:
+        states = self._obligations.get(assignment.assignment_ref, {})
+        for item in tuple(states.values()):
+            self._refresh_current(assignment, item)
+        return tuple(item.model_copy(deep=True) for item in states.values())
+
+    def refresh_obligations(self) -> tuple[VerificationObligation, ...]:
+        """Expose transitions caused by a later change in current Finding applicability."""
+        revised = []
+        for assignment in self._assignments.values():
+            previous = self._obligations.get(assignment.assignment_ref, {}).copy()
+            revised.extend(
+                item for item in self.obligations(assignment)
+                if item != previous[item.claim_id]
+            )
+        return tuple(revised)
+
+    def refresh(self, assignment: VerificationAssignment) -> PlanAdmissionResult:
+        """Re-run normal admission for the active assignment's canonical proposals."""
+        admitted = self._admitted.get(assignment.assignment_ref, {})
+        proposals = [item.proposal for item in admitted.values()]
+        if not proposals:
+            return PlanAdmissionResult(goal_id=assignment.goal.goal_id)
+        return self.admit(
+            assignment, VerificationPlanProposal(goal_id=assignment.goal.goal_id, claims=proposals)
+        )
+
+    def _dependency_state(
+        self, assignment: VerificationAssignment, item: VerificationObligation,
+    ) -> tuple[str | None, str | None]:
+        refs = set(item.requires_true)
+        if not refs:
+            return None, None
+        basis = None
+        for predecessor in self._obligations[assignment.assignment_ref].values():
+            if predecessor.obligation_id not in refs:
+                continue
+            self._refresh_current(assignment, predecessor)
+            predecessor = self._obligations[assignment.assignment_ref][predecessor.claim_id]
+            if predecessor.status is not ObligationStatus.DISCHARGED or not predecessor.finding_ref:
+                return "DEPENDENCY_PENDING", predecessor.obligation_id
+            finding = self.runtime.committed_finding(predecessor.finding_ref)
+            if finding is None or finding.assertion_truth is not TruthValue.TRUE:
+                return "DEPENDENCY_NOT_TRUE", predecessor.finding_ref
+            basis = predecessor.finding_ref
+        return None, basis
+
+    def ready_to_verify(self, assignment: VerificationAssignment, admitted: AdmittedClaim) -> bool:
+        authoritative = self._admitted.get(assignment.assignment_ref, {}).get(admitted.claim_id)
+        if authoritative != admitted:
+            return False
+        states = self._obligations[assignment.assignment_ref]
+        self._refresh_current(assignment, states[admitted.claim_id])
+        item = states[admitted.claim_id]
+        reason, basis = self._dependency_state(assignment, item)
+        if reason:
+            self._transition(assignment, item.claim_id, ObligationStatus.BLOCKED, reason,
+                             basis_ref=basis)
+            return False
+        if item.status is ObligationStatus.BLOCKED and item.reason_code.startswith("DEPENDENCY_"):
+            self._transition(
+                assignment, item.claim_id, ObligationStatus.OPEN,
+                "DEPENDENCY_SATISFIED", basis_ref=basis,
+            )
+        return True
+
+    def _active_refs(self) -> set[str]:
+        return {
+            record.evidence_id for record in self.runtime.ledger.active_for_case(self.case.case_id)
+            if record.parser_version in self.runtime.parser_versions
+        }
+
+    def read_claims(
+        self, assignment: VerificationAssignment, request: ReadRequest,
+    ) -> frozenset[str]:
+        pending = self._reads.get(request.request_id)
+        if pending is None or pending[0] != assignment.assignment_ref:
+            return frozenset()
+        return frozenset(pending[2])
+
+    def finish_read(
+        self, assignment: VerificationAssignment, request: ReadRequest,
+        observation: ObservationRecord, *, interpretation_failed: bool = False,
+    ) -> None:
+        pending = self._reads.get(request.request_id)
+        if pending is None or pending[0] != assignment.assignment_ref:
+            return
+        if (
+            observation.request_id, observation.case_id, observation.device, observation.operation
+        ) != (request.request_id, request.case_id, request.device, request.operation):
+            raise ContractViolation("Observation does not match the authorized read")
+        del self._reads[request.request_id]
+        _, key, claim_ids = pending
+        if observation.status is ObservationStatus.TIMED_OUT and claim_ids:
+            self._timeouts.setdefault(assignment.assignment_ref, {})[key] = claim_ids
+        if interpretation_failed:
+            reason = "INTERPRETATION_ERROR"
+        elif observation.status is ObservationStatus.SUCCEEDED:
+            reason = "OBSERVATION_RECORDED"
+        else:
+            reason = observation.error_code or observation.status.value
+        status = (
+            ObligationStatus.OPEN if reason == "OBSERVATION_RECORDED" else ObligationStatus.BLOCKED
+        )
+        for claim_id in claim_ids:
+            self._transition(
+                assignment, claim_id, status, reason, basis_ref=observation.observation_id,
+            )
+
+    def stop_unfinished(self, assignment: VerificationAssignment, reason: str) -> None:
+        for item in self.obligations(assignment):
+            if item.status in (ObligationStatus.OPEN, ObligationStatus.RUNNING):
+                self._transition(assignment, item.claim_id, ObligationStatus.BLOCKED, reason)
+
+    def planning_requirements(
+        self, assignment: VerificationAssignment,
+    ) -> tuple[dict[str, object], ...]:
+        available = self._active_refs()
+        result = []
+        for item in self.obligations(assignment):
+            admitted = self._admitted[assignment.assignment_ref][item.claim_id]
+            plan = admitted.evidence_plan.ready_for_acquisition(available)
+            can_read = (
+                item.status is not ObligationStatus.DISCHARGED
+                and self._dependency_state(assignment, item)[0] is None
+            )
+            result.append({
+                "obligation_id": item.obligation_id,
+                "claim": admitted.proposal.claim.model_dump(mode="json"),
+                "semantic_confirmation_pending": admitted.semantic_confirmation_pending,
+                "missing_needs": [need.model_dump(mode="json") for need in plan.missing_needs],
+                "satisfied_need_ids": sorted(plan.satisfied_needs),
+                "candidate_operations": (
+                    sorted({option.operation for option in plan.query_options}) if can_read else []
+                ),
+                "reason": plan.unresolved_reason,
+            })
+        return tuple(result)
+
+    def remaining_budget(self, assignment: VerificationAssignment) -> dict[str, int]:
+        return {quota.resource.value: self._remaining(assignment, quota.resource)
+                for quota in assignment.budget.quotas}
 
     def _remaining(self, assignment: VerificationAssignment, resource: BudgetResource) -> int:
         lease = assignment.budget.lease_ref
@@ -243,7 +616,19 @@ class VerificationHost:
         target = _investigation_target(claim)
         if not self._target_allowed(assignment, target):
             raise PermissionDenied("OUT_OF_GRANTED_SCOPE")
+        if not self.ready_to_verify(assignment, admitted):
+            raise PermissionDenied("OBLIGATION_NOT_READY")
+        state = self._obligations[assignment.assignment_ref][admitted.claim_id]
+        self._refresh_current(assignment, state)
+        state = self._obligations[assignment.assignment_ref][admitted.claim_id]
+        if state.finding_ref is not None and state.status is ObligationStatus.DISCHARGED:
+            reused = self.runtime.committed_finding(state.finding_ref)
+            if reused is not None and self._is_current_evaluation(claim, reused):
+                return reused
         self._charge(assignment, BudgetResource.VERIFY_STEP)
+        if state.status is ObligationStatus.INVALIDATED:
+            self._transition(assignment, admitted.claim_id, ObligationStatus.OPEN, "RECHECK")
+        self._transition(assignment, admitted.claim_id, ObligationStatus.RUNNING, "CHECK_STARTED")
         finding = self.runtime.verify(
             claim,
             admitted.evaluation,
@@ -253,6 +638,22 @@ class VerificationHost:
             parser_version=self.parser_version,
         )
         self._finding_claims[finding.finding_id] = claim.model_copy(deep=True)
+        current = self._is_current_evaluation(claim, finding)
+        if current and finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}:
+            status, reason = ObligationStatus.DISCHARGED, "CURRENT_FINDING"
+        elif (
+            current and finding.assertion_truth is TruthValue.UNKNOWN
+            and admitted.evidence_plan.query_options
+        ):
+            status, reason = ObligationStatus.OPEN, "EVIDENCE_REQUIRED"
+        else:
+            status = ObligationStatus.BLOCKED
+            reason = finding.reason_code or "NO_DECISIVE_FINDING"
+        self._transition(
+            assignment, admitted.claim_id, status, reason,
+            basis_ref=finding.finding_id,
+            finding_ref=finding.finding_id if status is ObligationStatus.DISCHARGED else None,
+        )
         return finding
 
     def record_observation(
@@ -309,30 +710,48 @@ class VerificationHost:
             and target.device not in self.case.task.denied_read_devices
         )
 
+    @staticmethod
+    def _read_attempt_key(
+        option: EvidenceQueryOption, evaluation: EvaluationContext | None,
+    ) -> ReadAttemptKey:
+        config = evaluation.config_epoch if evaluation is not None else None
+        state = (
+            evaluation.state_epoch
+            if evaluation is not None and option.operation != READ_DEVICE_CONFIG
+            else None
+        )
+        return read_option_key(option), config, state
+
     def next_authorized_read(
         self,
         assignment: VerificationAssignment,
         admitted: tuple[AdmittedClaim, ...],
         discovery_intent: str | None,
-        attempted: set[str],
     ) -> tuple[ReadRequest | None, str | None]:
         self._check(assignment)
-        active = {
-            record.evidence_id for record in self.runtime.ledger.active_for_case(self.case.case_id)
-            if record.parser_version in self.runtime.parser_versions
-        }
-        options = [
-            (option, _investigation_target(item.proposal.claim), True)
-            for item in admitted
+        active = self._active_refs()
+        states = {item.claim_id: item for item in self.obligations(assignment)}
+        candidates = admitted
+        options: list[tuple[EvidenceQueryOption, InvestigationTarget | None, str | None]] = [
+            (option, _investigation_target(item.proposal.claim), item.claim_id)
+            for item in candidates
+            if self.ready_to_verify(assignment, item)
+            and states[item.claim_id].status is not ObligationStatus.DISCHARGED
             for option in item.evidence_plan.ready_for_acquisition(active).query_options
         ]
         discovery = self._discovery_reads.get(discovery_intent) if discovery_intent else None
         if discovery is not None:
-            options.append((discovery, _option_target(discovery), False))
+            options.append((discovery, _option_target(discovery), None))
 
+        task = assignment.assignment_ref
+        retries = self._retried.setdefault(task, set())
+        seen = self._attempted.setdefault(task, set())
+        timeouts = self._timeouts.get(task, {})
+        requested = self._retry_requested.get(task, set())
         repeated = False
         needs_verification_budget = False
-        for option, target, requires_verification in options:
+        for option, target, claim_id in options:
+            requires_verification = claim_id is not None
             if target is None or not self._target_allowed(assignment, target):
                 continue
             if not _authorized_option(
@@ -345,8 +764,18 @@ class VerificationHost:
                 and capability.parser_version not in self.runtime.parser_versions
             ):
                 continue
-            key = read_option_key(option)
-            if key in attempted:
+            key = self._read_attempt_key(
+                option, states[claim_id].evaluation if claim_id is not None else None,
+            )
+            eligible_retry = (
+                claim_id is not None and key not in retries and claim_id in timeouts.get(key, ())
+                and states[claim_id].obligation_id in requested
+            )
+            previously_discovered = (key[0], None, None) in seen
+            already_read = key in seen or previously_discovered or (
+                not requires_verification and any(prior[0] == key[0] for prior in seen)
+            )
+            if already_read and not eligible_retry:
                 repeated = True
                 continue
             if (
@@ -367,7 +796,24 @@ class VerificationHost:
                 task_ref=assignment.goal.goal_id,
             )
             self._charge(assignment, BudgetResource.NETWORK_READ)
-            attempted.add(key)
+            if eligible_retry:
+                retries.add(key)
+            seen.add(key)
+            served = tuple(dict.fromkeys(
+                served_claim for candidate, candidate_target, served_claim in options
+                if served_claim is not None
+                and self._read_attempt_key(candidate, states[served_claim].evaluation) == key
+                and candidate_target is not None
+                and _authorized_option(candidate, candidate_target, self.case, assignment,
+                                       self.permissions, self.runtime.resolver)
+            )) if requires_verification else ()
+            self._reads[request.request_id] = (task, key, served)
+            for served_claim in served:
+                self._transition(
+                    assignment, served_claim, ObligationStatus.RUNNING,
+                    "RETRY_STARTED" if eligible_retry else "ACQUISITION_STARTED",
+                    basis_ref=request.request_id,
+                )
             return request, None
         if needs_verification_budget:
             raise BudgetExceeded(BudgetResource.VERIFY_STEP.value)
@@ -377,7 +823,9 @@ class VerificationHost:
 
     def required_claim_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
         r"""本 Goal 目前已知的必需 Claim 身份集合（`DECISIVE` 的那些）。"""
-        return frozenset(self._required_claims.get(assignment.goal.goal_id, ()))
+        return frozenset(
+            item.claim_id for item in self.obligations(assignment) if item.role == "DECISIVE"
+        )
 
     def goal_answered(
         self, assignment: VerificationAssignment, findings: tuple[VerificationFinding, ...]
@@ -393,8 +841,11 @@ class VerificationHost:
             (claim, finding) for finding in findings
             if (claim := self._finding_claims.get(finding.finding_id)) is not None
         )
-        return goal_is_answered(
-            self.required_claim_ids(assignment), self.current_findings(assignment, candidates),
+        required = self.required_claim_ids(assignment)
+        discharged = {item.claim_id for item in self.obligations(assignment)
+                      if item.status is ObligationStatus.DISCHARGED}
+        return required <= discharged and goal_is_answered(
+            required, self.current_findings(assignment, candidates),
         )
 
     def current_findings(
@@ -405,8 +856,15 @@ class VerificationHost:
         """Exclude superseded evidence, scope and evaluation context from goal decisions."""
         return tuple(
             finding for claim, finding in candidates
-            if self._target_allowed(assignment, _investigation_target(claim))
+            if assignment.assignment_ref not in self.revoked
+            and self._target_allowed(assignment, _investigation_target(claim))
             and self._is_current_evaluation(claim, finding)
+            and (
+                (obligation := self._obligations.get(assignment.assignment_ref, {}).get(
+                    finding.claim_id,
+                )) is None
+                or self._dependency_state(assignment, obligation)[0] is None
+            )
         )
 
     def _is_current_evaluation(self, claim: AtomicClaim, finding: VerificationFinding) -> bool:
@@ -460,4 +918,18 @@ class VerificationHost:
         )
 
     def receive_report(self, report: VerificationReport) -> None:
+        assignment = self._assignments.get(report.assignment_ref)
+        if assignment is None:
+            raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
+        if (report.assignment_ref, report.goal_id, report.case_id) != (
+            assignment.assignment_ref, assignment.goal.goal_id, self.case.case_id,
+        ) or report.obligations != self.obligations(assignment):
+            raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
+        if report.status is GoalResolutionStatus.ANSWERED:
+            findings = tuple(
+                finding for ref in report.current_finding_refs
+                if (finding := self.runtime.committed_finding(ref)) is not None
+            )
+            if not self.goal_answered(assignment, findings):
+                raise PermissionDenied("UNGROUNDED_GOAL_ANSWER")
         self.reports[report.assignment_ref] = report.model_copy(deep=True)

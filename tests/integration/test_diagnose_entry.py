@@ -1759,6 +1759,12 @@ async def test_goal_reference_repair_and_result_reuse(
         invalidations = recovered["evidence_invalidations"]
         assert isinstance(invalidations, list)
         assert len(invalidations) == 1
+        obligation_rows = recovered["verification_obligations"]
+        assert isinstance(obligation_rows, list)
+        assert any(
+            isinstance(row, dict) and row.get("status") == "INVALIDATED"
+            for row in obligation_rows
+        )
         assert not outcome.context_pack or not outcome.context_pack.finding_summary
         return
     progress = [
@@ -1936,7 +1942,11 @@ async def test_policy_verification_through_case_application(
 
     from anthill.case.orchestration.verification_host import VerificationHost
     from anthill.case.policies.resolution import HostPolicy
-    from anthill.contracts.goals import VerificationPlanProposal
+    from anthill.contracts.goals import (
+        ObligationStatus,
+        VerificationObligation,
+        VerificationPlanProposal,
+    )
     from anthill.contracts.relations import NetworkRelationType
     from anthill.verification.semantics import SemanticsProfileRegistry
 
@@ -2055,6 +2065,23 @@ async def test_policy_verification_through_case_application(
         assert set(resolved) == {TruthValue.TRUE, TruthValue.FALSE}
         assert resolved[TruthValue.TRUE].evidence_refs == resolved[TruthValue.FALSE].evidence_refs
         assert "status: ANSWERED" in (result.rendered_answer or "")
+        recovered = recover_diagnosis_trace(
+            SQLiteDomainStore(tmp_path / "policy.sqlite3"), result.case_id,
+        )
+        raw_obligations = recovered["verification_obligations"]
+        assert isinstance(raw_obligations, list) and len(raw_obligations) == 2
+        obligations = [VerificationObligation.model_validate(item) for item in raw_obligations]
+        assert {item.finding_ref for item in obligations} == {
+            item.finding_id for item in resolved.values()
+        }
+        for item in obligations:
+            assert item.status is ObligationStatus.DISCHARGED
+            assert item.evaluation.semantics_profile_digest
+            transitions = [event.reason_code for event in item.transitions]
+            assert transitions[0] == "ADMITTED"
+            assert transitions[-1] == "CURRENT_FINDING"
+            assert transitions.count("ACQUISITION_STARTED") == 1
+            assert transitions.count("CONTEXT_REVISED") == 1
         return
     assert len({finding.claim_id for finding in findings}) == 1
     if truth is TruthValue.TRUE:

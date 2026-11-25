@@ -1,7 +1,7 @@
 """Verification planning interface and deterministic fake."""
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from anthill.contracts.context_pack import ContextPack
@@ -10,12 +10,13 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationGoal,
+    VerificationObligation,
     VerificationPlanProposal,
     VerificationReferenceIssue,
 )
 from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.verification.checkers.runtime import VerificationRuntime
 from anthill.verification.plan_prompt import build_verification_plan_prompt
-from anthill.verification.predicates import PredicateRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,9 @@ class VerificationProgress:
     observed_evidence: tuple[EvidenceRecord, ...] = ()
     read_statuses: tuple[str, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
+    obligations: tuple[VerificationObligation, ...] = ()
+    remaining_budget: dict[str, int] = field(default_factory=dict)
+    requirements: tuple[dict[str, object], ...] = ()
 
 
 class PlannerExhausted(Exception):
@@ -60,14 +64,17 @@ class ModelVerificationPlanner:
         self,
         model: StructuredModel,
         assignment: VerificationAssignment,
-        registry: PredicateRegistry,
+        runtime: VerificationRuntime,
         context: ContextPack,
         *,
         record: Callable[[str, VerificationPlanProposal], None],
     ) -> None:
         self._model = model
         self._assignment = assignment
-        self._instructions = build_verification_plan_prompt(registry, include_output_schema=False)
+        self._runtime = runtime
+        self._instructions = build_verification_plan_prompt(
+            runtime.resolver.predicates, include_output_schema=False,
+        )
         self._context = context
         self._record = record
 
@@ -78,23 +85,16 @@ class ModelVerificationPlanner:
             "diagnosis.verifier",
             self._instructions
             + (
-                "\nFor this experiment propose only EXISTS for BGP_ROUTE in loc_rib and "
-                "EQUALS on BGP_PEER session_state. Match exact granted targets. Prefer one "
-                "decisive claim per goal. If the question requires unsupported checks, "
-                "describe the missing capability in stopping_rationale. A proxy check is "
-                "DEPENDENCY or AUXILIARY. Only a direct measurement of the goal observable "
-                "can be DECISIVE. Peer state and Loc-RIB presence are both proxies for policy "
-                "binding, policy evaluation, or advertisement. "
-                "Copy every identity key from the exact target into subject.identity, including "
-                "device, vrf and afi_safi even if also in scope. For BGP_ROUTE this includes "
-                "table and prefix. For BGP_PEER this includes peer. "
-                "Use an empty args object for EXISTS and claim.scope.device for the device. "
-                "Do not propose wildcards or discovery: this worker has exact targets. "
-                "Copy addresses_refs only from allowed_addresses_refs. Goal evidence_refs, "
-                "finding_refs, object_refs and goal_id are context, never addresses_refs. "
-                "If progress contains reference_issues, repair those fields before retrying. "
-                'For an unanswerable goal return {"goal_id":"<copy the goal id>",'
-                '"stopping_rationale":"<specific missing capability>"} alone.'
+                "\nMatch exact granted targets and use schema identity keys and typed args. "
+                "Only direct checks of the Goal's observable may be DECISIVE. "
+                "A capability entry describes installation and authorization, while progress "
+                "reports evidence and semantics currently established for each obligation. "
+                "For policy, an unconfirmed profile may become known through a permitted "
+                "configuration read. Unsupported scopes and semantics must stop that branch. "
+                "Do not invent a discovery permission. Copy addresses_refs only from "
+                "allowed_addresses_refs. Repair structured reference issues before retrying. "
+                "Consult obligations, remaining budget and requirement gaps to choose work. "
+                "For an unanswerable goal, submit goal_id and a specific stopping_rationale."
             ),
             {
                 "goal": goal,
@@ -106,8 +106,47 @@ class ModelVerificationPlanner:
                 ],
                 "context": self._context.model_dump(mode="json", exclude_defaults=True),
                 "progress": progress,
+                "verification_capabilities": self._capabilities(),
             },
             VerificationPlanProposal,
         )
         self._record("verification_plan", proposal)
         return proposal
+
+    def _capabilities(self) -> list[dict[str, object]]:
+        installed = self._runtime.checker_ids
+        available = self._runtime.resolver.capabilities.operations
+        approved = self._assignment.allowed_operations
+        capabilities = []
+        for spec in self._runtime.resolver.predicates.specifications:
+            operations = set(spec.acquisition_operations) & available
+            model = spec.semantic_model
+            profiles = [
+                profile for profile in self._runtime.profiles.all_profiles()
+                if model is not None and model.accepts(profile) and profile.platform_versions
+            ]
+            capabilities.append({
+                "predicate": spec.name.value,
+                "object_type": spec.subject_type.value,
+                "checker_id": spec.checker_id,
+                "checker_installed": spec.checker_id in installed,
+                "platform_read_operations": sorted(operations),
+                "authorized_operations": sorted(operations & approved),
+                "semantic_scope": None if model is None else {
+                    "model_version": model.model_version,
+                    "afi_safi": sorted(model.afi_safi),
+                    "stages": sorted(model.stages),
+                    "features": sorted(model.supported_features),
+                    "approved_profiles": [
+                        {
+                            "profile_id": item.profile_id,
+                            "platform": item.platform,
+                            "platform_versions": item.platform_versions,
+                            "config_views": sorted(item.parser.config_views),
+                        }
+                        for item in profiles
+                    ],
+                    "confirmation": "AWAITING_ATTESTATION" if profiles else "NO_APPROVED_PROFILE",
+                },
+            })
+        return capabilities

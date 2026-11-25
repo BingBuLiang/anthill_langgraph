@@ -13,6 +13,7 @@ from anthill.case.context_pack import aggregate_hypothesis_lineage, build_contex
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.orchestration.verification_admission import stable_claim_id
+from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
@@ -359,6 +360,7 @@ async def run_diagnosis(
     current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = {}
     known_hypotheses: set[str] = set()
     goal_ids: set[str] = set()
+    assignment_hosts: list[VerificationHost] = []
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
     approved_turn: DiagnosisTurn | None = None
     known_results: set[tuple[str, TruthValue]] = set()
@@ -375,6 +377,12 @@ async def run_diagnosis(
         budget_revision, _ = tx.budget(case.case_id, "VERIFICATION")
 
     def current_pairs() -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
+        revised: list[JsonValue] = [
+            item.model_dump(mode="json")
+            for host in assignment_hosts for item in host.refresh_obligations()
+        ]
+        if revised:
+            trace.append("verification_obligations_revised", {"obligations": revised})
         return tuple((claim, finding) for claim, finding, applies in current.values() if applies())
 
     def pack() -> ContextPack:
@@ -553,6 +561,14 @@ async def run_diagnosis(
 
         trace.append("scope_revised", candidate.model_dump(mode="json"), commit=persist_scope)
         scope = candidate
+        for host in assignment_hosts:
+            revised = host.revise_scope(scope)
+            if revised:
+                trace.append("verification_obligations_revised", {
+                    "scope_ref": scope.scope_id, "scope_revision": scope.revision,
+                    "obligations": [item.model_dump(mode="json") for item in revised],
+                })
+        assignment_hosts.clear()
         current.clear()
         record_progress(scope_changed=True)
         return f"SCOPE_REVISED: {scope.scope_id} revision {scope.revision}"
@@ -649,6 +665,8 @@ async def run_diagnosis(
                     reused = report.model_copy(
                         update={
                             "goal_id": goal.goal_id,
+                            "obligations": (),
+                            "reused_goal_ref": report.goal_id,
                             "stop_reason": "REUSED_RESULT",
                             "reason_codes": ("REUSED_RESULT",),
                             "rounds": 0,
@@ -676,10 +694,11 @@ async def run_diagnosis(
             commit=persist_budget,
         )
         goal_ids.add(goal.goal_id)
+        assignment_hosts.append(assembly.host)
         planner = ModelVerificationPlanner(
             model,
             assembly.assignment,
-            assembly.host.runtime.resolver.predicates,
+            assembly.host.runtime,
             context,
             record=trace.record,
         )
@@ -707,7 +726,13 @@ async def run_diagnosis(
             if report is None:
                 trace.append(
                     "verification_interrupted",
-                    {"assignment_ref": assembly.assignment.assignment_ref},
+                    {
+                        "assignment_ref": assembly.assignment.assignment_ref,
+                        "obligations": [
+                            item.model_dump(mode="json")
+                            for item in assembly.host.obligations(assembly.assignment)
+                        ],
+                    },
                     commit=persist_verification,
                 )
                 return

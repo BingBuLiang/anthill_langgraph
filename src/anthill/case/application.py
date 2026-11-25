@@ -113,6 +113,7 @@ from anthill.contracts.goals import (
     VerificationGoal,
     VerificationPlanProposal,
     VerificationPurpose,
+    VerificationReport,
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
@@ -791,7 +792,7 @@ class VerificationCaseApplication:
 
         if self._domain_store is not None:
             await to_thread(
-                self._persist_verification, self._domain_store, case, assembly, committed
+                self._persist_verification, self._domain_store, case, assembly, committed, report
             )
 
         return CaseRunResult(
@@ -846,6 +847,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         assembly: _Assembly,
         findings: Mapping[str, VerificationFinding],
+        report: VerificationReport,
     ) -> None:
         with store.transaction() as tx:
             VerificationCaseApplication._persist_material(
@@ -860,6 +862,11 @@ class VerificationCaseApplication:
             )
             for finding in findings.values():
                 tx.append_finding(case.case_id, finding)
+            tx.append_diagnosis_event(case.case_id, len(tx.diagnosis_events(case.case_id)) + 1, {
+                "kind": "verification_report",
+                "recorded_at": datetime.now(UTC).isoformat(),
+                "payload": report.model_dump(mode="json"),
+            })
             tx.replace(
                 CaseRecord(
                     case_id=case.case_id,

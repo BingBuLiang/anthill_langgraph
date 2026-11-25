@@ -59,6 +59,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import ObjectType, PredicateName
 from anthill.contracts.errors import ContractViolation, InvalidClaim
+from anthill.network.capabilities import READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.objects import ObjectSchemaRegistry
@@ -82,6 +83,7 @@ class PredicateSpec:
     checker_id: str
     semantic_model: SemanticModelDescriptor | None = None
     checker_version: str = "1"  # Implementation release, independent of model and dispatch ID.
+    acquisition_operations: tuple[str, ...] = ()
 
     @property
     def key(self) -> PredicateKey:
@@ -93,6 +95,9 @@ class PredicateRegistry:
     def __init__(self, objects: ObjectSchemaRegistry | None = None) -> None:
         self._specs: dict[PredicateKey, PredicateSpec] = {}
         self._objects = objects if objects is not None else ObjectSchemaRegistry()
+
+    def identity_schema(self, object_type: ObjectType) -> dict[str, object]:
+        return self._objects.identity_schema(object_type)
 
     def register(self, spec: PredicateSpec) -> None:
         if spec.key in self._specs:
@@ -186,6 +191,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.BGP_ROUTE,
             args_model=ExistsArgs,
             checker_id="core.exists.v1",
+            acquisition_operations=(READ_BGP_ROUTE,),
             checker_version="2",
         )
     )
@@ -195,6 +201,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.BGP_PEER,
             args_model=EqualsArgs,
             checker_id="core.equals.v1",
+            acquisition_operations=(READ_BGP_PEER,),
             checker_version="2",
         )
     )
@@ -204,6 +211,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             subject_type=ObjectType.ROUTING_POLICY,
             args_model=PolicyEvaluatesToArgs,
             checker_id=FRR_PREFIX_MODEL.evaluator_id,
+            acquisition_operations=(READ_DEVICE_CONFIG,),
             checker_version="2",
             semantic_model=FRR_PREFIX_MODEL,
         )

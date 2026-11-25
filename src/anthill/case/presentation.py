@@ -193,6 +193,14 @@ def render_verification_report(
     if report.evidence_reason_codes:
         lines.append("evidence selection: " + ", ".join(report.evidence_reason_codes))
 
+    if report.obligations:
+        lines.append("verification obligations:")
+        lines.extend(
+            f"- {item.obligation_id}: {item.role} {item.status.value} ({item.reason_code})"
+            + (f" / finding={item.finding_ref}" if item.finding_ref else "")
+            for item in report.obligations
+        )
+
     lines.append("findings:")
     if not report.finding_refs:
         lines.append("- (none)")

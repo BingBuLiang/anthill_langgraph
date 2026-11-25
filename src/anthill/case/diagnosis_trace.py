@@ -57,6 +57,16 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
             case = tx.get(case_id)
         except KeyError:
             case = None
+        obligations = {}
+        for event in events:
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            rows = payload.get("obligations", [])
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and isinstance(ref := row.get("obligation_id"), str):
+                        obligations[ref] = row
         evidence = tx.evidence(case_id, include_invalid=True)
         budgets: dict[str, JsonValue] = {}
         for stage in ("DISCOVERY", "VERIFICATION"):
@@ -89,6 +99,7 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
                 None,
             ),
             "events": list(events),
+            "verification_obligations": list(obligations.values()),
             "discovery_rounds": [
                 item.model_dump(mode="json") for item in tx.discovery_rounds(case_id)
             ],

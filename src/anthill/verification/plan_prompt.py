@@ -25,6 +25,7 @@ def build_verification_plan_prompt(
             "predicate": spec.name.value,
             "object_type": spec.subject_type.value,
             "args": spec.args_model.model_json_schema(),
+            "identity": predicates.identity_schema(spec.subject_type),
         }
         for spec in predicates.specifications
     ]
@@ -45,6 +46,10 @@ def build_verification_plan_prompt(
             "Return proposal JSON only. Omit Findings, evidence IDs, claim truth, "
             "execution approvals, and raw CLI commands.",
             "Revise rejected claims using Host feedback and the current registry.",
+            "Use requires_true only for a genuine execution prerequisite on an earlier "
+            "Host-issued obligation in this assignment. It requires a current TRUE finding.",
+            "Suggest retries only through retry_obligation_refs for a reported timeout. "
+            "The Host authorizes a bounded retry. It does not accept proposed lifecycle states.",
             "Use stopping_rationale alone when proposing a stop. The upper-layer Host decides.",
             "Registered predicate and argument schemas",
             json.dumps(supported, sort_keys=True),

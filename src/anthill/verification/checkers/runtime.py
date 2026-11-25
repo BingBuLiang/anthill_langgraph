@@ -428,6 +428,9 @@ class VerificationRuntime:
     def checker_ids(self) -> frozenset[str]:
         return frozenset(self._checkers)
 
+    def committed_finding(self, finding_id: str) -> VerificationFinding | None:
+        return self._store.get(finding_id)
+
     def is_committed(self, finding: VerificationFinding) -> bool:
         stored = self._store.get(finding.finding_id)
         return stored is not None and _decisive_content(stored) == _decisive_content(finding)

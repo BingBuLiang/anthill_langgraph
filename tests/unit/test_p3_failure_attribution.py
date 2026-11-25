@@ -43,7 +43,6 @@ from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )
-from anthill.diagnosis.hypothesis_verification.agent import _claims_served_by
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
@@ -300,7 +299,7 @@ def _harness(plans: list[VerificationPlanProposal], adapter) -> tuple:
 
 
 # --------------------------------------------------------------------------- #
-# §6.2 精确归因：_claims_served_by 按查询反查被准入 Claim 义务
+# §6.2 精确归因：Host 在授权时记录关联的 Claim 义务
 # --------------------------------------------------------------------------- #
 def _read_request(prefix: str) -> ReadRequest:
     return ReadRequest(
@@ -323,8 +322,12 @@ def test_claims_served_by_returns_only_the_serving_claim() -> None:
     (a, b) = admission.accepted
     assert a.claim_id != b.claim_id
 
-    served_a = _claims_served_by(admission, _read_request(PREFIX_A))
-    served_b = _claims_served_by(admission, _read_request(PREFIX_B))
+    request_a, reason = host.next_authorized_read(assignment, (a,), None)
+    assert request_a is not None, reason
+    request_b, reason = host.next_authorized_read(assignment, (b,), None)
+    assert request_b is not None, reason
+    served_a = host.read_claims(assignment, request_a)
+    served_b = host.read_claims(assignment, request_b)
     assert served_a == frozenset({a.claim_id})
     assert served_b == frozenset({b.claim_id})
     assert served_a != served_b
@@ -350,7 +353,9 @@ def test_claims_served_by_returns_all_claims_sharing_the_query() -> None:
     # 两条 Claim 的查询选项键一致（共享同一条查询）。
     assert len(option_keys) == 1
 
-    served = _claims_served_by(admission, _read_request(PREFIX_A))
+    request, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    assert request is not None, reason
+    served = host.read_claims(assignment, request)
     assert served == frozenset(ids)
 
 
@@ -359,7 +364,7 @@ def test_claims_served_by_is_empty_for_non_claim_request() -> None:
     plans = [_plan(prefixes=(PREFIX_A,))]
     host, _, _, assignment = _harness(plans, FakeReadGateway({("CE", READ_BGP_ROUTE): {}}))
     host.begin(assignment)
-    admission = host.admit(assignment, plans[0])
+    host.admit(assignment, plans[0])
     orphan = ReadRequest(
         request_id="discovery",
         case_id="case",
@@ -368,7 +373,7 @@ def test_claims_served_by_is_empty_for_non_claim_request() -> None:
         scope=READ_SCOPE,
         args={"prefix": "192.0.2.0/24"},
     )
-    assert _claims_served_by(admission, orphan) == frozenset()
+    assert not host.read_claims(assignment, orphan)
 
 
 # --------------------------------------------------------------------------- #
@@ -653,6 +658,7 @@ def test_annotation_never_touches_decisive_or_truth_fields() -> None:
 
 
 async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation() -> None:
+    from anthill.contracts.goals import ObligationStatus
     from anthill.evidence.ledger import InvalidationKind
 
     plan = _plan(prefixes=(PREFIX_A,))
@@ -675,12 +681,18 @@ async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation(
     tampered = finding.model_copy(update={"checker_version": "unexpected"})
     assert not host.current_findings(assignment, ((admitted.proposal.claim, tampered),))
 
+    (completed,) = host.obligations(assignment)
+    assert completed.status is ObligationStatus.DISCHARGED
+
     opposing = witness.model_copy(update={
         "evidence_id": "opposing", "fact": {**witness.fact, "present": False},
     })
     host.runtime.ledger.append_once(opposing)
     assert not host.current_findings(assignment, current)
     assert not host.goal_answered(assignment, (finding,))
+    (invalidated,) = host.obligations(assignment)
+    assert invalidated.status is ObligationStatus.INVALIDATED
+    assert invalidated.transitions[-1].basis_ref == finding.finding_id
     (updated,) = host.admit(assignment, plan).accepted
     conflict = host.verify(assignment, updated)
     assert conflict.assertion_truth is TruthValue.INCONSISTENT
@@ -695,6 +707,9 @@ async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation(
     (refreshed,) = host.admit(assignment, plan).accepted
     current_result = host.verify(assignment, refreshed)
     assert current_result.assertion_truth is TruthValue.FALSE
+    (recompleted,) = host.obligations(assignment)
+    assert recompleted.obligation_id == completed.obligation_id
+    assert recompleted.finding_ref == current_result.finding_id
     assert current_result.evidence_reasons[witness.evidence_id] == "LEDGER.EVIDENCE_INVALID"
     assert current_result.claim_id == finding.claim_id
     historical = host.runtime.verify(

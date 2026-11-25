@@ -210,6 +210,8 @@ def admit_verification_plan(
     profiles: SemanticsProfileRegistry | None = None,
     approved_parsers: frozenset[str] = frozenset(),
     known_claim_ids: Mapping[str, str] | None = None,
+    dependency_issue: Callable[[int, str, ClaimProposal], AdmissionIssue | None] | None = None,
+    can_reuse: Callable[[str, EvaluationContext], bool] | None = None,
     lease_usage: Mapping[BudgetResource, int] | None = None,
 ) -> PlanAdmissionResult:
     """Process an Agent proposal using Host-owned assignment, context, and registries.
@@ -249,6 +251,7 @@ def admit_verification_plan(
     assert assignment is not None
 
     accepted: list[AdmittedClaim] = []
+    pending_budget: list[AdmittedClaim] = []
     rejected: list[AdmissionIssue] = []
     blocked: list[AdmissionIssue] = []
     duplicates: list[DuplicateClaim] = []
@@ -269,6 +272,7 @@ def admit_verification_plan(
                     "role": proposal.role,
                     "relevance": proposal.relevance,
                     "addresses_refs": proposal.addresses_refs,
+                    "requires_true": proposal.requires_true,
                 }
             )
         except IncompleteObjectIdentity as exc:
@@ -298,6 +302,10 @@ def admit_verification_plan(
             )
             continue
 
+        if dependency_issue and (dependency := dependency_issue(index, key, proposal)):
+            rejected.append(dependency)
+            continue
+
         target = _investigation_target(claim)
         if (
             target is None
@@ -318,6 +326,13 @@ def admit_verification_plan(
 
         previous = seen.get(key)
         if previous is not None:
+            if set(previous.proposal.requires_true) != set(proposal.requires_true):
+                rejected.append(AdmissionIssue(
+                    "INVALID_OBLIGATION_DEPENDENCY",
+                    "Duplicate claims must agree on obligation dependencies.",
+                    index,
+                ))
+                continue
             duplicates.append(DuplicateClaim(index, previous.claim_id, previous.index, proposal))
             continue
 
@@ -380,7 +395,7 @@ def admit_verification_plan(
             )
             continue
 
-        usable_evidence = bool(preview.satisfied_needs and not preview.missing_needs)
+        usable_evidence = preview.has_proof_inputs
         if semantic_issue is not None and not usable_evidence:
             blocked.append(semantic_issue)
             continue
@@ -402,10 +417,13 @@ def admit_verification_plan(
             )
             blocked.append(AdmissionIssue(code, reason, index))
             continue
+        reusable = can_reuse is not None and can_reuse(key, evaluation)
         resources = (BudgetResource.VERIFY_STEP,)
         if not usable_evidence:
             resources += (BudgetResource.NETWORK_READ,)
-        if not _budget_covers(assignment, case_budget, resources, accepted, options, lease_usage):
+        if not reusable and not _budget_covers(
+            assignment, case_budget, resources, pending_budget, options, lease_usage,
+        ):
             blocked.append(
                 AdmissionIssue(
                     "BUDGET_EXCEEDED", "The active assignment lease has insufficient quota.", index
@@ -430,6 +448,8 @@ def admit_verification_plan(
             spec.semantic_model is not None and evaluation.semantics_profile_id is None,
         )
         accepted.append(admitted)
+        if not reusable:
+            pending_budget.append(admitted)
         seen[key] = admitted
 
     return PlanAdmissionResult(

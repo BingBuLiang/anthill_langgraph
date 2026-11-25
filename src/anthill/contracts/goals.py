@@ -13,7 +13,7 @@ from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.evidence import Coverage
+from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.scopes import InvestigationScope
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
@@ -194,13 +194,50 @@ class VerificationGoalResult(StrictModel):
 ProposalText = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 
 
+ClaimRole = Literal["DECISIVE", "DEPENDENCY", "AUXILIARY"]
+
+
+class ObligationStatus(StrEnum):
+    OPEN = "OPEN"
+    RUNNING = "RUNNING"
+    DISCHARGED = "DISCHARGED"
+    BLOCKED = "BLOCKED"
+    INVALIDATED = "INVALIDATED"
+    WAIVED = "WAIVED"
+
+
+class ObligationTransition(StrictModel):
+    previous: ObligationStatus | None
+    status: ObligationStatus
+    reason_code: Ref
+    basis_ref: Ref | None = None
+    recorded_at: AwareDatetime
+
+
+class VerificationObligation(StrictModel):
+    """Host-owned responsibility with an audit projection; findings stay in their store."""
+
+    obligation_id: Ref
+    goal_id: Ref
+    assignment_ref: Ref
+    claim_id: Ref
+    role: ClaimRole
+    evaluation: EvaluationContext
+    requires_true: tuple[Ref, ...] = ()
+    status: ObligationStatus = ObligationStatus.OPEN
+    finding_ref: Ref | None = None
+    reason_code: Ref
+    transitions: tuple[ObligationTransition, ...]
+
+
 class ClaimProposal(StrictModel):
     """Agent's assessment of a claim's relevance to its assigned goal."""
 
     claim: AtomicClaim
-    role: Literal["DECISIVE", "DEPENDENCY", "AUXILIARY"]
+    role: ClaimRole
     relevance: ProposalText
     addresses_refs: tuple[ProposalText, ...] = ()
+    requires_true: tuple[ProposalText, ...] = ()
 
 
 class VerificationReferenceIssue(StrictModel):
@@ -217,11 +254,15 @@ class _PlanEnvelope(StrictModel):
     goal_id: ProposalText
     discovery_intent: ProposalText | None = None
     stopping_rationale: ProposalText | None = None
+    retry_obligation_refs: tuple[ProposalText, ...] = ()
 
     def check_work(self, has_claims: bool) -> None:
-        if not (has_claims or self.discovery_intent or self.stopping_rationale):
+        if not (has_claims or self.discovery_intent or self.stopping_rationale
+                or self.retry_obligation_refs):
             raise ValueError("Plan must propose claims, discovery, or stopping")
-        if self.stopping_rationale and (has_claims or self.discovery_intent):
+        if self.stopping_rationale and (
+            has_claims or self.discovery_intent or self.retry_obligation_refs
+        ):
             raise ValueError("Stopping proposal cannot include new work")
 
 
@@ -255,6 +296,8 @@ class VerificationReport(VerificationGoalResult):
     unresolved_conditions: tuple[Ref, ...] = ()
     evidence_reason_codes: tuple[Ref, ...] = ()
     current_finding_refs: tuple[Ref, ...] = ()
+    obligations: tuple[VerificationObligation, ...] = ()
+    reused_goal_ref: Ref | None = None
     contradiction_refs: tuple[Ref, ...] = ()
     observation_refs: tuple[Ref, ...] = ()
     read_statuses: tuple[Ref, ...] = ()

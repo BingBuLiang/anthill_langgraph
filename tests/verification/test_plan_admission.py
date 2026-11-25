@@ -485,3 +485,149 @@ def test_readmission_changes_profile_digest_and_preserves_claim_and_previous_fin
     assert restored.checker_identity == historical.checker_id
     assert restored.checker_implementation_version is None
     assert restored.evaluation.semantics_profile_digest is None
+
+
+@pytest.mark.parametrize(
+    ("material", "activation", "missing", "proved"),
+    [
+        ("none", "UNKNOWN", "routing_policy.sequence_inventory", False),
+        ("without-reference", "FALSE", None, True),
+        ("complete", "TRUE", None, True),
+        ("missing-list", "TRUE", "routing_policy.referenced_lists", False),
+    ],
+)
+def test_policy_inventory_controls_conditional_prefix_list_need(
+    host, material, activation, missing, proved,
+) -> None:
+    from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
+
+    from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
+
+    raw = SAMPLE_BGP_RAW
+    if material == "without-reference":
+        raw = b"\n".join(
+            line for line in raw.split(b"\n")
+            if line not in {b" match ip address prefix-list P", b" match ip address prefix-list Q"}
+        )
+    claim = AtomicClaim.model_validate(policy()["claim"])
+    evidence = () if material == "none" else produce_config_material(
+        raw, host["case"].case_id, "obs:config", "CE",
+    )[1]
+    if material == "missing-list":
+        evidence = tuple(record for record in evidence if record.fact.get("name") != "Q")
+    resolver = EvidenceRequirementResolver(containerlab_capabilities())
+    plan = resolver.resolve(
+        claim, host["evaluation_for"](claim), case_id=host["case"].case_id, evidence=evidence,
+    )
+    conditional = next(
+        need for need in plan.positive_proof_needs
+        if need.need_id == "routing_policy.referenced_lists"
+    )
+    assert conditional.activation == activation
+    assert plan.has_proof_inputs == proved
+    ready = plan.ready_for_acquisition()
+    assert [(q.operation, q.need_ids) for q in ready.query_options] == (
+        [(READ_DEVICE_CONFIG, [missing])] if missing else []
+    )
+    if material == "missing-list":
+        assert plan.unresolved_reason and "prefix-list:Q" in plan.unresolved_reason
+
+
+async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestation(host) -> None:
+    from pathlib import Path
+    from typing import cast
+
+    from fixtures.config_evidence import sample_config_payload
+    from pydantic import BaseModel
+
+    from anthill.case.context_pack import ContextPack
+    from anthill.case.orchestration.verification_host import VerificationHost
+    from anthill.contracts.enums import TruthValue
+    from anthill.contracts.goals import GoalResolutionStatus, ObligationStatus
+    from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
+    from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
+    from anthill.evidence.interpreter import ObservationInterpreter
+    from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.evidence.observations import InMemoryObservationStore
+    from anthill.network.adapters.fake import FakeReadGateway
+    from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
+    from anthill.network.frr import CONFIG_PARSER_VERSION
+    from anthill.network.gateway import GatekeepingReadGateway
+    from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+    from anthill.verification.semantics import SemanticsProfileRegistry
+
+    case, scope = host["case"], host["active_scope"]
+    goal = host["assignments"]["assignment"].goal
+    caps = containerlab_capabilities()
+    operations = {READ_DEVICE_CONFIG}
+    quotas = {BudgetResource.NETWORK_READ: 1, BudgetResource.VERIFY_STEP: 2}
+    budget = BudgetLedger(quotas)
+    assignment = issue_verification_assignment(
+        goal=goal, case=case, requested_scope=scope, active_scope=scope, granted_scope=scope,
+        requested_operations=operations, host_authorized_operations=operations,
+        installed_operations=caps.operations, case_budget=budget, quotas=quotas,
+        assignment_ref="model-assignment", authorization_ref="auth", budget_lease_ref="lease",
+        now=NOW, deadline=NOW + timedelta(minutes=1), wall_time_seconds=60,
+    )
+    profiles = SemanticsProfileRegistry.load_directory(
+        Path(__file__).resolve().parents[2] / "config/semantics"
+    )
+    store = MemoryFindingStore()
+    runtime = VerificationRuntime(
+        resolver=EvidenceRequirementResolver(caps), ledger=InMemoryEvidenceLedger(), store=store,
+        parser_versions=frozenset({CONFIG_PARSER_VERSION}), profiles=profiles,
+    )
+    permissions = ReadPermissionPolicy(operations)
+    worker_host = VerificationHost(
+        case=case, active_scope=scope, diagnosis_revision=goal.diagnosis_revision,
+        assignments={assignment.assignment_ref: assignment}, budget=budget,
+        permissions=permissions, runtime=runtime, evaluation_for=host["evaluation_for"],
+        now=lambda: NOW,
+    )
+    snapshot = sample_config_payload() | {"config_epoch": "C1", "state_epoch": "S1"}
+    adapter = FakeReadGateway({("CE", READ_DEVICE_CONFIG): snapshot})
+    seen = []
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            assert role == "diagnosis.verifier"
+            assert "For this experiment" not in instructions
+            (capability,) = [
+                row for row in payload["verification_capabilities"]
+                if row["predicate"] == "POLICY_EVALUATES_TO"
+            ]
+            assert capability["authorized_operations"] == [READ_DEVICE_CONFIG]
+            semantics = capability["semantic_scope"]
+            assert semantics["confirmation"] == "AWAITING_ATTESTATION"
+            assert semantics["afi_safi"] == ["ipv4"]
+            assert semantics["stages"] == ["bgp_import"]
+            assert payload["progress"].obligations == ()
+            return schema.model_validate({"goal_id": goal.goal_id, "claims": [policy()]})
+
+    context = Mock(spec=ContextPack)
+    context.model_dump.return_value = {}
+    planner = ModelVerificationPlanner(
+        Model(), assignment, runtime, cast(ContextPack, context),
+        record=lambda event, value: seen.append((event, value)),
+    )
+    worker = HypothesisVerificationAgent(
+        planner=planner, host=worker_host, interpreter=ObservationInterpreter(caps),
+        gateway=GatekeepingReadGateway(
+            adapter, case=case, capabilities=caps, observations=InMemoryObservationStore(),
+            permissions=permissions,
+        ),
+    )
+    report = await worker_host.delegate(assignment.assignment_ref, worker)
+
+    assert len(seen) == len(adapter.calls) == 1
+    assert report.status is GoalResolutionStatus.ANSWERED
+    (obligation,) = report.obligations
+    assert obligation.status is ObligationStatus.DISCHARGED
+    assert obligation.evaluation.semantics_profile_digest
+    assert obligation.finding_ref is not None
+    finding = store.get(obligation.finding_ref)
+    assert finding is not None and finding.assertion_truth is TruthValue.TRUE
+    assert len(finding.evidence_refs) > 1

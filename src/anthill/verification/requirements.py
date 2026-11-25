@@ -43,7 +43,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
-from typing import Any, ClassVar, Protocol, cast
+from typing import Any, ClassVar, Literal, Protocol, cast
 
 from pydantic import Field, model_validator
 
@@ -155,6 +155,8 @@ class EvidenceNeed(StrictModel):
     evidence_kind: str = Field(min_length=1)
     reason: str = Field(min_length=1)
     depends_on: list[str] = Field(default_factory=list)
+    activation: Literal["TRUE", "FALSE", "UNKNOWN"] | None = None
+    alternative_group: str | None = Field(default=None, min_length=1)
 
 
 class EvidenceQueryOption(StrictModel):
@@ -305,6 +307,10 @@ class EvidenceRequirementPlan(StrictModel):
                 seen.add(need.need_id)
                 needs[need.need_id] = need
         for need in needs.values():
+            if need.activation is not None and need.role is not RequirementRole.CONDITIONAL:
+                raise ValueError("activation is only valid on a conditional need")
+            if need.alternative_group and need.role is not RequirementRole.ALTERNATIVE:
+                raise ValueError("only alternative needs may join a proof group")
             if need.need_id in need.depends_on:
                 raise ValueError(f"self dependency: {need.need_id}")
             if not set(need.depends_on) <= needs.keys():
@@ -320,6 +326,8 @@ class EvidenceRequirementPlan(StrictModel):
         for key, refs in self.satisfied_needs.items():
             if key not in declarations or not refs or any(not ref.strip() for ref in refs):
                 raise ValueError(f"invalid satisfied_needs reference: {key}")
+            if needs[key].activation in ("FALSE", "UNKNOWN"):
+                raise ValueError(f"inactive or unresolved need {key} cannot be satisfied")
             if not set(needs[key].depends_on) <= self.satisfied_needs.keys():
                 raise ValueError(f"satisfied need {key} has an unmet dependency")
         for option in self.query_options:
@@ -390,7 +398,32 @@ class EvidenceRequirementPlan(StrictModel):
                 *self.missing_needs,
             )
         }
-        return tuple(need for key, need in needs.items() if not self.satisfied_needs.get(key))
+        return tuple(
+            need for key, need in needs.items()
+            if not self.satisfied_needs.get(key) and need.activation != "FALSE"
+        )
+
+    @property
+    def has_proof_inputs(self) -> bool:
+        """At least one proof direction has its planned inputs. The Checker still decides."""
+        for direction in (self.positive_proof_needs, self.negative_proof_needs):
+            conditions = [
+                need for need in direction
+                if need.role is not RequirementRole.OPTIONAL and need.activation != "FALSE"
+            ]
+            groups: dict[str, set[str]] = {}
+            required: set[str] = set()
+            for need in conditions:
+                if need.alternative_group is not None:
+                    groups.setdefault(need.alternative_group, set()).add(need.need_id)
+                else:
+                    required.add(need.need_id)
+            if (
+                conditions and required <= self.satisfied_needs.keys()
+                and all(group & self.satisfied_needs.keys() for group in groups.values())
+            ):
+                return True
+        return False
 
     def ready_for_acquisition(
         self, available_refs: set[str] | None = None
@@ -406,10 +439,18 @@ class EvidenceRequirementPlan(StrictModel):
                 and set(needs[key].depends_on) <= satisfied.keys()
             ):
                 satisfied[key] = refs
-        missing = [need for need in self.missing_needs if need.need_id not in satisfied]
+        completed_groups = {
+            needs[key].alternative_group for key in satisfied if needs[key].alternative_group
+        }
+        missing = [
+            need for need in self.missing_needs
+            if need.need_id not in satisfied and need.activation != "FALSE"
+            and need.role is not RequirementRole.OPTIONAL
+            and need.alternative_group not in completed_groups
+        ]
         ready_ids = {
             need.need_id for need in missing
-            if set(need.depends_on) <= satisfied.keys()
+            if need.activation != "UNKNOWN" and set(need.depends_on) <= satisfied.keys()
         }
         options = []
         for option in self.query_options:
@@ -1056,6 +1097,18 @@ class PolicyConfigRequirementRule:
                 "prefix-lists) from one approved config observation."
             ),
         )
+        inventory = EvidenceNeed(
+            need_id="routing_policy.sequence_inventory", role=RequirementRole.MANDATORY,
+            evidence_kind="ROUTE_MAP_SEQUENCE_INVENTORY",
+            reason="Identify every route-map sequence before inspecting referenced lists.",
+        )
+        need = need.model_copy(update={"depends_on": [inventory.need_id]})
+        list_condition = EvidenceNeed(
+            need_id="routing_policy.referenced_lists", role=RequirementRole.CONDITIONAL,
+            evidence_kind="POLICY_PREFIX_LISTS", activation="UNKNOWN",
+            reason="Whether prefix-lists are required depends on the complete sequence inventory.",
+            depends_on=[inventory.need_id],
+        )
         records = request.evidence
         capability = (
             request.capabilities.get(READ_DEVICE_CONFIG)
@@ -1081,7 +1134,7 @@ class PolicyConfigRequirementRule:
                     device=subject.device, vrf=subject.vrf, afi_safi=subject.afi_safi,
                     stage=subject.stage, policy_name=subject.policy_name, prefix=args.input_prefix,
                 ),
-                need_ids=[need.need_id],
+                need_ids=[inventory.need_id],
             ))
 
         def applies(record: EvidenceRecord, subject_key: str) -> bool:
@@ -1099,10 +1152,10 @@ class PolicyConfigRequirementRule:
         ]
         if not seq or any(record.fact.get("normalization_complete") is not True for record in seq):
             return EvidenceRequirementPlan(
-                positive_proof_needs=[need],
-                negative_proof_needs=[need],
+                positive_proof_needs=[inventory, list_condition, need],
+                negative_proof_needs=[inventory, list_condition, need],
                 satisfied_needs={},
-                missing_needs=[need],
+                missing_needs=[inventory, list_condition],
                 query_options=options,
                 unresolved_reason="MISSING_POLICY_SNAPSHOT: no eligible complete policy closure.",
             )
@@ -1115,10 +1168,10 @@ class PolicyConfigRequirementRule:
                 groups.setdefault((record.observation_id, digest), []).append(record)
         if len(groups) != 1:
             return EvidenceRequirementPlan(
-                positive_proof_needs=[need],
-                negative_proof_needs=[need],
+                positive_proof_needs=[inventory, list_condition, need],
+                negative_proof_needs=[inventory, list_condition, need],
                 satisfied_needs={},
-                missing_needs=[need],
+                missing_needs=[inventory, list_condition],
                 unresolved_reason=(
                     "AMBIGUOUS_POLICY_SNAPSHOT: the policy closure fragments span multiple "
                     "distinct snapshots."
@@ -1127,9 +1180,9 @@ class PolicyConfigRequirementRule:
         (seq_group,) = groups.values()
         if not policy_sequences_complete(seq_group):
             return EvidenceRequirementPlan(
-                positive_proof_needs=[need],
-                negative_proof_needs=[need],
-                missing_needs=[need],
+                positive_proof_needs=[inventory, list_condition, need],
+                negative_proof_needs=[inventory, list_condition, need],
+                missing_needs=[inventory, list_condition],
                 query_options=options,
                 unresolved_reason=(
                     "INCOMPLETE_POLICY_SNAPSHOT: route-map sequence inventory is incomplete."
@@ -1146,6 +1199,7 @@ class PolicyConfigRequirementRule:
             and isinstance(match.get("name"), str)
         }
         missing_lists: list[str] = []
+        list_refs: set[str] = set()
         for name in sorted(referenced):
             pl_key = json.dumps(["PREFIX_LIST", subject.device, name], separators=(",", ":"))
             pl = [
@@ -1162,27 +1216,40 @@ class PolicyConfigRequirementRule:
             if not pl:
                 missing_lists.append(f"prefix-list:{name}")
                 continue
-            used.update(record.evidence_id for record in pl)
+            list_refs.update(record.evidence_id for record in pl)
 
+        list_condition = list_condition.model_copy(update={
+            "activation": "TRUE" if referenced else "FALSE",
+        })
+        constituents = [inventory, list_condition, need]
+        satisfied = {inventory.need_id: sorted(record.evidence_id for record in seq_group)}
         if missing_lists:
             return EvidenceRequirementPlan(
-                positive_proof_needs=[need],
-                negative_proof_needs=[need],
-                satisfied_needs={},
-                missing_needs=[need],
-                query_options=options,
+                positive_proof_needs=constituents,
+                negative_proof_needs=constituents,
+                satisfied_needs=satisfied,
+                missing_needs=[list_condition],
+                query_options=[
+                    option.model_copy(update={"need_ids": [list_condition.need_id]})
+                    for option in options
+                ],
                 unresolved_reason=(
                     "MISSING_PREFIX_LIST: referenced prefix-list evidence is missing "
                     f"({', '.join(missing_lists)})."
                 ),
             )
-
+        if referenced:
+            satisfied[list_condition.need_id] = sorted(list_refs)
+            used.update(list_refs)
+            need = need.model_copy(update={
+                "depends_on": [inventory.need_id, list_condition.need_id],
+            })
+            constituents[-1] = need
+        satisfied[need.need_id] = sorted(used)
         return EvidenceRequirementPlan(
-            positive_proof_needs=[need],
-            negative_proof_needs=[need],
-            satisfied_needs={need.need_id: sorted(used)},
-            missing_needs=[],
-            unresolved_reason=None,
+            positive_proof_needs=constituents,
+            negative_proof_needs=constituents,
+            satisfied_needs=satisfied,
         )
 
 

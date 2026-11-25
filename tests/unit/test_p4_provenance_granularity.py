@@ -392,7 +392,7 @@ async def test_host_issued_reads_stamp_task_ref_and_gateway_forward() -> None:
     assert admission.accepted
 
     request, reason = host.next_authorized_read(
-        assignment, admission.accepted, None, set()
+        assignment, admission.accepted, None
     )
     assert request is not None, reason
     # 宿主把请求绑定到它服务的验证任务（Goal 身份 = 任务引用）。

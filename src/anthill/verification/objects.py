@@ -621,6 +621,10 @@ class ObjectSchemaRegistry:
     def __init__(self) -> None:
         self._schemas = dict(_DEFAULT_SCHEMAS)
 
+    def identity_schema(self, object_type: ObjectType) -> dict[str, object]:
+        schema = self._schemas.get(object_type)
+        return schema.model_json_schema() if schema is not None else {}
+
     def register(self, object_type: ObjectType, schema: type[ObjectIdentity]) -> None:
         r"""注册新的对象类型身份 Schema。
 

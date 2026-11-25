@@ -78,6 +78,7 @@ def setup(
     capability=True,
     max_rounds=12,
     discovery=False,
+    goal_id="goal",
 ):
     case = CaseRecord(
         case_id="case",
@@ -95,7 +96,7 @@ def setup(
     )
     goal = VerificationGoal.model_validate(
         {
-            "goal_id": "goal",
+            "goal_id": goal_id,
             "case_id": case.case_id,
             "diagnosis_revision": 1,
             "question": case.task.question,
@@ -454,3 +455,217 @@ async def test_only_decisive_claims_are_required() -> None:
     assert len(admission.accepted) == 1
     assert host.required_claim_ids(assignment) == frozenset()
     assert host.goal_answered(assignment, ()) is False
+
+
+async def test_model_planner_repairs_references_and_recovers_authorized_timeout() -> None:
+    from typing import cast
+
+    from pydantic import BaseModel
+
+    from anthill.case.context_pack import ContextPack
+    from anthill.contracts.enums import ObservationStatus
+    from anthill.contracts.goals import ObligationStatus
+    from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
+    from anthill.network.adapters.fake import FakeResponse
+
+    class FirstReadTimesOut(FakeReadGateway):
+        async def read(self, request):
+            key = (request.device, request.operation)
+            self._responses[key] = (
+                FakeResponse(status=ObservationStatus.TIMED_OUT, error_code="TIMEOUT")
+                if not self.calls else payload(present=True)
+            )
+            return await super().read(request)
+
+    host, _, _, _, interpreter, assignment, observations = setup([])
+    adapter = FirstReadTimesOut({})
+    progress_history = []
+    recorded = []
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            inputs = payload
+            assert role == "diagnosis.verifier"
+            assert "For this experiment" not in instructions
+            capabilities = {
+                entry["predicate"]: entry for entry in inputs["verification_capabilities"]
+            }
+            assert set(capabilities) == {"EXISTS", "EQUALS", "POLICY_EVALUATES_TO"}
+            assert capabilities["EXISTS"]["authorized_operations"] == [READ_BGP_ROUTE]
+            assert capabilities["POLICY_EVALUATES_TO"]["checker_installed"]
+            assert not capabilities["POLICY_EVALUATES_TO"]["authorized_operations"]
+            progress = inputs["progress"]
+            progress_history.append(progress)
+            raw = proposal().model_dump(mode="json")
+            if len(progress_history) == 1:
+                raw["claims"][0]["addresses_refs"] = ["forged-finding"]
+                proposal_template = proposal().model_dump(mode="json")["claims"][0]
+                for status in ("WAIVED", "DISCHARGED"):
+                    raw["claims"].append({**proposal_template, "status": status})
+                invalid_claim = proposal_template["claim"]
+                raw["claims"].append({
+                    **proposal_template, "claim": {**invalid_claim, "args": {"selection": "bad"}},
+                })
+                raw["claims"].append({
+                    **proposal_template, "claim": {**invalid_claim, "predicate": "RELATION_EXISTS"},
+                })
+                with pytest.raises(ValueError):
+                    schema.model_validate(raw)
+                return schema.model_validate({
+                    **raw, "claims": raw["claims"][:1],
+                })
+            elif len(progress_history) == 2:
+                assert progress.reference_issues[0].invalid_refs == ("forged-finding",)
+            else:
+                (blocked,) = progress.obligations
+                assert blocked.status is ObligationStatus.BLOCKED
+                assert any(event.reason_code == "TIMEOUT" for event in blocked.transitions)
+                raw["claims"] = []
+                raw["retry_obligation_refs"] = [blocked.obligation_id]
+            return schema.model_validate(raw)
+
+    context = Mock(spec=ContextPack)
+    context.model_dump.return_value = {}
+    planner = ModelVerificationPlanner(
+        Model(), assignment, host.runtime, cast(ContextPack, context),
+        record=lambda event, value: recorded.append((event, value)),
+    )
+    agent = HypothesisVerificationAgent(
+        planner=planner,
+        host=host,
+        gateway=GatekeepingReadGateway(
+            adapter, case=host.case, capabilities=host.runtime.resolver.capabilities,
+            observations=observations, permissions=host.permissions,
+        ),
+        interpreter=interpreter,
+        retry_rejected_claims=True,
+    )
+    report = await host.delegate(assignment.assignment_ref, agent)
+
+    assert report.status is GoalResolutionStatus.ANSWERED
+    assert len(recorded) == 3
+    assert host.budget.used[BudgetResource.NETWORK_READ] == 2
+    assert [obs.status for obs in observations.all_for_case("case")] == [
+        ObservationStatus.TIMED_OUT, ObservationStatus.SUCCEEDED,
+    ]
+    (completed,) = report.obligations
+    assert completed.obligation_id == progress_history[-1].obligations[0].obligation_id
+    assert completed.finding_ref in report.current_finding_refs
+    assert completed.status is ObligationStatus.DISCHARGED
+    assert {"ADMITTED", "TIMEOUT", "RETRY_STARTED", "CURRENT_FINDING"} <= {
+        event.reason_code for event in completed.transitions
+    }
+    assert not report.unresolved_conditions
+
+
+async def test_obligation_dependencies_require_current_true_and_survive_plan_omission() -> None:
+    from anthill.contracts.goals import ObligationStatus
+    from anthill.evidence.ledger import InvalidationKind
+
+    plan = two_claim_plan()
+    initial, downstream = plan.claims
+    host, _, _, _, interpreter, assignment, _ = setup([])
+    host.begin(assignment)
+
+    bad = downstream.model_copy(update={"requires_true": ("forged-obligation",)})
+    rejected = host.admit(assignment, plan.model_copy(update={"claims": [bad]}))
+    assert not rejected.accepted
+    assert rejected.rejected[0].reference_issue is not None
+    assert rejected.rejected[0].reference_issue.invalid_refs == ("forged-obligation",)
+
+    first_plan = plan.model_copy(update={"claims": [initial]})
+    (first,) = host.admit(assignment, first_plan).accepted
+    (predecessor,) = host.obligations(assignment)
+    downstream = downstream.model_copy(update={"requires_true": (predecessor.obligation_id,)})
+    second_plan = plan.model_copy(update={"claims": [downstream]})
+    (dependent,) = host.admit(assignment, second_plan).accepted
+    assert not host.ready_to_verify(assignment, dependent)
+    assert any(item.reason_code == "DEPENDENCY_PENDING" for item in host.obligations(assignment))
+
+    request = ReadRequest(
+        request_id="absent", case_id="case", device="CE", operation=READ_BGP_ROUTE,
+        scope=READ_SCOPE, args={"prefix": PREFIX},
+    )
+    seed = FakeReadGateway({("CE", READ_BGP_ROUTE): payload()})
+    observation = await seed.read(request)
+    (witness,) = interpreter.interpret(request, observation)
+    host.record_observation(observation, (witness,))
+    (first,) = host.admit(assignment, first_plan).accepted
+    negative = host.verify(assignment, first)
+    assert negative.assertion_truth is TruthValue.FALSE
+    assert not host.ready_to_verify(assignment, dependent)
+    with pytest.raises(PermissionDenied, match="OBLIGATION_NOT_READY"):
+        host.verify(assignment, dependent)
+    assert not host.goal_answered(assignment, (negative,))
+    states = {item.claim_id: item for item in host.obligations(assignment)}
+    assert len(states) == 2
+    assert states[first.claim_id].obligation_id == predecessor.obligation_id
+    assert states[first.claim_id].status is ObligationStatus.DISCHARGED
+    assert states[dependent.claim_id].reason_code == "DEPENDENCY_NOT_TRUE"
+    assert states[dependent.claim_id].transitions[-1].basis_ref == negative.finding_id
+    assert host.verify(assignment, first) == negative
+    assert host.remaining_budget(assignment)["VERIFY_STEP"] == 4
+
+    host.runtime.ledger.mark_invalid(
+        witness.evidence_id, "fixture corrected", kind=InvalidationKind.RELIABILITY,
+    )
+    positive_request = request.model_copy(update={"request_id": "present"})
+    positive_seed = FakeReadGateway({("CE", READ_BGP_ROUTE): payload(present=True)})
+    observation = await positive_seed.read(positive_request)
+    host.record_observation(observation, interpreter.interpret(positive_request, observation))
+    (first,) = host.admit(assignment, first_plan).accepted
+    positive = host.verify(assignment, first)
+    (dependent,) = host.admit(assignment, second_plan).accepted
+    assert host.ready_to_verify(assignment, dependent)
+    downstream_result = host.verify(assignment, dependent)
+    assert downstream_result.assertion_truth is TruthValue.FALSE
+    assert host.goal_answered(assignment, (positive, downstream_result))
+    assert any(
+        event.reason_code == "DEPENDENCY_SATISFIED"
+        for item in host.obligations(assignment) if item.claim_id == dependent.claim_id
+        for event in item.transitions
+    )
+
+    host.revise_scope(host.active_scope.model_copy(update={"revision": 2}))
+    states = {item.claim_id: item for item in host.obligations(assignment)}
+    assert states[first.claim_id].status is ObligationStatus.INVALIDATED
+    with pytest.raises(PermissionDenied, match="ASSIGNMENT_REVOKED"):
+        host.goal_answered(assignment, (positive, downstream_result))
+
+
+def test_same_atomic_claim_has_a_separate_obligation_under_another_goal() -> None:
+    first_host, _, _, _, _, first_assignment, _ = setup([])
+    second_host, _, _, _, _, second_assignment, _ = setup([], goal_id="second-goal")
+    for host, assignment in ((first_host, first_assignment), (second_host, second_assignment)):
+        host.begin(assignment)
+        plan = proposal().model_copy(update={"goal_id": assignment.goal.goal_id})
+        host.admit(assignment, plan)
+        host.admit(assignment, plan)
+    (first,) = first_host.obligations(first_assignment)
+    (second,) = second_host.obligations(second_assignment)
+    assert first.claim_id == second.claim_id
+    assert first.obligation_id != second.obligation_id
+    assert len(first.transitions) == len(second.transitions) == 1
+
+
+async def test_physical_read_can_repeat_after_trusted_epoch_change() -> None:
+    host, _, adapter, _, _, assignment, _ = setup([])
+    host.begin(assignment)
+    plan = proposal()
+    admission = host.admit(assignment, plan)
+    request, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    assert request is not None, reason
+    host.finish_read(assignment, request, await adapter.read(request))
+    duplicate, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    assert duplicate is None and reason == "REPEATED_READ"
+
+    host.evaluation_for = lambda _: CONTEXT.model_copy(update={"state_epoch": "S2"})
+    revised = host.refresh(assignment)
+    next_request, reason = host.next_authorized_read(assignment, revised.accepted, None)
+    assert next_request is not None, reason
+    assert next_request.request_id != request.request_id
+    assert next_request.args == request.args
+    assert host.remaining_budget(assignment)["NETWORK_READ"] == 3

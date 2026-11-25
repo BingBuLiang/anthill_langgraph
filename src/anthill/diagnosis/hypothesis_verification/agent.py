@@ -2,10 +2,7 @@
 
 from asyncio import timeout
 
-from anthill.case.orchestration.verification_admission import (
-    PlanAdmissionResult,
-    read_option_key,
-)
+from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import ObservationStatus, TruthValue
@@ -20,11 +17,9 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     GoalResolutionStatus,
     VerificationAssignment,
-    VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import ReadRequest
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.hypothesis_verification.planner import (
     PlannerExhausted,
@@ -33,33 +28,6 @@ from anthill.diagnosis.hypothesis_verification.planner import (
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.gateway import ReadGateway
-
-
-def _claims_served_by(
-    admission: PlanAdmissionResult, request: ReadRequest
-) -> frozenset[str]:
-    r"""本次只读请求由哪些**被准入 Claim 的证据义务**产生（Phase 3 §6.2）。
-
-    `next_authorized_read` 逐条遍历 `admission.accepted`，从其
-    `evidence_plan.query_options` 构造请求；因此按相同 (operation, device,
-    scope, args) 反查即可确定性回溯“这条查询服务谁”，不需要在网关里维护一份
-    可变映射。
-
-    Discovery 读取（不属于任何 Claim 的证据义务）没有匹配项，返回空集——
-    它的失败已被发现反馈 / `gaps` 记录，不注解任何 Claim。
-
-    Args:
-        admission: 本轮准入结果。
-        request: 已发出的只读请求。
-
-    Returns:
-        所有其证据义务包含该查询的被准入 Claim 身份集合。
-    """
-    key = read_option_key(request)
-    return frozenset(
-        item.claim_id for item in admission.accepted
-        if any(read_option_key(option) == key for option in item.evidence_plan.query_options)
-    )
 
 
 class HypothesisVerificationAgent:
@@ -101,7 +69,6 @@ class HypothesisVerificationAgent:
         statuses: list[str] = []
         coverages: list[Coverage | None] = []
         collected_ids: set[str] = set()
-        attempted: set[str] = set()
         gaps: set[str] = set()
         admission_codes: set[str] = set()
         acquisition_gaps: set[str] = set()
@@ -116,14 +83,15 @@ class HypothesisVerificationAgent:
         new_evidence = False
         stop = "ROUND_LIMIT"
 
-        def evaluate(admission: PlanAdmissionResult) -> None:
+        def evaluate(admission: PlanAdmissionResult, *, internal: bool = False) -> None:
             nonlocal latest_reference_issues
-            latest_reference_issues = tuple(
-                item.reference_issue
-                for item in admission.rejected
-                if item.reference_issue is not None
-            )
-            reference_issues.extend(latest_reference_issues)
+            if not internal:
+                latest_reference_issues = tuple(
+                    item.reference_issue
+                    for item in admission.rejected
+                    if item.reference_issue is not None
+                )
+                reference_issues.extend(latest_reference_issues)
             admission_codes.update(item.code for item in admission.blocked)
             gaps.update(
                 f"{item.code}: {item.reason}" for item in admission.rejected + admission.blocked
@@ -132,6 +100,8 @@ class HypothesisVerificationAgent:
                 sorted(item.evidence_id for item in ledger.active_for_case(goal.case_id))
             )
             for item in admission.accepted:
+                if not self._host.ready_to_verify(assignment, item):
+                    continue
                 key = (item.claim_id, item.evaluation, version)
                 finding = evaluations.get(key)
                 if finding is None or not self._host.current_findings(
@@ -158,7 +128,7 @@ class HypothesisVerificationAgent:
             安全边界（Phase 3 §6.2 / §6.3 / §6.6）：
 
             - **精确归属**：只注解 `claim_ids`（本次失败的查询所服务的被准入 Claim，
-              由 `_claims_served_by` 按 `evidence_plan.query_options` 匹配确定）。同一
+              由 Host 在请求获准时记录）。同一
               轮里依赖**其它查询**的 UNKNOWN Claim 不会被串上无关失败原因；Discovery
               读取（不服务任何 Claim 义务）传空集，不注解任何 Claim。
             - 只接受**被准入**的 Claim，且只在 `UNKNOWN` Finding 上追加，
@@ -219,6 +189,9 @@ class HypothesisVerificationAgent:
                 ),
                 tuple(statuses),
                 latest_reference_issues,
+                self._host.obligations(assignment),
+                self._host.remaining_budget(assignment),
+                self._host.planning_requirements(assignment),
             )
 
         try:
@@ -256,8 +229,23 @@ class HypothesisVerificationAgent:
                     stop = "PLANNER_STOP_SUGGESTED"
                     break
 
+                # The planner may omit previously admitted responsibilities from a revision.
+                # Recompute their executable plans through the same authority boundary.
+                discovery_intent = admission.discovery_intent
+                if self._host.obligations(assignment):
+                    refreshed = self._host.refresh(assignment)
+                    if refreshed.plan_error is not None:
+                        stop = refreshed.plan_error.code
+                        gaps.add(refreshed.plan_error.reason)
+                        break
+                    evaluate(refreshed, internal=True)
+                    admission = refreshed if refreshed.accepted else admission
+                    if self._host.goal_answered(assignment, current_findings()):
+                        stop = "GOAL_ANSWERED"
+                        break
+
                 request, reason = self._host.next_authorized_read(
-                    assignment, admission.accepted, admission.discovery_intent, attempted
+                    assignment, admission.accepted, discovery_intent
                 )
                 if request is None:
                     if (
@@ -268,6 +256,9 @@ class HypothesisVerificationAgent:
                         stop = "CLAIMS_REJECTED"
                         continue
                     stop = reason or "NO_ELIGIBLE_NEXT_READ"
+                    if self._retry_rejected_claims and self._host.obligations(assignment):
+                        gaps.add(stop)
+                        continue
                     if admission.discovery_intent is not None:
                         gaps.add(stop)
                     break
@@ -275,26 +266,28 @@ class HypothesisVerificationAgent:
                 async with timeout(self._host.remaining_seconds(assignment)):
                     observation = await self._gateway.read(request)
                 observations.append(observation.observation_id)
+                served = self._host.read_claims(assignment, request)
                 try:
                     interpreted = self._interpreter.interpret_result(request, observation)
                 except ObservationProcessingError as exc:
                     acquisition_gaps.add(str(exc))
+                    self._host.finish_read(
+                        assignment, request, observation, interpretation_failed=True,
+                    )
                     annotate_acquisition_failure(
                         None,
                         f"INTERPRETATION_ERROR: {exc}",
-                        _claims_served_by(admission, request),
+                        served,
                     )
                     statuses.append("ERROR")
                     coverages.append(None)
                     new_evidence = False
                     continue
-                if observation.error_code is not None:
-                    acquisition_gaps.add(f"READ_FAILED: {observation.error_code}")
-                    annotate_acquisition_failure(
-                        observation.status,
-                        observation.error_code,
-                        _claims_served_by(admission, request),
-                    )
+                self._host.finish_read(assignment, request, observation)
+                if observation.status is not ObservationStatus.SUCCEEDED:
+                    failure = observation.error_code or observation.status.value
+                    acquisition_gaps.add(f"READ_FAILED: {failure}")
+                    annotate_acquisition_failure(observation.status, failure, served)
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
                 new_evidence = self._host.record_observation(observation, interpreted.records)
@@ -302,18 +295,12 @@ class HypothesisVerificationAgent:
 
                 if new_evidence and admission.accepted:
                     # Readmission refreshes authority and requirements against the new evidence.
-                    refreshed = self._host.admit(
-                        assignment,
-                        VerificationPlanProposal(
-                            goal_id=goal.goal_id,
-                            claims=[item.proposal for item in admission.accepted],
-                        ),
-                    )
+                    refreshed = self._host.refresh(assignment)
                     if refreshed.plan_error is not None:
                         gaps.add(refreshed.plan_error.reason)
                         stop = refreshed.plan_error.code
                         break
-                    evaluate(refreshed)
+                    evaluate(refreshed, internal=True)
                     if self._host.goal_answered(assignment, current_findings()):
                         stop = "GOAL_ANSWERED"
                         break
@@ -326,6 +313,8 @@ class HypothesisVerificationAgent:
         except TimeoutError:
             stop = "DEADLINE_REACHED"
 
+        if stop != "GOAL_ANSWERED":
+            self._host.stop_unfinished(assignment, stop)
         current = current_findings()
         if len(current) != len(latest):
             gaps.add("FINDING_CONTEXT_CHANGED")
@@ -355,11 +344,15 @@ class HypothesisVerificationAgent:
             rounds=rounds,
             finding_refs=tuple(findings),
             current_finding_refs=tuple(item.finding_id for item in current),
+            obligations=self._host.obligations(assignment),
             evidence_refs=tuple(
                 sorted({ref for item in findings.values() for ref in item.evidence_refs})
             ),
             unresolved_unknown_refs=(() if stop == "GOAL_ANSWERED" else goal.critical_unknown_refs),
-            unresolved_conditions=tuple(sorted(gaps | acquisition_gaps | _finding_gaps(current))),
+            unresolved_conditions=tuple(sorted(
+                gaps | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
+                | _finding_gaps(current)
+            )),
             contradiction_refs=contradictions,
             observation_refs=tuple(observations),
             read_statuses=tuple(statuses),
