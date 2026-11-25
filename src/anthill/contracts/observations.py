@@ -115,13 +115,24 @@ class ObservationRecord(StrictModel):
     整体 JSON 被截断到无法安全解析时，`status` 仍应是失败，
     不能拿半截数据猜状态。
 
-    **谱系与执行归属（P2-2）**
+    **谱系与执行归属（P2-2 / P4）**
 
     - `initiator`（发起者）与 `executor`（操作者）是 Provenance 四要素里
       发起者/操作者两个维度的显式字段（设计 3.3 节）。两者都**由可信网关在
       构造点绑定**：`initiator` 取自网关构造参数（Host/Runtime 身份），
       `executor` 取自实际执行回显的适配器身份；网关返回前会覆盖请求/适配器
       携带的任何值。`None` 表示未知，显式标记而不是猜测。
+    - **执行者只在真正执行时出现（P4 防伪造执行记录）**：被网关门禁拦截的请求
+      从未派发到适配器，因此 `executor` 保持 `None`、`collection_started_at` /
+      `collection_ended_at` 执行窗口同样为 `None` —— 不产生“某个执行者跑了”的
+      假记录。只有真正调用过适配器（含适配器超时/抛错）的观测才绑定 `executor`。
+    - `proposer`（提议者）**绝不落档**：请求上的规划层自述 `proposer` 只是排查
+      提示，网关在归档时丢弃它，观测记录里不会有 `proposer` 字段 —— “Agent
+      自述永不落档”只允许可信身份进记录。
+    - `task_ref`（任务维度）是**显式标注的任务引用**，记录它服务的验证任务
+      （`assignment_ref` / Goal 身份）。生产链路由验证宿主签发授权读取时标注，网关
+      原样转发；它是结构性溯源元数据，不是身份声明、不参与任何权限判定（权限由
+      网关策略在绑定前完成）。
     - `initiator` 不是凭据：它只说明“谁（哪个运行时组件）让这次只读被执行”，
       不携带登录信息，也不参与任何权限判定（权限由网关策略在绑定前完成）。
     - 历史记录（字段引入前落库）反序列化后为 `None`，不重算、不重解释。
@@ -135,7 +146,7 @@ class ObservationRecord(StrictModel):
         status: 工具采集状态 $s_{\mathrm{stat}}$（`ObservationStatus`）。
         collected_at: 采集时间戳 $\tau_{\mathrm{col}}$。
         collection_started_at: 查询执行起始时间 $\tau_{\mathrm{start}}$；
-            `None` 表示未记录。**这是查询窗口，不是事实有效区间。**
+            `None` 表示未执行或被门禁拦截。**这是查询窗口，不是事实有效区间。**
         collection_ended_at: 查询执行结束时间 $\tau_{\mathrm{end}}$；
             `None` 表示未记录。
         payload: 原始响应回显载荷字典 $p$。
@@ -144,7 +155,10 @@ class ObservationRecord(StrictModel):
         truncated: 本次回显是否在传输层被截断（保留 `OUTPUT_TRUNCATED` 诊断信息）；
             与 `status`、`payload` 的 `completeness` 分别独立。
         initiator: 受信任的发起者身份（由可信网关绑定）；`None` 表示未知。
-        executor: 实际执行采集的适配器身份（由可信网关绑定）；`None` 表示未知。
+        executor: 实际执行采集的适配器身份（由可信网关绑定）；`None` 表示未知
+            或未真正执行（被门禁拦截的请求）。
+        task_ref: 本次读取服务的验证任务引用（由签发请求的宿主/调用方标注；
+            网关原样转发）。结构性溯源元数据，不是授权依据。
     """
 
     observation_id: str = Field(min_length=1)
@@ -162,6 +176,7 @@ class ObservationRecord(StrictModel):
     truncated: bool = False
     initiator: str | None = Field(default=None, min_length=1)
     executor: str | None = Field(default=None, min_length=1)
+    task_ref: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _collection_window_is_ordered(self) -> "ObservationRecord":

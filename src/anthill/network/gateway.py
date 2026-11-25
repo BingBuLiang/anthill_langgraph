@@ -109,6 +109,19 @@ class GatekeepingReadGateway:
         携带的任何同名值，因此 Agent 无法伪造“是谁发起的读”。`initiator` 不是
         凭据，不参与权限判定；`None` 表示未知，显式标记。
 
+    6. **执行者只在真正执行时出现（P4 防伪造执行记录）**：
+        被门禁拦截的请求（越权/不支持/非法）**从未派发到适配器**，因此其观测
+        `executor` 保持 `None`、执行窗口（`collection_started_at` / `ended_at`）
+        同样为 `None` —— 不产生“某个执行者跑过”的假记录。只有真正调用过适配器
+        （含适配器超时/抛错）的观测才绑定 `executor`。
+
+    7. **角色区分与请求端提示（P4 粒度）**：
+        - `proposer`（提议者）只是请求上的规划层自述提示，网关**不落档**；
+        - `initiator` / `executor` 是可信身份，由本网关绑定并覆盖自述值；
+        - `task_ref`（任务维度）是请求携带的验证任务引用，网关作为**结构性
+          溯源元数据**原样转发进记录（不是身份声明、不参与授权）。
+        - 请求端四处：`proposer`、`initiator`、`executor`、`task_ref` 语义互为独立。
+
     Attributes:
         _adapter: 底层具体网络查询适配器实现。
         _case: 当前绑定的 Case 记录深拷贝。
@@ -150,6 +163,7 @@ class GatekeepingReadGateway:
             统一格式化的 `ObservationRecord` 记录（包含成功或失败状态）。
         """
         request = request.model_copy(deep=True)
+        executed = False
         try:
             if request.case_id != self._case.case_id:
                 raise PermissionDenied("request belongs to a different case")
@@ -167,6 +181,7 @@ class GatekeepingReadGateway:
             # 只有真正派发到适配器的请求才有查询执行窗口。started/ended 记录的是
             # 查询执行占用的物理窗口，不是“事实有效区间”（契约 `ObservationRecord`
             # 对此有专门不变量）；被门禁拦截的请求没有查询，窗口保持 `None`。
+            executed = True
             started = datetime.now(UTC)
             try:
                 record = await self._read_adapter(request)
@@ -180,16 +195,17 @@ class GatekeepingReadGateway:
                 },
             )
 
-        # 谱系归属（P2-2）：可信网关在归档前覆盖请求/适配器携带的任何同名值，
-        # 把 `initiator` 固定为构造点绑定（Host/Runtime）身份、`executor` 固定为
-        # 实际执行采集的适配器身份。走两个分支（成功/失败）的观测都会被统一盖上。
-        record = record.model_copy(
-            deep=True,
-            update={
-                "initiator": self._initiator,
-                "executor": self._executor,
-            },
-        )
+        # 谱系归属（P2-2 / P4）：`initiator` 是可信发起者（Host/Runtime）身份，任何
+        # 分支都会绑定并覆盖请求/适配器携带的同名值；`executor` 只在真正派发到适配器
+        # 时绑定（`executed=True`）——被门禁拦截的请求不产生“伪造执行记录”，保持
+        # `None`。请求上的 `proposer`（规划层自述）遵循“Agent 自述永不落档”，**不**
+        # 进入记录；`task_ref`（验证任务引用）作为结构性溯源元数据原样转发。
+        update: dict = {"initiator": self._initiator}
+        if executed:
+            update["executor"] = self._executor
+        if request.task_ref is not None:
+            update["task_ref"] = request.task_ref
+        record = record.model_copy(deep=True, update=update)
         self._observations.append_once(record)
         return record
 

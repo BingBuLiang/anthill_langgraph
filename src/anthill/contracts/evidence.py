@@ -747,7 +747,7 @@ class EvidenceRecord(StrictModel):
     - 没有指纹时，消费方**不得猜字段**，只能退化为“类型 + 主体 + 来源 + 引用”
       这类不依赖协议的安全摘要，并显式记下未展示的条目数。
 
-    **谱系与执行归属（P2-2）**
+    **谱系与执行归属（P2-2 / P4）**
 
     `initiator` 与 `executor` 是 Provenance 四要素里发起者/操作者的显式字段
     （设计 3.3 节）。两者**不由证据解释器发明**：解释器只是从来源观测
@@ -759,6 +759,13 @@ class EvidenceRecord(StrictModel):
     - `None` 表示未知（字段引入前的历史记录或未绑定路径），显式标记而不是猜测；
     - `initiator` 不是凭据，不参与权限判定；
     - 同一条观测派生的多条证据共享相同的 `initiator` / `executor`。
+
+    **任务维度（P4 溯源粒度）**
+
+    `task_ref` 记录这条证据所服务的**验证任务引用**（`assignment_ref` / Goal
+    身份），由来源观测原样搬入（观测侧由签发请求的宿主/调用方标注，网关转发）。
+    它是**结构性溯源元数据**，用于按任务粒度归集/过滤证据，不是身份声明、不作
+    任何授权或可信判断依据。
 
     **当前实现边界**
 
@@ -788,6 +795,8 @@ class EvidenceRecord(StrictModel):
             `None` 表示未知。
         executor: 实际执行这条来源观测的适配器身份（由可信网关绑定）；
             `None` 表示未知。
+        task_ref: 本条证据服务的验证任务引用（由来源观测原样搬入）；
+            结构性溯源元数据，非授权依据。
     """
 
     evidence_id: str = Field(min_length=1)
@@ -807,3 +816,4 @@ class EvidenceRecord(StrictModel):
     )
     initiator: str | None = Field(default=None, min_length=1)
     executor: str | None = Field(default=None, min_length=1)
+    task_ref: str | None = Field(default=None, min_length=1)

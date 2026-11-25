@@ -232,10 +232,12 @@ class ObservationInterpreter:
             semantic_model_version=capability.semantic_model_version,
             source_span=draft.source_span,
             source_config_digest=draft.source_config_digest,
-            # 谱系归属（P2-2）：解释器不发明发起者/操作者，而是原样搬入来源观测里
+            # 谱系归属（P2-2 / P4）：解释器不发明发起者/操作者，而是原样搬入来源观测里
             # 已经由**可信网关**绑定好的值；同一条观测派生的多条证据共享这两个身份。
+            # `task_ref`（验证任务引用）是来源观测上显式标注的任务维度，同样原样搬入。
             initiator=observation.initiator,
             executor=observation.executor,
+            task_ref=observation.task_ref,
         )
 
 

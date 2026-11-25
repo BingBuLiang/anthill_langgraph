@@ -157,7 +157,7 @@ class ReadRequest(StrictModel):
     - 预算是否足够；
     - 查询执行状态、超时、权限错误与输出截断。
 
-    **谱系（P2-2）与 `initiator` 字段的职责边界**
+    **谱系（P2-2）与请求端角色区分（P4：提议者/发起者/执行者/任务）**
 
     `initiator` 只承载**请求者的自我声明**，**不是可信来源**：L4 智能体可以在请求里
     填任意字符串，也可能完全不填。真正被归档进 `ObservationRecord` / `EvidenceRecord`
@@ -165,6 +165,19 @@ class ReadRequest(StrictModel):
     构造参数，来源于 Host/Runtime，而非 Agent 自述）。网关在产生观测记录时会**覆盖**
     请求里的任何 `initiator` 值，因而本字段不能用于审计或权限判定，只能作为“规划器
     建议的身份提示”参与排查。
+
+    请求端进一步区分三个**独立**的角色维度（P4 Provenance 粒度）：
+
+    - `proposer`（提议者）：**谁规划/要求了这次读取**，是规划层（L4 启发器）的
+      自我声明身份提示，例如 `planner:expectation`。它与 `initiator` 不同：后者是
+      记录里由可信网关注入的**发起者**（Host/Runtime 身份）；`proposer` 只挂在请求
+      上作为排查线索，**不会被网关搬进观测记录**（观测记录只保留可信的身份）。
+    - `initiator`（发起者，请求端为自述提示）：见上；记录里真正的 `initiator` 由
+      可信网关覆盖请求值后绑定。
+    - `task_ref`（任务引用）：这次读取服务哪个**验证任务**（`assignment_ref` /
+      Goal 身份）。生产链路里由**验证宿主**在签发授权读取时标注
+      （`VerificationHost.next_authorized_read`），使观测可按任务粒度溯源；网关会把
+      它作为**显式标注的任务维度**转发进记录（结构性元数据，不是身份声明）。
 
     Attributes:
         request_id: 请求身份 $\mathrm{rid}$，必须非空；用于幂等与审计。
@@ -176,6 +189,11 @@ class ReadRequest(StrictModel):
             Registry 的 Schema 决定。
         initiator: 请求方自述的发起者身份提示；**不可信、可被网关覆盖**，
             `None` 表示未声明（未知）。真正落档的 `initiator` 由可信网关绑定。
+        proposer: 规划方自述的**提议者**身份提示；**不可信、不落档**，
+            `None` 表示未声明。用于区分“谁要求读”与“谁发起了读”。
+        task_ref: 本次读取服务的验证任务引用（`assignment_ref` / Goal 身份）；
+            生产链路由验证宿主在授权点标注；网关作为任务维度转发进记录
+            （结构性溯源元数据，不是身份声明、不是授权依据）。
     """
 
     request_id: str = Field(min_length=1)
@@ -185,3 +203,5 @@ class ReadRequest(StrictModel):
     scope: ReadScope = Field(default_factory=ReadScope)
     args: dict[str, Any] = Field(default_factory=dict)
     initiator: str | None = Field(default=None, min_length=1)
+    proposer: str | None = Field(default=None, min_length=1)
+    task_ref: str | None = Field(default=None, min_length=1)

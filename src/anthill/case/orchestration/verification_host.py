@@ -335,6 +335,9 @@ class VerificationHost:
                 operation=option.operation,
                 scope=option.scope,
                 args=option.args,
+                # P4 任务维度：授权的只读请求一律标注它服务的验证任务（assignment_ref /
+                # Goal 身份），网关以此为结构性溯源元数据转发进观测记录。
+                task_ref=assignment.goal.goal_id,
             )
             self._charge(assignment, BudgetResource.NETWORK_READ)
             attempted.add(key)
