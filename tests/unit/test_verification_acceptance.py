@@ -19,6 +19,7 @@ r"""验收场景测试：L3 验证层的十条行为判据（编号与清单一�
 | 10 | 同源两个 span 不是两次取证 | 独立性按 `observation_id` 去重 |
 """
 
+import json
 from datetime import UTC, datetime
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -43,6 +44,7 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.frr import CONFIG_PARSER_VERSION, CONFIG_SEMANTIC_MODEL_VERSION
 from anthill.verification.args import ExistsArgs, PolicyEvaluatesToArgs
 from anthill.verification.checkers.core import EvidenceBundle, ExistsCheckResult, check_exists
 from anthill.verification.checkers.policy import (
@@ -443,46 +445,78 @@ def test_07_inapplicable_opposition_never_becomes_inconsistency(inapplicable) ->
 # --------------------------------------------------------------------------- #
 
 
-def policy_snapshot(*, unsupported: list[str], action: str = "DENY") -> dict[str, object]:
-    """一条 deny 10.10.10.0/24 的 route-map，快照由受信 normalizer 产出。"""
-    return {
-        "platform": "frr",
-        "platform_version": "10.6.0",
-        "normalization_complete": True,
-        "source_config_digest": "sha256:" + "a" * 64,
-        "normalizer_id": PROFILE.parser.normalizer_id,
-        "normalizer_version": PROFILE.parser.normalizer_versions[0],
-        "profile_id": PROFILE.profile_id,
-        "profile_digest": PROFILE.digest,
-        "entries": [
-            {"sequence": 5, "action": action, "match": {"kind": "PREFIX_LIST_REF", "name": "P"}}
-        ],
-        "prefix_lists": {"P": [{"sequence": 5, "action": "PERMIT", "prefix": "10.10.10.0/24"}]},
-        "unsupported_features": unsupported,
-    }
+def make_policy_records(
+    *, unsupported: list[str], action: str = "DENY", digest: str = "sha256:" + "a" * 64
+) -> tuple[EvidenceRecord, ...]:
+    """一次配置观测切出的逐对象 EXPLICIT_CONFIG 事实：1 条 deny 序列 + 引用的 P 前缀表。
 
-
-def policy_evidence(snapshot: dict[str, object]) -> EvidenceRecord:
+    `unsupported` 会以 Slicer 的 `unsupported_features` 形状保留在事件条目上，
+    模拟"归一化器对未建模子句显式告警"。
+    """
     domain = POLICY_SCOPE.subject_key(POLICY_NAME)
-    return EvidenceRecord(
-        evidence_id="policy-snapshot",
+    version = VersionAnchor(observed_at=TIME, config_epoch="C1", state_epoch="S1")
+    seq = EvidenceRecord(
+        evidence_id="policy-seq-5",
         observation_id="config-read",
         case_id=CASE_ID,
         subject_key=domain,
-        fact=snapshot,
+        fact={
+            "kind": "route_map_sequence",
+            "device": "CE",
+            "route_map": POLICY_NAME,
+            "sequence": 5,
+            "action": action,
+            "match": {"kind": "PREFIX_LIST_REF", "name": "P"},
+            "vrf": "default",
+            "afi_safi": "ipv4",
+            "stage": "bgp_import",
+            "normalization_complete": True,
+            "unsupported_features": list(unsupported),
+            "platform_version": "10.6.0",
+        },
         coverage=Coverage(
             domain=domain,
             completeness=CoverageCompleteness.COMPLETE,
-            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            negative_proof=NegativeProofStatus.OPEN_WORLD,
         ),
-        version=VersionAnchor(observed_at=TIME, config_epoch="C1", state_epoch="S1"),
+        version=version,
         origin=EvidenceOrigin.EXPLICIT_CONFIG,
-        parser_version=PROFILE.parser.parser_versions[0],
-        semantic_model_version=POLICY_MODEL_VERSION,
+        parser_version=CONFIG_PARSER_VERSION,
+        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+        source_config_digest=digest,
     )
+    pl = EvidenceRecord(
+        evidence_id="policy-prefix:P",
+        observation_id="config-read",
+        case_id=CASE_ID,
+        subject_key=json.dumps(["PREFIX_LIST", "CE", "P"], separators=(",", ":")),
+        fact={
+            "kind": "prefix_list",
+            "device": "CE",
+            "name": "P",
+            "afi_safi": "ipv4",
+            "entries": [{"sequence": 5, "action": "PERMIT", "prefix": "10.10.10.0/24"}],
+            "normalization_complete": True,
+            "unsupported_features": [],
+            "platform_version": "10.6.0",
+        },
+        coverage=Coverage(
+            domain="CE/default/prefix-list:P",
+            completeness=CoverageCompleteness.COMPLETE,
+            negative_proof=NegativeProofStatus.OPEN_WORLD,
+        ),
+        version=version,
+        origin=EvidenceOrigin.EXPLICIT_CONFIG,
+        parser_version=CONFIG_PARSER_VERSION,
+        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+        source_config_digest=digest,
+    )
+    return (seq, pl)
 
 
-def check_policy(snapshot: dict[str, object], *, expected: str = "DENY") -> PolicyCheckResult:
+def check_policy(
+    records: tuple[EvidenceRecord, ...], *, expected: str = "DENY"
+) -> PolicyCheckResult:
     return check_policy_evaluates_to(
         POLICY_SCOPE,
         PolicyEvaluatesToArgs.model_validate(
@@ -492,7 +526,7 @@ def check_policy(snapshot: dict[str, object], *, expected: str = "DENY") -> Poli
                 "expected_action": expected,
             }
         ),
-        EvidenceBundle(CASE_ID, (policy_evidence(snapshot),)),
+        EvidenceBundle(CASE_ID, records),
         POLICY_EVALUATION,
         profile=PROFILE,
     )
@@ -504,7 +538,7 @@ def test_08_unsupported_route_map_semantics_is_unknown_not_deny() -> None:
     快照里显式列出未支持子句时，求值必须整体放弃。若在这里回落到
     隐式 DENY，就会把"我们没实现这个动作"说成"策略确实拒绝了该前缀"。
     """
-    result = check_policy(policy_snapshot(unsupported=["route_map.set.community"]))
+    result = check_policy(make_policy_records(unsupported=["route_map.set.community"]))
 
     assert result.predicate_truth is TruthValue.UNKNOWN
     assert result.assertion_truth is TruthValue.UNKNOWN
@@ -518,7 +552,7 @@ def test_08_unsupported_route_map_semantics_is_unknown_not_deny() -> None:
 
     # 对照：同一份快照去掉未支持子句后确实求值为 DENY。
     # 这说明上面的 UNKNOWN 来自"语义未建模"，而不是快照本身不可用。
-    baseline = check_policy(policy_snapshot(unsupported=[]))
+    baseline = check_policy(make_policy_records(unsupported=[]))
     assert baseline.predicate_truth is TruthValue.TRUE
     assert baseline.actual_action == "DENY"
 
@@ -536,7 +570,7 @@ def test_09_deny_entry_is_true_but_root_cause_is_not_concluded() -> None:
     绑定关系是另一条独立 Claim。因此即便这里 TRUE 且命中 deny 条目，
     也不能自动汇总成"导出被压制"的根因。
     """
-    result = check_policy(policy_snapshot(unsupported=[]))
+    result = check_policy(make_policy_records(unsupported=[]))
 
     # 条目级：策略对该前缀确实求值为 DENY，且命中第 5 条规则。
     assert result.predicate_truth is TruthValue.TRUE

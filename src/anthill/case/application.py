@@ -62,6 +62,7 @@ from asyncio import to_thread
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
@@ -147,6 +148,7 @@ from anthill.network.derivation import (
 )
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
+    CONFIG_PARSER_VERSION,
     PARSER_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
@@ -156,6 +158,7 @@ from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
+from anthill.verification.semantics import SemanticsProfile, SemanticsProfileRegistry
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
     BudgetResource.VERIFY_STEP: 4,
@@ -1060,14 +1063,24 @@ class VerificationCaseApplication:
         if live:
             predicates = PredicateRegistry()
             for spec in build_first_registry().specifications:
-                if spec.subject_type in {ObjectType.BGP_ROUTE, ObjectType.BGP_PEER}:
+                if spec.subject_type in {
+                    ObjectType.BGP_ROUTE,
+                    ObjectType.BGP_PEER,
+                    # Step 2-c / P0：配置证据闭环让 POLICY_EVALUATES_TO 的 Checker
+                    # 有了真实原料（route-map 序列 + prefix-list EXPLICIT_CONFIG），
+                    # 因此把 ROUTING_POLICY 谓词接入 admission。
+                    ObjectType.ROUTING_POLICY,
+                }:
                     predicates.register(spec)
         resolver = EvidenceRequirementResolver(capabilities, predicates=predicates)
+        # 运行状态证据与配置证据使用不同的解析器版本；两者都要进白名单，
+        # 策略 Checker 从整案活跃证据里按 subject_key/kind 自行分拣。
+        parser_versions = frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION})
         runtime = VerificationRuntime(
             resolver=resolver,
             ledger=ledger,
             store=findings,
-            parser_versions=frozenset({PARSER_VERSION}),
+            parser_versions=parser_versions,
         )
         snapshot = session.snapshot
         evaluation = EvaluationContext(
@@ -1115,6 +1128,22 @@ class VerificationCaseApplication:
             deadline=now + timedelta(seconds=self._wall_time_seconds),
             wall_time_seconds=self._wall_time_seconds,
         )
+        # T11 装配：把 config/semantics 下已认证（platform_versions 非空）的语义档
+        # 按 evaluator_id 装进 Host，使 POLICY_EVALUATES_TO 的 Checker 拿到非 None 的
+        # SemanticsProfile（否则 _policy 恒返回 SEMANTIC_PROFILE_UNCONFIRMED）。目录缺失
+        # 或没有 YAML 时优雅退化为空表，政策检查保持在 UNKNOWN，不阻断运行状态验证。
+        profiles: dict[str, SemanticsProfile] = {}
+        try:
+            semantics = SemanticsProfileRegistry.load_directory(
+                Path(__file__).resolve().parents[3] / "config/semantics"
+            )
+            profiles = {
+                profile.implementation.evaluator_id: profile
+                for profile in semantics.all_profiles()
+            }
+        except (FileNotFoundError, ValueError):
+            profiles = {}
+
         host = VerificationHost(
             case=case,
             active_scope=scope,
@@ -1127,7 +1156,10 @@ class VerificationCaseApplication:
             # Goal 完成判据由 Host 维护：所有被标为 DECISIVE 的 Claim 都有终局裁决
             # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
             # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。
-            parser_version=PARSER_VERSION,
+            # parser_version 保持 None：策略闭包由配置解析器（CONFIG_PARSER_VERSION）
+            # 供给侧证据驱动，若收窄到 {PARSER_VERSION} 会把配置片段全部滤掉。
+            profiles=profiles,
+            parser_version=None,
             now=lambda: datetime.now(UTC),
         )
         observations = InMemoryObservationStore()

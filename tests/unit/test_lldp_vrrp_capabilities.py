@@ -283,7 +283,7 @@ def test_lldp_capability_acquires_non_empty_adjacencies() -> None:
     )
 
     assert result.status is EvidenceReadStatus.ACQUIRED
-    assert result.evidence.fact["adjacency_count"] == 1
+    assert result.evidence[0].fact["adjacency_count"] == 1
 
 
 def test_vrrp_capability_acquires_non_empty_instances() -> None:
@@ -308,7 +308,7 @@ def test_vrrp_capability_acquires_non_empty_instances() -> None:
     )
 
     assert result.status is EvidenceReadStatus.ACQUIRED
-    assert result.evidence.fact["instance_count"] == 1
+    assert result.evidence[0].fact["instance_count"] == 1
 
 
 def test_capability_rejects_payload_for_a_different_device() -> None:

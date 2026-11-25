@@ -177,22 +177,26 @@ class ProfileResolution:
 class SemanticsProfileRegistry:
     """No fallback on conflict, unsupported versions, or digest mismatch.
 
-    **能力状态（T01 标注）：已实现，但尚无生产装配点。**
+    **能力状态（T01/T11 标注）：已实现，P0 已完成生产装配。**
 
-    - 本类与 `load_directory()` 已完整实现并被单元测试覆盖；
-    - `grep "load_directory"` 在 `src/` 内**只命中本文件**，没有任何运行时
-      调用者：`CaseApplication` 构造 `VerificationHost` 时没有传 `profiles=`，
-      于是 `Host.profiles == {}`，`POLICY_EVALUATES_TO` 的 Checker 拿到
-      `profile=None`，只能返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
-    - 因此“Profile Registry 存在”不等于“策略语义已被 pin”。装配、来源目录
-      选择与 `EvaluationContext` 的 pin 校验属于 **T11**。
+    - 本类与 `load_directory()` 完整实现并覆盖单元测试；
+    - **P0（Step 2-c）之后** `CaseApplication._assemble` 通过
+      `SemanticsProfileRegistry.load_directory("config/semantics")` 装配，并把
+      `{implementation.evaluator_id: profile}` 传进 `VerificationHost(profiles=...)`，
+      于是 `POLICY_EVALUATES_TO` 的 Checker 拿到非 None 的 `SemanticsProfile`，
+      不再返回 `SEMANTIC_PROFILE_UNCONFIRMED`（`all_profiles()` 提供遍历出口）。
+    - 认证边界：只有 `platform_versions` 内的**精确版本**才被接受；空表 = 禁用档。
+      出厂 YAML 是否认证某版本属于**外部一致性测试（conformance-声明）边界**，
+      不是 YAML 单方面提升信任。
 
     依赖关系（谁来喂它）：
 
     ```text
     SemanticsProfile YAML  ──load_directory()──▶  Registry
-                                                    │ resolve()（平台/版本/
-                                                    │ parser/谓词/afi-safi/stage）
+                                                    │ all_profiles()
+                                                    ▼
+                                     CaseApplication _assemble（按 evaluator_id）
+                                                    │
                                                     ▼
                                      VerificationHost(profiles={checker_id: profile})
                                                     │
@@ -212,6 +216,10 @@ class SemanticsProfileRegistry:
         if key in self._profiles:
             raise ValueError(f"duplicate SemanticsProfile: {key}")
         self._profiles[key] = profile
+
+    def all_profiles(self) -> tuple[SemanticsProfile, ...]:
+        """All registered profiles, in registration order (for assembly wiring)."""
+        return tuple(self._profiles.values())
 
     @classmethod
     def load_directory(cls, directory: str | Path) -> SemanticsProfileRegistry:

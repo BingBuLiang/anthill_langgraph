@@ -373,27 +373,82 @@ def test_envelope_error_is_separate_from_invalid_claim(host) -> None:
 
 
 def test_policy_with_existing_snapshot_is_admitted_pending_semantic_confirmation(host) -> None:
+    from anthill.network.frr import CONFIG_PARSER_VERSION, CONFIG_SEMANTIC_MODEL_VERSION
+
     domain = json.dumps(
         ["ROUTING_POLICY", "CE", "default", "ipv4", "bgp_import", "FROM-ISP"],
         separators=(",", ":"),
     )
-    snapshot = EvidenceRecord(
-        evidence_id="normalized-policy",
-        observation_id="config-read",
-        case_id=host["case"].case_id,
-        subject_key=domain,
-        fact={"normalization_complete": True},
-        coverage=Coverage(
-            domain=domain,
-            completeness=CoverageCompleteness.COMPLETE,
-            negative_proof=NegativeProofStatus.CLOSED_WORLD,
-        ),
-        version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
-        origin=EvidenceOrigin.EXPLICIT_CONFIG,
-        parser_version="policy-parser",
-        semantic_model_version=FRR_PREFIX_MODEL.model_version,
+    digest = "sha256:" + "a" * 64
+
+    def seq(evidence_id, sequence, action, match_name) -> EvidenceRecord:
+        return EvidenceRecord(
+            evidence_id=evidence_id,
+            observation_id="config-read",
+            case_id=host["case"].case_id,
+            subject_key=domain,
+            fact={
+                "kind": "route_map_sequence",
+                "device": "CE",
+                "route_map": "FROM-ISP",
+                "sequence": sequence,
+                "action": action,
+                "match": {"kind": "PREFIX_LIST_REF", "name": match_name},
+                "vrf": "default",
+                "afi_safi": "ipv4",
+                "stage": "bgp_import",
+                "normalization_complete": True,
+                "unsupported_features": [],
+                "platform_version": "8.4_git",
+            },
+            coverage=Coverage(
+                domain=domain,
+                completeness=CoverageCompleteness.COMPLETE,
+                negative_proof=NegativeProofStatus.OPEN_WORLD,
+            ),
+            version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
+            origin=EvidenceOrigin.EXPLICIT_CONFIG,
+            parser_version=CONFIG_PARSER_VERSION,
+            semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+            source_config_digest=digest,
+        )
+
+    def plist(evidence_id, name) -> EvidenceRecord:
+        return EvidenceRecord(
+            evidence_id=evidence_id,
+            observation_id="config-read",
+            case_id=host["case"].case_id,
+            subject_key=json.dumps(["PREFIX_LIST", "CE", name], separators=(",", ":")),
+            fact={
+                "kind": "prefix_list",
+                "device": "CE",
+                "name": name,
+                "afi_safi": "ipv4",
+                "entries": [{"sequence": 5, "action": "PERMIT", "prefix": PREFIX}],
+                "normalization_complete": True,
+                "unsupported_features": [],
+                "platform_version": "8.4_git",
+            },
+            coverage=Coverage(
+                domain=f"CE/default/prefix-list:{name}",
+                completeness=CoverageCompleteness.COMPLETE,
+                negative_proof=NegativeProofStatus.OPEN_WORLD,
+            ),
+            version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
+            origin=EvidenceOrigin.EXPLICIT_CONFIG,
+            parser_version=CONFIG_PARSER_VERSION,
+            semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+            source_config_digest=digest,
+        )
+
+    # 一次配置观测切成逐对象 EXPLICIT_CONFIG 事实：3 条 route-map 序列 + 2 张 prefix-list。
+    host["available_evidence"] = (
+        seq("seq-5", 5, "DENY", "P"),
+        seq("seq-10", 10, "PERMIT", "P"),
+        seq("seq-20", 20, "PERMIT", "Q"),
+        plist("plist-P", "P"),
+        plist("plist-Q", "Q"),
     )
-    host["available_evidence"] = (snapshot,)
     host["permissions"] = ReadPermissionPolicy(set())
 
     result = admit_verification_plan({"goal_id": "goal-f1", "claims": [policy()]}, **host)
@@ -401,7 +456,13 @@ def test_policy_with_existing_snapshot_is_admitted_pending_semantic_confirmation
     (accepted,) = result.accepted
     assert accepted.semantic_confirmation_pending
     assert accepted.evidence_plan.satisfied_needs == {
-        "routing_policy.complete_snapshot": ["normalized-policy"],
+        "routing_policy.complete_snapshot": [
+            "plist-P",
+            "plist-Q",
+            "seq-10",
+            "seq-20",
+            "seq-5",
+        ],
     }
     assert not accepted.evidence_plan.query_options
     assert accepted.evaluation.checker_model_version == FRR_PREFIX_MODEL.model_version

@@ -9,10 +9,18 @@ from pydantic import Field, StrictBool, TypeAdapter, ValidationError, model_vali
 
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import AssertionPolarity, EvidenceOrigin, TruthValue
-from anthill.contracts.evidence import EvaluationContext
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
-from anthill.evidence.coverage import can_prove_absence
+from anthill.contracts.enums import (
+    AssertionPolarity,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    TruthValue,
+)
+from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
+from anthill.evidence.applicability import config_facts_can_be_combined
+from anthill.network.config_slicer import (
+    POLICY_NORMALIZER_ID,
+    POLICY_NORMALIZER_VERSION,
+)
 from anthill.verification.args import PolicyEvaluatesToArgs
 from anthill.verification.checkers.core import EvidenceBundle
 from anthill.verification.objects import IdentityName
@@ -80,28 +88,19 @@ class RouteMapEntry(StrictModel):
 
 
 class PolicySnapshot(StrictModel):
-    """One closed config snapshot from a trusted normalizer.
+    """One closed config snapshot assembled from per-object EXPLICIT_CONFIG evidence.
 
     A producer must preserve unsupported commands as explicit errors or in
     unsupported_features, including commands on rules that may not be reached.
 
-    **能力状态（T01 标注）：契约完整，生产者尚未接线。**
+    **能力状态（Step 2-c / P0 之后）**
 
-    本类是“已归一化的完整策略配置”的**消费侧契约**，不是生产者。当前仓库里
-    没有任何可信归一化器会生成它所需的 `fact`，具体缺口：
-
-    1. **没有 `EXPLICIT_CONFIG` 证据生产者**：`check_policy_evaluates_to()`
-       只从 `record.origin is EvidenceOrigin.EXPLICIT_CONFIG` 且
-       `can_prove_absence(...)` 的证据里挑候选；现有 Gateway 只产出运行状态
-       （Rib/Fib/Neighbor），读配置的能力属于 **T13**。
-    2. **没有路由策略依赖关系生产者**：`ROUTE_MAP_BOUND_TO_PEER` 之类的
-       `NetworkRelation` 目前无人发布，属于 **T14**。
-    3. **没有 Profile 装配**：`profile` 由 Runtime 选定并在
-       `EvaluationContext` 上 pin，但 Host 当前传空 profile 表（**T11**）；
-       缺注入时 `_policy` 直接返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
-
-    因此：**`PolicySnapshot` 存在不代表政策判定可用**。在上述三项完成前，
-    `POLICY_EVALUATES_TO` 在真实运行中只会得到 `UNKNOWN`。
+    `PolicySnapshot` 是**消费侧装配产物**，不再是某个生产者直接落库的单条记录：
+    `network/config_slicer.py` 把一次 `READ_DEVICE_CONFIG` 观测切成逐对象的
+    `EXPLICIT_CONFIG` 事实（route-map 条目 / prefix-list），`check_policy_evaluates_to`
+    用 `config_facts_can_be_combined` 把同一次同摘要观测里的片段组合成这里的闭包。
+    归一化器身份由 Slicer 常量（`POLICY_NORMALIZER_ID` / `_VERSION`）声明，
+    Profile 只允许经外部一致性测试认证的版本（YAML 本身不能提升信任）。
     """
 
     platform: IdentityName
@@ -174,31 +173,21 @@ def check_policy_evaluates_to(
     #         "PROFILE_PIN_MISMATCH", "EvaluationContext does not pin the supplied profile."
     #     )
 
-    domain = scope.subject_key(args.policy_name)
-    candidates = [
-        record
-        for record in evidence.records
-        if record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-        and record.parser_version in profile.parser.parser_versions
-        and can_prove_absence(record.coverage, domain)
-        and assess_applicability(record, evaluation, case_id=evidence.case_id, subject_key=domain)
-        is EvidenceApplicability.APPLICABLE
-    ]
-    if not candidates:
-        return _unknown("MISSING_POLICY_SNAPSHOT", "No applicable complete policy snapshot.")
-    record = candidates[0]
-    if any(candidate.fact != record.fact for candidate in candidates[1:]):
-        return _unknown("AMBIGUOUS_POLICY_SNAPSHOT", "Applicable policy snapshots disagree.")
+    assembly = _assemble_config_snapshot(
+        evidence.records,
+        scope=scope,
+        args=args,
+        profile=profile,
+        evaluation=evaluation,
+        case_id=evidence.case_id,
+    )
+    if assembly.reject is not None:
+        code, reason = assembly.reject
+        return _unknown(code, reason, assembly.missing_facts)
+    assert assembly.snapshot is not None
+    snapshot = assembly.snapshot
+    refs = assembly.evidence_refs
 
-    try:
-        snapshot = PolicySnapshot.model_validate(record.fact)
-    except ValidationError as exc:
-        locations = ", ".join(
-            ".".join(map(str, error["loc"])) or "snapshot" for error in exc.errors()
-        )
-        return _unknown(
-            "UNSUPPORTED_SEMANTICS", f"Unsupported or invalid policy fields: {locations}"
-        )
     if (
         snapshot.platform != profile.platform
         or snapshot.platform_version not in profile.platform_versions
@@ -246,8 +235,318 @@ def check_policy_evaluates_to(
         assertion_truth=assertion_truth(truth, polarity),
         actual_action=action,
         matched_sequence=sequence,
-        evidence_refs=tuple(sorted({candidate.evidence_id for candidate in candidates})),
+        evidence_refs=refs,
     )
+
+
+#: route-map 序列事实里可识别的键（与 `network/config_slicer.py` 输出对齐）。
+_ROUTE_MAP_SEQUENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "device",
+        "route_map",
+        "sequence",
+        "action",
+        "match",
+        "vrf",
+        "afi_safi",
+        "stage",
+        "normalization_complete",
+        "unsupported_features",
+        "platform_version",
+    }
+)
+#: prefix-list 事实里可识别的顶层键。
+_PREFIX_LIST_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "device",
+        "name",
+        "afi_safi",
+        "entries",
+        "normalization_complete",
+        "unsupported_features",
+        "platform_version",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfigAssembly:
+    r"""一次策略闭包装配的中间结果：要么产出快照，要么给出拒绝原因。"""
+
+    snapshot: PolicySnapshot | None = None
+    evidence_refs: tuple[str, ...] = ()
+    reject: tuple[str, str] | None = None
+    missing_facts: tuple[str, ...] = ()
+
+
+def _config_fragment_eligible(
+    record: EvidenceRecord,
+    *,
+    case_id: str,
+    subject_key: str,
+    profile: SemanticsProfile,
+    evaluation: EvaluationContext,
+) -> bool:
+    r"""配置碎片是否可作为本策略闭包的原料（OPEN_WORLD 配置证据的闭合门）。
+
+    **为什么这里不照搬 `assess_applicability`**
+
+    通用适用性用它 `semantic_model_version` 维度的严格等值判断约束"同一语义域内
+    的复用"。而配置 → 策略是一个**跨语义模型**的归一化桥接：配置事实由
+    `frr-config-v1` 语义模型解释，策略闭包由 Profile 声明的归一化器
+    （`POLICY_NORMALIZER_ID`）重建。这一段桥接的成立依据是 `parser_versions` +
+    `normalizer_id/versions` + 逐片段 `source_config_digest`（同一份快照的版本锚点），
+    而不是 `semantic_model_version` 等值——后者让真实配置证据永远进不了门。
+
+    因此本门只校验 Closability 的**必要不充分**条件：来源、解析器、主体、Case、
+    采集时间与闭口标记；真正的"同一份 Snapshot"与"闭包完整"在装配里继续裁决。
+    """
+    return (
+        record.case_id == case_id
+        and record.subject_key == subject_key
+        and record.origin is EvidenceOrigin.EXPLICIT_CONFIG
+        and record.parser_version in profile.parser.parser_versions
+        and record.coverage.completeness is CoverageCompleteness.COMPLETE
+        and (
+            evaluation.target_time is None
+            or record.version.observed_at == evaluation.target_time
+        )
+    )
+
+
+def _assemble_config_snapshot(
+    records: tuple[EvidenceRecord, ...],
+    *,
+    scope: PolicyScope,
+    args: PolicyEvaluatesToArgs,
+    profile: SemanticsProfile,
+    evaluation: EvaluationContext,
+    case_id: str,
+) -> _ConfigAssembly:
+    r"""把逐对象 EXPLICIT_CONFIG 记录装配成单个 `PolicySnapshot`（Step 2-c / P0）。
+
+    **组合判据（P0-4）**
+
+    1. route-map 序列记录按主体键 `scope.subject_key(args.policy_name)` 选取；
+       缺失时 `MISSING_POLICY_SNAPSHOT`。
+    2. 全部片段必须 `config_facts_can_be_combined`（同 Case / 同 Observation /
+       同非空 `source_config_digest`）；跨越多个快照的满足候选 → `AMBIGUOUS`。
+    3. 引用到的 prefix-list（`match → PREFIX_LIST` 域）必须在同一快照里取到，
+       否则 `MISSING_PREFIX_LIST`（"部分读取满足部分证据 ≠ 满足全部需求"）。
+    4. 任一受影响片段带未识别子句（`unsupported_features` 或未知键）→ 整体
+       `UNSUPPORTED_SEMANTICS`；**绝不静默忽略后给出决定**。
+    5. 归一化器身份来自 Slicer 常量，平台/版本由 Profile 认证；均不参与本装配裁决。
+    """
+    domain = scope.subject_key(args.policy_name)
+
+    seq_candidates = [
+        record
+        for record in records
+        if _config_fragment_eligible(
+            record,
+            case_id=case_id,
+            subject_key=domain,
+            profile=profile,
+            evaluation=evaluation,
+        )
+        and record.fact.get("kind") == "route_map_sequence"
+    ]
+    if not seq_candidates:
+        return _ConfigAssembly(
+            reject=(
+                "MISSING_POLICY_SNAPSHOT",
+                "No applicable route-map sequence evidence for the policy closure.",
+            )
+        )
+
+    # 分组：同一 (Observation, digest) 才是同一份 Snapshot。
+    groups: dict[tuple[str, str], list[EvidenceRecord]] = {}
+    for record in seq_candidates:
+        digest = record.source_config_digest
+        if digest is None:
+            continue
+        groups.setdefault((record.observation_id, digest), []).append(record)
+    if not groups:
+        return _ConfigAssembly(
+            reject=(
+                "MISSING_POLICY_SNAPSHOT",
+                "Policy fragments lack a shared config digest.",
+            )
+        )
+    if len(groups) > 1:
+        return _ConfigAssembly(
+            reject=(
+                "AMBIGUOUS_POLICY_SNAPSHOT",
+                "Applicable policy fragments span multiple distinct snapshots.",
+            )
+        )
+    (_, group_digest), seq_records = next(iter(groups.items()))
+    if any(record.source_config_digest != group_digest for record in seq_records):
+        # 分组键已保证一致；此分支仅为防御。
+        return _ConfigAssembly(
+            reject=("AMBIGUOUS_POLICY_SNAPSHOT", "Policy fragments disagree on config digest.")
+        )
+
+    # 闭口标记：有候选但闭包未确认 → INCOMPLETE，而不是“没有证据”。
+    closed_records = [
+        record
+        for record in seq_records
+        if record.fact.get("normalization_complete") is True
+    ]
+    if not closed_records:
+        return _ConfigAssembly(
+            reject=(
+                "INCOMPLETE_POLICY_SNAPSHOT",
+                "Policy closure was not confirmed by the normalizer.",
+            )
+        )
+    seq_records = closed_records
+
+    # 逐片段严格校验可识别键 + 结构化映射（未知键 → UNSUPPORTED，绝不静默忽略）。
+    platform_versions: set[str] = set()
+    unsupported: list[str] = []
+    for record in seq_records:
+        fact = record.fact
+        unknown = set(fact) - _ROUTE_MAP_SEQUENCE_KEYS
+        if unknown:
+            return _ConfigAssembly(
+                reject=(
+                    "UNSUPPORTED_SEMANTICS",
+                    f"Unsupported policy fields: {', '.join(sorted(unknown))}.",
+                )
+            )
+        unsupported.extend(fact.get("unsupported_features") or ())
+        if isinstance(fact.get("platform_version"), str):
+            platform_versions.add(fact["platform_version"])
+    if len(platform_versions) > 1:
+        return _ConfigAssembly(
+            reject=("UNSUPPORTED_SEMANTICS", "Policy fragments disagree on platform version.")
+        )
+    platform_version = next(iter(platform_versions), profile.platform)
+
+    try:
+        entries = [
+            RouteMapEntry(
+                sequence=fact["sequence"],
+                action=fact["action"],
+                match=fact["match"],
+            )
+            for fact in sorted(
+                (record.fact for record in seq_records),
+                key=lambda fact: fact["sequence"],
+            )
+        ]
+        _ = PolicySnapshot(**{
+            "platform": profile.platform,
+            "platform_version": platform_version,
+            "normalization_complete": True,
+            "source_config_digest": group_digest,
+            "normalizer_id": POLICY_NORMALIZER_ID,
+            "normalizer_version": POLICY_NORMALIZER_VERSION,
+            "profile_id": profile.profile_id,
+            "profile_digest": profile.digest,
+            "entries": entries,
+            "prefix_lists": {},
+            "unsupported_features": unsupported,
+        })
+    except (ValidationError, ValueError) as exc:
+        if isinstance(exc, ValidationError):
+            detail = ", ".join(
+                ".".join(map(str, error["loc"])) or "entry" for error in exc.errors()
+            )
+        else:
+            detail = str(exc)
+        return _ConfigAssembly(
+            reject=(
+                "UNSUPPORTED_SEMANTICS",
+                f"Unsupported or invalid policy fields: {detail}.",
+            )
+        )
+
+    # 引用到的 prefix-list 必须在同一份 Snapshot 里取到。
+    references = {entry.match.name for entry in entries if entry.match is not None}
+    prefix_lists: dict[str, list[PrefixListEntry]] = {}
+    for name in references:
+        pl_key = json.dumps(["PREFIX_LIST", scope.device, name], separators=(",", ":"))
+        pl_records = [
+            record
+            for record in records
+            if _config_fragment_eligible(
+                record,
+                case_id=case_id,
+                subject_key=pl_key,
+                profile=profile,
+                evaluation=evaluation,
+            )
+            and record.fact.get("kind") == "prefix_list"
+            and record.fact.get("name") == name
+            and record.fact.get("normalization_complete") is True
+            and config_facts_can_be_combined(seq_records[0], record)
+        ]
+        if not pl_records:
+            return _ConfigAssembly(
+                reject=(
+                    "MISSING_PREFIX_LIST",
+                    "Referenced prefix-list evidence is missing.",
+                ),
+                missing_facts=(f"prefix-list:{name}",),
+            )
+        prefix_entries: list[PrefixListEntry] = []
+        for record in pl_records:
+            unknown = set(record.fact) - _PREFIX_LIST_KEYS
+            if unknown:
+                return _ConfigAssembly(
+                    reject=(
+                        "UNSUPPORTED_SEMANTICS",
+                        f"Unsupported prefix-list fields: {', '.join(sorted(unknown))}.",
+                    )
+                )
+            unsupported.extend(record.fact.get("unsupported_features") or ())
+            try:
+                for entry in record.fact.get("entries", ()):
+                    prefix_entries.append(PrefixListEntry(**entry))
+            except (ValidationError, ValueError) as exc:
+                if isinstance(exc, ValidationError):
+                    detail = ", ".join(
+                        ".".join(map(str, error["loc"])) or "entry" for error in exc.errors()
+                    )
+                else:
+                    detail = str(exc)
+                return _ConfigAssembly(
+                    reject=(
+                        "UNSUPPORTED_SEMANTICS",
+                        f"Unsupported or invalid prefix-list entries: {detail}.",
+                    )
+                )
+        prefix_lists[name] = prefix_entries
+
+    snapshot = PolicySnapshot(
+        platform=profile.platform,
+        platform_version=platform_version,
+        normalization_complete=True,
+        source_config_digest=group_digest,
+        normalizer_id=POLICY_NORMALIZER_ID,
+        normalizer_version=POLICY_NORMALIZER_VERSION,
+        profile_id=profile.profile_id,
+        profile_digest=profile.digest,
+        entries=entries,
+        prefix_lists=prefix_lists,
+        unsupported_features=unsupported,
+    )
+    used: set[str] = {record.evidence_id for record in seq_records}
+    for name in references:
+        pl_key = json.dumps(["PREFIX_LIST", scope.device, name], separators=(",", ":"))
+        for record in records:
+            if (
+                record.subject_key == pl_key
+                and record.fact.get("kind") == "prefix_list"
+                and record.fact.get("name") == name
+                and config_facts_can_be_combined(seq_records[0], record)
+            ):
+                used.add(record.evidence_id)
+    return _ConfigAssembly(snapshot=snapshot, evidence_refs=tuple(sorted(used)))
 
 
 def _evaluate(snapshot: PolicySnapshot, prefix: IPv4Network) -> tuple[PolicyAction, int | None]:

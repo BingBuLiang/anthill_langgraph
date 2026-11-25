@@ -40,10 +40,11 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence import Coverage
+from anthill.contracts.evidence import ConfigPath, Coverage
 from anthill.contracts.network import ReadRequest
 from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
+from anthill.network.config_slicer import slice_running_config
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,
@@ -85,6 +86,10 @@ class CapabilityEvidenceDraft(StrictModel):
         config_epoch: 观测时的配置版本标签；`None` 表示未知。
         state_epoch: 观测时的运行状态版本标签；`None` 表示未知。
         origin: 事实来源（运行状态、显式配置等）。
+        source_span: Step 2 配置证据的来源片段定位；非配置证据与历史记录为
+            `None`，此时证据身份回退到历史公式 `ev:{obs}:{kind}`。
+        source_config_digest: 配置内容的规范化正文摘要（`sha256:<64hex>`）；
+            `None` 表示不是配置片段，不是通配。
     """
 
     subject_key: str = Field(min_length=1)
@@ -93,6 +98,10 @@ class CapabilityEvidenceDraft(StrictModel):
     config_epoch: str | None = Field(default=None, min_length=1)
     state_epoch: str | None = Field(default=None, min_length=1)
     origin: EvidenceOrigin
+    source_span: ConfigPath | None = None
+    source_config_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
+    )
 
 
 class CapabilityReadResult(StrictModel):
@@ -102,15 +111,20 @@ class CapabilityReadResult(StrictModel):
     无法建立闭域缺失证明而返回 `INCOMPLETE`。此时 `evidence` 可以为空，
     但 `coverage` 仍应尽量保留，供上层决定是否继续取证。
 
+    Step 2 / 2-c：一次配置观测通过语义切片可以派生出**多条**事实草稿
+    （BGP 邻居、邻居↔策略绑定、route-map 条目、prefix-list），它们共享同一次
+    观测与同一配置摘要，但各自携带精确的 `source_span`。`evidence` 因此是
+    **有序元组**；解释器为每条草稿绑定独立、稳定的 `evidence_id`。
+
     Attributes:
         status: 面向本次目标读取的取证状态。
         coverage: 本次观测的覆盖声明；解析失败或未产生覆盖时可为 `None`。
-        evidence: 可提升为 `EvidenceRecord` 的事实草稿；无法形成确定事实时为空。
+        evidence: 可提升为 `EvidenceRecord` 的事实草稿元组；无法形成确定事实时为空。
     """
 
     status: EvidenceReadStatus
     coverage: Coverage | None = None
-    evidence: CapabilityEvidenceDraft | None = None
+    evidence: tuple[CapabilityEvidenceDraft, ...] = ()
 
 
 class FactSummary(StrictModel):
@@ -743,13 +757,14 @@ class BgpRouteCapability(StrictModel):
         return CapabilityReadResult(
             status=status,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
                 fact={"prefix": str(scope.prefix), "present": present},
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
                 origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
             ),
         )
 
@@ -1171,7 +1186,7 @@ class BgpPeerStatusCapability(StrictModel):
         return CapabilityReadResult(
             status=status,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
                 fact={
                     "peer_count": len(body.peers),
@@ -1190,6 +1205,7 @@ class BgpPeerStatusCapability(StrictModel):
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
                 origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
             ),
         )
 
@@ -1387,7 +1403,7 @@ class BgpPeerReadCapability(StrictModel):
         return CapabilityReadResult(
             status=status,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
                 fact={
                     "peer": str(body.peer),
@@ -1401,6 +1417,7 @@ class BgpPeerReadCapability(StrictModel):
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
                 origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
             ),
         )
 
@@ -1564,7 +1581,7 @@ class LldpNeighborsCapability(StrictModel):
         return CapabilityReadResult(
             status=status,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
                 fact={
                     "device": scope.device,
@@ -1582,6 +1599,7 @@ class LldpNeighborsCapability(StrictModel):
                 config_epoch=payload.get("config_epoch"),
                 state_epoch=payload.get("state_epoch"),
                 origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
             ),
         )
 
@@ -1763,7 +1781,7 @@ class VrrpStatusCapability(StrictModel):
         return CapabilityReadResult(
             status=status,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
                 fact={
                     "device": scope.device,
@@ -1788,6 +1806,7 @@ class VrrpStatusCapability(StrictModel):
                 config_epoch=payload.get("config_epoch"),
                 state_epoch=payload.get("state_epoch"),
                 origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
             ),
         )
 
@@ -1815,7 +1834,11 @@ class VrrpStatusCapability(StrictModel):
                 if not isinstance(interface, str) or not isinstance(family, str):
                     continue
                 identity = f"{interface}:vrid={entry['vrid']}:{family}"
-                row: dict[str, JsonValue] = {"interface": interface, "vrid": entry["vrid"], "family": family}
+                row: dict[str, JsonValue] = {
+                    "interface": interface,
+                    "vrid": entry["vrid"],
+                    "family": family,
+                }
                 if isinstance(status, str):
                     row["status"] = status
                 rows.append((identity.casefold() not in relevant, position, row))
@@ -1858,6 +1881,7 @@ class ConfigSnapshotResponse(StrictModel):
         source_config_digest: 规范化配置正文的 sha256 摘要（格式固定为 sha256:<64hex>）。
         completeness: 覆盖完整性（COMPLETE 或 PARTIAL）。
         config_epoch: 部署级版本标识，由适配器在留痕时附加。
+        state_epoch: 与该配置观测对齐的运行状态版本标签；运行状态观测为 None。
         platform_version: 平台版本（例如从回显中识别出的 frr 版本）。
         diagnostics: 诊断信息元组。
     """
@@ -1871,6 +1895,7 @@ class ConfigSnapshotResponse(StrictModel):
     source_config_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     completeness: CoverageCompleteness
     config_epoch: str | None = None
+    state_epoch: str | None = None
     platform_version: str | None = None
     diagnostics: tuple[str, ...] = ()
 
@@ -1929,7 +1954,11 @@ class DeviceConfigCapability(StrictModel):
     ) -> CapabilityReadResult:
         r"""把配置回显解释为能力结果。
 
-        2-a 阶段校验載荷契约与覆盖率；细粒度多 EvidenceRecord 生成归入 2-c。
+        2-c：一次配置观测经语义切片派生**多条** `EXPLICIT_CONFIG` 事实草稿
+        （BGP 邻居 / 邻居↔策略绑定 / route-map 条目 / prefix-list），各带精确
+        `source_span` 并共享同一 `source_config_digest`；banner / stderr 在
+        `parse_device_config` 已被剥离，不是配置，不含在内。没有可识别语义对象时
+        `evidence` 为空但 `status/coverage` 仍保留。
         """
         scope = self.requested_scope(request)
         try:
@@ -1937,6 +1966,26 @@ class DeviceConfigCapability(StrictModel):
         except ValidationError as exc:
             raise ContractViolation(f"invalid device config response: {exc}") from exc
 
+        slices = slice_running_config(
+            body, device=request.device, section=scope.section.value, view=body.view
+        )
+        evidence = tuple(
+            CapabilityEvidenceDraft(
+                subject_key=slc.subject_key,
+                fact=slc.fact,
+                coverage=Coverage(
+                    domain=slc.coverage_domain,
+                    completeness=body.completeness,
+                    negative_proof=self.negative_proof,
+                ),
+                config_epoch=body.config_epoch,
+                state_epoch=body.state_epoch,
+                origin=EvidenceOrigin.EXPLICIT_CONFIG,
+                source_span=slc.source_span,
+                source_config_digest=body.source_config_digest,
+            )
+            for slc in slices
+        )
         coverage = Coverage(
             domain=scope.domain,
             completeness=body.completeness,
@@ -1947,11 +1996,7 @@ class DeviceConfigCapability(StrictModel):
             if coverage.completeness is CoverageCompleteness.COMPLETE
             else EvidenceReadStatus.INCOMPLETE
         )
-        return CapabilityReadResult(
-            status=status,
-            coverage=coverage,
-            evidence=None,
-        )
+        return CapabilityReadResult(status=status, coverage=coverage, evidence=evidence)
 
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)

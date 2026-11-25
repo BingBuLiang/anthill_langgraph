@@ -38,11 +38,12 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 （详见 `checkers/core.py` 与 `peer_support.py`）。语义模型版本（μ）按对象类型
 固定进验证上下文，否则会话证据会被判为“不适用于路由的语义版本”。
 
-`POLICY_EVALUATES_TO` 虽然已注册且 Checker 存在，但其 Checker 需要
-`SemanticsProfile` 才能工作；`VerificationHost` 当前以空 profile 表构造
-（`case/application.py` 未传 `profiles=`），因此实际运行会返回
-`UNKNOWN` + `SEMANTIC_PROFILE_UNCONFIRMED`（见 `checkers/runtime.py` 的
-`_policy`），而不是得出 True/False 判定。装配与 pin 属于 **T11**。
+`POLICY_EVALUATES_TO` 已注册且 Checker 存在；其 Checker 需要 `SemanticsProfile`
+才能工作。**P0（Step 2-c）之后** `case/application.py` 的 `_assemble` 已把
+`config/semantics` 下已认证档按 `evaluator_id` 注入 `VerificationHost(profiles=...)`，
+`_policy` 因此拿到非 None 的 Profile，不再返回 `SEMANTIC_PROFILE_UNCONFIRMED`。
+出厂 YAML 认证某版本仍属**外部一致性测试（conformance-声明）边界**（见
+`config/semantics/frr_bgp_import_prefix_exact_v1.yaml` 注释）。
 
 **注册键不参与 Claim 身份**
 

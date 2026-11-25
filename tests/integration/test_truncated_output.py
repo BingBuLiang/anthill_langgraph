@@ -361,7 +361,7 @@ def test_a_partial_empty_payload_cannot_become_an_absence_fact() -> None:
     result = capability.interpret_payload(route_request(), payload)
 
     assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.evidence is None
+    assert result.evidence == ()
 
 
 @pytest.mark.parametrize(
@@ -381,4 +381,4 @@ def test_only_complete_coverage_may_prove_absence(completeness) -> None:
         "completeness": completeness.value,
     }
 
-    assert capability.interpret_payload(route_request(), payload).evidence is None
+    assert capability.interpret_payload(route_request(), payload).evidence == ()

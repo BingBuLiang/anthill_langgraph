@@ -97,7 +97,7 @@ class _EchoCapability:
                 completeness=CoverageCompleteness.COMPLETE,
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
             ),
-            evidence=CapabilityEvidenceDraft(
+            evidence=(CapabilityEvidenceDraft(
                 subject_key=json.dumps(["DEVICE", request.device]),
                 fact={"value": str(payload.get("value", ""))},
                 coverage=Coverage(
@@ -108,7 +108,7 @@ class _EchoCapability:
                 config_epoch="cfg-1",
                 state_epoch="state-1",
                 origin=EvidenceOrigin.OBSERVED_STATE,
-            ),
+            ),),
         )
 
     def summarize_fact(

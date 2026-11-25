@@ -25,6 +25,7 @@ r"""Step 2-a：设备运行配置读取能力（READ_DEVICE_CONFIG）。
 """
 
 import hashlib
+import json
 
 import pytest
 
@@ -33,6 +34,7 @@ from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.enums import (
     ConfigSection,
     CoverageCompleteness,
+    EvidenceOrigin,
     NegativeProofStatus,
 )
 from anthill.contracts.errors import ContractViolation, PermissionDenied
@@ -53,6 +55,10 @@ from anthill.network.frr import (
     salvage_truncated_read,
 )
 
+# 本样本保留 `Building configuration...` 后的空行（`banner_offset == 4`，见
+# :235 的硬编码断言）。它是历史既有镜像，与真实回显的精确一致性由
+# `tests/fixtures/config_evidence.py` 的 `SAMPLE_BGP_RAW`（banner_offset == 3，
+# e2e 守护）承担；此处不再改动以免扰动既有基线。
 _SAMPLE_BGP_RAW = (
     b"% Can't open configuration file /etc/frr/vtysh.conf due to 'No such file'.\n"
     b"Building configuration...\n\n"
@@ -406,8 +412,29 @@ def test_device_config_capability_interpret_payload() -> None:
     assert result.coverage.domain == "CE/config/bgp"
     assert result.coverage.completeness == CoverageCompleteness.COMPLETE
     assert result.coverage.negative_proof == NegativeProofStatus.OPEN_WORLD
-    # 2-a 阶段 evidence 为 None，多 EvidenceRecord 派生归入 2-c
-    assert result.evidence is None
+    # 2-c：一次配置观测派生多条 EXPLICIT_CONFIG 事实草稿（BGP 邻居 / 邻居↔策略
+    # 绑定 / route-map 条目 / prefix-list）。真实样本切片得到 10 条。
+    drafts = result.evidence
+    assert len(drafts) == 10
+    assert all(draft.origin is EvidenceOrigin.EXPLICIT_CONFIG for draft in drafts)
+    # 全部草稿共享同一配置摘要，且每个片段都有精确 source_span（双行号，banner 偏移恒定）。
+    assert len({draft.source_config_digest for draft in drafts}) == 1
+    assert all(draft.source_span is not None for draft in drafts)
+    for draft in drafts:
+        span = draft.source_span
+        assert span is not None
+        assert span.raw_line_start - span.line_start == span.raw_line_end - span.line_end
+        assert span.raw_line_start - span.line_start == payload["banner_offset"]
+    # fact 只放结构化语义，绝不复制配置正文。
+    for draft in drafts:
+        assert "route-map FROM-ISP deny 5" not in json.dumps(draft.fact, ensure_ascii=False)
+    # per-object subject_key 稳定且互相可区分：peer/binding 同键，FROM-ISP import 与
+    # TO-ISP export 各一键，prefix-list 3 键。
+    subjects = [draft.subject_key for draft in drafts]
+    assert len(set(subjects)) == 6
+    # 幂等：同一观测重复解释产出完全相同的草稿序列。
+    again = cap.interpret_payload(req, payload)
+    assert again.evidence == drafts
 
 
 def test_containerlab_capabilities_includes_device_config() -> None:

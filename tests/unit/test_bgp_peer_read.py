@@ -413,7 +413,7 @@ def test_established_peer_becomes_one_observed_session_fact() -> None:
     assert result.coverage is not None
     assert result.coverage.completeness is CoverageCompleteness.COMPLETE
     assert result.coverage.negative_proof is NegativeProofStatus.OPEN_WORLD
-    draft = result.evidence
+    draft = result.evidence[0]
     assert draft is not None
     assert draft.origin is EvidenceOrigin.OBSERVED_STATE
     assert draft.fact == {
@@ -439,8 +439,8 @@ def test_partial_detail_is_a_witness_but_not_a_complete_observation() -> None:
     )
 
     assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.evidence is not None
-    assert result.evidence.fact["session_state"] == "Established"
+    assert result.evidence != ()
+    assert result.evidence[0].fact["session_state"] == "Established"
     assert result.coverage is not None
     # 截断不能变成“Peer 不存在”的证明：闭域声明固定为 OPEN_WORLD。
     assert not result.coverage.can_prove_absence(result.coverage.domain)
@@ -451,7 +451,7 @@ def test_deleted_peer_does_not_become_a_state_fact() -> None:
 
     # Deleted 是观测域的短暂标记，不是 FSM 状态；宁可 INCOMPLETE，也不写成状态。
     assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.evidence is None
+    assert result.evidence == ()
     assert result.coverage is not None
 
 

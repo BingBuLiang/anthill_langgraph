@@ -134,7 +134,7 @@ def test_peer_listing_becomes_a_state_bearing_fact() -> None:
     assert result.coverage.domain == BgpPeerScope(
         device="CE", vrf="default", afi_safi="ipv4"
     ).domain
-    draft = result.evidence
+    draft = result.evidence[0]
     assert draft is not None
     assert draft.origin is EvidenceOrigin.OBSERVED_STATE
     assert draft.subject_key == result.coverage.domain
@@ -168,7 +168,7 @@ def test_empty_listing_with_unknown_coverage_does_not_prove_absence() -> None:
 
     # 没有邻居表 + 覆盖未知：只能说“没枚举完”，不能说“没有邻居”。
     assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.evidence is None
+    assert result.evidence == ()
     assert result.coverage is not None
     assert result.coverage.completeness is CoverageCompleteness.UNKNOWN
 
@@ -179,9 +179,9 @@ def test_empty_listing_with_closed_world_complete_coverage_is_a_negative_fact() 
     )
 
     assert result.status is EvidenceReadStatus.ACQUIRED
-    assert result.evidence is not None
-    assert result.evidence.fact["peer_count"] == 0
-    assert result.evidence.fact["peers"] == []
+    assert result.evidence != ()
+    assert result.evidence[0].fact["peer_count"] == 0
+    assert result.evidence[0].fact["peers"] == []
 
 
 def test_closed_world_alone_cannot_turn_partial_coverage_into_absence() -> None:
@@ -192,7 +192,7 @@ def test_closed_world_alone_cannot_turn_partial_coverage_into_absence() -> None:
 
     # 闭域声明是必要条件，不是充分条件：覆盖不完整时仍然不能证明不存在。
     assert result.status is EvidenceReadStatus.INCOMPLETE
-    assert result.evidence is None
+    assert result.evidence == ()
 
 
 @pytest.mark.parametrize(
