@@ -288,7 +288,9 @@ async def test_epoch_scope_and_time_control_evidence_reuse() -> None:
 
     another_time = record.version.model_copy(update={"observed_at": TIME + timedelta(seconds=1)})
     later = record.model_copy(update={"version": another_time})
-    assert assess_joint_applicability(record, later) is EvidenceApplicability.NOT_APPLICABLE
+    # 两次不同瞬间的观测不是同一个时片：没有共同瞬间依据 → UNKNOWN（保守，
+    # 不臆断矛盾，也不选边；高频震荡与“不是同刻”由版本标签区分，Checker 不猜）。
+    assert assess_joint_applicability(record, later) is EvidenceApplicability.UNKNOWN
     assert assess_joint_applicability(record, record) is EvidenceApplicability.APPLICABLE
 
 
@@ -351,7 +353,9 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
     (later,) = interpreter.interpret(retry, later_observation)
     assert initial.fact["present"] is True
     assert later.fact["present"] is False
-    assert assess_joint_applicability(initial, later) is EvidenceApplicability.NOT_APPLICABLE
+    # 时间不同（+1s）且状态版本不同：没有共同瞬间 → UNKNOWN（不是“同刻看到两个
+    # 结果”的矛盾，也不是可复用的同一切片；发力于分离时间/版本的语义）。
+    assert assess_joint_applicability(initial, later) is EvidenceApplicability.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -407,13 +411,15 @@ class _StaticCapability:
         return CapabilityReadResult(
             status=EvidenceReadStatus.ACQUIRED,
             coverage=coverage,
-            evidence=CapabilityEvidenceDraft(
-                subject_key="static:1",
-                fact={"value": body.value},
-                coverage=coverage,
-                config_epoch=body.epoch,
-                state_epoch=body.epoch,
-                origin=EvidenceOrigin.OBSERVED_STATE,
+            evidence=(
+                CapabilityEvidenceDraft(
+                    subject_key="static:1",
+                    fact={"value": body.value},
+                    coverage=coverage,
+                    config_epoch=body.epoch,
+                    state_epoch=body.epoch,
+                    origin=EvidenceOrigin.OBSERVED_STATE,
+                ),
             ),
         )
 

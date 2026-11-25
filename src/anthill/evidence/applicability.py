@@ -1,8 +1,12 @@
 """Scope and version checks for evidence reuse."""
 
+from collections.abc import Sequence
 from enum import StrEnum
 
-from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
+from pydantic import AwareDatetime
+
+from anthill.contracts.enums import TargetTimeSemantics
+from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 
 
 class EvidenceApplicability(StrEnum):
@@ -16,6 +20,31 @@ class EvidenceApplicability(StrEnum):
     APPLICABLE = "APPLICABLE"
     NOT_APPLICABLE = "NOT_APPLICABLE"
     UNKNOWN = "UNKNOWN"
+
+
+class JointEvidenceKind(StrEnum):
+    r"""联合证据兼容性判定的联合场景（设计 3.6 的 $\operatorname{Compatible}(e_i,e_j,p,\chi)$）。
+
+    每一种 `kind` 定义“这两条证据要在什么意义上被放在一起解释”。关键原则：**永远不
+    为了放行一个场景而放宽校验**——没有共同瞬间、作用域不一致或版本明确冲突时，
+    落到 `UNKNOWN` / `NOT_APPLICABLE` 而不是猜测。
+
+    | kind | 场景 | 联合基础 |
+    | --- | --- | --- |
+    | `SAME_SUBJECT_SLICE` | A-strict：同主体同瞬时切片 | 同 case / 同 subject / 同 `observed_at` |
+    | `CONFIG_SNAPSHOT` | A-config：同一快照组合 | 同 `observation_id` + 同非空 `digest` |
+    | `SAME_DEVICE_CONFIG_STATE` | B：同一设备的配置 + 运行状态 | 同作用域 + 共同瞬间 |
+    | `CROSS_DEVICE_CONFIG` | C：跨设备结构性配置 | 同部署级 `config_epoch` + 共同瞬间 |
+    | `CROSS_DEVICE_TRANSIENT` | D：跨设备瞬态（VRRP 双主） | 共同瞬间 + 稳定 `state_epoch` 基线 |
+    | `CROSS_TIME_HISTORICAL` | E：跨时间历史组合 | 同一历史窗口 + 各自窗口内对齐 |
+    """
+
+    SAME_SUBJECT_SLICE = "SAME_SUBJECT_SLICE"
+    CONFIG_SNAPSHOT = "CONFIG_SNAPSHOT"
+    SAME_DEVICE_CONFIG_STATE = "SAME_DEVICE_CONFIG_STATE"
+    CROSS_DEVICE_CONFIG = "CROSS_DEVICE_CONFIG"
+    CROSS_DEVICE_TRANSIENT = "CROSS_DEVICE_TRANSIENT"
+    CROSS_TIME_HISTORICAL = "CROSS_TIME_HISTORICAL"
 
 
 def assess_applicability(
@@ -36,36 +65,34 @@ def assess_applicability(
     \begin{aligned}
     e &= (\mathrm{eid}, \mathrm{oid}, \mathrm{cid}_e, k_e, \phi, \kappa,
          a, \omega, v_{\mathrm{parse}}, v_{\mathrm{model}}), \\
-    a &= (t^{\mathrm{obs}}, \nu^{\mathrm{cfg}}_e, \nu^{\mathrm{state}}_e), \\
-    \chi &= (t^{\mathrm{target}}, \nu^{\mathrm{target}}_{\mathrm{cfg}},
+    a &= (t^{\mathrm{start}}, t^{\mathrm{end}}, \nu^{\mathrm{cfg}}_e,
+         \nu^{\mathrm{state}}_e, \sigma_e), \\
+    \chi &= (t^{\mathrm{target}}, t^{\mathrm{target}}_{end}, \mu^{\mathrm{time}},
+             \nu^{\mathrm{target}}_{\mathrm{cfg}},
              \nu^{\mathrm{target}}_{\mathrm{state}}, \mu).
     \end{aligned}
     \]
 
-    适用性判定函数满足：
+    时间维度只负责**对齐**（`_temporal_alignment`），版本维度负责**兼容**
+    （`_compare_versions`）；两者按 `NOT_APPLICABLE` ≻ `UNKNOWN` ≻ `APPLICABLE`
+    合并。提供什么语义、该语义是否要求贯穿整个窗口，由 `EvaluationContext`
+    的 `target_time_semantics` 声明，本函数不替调用方选择。
 
-    \[
-    \operatorname{Applicable}(e, \chi, \mathrm{cid}, k_{\mathrm{subj}}, v_{\mathrm{req}}) =
-    \begin{cases}
-    \mathrm{NOT\_APPLICABLE},
-    & \mathrm{cid}_e \neq \mathrm{cid} \lor k_e \neq k_{\mathrm{subj}}, \\
-    \mathrm{NOT\_APPLICABLE},
-    & t^{\mathrm{target}} \neq \bot \land t^{\mathrm{obs}} \neq t^{\mathrm{target}}, \\
-    \mathrm{NOT\_APPLICABLE},
-    & v_{\mathrm{req}} \neq \bot \land v_{\mathrm{parse}} \neq v_{\mathrm{req}}, \\
-    \operatorname{CompareVersions}(
-      (\nu_e^{\mathrm{cfg}}, \nu_{\mathrm{target}}^{\mathrm{cfg}}),
-      (\nu_e^{\mathrm{state}}, \nu_{\mathrm{target}}^{\mathrm{state}}),
-      (v_{\mathrm{model}}, \mu)),
-    & \text{otherwise}.
-    \end{cases}
-    \]
+    **时间对齐规则（P1-2）**
+
+    - `target_time=None`（默认 `CURRENT`）：不施加精确时间约束；
+    - 只给出 `target_time`（终点为 `None`）：精确瞬态，采集完成时间必须完全一致；
+    - 给出 `[target_time, target_time_end]`：
+      - `WITHIN_WINDOW`：`observed_at` 落在窗口内即可；
+      - `HOLDS_THROUGHOUT`：需要证据查询窗口覆盖整个目标窗口（显式连续性依据），
+        否则 `UNKNOWN`——单点观测不能自己变成“贯穿到底”；
+      - `COEXISTENT`（单条对齐）：同窗口内观测即可，真正的共存由联合作用域裁决。
 
     **不变量与关键原则（INV-06）**
 
     1. **主体与 Case 强绑定**：跨 Case 或主体键不一致的证据绝对不可复用。
-    2. **单瞬态目标时间**：若 `evaluation.target_time` 显式指定，则表示对特定物理瞬态的求值，
-       此时证据的采集时间必须与之完全一致，否则不适用。
+    2. **查询窗口 ≠ 事实有效区间**：`collection_started_at/ended` 只是查询执行窗口，
+        只有 `HOLDS_THROUGHOUT` 且查询窗口覆盖目标窗口时才构成贯穿的连续性依据。
     3. **Epoch 与未知版本三值逻辑**：
        - 若双方均明确给出了 Epoch/版本且不相等，得出确定性不适用（`NOT_APPLICABLE`）；
        - 若任一方的 Epoch 为 `None`（未知），由于系统不能将 `None` 视为通配符，
@@ -84,65 +111,209 @@ def assess_applicability(
     """
     if record.case_id != case_id or record.subject_key != subject_key:
         return EvidenceApplicability.NOT_APPLICABLE
-    if evaluation.target_time is not None and record.version.observed_at != evaluation.target_time:
+    temporal = _temporal_alignment(record, evaluation)
+    if temporal is EvidenceApplicability.NOT_APPLICABLE:
         return EvidenceApplicability.NOT_APPLICABLE
     if parser_version is not None and record.parser_version != parser_version:
         return EvidenceApplicability.NOT_APPLICABLE
-
-    return _compare_versions(
+    version = _compare_versions(
         (record.version.config_epoch, evaluation.config_epoch),
         (record.version.state_epoch, evaluation.state_epoch),
         (record.semantic_model_version, evaluation.checker_model_version),
     )
+    return _merge(temporal, version)
+
+
+def _temporal_alignment(
+    record: EvidenceRecord, evaluation: EvaluationContext
+) -> EvidenceApplicability:
+    r"""时间维度对齐：只判断“这条证据能否覆盖目标时间条件”。
+
+    返回 `APPLICABLE` 或 `NOT_APPLICABLE` / `UNKNOWN` 之一。见 `assess_applicability`
+    的对齐规则。`UNKNOWN` 表示“无法证明时间对齐”（例如缺少贯穿窗口的连续性依据），
+    不是“兼容”。
+    """
+    start = evaluation.target_time
+    end = evaluation.target_time_end
+    if start is None:
+        # CURRENT：不施加精确时间约束
+        return EvidenceApplicability.APPLICABLE
+    if end is None:
+        # 只有一个精确目标瞬态：采集完成时间必须完全一致
+        if record.version.observed_at == start:
+            return EvidenceApplicability.APPLICABLE
+        return EvidenceApplicability.NOT_APPLICABLE
+    if evaluation.target_time_semantics is TargetTimeSemantics.HOLDS_THROUGHOUT:
+        started = record.version.collection_started_at
+        ended_at = record.version.collection_ended_at
+        if started is not None and ended_at is not None and started <= start and ended_at >= end:
+            return EvidenceApplicability.APPLICABLE
+        # 浏览了整窗的查询窗口是“贯穿”的显式连续性依据；没有它就不能证明贯穿。
+        return EvidenceApplicability.UNKNOWN
+    # WITHIN_WINDOW / COEXISTENT（单条对齐）/ 其余窗口语义
+    if start <= record.version.observed_at <= end:
+        return EvidenceApplicability.APPLICABLE
+    return EvidenceApplicability.NOT_APPLICABLE
 
 
 def assess_joint_applicability(
-    left: EvidenceRecord, right: EvidenceRecord
+    left: EvidenceRecord,
+    right: EvidenceRecord,
+    *,
+    evaluation: EvaluationContext | None = None,
+    kind: JointEvidenceKind = JointEvidenceKind.SAME_SUBJECT_SLICE,
 ) -> EvidenceApplicability:
-    r"""检查两份针对同一主体的证据是否能够在同一个时间切片内进行联合推理与比较。
+    r"""检查两份证据能否在指定的联合场景下被放在一起解释。
 
-    **当前实现语义与设计边界说明**
-
-    设计文档 3.3 与 3.6 节定义了通用联合证据兼容性：
+    设计文档 3.3 / 3.6 定义：
 
     \[
     \operatorname{Compatible}(e_i, e_j, p, \chi)
-    \in \{\mathrm{YES}, \mathrm{NO}, \mathrm{UNKNOWN}\}.
+    \in \{\mathrm{YES}, \mathrm{NO}, \mathrm{UNKNOWN}\}
     \]
 
-    本函数的当前实现契约专注于**同一主体（Same-Subject）在同一瞬态时间切片（Single Time Slice）**
-    下的两份事实（如同一观测提取的不同片段或同一瞬间的状态切片）的一致性判定：
+    本函数是 $\operatorname{Compatible}$ 的实现载体，按 `kind` 分派到各场景的规则。
+    默认 `kind=SAME_SUBJECT_SLICE` 保持历史用途（Checkers 的冲突消解），但把
+    “不同 `observed_at` 的同一主体观测”从 `NOT_APPLICABLE` 修正为 `UNKNOWN`：
+    两次不同瞬间的观测不是同一个时片的证据，不能证明它们互相矛盾，也不能挑一条
+    当“更新的真相”。
 
-    1. 必须属于同一 Case、同一主体（`subject_key`）、同一采集物理瞬间
-       （`observed_at`）与同一解析器版本。
-       若任一维度不满足，立即判定为 `NOT_APPLICABLE`。
-    2. 在满足上述单切片条件的前提下，调用 `_compare_versions` 对两者的配置 Epoch、状态 Epoch
-       与语义模型版本进行三值兼容性对比。
+    **三值合并语义**
 
-    > [!NOTE]
-    > 对于跨设备（例如 VRRP 双主联合仲裁需要组合 Core_SW_01 与 Core_SW_02 的证据）
-    > 或跨观测时间窗口的联合证据评估，属于后续跨主体时空兼容性扩展范围。
+    - 主体、Case、parser 或同一维度上的版本**明确冲突** → `NOT_APPLICABLE`；
+    - 缺共同瞬间、缺作用域、某一版本 `None` → `UNKNOWN`（无法证明，宁可不判）；
+    - 所有维度明确一致 → `APPLICABLE`。
 
     Args:
         left: 左侧证据记录。
         right: 右侧待联合比较的证据记录。
+        evaluation: 可选评估上下文；`CROSS_TIME_HISTORICAL` 必需（作为历史窗口），
+            其它场景可省略。
+        kind: 联合场景；默认 `SAME_SUBJECT_SLICE`。
 
     Returns:
         联合适用性判定结果 `EvidenceApplicability`。
     """
-    if (
-        left.case_id != right.case_id
-        or left.subject_key != right.subject_key
-        or left.version.observed_at != right.version.observed_at
-        or left.parser_version != right.parser_version
-    ):
+    if kind is JointEvidenceKind.SAME_SUBJECT_SLICE:
+        return _joint_same_subject_slice(left, right)
+    if kind is JointEvidenceKind.CONFIG_SNAPSHOT:
+        return _joint_config_snapshot(left, right)
+    if kind is JointEvidenceKind.SAME_DEVICE_CONFIG_STATE:
+        return _joint_same_device_config_state(left, right)
+    if kind is JointEvidenceKind.CROSS_DEVICE_CONFIG:
+        return _joint_cross_device_config(left, right)
+    if kind is JointEvidenceKind.CROSS_DEVICE_TRANSIENT:
+        return _joint_cross_device_transient(left, right)
+    if kind is JointEvidenceKind.CROSS_TIME_HISTORICAL:
+        return _joint_cross_time_historical(left, right, evaluation)
+    return EvidenceApplicability.UNKNOWN
+
+
+def assess_bundle_compatibility(
+    records: Sequence[EvidenceRecord],
+    *,
+    evaluation: EvaluationContext | None = None,
+    kind: JointEvidenceKind = JointEvidenceKind.SAME_SUBJECT_SLICE,
+) -> EvidenceApplicability:
+    r"""对**整组**证据做联合兼容性检查，而不是两两配对后假设整体一致。
+
+    **为什么不能只做两两检查**
+
+    两两兼容不可传递：`Compatible(a,b)=YES` 且 `Compatible(b,c)=YES` 不保证
+    `Compatible(a,c)=YES`（例如 `a`、`c` 观测时刻不同，各自都与 `b` 在某个瞬态
+    交集）。集合级检查因此要求一个**覆盖整组的全局基础**：
+
+    - 瞬态类场景（`SAME_SUBJECT_SLICE` / `SAME_DEVICE_CONFIG_STATE` /
+      `CROSS_DEVICE_TRANSIENT` / `CROSS_DEVICE_CONFIG`）：要么全部 `observed_at`
+      相等，要么所有查询窗口的**交集非空**；
+    - 历史类场景（`CROSS_TIME_HISTORICAL`）：所有 `observed_at` 都必须落在
+      `evaluation` 的历史窗口内。
+
+    在此基础之上再检查各必须在组内一致的版本维度。
+
+    Args:
+        records: 待检查的证据记录序列（至少两条才有联合意义）。
+        evaluation: 可选评估上下文；`CROSS_TIME_HISTORICAL` 必需。
+        kind: 联合场景。
+
+    Returns:
+        整组联合兼容性 `EvidenceApplicability`。空集合返回 `UNKNOWN`；
+        单条返回 `APPLICABLE`（一组只有自己天然自洽）。
+    """
+    if not records:
+        return EvidenceApplicability.UNKNOWN
+    if len(records) == 1:
+        return EvidenceApplicability.APPLICABLE
+    case = records[0].case_id
+    if any(record.case_id != case for record in records):
         return EvidenceApplicability.NOT_APPLICABLE
 
-    return _compare_versions(
-        (left.version.config_epoch, right.version.config_epoch),
-        (left.version.state_epoch, right.version.state_epoch),
-        (left.semantic_model_version, right.semantic_model_version),
-    )
+    if kind is JointEvidenceKind.SAME_SUBJECT_SLICE:
+        if any(record.subject_key != records[0].subject_key for record in records):
+            return EvidenceApplicability.NOT_APPLICABLE
+        if len({record.version.observed_at for record in records}) > 1:
+            return EvidenceApplicability.UNKNOWN
+        scope = _scope_bundle_consistent(records)
+        if scope is not None:
+            return scope
+        return _dimension_consistent(
+            records,
+            ("version.config_epoch", "version.state_epoch", "semantic_model_version"),
+        )
+
+    if kind is JointEvidenceKind.CONFIG_SNAPSHOT:
+        first = records[0]
+        same_snapshot = all(
+            record.observation_id == first.observation_id
+            and record.source_config_digest == first.source_config_digest
+            for record in records
+        )
+        if first.source_config_digest is None:
+            return EvidenceApplicability.UNKNOWN
+        if not same_snapshot:
+            return EvidenceApplicability.NOT_APPLICABLE
+        return _dimension_consistent(
+            records, ("version.config_epoch", "version.state_epoch", "semantic_model_version")
+        )
+
+    if kind in (
+        JointEvidenceKind.SAME_DEVICE_CONFIG_STATE,
+        JointEvidenceKind.CROSS_DEVICE_CONFIG,
+        JointEvidenceKind.CROSS_DEVICE_TRANSIENT,
+    ):
+        if _bundle_common_interval(records) is None:
+            return EvidenceApplicability.UNKNOWN
+        if kind is JointEvidenceKind.CROSS_DEVICE_TRANSIENT:
+            # 瞬态联合要求所有记录共享同一稳定状态基线。
+            return _dimension_consistent(records, ("version.state_epoch",))
+        if kind is JointEvidenceKind.CROSS_DEVICE_CONFIG:
+            return _dimension_consistent(
+                records, ("version.config_epoch", "semantic_model_version")
+            )
+        # SAME_DEVICE_CONFIG_STATE：同作用域 + 共同瞬间。
+        scope = _scope_bundle_consistent(records)
+        if scope is not None:
+            return scope
+        return _dimension_consistent(
+            records, ("version.config_epoch", "version.state_epoch", "semantic_model_version")
+        )
+
+    if kind is JointEvidenceKind.CROSS_TIME_HISTORICAL:
+        if evaluation is None or evaluation.target_time is None:
+            return EvidenceApplicability.UNKNOWN
+        end = evaluation.target_time_end or evaluation.target_time
+        for record in records:
+            if not (
+                evaluation.target_time <= record.version.observed_at <= end
+            ):
+                return EvidenceApplicability.NOT_APPLICABLE
+        worst: EvidenceApplicability | None = None
+        for record in records:
+            aligned = _historical_alignment(record, evaluation)
+            worst = aligned if worst is None else _merge(worst, aligned)
+        return worst or EvidenceApplicability.UNKNOWN
+
+    return EvidenceApplicability.UNKNOWN
 
 
 def config_facts_can_be_combined(
@@ -182,7 +353,7 @@ def config_facts_can_be_combined(
        - 判断**一条独立的直接绑定**是否存在：可以单独使用它的完整正向见证，
          **不调用**本函数；
        - 把多个配置事实**组合**成有效配置语义时：必须先过本函数。
-    2. **不要求同 `subject_key`**（与 `assess_joint_applicability` 的关键区别）：
+    2. **不要求同 `subject_key`**（与 `SAME_SUBJECT_SLICE` 的关键区别）：
        组合对象天然是不同主体的事实。
     3. **`view` 已由 `observation_id` 覆盖**：2-a 规定一次读取只发一条命令、不同
        视图不合并成一份 Snapshot，因此同 Observation 隐含同视图。跨 Snapshot
@@ -212,15 +383,308 @@ def config_facts_can_be_combined(
     )
 
 
-def _compare_versions(*pairs: tuple[str | None, str | None]) -> EvidenceApplicability:
+# ---------------------------------------------------------------------------
+# 联合场景实现
+# ---------------------------------------------------------------------------
+
+
+def _joint_same_subject_slice(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> EvidenceApplicability:
+    r"""场景 A-strict：同主体、同瞬时切片。"""
+    if (
+        left.case_id != right.case_id
+        or left.subject_key != right.subject_key
+        or left.parser_version != right.parser_version
+    ):
+        return EvidenceApplicability.NOT_APPLICABLE
+    scope = _scope_gate(left.version.version_scope, right.version.version_scope)
+    if scope is not None:
+        return scope
+    if left.version.observed_at != right.version.observed_at:
+        # 两次不同瞬间的观测不是同一个时片；没有共同瞬间 → 无法联合（保持未知）。
+        return EvidenceApplicability.UNKNOWN
+    return _compare_versions(
+        (left.version.config_epoch, right.version.config_epoch),
+        (left.version.state_epoch, right.version.state_epoch),
+        (left.semantic_model_version, right.semantic_model_version),
+    )
+
+
+def _joint_config_snapshot(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> EvidenceApplicability:
+    r"""场景 A-config：同一份配置快照的组合（不同主体允许）。"""
+    if left.case_id != right.case_id:
+        return EvidenceApplicability.NOT_APPLICABLE
+    if left.observation_id != right.observation_id:
+        return EvidenceApplicability.NOT_APPLICABLE
+    if left.source_config_digest is None or right.source_config_digest is None:
+        return EvidenceApplicability.UNKNOWN
+    if left.source_config_digest != right.source_config_digest:
+        return EvidenceApplicability.NOT_APPLICABLE
+    scope = _scope_gate(left.version.version_scope, right.version.version_scope)
+    if scope is not None:
+        return scope
+    return _compare_versions(
+        (left.version.config_epoch, right.version.config_epoch),
+        (left.version.state_epoch, right.version.state_epoch),
+        (left.semantic_model_version, right.semantic_model_version),
+    )
+
+
+def _joint_same_device_config_state(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> EvidenceApplicability:
+    r"""场景 B：同一设备的配置事实 + 运行状态事实。"""
+    if left.case_id != right.case_id or left.parser_version != right.parser_version:
+        return EvidenceApplicability.NOT_APPLICABLE
+    scope = _scope_gate(left.version.version_scope, right.version.version_scope)
+    if scope is not None:
+        return scope
+    if _common_instant(left.version, right.version) is None:
+        return EvidenceApplicability.UNKNOWN
+    return _compare_versions(
+        (left.version.config_epoch, right.version.config_epoch),
+        (left.version.state_epoch, right.version.state_epoch),
+        (left.semantic_model_version, right.semantic_model_version),
+    )
+
+
+def _joint_cross_device_config(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> EvidenceApplicability:
+    r"""场景 C：跨设备结构性配置。
+
+    跨设备配置天然作用域不同；组合依据是**同一部署级 `config_epoch`**（
+    `clab:<lab>:<engine>` 由 LabSnapshot 为整个实验打同一标签）+ 共同瞬间。
+    """
+    if left.case_id != right.case_id or left.parser_version != right.parser_version:
+        return EvidenceApplicability.NOT_APPLICABLE
+    cfg_left, cfg_right = left.version.config_epoch, right.version.config_epoch
+    if cfg_left and cfg_right and cfg_left != cfg_right:
+        return EvidenceApplicability.NOT_APPLICABLE
+    if not (cfg_left and cfg_right):
+        return EvidenceApplicability.UNKNOWN
+    if _common_instant(left.version, right.version) is None:
+        return EvidenceApplicability.UNKNOWN
+    return _compare_versions(
+        (left.semantic_model_version, right.semantic_model_version),
+    )
+
+
+def _joint_cross_device_transient(
+    left: EvidenceRecord, right: EvidenceRecord
+) -> EvidenceApplicability:
+    r"""场景 D：跨设备瞬态（如 VRRP 双主联合仲裁）。
+
+    **双主只有在“同一瞬态 + 稳定状态基线”下才能被证明**：
+
+    - 必须存在共同瞬间（相同 `observed_at`，或查询窗口有交集）；
+    - 两者的 `state_epoch` 必须一致（同一稳定基线）；缺失 → `UNKNOWN`，不同 →
+      `NOT_APPLICABLE`；
+    - 正常故障切换是不同时刻/不同 `state_epoch` 下的角色变化，**不会**被判为
+      “可联合的双主”——那正是要防的误报。
+    """
+    if left.case_id != right.case_id or left.parser_version != right.parser_version:
+        return EvidenceApplicability.NOT_APPLICABLE
+    left_scope, right_scope = left.version.version_scope, right.version.version_scope
+    if left_scope is not None and right_scope is not None and left_scope == right_scope:
+        # 同一作用域不算跨设备瞬态。
+        return EvidenceApplicability.NOT_APPLICABLE
+    if _common_instant(left.version, right.version) is None:
+        return EvidenceApplicability.UNKNOWN
+    state_left, state_right = left.version.state_epoch, right.version.state_epoch
+    if state_left and state_right and state_left != state_right:
+        return EvidenceApplicability.NOT_APPLICABLE
+    if not (state_left and state_right):
+        return EvidenceApplicability.UNKNOWN
+    return _compare_versions(
+        (left.version.config_epoch, right.version.config_epoch),
+        (left.semantic_model_version, right.semantic_model_version),
+    )
+
+
+def _joint_cross_time_historical(
+    left: EvidenceRecord,
+    right: EvidenceRecord,
+    evaluation: EvaluationContext | None,
+) -> EvidenceApplicability:
+    r"""场景 E：跨时间历史组合。
+
+    只有在 `evaluation` 给出明确的历史目标窗口时，两条时间不同的证据才能被放进
+    同一个历史上下文解释；两条都必须在该窗口内对齐到该上下文（`_historical_alignment`）。
+    """
+    if left.case_id != right.case_id or left.parser_version != right.parser_version:
+        return EvidenceApplicability.NOT_APPLICABLE
+    if evaluation is None or evaluation.target_time is None:
+        return EvidenceApplicability.UNKNOWN
+    left_aligned = _historical_alignment(left, evaluation)
+    if left_aligned is EvidenceApplicability.NOT_APPLICABLE:
+        return EvidenceApplicability.NOT_APPLICABLE
+    right_aligned = _historical_alignment(right, evaluation)
+    if right_aligned is EvidenceApplicability.NOT_APPLICABLE:
+        return EvidenceApplicability.NOT_APPLICABLE
+    return _merge(left_aligned, right_aligned)
+
+
+def _historical_alignment(
+    record: EvidenceRecord, evaluation: EvaluationContext
+) -> EvidenceApplicability:
+    r"""把一条记录对齐到历史上下文：窗口内观测 + 与上下文声明的版本无冲突。"""
+    if evaluation.target_time is None:
+        return EvidenceApplicability.APPLICABLE
+    end = evaluation.target_time_end or evaluation.target_time
+    if not (evaluation.target_time <= record.version.observed_at <= end):
+        return EvidenceApplicability.NOT_APPLICABLE
+    return _compare_versions(
+        (record.version.config_epoch, evaluation.config_epoch),
+        (record.version.state_epoch, evaluation.state_epoch),
+        (record.semantic_model_version, evaluation.checker_model_version),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 共享辅助
+# ---------------------------------------------------------------------------
+
+
+def _compare_versions(
+    *pairs: tuple[str | None, str | None],
+    scope: tuple[str | None, str | None] | None = None,
+) -> EvidenceApplicability:
     r"""对多组 (实际版本, 目标版本) 元组进行三值对比。
 
     - 若任意一组双方均非空且不相等：返回 `NOT_APPLICABLE`；
+    - 若给出 `scope` 且双方作用域不同（含一侧缺失）：返回 `UNKNOWN`
+      （不同命名空间上的相同标签不可比较，也不构成冲突）；
     - 若任意一组存在至少一方为 `None`（未知）：返回 `UNKNOWN`；
     - 若所有组均非空且相等：返回 `APPLICABLE`。
     """
     if any(actual and target and actual != target for actual, target in pairs):
         return EvidenceApplicability.NOT_APPLICABLE
+    if scope is not None:
+        left_scope, right_scope = scope
+        if left_scope is not None and right_scope is not None and left_scope != right_scope:
+            return EvidenceApplicability.UNKNOWN
+        if (left_scope is None) != (right_scope is None):
+            return EvidenceApplicability.UNKNOWN
     if any(not actual or not target for actual, target in pairs):
+        return EvidenceApplicability.UNKNOWN
+    return EvidenceApplicability.APPLICABLE
+
+
+def _scope_gate(
+    left_scope: str | None, right_scope: str | None
+) -> EvidenceApplicability | None:
+    r"""作用域门：同作用域才能继续；未知作用域返回 `UNKNOWN`；全部未声明则放行。"""
+    if left_scope is None or right_scope is None:
+        if left_scope is None and right_scope is None:
+            return None
+        return EvidenceApplicability.UNKNOWN
+    if left_scope != right_scope:
+        return EvidenceApplicability.UNKNOWN
+    return None
+
+
+def _scope_bundle_consistent(records: Sequence[EvidenceRecord]) -> EvidenceApplicability | None:
+    r"""整组作用域一致性：全部同一作用域（或全部未声明）才放行。"""
+    scopes = {record.version.version_scope for record in records}
+    if len(scopes) == 1:
+        return None
+    return EvidenceApplicability.UNKNOWN
+
+
+def _common_instant(
+    first: VersionAnchor, second: VersionAnchor
+) -> object | None:
+    r"""两条锚点之间可证明存在的共同瞬间。
+
+    相同 `observed_at` 优先；否则要求两者都有查询窗口且窗口交集非空。
+    返回共同瞬间（交集起点）或 `None`（无法证明同时刻）。
+    """
+    if first.observed_at == second.observed_at:
+        return first.observed_at
+    if (
+        first.collection_started_at is not None
+        and first.collection_ended_at is not None
+        and second.collection_started_at is not None
+        and second.collection_ended_at is not None
+    ):
+        start = max(first.collection_started_at, second.collection_started_at)
+        end = min(first.collection_ended_at, second.collection_ended_at)
+        if start <= end:
+            return start
+    return None
+
+
+def _bundle_common_interval(records: Sequence[EvidenceRecord]) -> object | None:
+    r"""整组记录的全局共同瞬间基础。
+
+    **不是两两检查**：所有 `observed_at` 相等才算精确共同瞬间；否则要求全部记录
+    都有查询窗口且**所有窗口的交集非空**。这保证“整组在同一瞬态可联合”，
+    避免 `(a,b)` / `(b,c)` 相容而 `(a,c)` 不相容时的整体误判。
+    """
+    if not records:
+        return None
+    times = {record.version.observed_at for record in records}
+    if len(times) == 1:
+        return records[0].version.observed_at
+    starts = [record.version.collection_started_at for record in records]
+    ends = [record.version.collection_ended_at for record in records]
+    definite_starts: list[AwareDatetime] = []
+    definite_ends: list[AwareDatetime] = []
+    for start, end in zip(starts, ends, strict=True):
+        if start is None or end is None:
+            return None
+        definite_starts.append(start)
+        definite_ends.append(end)
+    start = max(definite_starts)
+    end = min(definite_ends)
+    if start <= end:
+        return start
+    return None
+
+
+_VERSION_ATTRIBUTES = frozenset(
+    {"version.config_epoch", "version.state_epoch", "version.version_scope"}
+)
+
+
+def _dimension_consistent(
+    records: Sequence[EvidenceRecord], dimensions: tuple[str, ...]
+) -> EvidenceApplicability:
+    r"""整组在指定版本维度上的一致性（三值）。
+
+    - 任一维度出现两个以上不同的非空值 → `NOT_APPLICABLE`（明确冲突）；
+    - 任一维度有 `None`（未知）参与且非全部一致 → `UNKNOWN`；
+    - 全部维度的非空值都一致 → `APPLICABLE`。
+    """
+    worst: EvidenceApplicability = EvidenceApplicability.APPLICABLE
+    for dimension in dimensions:
+        values = {
+            _version_dimension(record, dimension) for record in records
+        }
+        non_none = {value for value in values if value is not None}
+        if len(non_none) > 1:
+            return EvidenceApplicability.NOT_APPLICABLE
+        if not non_none or len(values) > 1:
+            worst = _merge(worst, EvidenceApplicability.UNKNOWN)
+    return worst
+
+
+def _version_dimension(record: EvidenceRecord, dimension: str) -> object | None:
+    """按 `version.<field>` / 顶层字段名取值，供集合一致性检查使用。"""
+    if dimension in _VERSION_ATTRIBUTES:
+        field = dimension.split(".", 1)[1]
+        return getattr(record.version, field)
+    return getattr(record, dimension)
+
+
+def _merge(*results: EvidenceApplicability) -> EvidenceApplicability:
+    r"""按 `NOT_APPLICABLE` ≻ `UNKNOWN` ≻ `APPLICABLE` 合并多个三值结论。"""
+    if any(result is EvidenceApplicability.NOT_APPLICABLE for result in results):
+        return EvidenceApplicability.NOT_APPLICABLE
+    if any(result is EvidenceApplicability.UNKNOWN for result in results):
         return EvidenceApplicability.UNKNOWN
     return EvidenceApplicability.APPLICABLE

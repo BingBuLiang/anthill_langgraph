@@ -219,6 +219,9 @@ class SQLiteDiscoveryPersistence:
                         f"DISCOVERY_EVIDENCE_SOURCE_MISMATCH: {record.evidence_id}"
                     )
                 tx.append_evidence(record)
+            # 失效事件与证据同事务写入：崩溃恢复后账本状态保持一致（append-only）。
+            for invalidation in result.invalidations:
+                tx.append_invalidation(case_id, invalidation)
             registered = tx.register_relations(
                 case_id,
                 result.network_view.relations[len(self._view.relations) :],

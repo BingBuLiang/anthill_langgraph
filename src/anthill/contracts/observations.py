@@ -7,7 +7,7 @@ Case、Network、Evidence 三方共同引用，不应反向依赖任何实现层
 `anthill.evidence.observations`，并继续导出本模型以兼容既有导入路径。
 """
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObservationStatus
@@ -33,13 +33,15 @@ class ObservationRecord(StrictModel):
     - $\mathcal E_{\mathrm{code}} \subseteq \Sigma^{+} \cup \{\bot\}$ 为执行错误码空间；
     - $\mathcal Q \cup \{\bot\}$ 为关联的原始只读请求对象空间。
 
-    一条观测记录是十元组
+    一条观测记录是十二元组
 
     \[
     o = (\mathrm{oid}, \mathrm{rid}, \mathrm{cid}, d, o_{\mathrm{op}},
-    s_{\mathrm{stat}}, \tau_{\mathrm{col}}, p, \epsilon, q)
+    s_{\mathrm{stat}}, \tau_{\mathrm{col}}, \tau_{\mathrm{start}}, \tau_{\mathrm{end}},
+    p, \epsilon, q)
     \in \mathcal I_O \times \mathcal I_R \times \mathcal I_C \times \mathcal D
     \times \mathcal O \times \mathcal S_{\mathrm{obs}} \times \mathcal T
+    \times (\mathcal T \cup \{\bot\}) \times (\mathcal T \cup \{\bot\})
     \times \mathcal P_{\mathrm{load}} \times \mathcal E_{\mathrm{code}}
     \times (\mathcal Q \cup \{\bot\}),
     \]
@@ -63,6 +65,8 @@ class ObservationRecord(StrictModel):
     | $o_{\mathrm{op}}$ | 执行的已注册只读能力标识 | `operation` |
     | $s_{\mathrm{stat}}$ | 工具或适配器执行状态 | `status` |
     | $\tau_{\mathrm{col}}$ | 物理采集完成时间戳 | `collected_at` |
+    | $\tau_{\mathrm{start}}$ | 查询执行起始时间（可选） | `collection_started_at` |
+    | $\tau_{\mathrm{end}}$ | 查询执行结束时间（可选） | `collection_ended_at` |
     | $p$ | 原始回显数据载荷 | `payload` |
     | $\epsilon$ | 异常或拒绝错误码；成功时为 $\bot$ | `error_code` |
     | $q$ | 发起查询的原始请求快照 | `request` |
@@ -119,6 +123,10 @@ class ObservationRecord(StrictModel):
         operation: 注册的能力操作标识 $o_{\mathrm{op}}$，必须非空。
         status: 工具采集状态 $s_{\mathrm{stat}}$（`ObservationStatus`）。
         collected_at: 采集时间戳 $\tau_{\mathrm{col}}$。
+        collection_started_at: 查询执行起始时间 $\tau_{\mathrm{start}}$；
+            `None` 表示未记录。**这是查询窗口，不是事实有效区间。**
+        collection_ended_at: 查询执行结束时间 $\tau_{\mathrm{end}}$；
+            `None` 表示未记录。
         payload: 原始响应回显载荷字典 $p$。
         error_code: 异常或拦截错误码 $\epsilon$，成功时为 `None`。
         request: 触发本次观测的原始只读请求快照 $q$。
@@ -133,10 +141,23 @@ class ObservationRecord(StrictModel):
     operation: str = Field(min_length=1)
     status: ObservationStatus
     collected_at: AwareDatetime
+    collection_started_at: AwareDatetime | None = None
+    collection_ended_at: AwareDatetime | None = None
     payload: dict = Field(default_factory=dict)
     error_code: str | None = None
     request: ReadRequest | None = None
     truncated: bool = False
+
+    @model_validator(mode="after")
+    def _collection_window_is_ordered(self) -> "ObservationRecord":
+        """查询窗口（若给出）必须非空且起始不晚于结束。"""
+        if (
+            self.collection_started_at is not None
+            and self.collection_ended_at is not None
+            and self.collection_started_at > self.collection_ended_at
+        ):
+            raise ValueError("collection window must start at or before it ends")
+        return self
 
     def matches_request(self, request: ReadRequest) -> bool:
         r"""验证本观测记录是否与给定的查询请求在核心维度上严格匹配。
@@ -160,4 +181,23 @@ class ObservationRecord(StrictModel):
         )
 
 
-__all__ = ["ObservationRecord"]
+def observation_version_scope(observation: ObservationRecord) -> str | None:
+    r"""从观测推导 Epoch 标签的版本作用域（$\sigma^{version}$）。
+
+    Epoch 标签是**作用域局部的**：`config_epoch` / `state_epoch` 都指向某个设备
+    （或某个 lab 快照）上的版本，不同作用域上的相同标签不可直接比较。这里以设备
+    为命名空间，让跨设备联合判定能发现“两个标签其实不在同一个命名空间”。
+
+    Args:
+        observation: 待推导作用域的观测记录。
+
+    Returns:
+        `device:<device>`，设备名缺失或空白时返回 `None`（作用域未声明）。
+    """
+    device = (observation.device or "").strip()
+    if not device:
+        return None
+    return f"device:{device}"
+
+
+__all__ = ["ObservationRecord", "observation_version_scope"]

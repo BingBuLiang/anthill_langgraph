@@ -38,6 +38,7 @@ $\Gamma$ 通过 `RequirementRuleRegistry` 按“对象身份 + 谓词参数类�
 获得对应的需求契约。
 """
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -49,6 +50,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     AssertionPolarity,
+    CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
     PredicateName,
@@ -56,8 +58,6 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.evidence.applicability import EvidenceApplicability, assess_applicability
-from anthill.evidence.coverage import can_prove_absence
 from anthill.network.capabilities import (
     BgpPeerReadCapability,
     BgpRouteCapability,
@@ -685,8 +685,8 @@ class BgpRouteRequirementRule:
         absence: EvidenceNeed,
     ) -> tuple[list[EvidenceQueryOption], str | None]:
         """Offer each compatible exact-prefix read as a separate path."""
-        if evaluation.target_time is not None:
-            return [], "The live route capability cannot read a fixed target timestamp."
+        if evaluation.target_time is not None or evaluation.target_time_end is not None:
+            return [], "The live route capability cannot read a fixed target timestamp or window."
         if not parsers:
             # 空白名单是“没有任何版本可用”，不是“不设限制”。此时既不能复用已有
             # 证据，也不应据此规划新读取：任何一次读取产出的记录都会带着一个
@@ -910,8 +910,8 @@ class BgpPeerRequirementRule:
         need: EvidenceNeed,
     ) -> tuple[list[EvidenceQueryOption], str | None]:
         """Offer each compatible exact-peer read as a path for the single need."""
-        if evaluation.target_time is not None:
-            return [], "The live peer capability cannot read a fixed target timestamp."
+        if evaluation.target_time is not None or evaluation.target_time_end is not None:
+            return [], "The live peer capability cannot read a fixed target timestamp or window."
         if not capabilities:
             # 先判“有没有能力”，再判“有没有 parser”：只剩枚举能力时，
             # 真正的原因是“枚举无法回答单 Peer 问题”，而不是解析器白名单为空。
@@ -966,11 +966,28 @@ class BgpPeerRequirementRule:
 
 
 class PolicyConfigRequirementRule:
-    """Require a complete config snapshot for whole-policy evaluation.
+    """Require a complete policy closure for whole-policy evaluation.
 
     Acquisition is deliberately not invented: no READ_POLICY_CONFIG capability
-    is registered in this repository. A compatible existing snapshot may be
-    verified; missing snapshots are reported as an explicit evidence need.
+    is registered in this repository. A compatible complete closure may be
+    verified from existing `READ_DEVICE_CONFIG` evidence; gaps are reported as
+    explicit evidence needs.
+
+    **Step 2-c / P0 之后的整闭包语义**
+
+    一次 `READ_DEVICE_CONFIG` 观测被 `network/config_slicer.py` 切成逐对象的
+    `EXPLICIT_CONFIG` 事实（route-map 序列 / prefix-list）。本规则按
+    `RoutingPolicyIdentity.domain`（`(vrf, afi_safi, stage, policy)` 作用域）
+    判断**整闭包**证据是否齐备：
+
+    1. 该作用域下的全部 route-map 序列记录必须都存在；
+    2. 每条序列 `match` 引用的 prefix-list 必须同属于**同一次观测 + 同一
+       `source_config_digest`**；
+    3. 任一缺失 → `missing_needs`（"部分读取满足部分证据 ≠ 满足全部需求"）；
+      跨越多个快照的满足候选 → 歧义，同样视为未满足。
+
+    Platform/profile 认证不在本层裁决（Checker 装配时收紧；
+    `PolicySnapshot` 的 provenance 由 Slicer 常量 + Profile 锁死）。
     """
 
     rule_id: ClassVar[str] = "routing-policy.evaluate.v1"
@@ -988,39 +1005,110 @@ class PolicyConfigRequirementRule:
             need_id="routing_policy.complete_snapshot",
             role=RequirementRole.MANDATORY,
             evidence_kind="POLICY_CONFIG_SNAPSHOT",
-            reason="Complete, profile-pinned policy closure from an approved normalizer.",
+            reason=(
+                "Complete policy closure (route-map sequences + referenced "
+                "prefix-lists) from one approved config observation."
+            ),
         )
-        matched = []
-        for record in request.evidence:
+        records = request.evidence
+
+        # 1) 该策略作用域的 route-map 序列片段（EXPLICIT_CONFIG、闭合、case/parser 过滤）。
+        seq = [
+            record
+            for record in records
             if (
-                record.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                and can_prove_absence(record.coverage, subject.domain)
+                record.case_id == request.case_id
+                and record.subject_key == subject.domain
+                and record.origin is EvidenceOrigin.EXPLICIT_CONFIG
+                and record.coverage.completeness is CoverageCompleteness.COMPLETE
+                and record.fact.get("kind") == "route_map_sequence"
+                and record.fact.get("normalization_complete") is True
                 and (
                     request.parser_version is None
                     or record.parser_version == request.parser_version
                 )
-                and assess_applicability(
-                    record,
-                    request.evaluation,
-                    case_id=request.case_id,
-                    subject_key=subject.domain,
+            )
+        ]
+        if not seq:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                satisfied_needs={},
+                missing_needs=[need],
+                unresolved_reason=(
+                    "MISSING_POLICY_SNAPSHOT: no eligible complete policy closure; "
+                    "no policy read capability is registered."
+                ),
+            )
+
+        # 2) 同一次观测 + 同一摘要才是同一份快照；跨快照满足 → 歧义。
+        groups: dict[tuple[str, str], list[EvidenceRecord]] = {}
+        for record in seq:
+            digest = record.source_config_digest
+            if digest:
+                groups.setdefault((record.observation_id, digest), []).append(record)
+        if len(groups) != 1:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                satisfied_needs={},
+                missing_needs=[need],
+                unresolved_reason=(
+                    "AMBIGUOUS_POLICY_SNAPSHOT: the policy closure fragments span multiple "
+                    "distinct snapshots."
+                ),
+            )
+        (_, digest), seq_group = next(iter(groups.items()))
+        used = {record.evidence_id for record in seq_group}
+
+        # 3) 引用的 prefix-list 必须与序列同（观测, 摘要）到场，否则闭包不完整。
+        referenced = {
+            match["name"]
+            for record in seq_group
+            for match in [record.fact.get("match") or {}]
+            if match.get("kind") == "PREFIX_LIST_REF"
+        }
+        missing_lists: list[str] = []
+        for name in sorted(referenced):
+            pl_key = json.dumps(["PREFIX_LIST", subject.device, name], separators=(",", ":"))
+            pl = [
+                record
+                for record in records
+                if (
+                    record.case_id == request.case_id
+                    and record.subject_key == pl_key
+                    and record.origin is EvidenceOrigin.EXPLICIT_CONFIG
+                    and record.coverage.completeness is CoverageCompleteness.COMPLETE
+                    and record.fact.get("kind") == "prefix_list"
+                    and record.fact.get("name") == name
+                    and record.fact.get("normalization_complete") is True
+                    and record.observation_id == seq_group[0].observation_id
+                    and record.source_config_digest == digest
                 )
-                is EvidenceApplicability.APPLICABLE
-                and record.fact.get("normalization_complete") is True
-                # Platform and profile provenance are confirmed during checking.
-            ):
-                matched.append(record.evidence_id)
+            ]
+            if not pl:
+                missing_lists.append(f"prefix-list:{name}")
+                continue
+            used.update(record.evidence_id for record in pl)
+
+        if missing_lists:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need],
+                negative_proof_needs=[need],
+                satisfied_needs={},
+                missing_needs=[need],
+                unresolved_reason=(
+                    "MISSING_PREFIX_LIST: referenced prefix-list evidence is missing "
+                    f"({', '.join(missing_lists)})."
+                ),
+            )
+
         return EvidenceRequirementPlan(
             positive_proof_needs=[need],
             negative_proof_needs=[need],
-            satisfied_needs={need.need_id: sorted(set(matched))} if matched else {},
-            missing_needs=[] if matched else [need],
-            unresolved_reason=None
-            if matched
-            else (
-                "MISSING_POLICY_SNAPSHOT: no eligible complete profile-pinned snapshot; "
-                "no policy read capability is registered."
-            ),
+            satisfied_needs={need.need_id: sorted(used)},
+            missing_needs=[],
+            unresolved_reason=None,
         )
 
 

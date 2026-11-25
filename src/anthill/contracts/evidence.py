@@ -1,11 +1,16 @@
 from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
+from anthill.contracts.enums import (
+    CoverageCompleteness,
+    EvidenceOrigin,
+    NegativeProofStatus,
+    TargetTimeSemantics,
+)
 
 
 class VersionAnchor(StrictModel):
-    r"""证据片段所绑定的观测时间与版本锚点。
+    r"""证据片段所绑定的观测时间窗口与版本锚点。
 
     **形式化定义**
 
@@ -15,20 +20,8 @@ class VersionAnchor(StrictModel):
       为带明确时区的时间点集合；
     - $\mathcal V_{cfg}$ 为配置版本标签空间；
     - $\mathcal V_{state}$ 为运行状态版本标签空间；
+    - $\sigma^{version}$ 为版本作用域字符串空间；
     - $\bot$ 表示“版本未知或未声明”。
-
-    本类是三元组
-
-    \[
-    a=(t,\nu^{cfg},\nu^{state})
-    \in
-    \mathcal T_{\mathrm{aware}}
-    \times(\mathcal V_{cfg}\cup\{\bot\})
-    \times(\mathcal V_{state}\cup\{\bot\}),
-    \]
-
-    其中 $t$ 是观测时间点，$\nu^{cfg}$ 是配置版本标签，
-    $\nu^{state}$ 是运行状态版本标签。
 
     设计文档中的完整版本锚点为
 
@@ -38,27 +31,45 @@ class VersionAnchor(StrictModel):
     \nu_j^{cfg},\nu_j^{state},\sigma_j^{version}),
     \]
 
-    其中 $\sigma_j^{version}$ 表示版本所指向的设备、协议对象或资源范围。
-    本类是其**单时点投影**：只保留一个 `observed_at`，不携带起止时间窗口
-    和显式的资源范围。
+    本类完整承载该五元组：
+
+    - $\tau^{start},\tau^{end}$ 是**采集查询**的起止时间窗口
+      （`collection_started_at` / `collection_ended_at`）；
+    - $t=\tau^{end}$ 是物理采集完成时间点（`observed_at`）；
+    - $\nu^{cfg},\nu^{state}$ 是配置 / 状态版本标签；
+    - $\sigma^{version}$ 是版本作用域（`version_scope`）。
 
     **符号约定**
 
     | 符号 | 含义 | 对应字段 |
     | --- | --- | --- |
-    | $t$ | 观测时间点，必须带时区 | `observed_at` |
+    | $t$ | 采集完成时间点，必须带时区 | `observed_at` |
+    | $\tau^{start}$ | 查询起始时间（可选） | `collection_started_at` |
+    | $\tau^{end}$ | 查询结束时间（可选） | `collection_ended_at` |
     | $\nu^{cfg}$ | 配置版本标签；$\bot$ 表示未知 | `config_epoch` |
     | $\nu^{state}$ | 运行状态版本标签；$\bot$ 表示未知 | `state_epoch` |
+    | $\sigma^{version}$ | 版本作用域/资源范围 | `version_scope` |
     | $\bot$ | 未声明或未知，对应 `None` | `None` |
-    | $\tau^{start},\tau^{end}$ | 查询起止时间 | 不在本对象内 |
-    | $\sigma^{version}$ | 版本作用域/资源范围 | 不在本对象内 |
 
     **不变量与语义**
 
     1. **时间必须可比较**：$t\in\mathcal T_{\mathrm{aware}}$。
         本类使用 `AwareDatetime`，拒绝无时区的本地时间。
 
-    2. **未知不等于通配**：
+    2. **查询窗口不是事实有效区间（INV 关键区别）**：
+
+        \[
+        [\tau^{start},\tau^{end}]
+        \neq
+        \text{“该事实曾经成立的有效区间”}.
+        \]
+
+        `collection_started_at` / `collection_ended_at` 描述的是**查询执行**占用
+        了哪个物理窗口，不是“这份配置/状态在该区间内持续有效”。下游绝不能用
+        查询窗口冒充状态持久区间；只有显式的持续语义（如 `HOLDS_THROUGHOUT`
+        的连续性依据）才有资格讨论“贯穿整个窗口”。
+
+    3. **未知不等于通配**：
 
         \[
         \nu=\bot
@@ -69,48 +80,68 @@ class VersionAnchor(StrictModel):
         `None` 只表示“没有声明这个版本”，不能解释为“与任意版本兼容”，
         也不能解释为“最新版本”。
 
-    3. **Epoch 是作用域局部的**：相同字符串标签不证明两次观测发生在同一瞬间；
-        不同设备、不同资源上的 Epoch 不保证可直接比较大小或排序。
+    4. **Epoch 是作用域局部的**：相同字符串标签不证明两次观测发生在同一瞬间；
+        **不同作用域（`version_scope` 不同）上的相同 Epoch 标签不可直接比较**。
         Epoch 不是全局单调时钟，也不是全网同步快照。
 
-    4. **配置版本与状态版本分离**：$\nu^{cfg}$ 与 $\nu^{state}$ 描述不同维度。
+    5. **配置版本与状态版本分离**：$\nu^{cfg}$ 与 $\nu^{state}$ 描述不同维度。
         配置未变化不意味着运行状态未变化；反之亦然。
 
-    5. **锚点不是有效性结论**：版本锚点只回答“这条证据来自何时、哪个版本”，
+    6. **锚点不是有效性结论**：版本锚点只回答“这条证据来自何时、哪个版本”，
         不回答它是否仍然 `VALID`，也不回答它是否足以裁决某个 Claim。
 
     **特别不能混同的事**
 
-    - `observed_at` 是观测时间点，不是 Evidence 的有效区间；当前实现没有起止窗口。
+    - `observed_at` 是采集完成时间点；`collection_started_at`/`collection_ended_at`
+      是查询执行窗口，两者都不是 Evidence 的有效区间。
     - `config_epoch` 不是 `state_epoch`，两者不能互相替代。
     - Epoch 标签不是物理时间戳，也不是全局版本号。
     - 版本锚点相同不代表证据内容相同；内容身份由 `EvidenceRef.evidence_id` 等维护。
+    - 相同 Epoch 字符串出现在不同 `version_scope` 上不构成“同版本”。
 
     **当前实现边界**
 
-    本类只校验：
+    本类校验：
 
     - `observed_at` 是带时区的 `AwareDatetime`；
-    - 两个 Epoch 字段为 `str | None`。
+    - 两个 Epoch 字段为 `str | None`；
+    - 若同时给出查询起止时间，则 $t^{start}\le t^{end}$；
+    - `version_scope` 为 `str | None`。
 
     以下约束不在模型内：
 
     - Epoch 的语法、唯一性与存在性；
     - Epoch 之间的先后关系或兼容性；
-    - 版本作用域 $\sigma^{version}$；
-    - 查询起止时间窗口；
     - 跨 Evidence 的时空兼容性检查；
     - 版本变化后的自动失效。
 
     Attributes:
         config_epoch: 配置版本标签 $\nu^{cfg}$；`None` 表示未知，不是通配符。
         state_epoch: 运行状态版本标签 $\nu^{state}$；`None` 表示未知，不是通配符。
-        observed_at: 观测时间点 $t$，必须是带时区的时间。
+        observed_at: 物理采集完成时间点 $t$，必须带时区。
+        collection_started_at: 查询起始时间 $\tau^{start}$；`None` 表示未记录。
+        collection_ended_at: 查询结束时间 $\tau^{end}$；`None` 表示未记录。
+        version_scope: 版本作用域 $\sigma^{version}$（设备 / 资源 / 来源命名空间）；
+            `None` 表示未声明，同 Epoch 标签跨作用域不可比较。
     """
 
     config_epoch: str | None = None
     state_epoch: str | None = None
     observed_at: AwareDatetime
+    collection_started_at: AwareDatetime | None = None
+    collection_ended_at: AwareDatetime | None = None
+    version_scope: str | None = None
+
+    @model_validator(mode="after")
+    def _collection_window_is_ordered(self) -> "VersionAnchor":
+        """查询窗口（若给出）必须非空且起始不晚于结束。"""
+        if (
+            self.collection_started_at is not None
+            and self.collection_ended_at is not None
+            and self.collection_started_at > self.collection_ended_at
+        ):
+            raise ValueError("collection window must start at or before it ends")
+        return self
 
 
 class EvaluationContext(StrictModel):
@@ -148,12 +179,14 @@ class EvaluationContext(StrictModel):
 
     | 符号 | 含义 | 对应字段 |
     | --- | --- | --- |
-    | $t^{target}$ | 目标时间点或时间窗口；$\bot$ 表示未指定 | `target_time` |
+    | $t^{target}$ | 目标时间起点；$\bot$ 表示未指定 | `target_time` |
+    | $t^{target}_{end}$ | 目标时间窗口终点；$\bot$ 表示单瞬态/当前 | `target_time_end` |
+    | $\mu^{time}$ | 目标时间语义 | `target_time_semantics` |
     | $\nu^{target}_{cfg}$ | 目标配置版本约束；$\bot$ 表示未指定 | `config_epoch` |
     | $\nu^{target}_{state}$ | 目标状态版本约束；$\bot$ 表示未指定 | `state_epoch` |
     | $\mu$ | Checker/模型/语义版本要求，必须非空 | `checker_model_version` |
     | $\chi$ | 单次验证上下文 | 本对象整体 |
-    | $\tau^{target}$ | 设计文档中的目标时间 | 对应 `target_time` |
+    | $\tau^{target}$ | 设计文档中的目标时间 | 对应 `target_time` + `target_time_end` |
 
     **不变量与语义**
 
@@ -167,18 +200,25 @@ class EvaluationContext(StrictModel):
         \text{“可以匹配任意目标时间”}.
         \]
 
-        `None` 只表示当前未声明该约束。Runtime 必须明确把 `None` 解释为
-        “按当前快照处理”还是“拒绝验证”，不能静默当作通配条件。
+        `None` 只表示当前未声明该约束。`target_time=None` 的默认含义是
+        `CURRENT`（按当前快照验证）；显式给出目标时间后，语义由
+        `target_time_semantics` 决定。
 
-    3. **上下文参与 Finding 语义，但不参与 Claim 身份**：
+    3. **目标时间语义（$\mu^{time}$）是验证方声明，不是证据字段**：
+        `TargetTimeSemantics` 由调用方按 Claim 语义选择，`assess_applicability`
+        据此判定时间对齐；在某段时间内是否**持续成立**（充分性）属于
+        Checker/需求，不在这里下结论。窗口语义不能凭空把单点观测扩展成
+        “贯穿全程”。
+
+    4. **上下文参与 Finding 语义，但不参与 Claim 身份**：
         同一个 Atomic Claim 可以在不同 $\chi$ 下被反复检查，
         产生不同的 Finding。$\chi$ 不应写入 Claim 的稳定身份。
 
-    4. **目标版本不是观测版本**：$\nu^{target}$ 是“希望论断成立的时间/版本”，
+    5. **目标版本不是观测版本**：$\nu^{target}$ 是“希望论断成立的时间/版本”，
         而 `VersionAnchor` 中的版本是“证据实际观测到的时间/版本”。
         两者必须通过适用性检查关联，不能因为字段同名就直接相等。
 
-    5. **Checker 版本要求与实际执行版本分离**：
+    6. **Checker 版本要求与实际执行版本分离**：
         `checker_model_version` 是本次验证要求的语义版本；
         `VerificationFinding.checker_version` 是实际执行并产生结果的版本。
         两者必须兼容，但当前模型不自动校验。
@@ -189,29 +229,38 @@ class EvaluationContext(StrictModel):
       后者是证据的观测锚点。
     - `target_time` 不是 `VersionAnchor.observed_at`：目标时间可以指向故障发生时，
       而证据可能是在之后采集的。
+    - `target_time_end` 不是证据的 `collection_ended_at`：前者是验证目标窗口，
+      后者是证据查询执行窗口。
     - `checker_model_version` 不是实际 `checker_version`。
     - `None` 不是“任意时间/任意版本”，也不是“最新”。
+    - 只有 `target_time`（无终点）表示精确瞬态；只有在 `target_time_end` 参与时
+      才是窗口语义，且仍需 `target_time_semantics` 支持才可以判“贯穿”。
 
     **当前实现边界**
 
-    本类只校验：
+    本类校验：
 
     - `target_time` 为 `AwareDatetime | None`；
+    - `target_time_end` 为 `AwareDatetime | None`；
     - 两个 Epoch 字段为 `str | None`；
-    - `checker_model_version` 非空。
+    - `checker_model_version` 非空；
+    - 同时给出目标窗口时 $t^{target}\le t^{target}_{end}$。
 
     以下约束不在模型内：
 
     - 版本字符串的语法、排序与兼容性；
-    - 目标时间窗口的起止边界；
-    - `None` 的具体运行时语义；
+    - `None` 的具体运行时语义（由适用性/需求路由决定）；
     - 与 Evidence 版本锚点的匹配；
     - 与实际 Checker 版本的兼容性检查；
     - 目标对象或 Claim 的绑定关系。
 
     Attributes:
-        target_time: 目标时间点或时间窗口 $t^{target}$；
+        target_time: 目标时间起点 $t^{target}$；
             `None` 表示未指定，不是任意时间。
+        target_time_end: 目标时间窗口终点 $t^{target}_{end}$；
+            `None` 表示单瞬态（或当前快照）。给出时表示窗口语义，
+            由 `target_time_semantics` 决定如何比对。
+        target_time_semantics: 目标时间语义 $\mu^{time}$，默认 `CURRENT`。
         config_epoch: 目标配置版本约束 $\nu^{target}_{cfg}$；
             `None` 表示未指定，不是通配符。
         state_epoch: 目标运行状态版本约束 $\nu^{target}_{state}$；
@@ -220,9 +269,23 @@ class EvaluationContext(StrictModel):
     """
 
     target_time: AwareDatetime | None = None
+    target_time_end: AwareDatetime | None = None
+    target_time_semantics: TargetTimeSemantics = TargetTimeSemantics.CURRENT
     config_epoch: str | None = None
     state_epoch: str | None = None
     checker_model_version: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _target_window_is_ordered(self) -> "EvaluationContext":
+        """同时给出目标窗口起止时，起点不能晚于终点。"""
+        if (
+            self.target_time is not None
+            and self.target_time_end is not None
+            and self.target_time > self.target_time_end
+        ):
+            raise ValueError("target window must start at or before it ends")
+        return self
+
     # Optional for older predicates; POLICY_EVALUATES_TO requires both fields.
     # This identity is pinned with EvaluationContext and persisted in Finding.
     # semantics_profile_id: str | None = Field(default=None, min_length=1)

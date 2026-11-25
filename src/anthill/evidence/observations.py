@@ -6,9 +6,13 @@ r"""观测记录存储（L2 Observation Store）。
 """
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, observation_version_scope
 
-__all__ = ["InMemoryObservationStore", "ObservationRecord"]
+__all__ = [
+    "InMemoryObservationStore",
+    "ObservationRecord",
+    "observation_version_scope",
+]
 
 
 class InMemoryObservationStore:

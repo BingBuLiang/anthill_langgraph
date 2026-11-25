@@ -94,7 +94,11 @@ from anthill.contracts.scopes import (
     InvestigationScope,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.evidence.ledger import (
+    EvidenceInvalidation,
+    InMemoryEvidenceLedger,
+    supersede_stale_evidence,
+)
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import NetworkContextView, register_relations
@@ -510,6 +514,9 @@ class DiscoveryCommit:
         context: 提交后的 Case Context。
         network_view: 提交后的关系视图。
         resolution: 本次提交真正回答的需求；没有回答时为空。
+        evidence: 本次提交写入账本的新证据记录（幂等追加）。
+        invalidations: 本次提交触发的证据失效事件（仅在被**确认**的版本变化时非空；
+            失效只追加，历史证据永远保留）。
     """
 
     increment: DiscoveryIncrement
@@ -517,6 +524,7 @@ class DiscoveryCommit:
     network_view: NetworkContextView
     resolution: DiscoveryResolution | None = None
     evidence: tuple[EvidenceRecord, ...] = ()
+    invalidations: tuple[EvidenceInvalidation, ...] = ()
 
 
 class DiscoveryPersistence(Protocol):
@@ -622,6 +630,17 @@ def commit_discovery(
         records = interpretation.records
         for record in records:
             ledger.append_once(record)
+    # 生命周期回溯：新证据代表同一主体/能力的**确认**版本变化时，旧证据被取代。
+    # 只在配置 digest / 状态 epoch 明确变化时发 `SUPERSEDED` 事件；无共同基线或
+    # 单次上下文不匹配不在这里动历史。事件只追加，历史证据永远保留（账本默认查询
+    # 仍会自动跳过已失效记录）。
+    invalidation_events = supersede_stale_evidence(
+        ledger,
+        case_id=context.case_id,
+        new_records=records,
+        source=f"observation:{observation.observation_id}",
+        recorded_at=observation.collected_at,
+    )
 
     evidence_refs = tuple(record.evidence_id for record in records)
     derivation = relations_from_observation_evidence(observation, records)
@@ -673,6 +692,7 @@ def commit_discovery(
         network_view=committed_view,
         resolution=resolution,
         evidence=records,
+        invalidations=invalidation_events,
     )
 
 

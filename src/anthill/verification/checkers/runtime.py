@@ -225,7 +225,22 @@ class VerificationRuntime:
         if checker is None:
             raise UnsupportedCapability(spec.checker_id)
         domain = getattr(subject, "domain", None)
-        records = self.ledger.find(case_id, domain) if isinstance(domain, str) else ()
+        # 历史（非 CURRENT）声明允许复用已被取代/失效的历史证据（事后归因）；当前
+        # 快照只读活跃证据。`include_invalid` 只放开“历史复用”，绝不把失效证据当当前状态。
+        historical = evaluation.target_time is not None or evaluation.target_time_end is not None
+        records = (
+            (
+                self.ledger.all_for_case(case_id)
+                if historical
+                else self.ledger.active_for_case(case_id)
+            )
+            if isinstance(subject, RoutingPolicyIdentity)
+            else (
+                self.ledger.find(case_id, domain, include_invalid=historical)
+                if isinstance(domain, str)
+                else ()
+            )
+        )
         parsers = (
             self.parser_versions
             if parser_version is None

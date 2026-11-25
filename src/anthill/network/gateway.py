@@ -149,7 +149,21 @@ class GatekeepingReadGateway:
         except ContractViolation:
             record = self._failure(request, ObservationStatus.FAILED, "INVALID_REQUEST")
         else:
-            record = await self._read_adapter(request)
+            # 只有真正派发到适配器的请求才有查询执行窗口。started/ended 记录的是
+            # 查询执行占用的物理窗口，不是“事实有效区间”（契约 `ObservationRecord`
+            # 对此有专门不变量）；被门禁拦截的请求没有查询，窗口保持 `None`。
+            started = datetime.now(UTC)
+            try:
+                record = await self._read_adapter(request)
+            finally:
+                ended = datetime.now(UTC)
+            record = record.model_copy(
+                deep=True,
+                update={
+                    "collection_started_at": started,
+                    "collection_ended_at": ended,
+                },
+            )
 
         self._observations.append_once(record)
         return record

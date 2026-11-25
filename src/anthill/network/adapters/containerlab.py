@@ -99,19 +99,29 @@ class ContainerlabReadGateway:
                 f"{request.device} is outside Containerlab topology {self.topology.lab_name}"
             )
         command = compile_read(request)
+        started = datetime.now(UTC)
         try:
             node = await self._verified_node(device)
             capture = await self.transport.exec_read_only(node.container_id, command.argv())
             payload, truncated = self._payload(command, capture)
         except _AdapterFailure as failure:
-            return self._record(request, failure.status, failure.error_code, failure.payload)
+            return self._record(
+                request, failure.status, failure.error_code, failure.payload, started_at=started
+            )
         except TimeoutError:
             # 传输层内部已把超时归一化；此处只防御未归一的实现。
-            return self._record(request, ObservationStatus.TIMED_OUT, "TIMEOUT", {})
+            return self._record(
+                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {}, started_at=started
+            )
         if self.snapshot is not None:
             payload = payload | self.snapshot.stamp()
         return self._record(
-            request, ObservationStatus.SUCCEEDED, None, payload, truncated=truncated
+            request,
+            ObservationStatus.SUCCEEDED,
+            None,
+            payload,
+            truncated=truncated,
+            started_at=started,
         )
 
     # ------------------------------------------------------------------ steps
@@ -226,7 +236,10 @@ class ContainerlabReadGateway:
         error_code: str | None,
         payload: dict,
         truncated: bool = False,
+        *,
+        started_at: datetime | None = None,
     ) -> ObservationRecord:
+        ended = datetime.now(UTC)
         return ObservationRecord(
             observation_id=f"obs:{uuid4()}",
             request_id=request.request_id,
@@ -234,7 +247,9 @@ class ContainerlabReadGateway:
             device=request.device,
             operation=request.operation,
             status=status,
-            collected_at=datetime.now(UTC),
+            collected_at=ended,
+            collection_started_at=started_at,
+            collection_ended_at=ended,
             payload=payload,
             error_code=error_code,
             request=request.model_copy(deep=True),

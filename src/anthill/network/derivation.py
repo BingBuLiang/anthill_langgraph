@@ -116,7 +116,7 @@ from anthill.contracts.relations import (
     NetworkRelationType,
     RelationOrigin,
 )
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observations import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
     READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
@@ -1005,12 +1005,16 @@ def _observation_anchor(observation: ObservationRecord) -> VersionAnchor:
     不做“缺一个 Epoch 就不要锚点”的丢弃：那会把已知的观测时间也一起丢掉，
     让下游无法判断这条关系是“旧观测”还是“没有时间信息”。返回的锚点里
     `None` 只表示该维度未声明，`co_temporal()` 仍会因为缺少 Epoch 而拒绝
-    跨记录组合。
+    跨记录组合。查询窗口与版本作用域一并与 `ObservationInterpreter` 保持
+    一致，避免关系锚点与证据锚点同源不同形。
     """
     return VersionAnchor(
         config_epoch=_payload_epoch(observation, CONFIG_EPOCH_KEY),
         state_epoch=_payload_epoch(observation, STATE_EPOCH_KEY),
         observed_at=observation.collected_at,
+        collection_started_at=observation.collection_started_at,
+        collection_ended_at=observation.collection_ended_at,
+        version_scope=observation_version_scope(observation),
     )
 
 

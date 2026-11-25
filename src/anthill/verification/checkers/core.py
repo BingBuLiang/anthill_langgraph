@@ -313,12 +313,13 @@ def check_exists(
         更稳妥的接口是不给默认值，或直接从 `AtomicClaim.polarity` 读取，
         使极性问题成为契约强制而非调用方记忆负担。
 
-        配对兼容性当前以 `assess_joint_applicability` 实现，其契约要求
-        **同一 Case、同一主体、同一 `observed_at`、同一 parser 版本**。
-        这比“同一适用上下文”更严格：两次相隔一秒的观测永远无法联合，
-        结果会退化为 `UNKNOWN`（而非 `INCONSISTENT`）。
+        配对兼容性当前以 `assess_joint_applicability` 实现，默认联合场景是
+        `SAME_SUBJECT_SLICE`：同一 Case、同一主体、同一 `observed_at`、同一 parser
+        版本、同一 Epoch 才可联合。两次相隔一秒的观测没有共同瞬间依据，
+        结果退化为 `UNKNOWN`（而非 `NOT_APPLICABLE`，也不是 `INCONSISTENT`）。
         该保守取向与设计文档“版本兼容性未知时可返回 UNKNOWN”一致，
-        但会掩盖真实的高频震荡，属于已知实现边界。
+        但会掩盖真实的高频震荡，属于已知实现边界——要区分二者需要比接入
+        快照更细的状态版本标签，不应由 Checker 猜。
     """
     # ---- 第 1 步：逐条分类 ----
     # 只有 route_support 采纳的记录才进入正/负候选集合；其余一律落到 R_excl。
@@ -350,7 +351,9 @@ def check_exists(
         # 配对检查是 O(|R_pos|·|R_neg|)；Route EXIST 场景下每侧通常只有个位数记录。
         for witness in positive:
             for absence in negative:
-                if assess_joint_applicability(witness, absence) is EvidenceApplicability.APPLICABLE:
+                if assess_joint_applicability(
+                    witness, absence, evaluation=evaluation
+                ) is EvidenceApplicability.APPLICABLE:
                     positive_refs.add(witness.evidence_id)
                     negative_refs.add(absence.evidence_id)
         if not positive_refs:
@@ -477,9 +480,9 @@ def check_equals(
         `EqualsCheckResult`，含基础谓词真值、正/负/排除引用与未知原因。
 
     Notes:
-        `INCONSISTENT` 的判定沿用 `assess_joint_applicability` 的严格契约
+        `INCONSISTENT` 的判定沿用 `assess_joint_applicability` 的默认联合场景
         （同一 Case、同一主体、同一 `observed_at`、同一 parser 版本）。
-        两次相隔一秒的观测永远无法联合，因此会退化为 `UNKNOWN`——
+        两次相隔一秒的观测没有共同瞬间依据，因此会退化为 `UNKNOWN`——
         这与“不同时间看到不同状态不算矛盾”的口径一致，也意味着真实的高频震荡
         不会被判成 `INCONSISTENT`。要区分二者，需要状态版本标签比接入快照更细，
         那是 Epoch 语义的后续工作，不应由 Checker 猜。
@@ -539,7 +542,9 @@ def check_equals(
         # 只有在同一可比较上下文里出现两个取值时，才是真正的“证据矛盾”。
         conflicting = any(
             left_value != right_value
-            and assess_joint_applicability(left, right) is EvidenceApplicability.APPLICABLE
+            and assess_joint_applicability(
+                left, right, evaluation=evaluation
+            ) is EvidenceApplicability.APPLICABLE
             for index, (left, left_value) in enumerate(observed)
             for right, right_value in observed[index + 1 :]
         )

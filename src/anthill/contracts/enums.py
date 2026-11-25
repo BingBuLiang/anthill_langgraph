@@ -624,3 +624,29 @@ class ConfigSection(StrEnum):
     BGP = "bgp"
     """BGP daemon 专属配置。"""
 
+
+
+class TargetTimeSemantics(StrEnum):
+    r"""`EvaluationContext` 的目标时间语义（$\mu^{time}$）。
+
+    该枚举是**验证方声明**，不是证据字段：调用方按 Claim 语义选择如何把
+    `target_time` / `target_time_end` 解释成一个目标时间条件。`assess_applicability`
+    只据此做时间**对齐**；“在一段窗口内持续成立”的充分性属于 Checker/需求，
+    不能靠这里的选择凭空获得。
+
+    Attributes:
+        CURRENT: 按当前快照验证（`target_time=None` 的默认含义）；不做精确时间约束。
+        AT_INSTANT: 精确瞬态；证据采集时间必须与 `target_time` 完全一致。
+        WITHIN_WINDOW: 证据在 `[target_time, target_time_end]` 内被观测即可对齐。
+        HOLDS_THROUGHOUT: 主张事实在整个 `[target_time, target_time_end]` 内持续；
+            需要显式连续性依据（如覆盖整窗的查询 + 稳定 Epoch），否则对齐保持
+            `UNKNOWN`。
+        COEXISTENT: 用于联合判定两个事实在同一瞬态共存（如 VRRP 双主）；
+            单条对齐按窗口内观测处理，真正的共存由联合作用域裁决。
+    """
+
+    CURRENT = "CURRENT"
+    AT_INSTANT = "AT_INSTANT"
+    WITHIN_WINDOW = "WITHIN_WINDOW"
+    HOLDS_THROUGHOUT = "HOLDS_THROUGHOUT"
+    COEXISTENT = "COEXISTENT"

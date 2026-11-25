@@ -9,7 +9,19 @@ r"""将成功且作用域对齐的观测转换为带版本的网络事实。
 
 协议相关的响应模型、作用域复核、正负事实推导由 `ReadCapability` 契约
 提供，解释器不再按 BGP 分支硬编码。
+
+Step 2 / 2-c：一次观测可以派生**多条**事实草稿（配置语义切片），解释器为每条
+草稿绑定独立、稳定的 `evidence_id`：
+
+- 非配置证据（无 `source_span`）保持历史公式 ``ev:{obs}:{kind}``；
+- 携带 `source_span` 的配置证据按 Step 2 决定 6 的公式
+  :math:`H(\mathrm{obs}, \mathrm{factKind}, \mathrm{sourceLocator},
+  \mathrm{normalizedFact})` 计算；同一 Observation 重复解释同一片段得到
+  相同 ID（幂等），不同片段即使描述同一主体也不碰撞。
 """
+
+import hashlib
+import json
 
 from pydantic import ValidationError
 
@@ -22,11 +34,13 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.network import ReadRequest
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observations import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
     BgpRouteEntry,
     BgpRouteResponse,
+    CapabilityEvidenceDraft,
     CapabilityRegistry,
+    ReadCapability,
 )
 
 # 兼容旧的导入路径；权威定义在 `anthill.network.capabilities`。
@@ -153,12 +167,38 @@ class ObservationInterpreter:
             # Schema 不匹配，而不是把解析失败静默成“没有对象”。
             raise ObservationProcessingError(observation.observation_id, str(exc)) from exc
 
-        if result.evidence is None:
+        if not result.evidence:
             return InterpretationResult(status=result.status, coverage=result.coverage)
 
-        draft = result.evidence
-        record = EvidenceRecord(
-            evidence_id=f"ev:{observation.observation_id}:{capability.evidence_kind}",
+        records = [
+            self._bind_record(
+                observation, capability, draft
+            )
+            for draft in result.evidence
+        ]
+        return InterpretationResult(
+            status=result.status,
+            coverage=result.coverage,
+            records=tuple(records),
+        )
+
+    @staticmethod
+    def _bind_record(
+        observation: ObservationRecord,
+        capability: ReadCapability,
+        draft: CapabilityEvidenceDraft,
+    ) -> EvidenceRecord:
+        r"""把一条事实草稿绑定为完整的 `EvidenceRecord`（Step 2 / 2-c）。
+
+        配置证据（携带 `source_span`）按决定 6 的公式计算稳定 `evidence_id`，
+        非配置证据保持历史 ``ev:{obs}:{kind}`` 公式，确保既有证据身份不改变。
+        """
+        return EvidenceRecord(
+            evidence_id=config_evidence_id(
+                observation_id=observation.observation_id,
+                evidence_kind=capability.evidence_kind,
+                draft=draft,
+            ),
             observation_id=observation.observation_id,
             case_id=observation.case_id,
             subject_key=draft.subject_key,
@@ -166,8 +206,11 @@ class ObservationInterpreter:
             coverage=draft.coverage,
             version=VersionAnchor(
                 observed_at=observation.collected_at,
+                collection_started_at=observation.collection_started_at,
+                collection_ended_at=observation.collection_ended_at,
                 config_epoch=draft.config_epoch,
                 state_epoch=draft.state_epoch,
+                version_scope=observation_version_scope(observation),
             ),
             origin=draft.origin,
             # 能力指纹必须在这里绑定：`fact` 的键空间由能力定义，只有记下
@@ -175,7 +218,44 @@ class ObservationInterpreter:
             capability=capability.operation,
             parser_version=capability.parser_version,
             semantic_model_version=capability.semantic_model_version,
+            source_span=draft.source_span,
+            source_config_digest=draft.source_config_digest,
         )
-        return InterpretationResult(
-            status=result.status, coverage=draft.coverage, records=(record,)
-        )
+
+
+def config_evidence_id(
+    *,
+    observation_id: str,
+    evidence_kind: str,
+    draft: CapabilityEvidenceDraft,
+) -> str:
+    r"""按 Step 2 决定 6 的公式计算配置证据的稳定身份。
+
+    \[
+    \operatorname{EvidenceId} =
+    H(\text{observationId},\ \text{factKind},\ \text{sourceLocator},
+    \ \text{normalizedFact})
+    \]
+
+    只对携带 `source_span` 的配置证据使用本公式；非配置证据返回历史公式
+    ``ev:{obs}:{kind}``（幂等性与既有身份不变）。
+
+    Args:
+        observation_id: 源观测标识。
+        evidence_kind: 能力声明的证据种类后缀。
+        draft: 待绑定的事实草稿。
+
+    Returns:
+        稳定且在同一观测内互不碰撞的证据标识。
+    """
+    if draft.source_span is None:
+        return f"ev:{observation_id}:{evidence_kind}"
+    locator = draft.source_span.model_dump(mode="json")
+    selector = json.dumps(
+        [observation_id, evidence_kind, locator, draft.fact],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(selector.encode("utf-8")).hexdigest()
+    return f"ev:{observation_id}:{evidence_kind}:{digest[:16]}"

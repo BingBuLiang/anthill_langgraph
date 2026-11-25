@@ -116,9 +116,19 @@ def new_evidence_refs(
 
 
 def _evidence_key(record: EvidenceRecord) -> str:
+    # 排除物理采集细节（观测身份、采集完成时刻、查询执行窗口）：它们是执行属性，
+    # 不是语义内容。相同版本重复采到相同事实时，即使物理窗口不同，也不算新材料。
     contents = record.model_dump(
         mode="json",
-        exclude={"evidence_id": True, "observation_id": True, "version": {"observed_at"}},
+        exclude={
+            "evidence_id": True,
+            "observation_id": True,
+            "version": {
+                "observed_at",
+                "collection_started_at",
+                "collection_ended_at",
+            },
+        },
     )
     return json.dumps(contents, sort_keys=True)
 

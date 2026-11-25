@@ -75,6 +75,7 @@ class FakeReadGateway:
         if request.request_id in self._seen_requests:
             observation_id = f"obs:retry:{uuid4()}"
         self._seen_requests.add(request.request_id)
+        collected_at = response.collected_at or datetime.now(UTC)
         return ObservationRecord(
             observation_id=observation_id,
             request_id=request.request_id,
@@ -82,7 +83,9 @@ class FakeReadGateway:
             device=request.device,
             operation=request.operation,
             status=response.status,
-            collected_at=response.collected_at or datetime.now(UTC),
+            collected_at=collected_at,
+            collection_started_at=response.collected_at,
+            collection_ended_at=response.collected_at,
             payload=deepcopy(response.payload),
             error_code=response.error_code,
             request=request.model_copy(deep=True),
