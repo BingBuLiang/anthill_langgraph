@@ -551,8 +551,9 @@ def _prefix_list_slices(
 
 
 def _consume_route_map_line(block: _RouteMapBlock, line: str) -> None:
-    if _MATCH_PREFIX_LIST_REF_RE.match(line):
-        name = _MATCH_PREFIX_LIST_REF_RE.match(line).group(1)
+    match = _MATCH_PREFIX_LIST_REF_RE.match(line)
+    if match is not None:
+        name = match.group(1)
         if block.explicit_match is None:
             block.explicit_match = name
         else:
