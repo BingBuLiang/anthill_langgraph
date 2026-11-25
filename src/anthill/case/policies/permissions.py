@@ -1,5 +1,5 @@
 from anthill.contracts.case import TaskContract
-from anthill.contracts.errors import PermissionDenied, UnsupportedCapability
+from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.network import ReadRequest
 
 
@@ -178,7 +178,7 @@ class ReadPermissionPolicy:
             raise PermissionDenied(f"device read denied: {request.device}")
         if request.device not in task.readable_devices:
             raise PermissionDenied(f"device not readable: {request.device}")
-        if request.operation in self._denied:
+        if request.operation in self._denied or request.operation in task.denied_operations:
             raise PermissionDenied(f"operation denied: {request.operation}")
         if request.operation not in self._supported:
             raise UnsupportedCapability(request.operation)
@@ -186,6 +186,8 @@ class ReadPermissionPolicy:
         if request.operation == "READ_DEVICE_CONFIG" and isinstance(request.args, dict):
             section_val = request.args.get("section")
             if section_val is not None:
+                if not isinstance(section_val, str):
+                    raise ContractViolation("config section must be a string")
                 if section_val in task.denied_config_sections:
                     raise PermissionDenied(f"config section denied by task: {section_val}")
                 if section_val not in task.allowed_config_sections:

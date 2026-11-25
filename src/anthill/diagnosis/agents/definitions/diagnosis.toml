@@ -5,6 +5,6 @@ description = "Develop scoped configuration hypotheses, counterevidence and disc
 model = "deepseek-flash"
 capabilities = ["general_diagnosis"]
 tool_tags = []
-max_turns = 5
+max_turns = 10
 max_seconds = 300
 prompt_file = "diagnosis.md"

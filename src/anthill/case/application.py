@@ -161,8 +161,8 @@ from anthill.verification.requirements import EvidenceRequirementResolver
 from anthill.verification.semantics import SemanticsProfileRegistry
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
-    BudgetResource.VERIFY_STEP: 4,
-    BudgetResource.NETWORK_READ: 4,
+    BudgetResource.VERIFY_STEP: 16,
+    BudgetResource.NETWORK_READ: 12,
 }
 
 LAB_QUERY_SCOPE = ReadScope(vrf="default", afi_safi="ipv4")
@@ -246,8 +246,8 @@ class VerificationCaseApplication:
         host_policy: HostPolicy | None = None,
         scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
-        wall_time_seconds: int = 120,
-        max_rounds: int = 4,
+        wall_time_seconds: int = 300,
+        max_rounds: int = 10,
         discovery_reads: int = 1,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
@@ -308,8 +308,7 @@ class VerificationCaseApplication:
         if model is not None:
             trace.append("diagnosis_started", {"scenario_id": command.scenario_id})
 
-        # 4-5. 解释与授权。先按 draft 核定一次策略，缺口交给 Scoping Agent 补齐，
-        #      补齐后 π 在新限制上重算（Agent 可能补充了用户限制）。
+        # 4-5. Host 按确定性用户约束核定授权，Scoping Agent 补齐调查线索。
         policy, interpretation, notes, scope_prior = await self._interpret(
             command, draft=draft, session=session, capabilities=capabilities,
             model=model, trace=trace
@@ -444,16 +443,15 @@ class VerificationCaseApplication:
         model: StructuredModel | None = None,
         trace: DiagnosisTrace | None = None,
     ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None]:
-        r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐并重新核定。
+        r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
 
         `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
         这样“问题本身无法解释”的失败不会以“先连了一次设备”为前提。
 
         **为什么先核定再问 Agent**
 
-        Agent 需要知道“现在能读哪些设备”才能给出有意义的候选，所以先把策略核定
-        一次；而它可能补充用户限制，因此补齐后必须在新限制上重算 $\pi$，不能沿用
-        “Agent 参与前”的授权结果。
+        Agent 需要知道“现在能读哪些设备”才能给出有意义的候选。
+        访问策略以确定性解析的用户约束和 Host 策略为准。
 
         **没有 Agent 时只有缺症状是阻塞的**
 
@@ -515,17 +513,13 @@ class VerificationCaseApplication:
                 trace.record("scoping_proposal", proposal)
 
         if proposal is not None:
-            interpretation = merge_interpretation(draft, proposal, gaps=gaps)
+            interpretation = merge_interpretation(
+                draft, proposal.model_copy(update={"requested_constraints": None}), gaps=gaps
+            )
             scope_prior = combine_scope_priors(operator_prior, proposal.scope_prior)
             notes = list(interpretation.notes)
-            policy = self._resolve_policy(
-                session=session,
-                capabilities=capabilities,
-                constraints=interpretation.constraints_with_exclusions(
-                    command.excluded_fault_targets
-                ),
-                command=command,
-            )
+            if proposal.requested_constraints is not None:
+                notes.append("Scoping Agent access-constraint proposal has no policy authority.")
         elif gaps:
             for gap in gaps:
                 if gap.blocking:
@@ -974,11 +968,7 @@ class VerificationCaseApplication:
         constraints: UserTaskConstraints,
         command: StartDiagnosisCommand,
     ) -> EffectivePolicy:
-        r"""在可信清单上核定 $\pi$；用户与 Agent 的限制都只能收窄。
-
-        Agent 补齐解释前后各调用一次：补齐后必须在新限制上重算，
-        不能沿用“Agent 参与前”的授权结果。
-        """
+        r"""在可信清单上按 Host 策略与显式用户限制核定 $\pi$。"""
         return resolve_policy(
             deployed_devices=session.topology.devices,
             host_policy=self._host_policy

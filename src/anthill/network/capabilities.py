@@ -836,7 +836,11 @@ class BgpRouteCapability(StrictModel):
             coverage=coverage,
             evidence=(CapabilityEvidenceDraft(
                 subject_key=scope.domain,
-                fact={"prefix": str(scope.prefix), "present": present},
+                fact={
+                    "prefix": str(scope.prefix), "present": present,
+                    **({"observed_prefixes": sorted({str(route.prefix) for route in body.routes})}
+                       if present else {}),
+                },
                 coverage=coverage,
                 config_epoch=body.config_epoch,
                 state_epoch=body.state_epoch,
@@ -867,13 +871,7 @@ class BgpRouteCapability(StrictModel):
     def summarize_fact(
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
-        r"""BGP 路由事实的展示摘要：`prefix` + `present`。
-
-        只读两个已规范化字段，不重新解释回显，也不根据 `present` 反推覆盖是否完整
-        （那由 `coverage` 独立表达）。`prefix` 同时是主体键的一部分，
-        因此这里不额外提供匹配标识；本事实没有列表型字段，`relevant` 与
-        `limit` 都不改变输出。
-        """
+        """Expose the query selector and the separately observed NLRIs."""
         fields: dict[str, JsonValue] = {}
         prefix = fact.get("prefix")
         if isinstance(prefix, str):
@@ -881,6 +879,11 @@ class BgpRouteCapability(StrictModel):
         present = fact.get("present")
         if isinstance(present, bool):
             fields["present"] = present
+        observed = fact.get("observed_prefixes")
+        if isinstance(observed, list) and all(isinstance(item, str) for item in observed):
+            fields["observed_prefixes"] = observed[:limit]
+            fields["observed_prefix_count"] = len(observed)
+            return FactSummary(fields=fields, omitted=max(0, len(observed) - limit))
         return FactSummary(fields=fields)
 
 

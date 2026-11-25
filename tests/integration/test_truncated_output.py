@@ -312,7 +312,9 @@ async def test_truncated_read_keeps_the_witness_and_the_truncation_flag(
 
     result = ObservationInterpreter(capabilities()).interpret_result(route_request(), observation)
     (record,) = result.records
-    assert record.fact == {"prefix": PREFIX, "present": True}
+    assert record.fact == {
+        "prefix": PREFIX, "present": True, "observed_prefixes": [PREFIX],
+    }
     assert record.coverage.completeness is CoverageCompleteness.PARTIAL
     # 部分覆盖不构成闭域负向证明。
     assert record.coverage.can_prove_absence(record.coverage.domain) is False

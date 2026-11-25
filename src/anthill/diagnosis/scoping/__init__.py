@@ -18,10 +18,10 @@ r"""L1 任务解释的 Agent 侧补充：端口、缺口判定与合并规则。
 ```text
 Question u
   -> draft_interpretation(u)   # case.interpretation，确定性部分
+  -> ResolvePolicy             # case.policies.resolution，Host 策略与用户限制
   -> detect_gaps(draft)        # 本包
   -> ScopingAgent.interpret    # 本包端口，可由 LLM / 规则模板实现
-  -> merge_interpretation      # 本包，Host 侧规则
-  -> ResolvePolicy             # case.policies.resolution
+  -> merge_interpretation      # Host 仅合并诊断线索
   -> TaskContract -> InitializeScope
 ```
 """

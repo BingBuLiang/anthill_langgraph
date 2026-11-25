@@ -44,6 +44,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.coverage import can_prove_absence
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability
 from anthill.network.frr import compile_read, parse_read
 from anthill.verification.args import ExistsArgs
@@ -385,6 +386,11 @@ def test_interpret_covering_finds_the_covering_network() -> None:
     (draft,) = result.evidence
     assert draft.fact["prefix"] == "10.10.10.10/32"
     assert draft.fact["present"] is True
+    assert draft.fact["observed_prefixes"] == ["10.10.10.0/24"]
+    assert capability.summarize_fact(draft.fact, limit=1).fields == {
+        "prefix": "10.10.10.10/32", "present": True,
+        "observed_prefixes": ["10.10.10.0/24"], "observed_prefix_count": 1,
+    }
 
 
 def test_interpret_exact_partial_empty_is_incomplete_not_absence() -> None:
@@ -492,3 +498,69 @@ def test_checker_resolves_host_prefix_covering_witness() -> None:
     assert outcome.predicate_truth is TruthValue.TRUE
     assert outcome.positive_evidence_refs == ("witness",)
     assert outcome.negative_evidence_refs == ()
+
+
+@pytest.mark.parametrize(("variant", "error"), [
+    ("actual", None),
+    ("what_if", None),
+    ("host", "ROUTE_INPUT_TARGET_MISMATCH"),
+    ("missing", "ROUTE_INPUT_EVIDENCE_UNAVAILABLE"),
+    ("stale", "ROUTE_INPUT_EVIDENCE_UNAVAILABLE"),
+    ("ambiguous", "ROUTE_INPUT_UNRESOLVED"),
+    ("wrong_vrf", "ROUTE_INPUT_TARGET_MISMATCH"),
+    ("wrong_device", "ROUTE_INPUT_SCOPE_MISMATCH"),
+])
+def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -> None:
+    from anthill.case.orchestration.diagnosis import _route_input_issue
+    from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+    from anthill.contracts.context_pack import ContextEpochs
+    from anthill.contracts.scopes import InvestigationScope
+    from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
+
+    device = "ISP" if variant == "wrong_device" else "CE"
+    table = ["10.10.10.0/24"]
+    if variant == "ambiguous":
+        table.append("10.10.0.0/16")
+    request = route_request("10.10.10.10/32", PrefixQuerySemantics.COVERING_PREFIXES)
+    request = request.model_copy(update={"device": device})
+    payload = parse_read(compile_read(request), full_table(*table))
+    (draft,) = _route_capability().interpret_payload(request, payload).evidence
+    case = CaseRecord(case_id="case", task=TaskContract(
+        question="The destination is unreachable.",
+        goal=DiagnosisGoal.single_symptom("Reachability failure"),
+        readable_devices={"CE"},
+    ))
+    scope = InvestigationScope(
+        scope_id="scope", case_id=case.case_id, revision=0, observation_targets={"CE"},
+    )
+    ledger = InMemoryEvidenceLedger()
+    if variant != "missing":
+        ledger.append_once(EvidenceRecord(
+            evidence_id="ev:route", observation_id="obs:route", case_id=case.case_id,
+            subject_key=draft.subject_key, fact=draft.fact, coverage=draft.coverage,
+            origin=draft.origin, capability="READ_BGP_ROUTE",
+            version=VersionAnchor(
+                observed_at=TIME, config_epoch="C1",
+                state_epoch="older" if variant == "stale" else "S1",
+            ),
+            parser_version="parser-1", semantic_model_version="bgp-1",
+        ))
+    call = VerificationCall.model_validate({
+        "requested_operation": "READ_DEVICE_CONFIG",
+        "targets": [{
+            "device": "CE", "vrf": "other" if variant == "wrong_vrf" else "default",
+            "afi_safi": "ipv4", "stage": "bgp_import",
+            "prefix": "10.10.10.10/32" if variant in {"host", "what_if"} else "10.10.10.0/24",
+        }],
+        "goal": {
+            "goal_id": "goal", "case_id": case.case_id, "diagnosis_revision": 0,
+            "question": "Check the policy action for its route input.",
+            "purpose": "DISCOVER_DEPENDENCY", "requested_scope_ref": scope.scope_id,
+            "evaluation_context_ref": "eval:case", "expected_decision_impact": "Locate loss.",
+            "route_input_evidence_ref": None if variant == "what_if" else "ev:route",
+        },
+    })
+    issue = _route_input_issue(
+        call, case, scope, ledger, ContextEpochs(config_epoch="C1", state_epoch="S1"),
+    )
+    assert (issue.code if issue else None) == error

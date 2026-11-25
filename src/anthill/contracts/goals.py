@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
@@ -48,6 +49,8 @@ class VerificationGoal(StrictModel):
     finding_refs: tuple[Ref, ...] = ()
     expected_decision_impact: str = Field(min_length=1)
     parent_goal_ref: Ref | None = None
+    # A missing route source retains the legacy modeled (what-if) evaluation.
+    route_input_evidence_ref: Ref | None = None
 
     @property
     def plan_addressable_refs(self) -> frozenset[str]:
@@ -66,9 +69,15 @@ class VerificationGoal(StrictModel):
         ):
             refs = getattr(self, name)
             if len(set(refs)) != len(refs):
-                raise ValueError(f"{name} contains duplicate refs")
+                raise PydanticCustomError(
+                    "diagnosis_duplicate_goal_ref", "Use unique refs in this field.",
+                    {"field": name},
+                )
         if self.parent_goal_ref == self.goal_id:
-            raise ValueError("goal cannot be its own parent")
+            raise PydanticCustomError(
+                "diagnosis_self_parent_goal", "A goal must not reference itself as its parent.",
+                {"field": "parent_goal_ref"},
+            )
         if (
             self.purpose
             in {
@@ -77,12 +86,20 @@ class VerificationGoal(StrictModel):
             }
             and not self.hypothesis_refs
         ):
-            raise ValueError("confirm/falsify mechanism requires a hypothesis ref")
+            raise PydanticCustomError(
+                "diagnosis_missing_goal_hypothesis",
+                "Confirming or falsifying needs a hypothesis ref.",
+                {"field": "hypothesis_refs"},
+            )
         if (
             self.purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES
             and len(self.hypothesis_refs) < 2
         ):
-            raise ValueError("distinguish hypotheses requires >= 2 distinct hypotheses")
+            raise PydanticCustomError(
+                "diagnosis_distinguish_hypotheses",
+                "Include at least two distinct hypothesis refs.",
+                {"field": "hypothesis_refs"},
+            )
         return self
 
 

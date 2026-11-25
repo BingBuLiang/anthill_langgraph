@@ -2,9 +2,11 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from json import dumps
 from typing import Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
@@ -40,7 +42,10 @@ class Hypothesis(StrictModel):
     @model_validator(mode="after")
     def unique_fault_targets(self) -> Self:
         if len(set(self.fault_targets)) != len(self.fault_targets):
-            raise ValueError("fault_targets must be unique")
+            raise PydanticCustomError(
+                "diagnosis_unique_fault_targets", "fault_targets must be unique",
+                {"field": "fault_targets"},
+            )
         return self
 
 
@@ -108,15 +113,33 @@ class DiagnosisTurn(StrictModel):
             )
             != 1
         ):
-            raise ValueError("Choose exactly one action")
+            raise PydanticCustomError(
+                "diagnosis_exactly_one_action",
+                "Choose exactly one of verify_hypothesis, revise_scope or abstain.",
+                {"field": "action"},
+            )
         hypotheses = {item.ref for item in self.hypotheses}
-        unknowns = {item.ref for item in self.critical_unknowns}
-        if len(hypotheses) != len(self.hypotheses) or len(unknowns) != len(self.critical_unknowns):
-            raise ValueError("Duplicate hypothesis or unknown ref")
-        if any(not hypotheses.issuperset(item.hypothesis_refs) for item in self.critical_unknowns):
-            raise ValueError("Critical unknown references an undeclared hypothesis")
-        if any(len(set(item.finding_refs)) != len(item.finding_refs) for item in self.hypotheses):
-            raise ValueError("Duplicate hypothesis Finding ref")
+        for field, items in (
+            ("hypotheses", self.hypotheses), ("critical_unknowns", self.critical_unknowns),
+        ):
+            if len({item.ref for item in items}) != len(items):
+                raise PydanticCustomError(
+                    "diagnosis_duplicate_ref", "Use unique refs in this collection.",
+                    {"field": field},
+                )
+        for index, unknown in enumerate(self.critical_unknowns):
+            if not hypotheses.issuperset(unknown.hypothesis_refs):
+                raise PydanticCustomError(
+                    "diagnosis_undeclared_hypothesis",
+                    "Use hypothesis refs declared in this turn.",
+                    {"field": f"critical_unknowns[{index}].hypothesis_refs"},
+                )
+        for index, hypothesis in enumerate(self.hypotheses):
+            if len(set(hypothesis.finding_refs)) != len(hypothesis.finding_refs):
+                raise PydanticCustomError(
+                    "diagnosis_duplicate_finding_ref", "Use unique Finding refs.",
+                    {"field": f"hypotheses[{index}].finding_refs"},
+                )
         return self
 
 
@@ -129,6 +152,9 @@ ReviewTurn = Callable[[DiagnosisTurn, int, str | None], JsonValue | None]
 class DiagnosisStop:
     code: str
     reason: str
+
+
+MAX_CONSECUTIVE_REJECTIONS = 3
 
 
 class GeneralDiagnosisAgent:
@@ -147,10 +173,56 @@ class GeneralDiagnosisAgent:
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
         verification_operations: frozenset[str],
+        committed_hypothesis_refs: Callable[[], list[str]] = list,
+        record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisTurn | None = None
         feedback: VerificationReport | str | None = None
         admission_feedback: JsonValue | None = None
+        correction: dict[str, JsonValue] | None = None
+        fingerprints: set[frozenset[str]] = set()
+        consecutive_rejections = 0
+        remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
+
+        def reject(
+            revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
+            stop_code: str | None,
+        ) -> DiagnosisStop | None:
+            nonlocal consecutive_rejections, correction
+            consecutive_rejections += 1
+            signature = frozenset(
+                dumps([item.get(key) for key in (
+                    "stage", "error_type", "field_path", "constraint", "hypothesis_ref", "value",
+                )], sort_keys=True)
+                for item in details
+            )
+            repeated = signature in fingerprints
+            fingerprints.add(signature)
+            remaining = remaining_calls()
+            retryable = (
+                not repeated and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
+                and stop_code is None and remaining != 0
+            )
+            correction = {
+                "diagnosis_revision": revision,
+                "consecutive_rejections": consecutive_rejections,
+                "repeated": repeated,
+                "retryable": retryable,
+                "remaining_corrections": max(
+                    0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
+                ) if retryable else 0,
+                "remaining_llm_calls": remaining,
+                "detail": list(details),
+            }
+            record_correction(correction)
+            if retryable:
+                return None
+            if repeated or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS:
+                return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
+            if remaining == 0:
+                return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", reason)
+            return DiagnosisStop(stop_code or "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
+
         for revision in range(self._max_turns):
             pack = context_pack()
             visible_findings = {item.finding.finding_id for item in pack.finding_summary}
@@ -185,6 +257,8 @@ class GeneralDiagnosisAgent:
                         "unavailable_hypothesis_findings": unavailable,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
+                        "admission_correction": correction,
+                        "committed_hypothesis_refs": committed_hypothesis_refs(),
                     },
                     DiagnosisTurn,
                 )
@@ -193,15 +267,41 @@ class GeneralDiagnosisAgent:
             except ModelCallFailed as exc:
                 if str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                     admission_feedback = f"Repair the previous proposal. {exc}"
-                    if stop_code is not None:
-                        return DiagnosisStop(stop_code, str(exc))
+                    details = exc.detail or ({
+                        "stage": "MODEL_SCHEMA_VALIDATION", "error_type": "INVALID_MODEL_OUTPUT",
+                        "field_path": "$", "constraint": "output_schema",
+                        "message": "Follow the output schema.", "retryable": True,
+                    },)
+                    if stop := reject(revision, details, str(exc), stop_code):
+                        return stop
                     continue
                 return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
             admission_feedback = review_turn(turn, revision, stop_code)
             if admission_feedback is not None:
-                if stop_code is not None:
-                    return DiagnosisStop(stop_code, admission_feedback)
+                issue = admission_feedback if isinstance(admission_feedback, dict) else {}
+                reason = str(issue.get("reason", admission_feedback))
+                code = str(issue.get("code", reason.partition(":")[0]))
+                detail: dict[str, JsonValue] = {
+                    "stage": "HOST_ADMISSION", "error_type": code,
+                    "field_path": issue.get("field_path", "$"),
+                    "constraint": issue.get("constraint", issue.get("constraints", code)),
+                    "message": reason[:240], "retryable": True,
+                    "hypothesis_ref": issue.get(
+                        "hypothesis_ref", issue.get("rejected_hypothesis_refs"),
+                    ),
+                    "value": issue.get("value", issue.get("rejected_fault_targets")),
+                }
+                if stop := reject(revision, (detail,), reason, stop_code):
+                    return stop
                 continue
+            if consecutive_rejections:
+                record_correction({
+                    "diagnosis_revision": revision, "consecutive_rejections": 0,
+                    "accepted": True,
+                })
+                correction = None
+                consecutive_rejections = 0
+                fingerprints.clear()
             previous = turn
             if turn.verify_hypothesis:
                 feedback = await verify_hypothesis(turn.verify_hypothesis)

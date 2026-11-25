@@ -9,7 +9,6 @@ from dotenv import dotenv_values
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -56,9 +55,9 @@ def build_application(
     return VerificationCaseApplication(
         environment=environment,
         plans=plans,
-        quotas={**DEFAULT_QUOTAS, BudgetResource.VERIFY_STEP: 8} if live_agents else DEFAULT_QUOTAS,
+        quotas=DEFAULT_QUOTAS,
         model_factory=model_factory if live_agents else None,
-        max_rounds=2 if live_agents else 4,
+        max_rounds=10,
         scoping_agent=scoping_agent,
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
     )

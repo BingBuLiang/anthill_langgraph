@@ -90,6 +90,11 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
                 "COMPLETE" if case and case.status is CaseStatus.ABSTAINED else "INCOMPLETE"
             ),
             "budgets": budgets,
+            "diagnosis_admission": next(
+                (event["payload"] for event in reversed(events)
+                 if event["kind"] == "diagnosis_correction"),
+                None,
+            ),
             "hypothesis_state": next(
                 (
                     event["payload"]

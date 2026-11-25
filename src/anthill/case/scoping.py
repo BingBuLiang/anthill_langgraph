@@ -252,6 +252,18 @@ def initialize_scope(
 
     candidate_domains = reviewed.candidate_domains if reviewed is not None else ()
     context_need_seeds = reviewed.context_need_proposals if reviewed is not None else ()
+    if preliminary is not None:
+        # A reviewed and bindable protocol discovery target is a more specific lead
+        # than an observation point inferred from the symptom alone.
+        directed_needs = {
+            need for need in preliminary.accepted.context_need_proposals
+            if need.answer_target is not None
+            and len(need.related_object_hints) == 1
+            and normalize_device_name(need.related_object_hints[0]) in observation
+        }
+        context_need_seeds = tuple(sorted(
+            context_need_seeds, key=lambda need: need not in directed_needs,
+        ))
 
     frontier = (*seed_devices, *(d for d in prior_devices if d not in seed_devices))
     return InvestigationScope(

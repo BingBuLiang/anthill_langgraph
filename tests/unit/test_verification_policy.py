@@ -225,6 +225,7 @@ def evaluate(
         ("10.10.10.0/24", "DENY", 5),
         ("10.20.20.0/24", "PERMIT", 20),
         ("10.10.10.0/25", "DENY", None),
+        ("10.10.10.10/32", "DENY", None),
     ],
 )
 def test_f1_route_map_orders_entries_and_checks_exact_prefixes(prefix, action, sequence) -> None:

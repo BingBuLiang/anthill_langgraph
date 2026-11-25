@@ -631,3 +631,49 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
     finding = store.get(obligation.finding_ref)
     assert finding is not None and finding.assertion_truth is TruthValue.TRUE
     assert len(finding.evidence_refs) > 1
+
+
+@pytest.mark.parametrize(
+    ("variation", "reason"),
+    [
+        ("missing", "DEPENDENCY_UNRESOLVED"),
+        ("name", "DEPENDENCY_UNRESOLVED"),
+        ("peer", "DEPENDENCY_UNRESOLVED"),
+        ("prefix", "OUT_OF_GRANTED_SCOPE"),
+        ("device", "READ_NOT_AUTHORIZED"),
+    ],
+)
+def test_policy_dependency_cannot_widen_the_peer_assignment(host, variation, reason) -> None:
+    from fixtures.config_evidence import produce_sample_records
+
+    from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
+    from anthill.network.frr import CONFIG_PARSER_VERSION
+
+    assignment = host["assignments"]["assignment"]
+    anchor = POLICY.model_copy(update={
+        "policy_name": None, "peer": "192.0.2.7" if variation == "peer" else "192.0.2.6",
+    })
+    scope = host["active_scope"].model_copy(update={"targets": (anchor,)})
+    host["active_scope"] = scope
+    host["assignments"]["assignment"] = assignment.model_copy(update={
+        "granted_scope": scope, "allowed_operations": frozenset({READ_DEVICE_CONFIG}),
+    })
+    host["resolver"] = EvidenceRequirementResolver(containerlab_capabilities())
+    host["approved_parsers"] = frozenset({CONFIG_PARSER_VERSION})
+    if variation != "missing":
+        host["available_evidence"] = produce_sample_records(case_id=host["case"].case_id)
+
+    proposal = policy()
+    claim = proposal["claim"]
+    if variation == "name":
+        claim["subject"]["identity"]["policy_name"] = claim["args"]["policy_name"] = "OTHER"
+    elif variation == "prefix":
+        claim["args"]["input_prefix"] = "10.20.20.0/24"
+    elif variation == "device":
+        claim["scope"]["device"] = claim["subject"]["identity"]["device"] = "OUTSIDE"
+    result = admit_verification_plan(
+        {"goal_id": "goal-f1", "claims": [proposal]}, **host,
+    )
+
+    assert not result.accepted
+    assert [issue.code for issue in result.blocked] == [reason]

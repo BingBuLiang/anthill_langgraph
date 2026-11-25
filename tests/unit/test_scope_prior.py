@@ -27,6 +27,7 @@ from anthill.contracts.scopes import (
     CandidateDomainProposal,
     ContextNeedKind,
     ContextNeedProposal,
+    NeedAnswerTarget,
     ScopePrior,
 )
 
@@ -260,6 +261,31 @@ def test_initial_scope_records_proposals_as_unverified_directions() -> None:
     assert not any(
         word in scope.rationale for word in ("VERIFIED", "confirmed", "root cause is")
     )
+
+
+def test_reviewed_protocol_target_precedes_the_generic_symptom_seed() -> None:
+    draft = draft_interpretation("Destination 10.10.10.10 is unreachable from CLIENT.")
+    task = TaskContract(
+        question=draft.question, goal=draft.require_goal().goal,
+        readable_devices={"CLIENT", "ROUTER"},
+    )
+    need = ContextNeedProposal(
+        kind=ContextNeedKind.LOGICAL_RELATION, question="Which BGP peers does ROUTER have?",
+        purpose="Identify the routing adjacency nearest the source host.",
+        related_object_hints=("ROUTER",), related_symptom_indices=(0,),
+        answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
+    )
+    prior = ScopePrior(
+        observation_targets=("ROUTER",), protocol_domains=("bgp",),
+        rationale="The observation point uses ROUTER for inter-network forwarding.",
+        context_need_proposals=(need,),
+    )
+    scope = initialize_scope(
+        task=task, case_id="case:directed", known_topology=task.readable_devices, prior=prior,
+    )
+    assert scope.context_need_seeds[0] == need
+    assert any(item.answer_target == NeedAnswerTarget.BGP_PEER_LEAD
+               and "CLIENT" in item.related_object_hints for item in scope.context_need_seeds[1:])
 
 
 def test_prior_does_not_widen_the_authorized_footprint() -> None:

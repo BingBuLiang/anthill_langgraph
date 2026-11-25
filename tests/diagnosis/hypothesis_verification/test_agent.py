@@ -79,6 +79,7 @@ def setup(
     max_rounds=12,
     discovery=False,
     goal_id="goal",
+    retry_rejected_claims=False,
 ):
     case = CaseRecord(
         case_id="case",
@@ -184,8 +185,34 @@ def setup(
         gateway=gateway,
         interpreter=interpreter,
         max_rounds=max_rounds,
+        retry_rejected_claims=retry_rejected_claims,
     )
     return host, agent, adapter, store, interpreter, assignment, observations
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_invalid_claim_may_be_corrected_but_repetition_stops(corrected) -> None:
+    invalid = proposal(prefix="10.10.10.10/24")
+    reworded = invalid.model_copy(update={"claims": [
+        invalid.claims[0].model_copy(update={"relevance": "Check the reported route again."}),
+    ]})
+    next_plan = proposal() if corrected else reworded
+    host, agent, adapter, _, _, assignment, _ = setup(
+        [invalid, next_plan, proposal()], response=payload(),
+        retry_rejected_claims=True,
+    )
+
+    report = await host.delegate(assignment.assignment_ref, agent)
+
+    assert report.rounds == 2
+    if corrected:
+        assert report.stop_reason == "GOAL_ANSWERED"
+        assert len(adapter.calls) == 1
+    else:
+        assert report.stop_reason == "CLAIMS_REJECTED"
+        assert any("INVALID_CLAIM" in gap for gap in report.unresolved_conditions)
+        assert not report.obligations
+        assert not adapter.calls
 
 
 async def test_existing_evidence_short_circuits_through_real_host_and_runtime(monkeypatch) -> None:
@@ -671,3 +698,17 @@ async def test_physical_read_can_repeat_after_trusted_epoch_change() -> None:
     assert next_request.request_id != request.request_id
     assert next_request.args == request.args
     assert host.remaining_budget(assignment)["NETWORK_READ"] == 3
+
+
+async def test_identical_plan_with_no_executable_read_stops_with_open_obligation() -> None:
+    host, agent, adapter, _, _, assignment, _ = setup(
+        [proposal() for _ in range(10)], response=payload(complete=False),
+        retry_rejected_claims=True,
+    )
+    report = await host.delegate(assignment.assignment_ref, agent)
+
+    assert report.rounds == 3
+    assert len(adapter.calls) == 1
+    assert report.obligations
+    assert "Planner repeated a plan with no executable next read." in report.unresolved_conditions
+    assert report.stop_reason != "GOAL_ANSWERED"

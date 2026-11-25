@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
+from ipaddress import ip_address
 from typing import Literal
 
 from pydantic import ValidationError
@@ -34,9 +35,12 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG, READ_VRRP_STATUS
+from anthill.network.derivation import policy_binding_relation
 from anthill.verification.args import PredicateArgs, RelationExistsArgs
 from anthill.verification.checkers.runtime import resolve_policy_profile
+from anthill.verification.extended_support import binding_support
 from anthill.verification.objects import (
+    BgpPeerIdentity,
     IncompleteObjectIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
@@ -307,22 +311,16 @@ def admit_verification_plan(
             continue
 
         target = _investigation_target(claim)
-        if (
-            target is None
-            or not assignment.granted_scope.contains_exact_target(target)
-            or not active_scope.admits(target)
+        evaluation = evaluation_for(claim)
+        if target_issue := claim_target_issue(
+            claim, target, case, assignment, active_scope, evaluation, default_evidence,
+            approved_parsers,
         ):
-            blocked.append(
-                AdmissionIssue(
-                    "OUT_OF_GRANTED_SCOPE", "Ask the Host to approve the exact claim target.", index
-                )
+            (rejected if target_issue.code == "INVALID_CLAIM" else blocked).append(
+                AdmissionIssue(target_issue.code, target_issue.reason, index)
             )
             continue
-        if target.device not in case.task.readable_devices or target.device in (
-            case.task.denied_read_devices
-        ):
-            blocked.append(AdmissionIssue("READ_NOT_AUTHORIZED", "Device is not readable.", index))
-            continue
+        assert target is not None
 
         previous = seen.get(key)
         if previous is not None:
@@ -343,7 +341,6 @@ def admit_verification_plan(
                 )
             )
             continue
-        evaluation = evaluation_for(claim)
         evidence = (
             tuple(evidence_for(subject, args, evaluation)) if evidence_for else default_evidence
         )
@@ -399,23 +396,20 @@ def admit_verification_plan(
         if semantic_issue is not None and not usable_evidence:
             blocked.append(semantic_issue)
             continue
-        options = (
-            []
-            if usable_evidence
-            else [
-                option
-                for option in preview.query_options
-                if _authorized_option(option, target, case, assignment, permissions, resolver)
-            ]
-        )
+        options = []
+        query_issues = []
+        if not usable_evidence:
+            for option in preview.query_options:
+                if issue := _option_issue(option, target, case, assignment, permissions, resolver):
+                    query_issues.append(issue)
+                else:
+                    options.append(option)
         if not usable_evidence and not options:
-            code = "READ_NOT_AUTHORIZED" if preview.query_options else "CAPABILITY_UNAVAILABLE"
-            reason = (
-                "No query candidate passes the current grant and read capability checks."
-                if preview.query_options
-                else preview.unresolved_reason or "No usable evidence or supported read path."
+            issue = query_issues[0] if query_issues else AdmissionIssue(
+                "CAPABILITY_UNAVAILABLE",
+                preview.unresolved_reason or "No usable evidence or supported read path.",
             )
-            blocked.append(AdmissionIssue(code, reason, index))
+            blocked.append(AdmissionIssue(issue.code, issue.reason, index))
             continue
         reusable = can_reuse is not None and can_reuse(key, evaluation)
         resources = (BudgetResource.VERIFY_STEP,)
@@ -600,20 +594,23 @@ def _semantic_preflight(
     )
 
 
-def _authorized_option(
+def _option_issue(
     option: EvidenceQueryOption,
     target: InvestigationTarget,
     case: CaseRecord,
     assignment: VerificationAssignment,
     permissions: ReadPermissionPolicy,
     resolver: EvidenceRequirementResolver,
-) -> bool:
-    if option.operation not in assignment.allowed_operations:
-        return False
+) -> AdmissionIssue | None:
     query_target = _option_target(option)
     if query_target is None or not query_target.matches_exactly(target):
-        return False
+        return AdmissionIssue(
+            "UNRELATED_EVIDENCE_REQUEST", "The query does not serve the admitted target."
+        )
     try:
+        capability = resolver.capabilities.get(option.operation)
+        if option.operation not in assignment.allowed_operations:
+            raise PermissionDenied(f"Operation is outside the assignment: {option.operation}")
         request = ReadRequest(
             request_id="admission-preview",
             case_id=case.case_id,
@@ -623,10 +620,113 @@ def _authorized_option(
             args=option.args,
         )
         permissions.check(case.task, request)
-        resolver.capabilities.get(option.operation).validate_request(request)
-    except (PermissionDenied, UnsupportedCapability, ContractViolation, ValidationError):
-        return False
-    return True
+        capability.validate_request(request)
+    except PermissionDenied as exc:
+        return AdmissionIssue("READ_NOT_AUTHORIZED", str(exc))
+    except UnsupportedCapability as exc:
+        return AdmissionIssue("CAPABILITY_UNAVAILABLE", str(exc))
+    except (ContractViolation, ValidationError) as exc:
+        return AdmissionIssue("INVALID_REQUEST", _error_reason(exc))
+    return None
+
+
+def _binding_peer(target: InvestigationTarget) -> BgpPeerIdentity | None:
+    if (
+        not target.peer or not target.vrf or target.afi_safi != "ipv4"
+        or target.stage not in {"bgp_import", "bgp_export"}
+        or set(target.model_dump(exclude_none=True))
+        - {"device", "vrf", "afi_safi", "peer", "stage", "prefix", "policy_name"}
+    ):
+        return None
+    try:
+        return BgpPeerIdentity(
+            device=target.device, vrf=target.vrf, afi_safi=target.afi_safi,
+            peer=ip_address(target.peer),
+        )
+    except (ValidationError, ValueError):
+        return None
+
+
+def policy_binding_discovery(
+    assignment: VerificationAssignment,
+) -> dict[str, EvidenceQueryOption]:
+    """Anchor BGP configuration discovery to a delegated peer and direction."""
+    if READ_DEVICE_CONFIG not in assignment.allowed_operations:
+        return {}
+    return {
+        f"policy-binding:{index}": EvidenceQueryOption(
+            operation=READ_DEVICE_CONFIG, device=target.device,
+            scope=ReadScope(vrf=target.vrf, afi_safi=target.afi_safi),
+            args={"section": "bgp"}, claim_target=target,
+            need_ids=["bgp_peer.explicit_policy_binding"],
+        )
+        for index, target in enumerate(assignment.granted_scope.targets)
+        if _binding_peer(target) is not None
+    }
+
+
+def claim_target_issue(
+    claim: AtomicClaim,
+    target: InvestigationTarget | None,
+    case: CaseRecord,
+    assignment: VerificationAssignment,
+    active_scope: InvestigationScope,
+    evaluation: EvaluationContext,
+    evidence: Iterable[EvidenceRecord],
+    parsers: frozenset[str],
+) -> AdmissionIssue | None:
+    """Check exact Claim targets or a policy dependency proved by a binding witness."""
+    if target is None:
+        return AdmissionIssue("INVALID_CLAIM", "Claim has no valid investigation target.")
+    if not case.task.can_read(target.device):
+        return AdmissionIssue("READ_NOT_AUTHORIZED", "Device is not readable.")
+    if active_scope.admits(target) and assignment.granted_scope.contains_exact_target(target):
+        return None
+    if READ_DEVICE_CONFIG in assignment.allowed_operations and claim.predicate in {
+        PredicateName.RELATION_EXISTS, PredicateName.POLICY_EVALUATES_TO,
+    }:
+        missing_binding = False
+        for anchor in assignment.granted_scope.targets:
+            peer = _binding_peer(anchor)
+            if peer is None or not active_scope.admits(anchor):
+                continue
+            if anchor.policy_name not in (None, target.policy_name):
+                continue
+            if claim.predicate is PredicateName.RELATION_EXISTS:
+                projected = anchor.model_copy(update={"prefix": None})
+            else:
+                if anchor.prefix is None:
+                    continue
+                projected = anchor.model_copy(update={"peer": None})
+            projected = projected.model_copy(update={"policy_name": target.policy_name})
+            if not projected.matches_exactly(target):
+                continue
+            if anchor.policy_name is not None and claim.predicate is PredicateName.RELATION_EXISTS:
+                return None
+            for record in evidence:
+                if record.subject_key != peer.domain:
+                    continue
+                binding = policy_binding_relation(record)
+                if binding is None or (
+                    binding.source_object.identity["stage"],
+                    binding.source_object.identity["policy_name"],
+                ) != (target.stage, target.policy_name):
+                    continue
+                args = RelationExistsArgs(
+                    relation_type="ROUTE_MAP_BOUND_TO_PEER", policy=binding.source_object
+                )
+                if binding_support(
+                    record, peer, args, evaluation, case_id=case.case_id, parser_versions=parsers,
+                )[0] is True:
+                    return None
+            missing_binding = True
+        if missing_binding:
+            return AdmissionIssue(
+                "DEPENDENCY_UNRESOLVED", "An applicable peer policy binding must be observed first."
+            )
+    return AdmissionIssue(
+        "OUT_OF_GRANTED_SCOPE", "Claim is outside the delegated verification target."
+    )
 
 
 #: 只读查询参数中允许出现的选择器名。
@@ -676,7 +776,7 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
         target = option.claim_target
         if (
             target is None
-            or target.policy_name is None
+            or (target.policy_name is None and _binding_peer(target) is None)
             or target.stage is None
             or target.device != option.device
             or option.scope != ReadScope(vrf=target.vrf, afi_safi=target.afi_safi)

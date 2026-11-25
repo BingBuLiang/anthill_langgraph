@@ -12,11 +12,13 @@ from anthill.case.orchestration.verification_admission import (
     AdmissionIssue,
     AdmittedClaim,
     PlanAdmissionResult,
-    _authorized_option,
     _check_assignment,
     _investigation_target,
+    _option_issue,
     _option_target,
     admit_verification_plan,
+    claim_target_issue,
+    policy_binding_discovery,
     read_option_key,
     stable_claim_id,
 )
@@ -259,6 +261,7 @@ class VerificationHost:
             parser_version=self.parser_version,
             profiles=self.runtime.profiles,
             approved_parsers=self.runtime.parser_versions,
+            available_evidence=self.runtime.ledger.active_for_case(self.case.case_id),
             evidence_for=lambda subject, args, evaluation: (
                 record for record in self.runtime.prepare_evidence(
                     subject, args, evaluation, case_id=self.case.case_id,
@@ -416,10 +419,10 @@ class VerificationHost:
         finding = self.runtime.committed_finding(item.finding_ref) if item.finding_ref else None
         dependency, dependency_ref = self._dependency_state(assignment, item)
         reason = dependency
-        if reason is None and not self._target_allowed(
-            assignment, _investigation_target(admitted.proposal.claim)
+        if reason is None and (
+            issue := self._claim_target_issue(assignment, admitted.proposal.claim)
         ):
-            reason = "SCOPE_REVISED"
+            reason = "SCOPE_REVISED" if issue.code == "OUT_OF_GRANTED_SCOPE" else issue.code
         if reason is None and (finding is None or not self._is_current_evaluation(
             admitted.proposal.claim, finding
         )):
@@ -613,9 +616,8 @@ class VerificationHost:
         self, assignment: VerificationAssignment, admitted: AdmittedClaim
     ) -> VerificationFinding:
         claim = admitted.proposal.claim
-        target = _investigation_target(claim)
-        if not self._target_allowed(assignment, target):
-            raise PermissionDenied("OUT_OF_GRANTED_SCOPE")
+        if issue := self._claim_target_issue(assignment, claim):
+            raise PermissionDenied(issue.code)
         if not self.ready_to_verify(assignment, admitted):
             raise PermissionDenied("OBLIGATION_NOT_READY")
         state = self._obligations[assignment.assignment_ref][admitted.claim_id]
@@ -699,15 +701,13 @@ class VerificationHost:
         """
         return self.runtime.annotate_finding(finding)
 
-    def _target_allowed(
-        self, assignment: VerificationAssignment, target: InvestigationTarget | None
-    ) -> bool:
-        return (
-            target is not None
-            and assignment.granted_scope.contains_exact_target(target)
-            and self.active_scope.admits(target)
-            and target.device in self.case.task.readable_devices
-            and target.device not in self.case.task.denied_read_devices
+    def _claim_target_issue(
+        self, assignment: VerificationAssignment, claim: AtomicClaim,
+    ) -> AdmissionIssue | None:
+        return claim_target_issue(
+            claim, _investigation_target(claim), self.case, assignment, self.active_scope,
+            self.evaluation_for(claim), self.runtime.ledger.active_for_case(self.case.case_id),
+            self.runtime.parser_versions,
         )
 
     @staticmethod
@@ -737,11 +737,23 @@ class VerificationHost:
             for item in candidates
             if self.ready_to_verify(assignment, item)
             and states[item.claim_id].status is not ObligationStatus.DISCHARGED
+            and self._claim_target_issue(assignment, item.proposal.claim) is None
             for option in item.evidence_plan.ready_for_acquisition(active).query_options
         ]
-        discovery = self._discovery_reads.get(discovery_intent) if discovery_intent else None
-        if discovery is not None:
-            options.append((discovery, _option_target(discovery), None))
+        discovery_issue = None
+        if discovery_intent is not None:
+            discovery = policy_binding_discovery(assignment).get(discovery_intent)
+            if discovery is None:
+                discovery = self._discovery_reads.get(discovery_intent)
+            if discovery is not None and (anchor := _option_target(discovery)) is not None:
+                if (assignment.granted_scope.contains_exact_target(anchor)
+                        and self.active_scope.admits(anchor)):
+                    discovery_issue = _option_issue(
+                        discovery, anchor, self.case, assignment, self.permissions,
+                        self.runtime.resolver,
+                    )
+                    if discovery_issue is None:
+                        options.append((discovery, anchor, None))
 
         task = assignment.assignment_ref
         retries = self._retried.setdefault(task, set())
@@ -752,9 +764,7 @@ class VerificationHost:
         needs_verification_budget = False
         for option, target, claim_id in options:
             requires_verification = claim_id is not None
-            if target is None or not self._target_allowed(assignment, target):
-                continue
-            if not _authorized_option(
+            if target is None or _option_issue(
                 option, target, self.case, assignment, self.permissions, self.runtime.resolver
             ):
                 continue
@@ -804,8 +814,8 @@ class VerificationHost:
                 if served_claim is not None
                 and self._read_attempt_key(candidate, states[served_claim].evaluation) == key
                 and candidate_target is not None
-                and _authorized_option(candidate, candidate_target, self.case, assignment,
-                                       self.permissions, self.runtime.resolver)
+                and _option_issue(candidate, candidate_target, self.case, assignment,
+                                  self.permissions, self.runtime.resolver) is None
             )) if requires_verification else ()
             self._reads[request.request_id] = (task, key, served)
             for served_claim in served:
@@ -819,6 +829,8 @@ class VerificationHost:
             raise BudgetExceeded(BudgetResource.VERIFY_STEP.value)
         if repeated:
             return None, "REPEATED_READ"
+        if discovery_issue is not None:
+            return None, discovery_issue.code
         return None, "DISCOVERY_UNAVAILABLE" if discovery_intent else "NO_ELIGIBLE_NEXT_READ"
 
     def required_claim_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
@@ -857,7 +869,7 @@ class VerificationHost:
         return tuple(
             finding for claim, finding in candidates
             if assignment.assignment_ref not in self.revoked
-            and self._target_allowed(assignment, _investigation_target(claim))
+            and self._claim_target_issue(assignment, claim) is None
             and self._is_current_evaluation(claim, finding)
             and (
                 (obligation := self._obligations.get(assignment.assignment_ref, {}).get(

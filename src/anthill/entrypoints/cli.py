@@ -76,9 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose.add_argument(
         "--request-device",
         action="append",
-        required=True,
+        default=[],
         dest="requested_read_devices",
-        help="Device requested for read-only investigation; Host validates authorization",
+        help="Restrict read access to these devices (repeatable); default: the lab Host policy",
     )
     diagnose.add_argument(
         "--exclude-fault-target",

@@ -38,8 +38,8 @@ class StartDiagnosisCommand(StrictModel):
         case_id: 新 Case 的身份；由入口生成或由操作者显式指定。
         scenario_id: 外部场景标识；同一场景可对应多个独立 Case。
         question: 用户报告的故障叙述，属于报告线索而不是已验证事实。
-        requested_read_devices: 希望授予只读访问的设备；**尚不是授权**，
-            必须由 Host 按可信清单与策略核定。
+        requested_read_devices: 显式只读访问限制，由 Host 按可信清单与策略核定。
+            为空时采用当前环境的 Host 授权基线。
         excluded_fault_targets: 不作为故障定位目标的设备；不自动禁止读取。
         protocol_domains: 操作者显式指定的协议域提示（例如 `bgp`）。
             它是**方向**而不是事实，也不是授权：仍需经 `ScopePrior` 核定才进入
@@ -49,7 +49,7 @@ class StartDiagnosisCommand(StrictModel):
     case_id: str = Field(min_length=1)
     scenario_id: str = Field(min_length=1)
     question: str = Field(min_length=1)
-    requested_read_devices: set[str] = Field(min_length=1)
+    requested_read_devices: set[str] = Field(default_factory=set)
     excluded_fault_targets: set[str] = Field(default_factory=set)
     protocol_domains: frozenset[str] = Field(default_factory=frozenset)
 

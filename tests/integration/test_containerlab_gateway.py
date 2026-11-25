@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from anthill.case.interpretation import UserTaskConstraints
+from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     EvidenceReadStatus,
@@ -25,7 +27,13 @@ from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.capabilities import (
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    BgpRouteCapability,
+    CapabilityRegistry,
+    containerlab_capabilities,
+)
 from anthill.network.containerlab import DockerExecTransport, LabConfigurationError
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER, READ_BGP_PEER_STATUS
@@ -243,7 +251,9 @@ async def test_route_read_reaches_existing_evidence_pipeline(
         ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24", "exact_prefix"],
         separators=(",", ":"),
     )
-    assert result.records[0].fact == {"prefix": "10.10.10.0/24", "present": True}
+    assert result.records[0].fact == {
+        "prefix": "10.10.10.0/24", "present": True, "observed_prefixes": ["10.10.10.0/24"],
+    }
     # 接入快照标签必须进入证据版本锚点，否则 L2 适用性检查会判为“版本未知”。
     assert session.snapshot is not None
     assert result.records[0].version.config_epoch == session.snapshot.config_epoch
@@ -435,3 +445,52 @@ async def test_device_outside_lab_is_unsupported(tmp_path, fake_docker, monkeypa
 
     # 清单校验在 inspect 之前完成，不会探测实验之外的容器。
     assert len(fake_docker.calls()) == 2
+
+
+async def test_default_lab_gateway_distinguishes_access_capability_and_parameters(
+    tmp_path, fake_docker, monkeypatch,
+) -> None:
+    data = scenario()
+    inspect = json.loads(data["inspect"]["stdout"])
+    inspect[2] = "alpine:3"
+    data["inspect"]["stdout"] = json.dumps(inspect)
+    fake_docker.configure(data)
+    session = await LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    ).connect()
+    capabilities = containerlab_capabilities()
+    policy = resolve_policy(
+        deployed_devices=session.topology.devices, registered_operations=capabilities.operations,
+        host_policy=default_lab_host_policy(
+            deployed_devices=session.topology.devices,
+            registered_operations=capabilities.operations,
+        ),
+        user_constraints=UserTaskConstraints(),
+    )
+    case = CaseRecord(
+        case_id="case-1",
+        task=TaskContract(
+            question="Is the destination reachable?",
+            goal=DiagnosisGoal.single_symptom("Unreachable"),
+            **policy.model_dump(),
+        ),
+    )
+    gateway = session.gateway(
+        case=case, capabilities=capabilities, observations=InMemoryObservationStore(),
+    )
+    requests = [
+        (route_request(device="UNDEPLOYED"), ObservationStatus.PERMISSION_DENIED),
+        (route_request(operation="WRITE_DEVICE_CONFIG"), ObservationStatus.UNSUPPORTED),
+        (
+            route_request(operation=READ_DEVICE_CONFIG, args={"section": []}),
+            ObservationStatus.FAILED,
+        ),
+        (route_request(), ObservationStatus.UNSUPPORTED),
+    ]
+    for index, (request, status) in enumerate(requests):
+        request = request.model_copy(update={"request_id": f"request:{index}"})
+        observation = await gateway.read(request)
+        assert observation.status is status
+        if index == 2:
+            assert observation.error_code == "INVALID_REQUEST"
+    assert [call[2] for call in fake_docker.calls()] == ["info", "ps", "inspect"]

@@ -1,6 +1,7 @@
 """Bounded Goal execution using Host authority and deterministic verification."""
 
 from asyncio import timeout
+from json import dumps
 
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
@@ -79,6 +80,8 @@ class HypothesisVerificationAgent:
         annotated_events: set[tuple[str, str, str]] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
+        rejected_batches: set[frozenset[str]] = set()
+        stalled_plans: set[str] = set()
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
@@ -258,10 +261,46 @@ class HypothesisVerificationAgent:
                         and not admission.accepted
                     ):
                         stop = "CLAIMS_REJECTED"
+                        # Rewording relevance does not change the claim or its dependencies.
+                        batch = frozenset(
+                            dumps(
+                                (
+                                    issue.code,
+                                    issue.reason,
+                                    item.claim.model_dump(mode="json"),
+                                    sorted(item.addresses_refs),
+                                    sorted(item.requires_true),
+                                ),
+                                sort_keys=True,
+                            )
+                            for issue in admission.rejected
+                            if issue.index is not None
+                            for item in (proposal.claims[issue.index],)
+                        )
+                        if batch in rejected_batches:
+                            gaps.add("Planner repeated the same rejected claims.")
+                            break
+                        rejected_batches.add(batch)
                         continue
                     stop = reason or "NO_ELIGIBLE_NEXT_READ"
-                    if self._retry_rejected_claims and self._host.obligations(assignment):
+                    obligations = self._host.obligations(assignment)
+                    if self._retry_rejected_claims and obligations:
                         gaps.add(stop)
+                        signature = dumps(
+                            [
+                                stop,
+                                proposal.model_dump(
+                                    mode="json", exclude={"claims": {"__all__": {"relevance"}}},
+                                ),
+                                [(item.obligation_id, item.status, item.reason_code)
+                                 for item in obligations],
+                            ],
+                            sort_keys=True,
+                        )
+                        if signature in stalled_plans:
+                            gaps.add("Planner repeated a plan with no executable next read.")
+                            break
+                        stalled_plans.add(signature)
                         continue
                     if admission.discovery_intent is not None:
                         gaps.add(stop)
@@ -295,6 +334,9 @@ class HypothesisVerificationAgent:
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
                 new_evidence = self._host.record_observation(observation, interpreted.records)
+                if new_evidence:
+                    rejected_batches.clear()
+                    stalled_plans.clear()
                 collected_ids.update(record.evidence_id for record in interpreted.records)
 
                 if new_evidence and admission.accepted:

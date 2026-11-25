@@ -216,18 +216,24 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
     assert "verification_plan" not in payload
 
 
+@pytest.mark.parametrize("devices", [(), ("CE",)])
 def test_execute_without_a_plan_only_initializes_the_case(
-    tmp_path, capsys, fake_docker, monkeypatch
+    tmp_path, capsys, fake_docker, monkeypatch, devices,
 ) -> None:
     fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
 
-    code = main(diagnose_args(tmp_path, dotenv))
+    code = main(diagnose_args(tmp_path, dotenv, devices=devices))
 
     assert code == 0, capsys.readouterr().err
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == CaseStatus.CREATED.value
     assert result["diagnosis_ref"] is None
+    pack = result["context_pack"]
+    assert set(pack["task_constraints"]["readable_devices"]) == (
+        set(devices) if devices else {node.upper() for node in NODES}
+    )
+    assert pack["investigation_scope"]["observation_targets"] == ["CE"]
     answer = result["rendered_answer"]
     # 只完成了任务解释、策略核定与初始范围初始化。
     assert "task contract: case:entry-test" in answer
@@ -2131,8 +2137,10 @@ async def test_policy_verification_through_case_application(
     (True, "NEGATIVE", "DEPENDENCY_NOT_TRUE", False),
     (False, "POSITIVE", "DEPENDENCY_PENDING", False),
 ])
+@pytest.mark.parametrize("discover", [False, True])
 async def test_p3_model_binding_activates_policy_from_one_config_read(
-    tmp_path, monkeypatch, fake_docker, binding, polarity, expected_dependency, invalidate,
+    tmp_path, monkeypatch, fake_docker, binding, polarity, expected_dependency,
+    invalidate, discover,
 ) -> None:
     from fixtures.config_evidence import SAMPLE_BGP_RAW
 
@@ -2180,7 +2188,10 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return schema.model_validate({
+                    "scope_prior": {"observation_targets": ["CE"]},
+                    "requested_constraints": {"requested_devices": ["ISP"]},
+                })
             if role == "diagnosis.verifier":
                 caps = {item["predicate"]: item for item in payload["verification_capabilities"]}
                 assert caps["RELATION_EXISTS"]["authorized_operations"] == ["READ_DEVICE_CONFIG"]
@@ -2189,7 +2200,24 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                 progress = payload["progress"]
                 goal_id = payload["goal"].goal_id
                 verifier_rounds.append(progress.rounds)
+                if discover and progress.rounds == 1:
+                    (token,) = payload["binding_discovery"]
+                    return schema.model_validate({"goal_id": goal_id, "discovery_intent": token})
+                if discover and not binding:
+                    assert not any(item.fact.get("kind") == "peer_policy_binding"
+                                   and item.fact.get("direction") == "in"
+                                   for item in progress.observed_evidence)
+                    return schema.model_validate({
+                        "goal_id": goal_id, "stopping_rationale": "No explicit binding observed.",
+                    })
                 if not progress.obligations:
+                    if discover:
+                        (observed,) = [
+                            item for item in progress.observed_evidence
+                            if item.fact.get("kind") == "peer_policy_binding"
+                            and item.fact["direction"] == "in"
+                        ]
+                        assert observed.fact["policy"] == policy["policy_name"]
                     return schema.model_validate({
                         "goal_id": goal_id,
                         "claims": [{
@@ -2238,7 +2266,10 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                 **state,
                 "verify_hypothesis": {
                     "requested_operation": "READ_DEVICE_CONFIG",
-                    "targets": [target, policy | {"prefix": PREFIX}],
+                    "targets": (
+                        [peer | {"stage": "bgp_import", "prefix": PREFIX}]
+                        if discover else [target, policy | {"prefix": PREFIX}]
+                    ),
                     "goal": {
                         "goal_id": "goal:p3-binding", "case_id": case_id,
                         "diagnosis_revision": revision,
@@ -2257,7 +2288,6 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p3-binding",
         question=f"Destination {PREFIX} is unreachable from CE.",
-        requested_read_devices={"CE"}, protocol_domains=frozenset({"bgp"}),
     ))
     assert result.status is CaseStatus.ABSTAINED
     reports = [
@@ -2265,6 +2295,15 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
         for event in result.diagnosis_trace if event["kind"] == "verification_report"
     ]
     (report,) = reports
+    assert result.context_pack is not None
+    assert set(result.context_pack.task_constraints.readable_devices) == {
+        node.upper() for node in NODES
+    }
+    if discover and not binding:
+        assert report.stop_reason == "PLANNER_STOP_SUGGESTED"
+        assert len(report.observation_refs) == 1
+        assert not report.finding_refs and not report.obligations
+        return
     recovered = recover_diagnosis_trace(SQLiteDomainStore(tmp_path / "p3-binding.sqlite"), case_id)
     obligation_rows = recovered["verification_obligations"]
     assert isinstance(obligation_rows, list)
@@ -2317,6 +2356,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
         assert first.status is second.status is ObligationStatus.DISCHARGED
         action = stored[second.finding_ref or ""]
         assert action.assertion_truth is TruthValue.TRUE
+        assert action.evaluation.semantics_profile_digest
         assert all(
             evidence[ref].observation_id == obs.observation_id for ref in action.evidence_refs
         )
@@ -2414,3 +2454,301 @@ async def test_p3_compare_observed_vrrp_priority_through_case_application(
         }
         (obs,) = tx.observations(result.case_id)
         assert obs.operation == "READ_VRRP_STATUS"
+
+
+@pytest.mark.parametrize("restrict", [False, True])
+async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
+    tmp_path, fake_docker, monkeypatch, restrict,
+) -> None:
+    data = scenario(present=True)
+    fake_docker.configure(data)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "pivot.sqlite")
+    case_id = "case:scope-pivot"
+    selectors = {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
+    calls = []
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            calls.append(role)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                identity = payload["exact_targets"][0]
+                return schema.model_validate({
+                    "goal_id": payload["goal"].goal_id,
+                    "claims": [{
+                        "role": "DECISIVE", "relevance": "Check the selected route.",
+                        "claim": {
+                            "predicate": "EXISTS",
+                            "subject": {"object_type": "BGP_ROUTE", "identity": identity},
+                            "scope": {"device": identity["device"]},
+                        },
+                    }],
+                })
+
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            scope = context.investigation_scope
+            assert not scope.protocol_domains
+            state = {
+                "hypotheses": [{
+                    "ref": "H1", "mechanism": "The selected route depends on its next hop.",
+                    "rationale": "Compare routes across the upstream dependency.",
+                }],
+                "critical_unknowns": [{
+                    "ref": "U1", "question": "Is a selected route present at this hop?",
+                    "hypothesis_refs": ["H1"], "observation_operation": "READ_BGP_ROUTE",
+                }],
+            }
+            if revision in {1, 3}:
+                evidence_refs = [
+                    ref for summary in context.finding_summary
+                    for ref in summary.finding.evidence_refs
+                ]
+                assert evidence_refs
+                return schema.model_validate({**state, "revise_scope": {
+                    "request_id": f"pivot:{revision}", "case_id": case_id, "goal_id": "H1",
+                    "current_scope_ref": scope.scope_id, "base_revision": scope.revision,
+                    "proposed_targets": [{"device": "ISP" if revision == 1 else "ORIGIN"}],
+                    "rationale": "Compare the selected route with the upstream hop.",
+                    "supporting_evidence_refs": evidence_refs,
+                }})
+            if revision == 2 and restrict:
+                assert "OUTSIDE_AUTHORIZED_SCOPE" in payload["feedback"]
+                return schema.model_validate({**state, "abstain": "Upstream access is restricted."})
+            if revision == 4:
+                assert "SCOPE_PIVOT" in payload["feedback"]
+                return schema.model_validate({**state, "abstain": "Pivot budget is exhausted."})
+            device = "CE" if revision == 0 else "ISP"
+            if device == "ISP":
+                assert set(scope.observation_targets) == {"CE", "ISP"}
+                data["inspect"] = {"stdout": inspect_row("isp")}
+                fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
+            else:
+                assert scope.observation_targets == ("CE",)
+            return schema.model_validate({**state, "verify_hypothesis": {
+                "requested_operation": "READ_BGP_ROUTE",
+                "targets": [{"device": device, **selectors}],
+                "goal": {
+                    "goal_id": f"route:{device}", "case_id": case_id,
+                    "diagnosis_revision": revision, "question": "Is the selected route present?",
+                    "purpose": "RESOLVE_CAUSAL_LINK", "requested_scope_ref": scope.scope_id,
+                    "evaluation_context_ref": f"eval:{case_id}",
+                    "expected_decision_impact": "Compare adjacent hops.",
+                    "critical_unknown_refs": ["U1"],
+                },
+            }})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="scope-pivot",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+        requested_read_devices={"CE"} if restrict else set(),
+    ))
+    trace = recover_diagnosis_trace(store, case_id)
+    assert result.status is CaseStatus.ABSTAINED
+    assert calls.count("diagnosis.scoping") == 1
+    observed = {item["device"] for item in trace["observations"]}
+    assert observed == ({"CE"} if restrict else {"CE", "ISP"})
+    assert trace["budgets"]["VERIFICATION"]["used"].get("SCOPE_PIVOT", 0) == int(not restrict)
+
+
+async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
+    tmp_path, fake_docker, monkeypatch,
+) -> None:
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    case_id = "case:prefix-repair"
+    verifier_prefixes = []
+    hypotheses = [{
+        "ref": "H1", "mechanism": "CE may lack the selected route.",
+        "rationale": "First verify the affected routing entry.",
+    }]
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({})
+            if role == "diagnosis.verifier":
+                (target,) = payload["exact_targets"]
+                verifier_prefixes.append(target["prefix"])
+                return schema.model_validate({
+                    "goal_id": payload["goal"].goal_id, "claims": [{
+                        "role": "DECISIVE", "relevance": "Check the selected route.",
+                        "claim": {
+                            "predicate": "EXISTS",
+                            "subject": {"object_type": "BGP_ROUTE", "identity": target},
+                            "scope": {"device": "CE"},
+                        },
+                    }],
+                })
+            revision = payload["diagnosis_revision"]
+            if revision == 2:
+                assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
+                return schema.model_validate({
+                    "hypotheses": hypotheses, "critical_unknowns": [], "abstain": "Cause unknown.",
+                })
+            if revision == 1:
+                report = payload["feedback"]
+                assert report.stop_reason == "ASSIGNMENT_REJECTED"
+                assert "INVALID_VERIFICATION_TARGET" in report.unresolved_conditions[0]
+                assert "10.10.10.10/24" in report.unresolved_conditions[0]
+            return schema.model_validate({
+                "hypotheses": hypotheses,
+                "critical_unknowns": [{
+                    "ref": "U1", "question": "Is the route selected?",
+                    "hypothesis_refs": ["H1"], "observation_operation": "READ_BGP_ROUTE",
+                }],
+                "verify_hypothesis": {
+                    "goal": {
+                        "goal_id": f"route:{revision}", "case_id": case_id,
+                        "diagnosis_revision": revision, "question": "Is the route selected?",
+                        "purpose": "DISCOVER_DEPENDENCY",
+                        "requested_scope_ref": f"scope:{case_id}:0",
+                        "evaluation_context_ref": f"eval:{case_id}",
+                        "expected_decision_impact": "Test the route on CE.",
+                        "critical_unknown_refs": ["U1"],
+                    },
+                    "requested_operation": "READ_BGP_ROUTE",
+                    "targets": [{
+                        "device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                        "table": "loc_rib", "prefix": "10.10.10.10/24" if revision == 0 else PREFIX,
+                    }],
+                },
+            })
+
+    outcome = await VerificationCaseApplication(
+        environment=environment, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="prefix-repair",
+        question="Destination 10.10.10.10 is unreachable from CE.",
+    ))
+
+    assert verifier_prefixes == [PREFIX]
+    assert sum(event["kind"] == "verification_assignment" for event in outcome.diagnosis_trace) == 1
+    assert sum(args[2] == "exec" for args in fake_docker.calls()) == 1
+
+
+@pytest.mark.parametrize("mode", ["repeated", "distinct", "repaired", "budget"])
+async def test_diagnosis_correction_is_bounded_and_recovered(
+    tmp_path, fake_docker, monkeypatch, mode,
+) -> None:
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "correction.sqlite")
+    case_id = "case:correction"
+    attempts = []
+
+    class Model:
+        def remaining_calls(self):
+            return 0 if mode == "budget" and attempts else 14 - len(attempts)
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({})
+            assert role == "diagnosis.general"
+            attempt = len(attempts)
+            attempts.append(attempt)
+            if attempt == 0 and mode in {"distinct", "repaired"}:
+                raise ModelCallFailed("INVALID_MODEL_OUTPUT: action:diagnosis_exactly_one_action",
+                                      detail=({"stage": "MODEL_SCHEMA_VALIDATION",
+                                               "error_type": "diagnosis_exactly_one_action",
+                                               "field_path": "action"},))
+            if attempt:
+                assert payload["admission_correction"]["consecutive_rejections"] == attempt
+                assert payload["committed_hypothesis_refs"] == []
+            ref = f"new-{attempt}" if mode == "distinct" else "new"
+            return schema.model_validate({
+                "hypotheses": [{
+                    "ref": ref, "mechanism": "Possible path failure.",
+                    "assessment": "PROPOSED" if mode == "repaired" else "WEAKENED",
+                    "rationale": f"Attempt {attempt}",
+                }],
+                "critical_unknowns": [],
+                "abstain": "Insufficient proof.",
+            })
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="correction",
+        requested_read_devices={"CE"},
+        question="Destination 10.10.10.10 is unreachable from CE.",
+    ))
+    trace = recover_diagnosis_trace(store, case_id)
+    stopped = result.diagnosis_trace[-1]["payload"]
+    expected = {"repeated": 2, "distinct": 3, "repaired": 2, "budget": 1}[mode]
+    assert len(attempts) == expected
+    assert stopped["consecutive_no_progress"] == 0
+    assert stopped["consecutive_rejections"] == (0 if mode == "repaired" else expected)
+    assert trace["diagnosis_admission"]["consecutive_rejections"] == stopped[
+        "consecutive_rejections"
+    ]
+    assert stopped["stop_code"] == {
+        "repaired": "ABSTAIN", "budget": "LLM_CALL_BUDGET_EXHAUSTED",
+    }.get(mode, "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED")
+    assert (trace["hypothesis_state"] is not None) == (mode == "repaired")
+    assert not trace["observations"] and not trace["findings"]
+    assert not any(event["kind"] == "verification_assignment" for event in trace["events"])
+
+
+def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
+    from pydantic import ValidationError
+
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+    from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
+
+    proposal = {
+        "hypotheses": [{
+            "ref": "H1", "mechanism": "Test mechanism", "rationale": "Sensitive payload",
+        }],
+        "critical_unknowns": [],
+    }
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    (detail,) = _validation_detail(exc.value)
+    assert detail["field_path"] == "action"
+    assert detail["constraint"] == "diagnosis_exactly_one_action"
+    assert "exactly one" in detail["message"]
+    assert "Sensitive payload" not in str(detail)
+
+    proposal["hypotheses"][0]["assessment"] = "SENSITIVE_INVALID_VALUE"
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    detail = next(
+        issue for issue in _validation_detail(exc.value)
+        if issue["field_path"] == "hypotheses[0].assessment"
+    )
+    assert detail["error_type"] == "literal_error"
+    assert "SENSITIVE_INVALID_VALUE" not in str(detail)
+
+
+    proposal["hypotheses"][0].update(assessment="PROPOSED", rationale="secret" * 150)
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    detail = next(
+        issue for issue in _validation_detail(exc.value)
+        if issue["field_path"] == "hypotheses[0].rationale"
+    )
+    assert detail["constraint"] == "max_length=800"
+    assert detail["message"] == "Supply at most 800 characters."
+    assert "secret" not in str(detail)

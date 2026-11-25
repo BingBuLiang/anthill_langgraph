@@ -6,6 +6,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
+from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
@@ -100,6 +101,11 @@ class ModelVerificationPlanner:
             "progress": progress,
             "verification_capabilities": self._capabilities(),
         }
+        discovery = policy_binding_discovery(self._assignment)
+        if discovery:
+            payload["binding_discovery"] = {
+                token: option.claim_target for token, option in discovery.items()
+            }
         # 结构化输出的**有界纠正重试**：默认“首次尝试 + 1 次纠正”（`structured_retries=1`）。
         # 只在可纠正的失败（输出没通过 Schema 校验型号、不完整响应、瞬时模型调用失败）
         # 上重试，且每次都把前一次失败信息追加进指令，让模型真正修理而不是空转。
@@ -136,6 +142,16 @@ class ModelVerificationPlanner:
                 "reports evidence and semantics currently established for each obligation. "
                 "For policy, an unconfirmed profile may become known through a permitted "
                 "configuration read. Unsupported scopes and semantics must stop that branch. "
+                "If a peer's policy name is unknown, copy the corresponding binding_discovery "
+                "token verbatim into discovery_intent with no claims. Use the observed "
+                "peer_policy_binding in the next plan. Use bgp_import or bgp_export for stage. "
+                "RELATION_EXISTS identifies the binding without a prefix. POLICY_EVALUATES_TO "
+                "identifies the observed policy and uses only the delegated input prefix. "
+                "For a goal with route_input_evidence_ref, use the bound NLRI verbatim. "
+                "A policy goal without that ref is a what-if. Implicit DENY has no "
+                "matched sequence. "
+                "When the goal asks for both binding and modeled action, propose both as DECISIVE. "
+                "A modeled action alone does not show that a route reached the policy. "
                 "Do not invent a discovery permission. Copy addresses_refs only from "
                 "allowed_addresses_refs. Repair structured reference issues before retrying. "
                 "Consult obligations, remaining budget and requirement gaps to choose work. "
