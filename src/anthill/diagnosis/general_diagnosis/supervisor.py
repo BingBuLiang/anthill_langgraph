@@ -58,6 +58,10 @@ class HypothesisAdmissionIssue(StrictModel):
     - `DENIED_OPERATION`：命中 `denied_operations`（$O_{\mathrm{deny}}$）。
       被拒绝的能力不会进入模型可见的 `verification_operations`；任何绕过尝试在
       `authorize` 处以 `UNSUPPORTED` 拒绝。
+    - `NON_INDEPENDENT_SOURCE`：Phase 2 假设级谱系闸门。引用 >=2 条 Finding 的假设
+      把这些 Finding 依托的证据全部回溯到**同一次物理采样**（经 `source_observation_ids`
+      反同源），把同源派生证据误当多次独立交叉印证（INV-10 过度加权）。**不要求补采**：
+      修复方式是改述为只明确引用那一条源（单一充分源即可维持该假设）。
 
     Attributes:
         code: 命中的约束类别。
@@ -68,7 +72,12 @@ class HypothesisAdmissionIssue(StrictModel):
         retryable: 是否允许模型修订后重提；本闸门恒为 `True`（单次拒绝不终止诊断）。
     """
 
-    code: Literal["EXCLUDED_FAULT_TARGET", "DENIED_READ_TARGET", "DENIED_OPERATION"]
+    code: Literal[
+        "EXCLUDED_FAULT_TARGET",
+        "DENIED_READ_TARGET",
+        "DENIED_OPERATION",
+        "NON_INDEPENDENT_SOURCE",
+    ]
     rejected_hypothesis_refs: tuple[str, ...] = ()
     rejected_fault_targets: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()

@@ -172,6 +172,33 @@ class FindingSummary(StrictModel):
     unavailable_evidence_refs: tuple[str, ...] = ()
 
 
+class HypothesisLineage(StrictModel):
+    r"""面向 L4 的**单条假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
+
+    与 `ContextPack.evidence_lineage`（全 Case 级）不同，这里只统计**被该假设
+    引用**的 Findings（`Hypothesis.finding_refs`）所依托的证据来源：
+
+    \[
+    H \xrightarrow{\texttt{finding\_refs}} F
+    \xrightarrow{\texttt{evidence\_refs}} E
+    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
+    \]
+
+    - 经 `ledger.source_observation_ids()` 反同源聚合（INV-10），只描述“多次
+      独立物理采样”的**上界**：同源派生多条证据不得重复计权；
+    - **不删除同源语义不同的事实**：`lineage` 只做计数，不改变任一
+      `EvidenceRecord`（Phase 2 不变式 2）；
+    - **缓存重放不新增物理采集**：同一缓存观测重放复用同一 `observation_id`，
+      `source_observation_count` 不会因重放增长（Phase 2 不变式 3）；
+    - **单一充分源不强制再采集**：`lineage` 本身不产生任何读取计划，消费方
+      （L4 准入）据此判断“是否把共享来源误当独立交叉印证”，而不是据此要求
+      补采（Phase 2 不变式 4）。
+    """
+
+    hypothesis_ref: str
+    lineage: EvidenceLineage = EvidenceLineage()
+
+
 class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
@@ -300,6 +327,14 @@ class ContextPack(StrictModel):
     由 `ledger.source_observation_ids()` 反同源；它只描述“独立物理采样的数量”，
     不断言跨源独立，也不删除任何语义不同的事实。归入 `evidence_summary` 一起
     交给 L4，使“多次独立交叉验证”的表述落到真实采样次数。
+    """
+    hypothesis_lineage: tuple[HypothesisLineage, ...] = ()
+    r"""**假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
+
+    L4 提出 Hypothesis 后，按 `finding_refs → findings → evidence_refs →
+    observation_id` 聚合每一条假设所依托的源观测；只描述“该假设的支撑来自
+    多少次独立物理采样”，不删除同源语义不同的事实，不因重放新增物理采集，
+    也不据此强制再采集。默认空元组（尚未提出假设或未投影）。
     """
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]

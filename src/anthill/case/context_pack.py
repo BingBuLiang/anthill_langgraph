@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -33,6 +33,7 @@ from anthill.contracts.context_pack import (
     EvidenceSourceGroup,
     EvidenceSummary,
     FindingSummary,
+    HypothesisLineage,
     PackCapabilityTransparency,
     PackContextNeeds,
     PackForensicLead,
@@ -93,6 +94,7 @@ def build_context_pack(
     focus: ContextPackFocus | None = None,
     discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None = None,
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
+    hypotheses: Mapping[str, Sequence[str]] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -262,6 +264,14 @@ def build_context_pack(
             visible_evidence,
         )
     )
+    # Phase 2 假设级谱系：把「假设 → Finding（E-C-H 中的 C-H 桥）→ 支撑证据 →
+    # 源观测」按 `source_observation_ids` 反同源聚合成每一条假设的谱系去重投影，
+    # 并随整包交给 L4。没有给出假设时不产出任何条目（默认空元组）。
+    hypothesis_lineage = (
+        aggregate_hypothesis_lineage(hypotheses, finding_summaries, tuple(active.values()))
+        if hypotheses
+        else ()
+    )
     pack = ContextPack(
         case_id=case.case_id,
         diagnosis_goal=task.goal,
@@ -296,6 +306,7 @@ def build_context_pack(
         network_intents=derive_network_intents(task),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
+        hypothesis_lineage=hypothesis_lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
         finding_summary=tuple(visible_findings),
         omitted_findings=len(finding_summaries) - len(visible_findings),
@@ -555,6 +566,61 @@ def _shared_source_counts(records: Sequence[EvidenceRecord]) -> dict[str, int]:
     for record in records:
         counts[record.observation_id] = counts.get(record.observation_id, 0) + 1
     return counts
+
+
+def aggregate_hypothesis_lineage(
+    hypothesis_refs: Mapping[str, Sequence[str]],
+    finding_summary: Sequence[FindingSummary],
+    active_records: Sequence[EvidenceRecord],
+) -> tuple[HypothesisLineage, ...]:
+    r"""按 **E-C-H 引用**聚合每条假设的谱系去重投影（Phase 2）。
+
+    \[
+    H \xrightarrow{\texttt{finding\_refs}} F
+    \xrightarrow{\texttt{evidence\_refs}} E
+    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
+    \]
+
+    「反同源聚合」复用 `ledger.source_observation_ids()`：只把同一条源观测
+    派生出的多条证据按一次物理采样计权（INV-10），**不删除同源语义不同的
+    事实**、**不因缓存重放增计物理采集**、**不据此生成任何读取计划**。
+
+    Args:
+        hypothesis_refs: `假设 ref -> 它引用的 Finding id 集合`。
+        finding_summary: 当前已提交 Findings 的摘要（E-C 中的 C-H 桥）。
+        active_records: 当前 Case 活跃 `EvidenceRecord` 全集；按
+            `evidence_id` 解析 `finding.evidence_refs`。
+
+    Returns:
+        与 `hypothesis_refs` 键序一致（`mapping` 迭代序）的假设级谱系投影。
+        未匹配任何证据的假设仍返回一条 `HypothesisLineage`（空 `EvidenceLineage`），
+        表示“该假设无可用支撑来源”，不静默丢弃。
+    """
+    evidence_by_id = {record.evidence_id: record for record in active_records}
+    finding_by_id = {item.finding.finding_id: item for item in finding_summary}
+
+    projections: list[HypothesisLineage] = []
+    for hypothesis_ref, finding_refs in hypothesis_refs.items():
+        records: list[EvidenceRecord] = []
+        for finding_ref in finding_refs or ():
+            item = finding_by_id.get(finding_ref)
+            if item is None:
+                continue
+            for evidence_ref in (
+                *item.finding.evidence_refs,
+                *item.finding.positive_evidence_refs,
+                *item.finding.negative_evidence_refs,
+            ):
+                record = evidence_by_id.get(evidence_ref)
+                if record is not None and record not in records:
+                    records.append(record)
+        projections.append(
+            HypothesisLineage(
+                hypothesis_ref=hypothesis_ref,
+                lineage=_evidence_lineage(records),
+            )
+        )
+    return tuple(projections)
 
 
 def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:

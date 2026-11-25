@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.context_pack import build_context_pack
+from anthill.case.context_pack import aggregate_hypothesis_lineage, build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.orchestration.verification_admission import stable_claim_id
@@ -23,7 +23,13 @@ from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
-from anthill.contracts.context_pack import ContextEpochs, ContextPack, EpochMatch
+from anthill.contracts.context_pack import (
+    ContextEpochs,
+    ContextPack,
+    EpochMatch,
+    FindingSummary,
+    HypothesisLineage,
+)
 from anthill.contracts.enums import AssertionPolarity, BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import (
     BudgetExceeded,
@@ -98,6 +104,7 @@ def _review_turn(
     known_hypotheses: set[str],
     revision: int,
     required_stop: str | None,
+    hypothesis_lineage: tuple[HypothesisLineage, ...] = (),
 ) -> _AdmissionVerdict | None:
     if turn.verify_hypothesis and turn.verify_hypothesis.goal.diagnosis_revision != revision:
         return _AdmissionVerdict(
@@ -170,6 +177,46 @@ def _review_turn(
         if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
             reason = "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
             return _AdmissionVerdict(reason=reason, feedback=reason)
+
+    # Phase 2 假设级谱系闸门（确定性消费 `hypothesis_lineage`）：
+    # 同一底层物理采样派生出的多条证据被当作“多次独立交叉印证”，正是 INV-10 要防的
+    # 过度加权。当一条假设引用 >=2 条 Finding、且这些 Finding 依托的证据全部回溯到
+    # **同一次物理采样**（`source_observation_count == 1` 且存在 >=2 条证据）时，
+    # 拒绝该“独立性表述”。这里**绝不要求补采**（单一充分源即可维持该假设——
+    # Phase 2 不变式 4）：修复方式是改述（只明确引用那一条源、或去掉“独立印证”的
+    # 措辞），而不是加大读取。未提供谱系投影时闸门静默放行（缺省默认空元组）。
+    lineage_by_ref = {item.hypothesis_ref: item.lineage for item in hypothesis_lineage}
+    for hypothesis in turn.hypotheses:
+        refs = set(hypothesis.finding_refs)
+        if len(refs) < 2:
+            continue
+        lineage = lineage_by_ref.get(hypothesis.ref)
+        if lineage is None or lineage.evidence_count < 2 or lineage.source_observation_count != 1:
+            continue
+        shared = lineage.known_shared_sources
+        shared_evidence_ids = sorted(
+            evidence_id for group in shared for evidence_id in group.evidence_ids
+        )
+        shared_note = (
+            ", ".join(shared_evidence_ids) if shared_evidence_ids else "one observation"
+        )
+        issue = HypothesisAdmissionIssue(
+            code="NON_INDEPENDENT_SOURCE",
+            rejected_hypothesis_refs=(hypothesis.ref,),
+            constraints=(hypothesis.ref,),
+            reason=(
+                "NON_INDEPENDENT_SOURCE: the findings cited together all derive from a "
+                "single physical observation; treating them as independent corroboration "
+                "would double-count one sampling (INV-10). No re-acquisition is required: "
+                "re-propose this hypothesis citing only the single underlying source "
+                f"explicitly. Shared source evidence: {shared_note}."
+            ),
+        )
+        return _AdmissionVerdict(
+            reason="NON_INDEPENDENT_SOURCE",
+            feedback=issue.model_dump(mode="json"),
+            rejected_hypothesis_refs=(hypothesis.ref,),
+        )
     return None
 
 
@@ -335,6 +382,14 @@ async def run_diagnosis(
             epochs=epochs,
             findings=tuple(current.values()),
             discovery=discovery if discovery is None or discovery.scope == scope else None,
+            # Phase 2：把当前已受理假设的 E-C-H 引用交给打包器，投影出**假设级**
+            # 谱系去重视图（仅描述支撑来源的物理采样次数，不删除同源事实、不生成
+            # 读取计划）。只有存在已受理假设时才投影，否则为空元组。
+            hypotheses=(
+                {hypothesis.ref: hypothesis.finding_refs for hypothesis in approved_turn.hypotheses}
+                if approved_turn is not None
+                else None
+            ),
         )
         return result.model_copy(
             update={
@@ -351,6 +406,24 @@ async def run_diagnosis(
     ) -> JsonValue | None:
         nonlocal approved_turn
         context = pack()
+        # Phase 2：把**当前轮**假设的 E-C-H 引用在带完整 Ledger 的准入侧聚合，
+        # 供 `_review_turn` 做确定性消费（非独立性校验）。这与打包器对
+        # `approved_turn` 的投影互补：打包器投影的是上一轮已受理假设，这里
+        # 消费的是正在被审查的这一轮。
+        current_lineage: tuple[HypothesisLineage, ...] = ()
+        if any(hypothesis.finding_refs for hypothesis in turn.hypotheses):
+            current_lineage = aggregate_hypothesis_lineage(
+                {hypothesis.ref: hypothesis.finding_refs for hypothesis in turn.hypotheses},
+                tuple(
+                    FindingSummary(
+                        claim=claim,
+                        finding=finding,
+                        epoch_match=EpochMatch.MATCH,
+                    )
+                    for claim, finding in current.values()
+                ),
+                tuple(ledger.active_for_case(case.case_id)),
+            )
         verdict = _review_turn(
             turn,
             context=context,
@@ -358,6 +431,7 @@ async def run_diagnosis(
             known_hypotheses=known_hypotheses,
             revision=revision,
             required_stop=required_stop,
+            hypothesis_lineage=current_lineage,
         )
         payload = turn.model_dump(mode="json")
         payload.update(
