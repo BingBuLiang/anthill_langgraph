@@ -80,6 +80,15 @@ class ContainerlabReadGateway:
         self.transport = transport
         self.snapshot = snapshot
 
+    @property
+    def identity(self) -> str:
+        r"""适配器身份字符串（P2-2 谱系的 `executor` 归属）。
+
+        由可信网关读取并写入每次观测的 `executor` 字段；它只说明“这次回显由哪个
+        适配器实际执行”，不携带任何凭据。
+        """
+        return f"containerlab:{self.topology.lab_name}"
+
     async def read(self, request: ReadRequest) -> ObservationRecord:
         r"""执行一次只读查询并返回观测记录。
 

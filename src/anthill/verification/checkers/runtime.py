@@ -64,6 +64,8 @@ type Checker = Callable[
 class FindingStore(Protocol):
     def put_if_absent(self, finding: VerificationFinding) -> VerificationFinding: ...
 
+    def replace(self, finding: VerificationFinding) -> VerificationFinding: ...
+
 
 class MemoryFindingStore:
     def __init__(self) -> None:
@@ -76,6 +78,23 @@ class MemoryFindingStore:
             if saved != finding:
                 raise ContractViolation(f"finding ID collision: {finding.finding_id}")
             return saved.model_copy(deep=True)
+
+    def replace(self, finding: VerificationFinding) -> VerificationFinding:
+        r"""就地替换一条**已提交存在**的 Finding（P2-3 取证失败注解）。
+
+        与 `put_if_absent` 不同，本方法是**更新**语义：仅用于把一条已入库的 UNKNOWN
+        Finding 换成同一 `finding_id`、追加了 `unresolved_reason` 注解的副本。
+        要求记录必须已存在（找不到就报契约错误，绝不静默新建），且 `finding_id`
+        严格保持不变——注解不改变这条 Finding 的身份与真值，只补一句“为什么没拿到
+        证据”的原因。
+        """
+        with self._lock:
+            if finding.finding_id not in self._findings:
+                raise ContractViolation(
+                    f"cannot replace missing finding: {finding.finding_id}"
+                )
+            self._findings[finding.finding_id] = finding.model_copy(deep=True)
+            return finding.model_copy(deep=True)
 
     def get(self, finding_id: str) -> VerificationFinding | None:
         with self._lock:
@@ -281,3 +300,13 @@ class VerificationRuntime:
         return self._store.put_if_absent(
             finding.model_copy(update={"finding_id": "vf-" + sha256(payload.encode()).hexdigest()})
         )
+
+    def annotate_finding(self, finding: VerificationFinding) -> VerificationFinding:
+        r"""就地更新一条已提交的 Finding（P2-3 取证失败原因注解）。
+
+        「无证据 ≠ 命题为假」：这条 Finding 仍是 `UNKNOWN`，只是把来源观测的
+        执行失败原因（``ACQUISITION_FAILED[<status>]: <error_code>``）追加进
+        `unresolved_reason`，让下游（ContextPack / L4）看得到“为什么没拿到证据”。
+        身份（`finding_id`、断言真值、证据引用）严格不变，只增补原因文本。
+        """
+        return self._store.replace(finding)

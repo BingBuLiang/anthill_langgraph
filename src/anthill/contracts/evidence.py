@@ -747,6 +747,19 @@ class EvidenceRecord(StrictModel):
     - 没有指纹时，消费方**不得猜字段**，只能退化为“类型 + 主体 + 来源 + 引用”
       这类不依赖协议的安全摘要，并显式记下未展示的条目数。
 
+    **谱系与执行归属（P2-2）**
+
+    `initiator` 与 `executor` 是 Provenance 四要素里发起者/操作者的显式字段
+    （设计 3.3 节）。两者**不由证据解释器发明**：解释器只是从来源观测
+    （`ObservationRecord`）原样搬入。它们的可信值由可信网关在一次观测的构造点
+    绑定（`initiator` = Host/Runtime 身份，`executor` = 适配器身份），因此本字段：
+    不能回答“这个证词是谁写的”（那是文本作者，不是观测执行者），
+    只能回答“这条事实背后的原始观测是谁发起、谁执行的”。
+
+    - `None` 表示未知（字段引入前的历史记录或未绑定路径），显式标记而不是猜测；
+    - `initiator` 不是凭据，不参与权限判定；
+    - 同一条观测派生的多条证据共享相同的 `initiator` / `executor`。
+
     **当前实现边界**
 
     本模型负责结构化证据的 Schema 定义与字段有效性校验。以下逻辑由证据运行时保证：
@@ -771,6 +784,10 @@ class EvidenceRecord(StrictModel):
         source_span: 配置来源片段定位 $\ell$；非配置证据与历史记录为 `None`。
         source_config_digest: 配置内容摘要 $\delta$，格式固定为
             `sha256:<64hex>`（规范化配置正文）；`None` 表示未声明，不是通配。
+        initiator: 发起这条来源观测的受信任身份（由可信网关绑定）；
+            `None` 表示未知。
+        executor: 实际执行这条来源观测的适配器身份（由可信网关绑定）；
+            `None` 表示未知。
     """
 
     evidence_id: str = Field(min_length=1)
@@ -788,3 +805,5 @@ class EvidenceRecord(StrictModel):
     source_config_digest: str | None = Field(
         default=None, pattern=r"^sha256:[0-9a-f]{64}$"
     )
+    initiator: str | None = Field(default=None, min_length=1)
+    executor: str | None = Field(default=None, min_length=1)

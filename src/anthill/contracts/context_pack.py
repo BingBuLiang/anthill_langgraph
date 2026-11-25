@@ -95,6 +95,74 @@ class EvidenceSummary(StrictModel):
     semantic_model_version: str | None
     fact: dict[str, JsonValue]
     omitted_fact_items: int = 0
+    shared_source_evidence_count: int = 1
+    r"""本次 Case 里与该证据共享同一源观测（`observation_id`）的证据条数，$\ge 1$。
+
+    等于 1 表示该源观测只派生出这一条可见证据；大于 1 表示这条事实与其它
+    派生记录**共享同一物理采样**（INV-10 谱系去重），不能被当作多次独立的
+    交叉验证计权。
+    """
+
+
+class EvidenceSourceGroup(StrictModel):
+    r"""证据 Lineage 里一个“多证据共享同一源观测”的分组（INV-10 谱系去重）。
+
+    只对派生了**至少两条证据**的源观测建立分组；单证据独享源观测不进入本组。
+    分组只说明“这些 `evidence_id` 来自同一次物理采样”，不下任何真值结论，
+    也不断言这些派生证据语义相同——不能因为共享来源就删除语义不同的事实。
+
+    Attributes:
+        observation_id: 共享的源观测标识 $\mathrm{oid}$。
+        evidence_count: 该源观测派生的证据条数（$\ge 2$）。
+        evidence_ids: 该源观测派生的证据标识（有序展示，不保证全集）。
+    """
+
+    observation_id: str
+    evidence_count: int = Field(ge=2)
+    evidence_ids: tuple[str, ...] = ()
+
+
+class EvidenceLineage(StrictModel):
+    r"""面向 L4 的谱系去重视图：有多少条证据、来自多少次独立物理采样。
+
+    **为什么不能只看 `evidence_count`**：同一次观测（一次物理回显）可以派生出
+    多条 `EvidenceRecord`（§3.5）。在“多个独立证据交叉验证”的评估里，它们来自
+    同一个 Source Observation，必须**按源去重**计权，否则会把同一次采样重复计数。
+    本结构用 `ledger.source_observation_ids()` 反同源（INV-10）。
+
+    **“不同源观测 ≠ 统计独立”**：本结构**不**断言不同 `observation_id` 之间
+    互相独立。跨观测的独立性受同一设备/同一实验重复采集、版本相关性等因素影响，
+    从 Lineage 本身无法确认；因此只要存在多于一个源观测，`independence_unknown`
+    就是 `True`（保守标记）。Lineage 只能**确定性地指出同一源（已知非独立）**，
+    不能把“来源不同”读成“足以独立交叉印证”。
+
+    **不能因此删除事实**：一份证据记录一旦被观察到就不可删除；共享来源只影响
+    “独立计权”，不影响“这条事实是否已观察”。本结构不改变任一 `EvidenceRecord`。
+
+    Attributes:
+        evidence_count: 参与统计的证据条数（当前 Case 的活跃证据）。
+        source_observation_count: 去重后的源观测数（`source_observation_ids`）。
+        shared_source_evidence_count: 归属多证据共享源观测的证据条数
+            （**已知非独立**，重复计权前必须先去除）。
+        unique_source_evidence_count: 独享源观测的证据条数（每条各对应一次
+            物理采样，可作独立正向前提；不同源之间仍不自动视为统计独立）。
+        known_shared_sources: 多证据共享源观测的分组明细（`evidence_count >= 2`）；
+            单证据独享源观测不出现在这里。
+        independence_unknown: 跨源观测的独立性是否无法确认的**保守标记**；
+            当存在多于一个源观测时恒为 `True`（不同 `observation_id` 不等于
+            统计独立）。`False` 仅当全部证据来自**同一个**源观测（此时没有
+            需要评估“跨源独立性”的对子）。
+        deduplication_note: 面向消费方的一句话提醒语义，例如提示
+            “跨源观测独立性未知，勿把来源不同当作互相印证”。
+    """
+
+    evidence_count: int = 0
+    source_observation_count: int = 0
+    shared_source_evidence_count: int = 0
+    unique_source_evidence_count: int = 0
+    known_shared_sources: tuple[EvidenceSourceGroup, ...] = ()
+    independence_unknown: bool = True
+    deduplication_note: str = ""
 
 
 class FindingSummary(StrictModel):
@@ -226,6 +294,13 @@ class ContextPack(StrictModel):
     `EXPLICIT` 仅来自可信来源；用户报告与 Agent 推断恒为 `INFERRED` / `UNKNOWN`。
     """
     evidence_summary: tuple[EvidenceSummary, ...]
+    evidence_lineage: EvidenceLineage = EvidenceLineage()
+    r"""谱系去重视图：同源观测派生多条证据不重复计权（INV-10 / §5.5）。
+
+    由 `ledger.source_observation_ids()` 反同源；它只描述“独立物理采样的数量”，
+    不断言跨源独立，也不删除任何语义不同的事实。归入 `evidence_summary` 一起
+    交给 L4，使“多次独立交叉验证”的表述落到真实采样次数。
+    """
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()

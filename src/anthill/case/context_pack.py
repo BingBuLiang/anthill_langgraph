@@ -29,6 +29,8 @@ from anthill.contracts.context_pack import (
     ContextPackFocus,
     DiscoveryFeedback,
     EpochMatch,
+    EvidenceLineage,
+    EvidenceSourceGroup,
     EvidenceSummary,
     FindingSummary,
     PackCapabilityTransparency,
@@ -47,6 +49,7 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
+from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge import knowledge_for_domains
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.context import NetworkContextView
@@ -205,6 +208,11 @@ def build_context_pack(
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
         )
     )
+    # P2-1 谱系去重：对**当前 Case 的全部活跃证据**（而非被 limit 裁切的可见子集）
+    # 计算 Lineage。同源派生多条证据必须按源去重计权（INV-10），但不得因此删除
+    # 任何语义不同的事实；不同源观测也不等于统计独立（见 `EvidenceLineage`）。
+    lineage = _evidence_lineage(tuple(active.values()))
+    shared_source_counts = _shared_source_counts(tuple(active.values()))
     visible_evidence = tuple(
         _summarize_evidence(
             record,
@@ -213,6 +221,7 @@ def build_context_pack(
             target=target,
             hints=hints,
             limit=limit,
+            shared_source_count=shared_source_counts.get(record.observation_id, 1),
         )
         for record in evidence[:limit]
     )
@@ -286,6 +295,7 @@ def build_context_pack(
         context_needs=context_needs,
         network_intents=derive_network_intents(task),
         evidence_summary=visible_evidence,
+        evidence_lineage=lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
         finding_summary=tuple(visible_findings),
         omitted_findings=len(finding_summaries) - len(visible_findings),
@@ -498,6 +508,7 @@ def _summarize_evidence(
     target: ContextEpochs,
     hints: set[str],
     limit: int,
+    shared_source_count: int = 1,
 ) -> EvidenceSummary:
     """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
 
@@ -505,6 +516,10 @@ def _summarize_evidence(
     保留类型、主体、来源、覆盖、版本与引用，不展示任何 `fact` 字段，
     但把未展示的条目数如实记进 `omitted_fact_items`。
     绝不把原始回显整块塞进 Pack。
+
+    `shared_source_count` 是 P2-1 谱系去重视图：本 Case 里与该证据共享同一
+    源观测的证据条数（`>=1`），由 `_shared_source_counts` 在全量活跃证据上算好
+    传入，不随可见子集的裁剪变化。
     """
     capability = _capability_for(record, capabilities)
     fact: dict[str, JsonValue] = {}
@@ -526,6 +541,71 @@ def _summarize_evidence(
         semantic_model_version=record.semantic_model_version,
         fact=fact,
         omitted_fact_items=omitted,
+        shared_source_evidence_count=max(1, shared_source_count),
+    )
+
+
+def _shared_source_counts(records: Sequence[EvidenceRecord]) -> dict[str, int]:
+    """统计每个源观测在给定证据集内派生了几条证据（P2-1 谱系）。
+
+    返回 `observation_id -> 证据条数`；只表达“共享次数”，不改变任何记录。
+    消费方据此把同一源派生的多条证据按源去重计权（INV-10）。
+    """
+    counts: dict[str, int] = {}
+    for record in records:
+        counts[record.observation_id] = counts.get(record.observation_id, 0) + 1
+    return counts
+
+
+def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
+    r"""从证据记录集合构造谱系去重视图（P2-1，消费 `source_observation_ids`）。
+
+    - 只把派生 >=2 条证据的源观测记为 `known_shared_sources`（已知非独立）；
+    - 独享源观测的证据是“一次物理采样对应一条事实”的正向前提；
+    - 只要存在多于一个源观测，`independence_unknown=True`：不同 `observation_id`
+      不等于统计独立（同设备重复采集、版本相关性等因素无法从 Lineage 确认）。
+    """
+    counts = _shared_source_counts(records)
+    source_count = len(source_observation_ids(records))
+    shared = {
+        observation_id: [
+            record.evidence_id
+            for record in records
+            if record.observation_id == observation_id
+        ]
+        for observation_id, count in counts.items()
+        if count >= 2
+    }
+    groups = tuple(
+        EvidenceSourceGroup(
+            observation_id=observation_id,
+            evidence_count=len(ids),
+            evidence_ids=tuple(sorted(ids)),
+        )
+        for observation_id, ids in sorted(shared.items())
+    )
+    shared_evidence = sum(count for count in counts.values() if count >= 2)
+    unique_evidence = sum(1 for count in counts.values() if count == 1)
+    if shared_evidence:
+        note = (
+            f"shared sources: {shared_evidence} evidence derive from "
+            f"{len(shared)} observations; deduplicate by source before independent "
+            f"weighting; different observation IDs do not imply statistical independence."
+        )
+    else:
+        note = (
+            "no known shared-source evidence; each evidence maps to a distinct "
+            "observation, yet different observation IDs still do not imply statistical "
+            "independence."
+        )
+    return EvidenceLineage(
+        evidence_count=len(records),
+        source_observation_count=source_count,
+        shared_source_evidence_count=shared_evidence,
+        unique_source_evidence_count=unique_evidence,
+        known_shared_sources=groups,
+        independence_unknown=source_count > 1,
+        deduplication_note=note,
     )
 
 

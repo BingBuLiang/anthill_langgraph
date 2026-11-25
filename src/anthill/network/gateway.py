@@ -102,12 +102,21 @@ class GatekeepingReadGateway:
        适配器返回的数据必须与原始请求在 `request_id`、`case_id`、`device`、`operation`
        上严格匹配（`record.matches_request(request) == True`），防止适配器返回错位的观测数据。
 
+    5. **谱系归属由可信网关绑定（P2-2）**：
+        观测的 `initiator`（发起者）与 `executor`（操作者）**不是来自 Agent 自述**，
+        而是由网关在其构造点绑定：`initiator` 取构造参数（Host/Runtime 身份），
+        `executor` 取实际执行采集的适配器身份。网关在归档前**覆盖**请求或适配器
+        携带的任何同名值，因此 Agent 无法伪造“是谁发起的读”。`initiator` 不是
+        凭据，不参与权限判定；`None` 表示未知，显式标记。
+
     Attributes:
         _adapter: 底层具体网络查询适配器实现。
         _case: 当前绑定的 Case 记录深拷贝。
         _capabilities: 系统已注册的只读能力注册表。
         _observations: 关联的全局观测记录存储库。
         _permissions: 只读权限与设备访问策略检查器。
+        _initiator: 受信任的发起者身份（Host/Runtime 绑定）；`None` 表示未知。
+        _executor: 实际执行采集的适配器身份（构造时从适配器解析）。
     """
 
     def __init__(
@@ -118,12 +127,18 @@ class GatekeepingReadGateway:
         capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore,
         permissions: ReadPermissionPolicy | None = None,
+        initiator: str | None = None,
     ) -> None:
         self._adapter = adapter
         self._case = case.model_copy(deep=True)
         self._capabilities = capabilities
         self._observations = observations
         self._permissions = permissions or ReadPermissionPolicy(set(capabilities.operations))
+        # 谱系归属（P2-2）：initiator 是可信 Host 在装配点固定下来的；executor 是
+        # 实际执行回显的适配器身份。若适配器没有声明 `identity`，退化为类名——
+        # 仍是适配器身份的诚实表示，不是 Agent 提供的字符串。
+        self._initiator = initiator
+        self._executor = getattr(self._adapter, "identity", None) or type(self._adapter).__name__
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
         r"""对请求进行门禁拦截、Schema 校验后异步执行网络只读查询。
@@ -165,6 +180,16 @@ class GatekeepingReadGateway:
                 },
             )
 
+        # 谱系归属（P2-2）：可信网关在归档前覆盖请求/适配器携带的任何同名值，
+        # 把 `initiator` 固定为构造点绑定（Host/Runtime）身份、`executor` 固定为
+        # 实际执行采集的适配器身份。走两个分支（成功/失败）的观测都会被统一盖上。
+        record = record.model_copy(
+            deep=True,
+            update={
+                "initiator": self._initiator,
+                "executor": self._executor,
+            },
+        )
         self._observations.append_once(record)
         return record
 

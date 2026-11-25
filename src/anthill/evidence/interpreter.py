@@ -57,16 +57,22 @@ class InterpretationResult(StrictModel):
 
     当一次观测由于缺少闭域保证（例如部分覆盖下未观察到路由）而无法形成确定性证据时，
     本对象依然能暴露其取证状态（如 `INCOMPLETE`）与 `Coverage` 上下文供上层调度决策。
+    当一次观测本身执行失败（超时、被拒、不支持）时，本对象通过 `error_code`
+    保留**原始工具错误码**（P2-3），不让诊断侧丢失“为什么没拿到证据”的物理原因；
+    它说明“这次取证未获得预期结果”，**绝不**被解释成“路由不存在/对象缺失”。
 
     Attributes:
         status: 取证语义状态（`ACQUIRED`、`INCOMPLETE`、`BLOCKED`、`UNSUPPORTED`、`ERROR`）。
         coverage: 本次观测所具备的覆盖元数据声明（若解析成功）。
         records: 本次观测提炼出的有效 `EvidenceRecord` 元组。
+        error_code: 来源观测的原始执行错误码（如 `TIMEOUT`、`PERMISSION_DENIED`、
+            `OUTPUT_TRUNCATED`）；`None` 表示没有工具错误，不等于“证据充分”。
     """
 
     status: EvidenceReadStatus
     coverage: Coverage | None = None
     records: tuple[EvidenceRecord, ...] = ()
+    error_code: str | None = None
 
 
 class ObservationInterpreter:
@@ -147,7 +153,13 @@ class ObservationInterpreter:
                 ObservationStatus.PERMISSION_DENIED: EvidenceReadStatus.BLOCKED,
                 ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
             }.get(observation.status, EvidenceReadStatus.ERROR)
-            return InterpretationResult(status=status)
+            # P2-3：不再把执行失败折叠成无细节的取证状态——原始工具错误码（超时/
+            # 权限拒绝/不支持/输出截断等）必须随 `InterpretationResult` 上浮，
+            # 让诊断侧能看到“为什么没拿到证据”，而不是当成“没有该对象”。
+            return InterpretationResult(
+                status=status,
+                error_code=observation.error_code,
+            )
         if observation.error_code is not None:
             raise ObservationProcessingError(observation.observation_id, "unexpected tool error")
 
@@ -220,6 +232,10 @@ class ObservationInterpreter:
             semantic_model_version=capability.semantic_model_version,
             source_span=draft.source_span,
             source_config_digest=draft.source_config_digest,
+            # 谱系归属（P2-2）：解释器不发明发起者/操作者，而是原样搬入来源观测里
+            # 已经由**可信网关**绑定好的值；同一条观测派生的多条证据共享这两个身份。
+            initiator=observation.initiator,
+            executor=observation.executor,
         )
 
 

@@ -361,6 +361,33 @@ class EvidenceOrigin(StrEnum):
         EXPLICIT_CONFIG: 来自设备或系统的显式配置（如 running-config 明文声明）。
         OBSERVED_STATE: 来自设备运行时动态观测到的状态（如 RIB/FIB 路由表、动态邻居状态）。
         DEFAULT_DERIVED: 基于协议规范或缺省规则推导的值（默认推导不能当成显式配置）。
+
+    **`DEFAULT_DERIVED` 的六条严格前置条件（P2-4）**
+
+    只有**同时**满足以下六条，才允许把“某个字段实际上等于缺省/推导值”签发为
+    `DEFAULT_DERIVED` 证据（参考设计 3.2 关口③ / L1-L5 “Effective State Normalization”）：
+
+    1. **设备版本已知且适用**：默认行为随软件版本变化，必须有可用的设备/平台
+       版本语义前提，才能谈“该版本的缺省行为”；
+    2. **配置模式/视图已知**：缺省值的应用位置依赖配置模式（bgpd 视图、
+       integrated-vtysh 视图、所属 section/VRF），模式未知则无默认可言；
+    3. **可信默认行为模型前提成立**：必须登记一个受信的“协议规范/厂商语义”推导
+       前提（如 `SemanticsProfile`），默认推导不能靠设想；
+    4. **有确定性推导规则**：默认值必须来自可复用的缺省规则（协议规范或厂商语义），
+       不能因为“没看到某行”就顺手编一个默认状态；
+    5. **负向前提已闭合**：`OPEN_WORLD` 的配置读取看到“没有某条语句”**不能**证明
+       该配置不存在，更不能据此触发默认推导；必须先有 `COMPLETE` + `CLOSED_WORLD`
+       才不会把“没看到”误读成“未配置”；
+    6. **显式标注来源**：产出时 `origin` 必须恒为 `DEFAULT_DERIVED`，消费方
+       （route-map/策略检查）不得把它当作 `EXPLICIT_CONFIG` 或运行态事实。
+
+    **当前实现边界（诚实推迟）**
+
+    截至本 P2，src 内**没有任何 `DEFAULT_DERIVED` 生产者**：`DeviceConfigCapability`
+    只在读到真实配置语句时签发 `EXPLICIT_CONFIG`，负向证明恒为 `OPEN_WORLD`
+    （无法证明缺失），且没有登记任何可信缺省行为模型。因此六条前置无法同时成立，
+    本层**主动不产出** `DEFAULT_DERIVED`，把缺省推导的文件化推迟到 2-c 配置语义
+    切片 + 可信默认模型装配之后，而不是用“缺失即默认”蒙混过去。
     """
 
     EXPLICIT_CONFIG = "EXPLICIT_CONFIG"
@@ -370,7 +397,7 @@ class EvidenceOrigin(StrEnum):
     """来自设备运行时动态观测到的状态（如 RIB/FIB 表项、动态会话）。"""
 
     DEFAULT_DERIVED = "DEFAULT_DERIVED"
-    """基于协议规范推导的默认值（默认推导绝不能当成显式配置）。"""
+    """基于协议规范推导的默认值（默认推导绝不能当成显式配置）"""
 
 
 class GoalStatus(StrEnum):

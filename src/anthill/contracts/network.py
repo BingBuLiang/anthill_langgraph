@@ -157,6 +157,15 @@ class ReadRequest(StrictModel):
     - 预算是否足够；
     - 查询执行状态、超时、权限错误与输出截断。
 
+    **谱系（P2-2）与 `initiator` 字段的职责边界**
+
+    `initiator` 只承载**请求者的自我声明**，**不是可信来源**：L4 智能体可以在请求里
+    填任意字符串，也可能完全不填。真正被归档进 `ObservationRecord` / `EvidenceRecord`
+    的、受信任的 `initiator` 由**可信网关在其构造点绑定**（`GatekeepingReadGateway` 的
+    构造参数，来源于 Host/Runtime，而非 Agent 自述）。网关在产生观测记录时会**覆盖**
+    请求里的任何 `initiator` 值，因而本字段不能用于审计或权限判定，只能作为“规划器
+    建议的身份提示”参与排查。
+
     Attributes:
         request_id: 请求身份 $\mathrm{rid}$，必须非空；用于幂等与审计。
         case_id: 所属 Case 身份 $\mathrm{cid}$，必须非空。
@@ -165,6 +174,8 @@ class ReadRequest(StrictModel):
         scope: 查询作用域 $\sigma$；未声明字段不是通配符。
         args: 操作参数 $a$（设计文档中的 `params`）；键和值域由 Capability
             Registry 的 Schema 决定。
+        initiator: 请求方自述的发起者身份提示；**不可信、可被网关覆盖**，
+            `None` 表示未声明（未知）。真正落档的 `initiator` 由可信网关绑定。
     """
 
     request_id: str = Field(min_length=1)
@@ -173,3 +184,4 @@ class ReadRequest(StrictModel):
     operation: str = Field(min_length=1)
     scope: ReadScope = Field(default_factory=ReadScope)
     args: dict[str, Any] = Field(default_factory=dict)
+    initiator: str | None = Field(default=None, min_length=1)

@@ -224,6 +224,7 @@ class ContainerlabSession:
         capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore,
         permissions: ReadPermissionPolicy | None = None,
+        initiator: str | None = "host",
     ) -> GatekeepingReadGateway:
         r"""把实验适配器装入现有门禁网关。
 
@@ -232,6 +233,10 @@ class ContainerlabSession:
             capabilities: 已注册只读能力，用于请求 Schema 预检。
             observations: 观测存储库，所有执行结果都会追加。
             permissions: 可选的设备/操作授权策略。
+            initiator: **受信任**的发起者身份（Provenance 四要素的发起者维度）。
+                这是 Host/Runtime 在装配点绑定下来的值，**不来自 Agent 自述**；
+                网关会用它覆盖请求里携带的任何同名值。``None`` 表示未知，
+                显式标记而不是猜测。缺省 ``"host"`` 表示由 Host 运行时发起。
 
         Returns:
             已接入真实实验的 `GatekeepingReadGateway`。
@@ -242,6 +247,7 @@ class ContainerlabSession:
             capabilities=capabilities,
             observations=observations,
             permissions=permissions,
+            initiator=initiator,
         )
 
 

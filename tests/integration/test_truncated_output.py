@@ -19,6 +19,7 @@ import pytest
 
 from anthill.contracts.enums import (
     CoverageCompleteness,
+    EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
@@ -28,10 +29,23 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
+from anthill.network.capabilities import (
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    BgpRouteCapability,
+    CapabilityRegistry,
+    ConfigSnapshotResponse,
+    DeviceConfigCapability,
+)
 from anthill.network.containerlab import DockerExecTransport
 from anthill.network.environment import LabEnvironment
-from anthill.network.frr import READ_BGP_PEER_STATUS, compile_read, salvage_truncated_read
+from anthill.network.frr import (
+    CONFIG_PARSER_VERSION,
+    CONFIG_SEMANTIC_MODEL_VERSION,
+    READ_BGP_PEER_STATUS,
+    compile_read,
+    salvage_truncated_read,
+)
 from anthill.verification.args import ExistsArgs
 from anthill.verification.checkers.core import EvidenceBundle, check_exists
 from anthill.verification.objects import BgpRouteIdentity
@@ -382,3 +396,106 @@ def test_only_complete_coverage_may_prove_absence(completeness) -> None:
     }
 
     assert capability.interpret_payload(route_request(), payload).evidence == ()
+
+
+# ---------------------------------------------------------------------------
+# 4. P2-5 端到端：打捞成功不是失败、打捞失败带着结构化原因、配置部分解析
+# ---------------------------------------------------------------------------
+
+
+async def test_truncated_salvage_success_is_not_an_acquisition_failure(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    """打捞成功：状态 SUCCEEDED、截断标记 True、error_code 为 None（P2-3 不误判失败）。"""
+    raw = document({PREFIX: [path()], **filler_prefixes(80)}).decode("utf-8")
+    gateway, _ = await truncated_gateway(tmp_path, fake_docker, monkeypatch, raw)
+
+    observation = await gateway.read(route_request())
+
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.truncated is True
+    result = ObservationInterpreter(capabilities()).interpret_result(
+        route_request(), observation
+    )
+    # SALVAGE 成功是“有界正向见证”，不是取证失败：无 error_code，有证据草稿。
+    assert result.error_code is None
+    assert result.records != ()
+
+
+async def test_truncated_read_failure_carries_output_truncated_error_code(
+    tmp_path, fake_docker, monkeypatch
+) -> None:
+    """打捞失败：状态 FAILED + OUTPUT_TRUNCATED，error_code 上浮到 InterpretationResult。"""
+    raw = document({**filler_prefixes(80), PREFIX: [path()]}).decode("utf-8")
+    gateway, _ = await truncated_gateway(tmp_path, fake_docker, monkeypatch, raw)
+
+    observation = await gateway.read(route_request())
+
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "OUTPUT_TRUNCATED"
+    result = ObservationInterpreter(capabilities()).interpret_result(
+        route_request(), observation
+    )
+    # 失败原因不丢、不折叠成“没有该对象”。
+    assert result.status is EvidenceReadStatus.ERROR
+    assert result.error_code == "OUTPUT_TRUNCATED"
+    assert result.records == ()
+
+
+def test_truncated_config_salvage_is_partial_explicit_config_not_default_derived() -> None:
+    """截断的配置回显经打捞后：PARTIAL + EXPLICIT_CONFIG，绝不混入 DEFAULT_DERIVED。"""
+    truncated_raw = b"""Building configuration...
+
+Current configuration:
+!
+hostname ce
+!
+router bgp 65010
+ bgp router-id 192.0.2.5
+ neighbor 192.0.2.6 remote-as 65020
+ !
+ address-family ipv4 unicast
+  neighbor 192.0.2.6 route-map FROM-ISP in
+ exit-address-family
+exit
+!
+ip prefix-list P seq 5 permit 10.10.10.0/24
+!
+route-map FROM-ISP deny 5
+ match ip address prefix-list P
+exit
+"""
+    request = ReadRequest(
+        request_id="cfg-truncated",
+        case_id="case-1",
+        device="CE",
+        operation=READ_DEVICE_CONFIG,
+        scope=ReadScope(),
+        args={"section": "bgp"},
+    )
+    command = compile_read(request)
+    salvaged = salvage_truncated_read(command, truncated_raw)
+    assert salvaged is not None
+
+    snapshot = ConfigSnapshotResponse.model_validate(salvaged)
+    assert snapshot.completeness == CoverageCompleteness.PARTIAL
+    assert "salvaged_from_truncated_output" in snapshot.diagnostics
+
+    capability = DeviceConfigCapability(
+        parser_version=CONFIG_PARSER_VERSION,
+        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+    )
+    result = capability.interpret_payload(request, salvaged)
+
+    # 打捞出的闭合块是真实配置片段：EXPLICIT_CONFIG，且 PARTIAL 无法证明缺失。
+    assert result.evidence
+    assert all(
+        draft.origin is EvidenceOrigin.EXPLICIT_CONFIG for draft in result.evidence
+    )
+    assert all(
+        draft.origin is not EvidenceOrigin.DEFAULT_DERIVED for draft in result.evidence
+    )
+    assert result.coverage is not None
+    assert result.coverage.completeness is CoverageCompleteness.PARTIAL
+    assert result.coverage.can_prove_absence(result.coverage.domain) is False
+

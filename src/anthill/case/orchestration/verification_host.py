@@ -257,6 +257,20 @@ class VerificationHost:
         claim = self._finding_claims.get(finding_id)
         return None if claim is None else claim.model_copy(deep=True)
 
+    def annotate_finding(self, finding: VerificationFinding) -> VerificationFinding:
+        r"""P2-3：把取证失败的结构化原因持久化进已提交的 UNKNOWN Finding。
+
+        `Finding` 一旦入库便是不可变、内容寻址的身份；本方法是对已验证真值结果的
+        一个**诊断注解**通道：保持 `finding_id` 不变、真值仍为 `UNKNOWN`，
+        只在 `unresolved_reason` 上追加 ``ACQUISITION_FAILED[<status>]: <error_code>``。
+        归口的动机是让下游（诊断上下文投影 → L4）通过 store 读取时也能看到
+        “为什么没拿到证据”，而不是把“无证据”误当成“命题为假”。
+
+        安全边界由调用方（验证智能体）保证：只对被准入 Claim 的 UNKNOWN Finding
+        注解、每条 Claim 只注解一次；本方法自身不新建、不删除任何 Finding。
+        """
+        return self.runtime.annotate_finding(finding)
+
     def _target_allowed(
         self, assignment: VerificationAssignment, target: InvestigationTarget | None
     ) -> bool:

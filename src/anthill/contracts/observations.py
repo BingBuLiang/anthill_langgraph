@@ -115,6 +115,17 @@ class ObservationRecord(StrictModel):
     整体 JSON 被截断到无法安全解析时，`status` 仍应是失败，
     不能拿半截数据猜状态。
 
+    **谱系与执行归属（P2-2）**
+
+    - `initiator`（发起者）与 `executor`（操作者）是 Provenance 四要素里
+      发起者/操作者两个维度的显式字段（设计 3.3 节）。两者都**由可信网关在
+      构造点绑定**：`initiator` 取自网关构造参数（Host/Runtime 身份），
+      `executor` 取自实际执行回显的适配器身份；网关返回前会覆盖请求/适配器
+      携带的任何值。`None` 表示未知，显式标记而不是猜测。
+    - `initiator` 不是凭据：它只说明“谁（哪个运行时组件）让这次只读被执行”，
+      不携带登录信息，也不参与任何权限判定（权限由网关策略在绑定前完成）。
+    - 历史记录（字段引入前落库）反序列化后为 `None`，不重算、不重解释。
+
     Attributes:
         observation_id: 观测记录全局唯一标识 $\mathrm{oid}$，必须非空。
         request_id: 发起查询的请求标识 $\mathrm{rid}$，必须非空。
@@ -132,6 +143,8 @@ class ObservationRecord(StrictModel):
         request: 触发本次观测的原始只读请求快照 $q$。
         truncated: 本次回显是否在传输层被截断（保留 `OUTPUT_TRUNCATED` 诊断信息）；
             与 `status`、`payload` 的 `completeness` 分别独立。
+        initiator: 受信任的发起者身份（由可信网关绑定）；`None` 表示未知。
+        executor: 实际执行采集的适配器身份（由可信网关绑定）；`None` 表示未知。
     """
 
     observation_id: str = Field(min_length=1)
@@ -147,6 +160,8 @@ class ObservationRecord(StrictModel):
     error_code: str | None = None
     request: ReadRequest | None = None
     truncated: bool = False
+    initiator: str | None = Field(default=None, min_length=1)
+    executor: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _collection_window_is_ordered(self) -> "ObservationRecord":

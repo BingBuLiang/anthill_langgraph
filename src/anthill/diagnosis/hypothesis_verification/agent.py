@@ -5,8 +5,13 @@ from asyncio import timeout
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import TruthValue
-from anthill.contracts.errors import BudgetExceeded, ObservationProcessingError, PermissionDenied
+from anthill.contracts.enums import ObservationStatus, TruthValue
+from anthill.contracts.errors import (
+    BudgetExceeded,
+    ContractViolation,
+    ObservationProcessingError,
+    PermissionDenied,
+)
 from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -69,6 +74,7 @@ class HypothesisVerificationAgent:
         gaps: set[str] = set()
         admission_codes: set[str] = set()
         acquisition_gaps: set[str] = set()
+        annotated_claims: set[str] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
         rounds = 0
@@ -98,6 +104,57 @@ class HypothesisVerificationAgent:
                     evaluations[key] = finding
                 findings[finding.finding_id] = finding
                 latest[finding.claim_id] = (item.proposal.claim, finding)
+
+        def annotate_acquisition_failure(status: ObservationStatus | None, error_code: str) -> None:
+            r"""P2-3：把取证失败的结构化原因追加进未决 Finding 的 `unresolved_reason`。
+
+            当一条被准入的只读查询**没有拿到证据**（超时、被拒、解析失败等），
+            相关 Claim 的 Finding 仍会以 `UNKNOWN` 出现，但其 `unresolved_reason`
+            只来自需求层（“缺乏覆盖该命题的证据”），诊断侧看不到**为什么**没拿到。
+            这里把来源观测的 `error_code` 与执行状态追加进去，格式为
+            ``ACQUISITION_FAILED[<status>]: <error_code>``。
+
+            安全边界：
+
+            - 只接受**被准入**的 Claim，且只在 `UNKNOWN` Finding 上追加，
+              **绝不把 UNKNOWN 改写成 FALSE**（无证据 ≠ 命题为假）；
+            - 只追加原因文本，不伪造任何负向证据、不碰 `evidence_refs`；
+            - 每个 Claim 只注释一次，避免连续失败轮次产生重复文本。
+            """
+            tag = status.value if status is not None else "ERROR"
+            reason = f"ACQUISITION_FAILED[{tag}]: {error_code}"
+            for claim_id, (claim, finding) in tuple(latest.items()):
+                if claim_id not in {
+                    item.claim_id for item in admission.accepted
+                }:
+                    continue
+                if finding.assertion_truth is not TruthValue.UNKNOWN:
+                    continue
+                if claim_id in annotated_claims:
+                    continue
+                base = finding.unresolved_reason
+                updated = finding.model_copy(
+                    update={
+                        "unresolved_reason": f"{base}; {reason}" if base else reason
+                    }
+                )
+                # 同步三处，保证注解在报告、缓存与持久化三个消费面都可被看到：
+                # 1. `latest` —— current_findings()/report 的对象级 Finding；
+                # 2. `findings` —— 去重表；
+                # 3. `evaluations` —— 后续同 Claim 复用缓存时不会退回未注解版本；
+                # 4. store —— 下游 ContextPack/L4 从 store 读取时也能看到原因。
+                latest[claim_id] = (claim, updated)
+                findings[updated.finding_id] = updated
+                annotated_claims.add(claim_id)
+                for key, cached in tuple(evaluations.items()):
+                    if cached.claim_id == claim_id and cached.finding_id == updated.finding_id:
+                        evaluations[key] = updated
+                try:
+                    self._host.annotate_finding(updated)
+                except ContractViolation:
+                    # 注解归口只允许更新已提交的 Finding；若被并发/重试移除（不应发生），
+                    # 保持内存态一致即可，不让取证原因注解放大为一次失败。
+                    pass
 
         def current_findings() -> tuple[VerificationFinding, ...]:
             return self._host.current_findings(assignment, tuple(latest.values()))
@@ -175,12 +232,14 @@ class HypothesisVerificationAgent:
                     interpreted = self._interpreter.interpret_result(request, observation)
                 except ObservationProcessingError as exc:
                     acquisition_gaps.add(str(exc))
+                    annotate_acquisition_failure(None, f"INTERPRETATION_ERROR: {exc}")
                     statuses.append("ERROR")
                     coverages.append(None)
                     new_evidence = False
                     continue
                 if observation.error_code is not None:
                     acquisition_gaps.add(f"READ_FAILED: {observation.error_code}")
+                    annotate_acquisition_failure(observation.status, observation.error_code)
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
                 new_evidence = False
