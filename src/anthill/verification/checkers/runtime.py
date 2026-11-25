@@ -74,10 +74,13 @@ class MemoryFindingStore:
 
     def put_if_absent(self, finding: VerificationFinding) -> VerificationFinding:
         with self._lock:
-            saved = self._findings.setdefault(finding.finding_id, finding.model_copy(deep=True))
-            if saved != finding:
+            saved = self._findings.get(finding.finding_id)
+            if saved is not None and _decisive_content(saved) != _decisive_content(finding):
                 raise ContractViolation(f"finding ID collision: {finding.finding_id}")
-            return saved.model_copy(deep=True)
+            stored = self._findings.setdefault(
+                finding.finding_id, finding.model_copy(deep=True)
+            )
+            return stored.model_copy(deep=True)
 
     def replace(self, finding: VerificationFinding) -> VerificationFinding:
         r"""就地替换一条**已提交存在**的 Finding（P2-3 取证失败注解）。
@@ -87,11 +90,22 @@ class MemoryFindingStore:
         要求记录必须已存在（找不到就报契约错误，绝不静默新建），且 `finding_id`
         严格保持不变——注解不改变这条 Finding 的身份与真值，只补一句“为什么没拿到
         证据”的原因。
+
+        **决定性内容不可变（Phase 3 §6.6）**：`finding_id` 的取值由 `unresolved_reason`
+        之外的**决定性字段**内容寻址（见 `_decisive_content`），因此 `replace` 只允许
+        更新**非决定性**字段（当前即 `unresolved_reason`）。任何试图通过本归口修改
+        决定性的 claim/真值/证据引用/版本等内容的调用都会被拒绝——下层通用接口不能
+        被用来绕过注解语义改写已入库的判定。
         """
         with self._lock:
-            if finding.finding_id not in self._findings:
+            saved = self._findings.get(finding.finding_id)
+            if saved is None:
                 raise ContractViolation(
                     f"cannot replace missing finding: {finding.finding_id}"
+                )
+            if _decisive_content(saved) != _decisive_content(finding):
+                raise ContractViolation(
+                    f"replace must not alter decisive finding content: {finding.finding_id}"
                 )
             self._findings[finding.finding_id] = finding.model_copy(deep=True)
             return finding.model_copy(deep=True)
@@ -104,6 +118,21 @@ class MemoryFindingStore:
     def all(self) -> tuple[VerificationFinding, ...]:
         with self._lock:
             return tuple(finding.model_copy(deep=True) for finding in self._findings.values())
+
+
+def _decisive_content(finding: VerificationFinding) -> dict[str, object]:
+    r"""一条 Finding 的**决定性内容**（参与身份寻址，见运行时的身份哈希契约）。
+
+    `finding_id = "vf-" + sha256([case_id, decisive])`，且 `unresolved_reason`
+    不参与——它是人类可读的辅助原因，会被取证失败注解就地追加（P2-3/Phase 3）。
+    因此“身份相同”只代表决定性内容相同；`unresolved_reason` 可以不同（如注解前后），
+    不构成内容碰撞，也不得通过 `replace` 之外的路径修改（`replace` 也只允许改它）。
+
+    本函数返回**与身份哈希完全一致**的 JSON 载荷（去掉 `case_id`，因为它已被
+    编进 ID 自身），保证“ID 相同 ⇔ 决定性内容相同”这个契约在 store 比较路径上
+    与运行时哈希路径逐字对齐。
+    """
+    return finding.model_dump(mode="json", exclude={"finding_id", "unresolved_reason"})
 
 
 def _exists(
@@ -292,8 +321,18 @@ class VerificationRuntime:
             unresolved_reason=outcome.unresolved_reason,
             checker_version=spec.checker_id,
         )
+        # Finding 身份由**决定性内容**内容寻址：`unresolved_reason` 不在其中。
+        # 原因（Phase 3 §6.6）：`unresolved_reason` 会被 P2-3/Phase 3 的取证失败注解
+        # 就地追加（保持同一 finding_id），若让它参与哈希，注解后就出现“ID 不变但
+        # 内容哈希漂移”的自相矛盾。这里的决定性字段 = claim + 上下文 + 真值 +
+        # 正/负/排除证据引用 + 结构化缺口 + Checker 版本；人类可读的 `unresolved_reason`
+        # 只作辅助说明，不改变这条 Finding 的身份。
+        decisive = finding.model_dump(
+            mode="json",
+            exclude={"finding_id", "unresolved_reason"},
+        )
         payload = json.dumps(
-            [case_id, finding.model_dump(mode="json", exclude={"finding_id"})],
+            [case_id, decisive],
             sort_keys=True,
             separators=(",", ":"),
         )
