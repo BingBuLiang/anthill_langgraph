@@ -1,5 +1,7 @@
 """Errors raised while loading agent roles or building their backend."""
 
+from pydantic import JsonValue
+
 from anthill.contracts.errors import DomainError
 
 
@@ -13,3 +15,9 @@ class AgentBackendUnavailable(DomainError):
 
 class ModelCallFailed(DomainError, ValueError):
     """A bounded model request failed or produced an invalid proposal."""
+
+    def __init__(
+        self, message: str, *, detail: tuple[dict[str, JsonValue], ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.detail = detail

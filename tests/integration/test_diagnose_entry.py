@@ -2414,3 +2414,116 @@ async def test_p3_compare_observed_vrrp_priority_through_case_application(
         }
         (obs,) = tx.observations(result.case_id)
         assert obs.operation == "READ_VRRP_STATUS"
+
+
+@pytest.mark.parametrize("mode", ["repeated", "distinct", "repaired", "budget"])
+async def test_diagnosis_correction_is_bounded_and_recovered(
+    tmp_path, fake_docker, monkeypatch, mode,
+) -> None:
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "correction.sqlite")
+    case_id = "case:correction"
+    attempts = []
+
+    class Model:
+        def remaining_calls(self):
+            return 0 if mode == "budget" and attempts else 14 - len(attempts)
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({})
+            assert role == "diagnosis.general"
+            attempt = len(attempts)
+            attempts.append(attempt)
+            if attempt == 0 and mode in {"distinct", "repaired"}:
+                raise ModelCallFailed("INVALID_MODEL_OUTPUT: action:diagnosis_exactly_one_action",
+                                      detail=({"stage": "MODEL_SCHEMA_VALIDATION",
+                                               "error_type": "diagnosis_exactly_one_action",
+                                               "field_path": "action"},))
+            if attempt:
+                assert payload["admission_correction"]["consecutive_rejections"] == attempt
+                assert payload["committed_hypothesis_refs"] == []
+            ref = f"new-{attempt}" if mode == "distinct" else "new"
+            return schema.model_validate({
+                "hypotheses": [{
+                    "ref": ref, "mechanism": "Possible path failure.",
+                    "assessment": "PROPOSED" if mode == "repaired" else "WEAKENED",
+                    "rationale": f"Attempt {attempt}",
+                }],
+                "critical_unknowns": [],
+                "abstain": "Insufficient proof.",
+            })
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="correction",
+        requested_read_devices={"CE"},
+        question="Destination 10.10.10.10 is unreachable from CE.",
+    ))
+    trace = recover_diagnosis_trace(store, case_id)
+    stopped = result.diagnosis_trace[-1]["payload"]
+    expected = {"repeated": 2, "distinct": 3, "repaired": 2, "budget": 1}[mode]
+    assert len(attempts) == expected
+    assert stopped["consecutive_no_progress"] == 0
+    assert stopped["consecutive_rejections"] == (0 if mode == "repaired" else expected)
+    assert trace["diagnosis_admission"]["consecutive_rejections"] == stopped[
+        "consecutive_rejections"
+    ]
+    assert stopped["stop_code"] == {
+        "repaired": "ABSTAIN", "budget": "LLM_CALL_BUDGET_EXHAUSTED",
+    }.get(mode, "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED")
+    assert (trace["hypothesis_state"] is not None) == (mode == "repaired")
+    assert not trace["observations"] and not trace["findings"]
+    assert not any(event["kind"] == "verification_assignment" for event in trace["events"])
+
+
+def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
+    from pydantic import ValidationError
+
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+    from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
+
+    proposal = {
+        "hypotheses": [{
+            "ref": "H1", "mechanism": "Test mechanism", "rationale": "Sensitive payload",
+        }],
+        "critical_unknowns": [],
+    }
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    (detail,) = _validation_detail(exc.value)
+    assert detail["field_path"] == "action"
+    assert detail["constraint"] == "diagnosis_exactly_one_action"
+    assert "exactly one" in detail["message"]
+    assert "Sensitive payload" not in str(detail)
+
+    proposal["hypotheses"][0]["assessment"] = "SENSITIVE_INVALID_VALUE"
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    detail = next(
+        issue for issue in _validation_detail(exc.value)
+        if issue["field_path"] == "hypotheses[0].assessment"
+    )
+    assert detail["error_type"] == "literal_error"
+    assert "SENSITIVE_INVALID_VALUE" not in str(detail)
+
+
+    proposal["hypotheses"][0].update(assessment="PROPOSED", rationale="secret" * 150)
+    with pytest.raises(ValidationError) as exc:
+        DiagnosisTurn.model_validate(proposal)
+    detail = next(
+        issue for issue in _validation_detail(exc.value)
+        if issue["field_path"] == "hypotheses[0].rationale"
+    )
+    assert detail["constraint"] == "max_length=800"
+    assert detail["message"] == "Supply at most 800 characters."
+    assert "secret" not in str(detail)

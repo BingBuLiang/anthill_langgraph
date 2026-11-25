@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from ipaddress import ip_address
-from json import dumps
+from json import dumps, loads
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
@@ -31,7 +31,14 @@ from anthill.contracts.context_pack import (
     FindingSummary,
     HypothesisLineage,
 )
-from anthill.contracts.enums import AssertionPolarity, BudgetResource, CaseStatus, TruthValue
+from anthill.contracts.enums import (
+    AssertionPolarity,
+    BudgetResource,
+    CaseStatus,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    TruthValue,
+)
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
@@ -62,7 +69,11 @@ from anthill.diagnosis.hypothesis_verification.tool import (
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.capabilities import (
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    CapabilityRegistry,
+)
 from anthill.network.context import NetworkContextView, register_relations
 from anthill.verification.predicates import build_first_registry
 
@@ -80,6 +91,7 @@ CAPABILITY_GAP_CODES = frozenset(
         "CAPABILITY_UNAVAILABLE",
         "CHECKER_UNAVAILABLE",
         "REQUIREMENT_RULE_UNAVAILABLE",
+        "UNSUPPORTED_SEMANTICS",
     }
 )
 
@@ -169,7 +181,7 @@ def _review_turn(
         if item.epoch_match is EpochMatch.MATCH and not item.unavailable_evidence_refs
     }
     terminal = {ref for ref, truth in available.items() if truth in TERMINAL_TRUTHS}
-    for hypothesis in turn.hypotheses:
+    for index, hypothesis in enumerate(turn.hypotheses):
         refs = set(hypothesis.finding_refs)
         if not refs <= available.keys():
             reason = "INVALID_FINDING_REFS: use current Finding IDs from ContextPack"
@@ -178,7 +190,16 @@ def _review_turn(
             continue
         if hypothesis.ref not in known_hypotheses:
             reason = f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
-            return _AdmissionVerdict(reason=reason, feedback=reason)
+            return _AdmissionVerdict(reason=reason, feedback={
+                "code": "UNKNOWN_HYPOTHESIS_REF",
+                "field_path": f"hypotheses[{index}].assessment",
+                "constraint": "NEW_HYPOTHESIS_REQUIRES_PROPOSED",
+                "hypothesis_ref": hypothesis.ref,
+                "committed": False,
+                "value": hypothesis.assessment,
+                "allowed_assessments": ["PROPOSED"],
+                "reason": reason,
+            })
         if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
             reason = "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
             return _AdmissionVerdict(reason=reason, feedback=reason)
@@ -307,6 +328,72 @@ def _goal_reference_issue(
     return None
 
 
+def _route_input_issue(
+    call: VerificationCall,
+    case: CaseRecord,
+    scope: InvestigationScope,
+    ledger: InMemoryEvidenceLedger,
+    epochs: ContextEpochs,
+) -> VerificationReferenceIssue | None:
+    ref = call.goal.route_input_evidence_ref
+    if ref is None:
+        return None
+
+    def rejected(code: str, source: str) -> VerificationReferenceIssue:
+        return VerificationReferenceIssue(
+            field="goal.route_input_evidence_ref", code=code,
+            invalid_refs=(ref,), reference_source=source,
+        )
+
+    record = next((item for item in ledger.active_for_case(case.case_id)
+                   if item.evidence_id == ref), None)
+    if (
+        call.requested_operation != READ_DEVICE_CONFIG
+        or record is None or record.capability != READ_BGP_ROUTE
+        or record.origin is not EvidenceOrigin.OBSERVED_STATE
+        or record.coverage.completeness is not CoverageCompleteness.COMPLETE
+        or record.fact.get("present") is not True
+        or epochs.config_epoch is None or epochs.config_epoch != record.version.config_epoch
+        or epochs.state_epoch is None or epochs.state_epoch != record.version.state_epoch
+    ):
+        return rejected(
+            "ROUTE_INPUT_EVIDENCE_UNAVAILABLE",
+            "Use active same-epoch selected-route evidence with a complete observation.",
+        )
+
+    try:
+        domain = loads(record.coverage.domain)
+    except ValueError:
+        domain = None
+    if not (
+        isinstance(domain, list) and len(domain) == 7 and domain[0] == "BGP_ROUTE"
+        and all(isinstance(value, str) for value in domain)
+        and domain[4] == "loc_rib"
+        and domain[6] in {"exact_prefix", "covering_prefixes", "longest_prefix_match"}
+        and record.subject_key == record.coverage.domain
+        and case.task.can_read(domain[1]) and scope.observes(domain[1])
+    ):
+        return rejected("ROUTE_INPUT_SCOPE_MISMATCH", "Use an authorized Loc-RIB evidence scope.")
+    prefixes = record.fact.get("observed_prefixes")
+    if not isinstance(prefixes, list) or len(prefixes) != 1 or not isinstance(prefixes[0], str):
+        return rejected(
+            "ROUTE_INPUT_UNRESOLVED",
+            "Select evidence for one actual NLRI. If multiple routes cover the address, "
+            "observe the relevant route separately before evaluating its policy.",
+        )
+    targets = tuple(target for target in call.targets if target.prefix is not None)
+    if not targets or any(
+        (target.vrf, target.afi_safi, target.prefix) != (domain[2], domain[3], prefixes[0])
+        or target.stage not in {"bgp_import", "bgp_export"}
+        for target in targets
+    ):
+        return rejected(
+            "ROUTE_INPUT_TARGET_MISMATCH",
+            "Use the observed NLRI verbatim as the policy target prefix, in the same VRF and AFI.",
+        )
+    return None
+
+
 def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...]:
     goal = call.goal
     return (
@@ -315,6 +402,7 @@ def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...
         context.target_epochs.config_epoch,
         context.target_epochs.state_epoch,
         call.requested_operation,
+        goal.route_input_evidence_ref,
         tuple(
             sorted(dumps(target.model_dump(mode="json"), sort_keys=True) for target in call.targets)
         ),
@@ -656,6 +744,9 @@ async def run_diagnosis(
                 )
             if call.requested_operation not in verification_operations:
                 raise PermissionDenied(f"READ_NOT_AUTHORIZED: {call.requested_operation}")
+            route_issue = _route_input_issue(call, case, scope, ledger, epochs)
+            if route_issue is not None:
+                return blocked("INVALID_REFERENCE", route_issue.reference_source, route_issue)
             for target in call.targets:
                 if target.peer is not None:
                     try:
@@ -830,6 +921,12 @@ async def run_diagnosis(
             return "VERIFICATION_BUDGET_EXHAUSTED"
         return "NO_PROGRESS" if no_progress >= MAX_NO_PROGRESS else None
 
+    admission_state: dict[str, JsonValue] = {"consecutive_rejections": 0}
+
+    def record_correction(payload: dict[str, JsonValue]) -> None:
+        admission_state.update(payload)
+        trace.append("diagnosis_correction", payload)
+
     stop = await GeneralDiagnosisAgent(model).run(
         context_pack=pack,
         verify_hypothesis=VerifyHypothesisTool(authorize),
@@ -837,6 +934,8 @@ async def run_diagnosis(
         review_turn=review_turn,
         required_stop=required_stop,
         verification_operations=verification_operations,
+        committed_hypothesis_refs=lambda: sorted(known_hypotheses),
+        record_correction=record_correction,
     )
 
     def persist_stop(tx: DomainTransaction) -> None:
@@ -852,6 +951,7 @@ async def run_diagnosis(
             "reason": stop.reason,
             "stop_code": stop.code,
             "consecutive_no_progress": no_progress,
+            "consecutive_rejections": admission_state["consecutive_rejections"],
             "verification_budget_used": {key.value: value for key, value in budget.used.items()},
             "verification_budget_limits": {
                 key.value: value for key, value in budget.limits.items()

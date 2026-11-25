@@ -139,7 +139,10 @@ async def test_success_coverage_controls_absence(payload, negative_proof, expect
         assert result.status is (
             EvidenceReadStatus.ACQUIRED if expected is False else EvidenceReadStatus.INCOMPLETE
         )
-        assert record.fact == {"prefix": "192.0.2.0/24", "present": expected}
+        assert record.fact == {
+        "prefix": "192.0.2.0/24", "present": expected,
+        **({"observed_prefixes": ["192.0.2.0/24"]} if expected else {}),
+    }
 
 
 @pytest.mark.parametrize(

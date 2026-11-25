@@ -79,6 +79,7 @@ def setup(
     max_rounds=12,
     discovery=False,
     goal_id="goal",
+    retry_rejected_claims=False,
 ):
     case = CaseRecord(
         case_id="case",
@@ -184,6 +185,7 @@ def setup(
         gateway=gateway,
         interpreter=interpreter,
         max_rounds=max_rounds,
+        retry_rejected_claims=retry_rejected_claims,
     )
     return host, agent, adapter, store, interpreter, assignment, observations
 
@@ -671,3 +673,17 @@ async def test_physical_read_can_repeat_after_trusted_epoch_change() -> None:
     assert next_request.request_id != request.request_id
     assert next_request.args == request.args
     assert host.remaining_budget(assignment)["NETWORK_READ"] == 3
+
+
+async def test_identical_plan_with_no_executable_read_stops_with_open_obligation() -> None:
+    host, agent, adapter, _, _, assignment, _ = setup(
+        [proposal() for _ in range(10)], response=payload(complete=False),
+        retry_rejected_claims=True,
+    )
+    report = await host.delegate(assignment.assignment_ref, agent)
+
+    assert report.rounds == 3
+    assert len(adapter.calls) == 1
+    assert report.obligations
+    assert "Planner repeated a plan with no executable next read." in report.unresolved_conditions
+    assert report.stop_reason != "GOAL_ANSWERED"

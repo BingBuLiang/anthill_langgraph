@@ -449,3 +449,112 @@ async def test_e9_policy_actions_against_advertised_and_accepted_routes() -> Non
         assert model_decision(config, prefix).actual_action == (
             "PERMIT" if prefix in accepted else "DENY"
         )
+
+
+async def test_live_observed_route_prefix_reaches_policy_finding(tmp_path: Path) -> None:
+    """Drive a fresh Case against FRR, selecting the NLRI only from its route evidence."""
+    from anthill.case.application import VerificationCaseApplication
+    from anthill.case.diagnosis_trace import recover_diagnosis_trace
+    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.context_pack import ContextPack
+
+    case_id = "case:live-observed-policy-input"
+    store = SQLiteDomainStore(tmp_path / "observed-policy.sqlite")
+    selected = {}
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                return schema.model_validate({
+                    "scope_prior": {"observation_targets": ["CE", "ISP"]},
+                })
+            if role == "diagnosis.verifier":
+                (target,) = payload["exact_targets"]
+                goal = payload["goal"]
+                claim = (
+                    make_claim(target["prefix"]).model_dump(mode="json")
+                    if goal.route_input_evidence_ref else {
+                        "predicate": "EXISTS",
+                        "subject": {"object_type": "BGP_ROUTE", "identity": target},
+                        "scope": {"device": "ISP"},
+                    }
+                )
+                return schema.model_validate({
+                    "goal_id": goal.goal_id,
+                    "claims": [{
+                        "role": "DECISIVE", "relevance": "Resolve the delegated observation.",
+                        "claim": claim, "addresses_refs": goal.critical_unknown_refs,
+                    }],
+                })
+
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            hypotheses = [{
+                "ref": "H1", "mechanism": "A route may be filtered.",
+                "rationale": "Compare runtime state with modeled policy behavior.",
+            }]
+            if revision == 2:
+                assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
+                return schema.model_validate({
+                    "hypotheses": hypotheses, "critical_unknowns": [],
+                    "abstain": "The observed route was evaluated. Live arrival remains unknown.",
+                })
+            target = {"device": "ISP", "vrf": "default", "afi_safi": "ipv4"}
+            operation = "READ_BGP_ROUTE"
+            chosen_ref = None
+            if revision == 0:
+                target.update(table="loc_rib", prefix="10.10.10.10/32")
+            else:
+                (route,) = [
+                    item for item in context.evidence_summary if item.fact.get("observed_prefixes")
+                ]
+                (prefix,) = route.fact["observed_prefixes"]
+                selected.update(prefix=prefix, ref=route.evidence_id)
+                operation = READ_DEVICE_CONFIG
+                chosen_ref = route.evidence_id
+                target.update(
+                    device="CE", stage="bgp_import", prefix=prefix, policy_name="FROM-ISP",
+                )
+            return schema.model_validate({
+                "hypotheses": hypotheses,
+                "critical_unknowns": [{
+                    "ref": "U1", "question": "Check the route observation or policy behavior.",
+                    "hypothesis_refs": ["H1"], "observation_operation": operation,
+                }],
+                "verify_hypothesis": {
+                    "requested_operation": operation, "targets": [target],
+                    "goal": {
+                        "goal_id": f"observed-route:{revision}", "case_id": case_id,
+                        "diagnosis_revision": revision,
+                        "question": "Check the delegated observable.",
+                        "purpose": "DISCOVER_DEPENDENCY",
+                        "requested_scope_ref": context.investigation_scope.scope_id,
+                        "evaluation_context_ref": f"eval:{case_id}",
+                        "critical_unknown_refs": ["U1"],
+                        "expected_decision_impact": "Compare evidence across the relevant segment.",
+                        "route_input_evidence_ref": chosen_ref,
+                    },
+                },
+            })
+
+    await VerificationCaseApplication(
+        environment=LabEnvironment.from_env(), domain_store=store, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="observed-policy-input",
+        question="Destination 10.10.10.10 is unreachable from CE.",
+        requested_read_devices={"CE", "ISP"},
+    ))
+    trace = recover_diagnosis_trace(store, case_id)
+    assert selected["prefix"] == "10.10.10.0/24"
+    (policy,) = [item for item in trace["findings"] if item["policy_sequence"] is not None]
+    assert policy["policy_action"] == "DENY"
+    assert policy["policy_sequence"] == 5
+    assert policy["evaluation"]["semantics_profile_digest"] == PROFILE.digest
+    (assignment,) = [
+        event["payload"] for event in trace["events"]
+        if event["kind"] == "verification_assignment"
+        and event["payload"]["goal"]["route_input_evidence_ref"]
+    ]
+    assert assignment["goal"]["route_input_evidence_ref"] == selected["ref"]
+    assert trace["case"]["status"] == "ABSTAINED"

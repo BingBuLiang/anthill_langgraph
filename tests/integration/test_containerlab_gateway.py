@@ -243,7 +243,9 @@ async def test_route_read_reaches_existing_evidence_pipeline(
         ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24", "exact_prefix"],
         separators=(",", ":"),
     )
-    assert result.records[0].fact == {"prefix": "10.10.10.0/24", "present": True}
+    assert result.records[0].fact == {
+        "prefix": "10.10.10.0/24", "present": True, "observed_prefixes": ["10.10.10.0/24"],
+    }
     # 接入快照标签必须进入证据版本锚点，否则 L2 适用性检查会判为“版本未知”。
     assert session.snapshot is not None
     assert result.records[0].version.config_epoch == session.snapshot.config_epoch

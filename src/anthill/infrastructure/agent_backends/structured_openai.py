@@ -1,12 +1,13 @@
 """One bounded JSON-mode Chat Completions request per model proposal."""
 
 import json
+import re
 from asyncio import timeout
 from hashlib import sha256
 from time import monotonic
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
@@ -33,6 +34,51 @@ def _compact_schema(value: object) -> object:
     return value
 
 
+def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]:
+    details: list[dict[str, JsonValue]] = []
+    for issue in exc.errors(include_input=False, include_url=False)[:8]:
+        error_type = issue["type"]
+        context = issue.get("ctx") or {}
+        loc = issue["loc"][:-1] if error_type == "extra_forbidden" else issue["loc"]
+        path = ""
+        for item in loc:
+            if isinstance(item, int):
+                path += f"[{item}]"
+            else:
+                name = item if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,48}", item) else "<field>"
+                path = f"{path}.{name}" if path else name
+        if error_type.startswith("diagnosis_") and "field" in context:
+            field = context["field"]
+            path = f"{path}.{field}" if path else field
+        if error_type == "extra_forbidden":
+            path = f"{path}.<extra>" if path else "<extra>"
+        message = {
+            "missing": "Supply this required field.",
+            "literal_error": "Use an allowed value from the output schema.",
+            "value_error": "This object violates a validation constraint in the output schema.",
+        }.get(error_type, "Use the type and constraints declared in the output schema.")
+        constraint = error_type
+        if error_type.startswith("diagnosis_"):
+            message = issue["msg"]  # Static templates from the diagnosis contracts.
+        elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:
+            upper = error_type.endswith("_long")
+            bound = "max_length" if upper else "min_length"
+            if isinstance(limit := context.get(bound), int):
+                unit = "characters" if error_type.startswith("string_") else "items"
+                direction = "at most" if upper else "at least"
+                constraint = f"{bound}={limit}"
+                message = f"Supply {direction} {limit} {unit}."
+        details.append({
+            "stage": "MODEL_SCHEMA_VALIDATION",
+            "error_type": error_type,
+            "field_path": path[:160] or "$",
+            "constraint": constraint,
+            "message": message[:240],
+            "retryable": True,
+        })
+    return tuple(details)
+
+
 class OpenAIStructuredModel:
     def __init__(
         self,
@@ -49,6 +95,9 @@ class OpenAIStructuredModel:
         self._roles = AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: MAX_CALLS})
         self._deadline = monotonic() + MAX_CASE_SECONDS
+
+    def remaining_calls(self) -> int:
+        return self.budget.available(BudgetResource.LLM_CALL)
 
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
@@ -85,6 +134,7 @@ class OpenAIStructuredModel:
             },
         )
         self.budget.commit(key, quota)
+        validation_detail: tuple[dict[str, JsonValue], ...] = ()
         outcome = "INTERRUPTED"
         request_id = None
         response_id = None
@@ -125,12 +175,12 @@ class OpenAIStructuredModel:
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:
+            validation_detail = _validation_detail(exc)
             errors = ", ".join(
-                f"{'.'.join(map(str, item['loc']))}:{item['type']}"
-                for item in exc.errors(include_input=False, include_url=False)[:8]
+                f"{item['field_path']}:{item['error_type']}" for item in validation_detail
             )
             outcome = f"INVALID_MODEL_OUTPUT: {errors}"
-            raise ModelCallFailed(outcome) from exc
+            raise ModelCallFailed(outcome, detail=validation_detail) from exc
         except (APIError, TimeoutError, ModelCallFailed) as exc:
             outcome = str(exc) if isinstance(exc, ModelCallFailed) else type(exc).__name__
             raise ModelCallFailed(outcome) from exc
@@ -145,6 +195,7 @@ class OpenAIStructuredModel:
                     "finish_reason": finish_reason,
                     "usage": usage,
                     "elapsed_seconds": round(monotonic() - started, 3),
-                    "remaining_calls": self.budget.available(BudgetResource.LLM_CALL),
+                    "remaining_calls": self.remaining_calls(),
+                    **({"detail": list(validation_detail)} if validation_detail else {}),
                 },
             )
