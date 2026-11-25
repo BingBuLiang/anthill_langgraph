@@ -120,7 +120,7 @@ class LabEnvironment:
     lab_name: str
     docker_endpoint: str
     engine_id: str | None = None
-    timeout: float = 10.0
+    timeout: float = 20.0
     docker_cli: str | None = None
 
     @classmethod

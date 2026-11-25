@@ -57,7 +57,6 @@ def build_application(
         plans=plans,
         quotas=DEFAULT_QUOTAS,
         model_factory=model_factory if live_agents else None,
-        max_rounds=10,
         scoping_agent=scoping_agent,
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
     )

@@ -154,7 +154,7 @@ class DiagnosisStop:
     reason: str
 
 
-MAX_CONSECUTIVE_REJECTIONS = 3
+MAX_CONSECUTIVE_REJECTIONS = 6
 
 
 class GeneralDiagnosisAgent:

@@ -755,7 +755,7 @@ def test_open_need_triggers_one_authorized_discovery_read(
     pack = result["context_pack"]
     feedback = pack["discovery_feedback"]
     assert pack["budget_stage"] == "DISCOVERY"
-    assert pack["remaining_budget"] == {"NETWORK_READ": 0}
+    assert pack["remaining_budget"] == {"NETWORK_READ": 1}
     assert pack["investigation_scope"]["revision"] == 0
     assert pack["network_context"]["revision"] == 1
     (summary,) = pack["network_context"]["relevant_relations"]
@@ -1264,7 +1264,7 @@ def test_discovery_recovers_after_sigkill(
         assert len(tx.observations(case_id)) == int(status == "COMMITTED")
     rebuilt = state["context_pack"]
     assert rebuilt["investigation_scope"]["revision"] == 0
-    assert rebuilt["remaining_budget"] == {"NETWORK_READ": 1 - charged}
+    assert rebuilt["remaining_budget"] == {"NETWORK_READ": 2 - charged}
     if status == "COMMITTED":
         (observation_result,) = state["executions"]
         (event,) = state["events"]
@@ -2506,23 +2506,25 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                     "hypothesis_refs": ["H1"], "observation_operation": "READ_BGP_ROUTE",
                 }],
             }
-            if revision in {1, 3}:
+            if revision in {1, 3, 4}:
                 evidence_refs = [
                     ref for summary in context.finding_summary
                     for ref in summary.finding.evidence_refs
                 ]
-                assert evidence_refs
+                if revision != 4:
+                    assert evidence_refs
+                dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
                 return schema.model_validate({**state, "revise_scope": {
                     "request_id": f"pivot:{revision}", "case_id": case_id, "goal_id": "H1",
                     "current_scope_ref": scope.scope_id, "base_revision": scope.revision,
-                    "proposed_targets": [{"device": "ISP" if revision == 1 else "ORIGIN"}],
+                    "proposed_targets": [{"device": dependency}],
                     "rationale": "Compare the selected route with the upstream hop.",
                     "supporting_evidence_refs": evidence_refs,
                 }})
             if revision == 2 and restrict:
                 assert "OUTSIDE_AUTHORIZED_SCOPE" in payload["feedback"]
                 return schema.model_validate({**state, "abstain": "Upstream access is restricted."})
-            if revision == 4:
+            if revision == 5:
                 assert "SCOPE_PIVOT" in payload["feedback"]
                 return schema.model_validate({**state, "abstain": "Pivot budget is exhausted."})
             device = "CE" if revision == 0 else "ISP"
@@ -2557,7 +2559,9 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
     assert calls.count("diagnosis.scoping") == 1
     observed = {item["device"] for item in trace["observations"]}
     assert observed == ({"CE"} if restrict else {"CE", "ISP"})
-    assert trace["budgets"]["VERIFICATION"]["used"].get("SCOPE_PIVOT", 0) == int(not restrict)
+    budget = trace["budgets"]["VERIFICATION"]
+    assert budget["limits"]["SCOPE_PIVOT"] == 2
+    assert budget["used"].get("SCOPE_PIVOT", 0) == (0 if restrict else 2)
 
 
 async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
@@ -2696,7 +2700,7 @@ async def test_diagnosis_correction_is_bounded_and_recovered(
     ))
     trace = recover_diagnosis_trace(store, case_id)
     stopped = result.diagnosis_trace[-1]["payload"]
-    expected = {"repeated": 2, "distinct": 3, "repaired": 2, "budget": 1}[mode]
+    expected = {"repeated": 2, "distinct": 6, "repaired": 2, "budget": 1}[mode]
     assert len(attempts) == expected
     assert stopped["consecutive_no_progress"] == 0
     assert stopped["consecutive_rejections"] == (0 if mode == "repaired" else expected)

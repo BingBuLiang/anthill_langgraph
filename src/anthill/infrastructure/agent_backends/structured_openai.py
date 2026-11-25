@@ -16,10 +16,10 @@ from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
-MAX_CALLS = 14
-MAX_OUTPUT_TOKENS = 3000
-MAX_INPUT_BYTES = 100_000
-MAX_CASE_SECONDS = 240
+MAX_CALLS = 28
+MAX_OUTPUT_TOKENS = 6000
+MAX_INPUT_BYTES = 200_000
+MAX_CASE_SECONDS = 480
 
 
 def _compact_schema(value: object) -> object:

@@ -161,8 +161,8 @@ from anthill.verification.requirements import EvidenceRequirementResolver
 from anthill.verification.semantics import SemanticsProfileRegistry
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
-    BudgetResource.VERIFY_STEP: 16,
-    BudgetResource.NETWORK_READ: 12,
+    BudgetResource.VERIFY_STEP: 32,
+    BudgetResource.NETWORK_READ: 24,
 }
 
 LAB_QUERY_SCOPE = ReadScope(vrf="default", afi_safi="ipv4")
@@ -246,9 +246,9 @@ class VerificationCaseApplication:
         host_policy: HostPolicy | None = None,
         scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
-        wall_time_seconds: int = 300,
-        max_rounds: int = 10,
-        discovery_reads: int = 1,
+        wall_time_seconds: int = 600,
+        max_rounds: int = 20,
+        discovery_reads: int = 2,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,

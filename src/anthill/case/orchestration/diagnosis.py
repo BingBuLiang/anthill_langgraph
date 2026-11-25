@@ -448,7 +448,7 @@ async def run_diagnosis(
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
 ) -> CaseRunResult:
-    budget = BudgetLedger({**quotas, BudgetResource.SCOPE_PIVOT: 1})
+    budget = BudgetLedger({**quotas, BudgetResource.SCOPE_PIVOT: 2})
     store = trace.store
     budget_revision = 0
     current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = {}

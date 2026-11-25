@@ -72,7 +72,7 @@ class ModelVerificationPlanner:
         context: ContextPack,
         *,
         record: Callable[[str, VerificationPlanProposal], None],
-        structured_retries: int = 1,
+        structured_retries: int = 2,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -106,7 +106,7 @@ class ModelVerificationPlanner:
             payload["binding_discovery"] = {
                 token: option.claim_target for token, option in discovery.items()
             }
-        # 结构化输出的**有界纠正重试**：默认“首次尝试 + 1 次纠正”（`structured_retries=1`）。
+        # 结构化输出的**有界纠正重试**：默认“首次尝试 + 2 次纠正”（`structured_retries=2`）。
         # 只在可纠正的失败（输出没通过 Schema 校验型号、不完整响应、瞬时模型调用失败）
         # 上重试，且每次都把前一次失败信息追加进指令，让模型真正修理而不是空转。
         corrections: list[tuple[str, str]] = []

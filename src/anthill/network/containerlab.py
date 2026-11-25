@@ -326,8 +326,8 @@ class DockerExecTransport:
         self,
         endpoint: str = DEFAULT_DOCKER_ENDPOINT,
         *,
-        timeout: float = 10.0,
-        max_stream_bytes: int = 262_144,
+        timeout: float = 20.0,
+        max_stream_bytes: int = 524_288,
         executable: str | None = None,
     ) -> None:
         self.endpoint = validate_docker_endpoint(endpoint)
