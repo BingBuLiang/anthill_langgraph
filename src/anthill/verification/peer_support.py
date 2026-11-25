@@ -34,6 +34,7 @@ from enum import StrEnum
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.evidence.applicability import assess_applicability_detail
+from anthill.verification.args import EqualsArgs, InSetArgs
 from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES, peer_attribute_snapshot
 from anthill.verification.objects import BgpPeerIdentity
 
@@ -123,3 +124,18 @@ def read_peer_attribute(
             PeerAttributeSupport.NOT_APPLICABLE, reason_code="CHECKER.OBJECT_IDENTITY_MISMATCH"
         )
     return PeerAttributeReading(PeerAttributeSupport.OBSERVED, fact.session_state.value)
+
+
+def peer_predicate_support(
+    record: EvidenceRecord, subject: BgpPeerIdentity, args: EqualsArgs | InSetArgs,
+    evaluation: EvaluationContext, *, case_id: str, parser_versions: Set[str],
+) -> tuple[bool | None, str | None]:
+    reading = read_peer_attribute(
+        record, subject, args.attribute, evaluation,
+        case_id=case_id, parser_versions=parser_versions,
+    )
+    if reading.support is not PeerAttributeSupport.OBSERVED:
+        return None, reading.reason_code
+    if isinstance(args, EqualsArgs):
+        return reading.value == args.expected, None
+    return reading.value in args.expected_values, None

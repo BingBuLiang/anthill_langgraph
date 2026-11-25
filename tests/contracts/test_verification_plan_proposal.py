@@ -31,7 +31,10 @@ def test_prompt_uses_registered_predicates_and_proposal_schema() -> None:
     assert '"predicate": "EXISTS"' in prompt
     assert '"object_type": "BGP_ROUTE"' in prompt
     assert '"predicate": "POLICY_EVALUATES_TO"' in prompt
-    assert '"predicate": "RELATION_EXISTS"' not in prompt
+    assert '"predicate": "RELATION_EXISTS"' in prompt
+    assert '"predicate": "IN_SET"' in prompt
+    assert '"predicate": "COMPARE"' in prompt
+    assert '"predicate": "SET_CONTAINS"' not in prompt
     assert '"VerificationPlanProposal"' in prompt
     assert "preferred_next_read" not in prompt
 

@@ -21,12 +21,15 @@ from anthill.verification.args import (
     ExistsArgs,
     PolicyEvaluatesToArgs,
     PredicateArgs,
+    RelationExistsArgs,
 )
 from anthill.verification.checkers.core import (
     CheckerOutcome,
     EvidenceBundle,
     check_equals,
     check_exists,
+    check_single_record,
+    single_record_support,
 )
 from anthill.verification.checkers.policy import (
     FRR_PREFIX_MODEL,
@@ -44,10 +47,8 @@ from anthill.verification.objects import (
     ObjectIdentity,
     RoutingPolicyIdentity,
 )
-from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateSpec
 from anthill.verification.requirements import EvidenceRequirementPlan, EvidenceRequirementResolver
-from anthill.verification.route_support import route_support
 from anthill.verification.semantics import (
     ProfileResolution,
     SemanticsProfile,
@@ -187,6 +188,29 @@ def _equals(
     return check_equals(subject, args, evidence, evaluation, parser_versions=parsers)
 
 
+def _single_record(
+    subject: ObjectIdentity,
+    args: PredicateArgs,
+    evidence: EvidenceBundle,
+    evaluation: EvaluationContext,
+    parsers: frozenset[str],
+    _profile: SemanticsProfile | None,
+) -> CheckerOutcome:
+    detail = (
+        "No applicable explicit binding witness. Absence is not provable from this view."
+        if isinstance(args, RelationExistsArgs)
+        else "No applicable observation of the asserted attribute."
+    )
+    return check_single_record(
+        evidence, evaluation,
+        lambda record: single_record_support(
+            record, subject, args, evaluation,
+            case_id=evidence.case_id, parser_versions=parsers,
+        ),
+        detail,
+    )
+
+
 def _policy(
     subject: ObjectIdentity,
     args: PredicateArgs,
@@ -305,15 +329,10 @@ def _validate_outcome(
         return
     for refs, expected in ((positive, True), (negative, False)):
         for ref in refs:
-            support = None
-            if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
-                support = route_support(records[ref], subject, args, evaluation,
-                                        case_id=bundle.case_id, parser_versions=parsers)
-            elif isinstance(subject, BgpPeerIdentity) and isinstance(args, EqualsArgs):
-                reading = read_peer_attribute(records[ref], subject, args.attribute, evaluation,
-                                              case_id=bundle.case_id, parser_versions=parsers)
-                if reading.support is PeerAttributeSupport.OBSERVED:
-                    support = reading.value == args.expected
+            support, _ = single_record_support(
+                records[ref], subject, args, evaluation,
+                case_id=bundle.case_id, parser_versions=parsers,
+            )
             if support is not expected:
                 raise ContractViolation("checker returned evidence outside its proof conditions")
     if positive and negative and not all(
@@ -418,6 +437,9 @@ class VerificationRuntime:
             {
                 "core.exists.v1": _exists,
                 "core.equals.v1": _equals,
+                "core.in-set.v1": _single_record,
+                "core.route-map-bound-to-peer.v1": _single_record,
+                "core.compare-priority.v1": _single_record,
                 FRR_PREFIX_MODEL.evaluator_id: _policy,
             }
             if checkers is None

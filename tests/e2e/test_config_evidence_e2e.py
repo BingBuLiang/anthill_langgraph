@@ -313,13 +313,25 @@ async def test_e7_case_application_pins_profile_and_commits_binding(tmp_path) ->
     from anthill.contracts.relations import NetworkRelationType
 
     store = SQLiteDomainStore(tmp_path / "live-policy.sqlite3")
+    policy = make_claim()
+    binding = AtomicClaim.model_validate({
+        "predicate": "RELATION_EXISTS",
+        "subject": {"object_type": "BGP_PEER", "identity": {
+            "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
+        }},
+        "scope": {"device": "CE"},
+        "args": {
+            "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+            "policy": policy.subject.model_dump(mode="json"),
+        },
+    })
     plan = VerificationPlanProposal(
         goal_id="pending",
         claims=[ClaimProposal(
             role="DECISIVE",
-            relevance="Evaluate the policy for the target prefix.",
-            claim=make_claim(),
-        )],
+            relevance="Verify the explicit binding or model action of the import policy.",
+            claim=claim,
+        ) for claim in (binding, policy)],
     )
     result = await VerificationCaseApplication(
         environment=LabEnvironment.from_env(), plans=[plan], domain_store=store,
@@ -333,11 +345,19 @@ async def test_e7_case_application_pins_profile_and_commits_binding(tmp_path) ->
 
     assert "status: ANSWERED" in (result.rendered_answer or "")
     with store.transaction(write=False) as tx:
-        (finding,) = [
-            item for item in tx.findings(CASE_ID) if item.assertion_truth is TruthValue.TRUE
-        ]
+        findings = {item.checker_id: item for item in tx.findings(CASE_ID)
+                    if item.assertion_truth is TruthValue.TRUE}
+        witness = findings["core.route-map-bound-to-peer.v1"]
+        finding = findings[PROFILE.implementation.evaluator_id]
         records = {record.evidence_id: record for record in tx.evidence(CASE_ID)}
         relations = tx.network_view(CASE_ID).relations
+        (observation,) = tx.observations(CASE_ID)
+    assert observation.operation == READ_DEVICE_CONFIG
+    assert len(witness.evidence_refs) == 1
+    assert {records[ref].observation_id for ref in witness.evidence_refs} == {
+        observation.observation_id
+    }
+    assert any(relation.source_refs == tuple(witness.evidence_refs) for relation in relations)
     assert finding.evaluation.semantics_profile_id == PROFILE.profile_id
     assert finding.evaluation.semantics_profile_digest == PROFILE.digest
     assert len({records[ref].observation_id for ref in finding.evidence_refs}) == 1

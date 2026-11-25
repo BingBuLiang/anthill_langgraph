@@ -19,7 +19,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, PredicateName
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.goals import (
@@ -33,8 +33,8 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.network.capabilities import READ_DEVICE_CONFIG
-from anthill.verification.args import PredicateArgs
+from anthill.network.capabilities import READ_DEVICE_CONFIG, READ_VRRP_STATUS
+from anthill.verification.args import PredicateArgs, RelationExistsArgs
 from anthill.verification.checkers.runtime import resolve_policy_profile
 from anthill.verification.objects import (
     IncompleteObjectIdentity,
@@ -552,6 +552,24 @@ def _investigation_target(claim: AtomicClaim) -> InvestigationTarget | None:
     if selectors is None:
         return None
     parts = claim.scope.model_dump() | selectors
+    if claim.subject.object_type is ObjectType.VRRP_INSTANCE:
+        if parts["afi_safi"] not in (None, parts["family"]):
+            return None
+        parts["afi_safi"] = None  # family is the exact VRRP selector.
+    if claim.predicate is PredicateName.RELATION_EXISTS:
+        try:
+            endpoint = RelationExistsArgs.model_validate(claim.args).policy
+            policy = ObjectSchemaRegistry().validate_object(endpoint)
+        except (ValidationError, ContractViolation):
+            return None
+        if (
+            claim.subject.object_type is not ObjectType.BGP_PEER
+            or not isinstance(policy, RoutingPolicyIdentity)
+            or any(getattr(policy, field) != parts.get(field)
+                   for field in ("device", "vrf", "afi_safi"))
+        ):
+            return None
+        parts.update(stage=policy.stage, policy_name=policy.policy_name)
     if "input_prefix" in claim.args:
         prefix = claim.args["input_prefix"]
         if "prefix" in parts and parts["prefix"] != prefix:
@@ -659,6 +677,18 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
             or target.device != option.device
             or option.scope != ReadScope(vrf=target.vrf, afi_safi=target.afi_safi)
             or option.args != {"section": "bgp"}
+        ):
+            return None
+        return target
+    if option.operation == READ_VRRP_STATUS:
+        target = option.claim_target
+        if target is None or option.scope != ReadScope() or option.args:
+            return None
+        if (
+            target.device != option.device or target.interface is None
+            or target.vrid is None or target.family not in {"ipv4", "ipv6"}
+            or set(target.model_dump(exclude_none=True))
+            != {"device", "interface", "vrid", "family"}
         ):
             return None
         return target

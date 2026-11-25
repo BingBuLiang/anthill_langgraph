@@ -45,6 +45,8 @@ def build_verification_plan_prompt(
             "DECISIVE describes expected diagnostic value and carries no verification status.",
             "Return proposal JSON only. Omit Findings, evidence IDs, claim truth, "
             "execution approvals, and raw CLI commands.",
+            "ObjectRef identity values are strings, including decimal identifiers; "
+            "investigation target selectors retain their declared numeric types.",
             "Revise rejected claims using Host feedback and the current registry.",
             "Use requires_true only for a genuine execution prerequisite on an earlier "
             "Host-issued obligation in this assignment. It requires a current TRUE finding.",

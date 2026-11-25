@@ -129,6 +129,7 @@ class ModelVerificationPlanner:
                 "predicate": spec.name.value,
                 "object_type": spec.subject_type.value,
                 "checker_id": spec.checker_id,
+                "proof_scope": spec.proof_scope,
                 "checker_installed": spec.checker_id in installed,
                 "platform_read_operations": sorted(operations),
                 "authorized_operations": sorted(operations & approved),

@@ -104,7 +104,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
@@ -150,13 +150,11 @@ from anthill.network.derivation import (
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
-    CONFIG_SEMANTIC_MODEL_VERSION,
     PARSER_VERSION,
-    PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
+    VRRP_PARSER_VERSION,
 )
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
@@ -185,30 +183,22 @@ _TargetKey = InvestigationTarget
 后出现的目标被静默丢弃，最终表现为“计划只验证了其中一台/一个实例”。
 """
 
-_SEMANTIC_MODEL_BY_OBJECT: Mapping[ObjectType, str] = {
-    ObjectType.BGP_ROUTE: SEMANTIC_MODEL_VERSION,
-    ObjectType.BGP_PEER: PEER_SESSION_SEMANTIC_MODEL_VERSION,
-    ObjectType.ROUTING_POLICY: FRR_PREFIX_MODEL.model_version,
-}
-"""Built-in checker model versions for the supported object types."""
-
-
-def _evaluation_for(base: EvaluationContext) -> Callable[[AtomicClaim], EvaluationContext]:
-    """Set the per-claim checker and evidence models while preserving target epochs."""
+def _evaluation_for(
+    base: EvaluationContext, predicates: PredicateRegistry,
+) -> Callable[[AtomicClaim], EvaluationContext]:
+    """Select models by the registered predicate and object pair."""
 
     def build(claim: AtomicClaim) -> EvaluationContext:
-        object_type = claim.subject.object_type
-        version = _SEMANTIC_MODEL_BY_OBJECT.get(object_type)
-        if version is None:
-            raise ContractViolation(
-                f"no semantic model version for object type {object_type.value}; "
-                "the evaluation context cannot be pinned"
-            )
-        evidence_version = (
-            CONFIG_SEMANTIC_MODEL_VERSION if object_type is ObjectType.ROUTING_POLICY else version
+        spec = predicates.require(claim.predicate, claim.subject.object_type)
+        evidence_model = spec.evidence_model_version
+        version = (
+            spec.semantic_model.model_version if spec.semantic_model is not None
+            else spec.checker_model_version or evidence_model
         )
+        if version is None or evidence_model is None:
+            raise ContractViolation(f"No verification model registered for {spec.key}")
         return base.model_copy(update={
-            "checker_model_version": version, "semantic_model_version": evidence_version
+            "checker_model_version": version, "semantic_model_version": evidence_model,
         })
 
     return build
@@ -1056,23 +1046,9 @@ class VerificationCaseApplication:
         )
         ledger = ledger if ledger is not None else InMemoryEvidenceLedger()
         findings = MemoryFindingStore()
-        predicates = None
-        if live:
-            predicates = PredicateRegistry()
-            for spec in build_first_registry().specifications:
-                if spec.subject_type in {
-                    ObjectType.BGP_ROUTE,
-                    ObjectType.BGP_PEER,
-                    # Step 2-c / P0：配置证据闭环让 POLICY_EVALUATES_TO 的 Checker
-                    # 有了真实原料（route-map 序列 + prefix-list EXPLICIT_CONFIG），
-                    # 因此把 ROUTING_POLICY 谓词接入 admission。
-                    ObjectType.ROUTING_POLICY,
-                }:
-                    predicates.register(spec)
+        predicates = build_first_registry()
         resolver = EvidenceRequirementResolver(capabilities, predicates=predicates)
-        # 运行状态证据与配置证据使用不同的解析器版本；两者都要进白名单，
-        # 策略 Checker 从整案活跃证据里按 subject_key/kind 自行分拣。
-        parser_versions = frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION})
+        parser_versions = frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION})
         runtime = VerificationRuntime(
             resolver=resolver,
             ledger=ledger,
@@ -1134,7 +1110,7 @@ class VerificationCaseApplication:
             budget=budget,
             permissions=permissions,
             runtime=runtime,
-            evaluation_for=_evaluation_for(evaluation),
+            evaluation_for=_evaluation_for(evaluation, predicates),
             # Goal 完成判据由 Host 维护：所有被标为 DECISIVE 的 Claim 都有终局裁决
             # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
             # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。

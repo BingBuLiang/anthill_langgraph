@@ -62,16 +62,28 @@ from anthill.evidence.applicability import config_facts_can_be_combined
 from anthill.network.capabilities import (
     CONFIG_SEMANTIC_MODEL_VERSION,
     READ_DEVICE_CONFIG,
+    READ_VRRP_STATUS,
     BgpPeerReadCapability,
     BgpRouteCapability,
     CapabilityRegistry,
     DeviceConfigCapability,
+    VrrpStatusCapability,
 )
-from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs, PredicateArgs
+from anthill.network.frr import CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION
+from anthill.verification.args import (
+    CompareArgs,
+    EqualsArgs,
+    ExistsArgs,
+    InSetArgs,
+    PolicyEvaluatesToArgs,
+    PredicateArgs,
+    RelationExistsArgs,
+)
 from anthill.verification.checkers.policy import (
     policy_config_fragment_applies,
     policy_sequences_complete,
 )
+from anthill.verification.extended_support import binding_support, vrrp_priority
 from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES
 from anthill.verification.objects import (
     BgpPeerIdentity,
@@ -79,6 +91,7 @@ from anthill.verification.objects import (
     ObjectIdentity,
     ObjectSchemaRegistry,
     RoutingPolicyIdentity,
+    VrrpInstanceIdentity,
 )
 from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
@@ -883,18 +896,20 @@ class BgpPeerRequirementRule:
     rule_id: ClassVar[str] = "bgp-peer.equals.v1"
 
     def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
-        r"""仅匹配 `EQUALS` + `BgpPeerIdentity` + `EqualsArgs`。"""
+        """Resolve exact peer attributes for equality or membership."""
         return (
-            claim.predicate is PredicateName.EQUALS
-            and isinstance(subject, BgpPeerIdentity)
-            and isinstance(args, EqualsArgs)
+            isinstance(subject, BgpPeerIdentity)
+            and (
+                (claim.predicate is PredicateName.EQUALS and isinstance(args, EqualsArgs))
+                or (claim.predicate is PredicateName.IN_SET and isinstance(args, InSetArgs))
+            )
         )
 
     def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
         r"""解析精确 Peer 属性比较的正反条件与当前缺口。"""
         return self._resolve_peer(
             cast(BgpPeerIdentity, request.subject),
-            cast(EqualsArgs, request.args),
+            cast(EqualsArgs | InSetArgs, request.args),
             request.evaluation,
             request.case_id,
             request.evidence,
@@ -905,7 +920,7 @@ class BgpPeerRequirementRule:
     def _resolve_peer(
         self,
         subject: BgpPeerIdentity,
-        args: EqualsArgs,
+        args: EqualsArgs | InSetArgs,
         evaluation: EvaluationContext,
         case_id: str,
         evidence: Iterable[EvidenceRecord],
@@ -1253,6 +1268,126 @@ class PolicyConfigRequirementRule:
         )
 
 
+class PolicyBindingRequirementRule:
+    rule_id: ClassVar[str] = "bgp-peer.explicit-route-map-binding.v1"
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        return (
+            claim.predicate is PredicateName.RELATION_EXISTS
+            and isinstance(subject, BgpPeerIdentity) and isinstance(args, RelationExistsArgs)
+        )
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        subject = cast(BgpPeerIdentity, request.subject)
+        args = cast(RelationExistsArgs, request.args)
+        need = EvidenceNeed(
+            need_id="bgp_peer.explicit_policy_binding", role=RequirementRole.MANDATORY,
+            evidence_kind="EXPLICIT_PEER_POLICY_BINDING",
+            reason="Observe a source-backed route-map binding for these exact endpoints.",
+        )
+        parsers = frozenset({request.parser_version or CONFIG_PARSER_VERSION})
+        refs = sorted({
+            record.evidence_id for record in request.evidence
+            if binding_support(
+                record, subject, args, request.evaluation, case_id=request.case_id,
+                parser_versions=parsers,
+            )[0] is True
+        })
+        if refs:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need], satisfied_needs={need.need_id: refs},
+            )
+
+        policy = args.policy.identity
+        target = InvestigationTarget(
+            device=subject.device, vrf=subject.vrf, afi_safi=subject.afi_safi,
+            peer=str(subject.peer), stage=policy["stage"], policy_name=policy["policy_name"],
+        )
+        capability = (
+            request.capabilities.get(READ_DEVICE_CONFIG)
+            if READ_DEVICE_CONFIG in request.capabilities.operations else None
+        )
+        options = []
+        if (
+            isinstance(capability, DeviceConfigCapability)
+            and capability.parser_version == CONFIG_PARSER_VERSION
+            and capability.parser_version in parsers
+            and capability.semantic_model_version == request.evaluation.evidence_model_version
+            and request.evaluation.target_time is None
+            and request.evaluation.target_time_end is None
+        ):
+            options.append(EvidenceQueryOption(
+                operation=READ_DEVICE_CONFIG, device=subject.device,
+                scope=ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi),
+                args={"section": "bgp"}, claim_target=target, need_ids=[need.need_id],
+            ))
+        return EvidenceRequirementPlan(
+            positive_proof_needs=[need], missing_needs=[need], query_options=options,
+            unresolved_reason=(
+                "Missing explicit binding witness. The config view cannot prove binding absence."
+            ),
+        )
+
+
+class VrrpPriorityRequirementRule:
+    rule_id: ClassVar[str] = "vrrp-instance.effective-priority.v1"
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        return (
+            claim.predicate is PredicateName.COMPARE
+            and isinstance(subject, VrrpInstanceIdentity) and isinstance(args, CompareArgs)
+        )
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        subject = cast(VrrpInstanceIdentity, request.subject)
+        need = EvidenceNeed(
+            need_id="vrrp_instance.effective_priority", role=RequirementRole.MANDATORY,
+            evidence_kind="OBSERVED_VRRP_EFFECTIVE_PRIORITY",
+            reason="Observe the effective priority of this exact VRRP instance.",
+        )
+        parsers = frozenset({request.parser_version or VRRP_PARSER_VERSION})
+        refs = sorted({
+            record.evidence_id for record in request.evidence
+            if vrrp_priority(
+                record, subject, request.evaluation, case_id=request.case_id,
+                parser_versions=parsers,
+            )[0] is not None
+        })
+        if refs:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[need], negative_proof_needs=[need],
+                satisfied_needs={need.need_id: refs},
+            )
+
+        capability = (
+            request.capabilities.get(READ_VRRP_STATUS)
+            if READ_VRRP_STATUS in request.capabilities.operations else None
+        )
+        options = []
+        evaluation = request.evaluation
+        if (
+            isinstance(capability, VrrpStatusCapability)
+            and capability.parser_version == VRRP_PARSER_VERSION
+            and capability.parser_version in parsers
+            and capability.semantic_model_version == evaluation.evidence_model_version
+            and evaluation.config_epoch and evaluation.state_epoch
+            and evaluation.target_time is None and evaluation.target_time_end is None
+        ):
+            options.append(EvidenceQueryOption(
+                operation=READ_VRRP_STATUS, device=subject.device, scope=ReadScope(),
+                claim_target=InvestigationTarget(
+                    device=subject.device, interface=subject.interface, vrid=subject.vrid,
+                    family=subject.family,
+                ),
+                need_ids=[need.need_id],
+            ))
+        return EvidenceRequirementPlan(
+            positive_proof_needs=[need], negative_proof_needs=[need],
+            missing_needs=[need], query_options=options,
+            unresolved_reason="No applicable observed priority for this instance and epochs.",
+        )
+
+
 def build_default_requirement_rules() -> RequirementRuleRegistry:
     r"""构造首个版本的默认 $\Gamma$ 规则表。
 
@@ -1260,7 +1395,10 @@ def build_default_requirement_rules() -> RequirementRuleRegistry:
         预置 BGP 路由、BGP 单 Peer 属性与整策略快照规则的注册表。
     """
     return RequirementRuleRegistry(
-        [BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule()]
+        [
+            BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule(),
+            PolicyBindingRequirementRule(), VrrpPriorityRequirementRule(),
+        ]
     )
 
 

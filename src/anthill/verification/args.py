@@ -11,6 +11,8 @@ from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
+from anthill.contracts.claims import ObjectRef
+from anthill.verification.objects import VRRP_PRIORITY_MAX, VRRP_PRIORITY_MIN
 
 _POLICY_PREFIX = TypeAdapter(RoutePrefix)
 
@@ -56,6 +58,28 @@ class EqualsArgs(PredicateArgs):
 
     attribute: str = Field(min_length=1, pattern=r"\S")
     expected: str = Field(min_length=1, pattern=r"\S")
+
+
+class InSetArgs(PredicateArgs):
+    """Test membership in a nonempty set of typed attribute values."""
+
+    attribute: str = Field(min_length=1, pattern=r"\S")
+    expected_values: list[str] = Field(min_length=1)
+
+
+class RelationExistsArgs(PredicateArgs):
+    """An explicit binding represented in the relation catalog as policy → peer."""
+
+    relation_type: Literal["ROUTE_MAP_BOUND_TO_PEER"]
+    policy: ObjectRef
+
+
+class CompareArgs(PredicateArgs):
+    """Compare a VRRP effective priority with a constant on the same scale."""
+
+    attribute: Literal["effective_priority"]
+    op: Literal["LT", "LE", "GT", "GE"]
+    value: int = Field(ge=VRRP_PRIORITY_MIN, le=VRRP_PRIORITY_MAX)
 
 
 class PolicyEvaluatesToArgs(PredicateArgs):

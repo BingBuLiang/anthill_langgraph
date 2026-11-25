@@ -35,15 +35,28 @@ Checker 只消费 `EvidenceBundle` 中既有记录，不通过设备网关发起
 `can_prove_absence`，也不接受任何闭域参数。
 """
 
-from collections.abc import Set
+from collections.abc import Callable, Set
 from dataclasses import dataclass, field
 
 from anthill.contracts.enums import TruthValue
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.evidence.applicability import EvidenceApplicability, assess_joint_applicability
-from anthill.verification.args import EqualsArgs, ExistsArgs
-from anthill.verification.objects import BgpPeerIdentity, BgpRouteIdentity
-from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
+from anthill.verification.args import (
+    CompareArgs,
+    EqualsArgs,
+    ExistsArgs,
+    InSetArgs,
+    PredicateArgs,
+    RelationExistsArgs,
+)
+from anthill.verification.extended_support import binding_support, compare_priority_support
+from anthill.verification.objects import (
+    BgpPeerIdentity,
+    BgpRouteIdentity,
+    ObjectIdentity,
+    VrrpInstanceIdentity,
+)
+from anthill.verification.peer_support import peer_predicate_support
 from anthill.verification.route_support import route_support_detail
 from anthill.verification.truth import truth_from_support
 
@@ -121,20 +134,12 @@ def check_exists(
     parser_versions: Set[str],
 ) -> CheckerOutcome:
     """Use one exact witness or one closed-world absence as a sufficient proof."""
-    positive: list[EvidenceRecord] = []
-    negative: list[EvidenceRecord] = []
-    reasons: dict[str, str] = {}
-    for record in evidence.records:
-        support, reason = route_support_detail(
+    return check_single_record(
+        evidence, evaluation,
+        lambda record: route_support_detail(
             record, subject, args, evaluation,
             case_id=evidence.case_id, parser_versions=parser_versions,
-        )
-        if support is not None:
-            (positive if support else negative).append(record)
-        elif reason is not None:
-            reasons[record.evidence_id] = reason
-    return _resolve_single_record_proofs(
-        positive, negative, evaluation, reasons,
+        ),
         "No applicable route witness or complete closed-world absence proof.",
     )
 
@@ -148,22 +153,56 @@ def check_equals(
     parser_versions: Set[str],
 ) -> CheckerOutcome:
     """Compare each trusted observation to the claim's expected value."""
+    return check_single_record(
+        evidence, evaluation,
+        lambda record: peer_predicate_support(
+            record, subject, args, evaluation,
+            case_id=evidence.case_id, parser_versions=parser_versions,
+        ),
+        f"No applicable peer session evidence observes {args.attribute}.",
+    )
+
+
+def single_record_support(
+    record: EvidenceRecord, subject: ObjectIdentity, args: PredicateArgs,
+    evaluation: EvaluationContext, *, case_id: str, parser_versions: Set[str],
+) -> tuple[bool | None, str | None]:
+    """Dispatch a single-record proof contract for checking and grounding."""
+    if isinstance(subject, BgpPeerIdentity):
+        if isinstance(args, (EqualsArgs, InSetArgs)):
+            return peer_predicate_support(
+                record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
+            )
+        if isinstance(args, RelationExistsArgs):
+            return binding_support(
+                record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
+            )
+    if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
+        return route_support_detail(
+            record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
+        )
+    if isinstance(subject, VrrpInstanceIdentity) and isinstance(args, CompareArgs):
+        return compare_priority_support(
+            record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
+        )
+    return None, "CHECKER.NO_SINGLE_RECORD_PROOF_CONTRACT"
+
+
+def check_single_record(
+    evidence: EvidenceBundle, evaluation: EvaluationContext,
+    classify: Callable[[EvidenceRecord], tuple[bool | None, str | None]],
+    insufficiency: str,
+) -> CheckerOutcome:
     positive: list[EvidenceRecord] = []
     negative: list[EvidenceRecord] = []
     reasons: dict[str, str] = {}
     for record in evidence.records:
-        reading = read_peer_attribute(
-            record, subject, args.attribute, evaluation,
-            case_id=evidence.case_id, parser_versions=parser_versions,
-        )
-        if reading.support is PeerAttributeSupport.OBSERVED:
-            (positive if reading.value == args.expected else negative).append(record)
-        elif reading.reason_code is not None:
-            reasons[record.evidence_id] = reading.reason_code
-    return _resolve_single_record_proofs(
-        positive, negative, evaluation, reasons,
-        f"No applicable peer session evidence observes {args.attribute}.",
-    )
+        support, reason = classify(record)
+        if support is not None:
+            (positive if support else negative).append(record)
+        elif reason is not None:
+            reasons[record.evidence_id] = reason
+    return _resolve_single_record_proofs(positive, negative, evaluation, reasons, insufficiency)
 
 
 def _resolve_single_record_proofs(

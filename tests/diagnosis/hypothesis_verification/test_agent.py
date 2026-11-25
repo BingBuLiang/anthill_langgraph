@@ -493,7 +493,9 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
             capabilities = {
                 entry["predicate"]: entry for entry in inputs["verification_capabilities"]
             }
-            assert set(capabilities) == {"EXISTS", "EQUALS", "POLICY_EVALUATES_TO"}
+            assert set(capabilities) == {
+                "EXISTS", "EQUALS", "POLICY_EVALUATES_TO", "IN_SET", "RELATION_EXISTS", "COMPARE",
+            }
             assert capabilities["EXISTS"]["authorized_operations"] == [READ_BGP_ROUTE]
             assert capabilities["POLICY_EVALUATES_TO"]["checker_installed"]
             assert not capabilities["POLICY_EVALUATES_TO"]["authorized_operations"]
@@ -510,7 +512,7 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
                     **proposal_template, "claim": {**invalid_claim, "args": {"selection": "bad"}},
                 })
                 raw["claims"].append({
-                    **proposal_template, "claim": {**invalid_claim, "predicate": "RELATION_EXISTS"},
+                    **proposal_template, "claim": {**invalid_claim, "predicate": "SET_CONTAINS"},
                 })
                 with pytest.raises(ValueError):
                     schema.model_validate(raw)

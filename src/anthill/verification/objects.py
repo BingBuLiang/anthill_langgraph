@@ -419,6 +419,10 @@ class RouteMapEntryIdentity(ObjectIdentity):
     sequence: IdentityNumber = Field(gt=0)
 
 
+VRRP_PRIORITY_MIN = 0
+VRRP_PRIORITY_MAX = 255
+
+
 class VrrpInstanceIdentity(ObjectIdentity):
     r"""VRRP 虚拟路由器冗余协议实例的确定性唯一身份。
 
@@ -435,6 +439,11 @@ class VrrpInstanceIdentity(ObjectIdentity):
     interface: IdentityName
     vrid: IdentityNumber = Field(ge=1, le=255)
     family: IPFamily
+
+    @property
+    def domain(self) -> str:
+        """The device-wide VRRP read reports individually identified instances."""
+        return json.dumps(["VRRP_STATUS", self.device], separators=(",", ":"))
 
 
 class VlanIdentity(ObjectIdentity):

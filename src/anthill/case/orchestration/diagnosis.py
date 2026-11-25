@@ -62,20 +62,19 @@ from anthill.diagnosis.hypothesis_verification.tool import (
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import (
-    READ_BGP_PEER,
-    READ_BGP_ROUTE,
-    READ_DEVICE_CONFIG,
-    CapabilityRegistry,
-)
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import NetworkContextView, register_relations
+from anthill.verification.predicates import build_first_registry
 
 if TYPE_CHECKING:
     from anthill.case.application import _Assembly
 
 MAX_NO_PROGRESS = 3
 TERMINAL_TRUTHS = frozenset({TruthValue.TRUE, TruthValue.FALSE})
-VERIFICATION_OPERATIONS = frozenset({READ_BGP_ROUTE, READ_BGP_PEER, READ_DEVICE_CONFIG})
+VERIFICATION_OPERATIONS = frozenset(
+    operation for spec in build_first_registry().specifications
+    for operation in spec.acquisition_operations
+)
 CAPABILITY_GAP_CODES = frozenset(
     {
         "CAPABILITY_UNAVAILABLE",
@@ -367,6 +366,10 @@ async def run_diagnosis(
     known_gaps: set[tuple[int, str]] = set()
     known_resolved: set[tuple[object, ...]] = set()
     no_progress = 0
+    installed_verification_operations = VERIFICATION_OPERATIONS & capabilities.operations
+    verification_operations = (
+        installed_verification_operations & case.task.allowed_operations
+    ) - case.task.denied_operations
     if store is not None:
         with store.transaction() as tx:
             tx.create_budget(case.case_id, "VERIFICATION", budget)
@@ -397,7 +400,11 @@ async def run_diagnosis(
             budget_stage="VERIFICATION",
             epochs=epochs,
             findings=current_pairs(),
-            discovery=discovery if discovery is None or discovery.scope == scope else None,
+            discovery=(
+                discovery if discovery is not None and discovery.scope == scope
+                and discovery.context == case_context and discovery.network_view == network_context
+                else None
+            ),
             # Phase 2：把当前已受理假设的 E-C-H 引用交给打包器，投影出**假设级**
             # 谱系去重视图（仅描述支撑来源的物理采样次数，不删除同源事实、不生成
             # 读取计划）。只有存在已受理假设时才投影，否则为空元组。
@@ -643,10 +650,12 @@ async def run_diagnosis(
                 ),
             )
         try:
-            if call.requested_operation not in VERIFICATION_OPERATIONS:
+            if call.requested_operation not in installed_verification_operations:
                 raise UnsupportedCapability(
                     f"No end-to-end checker and read path for {call.requested_operation}"
                 )
+            if call.requested_operation not in verification_operations:
+                raise PermissionDenied(f"READ_NOT_AUTHORIZED: {call.requested_operation}")
             for target in call.targets:
                 if target.peer is not None:
                     try:
@@ -827,7 +836,7 @@ async def run_diagnosis(
         revise_scope=review_scope,
         review_turn=review_turn,
         required_stop=required_stop,
-        verification_operations=VERIFICATION_OPERATIONS,
+        verification_operations=verification_operations,
     )
 
     def persist_stop(tx: DomainTransaction) -> None:

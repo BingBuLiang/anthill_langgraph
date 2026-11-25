@@ -23,31 +23,12 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 | `EXISTS` / `BGP_ROUTE` | ✅ `core.exists.v1` | 闭域存在性，负向证明需要完整覆盖 |
 | `EQUALS` / `BGP_PEER` | ✅ `core.equals.v1` | 单对象属性型；负向证明是“观测到另一个取值” |
 | `POLICY_EVALUATES_TO` / `ROUTING_POLICY` | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
-| `IN_SET` / `COMPARE` / `RELATION_EXISTS` / `SET_CONTAINS` | ❌ | **枚举预留，未注册任何类型** |
+| `IN_SET` | ✅ | BGP_PEER session_state |
+| `RELATION_EXISTS` | ✅ | BGP_PEER 与 ROUTING_POLICY 的 FRR 显式绑定见证 |
+| `COMPARE` | ✅ | VRRP_INSTANCE 生效优先级与整数常量比较 |
+| `SET_CONTAINS` | ❌ | 缺少对应集合证据生产及覆盖契约 |
 
-未注册的 `(谓词, 对象类型)` 组合会在 `PredicateRegistry.validate()` 抛 `InvalidClaim`；
-即使注册了，没有同名 `checker_id` 的 Checker 也会在 Admission 阶段被判
-`CHECKER_UNAVAILABLE`。
-
-因此：**不得在 Capability 列表、规划提示或文档中把这四个谓词显示为可用**。
-它们只是契约层的占位符，等待真实能力（`RELATION_EXISTS` 依赖配置依赖关系生产者，
-见 T14）落地后再注册。
-
-`EQUALS` 只注册到 `BGP_PEER` 上，而且只有 `PEER_EQUALS_ATTRIBUTES` 里的属性可裁决。
-它的证据需求与 `EXISTS` 完全不同：不需要枚举，也就没有“闭域”这个前提
-（详见 `checkers/core.py` 与 `peer_support.py`）。语义模型版本（μ）按对象类型
-固定进验证上下文，否则会话证据会被判为“不适用于路由的语义版本”。
-
-`POLICY_EVALUATES_TO` 的语义档由 Runtime Registry 解析。预检依据可信配置证据、
-设备版本及视图绑定 Profile，Runtime 与 Checker 核验 pin。YAML 中的平台版本
-认证依赖相应的外部一致性测试。
-
-**注册键不参与 Claim 身份**
-
-`stable_claim_id()` 由规范化后的 `(predicate, subject, args, scope, polarity)` 计算，
-与注册表的字典键无关。二维化只改变"哪个 spec 能被找到"，不改变任何 Claim 的内容，
-因此既有 Claim ID 必须保持不变（`tests/unit/test_verification_predicates.py`
-有一条硬编码基线用例守护这一点）。
+注册范围以实际证据生产能力和 Checker 证明契约为准。
 """
 
 
@@ -59,10 +40,28 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import ObjectType, PredicateName
 from anthill.contracts.errors import ContractViolation, InvalidClaim
-from anthill.network.capabilities import READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG
-from anthill.verification.args import EqualsArgs, ExistsArgs, PolicyEvaluatesToArgs
+from anthill.network.capabilities import (
+    READ_BGP_PEER,
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    READ_VRRP_STATUS,
+)
+from anthill.network.frr import (
+    CONFIG_SEMANTIC_MODEL_VERSION,
+    PEER_SESSION_SEMANTIC_MODEL_VERSION,
+    SEMANTIC_MODEL_VERSION,
+    VRRP_SEMANTIC_MODEL_VERSION,
+)
+from anthill.verification.args import (
+    CompareArgs,
+    EqualsArgs,
+    ExistsArgs,
+    InSetArgs,
+    PolicyEvaluatesToArgs,
+    RelationExistsArgs,
+)
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
-from anthill.verification.objects import ObjectSchemaRegistry
+from anthill.verification.objects import ObjectSchemaRegistry, RoutingPolicyIdentity
 from anthill.verification.semantics import SemanticModelDescriptor
 
 #: 注册键：一条谓词在一个对象类型上的证明义务。
@@ -84,6 +83,9 @@ class PredicateSpec:
     semantic_model: SemanticModelDescriptor | None = None
     checker_version: str = "1"  # Implementation release, independent of model and dispatch ID.
     acquisition_operations: tuple[str, ...] = ()
+    evidence_model_version: str | None = None
+    checker_model_version: str | None = None
+    proof_scope: str | None = None
 
     @property
     def key(self) -> PredicateKey:
@@ -167,14 +169,39 @@ class PredicateRegistry:
             raise InvalidClaim(f"invalid predicate args for {spec.name.value}: {details}") from exc
 
 
-        if isinstance(args, EqualsArgs):
+        if isinstance(args, (EqualsArgs, InSetArgs)):
+            values = [args.expected] if isinstance(args, EqualsArgs) else args.expected_values
             try:
-                expected = self._objects.validate_attribute_value(
-                    object_type, args.attribute, args.expected
-                )
+                normalized = sorted({
+                    self._objects.validate_attribute_value(object_type, args.attribute, value)
+                    for value in values
+                })
             except ContractViolation as exc:
                 raise InvalidClaim(str(exc)) from exc
-            args = args.model_copy(update={"expected": expected})
+            args = args.model_copy(update=(
+                {"expected": normalized[0]} if isinstance(args, EqualsArgs)
+                else {"expected_values": normalized}
+            ))
+
+        if isinstance(args, RelationExistsArgs):
+            if args.policy.object_type is not ObjectType.ROUTING_POLICY:
+                raise InvalidClaim("route-map binding requires a ROUTING_POLICY endpoint")
+            policy = self._objects.validate_object(args.policy)
+            peer = self._objects.validate_claim(claim)
+            if (
+                not isinstance(policy, RoutingPolicyIdentity)
+                or policy.stage not in {"bgp_import", "bgp_export"}
+                or policy.afi_safi != "ipv4"
+                or any(getattr(policy, field) != getattr(peer, field, None)
+                       for field in ("device", "vrf", "afi_safi"))
+            ):
+                raise InvalidClaim(
+                    "binding endpoints must share device, VRF and IPv4 unicast scope, "
+                    "with an explicit import/export direction"
+                )
+            args = args.model_copy(update={"policy": args.policy.model_copy(
+                update={"identity": policy.model_dump(mode="json")}
+            )})
 
         if isinstance(args, PolicyEvaluatesToArgs):
             if args.policy_name != claim.subject.identity.get("policy_name"):
@@ -192,6 +219,8 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             args_model=ExistsArgs,
             checker_id="core.exists.v1",
             acquisition_operations=(READ_BGP_ROUTE,),
+            evidence_model_version=SEMANTIC_MODEL_VERSION,
+            proof_scope="Loc-RIB selected route.",
             checker_version="2",
         )
     )
@@ -202,6 +231,8 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             args_model=EqualsArgs,
             checker_id="core.equals.v1",
             acquisition_operations=(READ_BGP_PEER,),
+            evidence_model_version=PEER_SESSION_SEMANTIC_MODEL_VERSION,
+            proof_scope="Observed single-peer FSM session_state.",
             checker_version="2",
         )
     )
@@ -212,8 +243,31 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             args_model=PolicyEvaluatesToArgs,
             checker_id=FRR_PREFIX_MODEL.evaluator_id,
             acquisition_operations=(READ_DEVICE_CONFIG,),
+            evidence_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
             checker_version="2",
             semantic_model=FRR_PREFIX_MODEL,
         )
     )
+    registry.register(PredicateSpec(
+        PredicateName.RELATION_EXISTS, ObjectType.BGP_PEER, RelationExistsArgs,
+        "core.route-map-bound-to-peer.v1", acquisition_operations=(READ_DEVICE_CONFIG,),
+        checker_model_version="frr-explicit-peer-policy-binding-v1",
+        evidence_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
+        proof_scope="FRR bgpd IPv4 unicast explicit import/export binding. Positive witness only.",
+    ))
+    registry.register(PredicateSpec(
+        PredicateName.IN_SET, ObjectType.BGP_PEER, InSetArgs, "core.in-set.v1",
+        acquisition_operations=(READ_BGP_PEER,),
+        evidence_model_version=PEER_SESSION_SEMANTIC_MODEL_VERSION,
+        proof_scope="Nonempty set of supported single-peer FSM session_state values.",
+    ))
+    registry.register(PredicateSpec(
+        PredicateName.COMPARE, ObjectType.VRRP_INSTANCE, CompareArgs, "core.compare-priority.v1",
+        acquisition_operations=(READ_VRRP_STATUS,),
+        evidence_model_version=VRRP_SEMANTIC_MODEL_VERSION,
+        proof_scope=(
+            "FRR effective_priority for one VRRP instance, scale 0..255. "
+            "Requires a working vrrpd read and an explicit observation."
+        ),
+    ))
     return registry

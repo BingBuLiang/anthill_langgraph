@@ -656,61 +656,67 @@ def relations_from_config_observation(
     return RelationDerivation(relations=tuple(relations))
 
 
+def policy_binding_relation(record: EvidenceRecord) -> NetworkRelation | None:
+    """Interpret the source-backed endpoints of one explicit config binding."""
+    fact = record.fact
+    if (
+        record.origin is not EvidenceOrigin.EXPLICIT_CONFIG
+        or record.capability != READ_DEVICE_CONFIG
+        or record.semantic_model_version != CONFIG_SEMANTIC_MODEL_VERSION
+        or record.source_span is None
+        or record.source_config_digest is None
+        or fact.get("kind") != "peer_policy_binding"
+    ):
+        return None
+    direction = fact.get("direction")
+    device, vrf, family, peer, policy = (
+        fact.get("device"), fact.get("vrf"), fact.get("afi_safi"),
+        fact.get("peer"), fact.get("policy"),
+    )
+    if (
+        not isinstance(device, str)
+        or not isinstance(vrf, str)
+        or not isinstance(family, str)
+        or not isinstance(peer, str)
+        or not isinstance(policy, str)
+        or direction not in ("in", "out")
+        or record.subject_key != json_domain(["BGP_PEER", device, vrf, family, peer])
+    ):
+        return None
+    return NetworkRelation(
+        relation_id=f"relation:route-map-binding:{record.evidence_id}",
+        case_id=record.case_id,
+        kind=NetworkRelationKind.CONFIG_DEPENDENCY,
+        relation_type=NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
+        source_object=ObjectRef(
+            object_type=ObjectType.ROUTING_POLICY,
+            identity={
+                "device": device,
+                "vrf": vrf,
+                "afi_safi": family,
+                "stage": "bgp_import" if direction == "in" else "bgp_export",
+                "policy_name": policy,
+            },
+        ),
+        target_object=_bgp_peer_endpoint(device=device, vrf=vrf, afi_safi=family, peer=peer),
+        origin=RelationOrigin.OBSERVATION_DERIVED,
+        source_refs=(record.evidence_id,),
+        version_anchor=record.version,
+    )
+
+
 def _policy_bindings_from_config(
-    observation: ObservationRecord, evidence: Sequence[EvidenceRecord]
+    observation: ObservationRecord, evidence: Sequence[EvidenceRecord],
 ) -> tuple[NetworkRelation, ...]:
     """Project each explicit binding statement using its own evidence and anchor."""
-    relations = []
-    device = observation.device.strip().upper()
-    for record in evidence:
-        fact = record.fact
-        if (
-            record.case_id != observation.case_id
-            or record.observation_id != observation.observation_id
-            or record.origin is not EvidenceOrigin.EXPLICIT_CONFIG
-            or record.capability != READ_DEVICE_CONFIG
-            or record.semantic_model_version != CONFIG_SEMANTIC_MODEL_VERSION
-            or record.source_span is None
-            or record.source_config_digest is None
-            or record.source_config_digest != observation.payload.get("source_config_digest")
-            or fact.get("kind") != "peer_policy_binding"
-            or fact.get("device") != device
-        ):
-            continue
-        direction = fact.get("direction")
-        vrf, family, peer, policy = (
-            fact.get("vrf"), fact.get("afi_safi"), fact.get("peer"), fact.get("policy")
-        )
-        if (
-            not isinstance(vrf, str)
-            or not isinstance(family, str)
-            or not isinstance(peer, str)
-            or not isinstance(policy, str)
-            or direction not in ("in", "out")
-            or record.subject_key != json_domain(["BGP_PEER", device, vrf, family, peer])
-        ):
-            continue
-        relations.append(NetworkRelation(
-            relation_id=f"relation:route-map-binding:{record.evidence_id}",
-            case_id=record.case_id,
-            kind=NetworkRelationKind.CONFIG_DEPENDENCY,
-            relation_type=NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
-            source_object=ObjectRef(
-                object_type=ObjectType.ROUTING_POLICY,
-                identity={
-                    "device": device,
-                    "vrf": vrf,
-                    "afi_safi": family,
-                    "stage": "bgp_import" if direction == "in" else "bgp_export",
-                    "policy_name": policy,
-                },
-            ),
-            target_object=_bgp_peer_endpoint(device=device, vrf=vrf, afi_safi=family, peer=peer),
-            origin=RelationOrigin.OBSERVATION_DERIVED,
-            source_refs=(record.evidence_id,),
-            version_anchor=record.version,
-        ))
-    return tuple(relations)
+    return tuple(
+        relation for record in evidence
+        if record.case_id == observation.case_id
+        and record.observation_id == observation.observation_id
+        and record.source_config_digest == observation.payload.get("source_config_digest")
+        and record.fact.get("device") == observation.device.strip().upper()
+        and (relation := policy_binding_relation(record)) is not None
+    )
 
 
 def relations_from_bgp_peer_evidence(

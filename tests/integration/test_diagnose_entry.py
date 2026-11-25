@@ -1642,7 +1642,7 @@ async def test_goal_reference_repair_and_result_reuse(
             assert "Supervisor has no direct device-read tools" in instructions
             assert "initial audit report" not in instructions
             assert set(payload["verification_operations"]) <= {
-                "READ_BGP_ROUTE", "READ_BGP_PEER", "READ_DEVICE_CONFIG"
+                "READ_BGP_ROUTE", "READ_BGP_PEER", "READ_DEVICE_CONFIG", "READ_VRRP_STATUS"
             }
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -2123,3 +2123,294 @@ async def test_policy_verification_through_case_application(
         if change == "missing-list":
             assert any("CHECKER.DEPENDENCY_MISSING" in item.evidence_reasons.values()
                        for item in findings)
+
+
+@pytest.mark.parametrize(("binding", "polarity", "expected_dependency", "invalidate"), [
+    (True, "POSITIVE", None, False),
+    (True, "POSITIVE", None, True),
+    (True, "NEGATIVE", "DEPENDENCY_NOT_TRUE", False),
+    (False, "POSITIVE", "DEPENDENCY_PENDING", False),
+])
+async def test_p3_model_binding_activates_policy_from_one_config_read(
+    tmp_path, monkeypatch, fake_docker, binding, polarity, expected_dependency, invalidate,
+) -> None:
+    from fixtures.config_evidence import SAMPLE_BGP_RAW
+
+    from anthill.contracts.goals import ObligationStatus, VerificationObligation, VerificationReport
+    from anthill.contracts.relations import NetworkRelationType
+    from anthill.evidence.ledger import InvalidationKind
+
+    raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
+    if not binding:
+        raw = raw.replace("  neighbor 192.0.2.6 route-map FROM-ISP in\n", "")
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p3-binding.sqlite")
+    case_id = "case:p3-binding"
+    ledger = InMemoryEvidenceLedger()
+    monkeypatch.setattr("anthill.case.application.InMemoryEvidenceLedger", lambda: ledger)
+    common = {"device": "CE", "vrf": "default", "afi_safi": "ipv4"}
+    peer = common | {"peer": "192.0.2.6"}
+    policy = common | {"policy_name": "FROM-ISP", "stage": "bgp_import"}
+    target = peer | policy
+    relation_claim = {
+        "predicate": "RELATION_EXISTS", "polarity": polarity,
+        "subject": {"object_type": "BGP_PEER", "identity": peer},
+        "scope": {"device": "CE"},
+        "args": {
+            "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+            "policy": {"object_type": "ROUTING_POLICY", "identity": policy},
+        },
+    }
+    policy_claim = {
+        "predicate": "POLICY_EVALUATES_TO",
+        "subject": {"object_type": "ROUTING_POLICY", "identity": policy},
+        "scope": {"device": "CE"},
+        "args": {
+            "policy_name": "FROM-ISP", "input_prefix": PREFIX, "expected_action": "DENY",
+        },
+    }
+    verifier_rounds: list[int] = []
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                caps = {item["predicate"]: item for item in payload["verification_capabilities"]}
+                assert caps["RELATION_EXISTS"]["authorized_operations"] == ["READ_DEVICE_CONFIG"]
+                assert caps["IN_SET"]["checker_installed"]
+                assert "SET_CONTAINS" not in caps
+                progress = payload["progress"]
+                goal_id = payload["goal"].goal_id
+                verifier_rounds.append(progress.rounds)
+                if not progress.obligations:
+                    return schema.model_validate({
+                        "goal_id": goal_id,
+                        "claims": [{
+                            "role": "DEPENDENCY",
+                            "relevance": "Confirm the explicit import binding.",
+                            "claim": relation_claim,
+                        }],
+                    })
+                if len(progress.obligations) == 1:
+                    (predecessor,) = progress.obligations
+                    return schema.model_validate({
+                        "goal_id": goal_id,
+                        "claims": [{
+                            "role": "DECISIVE", "relevance": "Evaluate the bound policy.",
+                            "requires_true": [predecessor.obligation_id], "claim": policy_claim,
+                        }],
+                    })
+                assert expected_dependency is not None
+                assert progress.obligations[-1].reason_code == expected_dependency
+                return schema.model_validate({
+                    "goal_id": goal_id, "stopping_rationale": "Binding is not confirmed true.",
+                })
+
+            revision = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            state = {
+                "hypotheses": [{
+                    "ref": "H1", "mechanism": "Configured import policy might deny the prefix.",
+                    "rationale": "Determine whether the exact binding and policy support this.",
+                }],
+                "critical_unknowns": [{
+                    "ref": "U1", "question": "How does the bound import policy handle the prefix?",
+                    "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
+                }],
+            }
+            if revision != 0:
+                if invalidate:
+                    (ref,) = [
+                        ref for summary in context.finding_summary
+                        if summary.finding.checker_id == "core.route-map-bound-to-peer.v1"
+                        for ref in summary.finding.evidence_refs
+                    ]
+                    ledger.mark_invalid(ref, "binding superseded", kind=InvalidationKind.SUPERSEDED)
+                return schema.model_validate({**state, "abstain": "Root cause not established."})
+            return schema.model_validate({
+                **state,
+                "verify_hypothesis": {
+                    "requested_operation": "READ_DEVICE_CONFIG",
+                    "targets": [target, policy | {"prefix": PREFIX}],
+                    "goal": {
+                        "goal_id": "goal:p3-binding", "case_id": case_id,
+                        "diagnosis_revision": revision,
+                        "question": "What is the model action of the confirmed import binding?",
+                        "purpose": "RESOLVE_CAUSAL_LINK",
+                        "requested_scope_ref": context.investigation_scope.scope_id,
+                        "evaluation_context_ref": f"eval:{case_id}",
+                        "expected_decision_impact": "Distinguish binding from configured action.",
+                        "critical_unknown_refs": ["U1"],
+                    },
+                },
+            })
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p3-binding",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+        requested_read_devices={"CE"}, protocol_domains=frozenset({"bgp"}),
+    ))
+    assert result.status is CaseStatus.ABSTAINED
+    reports = [
+        VerificationReport.model_validate(event["payload"])
+        for event in result.diagnosis_trace if event["kind"] == "verification_report"
+    ]
+    (report,) = reports
+    recovered = recover_diagnosis_trace(SQLiteDomainStore(tmp_path / "p3-binding.sqlite"), case_id)
+    obligation_rows = recovered["verification_obligations"]
+    assert isinstance(obligation_rows, list)
+    first, second = report.obligations
+    recovered_first, recovered_second = [
+        VerificationObligation.model_validate(item) for item in obligation_rows
+    ]
+    if invalidate:
+        assert recovered_first.status is recovered_second.status is ObligationStatus.INVALIDATED
+        assert recovered_second.reason_code == "DEPENDENCY_PENDING"
+        assert recovered_first.finding_ref is recovered_second.finding_ref is None
+    else:
+        assert (recovered_first, recovered_second) == (first, second)
+    assert second.requires_true == (first.obligation_id,)
+    assert len(verifier_rounds) >= 2
+    assert len(report.observation_refs) == 1
+
+    with store.transaction(write=False) as tx:
+        stored = {finding.finding_id: finding for finding in tx.findings(case_id)}
+        evidence = {
+            record.evidence_id: record for record in tx.evidence(case_id, include_invalid=True)
+        }
+        relations = tx.network_view(case_id).relations
+        observations = tx.observations(case_id)
+    (obs,) = [item for item in observations if item.operation == "READ_DEVICE_CONFIG"]
+    assert obs.observation_id == report.observation_refs[0]
+    if binding:
+        witness = stored[first.finding_ref or ""]
+        assert witness.predicate_truth is TruthValue.TRUE
+        assert witness.assertion_truth is (
+            TruthValue.TRUE if polarity == "POSITIVE" else TruthValue.FALSE
+        )
+        (witness_ref,) = witness.evidence_refs
+        assert evidence[witness_ref].source_span
+        assert any(
+            relation.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER
+            and relation.source_refs == (witness_ref,) for relation in relations
+        )
+    else:
+        assert first.finding_ref is None
+        assert any(f.predicate_truth is TruthValue.UNKNOWN for f in stored.values())
+
+    if expected_dependency is not None:
+        assert report.stop_reason != "GOAL_ANSWERED"
+        assert second.status is ObligationStatus.BLOCKED
+        assert second.reason_code == expected_dependency
+        assert second.finding_ref is None
+    else:
+        assert report.stop_reason == "GOAL_ANSWERED"
+        assert first.status is second.status is ObligationStatus.DISCHARGED
+        action = stored[second.finding_ref or ""]
+        assert action.assertion_truth is TruthValue.TRUE
+        assert all(
+            evidence[ref].observation_id == obs.observation_id for ref in action.evidence_refs
+        )
+
+
+async def test_p3_peer_membership_and_equality_share_one_device_read(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from anthill.contracts.goals import VerificationPlanProposal
+
+    peer = "192.0.2.6"
+    raw = json.dumps({peer: {"bgpState": "Active"}})
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p3-peer.sqlite")
+    subject = {"object_type": "BGP_PEER", "identity": {
+        "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer,
+    }}
+    plan = VerificationPlanProposal.model_validate({
+        "goal_id": "pending",
+        "claims": [
+            {"role": "DECISIVE", "relevance": "Check the observed FSM state.", "claim": {
+                "subject": subject, "scope": {"device": "CE"},
+                "predicate": predicate, "args": {"attribute": "session_state", **args},
+            }}
+            for predicate, args in (
+                ("IN_SET", {"expected_values": ["IDLE", "Active", "Idle"]}),
+                ("EQUALS", {"expected": "Established"}),
+            )
+        ],
+    })
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, plans=[plan],
+    ).start(StartDiagnosisCommand(
+        case_id="case:p3-peer", scenario_id="p3-peer",
+        question=f"BGP peer {peer} on CE is down.",
+        requested_read_devices={"CE"}, protocol_domains=frozenset({"bgp"}),
+    ))
+    assert "status: ANSWERED" in (result.rendered_answer or "")
+    with store.transaction(write=False) as tx:
+        findings = {f.checker_id: f for f in tx.findings(result.case_id)
+                    if f.assertion_truth is not TruthValue.UNKNOWN}
+        assert findings["core.in-set.v1"].assertion_truth is TruthValue.TRUE
+        assert findings["core.equals.v1"].assertion_truth is TruthValue.FALSE
+        assert findings["core.in-set.v1"].evidence_refs == findings["core.equals.v1"].evidence_refs
+        (obs,) = tx.observations(result.case_id)
+        assert obs.operation == "READ_BGP_PEER"
+
+
+async def test_p3_compare_observed_vrrp_priority_through_case_application(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from anthill.contracts.goals import VerificationPlanProposal
+
+    raw = json.dumps([{
+        "interface": "eth1", "vrid": 42, "version": 3,
+        "v4": {"effectivePriority": 100, "status": "Backup"},
+        "v6": {"effectivePriority": 200, "status": "Master"},
+    }])
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p3-vrrp.sqlite")
+    plan = VerificationPlanProposal.model_validate({
+        "goal_id": "pending",
+        "claims": [
+            {"role": "DECISIVE", "relevance": "Check VRRP effective priority.", "claim": {
+                "predicate": "COMPARE",
+                "subject": {"object_type": "VRRP_INSTANCE", "identity": {
+                    "device": "CE", "interface": "eth1", "vrid": "42", "family": "ipv4",
+                }},
+                "scope": {"device": "CE"},
+                "args": {"attribute": "effective_priority", "op": op, "value": 100},
+            }}
+            for op in ("LT", "LE")
+        ],
+    })
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, plans=[plan],
+    ).start(StartDiagnosisCommand(
+        case_id="case:p3-vrrp", scenario_id="p3-vrrp",
+        question="VRRP dual-master on CE, group 42 on eth1.",
+        requested_read_devices={"CE"}, protocol_domains=frozenset({"vrrp"}),
+    ))
+    assert "status: ANSWERED" in (result.rendered_answer or "")
+    with store.transaction(write=False) as tx:
+        results = [f for f in tx.findings(result.case_id)
+                   if f.assertion_truth is not TruthValue.UNKNOWN]
+        assert {f.assertion_truth for f in results} == {TruthValue.TRUE, TruthValue.FALSE}
+        assert {tuple(f.evidence_refs) for f in results} == {
+            (record.evidence_id,) for record in tx.evidence(result.case_id)
+        }
+        (obs,) = tx.observations(result.case_id)
+        assert obs.operation == "READ_VRRP_STATUS"

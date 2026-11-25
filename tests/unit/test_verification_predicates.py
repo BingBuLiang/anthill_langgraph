@@ -247,8 +247,8 @@ def test_unregistered_predicate_and_unregistered_pair_read_differently() -> None
     r"""两种缺失的下一步不同，错误信息必须分开（Q8 的失败阶段原则）。"""
     registry = build_first_registry()
 
-    with pytest.raises(InvalidClaim, match="predicate not registered: RELATION_EXISTS"):
-        registry.require(PredicateName.RELATION_EXISTS, ObjectType.BGP_PEER)
+    with pytest.raises(InvalidClaim, match="predicate not registered: SET_CONTAINS"):
+        registry.require(PredicateName.SET_CONTAINS, ObjectType.BGP_PEER)
     with pytest.raises(InvalidClaim, match="registered only for ROUTING_POLICY"):
         registry.require(PredicateName.POLICY_EVALUATES_TO, ObjectType.BGP_ROUTE)
 
