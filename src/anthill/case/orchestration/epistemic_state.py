@@ -72,6 +72,7 @@ class HypothesisSnapshot:
     mechanism: str = ""
     necessary_unknown_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    span_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +222,10 @@ class EpistemicState:
                 if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "evidence_refs", ()))
             )
+            span_refs = (
+                tuple(hypothesis.get("span_refs", ())) if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "span_refs", ()))
+            )
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
@@ -230,6 +235,7 @@ class EpistemicState:
                 or previous.necessary_unknown_refs != necessary_refs
                 or previous.finding_refs != finding_refs
                 or previous.evidence_refs != evidence_refs
+                or previous.span_refs != span_refs
                 or previous.fault_targets != fault_targets
                 or previous.explanation_status != explanation_status
                 or previous.supported_findings != supported_findings
@@ -250,6 +256,7 @@ class EpistemicState:
                     necessary_unknown_refs=necessary_refs,
                     finding_refs=finding_refs,
                     evidence_refs=evidence_refs,
+                    span_refs=span_refs,
                     fault_targets=fault_targets,
                     explanation_status=explanation_status,
                     supported_findings=supported_findings,
@@ -366,6 +373,7 @@ class EpistemicState:
                 mechanism=track.current.mechanism,
                 finding_refs=track.current.finding_refs,
                 evidence_refs=track.current.evidence_refs,
+                span_refs=track.current.span_refs,
                 fault_targets=track.current.fault_targets,
                 explanation_status=track.current.explanation_status,
                 supported_findings=track.current.supported_findings,

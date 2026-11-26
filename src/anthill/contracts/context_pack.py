@@ -17,6 +17,7 @@ from anthill.contracts.enums import (
     ObservationStatus,
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
@@ -359,6 +360,7 @@ class HypothesisStateSummary(StrictModel):
     mechanism: str = ""
     finding_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    span_refs: tuple[str, ...] = ()
     fault_targets: tuple[str, ...] = ()
     explanation_status: str | None = None
     supported_findings: tuple[str, ...] = ()
@@ -506,5 +508,8 @@ class ContextPack(StrictModel):
     discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
     observation_summary: tuple[ObservationSummary, ...] = ()
+    retained_spans: tuple[EvidenceSpan, ...] = ()
+    evidence_access_options: dict[str, JsonValue] = {}
+    evidence_access_feedback: dict[str, JsonValue] | None = None
     omitted_evidence: int = 0
     omitted_findings: int = 0

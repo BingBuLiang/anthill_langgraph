@@ -75,6 +75,7 @@ from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_progress import DiscoveryAttempt
 from anthill.case.discovery_recovery import DiscoveryRecovery, recover_discovery
 from anthill.case.discovery_state import DiscoveryBinding
+from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
@@ -253,6 +254,7 @@ class VerificationCaseApplication:
         discovery_reads: int = 2,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
+        allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         semantics_directory: Path | None = None,
     ) -> None:
@@ -273,6 +275,7 @@ class VerificationCaseApplication:
             raise ContractViolation("live diagnosis and development agent overrides are exclusive")
         self._domain_store = domain_store
         self._model_factory = model_factory
+        self._allow_model_raw_output = allow_model_raw_output
         directory = (
             semantics_directory if semantics_directory is not None
             else Path(__file__).resolve().parents[3] / "config/semantics"
@@ -694,6 +697,7 @@ class VerificationCaseApplication:
                 epochs=epochs, ledger=ledger, model=model, trace=trace, discovery=discovery,
                 quotas=self._quotas, max_rounds=self._max_rounds,
                 read_wall_time_seconds=self._wall_time_seconds,
+                allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,
                     permissions=ReadPermissionPolicy(
@@ -1080,7 +1084,7 @@ class VerificationCaseApplication:
         local_quotas = {
             resource: amount
             for resource in self._quotas
-            if (amount := budget.available(resource)) > 0
+            if resource not in ACCESS_LIMITS and (amount := budget.available(resource)) > 0
         }
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")

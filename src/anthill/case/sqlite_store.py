@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -39,13 +39,19 @@ from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatu
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.observations import ObservationRecord, OutputStream
+from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
-from anthill.network.raw_outputs import RawOutputError, RawOutputStore, RawOutputWindow
+from anthill.network.raw_outputs import (
+    RawOutputError,
+    RawOutputStore,
+    RawOutputWindow,
+    RawSearchPage,
+)
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
@@ -86,18 +92,13 @@ class SQLiteDomainStore:
     def raw_outputs(self, case_id: str) -> RawOutputStore:
         return RawOutputStore(self.path.with_name(f"{self.path.name}.raw_outputs"), case_id)
 
-    def read_raw_output(
+    def authorized_raw_ref(
         self,
         case: CaseRecord,
         observation_id: str,
         stream: OutputStream,
-        *,
-        byte_range: tuple[int, int] | None = None,
-        line: int | None = None,
-        before: int = 0,
-        after: int = 0,
-    ) -> RawOutputWindow:
-        """Read material resolved through a trusted Case and its committed Observation."""
+    ) -> tuple[ObservationRecord, RawOutputRef]:
+        """Resolve an authorized, committed stream in its Case."""
         with self.transaction(write=False) as tx:
             try:
                 current = tx.get(case.case_id)
@@ -119,16 +120,43 @@ class SQLiteDomainStore:
         ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
         if ref is None:
             raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
+        return observation, ref
+
+    def read_raw_output(
+        self,
+        case: CaseRecord,
+        observation_id: str,
+        stream: OutputStream,
+        *,
+        byte_range: tuple[int, int] | None = None,
+        line: int | None = None,
+        before: int = 0,
+        after: int = 0,
+        account: Callable[[int], None] | None = None,
+    ) -> RawOutputWindow:
+        """Read material resolved through a trusted Case and committed Observation."""
+        _, ref = self.authorized_raw_ref(case, observation_id, stream)
         outputs = self.raw_outputs(case.case_id)
         if byte_range is not None and line is None and before == after == 0:
-            window = outputs.read_range(ref.digest, ref.captured_bytes, *byte_range)
+            window = outputs.read_range(
+                ref.digest, ref.captured_bytes, *byte_range, account=account,
+            )
         elif line is not None and byte_range is None:
             window = outputs.read_lines(
-                ref.digest, ref.captured_bytes, line, before=before, after=after,
+                ref.digest, ref.captured_bytes, line, before=before, after=after, account=account,
             )
         else:
             raise RawOutputError("RAW_OUTPUT_SELECT_BYTE_RANGE_OR_LINE")
         return replace(window, observation_id=observation_id, ref=ref)
+
+    def search_raw_output(
+        self, case: CaseRecord, observation_id: str, stream: OutputStream,
+        needle: bytes, start: int, end: int, *, account: Callable[[int], None],
+    ) -> RawSearchPage:
+        _, ref = self.authorized_raw_ref(case, observation_id, stream)
+        return self.raw_outputs(case.case_id).search(
+            ref.digest, ref.captured_bytes, needle, start, end, account=account,
+        )
 
     def orphan_raw_digests(self, case_id: str) -> frozenset[str]:
         """Read-only diagnostic snapshot. A publisher may still be committing a reference."""
@@ -405,6 +433,69 @@ class DomainTransaction:
             (case_id, observation_id),
         ).fetchone()
         return ObservationRecord.model_validate_json(row["payload"]) if row else None
+
+    def observation_page(
+        self, case_id: str, after: int, filters: dict[str, str],
+    ) -> tuple[tuple[int, ObservationRecord], ...]:
+        fields = {
+            "device": "$.device", "capability": "$.operation", "vrf": "$.request.scope.vrf",
+            "archive_status": "$.raw_archive_status", "afi_safi": "$.request.scope.afi_safi",
+            "table": "$.request.scope.table", "section": "$.request.args.section",
+        }
+        conditions = ["case_id = ?", "rowid > ?"]
+        values: list[str | int] = [case_id, after]
+        for key, value in filters.items():
+            if key == "stream":
+                conditions.append(
+                    "EXISTS (SELECT 1 FROM json_each(payload, '$.raw_output_refs') "
+                    "WHERE json_extract(value, '$.stream') = ?)"
+                )
+            else:
+                conditions.append("json_extract(payload, ?) = ?")
+                values.append(fields[key])
+            values.append(value)
+        where = " AND ".join(conditions)
+        rows = self._db.execute(
+            f"SELECT rowid, payload FROM observations WHERE {where} ORDER BY rowid LIMIT 13",
+            values,
+        )
+        return tuple(
+            (row["rowid"], ObservationRecord.model_validate_json(row["payload"])) for row in rows
+        )
+
+    def span(self, case_id: str, span_id: str) -> EvidenceSpan | None:
+        row = self._db.execute(
+            "SELECT payload FROM evidence_spans WHERE case_id = ? AND span_id = ?",
+            (case_id, span_id),
+        ).fetchone()
+        return EvidenceSpan.model_validate_json(row["payload"]) if row else None
+
+    def spans(self, case_id: str, *, limit: int = 12) -> tuple[EvidenceSpan, ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM evidence_spans WHERE case_id = ? ORDER BY rowid DESC LIMIT ?",
+            (case_id, limit),
+        )
+        return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
+
+    def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
+        existing = self.span(case_id, span.span_id)
+        if existing is not None:
+            return existing, False
+        rows = self._db.execute(
+            "SELECT payload FROM evidence_spans WHERE case_id = ? AND observation_id = ?",
+            (case_id, span.observation_id),
+        )
+        prior = [EvidenceSpan.model_validate_json(row["payload"]) for row in rows]
+        if len(prior) >= 8 or (
+            sum(row.end_byte - row.start_byte for row in prior)
+            + span.end_byte - span.start_byte > 8192
+        ):
+            raise ContractViolation("SPAN_RETENTION_LIMIT")
+        self._db.execute(
+            "INSERT INTO evidence_spans VALUES (?, ?, ?, ?)",
+            (case_id, span.span_id, span.observation_id, span.model_dump_json()),
+        )
+        return span, True
 
     def append_observation(self, record: ObservationRecord) -> None:
         self._db.execute(

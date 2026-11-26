@@ -3587,3 +3587,197 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         assert not reopened.orphan_raw_digests(case_id)
         if mode == "parser-crash":
             assert observation.normalization_error == "PARSER_FAILED"
+
+
+async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from dataclasses import replace
+
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.contracts.goals import VerificationReport
+
+    raw = (
+        "! header for this experiment\r\n"
+        "interface Vlanif120\r\n ip address 10.1.120.2 255.255.255.0\r\n"
+        " vrrp vrid 1 virtual-ip 10.1.120.1\r\n! end\r\n"
+    )
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {
+        f"clab-{LAB}-{device}": {"stdout": inspect_row(device)}
+        for device in ("ce", "isp")
+    }}
+    data["exec"] = {"stdout": raw}
+    fake_docker.configure(data)
+    environment = replace(LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    ), raw_only_operations=frozenset({"READ_DEVICE_CONFIG"}))
+    store = SQLiteDomainStore(tmp_path / "p0c.sqlite")
+    case_id = "case:p0c"
+    obs: list[str] = []
+    spans: list[str] = []
+    receipt = cursor = None
+    verifier_round = 0
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal receipt, cursor, verifier_round
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                assert "Raw text" in instructions
+                goal = payload["goal"]
+                assert list(goal.span_refs) == spans
+                plan = {"goal_id": goal.goal_id}
+                rev = verifier_round
+                verifier_round += 1
+                feedback = payload.get("evidence_access_feedback")
+                if rev == 0:
+                    return schema.model_validate(plan | {
+                        "inspect_evidence": {"operation": "retain", "receipt_id": receipt},
+                    })
+                if rev == 1:
+                    assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+                    return schema.model_validate(plan | {
+                        "inspect_evidence": {"operation": "selected", "span_id": spans[0]},
+                    })
+                if rev == 2:
+                    assert feedback["windows"][0]["observation_id"] == obs[0]
+                    assert "10.1.120.2" in feedback["windows"][0]["text"]
+                    return schema.model_validate(plan | {
+                        "inspect_evidence": {"operation": "selected", "span_id": spans[1]},
+                    })
+                if rev == 3:
+                    assert feedback["windows"][0]["observation_id"] == obs[1]
+                    return schema.model_validate(plan | {
+                        "inspect_evidence": {
+                            "operation": "read", "observation_ids": [obs[1]], "stream": "stdout",
+                            "line": 2, "before": 1, "after": 2,
+                        },
+                    })
+                assert "header for this experiment" in feedback["windows"][0]["text"]
+                return schema.model_validate(plan | {
+                    "stopping_rationale": "The shared text does not establish an actual conflict.",
+                })
+
+            assert role == "diagnosis.general"
+            rev = payload["diagnosis_revision"]
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            reply = ctx.evidence_access_feedback
+            def inspect(**action):
+                return schema.model_validate(turn | {"inspect_evidence": action})
+
+            if rev in {0, 1, 2}:
+                if rev == 2:
+                    assert payload["admission_feedback"]["code"] == (
+                        "RAW_OBSERVATION_ALREADY_AVAILABLE"
+                    )
+                return schema.model_validate(turn | {
+                    "read_network": {
+                        "device": "CE" if rev < 2 else "ISP",
+                        "operation": "READ_DEVICE_CONFIG",
+                        "args": {"section": "bgp"},
+                        "purpose": "Compare the interface configuration.",
+                    },
+                })
+            if rev == 3:
+                assert ctx.remaining_budget[BudgetResource.NETWORK_READ] == 0
+                return inspect(operation="list_observations", capability="READ_DEVICE_CONFIG")
+            if rev == 4:
+                assert reply is not None and not reply["normalized_evidence_refs"]
+                obs.extend(row["observation_id"] for row in reply["observations"])
+                assert [row["device"] for row in reply["observations"]] == ["CE", "ISP"]
+                assert all(row["normalization_status"] == "UNSUPPORTED"
+                           for row in reply["observations"])
+                return inspect(operation="search", query="Vlanif120", observation_ids=obs,
+                               stream="stdout")
+            if rev == 5:
+                (window,) = reply["windows"]
+                assert window["match_start"] == raw.encode().index(b"Vlanif120")
+                assert window["observation_id"] == obs[0]
+                cursor = reply["next_cursor"]
+                return inspect(operation="read", observation_ids=[obs[0]], stream="stdout",
+                               line=2, after=2)
+            if rev == 6:
+                (window,) = reply["windows"]
+                assert window["text"].startswith("interface Vlanif120\r\n")
+                receipt = window["receipt_id"]
+                return inspect(operation="retain", receipt_id=receipt)
+            if rev == 7:
+                spans.append(reply["span"]["span_id"])
+                return inspect(operation="search", query="Vlanif120", observation_ids=obs,
+                               stream="stdout", cursor=cursor)
+            if rev == 8:
+                (window,) = reply["windows"]
+                assert window["observation_id"] == obs[1]
+                return inspect(operation="read", observation_ids=[obs[1]], stream="stdout",
+                               line=2, after=2)
+            if rev == 9:
+                (window,) = reply["windows"]
+                return inspect(operation="retain", receipt_id=window["receipt_id"],
+                               byte_range=(window["start_byte"], window["end_byte"] - 2))
+            if rev == 10:
+                spans.append(reply["span"]["span_id"])
+                assert len(set(spans)) == 2 and not ctx.finding_summary
+                return schema.model_validate({
+                    "hypotheses": [{
+                        "ref": "H1",
+                        "mechanism": "The shared configured IP could cause a conflict.",
+                        "rationale": "Both archives contain the same interface address.",
+                        "span_refs": spans,
+                    }],
+                    "critical_unknowns": [{
+                        "ref": "U1", "question": "Do both addresses share a broadcast domain?",
+                        "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
+                    }],
+                    "verify_hypothesis": {
+                        "requested_operation": "READ_DEVICE_CONFIG", "targets": [{"device": "CE"}],
+                        "goal": {
+                            "goal_id": "goal:p0c", "case_id": case_id,
+                            "diagnosis_revision": rev, "purpose": "RESOLVE_CAUSAL_LINK",
+                            "question": "Can the proposed address conflict be verified?",
+                            "requested_scope_ref": ctx.investigation_scope.scope_id,
+                            "evaluation_context_ref": f"eval:{case_id}",
+                            "expected_decision_impact": "Establish whether the settings conflict.",
+                            "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U1"],
+                            "span_refs": spans,
+                        },
+                    },
+                })
+            report = payload["feedback"]
+            assert isinstance(report, VerificationReport)
+            assert report.stop_reason == "PLANNER_STOP_SUGGESTED"
+            assert not report.observation_refs and not report.finding_refs
+            assert list(ctx.epistemic_state.hypotheses[0].span_refs) == spans
+            return schema.model_validate(turn | {
+                "abstain": "The actual broadcast domain and conflict remain unknown.",
+            })
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        allow_model_raw_output=True, model_factory=lambda _: Model(),
+        quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 2},
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p0c",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert len([call for call in fake_docker.calls() if "vtysh" in call]) == 2
+    reopened = SQLiteDomainStore(store.path)
+    with reopened.transaction(write=False) as tx:
+        assert not tx.evidence(case_id) and not tx.findings(case_id)
+        retained = tx.spans(case_id)
+        assert {span.span_id for span in retained} == set(spans)
+        assert {span.observation_id for span in retained} == set(obs)
+        assert len({span.blob_digest for span in retained}) == 1
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 2
+        assert budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] > len(raw) * 4
+        assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
+    events = [e for e in result.diagnosis_trace if e["kind"].startswith("evidence_")]
+    assert any(e["kind"] == "evidence_window_delivered" for e in events)
+    assert "10.1.120.2" not in json.dumps(events)

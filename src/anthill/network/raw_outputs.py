@@ -3,7 +3,7 @@
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -38,6 +38,13 @@ class RawOutputWindow:
     @property
     def text(self) -> str:
         return self.data.decode("utf-8", errors="replace")
+
+
+@dataclass(frozen=True, slots=True)
+class RawSearchPage:
+    scanned_until: int
+    next_offset: int | None
+    windows: tuple[tuple[int, RawOutputWindow], ...]
 
 
 @contextmanager
@@ -77,7 +84,9 @@ class RawOutputStore:
             yield base
 
     @staticmethod
-    def _read(blob_dir: int, digest: str, size: int) -> bytes:
+    def _read(
+        blob_dir: int, digest: str, size: int, account: Callable[[int], None] | None = None,
+    ) -> bytes:
         fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=blob_dir)
         with os.fdopen(fd, "rb") as stream:
             metadata = os.fstat(stream.fileno())
@@ -85,8 +94,11 @@ class RawOutputStore:
                 raise RawOutputError("RAW_OUTPUT_UNSAFE_FILE")
             if metadata.st_size != size:
                 raise RawOutputError("RAW_OUTPUT_SIZE_MISMATCH")
-            data = stream.read(size + 1)
-        if len(data) != size or sha256(data).hexdigest() != digest:
+            data = stream.read(size)
+            final_size = os.fstat(stream.fileno()).st_size
+        if account is not None:
+            account(len(data))
+        if final_size != size or len(data) != size or sha256(data).hexdigest() != digest:
             raise RawOutputError("RAW_OUTPUT_DIGEST_MISMATCH")
         return data
 
@@ -129,7 +141,9 @@ class RawOutputStore:
             raise RawOutputError("RAW_OUTPUT_WRITE_FAILED") from exc
         return digest
 
-    def _verified(self, digest: str, size: int) -> bytes:
+    def _verified(
+        self, digest: str, size: int, account: Callable[[int], None] | None = None,
+    ) -> bytes:
         if (
             not isinstance(digest, str) or not _SHA256.fullmatch(digest)
             or type(size) is not int or not 0 <= size <= MAX_CAPTURE_BYTES
@@ -137,29 +151,33 @@ class RawOutputStore:
             raise RawOutputError("RAW_OUTPUT_INVALID_REFERENCE")
         try:
             with self._base() as base, _directory(digest[:2], parent=base) as blob_dir:
-                return self._read(blob_dir, digest, size)
+                return self._read(blob_dir, digest, size, account)
         except FileNotFoundError as exc:
             raise RawOutputError("RAW_OUTPUT_MISSING") from exc
         except OSError as exc:
             raise RawOutputError("RAW_OUTPUT_READ_FAILED") from exc
 
-    def read_range(self, digest: str, size: int, start: int, end: int) -> RawOutputWindow:
+    def read_range(
+        self, digest: str, size: int, start: int, end: int, *,
+        account: Callable[[int], None] | None = None,
+    ) -> RawOutputWindow:
         if any(type(value) is not int for value in (start, end, size)) or not (
             0 <= start <= end <= size and end - start <= MAX_WINDOW_BYTES
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
-        data = self._verified(digest, size)
+        data = self._verified(digest, size, account)
         return RawOutputWindow(start, data[start:end], len(data))
 
     def read_lines(
         self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,
+        account: Callable[[int], None] | None = None,
     ) -> RawOutputWindow:
         """Return a window of LF-delimited lines with 1-based line numbers."""
         if any(type(value) is not int for value in (line, before, after)) or not (
             line >= 1 and 0 <= before <= 100 and 0 <= after <= 100
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
-        data = self._verified(digest, size)
+        data = self._verified(digest, size, account)
         first = max(1, line - before)
         start = center = 0
         for current in range(1, line):
@@ -181,6 +199,32 @@ class RawOutputStore:
         if center - start >= MAX_WINDOW_BYTES:
             start, first = center, line
         return RawOutputWindow(start, data[start:min(end, start + MAX_WINDOW_BYTES)], size, first)
+
+    def search(
+        self, digest: str, size: int, needle: bytes, start: int, end: int, *,
+        account: Callable[[int], None] | None = None,
+    ) -> RawSearchPage:
+        if not 0 <= start <= end <= size or not 0 < len(needle) <= 256:
+            raise RawOutputError("RAW_OUTPUT_INVALID_SEARCH")
+        data = self._verified(digest, size, account)
+        limit = min(start + 65_536, end)
+        overlap = min(end, limit + len(needle) - 1)
+        windows = []
+        cursor = start
+        while len(windows) < 10:
+            match = data.find(needle, cursor, overlap)
+            if match < 0 or match >= limit:
+                cursor = limit
+                break
+            left = data.rfind(b"\n", max(0, match - 64), match) + 1
+            left = max(left, match - 64)
+            right = match + len(needle)
+            newline = data.find(b"\n", right, min(size, right + 64))
+            right = newline + 1 if newline >= 0 else min(size, right + 64)
+            windows.append((match, RawOutputWindow(left, data[left:right], size)))
+            cursor = match + 1
+        scanned = min(overlap, cursor + len(needle) - 1)
+        return RawSearchPage(scanned, cursor if cursor < end else None, tuple(windows))
 
     def digests(self) -> frozenset[str]:
         """Read-only inventory for orphan auditing. Ignores staging files."""

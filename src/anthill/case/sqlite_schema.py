@@ -144,6 +144,17 @@ MIGRATIONS = (
         PRIMARY KEY (case_id, sequence)
     );
     """,
+    """
+    CREATE TABLE evidence_spans (
+        case_id TEXT NOT NULL,
+        span_id TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, span_id),
+        FOREIGN KEY (case_id, observation_id) REFERENCES observations(case_id, observation_id)
+    );
+    CREATE INDEX evidence_spans_source ON evidence_spans (case_id, observation_id);
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

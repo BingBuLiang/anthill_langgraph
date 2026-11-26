@@ -13,6 +13,7 @@ from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisReadProposal
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import ProposalText, VerificationReport
 from anthill.contracts.scopes import ScopeExpansionRequest
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -29,6 +30,7 @@ class Hypothesis(StrictModel):
     )
     rationale: ProposalText = Field(max_length=800)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     fault_targets: tuple[ProposalText, ...] = Field(
         default=(),
@@ -169,6 +171,7 @@ class DiagnosisTurn(StrictModel):
     verify_hypothesis: VerificationCall | None = None
     revise_scope: ScopeExpansionRequest | None = None
     read_network: DiagnosisReadProposal | None = None
+    inspect_evidence: EvidenceAction | None = None
     abstain: ProposalText | None = Field(default=None, max_length=1200)
 
     proposal: DiagnosisDecisionProposal | None = None
@@ -181,6 +184,8 @@ class DiagnosisTurn(StrictModel):
             return NextAction.REVISE_SCOPE
         if self.read_network:
             return NextAction.READ_NETWORK
+        if self.inspect_evidence:
+            return NextAction.INSPECT_EVIDENCE
         return NextAction.NONE
 
     @property
@@ -194,7 +199,8 @@ class DiagnosisTurn(StrictModel):
         actions = sum(
             action is not None
             for action in (
-                self.verify_hypothesis, self.revise_scope, self.read_network, self.abstain,
+                self.verify_hypothesis, self.revise_scope, self.read_network,
+                self.inspect_evidence, self.abstain,
             )
         )
         valid = {
@@ -267,6 +273,9 @@ class GeneralDiagnosisAgent:
         required_stop: Callable[[], str | None],
         verification_operations: frozenset[str],
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
+        inspect_evidence: Callable[[EvidenceAction], None] | None = None,
+        evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
+        evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
@@ -342,6 +351,9 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
+            evidence_feedback = evidence_input()
+            if evidence_feedback is not None:
+                pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
                 turn = await self._model.propose(
                     "diagnosis.general",
@@ -386,6 +398,7 @@ class GeneralDiagnosisAgent:
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
+            evidence_delivered(evidence_feedback, f"diagnosis:{revision}")
             admission_feedback = review_turn(turn, revision, stop_code)
             if admission_feedback is not None:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
@@ -424,6 +437,11 @@ class GeneralDiagnosisAgent:
                 if read_network is None:
                     raise RuntimeError("Diagnosis read dispatcher is unavailable")
                 await read_network(turn.read_network)
+                feedback = None
+            elif turn.inspect_evidence:
+                if inspect_evidence is None:
+                    raise RuntimeError("Evidence access dispatcher is unavailable")
+                inspect_evidence(turn.inspect_evidence)
                 feedback = None
             elif turn.abstain:
                 unavailable = isinstance(feedback, VerificationReport) and (

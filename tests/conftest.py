@@ -46,6 +46,7 @@ _FAKE_DOCKER = textwrap.dedent(
         print(f"unsupported fake docker call: {rest}", file=sys.stderr)
         raise SystemExit(126)
 
+    step = step.get("by_target", {}).get(rest[-1], step)
     time.sleep(float(step.get("delay", 0)))
     for stream in ("stdout", "stderr"):
         pipe = getattr(sys, stream).buffer

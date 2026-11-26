@@ -1,6 +1,7 @@
 """Bounded Goal execution using Host authority and deterministic verification."""
 
 from asyncio import timeout
+from collections.abc import Callable
 from json import dumps
 
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
@@ -14,6 +15,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
 )
 from anthill.contracts.evidence import Coverage, EvaluationContext
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     GoalResolutionStatus,
@@ -41,6 +43,7 @@ class HypothesisVerificationAgent:
         interpreter: ObservationInterpreter,
         max_rounds: int = 24,
         retry_rejected_claims: bool = False,
+        inspect_evidence: Callable[[EvidenceAction], bool] | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -49,6 +52,7 @@ class HypothesisVerificationAgent:
         self._gateway = gateway
         self._interpreter = interpreter
         self._max_rounds = max_rounds
+        self._inspect_evidence = inspect_evidence
         self._retry_rejected_claims = retry_rejected_claims
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
@@ -197,6 +201,7 @@ class HypothesisVerificationAgent:
                 self._host.planning_requirements(assignment),
             )
 
+        stalled_access = 0
         try:
             for rounds in range(1, self._max_rounds + 1):
                 try:
@@ -220,6 +225,17 @@ class HypothesisVerificationAgent:
                     gaps.add(str(exc))
                     stop = "INVALID_PLAN"
                     break
+
+                if proposal.inspect_evidence is not None:
+                    if proposal.goal_id != goal.goal_id or self._inspect_evidence is None:
+                        stop = "EVIDENCE_ACCESS_UNAVAILABLE"
+                        break
+                    new_material = self._inspect_evidence(proposal.inspect_evidence)
+                    stalled_access = 0 if new_material else stalled_access + 1
+                    if stalled_access >= 3:
+                        stop = "EVIDENCE_ACCESS_NO_PROGRESS"
+                        break
+                    continue
 
                 admission = self._host.admit(assignment, proposal)
                 if admission.plan_error is not None:

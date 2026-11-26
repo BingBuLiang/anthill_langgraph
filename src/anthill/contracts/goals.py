@@ -15,6 +15,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import Coverage, EvaluationContext
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scopes import InvestigationScope
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
@@ -45,6 +46,7 @@ class VerificationGoal(StrictModel):
     critical_unknown_refs: tuple[Ref, ...] = ()
     causal_link_refs: tuple[Ref, ...] = ()
     object_refs: tuple[Ref, ...] = ()
+    span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
     finding_refs: tuple[Ref, ...] = ()
     expected_decision_impact: str = Field(min_length=1)
@@ -65,6 +67,7 @@ class VerificationGoal(StrictModel):
             "causal_link_refs",
             "object_refs",
             "evidence_refs",
+            "span_refs",
             "finding_refs",
         ):
             refs = getattr(self, name)
@@ -270,10 +273,18 @@ class VerificationReferenceIssue(StrictModel):
 class _PlanEnvelope(StrictModel):
     goal_id: ProposalText
     discovery_intent: ProposalText | None = None
+    inspect_evidence: EvidenceAction | None = None
     stopping_rationale: ProposalText | None = None
     retry_obligation_refs: tuple[ProposalText, ...] = ()
 
     def check_work(self, has_claims: bool) -> None:
+        if self.inspect_evidence is not None:
+            if (
+                has_claims or self.discovery_intent or self.stopping_rationale
+                or self.retry_obligation_refs
+            ):
+                raise ValueError("Separate evidence access from verification work")
+            return
         if not (has_claims or self.discovery_intent or self.stopping_rationale
                 or self.retry_obligation_refs):
             raise ValueError("Plan must propose claims, discovery, or stopping")

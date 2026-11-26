@@ -8,6 +8,7 @@ from json import dumps, loads
 from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -15,6 +16,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import aggregate_hypothesis_lineage, build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
+from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
     evidence_version,
@@ -72,6 +74,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -550,6 +553,7 @@ def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(goal.evidence_refs)),
+        tuple(sorted(goal.span_refs)),
         goal.parent_goal_ref,
         # A peer selector alone does not express which property the verifier should check.
         goal.question,
@@ -589,6 +593,7 @@ async def run_diagnosis(
     quotas: Mapping[BudgetResource, int],
     max_rounds: int,
     read_wall_time_seconds: int,
+    allow_model_raw_output: bool,
     read_gateway: Callable[
         [CaseRecord, InMemoryObservationStore], GatekeepingReadGateway
     ],
@@ -600,8 +605,9 @@ async def run_diagnosis(
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
 ) -> CaseRunResult:
-    budget = BudgetLedger({**quotas, BudgetResource.SCOPE_PIVOT: 2})
     store = trace.store
+    access_limits = ACCESS_LIMITS if store is not None else {}
+    budget = BudgetLedger({**access_limits, **quotas, BudgetResource.SCOPE_PIVOT: 2})
     budget_revision = 0
     current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = {}
     known_hypotheses: set[str] = set()
@@ -612,6 +618,8 @@ async def run_diagnosis(
     pending_verification: DiagnosisTurn | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     read_feedback: ReadFeedback | None = None
+    raw_reads: set[tuple[str, str | None, str | None]] = set()
+    pending_access: EvidenceAction | None = None
     committed_observations = list(discovery.observations if discovery else ())
     archive_failed = any(o.raw_archive_status == "FAILED" for o in committed_observations)
     uncommitted_read: ReadFeedback | None = None
@@ -667,6 +675,17 @@ async def run_diagnosis(
         nonlocal budget_revision
         tx.replace_budget(case.case_id, "VERIFICATION", budget, expected_revision=budget_revision)
         budget_revision, _ = tx.budget(case.case_id, "VERIFICATION")
+
+    def local_access(actor: str, seconds: Callable[[], float]) -> EvidenceAccess | None:
+        if store is None:
+            return None
+        return EvidenceAccess(
+            store=store, case=lambda: case, actor=actor, allow_text=allow_model_raw_output,
+            budget=budget, trace=trace, epochs=epochs, remaining_seconds=seconds,
+            persist_budget=persist_budget,
+        )
+
+    access = local_access(f"diagnosis.general:{uuid4().hex}", read_seconds)
 
     def current_pairs() -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
         revised: list[JsonValue] = [
@@ -736,6 +755,11 @@ async def run_diagnosis(
                 # L4-P1：持久认识状态随 Pack 投影，Agent 能看到跨轮假设/未知历史，
                 # 不需要靠自己的 memory 重建“这条未知之前是否已解决”。
                 "epistemic_state": state,
+                "retained_spans": access.spans() if access else (),
+                "evidence_access_options": (
+                    {"available": True, "raw_text_authorized": allow_model_raw_output,
+                     "remaining": access.remaining()} if access else {}
+                ),
             }
         )
 
@@ -787,7 +811,7 @@ async def run_diagnosis(
         turn: DiagnosisTurn, revision: int, required_stop: str | None
     ) -> JsonValue | None:
         nonlocal approved_turn, pending_verification, case, epistemic, formal_result
-        nonlocal decision_conflict, pending_read
+        nonlocal decision_conflict, pending_read, pending_access
         context = pack()
         # Phase 2：把**当前轮**假设的 E-C-H 引用在带完整 Ledger 的准入侧聚合，
         # 供 `_review_turn` 做确定性消费（非独立性校验）。这与打包器对
@@ -824,7 +848,18 @@ async def run_diagnosis(
                 for hypothesis in epistemic.summary().hypotheses
             },
         )
-        payload = turn.model_dump(mode="json")
+        span_refs = {ref for item in turn.hypotheses for ref in item.span_refs}
+        if turn.verify_hypothesis:
+            span_refs.update(turn.verify_hypothesis.goal.span_refs)
+        if verdict is None and any(not access or not access.has_span(ref) for ref in span_refs):
+            reason = "INVALID_SPAN_REFERENCE"
+            verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        if verdict is None and turn.inspect_evidence is not None and access is None:
+            reason = "EVIDENCE_ACCESS_UNAVAILABLE"
+            verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        payload = turn.model_dump(mode="json", exclude={"inspect_evidence"})
+        if turn.inspect_evidence:
+            payload["inspect_evidence"] = {"operation": turn.inspect_evidence.operation}
         payload.update(
             diagnosis_revision=revision, scope_revision=context.investigation_scope.revision
         )
@@ -852,6 +887,11 @@ async def run_diagnosis(
                         remaining_seconds=read_seconds(), read_evidence=read_evidence,
                         active_evidence_ids=active_evidence_ids(),
                     )
+                    if (
+                        allow_model_raw_output and not turn.read_network.refresh_reason
+                        and diagnosis_read_key(admitted_read.request, epochs) in raw_reads
+                    ):
+                        raise ContractViolation("RAW_OBSERVATION_ALREADY_AVAILABLE")
                 if proposal is not None:
                     current_input = decision_input(context)
                     if proposal.case_revision != case.revision:
@@ -982,6 +1022,7 @@ async def run_diagnosis(
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
         approved_turn = turn
         pending_verification = turn if turn.verify_hypothesis else None
+        pending_access = turn.inspect_evidence
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
         epistemic = projected
         return None
@@ -1006,6 +1047,7 @@ async def run_diagnosis(
     def record_progress(
         *,
         scope_changed: bool = False,
+        new_material: bool = False,
         capability_gaps: tuple[str, ...] = (),
         resolved_goal: tuple[object, ...] | None = None,
         outcome: str = "SCOPE_REVIEW",
@@ -1033,6 +1075,7 @@ async def run_diagnosis(
             code
             for code, changed in (
                 ("SCOPE_CHANGED", scope_changed),
+                ("NEW_EVIDENCE_ACCESS", new_material),
                 ("NEW_FINDING_RESULT", bool(results - known_results)),
                 ("NEW_TRUSTED_CONTEXT", bool(trusted - known_context)),
                 ("SUPPORT_UNAVAILABLE", bool(cited - visible - cited_findings)),
@@ -1120,7 +1163,28 @@ async def run_diagnosis(
         case, network_context, read_feedback = successor, registered.view, feedback
         if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
             read_evidence[diagnosis_read_key(admitted.request, epochs)] = feedback.evidence_refs
-        record_progress(outcome=f"DIAGNOSIS_READ_{feedback.evidence_status.value}")
+        raw_key = diagnosis_read_key(admitted.request, epochs)
+        raw_usable = observation.raw_archive_status == "AVAILABLE" and (
+            observation.status.value == "SUCCEEDED" and not observation.truncated
+            and any(ref.stream == "stdout" and ref.capture_complete
+                    for ref in observation.raw_output_refs)
+        )
+        fresh_raw = raw_usable and raw_key not in raw_reads
+        if raw_usable:
+            raw_reads.add(raw_key)
+        else:
+            raw_reads.discard(raw_key)
+        record_progress(
+            outcome=f"DIAGNOSIS_READ_{feedback.evidence_status.value}",
+            new_material=fresh_raw and allow_model_raw_output,
+        )
+
+    def inspect_evidence(action: EvidenceAction) -> None:
+        nonlocal pending_access
+        approved, pending_access = pending_access, None
+        if access is None or approved != action:
+            raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
+        record_progress(outcome="EVIDENCE_ACCESS", new_material=access.execute(action))
 
     async def review_scope(request: ScopeExpansionRequest) -> str:
         nonlocal scope
@@ -1311,12 +1375,18 @@ async def run_diagnosis(
         )
         goal_ids.add(goal.goal_id)
         assignment_hosts.append(assembly.host)
+        verifier_access = local_access(
+            assembly.assignment.assignment_ref,
+            lambda: min(read_seconds(), assembly.host.remaining_seconds(assembly.assignment)),
+        )
         planner = ModelVerificationPlanner(
             model,
             assembly.assignment,
             assembly.host.runtime,
             context,
             record=trace.record,
+            evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
+            evidence_delivered=verifier_access.delivered if verifier_access else lambda *_: None,
         )
         worker = HypothesisVerificationAgent(
             planner=planner,
@@ -1325,6 +1395,7 @@ async def run_diagnosis(
             interpreter=ObservationInterpreter(capabilities),
             max_rounds=max_rounds,
             retry_rejected_claims=True,
+            inspect_evidence=verifier_access.execute if verifier_access else None,
         )
 
         def persist_verification(tx: DomainTransaction) -> None:
@@ -1452,6 +1523,7 @@ async def run_diagnosis(
             return "RAW_OUTPUT_ARCHIVE_FAILED"
         if all(budget.available(resource) == 0 for resource in (
             BudgetResource.VERIFY_STEP, BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT,
+            BudgetResource.EVIDENCE_ACCESS,
         )):
             return "INVESTIGATION_BUDGET_EXHAUSTED"
         return "NO_PROGRESS" if no_progress >= MAX_NO_PROGRESS else None
@@ -1480,6 +1552,9 @@ async def run_diagnosis(
             verify_hypothesis=VerifyHypothesisTool(authorize),
             revise_scope=review_scope,
             read_network=execute_read,
+            inspect_evidence=inspect_evidence,
+            evidence_input=access.take_feedback if access else lambda: None,
+            evidence_delivered=access.delivered if access else lambda *_: None,
             review_turn=review_turn,
             required_stop=required_stop,
             verification_operations=verification_operations,

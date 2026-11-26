@@ -92,6 +92,7 @@ class NextAction(StrEnum):
     """基于最新积累的证据，重新评估各假设的置信度与优先级排序。"""
 
     READ_NETWORK = "READ_NETWORK"
+    INSPECT_EVIDENCE = "INSPECT_EVIDENCE"
     REVISE_SCOPE = "REVISE_SCOPE"
     """调整或扩展诊断观察的对象范围（需与 VERIFY 严格区分，不自动允许扩域）。"""
 
@@ -655,6 +656,10 @@ class BudgetResource(StrEnum):
         VERIFY_STEP: 执行假设验证的独立步骤数。
         SCOPE_PIVOT: 诊断调查范围发生轴转/扩域的次数（各维度不可加成一个整数）。
     """
+
+    EVIDENCE_ACCESS = "EVIDENCE_ACCESS"
+    ARCHIVE_SCAN_BYTES = "ARCHIVE_SCAN_BYTES"
+    MODEL_RAW_BYTES = "MODEL_RAW_BYTES"
 
     NETWORK_READ = "NETWORK_READ"
     """对网络设备的采集或读取操作次数（网络 I/O 成本）。"""

@@ -1,0 +1,476 @@
+"""Bounded, shared access to committed Case material for one Agent invocation."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
+from uuid import uuid4
+
+from pydantic import JsonValue
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.case import CaseRecord
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import BudgetResource
+from anthill.contracts.errors import (
+    BudgetExceeded,
+    ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
+)
+from anthill.contracts.evidence_access import EvidenceAction, EvidenceSpan
+from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
+
+ACCESS_LIMITS = {
+    BudgetResource.EVIDENCE_ACCESS: 64,
+    BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
+    BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
+}
+_TEXT_OPERATIONS = {"search", "read", "retain", "selected"}
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    observation_id: str
+    stream: OutputStream
+    start: int
+    end: int
+    blob_digest: str
+    slice_digest: str
+
+    def audit(self, identity: str) -> dict[str, JsonValue]:
+        return {
+            "receipt_id": identity, "observation_id": self.observation_id, "stream": self.stream,
+            "start_byte": self.start, "end_byte": self.end, "blob_digest": self.blob_digest,
+            "slice_digest": self.slice_digest,
+        }
+
+
+class EvidenceAccess:
+    def __init__(
+        self, *, store: SQLiteDomainStore, case: Callable[[], CaseRecord], actor: str,
+        allow_text: bool, budget: BudgetLedger, trace: DiagnosisTrace, epochs: ContextEpochs,
+        remaining_seconds: Callable[[], float],
+        persist_budget: Callable[[DomainTransaction], None],
+    ) -> None:
+        self.store = store
+        self.case = case
+        self.actor = actor
+        self.allow_text = allow_text
+        self.budget = budget
+        self.trace = trace
+        self.epochs = epochs
+        self.seconds = remaining_seconds
+        self.persist_budget = persist_budget
+        self.receipts: dict[str, Receipt] = {}
+        self._pending: dict[str, Receipt] = {}
+        self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
+        self._presented: set[tuple[object, ...]] = set()
+        self._feedback: dict[str, JsonValue] | None = None
+
+    def spans(self) -> tuple[EvidenceSpan, ...]:
+        case = self.case()
+        with self.store.transaction(write=False) as tx:
+            rows = tx.spans(case.case_id)
+        return tuple(span for span in rows if self.has_span(span.span_id))
+
+    def has_span(self, span_id: str) -> bool:
+        if not self.allow_text:
+            return False
+        try:
+            self._span(span_id)
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
+            return False
+        return True
+
+    def _span(self, span_id: str) -> EvidenceSpan:
+        case = self.case()
+        with self.store.transaction(write=False) as tx:
+            span = tx.span(case.case_id, span_id)
+        if span is None:
+            raise ContractViolation("EVIDENCE_SPAN_NOT_COMMITTED")
+        _, ref = self.store.authorized_raw_ref(case, span.observation_id, span.stream)
+        if ref.digest != span.blob_digest:
+            raise ContractViolation("EVIDENCE_SPAN_SOURCE_CHANGED")
+        return span
+
+    def _epoch(self, row: ObservationRecord) -> str:
+        actual = row.payload
+        pairs = [(actual.get(key), value) for key, value in self.epochs.model_dump().items()]
+        if any(old is not None and new is not None and old != new for old, new in pairs):
+            return "HISTORICAL"
+        if pairs and all(old is not None and old == new for old, new in pairs):
+            return "MATCH"
+        return "UNKNOWN"
+
+    def remaining(self) -> dict[str, JsonValue]:
+        return {key.value: self.budget.available(key) for key in ACCESS_LIMITS}
+
+    def take_feedback(self) -> dict[str, JsonValue] | None:
+        feedback, self._feedback = self._feedback, None
+        return feedback
+
+    def delivered(self, feedback: object, invocation: str) -> None:
+        """Acknowledge only windows in an actual, successful StructuredModel invocation."""
+        if not isinstance(feedback, dict):
+            return
+        windows = feedback.get("windows")
+        if not isinstance(windows, list):
+            return
+        for window in windows:
+            if not isinstance(window, dict):
+                continue
+            identity = window.get("receipt_id")
+            if not isinstance(identity, str) or identity not in self._pending:
+                continue
+            receipt = self._pending.pop(identity)
+            text = window.get("text")
+            if (
+                not isinstance(text, str)
+                or sha256(text.encode()).hexdigest() != receipt.slice_digest
+            ):
+                continue
+            self.trace.append("evidence_window_delivered", {
+                **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
+                "case_revision": self.case().revision,
+            })
+            self.receipts[identity] = receipt
+
+    def _cursor(
+        self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
+    ) -> str:
+        token = uuid4().hex
+        self._cursors[token] = key, index, offset, digests
+        return token
+
+    def _window(
+        self, row: ObservationRecord, ref: RawOutputRef, window: RawOutputWindow,
+        remaining: int,
+    ) -> tuple[dict[str, JsonValue], int]:
+        data = window.data[:remaining]
+        text = data.decode("utf-8", errors="replace")
+        if len(text.encode()) > remaining:
+            data = data[:remaining // 3]
+            text = data.decode("utf-8", errors="replace")
+        receipt = None
+        end = window.start_byte + len(data)
+        if data and text.encode() == data:
+            receipt = uuid4().hex
+            self._pending[receipt] = Receipt(
+                row.observation_id, ref.stream, window.start_byte, end,
+                ref.digest, sha256(data).hexdigest(),
+            )
+        return {
+            "observation_id": row.observation_id, "stream": ref.stream, "text": text,
+            "start_byte": window.start_byte, "end_byte": end,
+            "start_line": window.start_line, "receipt_id": receipt,
+            "truncated": ref.truncated, "capture_complete": ref.capture_complete,
+            "epoch_match": self._epoch(row),
+            "next_byte": end if end < ref.captured_bytes else None,
+            "window_limited": len(data) < len(window.data) or len(data) == MAX_WINDOW_BYTES,
+        }, len(text.encode())
+
+    def _inventory(
+        self, action: EvidenceAction, key: str, offset: int,
+    ) -> dict[str, JsonValue]:
+        case = self.case()
+        filters = {
+            name: value for name in (
+                "device", "capability", "vrf", "afi_safi", "table", "section", "stream",
+                "archive_status",
+            )
+            if (value := getattr(action, name)) is not None
+        }
+        if "device" in filters:
+            filters["device"] = filters["device"].upper()
+        with self.store.transaction(write=False) as tx:
+            page = tx.observation_page(case.case_id, offset, filters)
+            evidence = tx.evidence(case.case_id)[:12]
+            findings = tx.findings(case.case_id)[-12:]
+        policy = ReadPermissionPolicy(set(case.task.allowed_operations))
+        rows: list[JsonValue] = []
+        for _, item in page[:12]:
+            if item.request is None:
+                continue
+            try:
+                policy.check(case.task, item.request)
+            except (PermissionDenied, ContractViolation, UnsupportedCapability):
+                continue
+            rows.append(item.model_dump(mode="json", exclude={"payload"}) | {
+                "epoch_match": self._epoch(item),
+            })
+        return {
+            "observations": rows,
+            "span_refs": [span.span_id for span in self.spans()],
+            "normalized_evidence_refs": [row.evidence_id for row in evidence],
+            "finding_refs": [row.finding_id for row in findings],
+            "next_cursor": self._cursor(key, 0, page[11][0]) if len(page) > 12 else None,
+        }
+
+    def _normalized(self, evidence_id: str) -> dict[str, JsonValue]:
+        case = self.case()
+        with self.store.transaction(write=False) as tx:
+            row = next(
+                (item for item in tx.evidence(case.case_id, include_invalid=True)
+                 if item.evidence_id == evidence_id), None,
+            )
+            if row is None:
+                raise ContractViolation("NORMALIZED_EVIDENCE_NOT_FOUND")
+            origin = tx.observation(case.case_id, row.observation_id)
+            active = not tx.invalidations(case.case_id, row.evidence_id)
+        if origin is None or origin.request is None:
+            raise ContractViolation("NORMALIZED_EVIDENCE_SOURCE_UNAVAILABLE")
+        ReadPermissionPolicy(set(case.task.allowed_operations)).check(case.task, origin.request)
+        data = row.model_dump(mode="json", exclude={"fact"})
+        # Bound the existing normalized fact projection separately from raw text.
+        fact = row.fact
+        if len(dumps(fact, ensure_ascii=False).encode()) <= MAX_WINDOW_BYTES:
+            data["fact"] = fact
+        else:
+            data["fact_omitted"] = True
+        return {"normalized_evidence": data, "active": active, "epoch_match": self._epoch(origin)}
+
+    def execute(self, action: EvidenceAction) -> bool:
+        """Stage model feedback. Return whether the action revealed new material."""
+        op = action.operation
+        spent: dict[BudgetResource, int] = {}
+        call = uuid4().hex
+        key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
+        self._pending.clear()
+        try:
+            if self.seconds() <= 0:
+                raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+            if op in _TEXT_OPERATIONS and not self.allow_text:
+                raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+            index, offset, digests = 0, 0, ()
+            if action.cursor:
+                saved = self._cursors.get(action.cursor)
+                if saved is None or saved[0] != key:
+                    raise ContractViolation("EVIDENCE_CURSOR_MISMATCH")
+                _, index, offset, digests = saved
+            if self.budget.available(BudgetResource.EVIDENCE_ACCESS) < 1:
+                raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
+            spent = {BudgetResource.EVIDENCE_ACCESS: 1}
+            quota = dict(spent)
+            sources: tuple[tuple[ObservationRecord, RawOutputRef], ...] = ()
+            span = receipt = None
+            capacity = 0
+            if op in _TEXT_OPERATIONS:
+                sources, span, receipt = self._sources(action)
+                _, ref = sources[index]
+                current_digests = tuple(item.digest for _, item in sources)
+                if digests and current_digests != digests:
+                    raise ContractViolation("EVIDENCE_CURSOR_SOURCE_CHANGED")
+                if ref.captured_bytes > self.budget.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+                    raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
+                if ref.captured_bytes:
+                    quota[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
+                capacity = min(
+                    MAX_WINDOW_BYTES, self.budget.available(BudgetResource.MODEL_RAW_BYTES),
+                )
+                if op != "retain":
+                    if not capacity or (span and capacity < span.end_byte - span.start_byte):
+                        raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
+                    quota[BudgetResource.MODEL_RAW_BYTES] = capacity
+            candidate = None
+            self.budget.reserve(call, quota)
+            try:
+                if sources:
+                    def account(count: int) -> None:
+                        if count:
+                            spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
+
+                    details, size, candidate = self._read(
+                        action, key, sources, span, receipt, index, offset, capacity, account,
+                    )
+                    if size:
+                        spent[BudgetResource.MODEL_RAW_BYTES] = size
+                elif op == "list_observations":
+                    details = self._inventory(action, key, offset)
+                else:
+                    assert action.evidence_id is not None
+                    details = self._normalized(action.evidence_id)
+            finally:
+                self.budget.commit(call, spent)
+
+            event: dict[str, JsonValue] = {
+                "operation": op, "status": "OK", "actor": self.actor, "action_id": call,
+                "usage": {key.value: value for key, value in spent.items()},
+                "windows": [r.audit(identity) for identity, r in self._pending.items()],
+                "observation_ids": list(action.observation_ids),
+                "span_id": action.span_id, "case_revision": self.case().revision,
+            }
+
+            if op == "search":
+                event.update(
+                    scanned_range=details["scanned_range"],
+                    query_sha256=sha256((action.query or "").encode()).hexdigest(),
+                )
+
+            def commit(tx: DomainTransaction) -> None:
+                if candidate is not None:
+                    saved, created = tx.retain_span(self.case().case_id, candidate)
+                    details.update(span=saved.model_dump(mode="json"), created=created)
+                    event.update(span_id=saved.span_id, receipt_id=candidate.receipt_id,
+                                 created=created)
+                self.persist_budget(tx)
+
+            self.trace.append("evidence_access", event, commit=commit)
+        except (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
+            # Only fixed/typed reason codes leave the Host. Never echo output or search terms.
+            reason = str(exc)
+            code = reason if reason.isascii() and reason.replace("_", "").isalnum() else (
+                "EVIDENCE_ACCESS_DENIED" if isinstance(exc, PermissionDenied)
+                else "EVIDENCE_ACCESS_BUDGET" if isinstance(exc, BudgetExceeded)
+                else "EVIDENCE_ACCESS_REJECTED"
+            )
+            self._feedback = {
+                "operation": op, "status": "REJECTED", "code": code,
+                "remaining": self.remaining(),
+            }
+            self.trace.append("evidence_access", {
+                **self._feedback, "actor": self.actor, "action_id": call,
+                "usage": {
+                    key.value: value for key, value in self.budget.completed.get(call, {}).items()
+                },
+            }, commit=self.persist_budget)
+            return False
+
+        self._feedback = {
+            "operation": op, "status": "OK", **details, "remaining": self.remaining(),
+        }
+        progress = self._progress(op, key, offset, index, details)
+        return progress
+
+    def _progress(
+        self, op: str, key: str, offset: int, index: int, details: dict[str, JsonValue],
+    ) -> bool:
+        if op == "retain":
+            return details["created"] is True
+        if op in {"read", "search", "selected"} and self._pending:
+            markers = [
+                (row.observation_id, row.stream, row.start, row.end)
+                for row in self._pending.values()
+            ]
+        else:
+            markers = [(op, key, offset, index)]
+        novel = False
+        for marker in markers:
+            if isinstance(marker[1], str) and marker[1] in {"stdout", "stderr"}:
+                oid, stream, start, end = marker
+                covered = any(
+                    len(old) == 4 and old[:2] == (oid, stream)
+                    and isinstance(old[2], int) and isinstance(old[3], int)
+                    and old[2] <= start <= end <= old[3]
+                    for old in self._presented
+                )
+            else:
+                covered = marker in self._presented
+            novel |= not covered
+            self._presented.add(marker)
+        return novel
+
+    def _sources(
+        self, action: EvidenceAction,
+    ) -> tuple[
+        tuple[tuple[ObservationRecord, RawOutputRef], ...], EvidenceSpan | None, Receipt | None,
+    ]:
+        case = self.case()
+        targets: tuple[tuple[str, OutputStream], ...]
+        span = None
+        receipt = None
+        if action.operation == "retain":
+            receipt = self.receipts.get(action.receipt_id or "")
+            if receipt is None:
+                raise ContractViolation("EVIDENCE_RECEIPT_NOT_DELIVERED")
+            targets = ((receipt.observation_id, receipt.stream),)
+        elif action.operation == "selected":
+            span = self._span(action.span_id or "")
+            targets = ((span.observation_id, span.stream),)
+        else:
+            assert action.stream is not None
+            targets = tuple((oid, action.stream) for oid in action.observation_ids)
+        sources = tuple(
+            self.store.authorized_raw_ref(case, oid, stream) for oid, stream in targets
+        )
+        return sources, span, receipt
+
+    def _read(
+        self, action: EvidenceAction, key: str,
+        sources: tuple[tuple[ObservationRecord, RawOutputRef], ...],
+        span: EvidenceSpan | None, receipt: Receipt | None,
+        index: int, offset: int, capacity: int, account: Callable[[int], None],
+    ) -> tuple[dict[str, JsonValue], int, EvidenceSpan | None]:
+        row, ref = sources[index]
+        def read(**kwargs):
+            return self.store.read_raw_output(
+                self.case(), row.observation_id, ref.stream, account=account, **kwargs,
+            )
+
+        if action.operation == "search":
+            needle = (action.query or "").encode()
+            start, end = action.byte_range or (0, ref.captured_bytes)
+            start = offset if action.cursor and offset else start
+            page = self.store.search_raw_output(
+                self.case(), row.observation_id, ref.stream, needle, start, end, account=account,
+            )
+            text_bytes = 0
+            windows: list[JsonValue] = []
+            for match, window in page.windows:
+                result, used = self._window(row, ref, window, capacity - text_bytes)
+                result.update(match_start=match, match_end=match + len(needle))
+                windows.append(result)
+                text_bytes += used
+            cursor = None
+            digests = tuple(item.digest for _, item in sources)
+            if page.next_offset is not None:
+                cursor = self._cursor(key, index, page.next_offset, digests)
+            elif index + 1 < len(sources):
+                cursor = self._cursor(key, index + 1, 0, digests)
+            return {
+                "query": action.query, "observation_id": row.observation_id, "stream": ref.stream,
+                "windows": windows, "next_cursor": cursor, "truncated": ref.truncated,
+                "scanned_range": [start, page.scanned_until], "verified_bytes": ref.captured_bytes,
+                "meaning": "Literal matches in the reported archive range only.",
+            }, text_bytes, None
+
+        if receipt:
+            start, end = action.byte_range or (receipt.start, receipt.end)
+            if not receipt.start <= start < end <= receipt.end or end - start > 2048:
+                raise ContractViolation("EVIDENCE_RETAIN_RANGE_NOT_DELIVERED")
+            original = read(byte_range=(receipt.start, receipt.end))
+            if (ref.digest != receipt.blob_digest
+                    or sha256(original.data).hexdigest() != receipt.slice_digest):
+                raise ContractViolation("EVIDENCE_RECEIPT_CONTENT_CHANGED")
+            data = original.data[start-receipt.start:end-receipt.start]
+            # A selected subrange must align to actual UTF-8 text boundaries.
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ContractViolation("EVIDENCE_RETAIN_TEXT_BOUNDARY") from exc
+            digest = sha256(data).hexdigest()
+            span_id = "span:" + sha256(dumps([
+                self.case().case_id, row.observation_id, ref.stream, start, end, digest,
+            ]).encode()).hexdigest()
+            candidate = EvidenceSpan(
+                span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
+                start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
+                retained_by=self.actor, receipt_id=action.receipt_id or "",
+            )
+            return {}, 0, candidate
+
+        if span:
+            window = read(byte_range=(span.start_byte, span.end_byte))
+            if sha256(window.data).hexdigest() != span.slice_digest:
+                raise ContractViolation("EVIDENCE_SPAN_DIGEST_MISMATCH")
+        elif action.byte_range:
+            window = read(byte_range=action.byte_range)
+        else:
+            window = read(line=action.line, before=action.before, after=action.after)
+        result, used = self._window(row, ref, window, capacity)
+        return {"windows": [result], "span_id": action.span_id,
+                "verified_bytes": ref.captured_bytes}, used, None
