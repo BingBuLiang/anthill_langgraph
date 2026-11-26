@@ -372,7 +372,7 @@ def test_absent_prefix_becomes_a_committed_false_finding(
     case_id = result["case_id"]
     with SQLiteDomainStore(state_db).transaction(write=False) as tx:
         assert tx.get(case_id).status is CaseStatus.ABSTAINED
-        assert tx.get(case_id).revision == 1
+        assert tx.get(case_id).revision == 2
         assert {finding.finding_id for finding in tx.findings(case_id)} == {
             item["finding"]["finding_id"] for item in pack["finding_summary"]
         }
@@ -1645,7 +1645,7 @@ async def test_goal_reference_repair_and_result_reuse(
                 )
 
             assert "Delegate bounded verification through VerifyHypothesisTool" in instructions
-            assert "Supervisor has no direct device-read tools" in instructions
+            assert "propose read_network to obtain structured observations" in instructions
             assert "initial audit report" not in instructions
             assert set(payload["verification_operations"]) <= {
                 "READ_BGP_ROUTE", "READ_BGP_PEER", "READ_DEVICE_CONFIG", "READ_VRRP_STATUS"
@@ -2756,3 +2756,677 @@ def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
     assert detail["constraint"] == "max_length=800"
     assert detail["message"] == "Supply at most 800 characters."
     assert "secret" not in str(detail)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_status", "reason_code"),
+    [
+        ("complete", CaseStatus.COMPLETED, None),
+        ("multi", CaseStatus.COMPLETED, None),
+        ("last-insufficient", CaseStatus.ABSTAINED, "C1_UNRESOLVED_PRECONDITION"),
+        ("budget-exhausted", CaseStatus.ABSTAINED, None),
+        ("unavailable-action", CaseStatus.ABSTAINED, "CONTINUE_CAPABILITY_UNAVAILABLE"),
+        ("no-value", CaseStatus.ABSTAINED, "CONTINUE_REQUIRES_DECISION_VALUE"),
+        ("atomic-write-failure", CaseStatus.FAILED, None),
+        ("known-necessary", CaseStatus.ABSTAINED, "C1_NECESSARY_UNKNOWN_OPEN"),
+        ("stale-revision", CaseStatus.ABSTAINED, "DECISION_CASE_REVISION_MISMATCH"),
+        ("invalidated", CaseStatus.ABSTAINED, "INVALID_FINDING_REFS"),
+        ("unknown-ref", CaseStatus.ABSTAINED, "UNKNOWN_SELECTED_HYPOTHESIS"),
+        ("unknown-finding", CaseStatus.ABSTAINED, "C2_INVALID_FINDING"),
+        ("bad-anchor", CaseStatus.ABSTAINED, "C3_INVALID_FAULT_ANCHOR"),
+        ("necessary", CaseStatus.ABSTAINED, "C1_UNRESOLVED_PRECONDITION"),
+        ("alternative", CaseStatus.ABSTAINED, "C5_ALTERNATIVE_COULD_CHANGE_RCA"),
+        ("decisive", CaseStatus.ABSTAINED, "C4_DECISIVE_OR_UNGROUNDED_CONTRADICTION"),
+        ("excluded", CaseStatus.ABSTAINED, "EXCLUDED_FAULT_TARGET"),
+        ("conflict-retry", CaseStatus.COMPLETED, "CASE_REVISION_CONFLICT"),
+        ("engineering-failure", CaseStatus.FAILED, None),
+    ],
+)
+async def test_l5_formal_decision_through_case_application(
+    tmp_path, monkeypatch, fake_docker, mode, expected_status, reason_code,
+) -> None:
+    peer = "192.0.2.6"
+    selector = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer}
+    fake_docker.configure(scenario(present=False) | {
+        "exec": {"stdout": json.dumps({peer: {"bgpState": "Active"}})},
+    })
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "l5.sqlite")
+    case_id = "case:l5"
+    initial = {
+        "ref": "H1",
+        "mechanism": "The BGP session remains in Active and cannot exchange routes.",
+        "rationale": "Verify the session state before accepting the operational localization.",
+    }
+
+    class Model:
+        remaining: int | None = None
+
+        def remaining_calls(self) -> int | None:
+            return self.remaining
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                if mode == "budget-exhausted":
+                    self.remaining = 0
+                return schema.model_validate({
+                    "goal_id": payload["goal"].goal_id,
+                    "claims": [{
+                        "role": "DECISIVE", "relevance": "Check the session state.",
+                        "addresses_refs": ["U-state"],
+                        "claim": {
+                            "predicate": "EQUALS",
+                            "subject": {"object_type": "BGP_PEER", "identity": selector},
+                            "scope": {"device": "CE"},
+                            "args": {"attribute": "session_state", "expected": expected},
+                        },
+                    } for expected in (("Established", "Active") if mode == "decisive"
+                                       else ("Established",))],
+                })
+            context = ContextPack.model_validate(payload["context_pack"])
+            revision = payload["diagnosis_revision"]
+            versions = {key: payload["decision_input"][key]
+                        for key in ("case_revision", "scope_revision", "evidence_version")}
+            with store.transaction(write=False) as tx:
+                assert tx.get(case_id).status is CaseStatus.RUNNING
+            if revision == 0:
+                if mode == "engineering-failure":
+                    raise RuntimeError("synthetic engineering error")
+                if mode in {"complete", "last-insufficient"}:
+                    self.remaining = 1
+                proposal = {
+                    **versions, "decision": "CONTINUE", "selected_hypotheses": ["H1"],
+                    "investigation_value": "An established session rules out Active state.",
+                }
+                if mode == "no-value":
+                    proposal.pop("investigation_value")
+                return schema.model_validate({
+                    "hypotheses": [initial], "critical_unknowns": [{
+                        "ref": "U-state", "hypothesis_refs": ["H1"],
+                        "question": "What is the current session state?",
+                        "observation_operation": "READ_BGP_PEER",
+                    }],
+                    "proposal": proposal,
+                    "verify_hypothesis": {
+                        "requested_operation": (
+                            "READ_BGP_PRE_POLICY" if mode == "unavailable-action"
+                            else "READ_BGP_PEER"
+                        ),
+                        "targets": [selector],
+                        "goal": {
+                            "goal_id": "goal:l5", "case_id": case_id,
+                            "diagnosis_revision": revision, "question": "Is it established?",
+                            "purpose": "RESOLVE_CAUSAL_LINK", "hypothesis_refs": ["H1"],
+                            "critical_unknown_refs": ["U-state"],
+                            "requested_scope_ref": context.investigation_scope.scope_id,
+                            "evaluation_context_ref": f"eval:{case_id}",
+                            "expected_decision_impact": "Distinguish operational session failure.",
+                        },
+                    },
+                })
+            if mode in {"unavailable-action", "no-value"} or (
+                revision > 1 and mode != "conflict-retry"
+            ):
+                assert payload["admission_feedback"] is not None
+                return schema.model_validate({
+                    "hypotheses": [initial], "critical_unknowns": [],
+                    "proposal": {**versions, "decision": "ABSTAIN"},
+                    "abstain": "Formal admission rejected the previous proposal.",
+                })
+
+            if mode in {"complete", "last-insufficient"}:
+                assert payload["final_turn"]
+                assert payload["required_stop"] == "LLM_LAST_CALL"
+                self.remaining = 0
+            assert context.finding_summary, payload["feedback"]
+            finding = next(row.finding for row in context.finding_summary
+                           if row.claim.args.get("expected") == "Established")
+            assert finding.assertion_truth is TruthValue.FALSE
+            evidence_ref = finding.evidence_refs[0]
+            source = next(
+                row for row in context.evidence_summary if row.evidence_id == evidence_ref
+            )
+            basis = {"finding_refs": [finding.finding_id], "rationale": "The session is Active."}
+            proposal = {
+                **versions, "decision": "CONCLUDE", "selected_hypotheses": ["H1"],
+                "explained_symptoms": [
+                    row.symptom_id for row in context.diagnosis_goal.symptoms
+                ],
+                "causal_adequacy": basis,
+                "anchors": [{
+                    "finding_refs": [finding.finding_id],
+                    "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
+                    "subject_key": source.subject_key, "evidence_ref": evidence_ref,
+                    "contribution": "This session cannot carry BGP UPDATEs in Active state.",
+                }],
+            }
+            hypothesis = {
+                **initial, "assessment": "SUPPORTED", "explanation_status": "ADEQUATE",
+                "finding_refs": [finding.finding_id], "supported_findings": [finding.finding_id],
+                "most_specific_localization": f"CE BGP session {peer} in Active",
+                "fault_targets": ["CE"],
+            }
+            turn = {"hypotheses": [hypothesis], "critical_unknowns": [], "proposal": proposal}
+            if mode in {"complete", "known-necessary"}:
+                turn["critical_unknowns"] = [{
+                    "ref": "U-secondary", "hypothesis_refs": ["H1"],
+                    "question": "How many times did the session attempt recovery?",
+                }]
+                proposal["nonblocking_unknowns"] = {"U-secondary": basis}
+                if mode == "known-necessary":
+                    hypothesis["necessary_unknown_refs"] = ["U-secondary"]
+            elif mode == "multi":
+                turn["hypotheses"].append({**hypothesis, "ref": "H2", "assessment": "PROPOSED"})
+                proposal["selected_hypotheses"].append("H2")
+                proposal["anchors"].append({**proposal["anchors"][0], "hypothesis_ref": "H2"})
+            elif mode == "atomic-write-failure":
+                import sqlite3
+                from contextlib import closing
+
+                with closing(sqlite3.connect(store.path)) as db:
+                    db.execute("""
+                        CREATE TRIGGER simulate_audit_failure BEFORE INSERT ON diagnosis_events
+                        WHEN json_extract(NEW.payload, '$.payload.host_admission') IS NOT NULL
+                        BEGIN
+                            SELECT RAISE(ABORT, 'synthetic audit write failure');
+                        END
+                    """)
+            elif mode == "stale-revision":
+                proposal["case_revision"] -= 1
+            elif mode == "invalidated":
+                with store.transaction() as tx:
+                    tx.mark_evidence_invalid(case_id, evidence_ref, "Synthetic invalidation")
+            elif mode == "unknown-ref":
+                proposal["selected_hypotheses"] = ["missing"]
+            elif mode == "unknown-finding":
+                turn["critical_unknowns"] = [{
+                    "ref": "U-secondary", "hypothesis_refs": ["H1"], "question": "Retry count?",
+                }]
+                proposal["nonblocking_unknowns"] = {
+                    "U-secondary": {**basis, "finding_refs": ["missing"]},
+                }
+            elif mode == "bad-anchor":
+                proposal["anchors"][0]["evidence_ref"] = "missing"
+            elif mode in {"necessary", "last-insufficient"}:
+                hypothesis["unresolved_preconditions"] = ["Necessary peer exchange evidence"]
+            elif mode == "alternative":
+                turn["hypotheses"].append({
+                    "ref": "H2", "mechanism": "A different peer is at fault.",
+                    "rationale": "Current measurements leave another possible fault.",
+                })
+                proposal["alternatives"] = [{
+                    **basis, "hypothesis_ref": "H2", "disposition": "CHANGES_RCA",
+                }]
+            elif mode == "decisive":
+                prior = next(row.finding.finding_id for row in context.finding_summary
+                             if row.claim.args.get("expected") == "Active")
+                hypothesis["conflicting_findings"] = [prior]
+                proposal["contradictions"] = [{
+                    **basis, "finding_ref": prior, "disposition": "DECISIVE",
+                }]
+            elif mode == "conflict-retry" and revision == 1:
+                with store.transaction() as tx:
+                    current = tx.get(case_id)
+                    tx.replace(current.advance(CaseStatus.RUNNING), current.revision)
+            return schema.model_validate(turn)
+
+    outcome = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        discovery_reads=0,
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="l5-fixture", question=f"BGP peer {peer} on CE is down.",
+        excluded_fault_targets={"CE"} if mode == "excluded" else set(),
+        protocol_domains=frozenset({"bgp"}),
+    ))
+    assert outcome.status is expected_status
+    recovered = recover_diagnosis_trace(SQLiteDomainStore(store.path), case_id)
+    assert recovered["checkpoint_status"] == "COMPLETE"
+    assert recovered["rendered_answer"] == outcome.rendered_answer
+    assert sum(argv[2] == "exec" for argv in fake_docker.calls()) == (
+        0 if mode in {"engineering-failure", "unavailable-action", "no-value"} else 1
+    )
+    if reason_code:
+        reasons = [event["payload"]["reason"] for event in outcome.diagnosis_trace
+                   if event["kind"] == "diagnosis_turn_rejected"]
+        assert any(reason.startswith(reason_code) for reason in reasons), reasons
+    if expected_status is CaseStatus.COMPLETED:
+        result = outcome.diagnosis_result
+        assert result is not None
+        assert recovered["diagnosis_result"] == result.model_dump(mode="json")
+        if mode == "multi":
+            assert result.proposal.selected_hypotheses == ("H1", "H2")
+        assert recovered["result_applicability"] == "HISTORICAL_NETWORK_STATE_UNCHECKED"
+        evidence_id = next(iter(result.evidence_versions))
+        with store.transaction() as tx:
+            committed = tx.get(case_id)
+            with pytest.raises(ContractViolation, match="ILLEGAL_CASE_TRANSITION"):
+                tx.replace(committed.advance(CaseStatus.ABSTAINED), committed.revision)
+            tx.mark_evidence_invalid(case_id, evidence_id, "Later observation")
+        stale = recover_diagnosis_trace(store, case_id)
+        assert stale["diagnosis_result"] == recovered["diagnosis_result"]
+        assert stale["result_applicability"] == "INVALIDATED"
+    else:
+        assert recovered["diagnosis_result"] is None
+    if mode == "budget-exhausted":
+        assert outcome.diagnosis_trace[-1]["payload"]["stop_code"] == "LLM_CALL_BUDGET_EXHAUSTED"
+    if mode == "atomic-write-failure":
+        assert "synthetic audit write failure" in outcome.rendered_answer
+        assert not any(
+            event["payload"].get("host_admission") for event in outcome.diagnosis_trace
+        )
+
+
+@pytest.mark.parametrize("mode", ["reuse", "invalidated", "verify-exhausted"])
+async def test_p0a_diagnosis_reads_config_before_hypothesis(
+    tmp_path, monkeypatch, fake_docker, mode,
+) -> None:
+    from fixtures.config_evidence import SAMPLE_BGP_RAW
+
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.contracts.goals import VerificationReport
+    from anthill.evidence.ledger import InvalidationKind
+
+    case_id = "case:p0a"
+    raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p0a.sqlite")
+    target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+              "policy_name": "FROM-ISP", "stage": "bgp_import"}
+    read = {
+        "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+        "purpose": "Inspect the import binding and exact prefix filter for the reported route.",
+    }
+    ledger = InMemoryEvidenceLedger()
+    monkeypatch.setattr("anthill.case.application.InMemoryEvidenceLedger", lambda: ledger)
+    source: str | None = None
+    cited: str | None = None
+    roles: list[str] = []
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, _instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal source, cited
+            assert isinstance(payload, dict)
+            if mode == "invalidated" and role == "diagnosis.verifier" and role not in roles:
+                for row in ledger.active_for_case(case_id):
+                    ledger.mark_invalid(row.evidence_id, "configuration changed",
+                                        kind=InvalidationKind.SUPERSEDED)
+            roles.append(role)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            if role == "diagnosis.verifier":
+                return schema.model_validate({
+                    "goal_id": payload["goal"].goal_id,
+                    "claims": [{
+                        "role": "DECISIVE",
+                        "relevance": "Test the configured policy action for the reported prefix.",
+                        "claim": {
+                            "predicate": "POLICY_EVALUATES_TO",
+                            "subject": {"object_type": "ROUTING_POLICY", "identity": target},
+                            "scope": {"device": "CE"},
+                            "args": {
+                                "policy_name": "FROM-ISP", "input_prefix": PREFIX,
+                                "expected_action": "DENY",
+                            },
+                        },
+                    }],
+                })
+
+            rev = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            if rev == 0:
+                assert not context.epistemic_state.hypotheses
+                assert not context.read_feedback
+                assert not payload["final_turn"]
+                return schema.model_validate(turn | {"read_network": read})
+            if rev == 1:
+                feedback = context.read_feedback
+                assert feedback is not None
+                assert feedback.request.operation == "READ_DEVICE_CONFIG"
+                assert feedback.request.args == {"section": "bgp"}
+                assert feedback.request.task_ref is None
+                assert feedback.physical_reads == feedback.adapter_calls == 1
+                assert feedback.status == "SUCCEEDED" and feedback.evidence_status == "ACQUIRED"
+                assert feedback.coverage is not None
+                assert feedback.coverage.completeness == "COMPLETE"
+                assert not context.epistemic_state.hypotheses
+                assert not context.finding_summary
+                source = feedback.observation_id
+                with store.transaction(write=False) as tx:
+                    (observation,) = tx.observations(case_id)
+                    assert observation.observation_id == source
+                    assert observation.initiator == "diagnosis.general"
+                    assert {e.evidence_id for e in tx.evidence(case_id)} == set(
+                        feedback.evidence_refs
+                    )
+                    _, budget = tx.budget(case_id, "VERIFICATION")
+                    assert budget.used == {BudgetResource.NETWORK_READ: 1}
+                slices = [
+                    item for item in context.evidence_summary if item.observation_id == source
+                ]
+                (sequence,) = [
+                    row for row in slices if row.fact.get("kind") == "route_map_sequence"
+                    and row.fact.get("route_map") == "FROM-ISP" and row.fact.get("sequence") == 5
+                ]
+                assert sequence.fact["action"] == "DENY"
+                assert sequence.fact["match_name"]
+                assert any(item.fact.get("kind") == "peer_policy_binding"
+                           and item.fact.get("direction") == "in" for item in slices)
+                assert any(item.fact.get("kind") == "prefix_list"
+                           and item.fact.get("entries") for item in slices)
+                cited = sequence.evidence_id
+                if mode == "verify-exhausted":
+                    assert context.remaining_budget[BudgetResource.VERIFY_STEP] == 0
+                    return schema.model_validate(turn | {"abstain": "Verification unavailable."})
+                return schema.model_validate({
+                    "hypotheses": [{
+                        "ref": "H1", "mechanism": "The import policy could filter the prefix.",
+                        "rationale": "Sequence 5 and its prefix list warrant a policy check.",
+                        "evidence_refs": [cited],
+                    }],
+                    "critical_unknowns": [{
+                        "ref": "U1", "question": "What is the configured policy action?",
+                        "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
+                    }],
+                    "verify_hypothesis": {
+                        "requested_operation": "READ_DEVICE_CONFIG",
+                        "targets": [target | {"prefix": PREFIX}],
+                        "goal": {
+                            "goal_id": "goal:p0a", "case_id": case_id,
+                            "diagnosis_revision": rev,
+                            "question": "Does the import policy deny the exact test prefix?",
+                            "purpose": "RESOLVE_CAUSAL_LINK",
+                            "requested_scope_ref": context.investigation_scope.scope_id,
+                            "evaluation_context_ref": f"eval:{case_id}",
+                            "expected_decision_impact": "Distinguish the configured policy effect.",
+                            "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U1"],
+                            "evidence_refs": [cited],
+                        },
+                    },
+                })
+            assert rev == 2
+            report = payload["feedback"]
+            assert isinstance(report, VerificationReport)
+            assert report.stop_reason == "GOAL_ANSWERED"
+            (hypothesis,) = context.epistemic_state.hypotheses
+            assert hypothesis.evidence_refs == (cited,)
+            assert context.epistemic_state.critical_unknowns[0].status == "RESOLVED"
+            (summary,) = context.finding_summary
+            assert summary.finding.finding_id in report.finding_refs
+            assert summary.finding.assertion_truth is TruthValue.TRUE
+            return schema.model_validate(turn | {"abstain": "Runtime causality is unresolved."})
+
+    quotas = dict(DEFAULT_QUOTAS)
+    if mode == "reuse":
+        quotas[BudgetResource.NETWORK_READ] = 1
+    if mode == "verify-exhausted":
+        quotas[BudgetResource.VERIFY_STEP] = 0
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        discovery_reads=0, quotas=quotas,
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p0a",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert roles.count("diagnosis.scoping") == 1
+    assert roles.count("diagnosis.general") == (2 if mode == "verify-exhausted" else 3)
+    reads = [call for call in fake_docker.calls() if "vtysh" in call]
+    assert len(reads) == (2 if mode == "invalidated" else 1)
+    assert reads[0][-1] == "show running-config bgp"
+    with store.transaction(write=False) as tx:
+        observation, *supplementary = tx.observations(case_id)
+        evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
+        findings = tx.findings(case_id)
+    assert observation.observation_id == source
+    if mode == "verify-exhausted":
+        assert not findings and "diagnosis.verifier" not in roles
+        return
+    (finding,) = [row for row in findings if row.assertion_truth is TruthValue.TRUE]
+    assert finding.checker_identity == "frr.route-map-prefix-exact.v1"
+    assert finding.evidence_refs
+    witness = supplementary[0].observation_id if mode == "invalidated" else source
+    assert all(evidence[ref].observation_id == witness for ref in finding.evidence_refs)
+    (report_event,) = [e for e in result.diagnosis_trace if e["kind"] == "verification_report"]
+    report = VerificationReport.model_validate(report_event["payload"])
+    assert report.observation_refs == tuple(row.observation_id for row in supplementary)
+    assert finding.finding_id in report.current_finding_refs
+    if mode == "reuse":
+        assert report.finding_refs == (finding.finding_id,)
+    else:
+        assert any(row.assertion_truth is TruthValue.UNKNOWN for row in findings)
+    assert result.context_pack is not None
+    assert result.context_pack.epistemic_state.hypotheses[0].ref == "H1"
+
+
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("unauthorized", "READ_NOT_AUTHORIZED"),
+    ("unregistered", "UNSUPPORTED_OPERATION"),
+    ("parameters", "invalid READ_BGP_ROUTE request parameters"),
+    ("shell", "UNSUPPORTED_OPERATION"),
+    ("denied-operation", "READ_NOT_AUTHORIZED"),
+    ("foreign-evidence", "DIAGNOSIS_READ_INVALID_EVIDENCE_REF"),
+    ("stale", "DECISION_CASE_REVISION_MISMATCH"),
+    ("deadline", "DIAGNOSIS_READ_DEADLINE"),
+    ("no-network-budget", "NETWORK_READ_BUDGET_EXHAUSTED"),
+    ("out-of-focus-excluded", None),
+    ("duplicate", "DIAGNOSIS_READ_ALREADY_OBSERVED"),
+    ("invalidated-resample", None),
+    ("commit-failure", None),
+    ("no-hypothesis-conclude", "UNKNOWN_SELECTED_HYPOTHESIS"),
+    ("unreachable", "CONNECTION_FAILED"),
+    ("timeout", "COMMAND_TIMEOUT"),
+    ("repeat-failure", "DEVICE_OUTPUT_UNRECOGNISED"),
+    ("parser", "DEVICE_OUTPUT_UNRECOGNISED"),
+])
+async def test_p0a_direct_read_guards_and_feedback(
+    tmp_path, monkeypatch, fake_docker, mode, reason,
+) -> None:
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.case.policies.resolution import HostPolicy
+    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.network.containerlab import DockerExecTransport
+
+    case_id = "case:p0a-guards"
+    device = "ISP" if mode == "out-of-focus-excluded" else "CE"
+    raw = scenario(present=True) | {"inspect": {"stdout": inspect_row(device.lower())}}
+    if mode == "unreachable":
+        raw["exec"] = {"code": 1, "stderr": "failed to connect to the docker API"}
+    if mode == "timeout":
+        raw["exec"] = {"delay": 3}
+    if mode in {"parser", "repeat-failure"}:
+        raw["exec"] = {"stdout": "unsupported output"}
+    fake_docker.configure(raw)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    if mode == "timeout":
+        exec_read_only = DockerExecTransport.exec_read_only
+
+        async def time_out_read(transport, container_id, command):
+            original_timeout = transport.timeout
+            transport.timeout = 1
+            try:
+                return await exec_read_only(transport, container_id, command)
+            finally:
+                transport.timeout = original_timeout
+
+        monkeypatch.setattr(DockerExecTransport, "exec_read_only", time_out_read)
+    store = SQLiteDomainStore(tmp_path / "p0a-guards.sqlite")
+    ledger = InMemoryEvidenceLedger()
+    monkeypatch.setattr("anthill.case.application.InMemoryEvidenceLedger", lambda: ledger)
+    if mode == "commit-failure":
+        original = DomainTransaction.append_evidence
+
+        def fail(tx, record):
+            if record.initiator == "diagnosis.general":
+                raise ContractViolation("injected read material transaction failure")
+            original(tx, record)
+
+        monkeypatch.setattr(DomainTransaction, "append_evidence", fail)
+
+    read = {
+        "device": device, "operation": "READ_BGP_ROUTE",
+        "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+        "args": {"prefix": PREFIX, "semantics": "exact_prefix"},
+        "purpose": "Determine whether the reported route is present in the local RIB.",
+    }
+    modifications = {
+        "unauthorized": {"device": "SERVER"},
+        "unregistered": {"operation": "READ_UNKNOWN"},
+        "parameters": {"args": {"prefix": "broken"}},
+        "shell": {"operation": "show running-config; configure terminal"},
+        "foreign-evidence": {"evidence_refs": ["ev:other-case"]},
+    }
+    read.update(modifications.get(mode, {}))
+    roles: list[str] = []
+
+    class Model:
+        deadline_expired = False
+
+        def remaining_seconds(self) -> float | None:
+            return 0 if self.deadline_expired else None
+
+        async def propose[T: BaseModel](
+            self, role: str, _instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            roles.append(role)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            assert role == "diagnosis.general"
+            rev = payload["diagnosis_revision"]
+            context = ContextPack.model_validate(payload["context_pack"])
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            if rev == 0:
+                if mode == "out-of-focus-excluded":
+                    assert device not in context.investigation_scope.observation_targets
+                    assert device in context.task_constraints.excluded_fault_targets
+                    assert device in context.task_constraints.readable_devices
+                version = {key: payload["decision_input"][key] for key in (
+                    "case_revision", "scope_revision", "evidence_version",
+                )}
+                if mode == "stale":
+                    return schema.model_validate(turn | {
+                        "read_network": read,
+                        "proposal": version | {
+                            "decision": "CONTINUE",
+                            "case_revision": version["case_revision"] - 1,
+                            "investigation_value": "Find whether the RIB contains the target.",
+                        },
+                    })
+                if mode == "no-hypothesis-conclude":
+                    return schema.model_validate(turn | {"proposal": version | {
+                        "decision": "CONCLUDE", "selected_hypotheses": ["missing"],
+                        "explained_symptoms": ["symptom:1"],
+                        "causal_adequacy": {
+                            "rationale": "No grounded basis.", "finding_refs": ["f"],
+                        },
+                        "anchors": [{
+                            "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
+                            "evidence_ref": "e", "kind": "NON_CONFIGURATION",
+                            "finding_refs": ["f"],
+                            "contribution": "Unproven.",
+                        }],
+                    }})
+                if mode == "invalidated-resample":
+                    turn["hypotheses"] = [{
+                        "ref": "H1", "mechanism": "The entry might have been withdrawn.",
+                        "rationale": "The symptom warrants checking the Loc-RIB.",
+                    }]
+                if mode == "deadline":
+                    self.deadline_expired = True
+                return schema.model_validate(turn | {"read_network": read})
+
+            if mode in {"duplicate", "invalidated-resample"} and rev == 1:
+                assert context.read_feedback is not None
+                if mode == "invalidated-resample":
+                    assert context.epistemic_state.hypotheses[0].ref == "H1"
+                    for ref in context.read_feedback.evidence_refs:
+                        ledger.mark_invalid(ref, "source version superseded")
+                return schema.model_validate(turn | {"read_network": read})
+            if mode == "invalidated-resample":
+                assert context.epistemic_state.hypotheses[0].ref == "H1"
+                assert context.read_feedback is not None
+                turn["hypotheses"] = [{
+                    "ref": "H1", "mechanism": "The entry might have been withdrawn earlier.",
+                    "assessment": "RETAINED",
+                    "rationale": "The resample shows the entry is present now.",
+                    "evidence_refs": list(context.read_feedback.evidence_refs),
+                }]
+            if mode in {"unreachable", "parser", "timeout", "repeat-failure"}:
+                assert context.read_feedback is not None
+                assert context.read_feedback.status == ("TIMED_OUT" if mode == "timeout"
+                                                       else "FAILED")
+                assert context.read_feedback.error_code == reason
+                assert not context.read_feedback.evidence_refs and not context.finding_summary
+                if mode == "repeat-failure":
+                    if not payload["final_turn"]:
+                        return schema.model_validate(turn | {"read_network": read})
+                    assert payload["required_stop"] == "NO_PROGRESS"
+            return schema.model_validate(turn | {"abstain": "The remaining cause is unknown."})
+
+    allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
+    policy = HostPolicy(
+        readable_devices={"CE", "ISP"}, denied_read_devices={"SERVER"},
+        allowed_operations=allowed_ops,
+        denied_operations={"READ_BGP_ROUTE"} if mode == "denied-operation" else set(),
+    )
+    quotas = dict(DEFAULT_QUOTAS)
+    if mode == "no-network-budget":
+        quotas[BudgetResource.NETWORK_READ] = 0
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        discovery_reads=0, quotas=quotas, host_policy=policy,
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p0a-guards",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+        excluded_fault_targets={device} if mode == "out-of-focus-excluded" else set(),
+    ))
+    reads = [call for call in fake_docker.calls() if "vtysh" in call]
+    with store.transaction(write=False) as tx:
+        observations = tx.observations(case_id)
+        evidence = tx.evidence(case_id)
+        assert not tx.findings(case_id)
+        _, budget = tx.budget(case_id, "VERIFICATION")
+    assert "diagnosis.verifier" not in roles
+    if mode == "commit-failure":
+        assert result.status is CaseStatus.FAILED
+        assert len(reads) == 1 and len(budget.reservations) == 1
+        assert not observations and not evidence and not ledger.active_for_case(case_id)
+        assert roles.count("diagnosis.general") == 1
+        failed = next(e["payload"] for e in result.diagnosis_trace
+                      if e["kind"] == "diagnosis_failed")
+        assert failed["read_commit"] == "ROLLED_BACK" and failed["physical_reads"] == 1
+        return
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    failures = {"unreachable", "parser", "timeout", "repeat-failure"}
+    if mode in {"out-of-focus-excluded", "duplicate", "invalidated-resample"} | failures:
+        expected = {"invalidated-resample": 2, "repeat-failure": 3}.get(mode, 1)
+        assert len(observations) == len(reads) == expected
+        assert budget.used == {BudgetResource.NETWORK_READ: expected}
+        assert all(row.device == device for row in observations)
+        if mode in failures:
+            assert not evidence
+        else:
+            assert evidence and all(row.initiator == "diagnosis.general" for row in evidence)
+    else:
+        assert not observations and not reads and not evidence and not budget.used
+    if mode not in failures and reason:
+        (rejected,) = [
+            event["payload"] for event in result.diagnosis_trace
+            if event["kind"] == "diagnosis_turn_rejected"
+        ]
+        assert str(rejected["reason"]).startswith(reason)

@@ -1,3 +1,4 @@
+from asyncio import timeout
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
@@ -153,7 +154,15 @@ class GatekeepingReadGateway:
         self._initiator = initiator
         self._executor = getattr(self._adapter, "identity", None) or type(self._adapter).__name__
 
-    async def read(self, request: ReadRequest) -> ObservationRecord:
+    def validate_request(self, request: ReadRequest) -> None:
+        if request.case_id != self._case.case_id:
+            raise PermissionDenied("request belongs to a different case")
+        self._permissions.check(self._case.task, request)
+        self._capabilities.get(request.operation).validate_request(request)
+
+    async def read(
+        self, request: ReadRequest, *, timeout_seconds: float | None = None,
+    ) -> ObservationRecord:
         r"""对请求进行门禁拦截、Schema 校验后异步执行网络只读查询。
 
         Args:
@@ -165,10 +174,11 @@ class GatekeepingReadGateway:
         request = request.model_copy(deep=True)
         executed = False
         try:
-            if request.case_id != self._case.case_id:
-                raise PermissionDenied("request belongs to a different case")
-            self._permissions.check(self._case.task, request)
-            self._capabilities.get(request.operation).validate_request(request)
+            self.validate_request(request)
+            if timeout_seconds is not None and timeout_seconds <= 0:
+                raise TimeoutError
+        except TimeoutError:
+            record = self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE")
         except PermissionDenied:
             record = self._failure(
                 request, ObservationStatus.PERMISSION_DENIED, "PERMISSION_DENIED"
@@ -184,7 +194,10 @@ class GatekeepingReadGateway:
             executed = True
             started = datetime.now(UTC)
             try:
-                record = await self._read_adapter(request)
+                async with timeout(timeout_seconds):
+                    record = await self._read_adapter(request)
+            except TimeoutError:
+                record = self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE")
             finally:
                 ended = datetime.now(UTC)
             record = record.model_copy(

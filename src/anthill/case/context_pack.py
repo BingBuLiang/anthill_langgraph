@@ -42,6 +42,7 @@ from anthill.contracts.context_pack import (
     PackProtocolKnowledge,
     PackScope,
     PackTaskConstraints,
+    ReadFeedback,
     RelationSummary,
 )
 from anthill.contracts.enums import ObservationStatus, TruthValue
@@ -98,6 +99,7 @@ def build_context_pack(
     discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None = None,
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     hypotheses: Mapping[str, Sequence[str]] | None = None,
+    read_feedback: ReadFeedback | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -114,6 +116,8 @@ def build_context_pack(
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
     if scope.task_contract_revision != case.task.revision:
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
+    if read_feedback is not None and read_feedback.request.case_id != case.case_id:
+        raise ContractViolation("READ_FEEDBACK_CASE_MISMATCH")
     if discovery is not None and discovery.case_id != case.case_id:
         raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback belongs to another Case")
     if isinstance(discovery, DiscoveryPass) and (
@@ -218,12 +222,26 @@ def build_context_pack(
         }
     )
     new_evidence = set(() if discovery is None else discovery.progress.new_evidence_refs)
+    read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
+    # Give the new read a bounded window in the same evidence projection. Within
+    # that window prefer subject matches and the capability's related fact tokens.
+    relevant_read_refs = {
+        ref for ref in read_refs if _evidence_matches(active[ref], hints, capabilities)
+    }
+    recent_detail = set(sorted(
+        read_refs, key=lambda ref: (ref not in relevant_read_refs, active[ref].subject_key),
+    )[:max(1, limit // 2)])
+    detail_ids.update(recent_detail)
     evidence = _select_evidence(
         case.case_id, ledger, active, hints, source_refs, capabilities, detail_ids=detail_ids
     )
     evidence.sort(
         key=lambda record: (
+            record.evidence_id not in recent_detail,
+            record.evidence_id not in detail_ids,
+            record.evidence_id not in relevant_read_refs,
             record.evidence_id not in source_refs,
+            record.evidence_id not in read_refs,
             record.evidence_id not in new_evidence,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
@@ -247,6 +265,13 @@ def build_context_pack(
         )
         for record in evidence[:limit]
     )
+
+    if read_feedback:
+        refs = tuple(row.evidence_id for row in visible_evidence if row.evidence_id in read_refs)
+        read_feedback = read_feedback.model_copy(update={
+            "evidence_refs": refs,
+            "omitted_evidence_refs": len(read_feedback.evidence_refs) - len(refs),
+        })
 
     task = case.task
     allowed_operations = (
@@ -302,6 +327,8 @@ def build_context_pack(
             excluded_fault_targets=tuple(sorted(task.excluded_fault_targets)),
             allowed_operations=tuple(sorted(task.allowed_operations)),
             denied_operations=tuple(sorted(task.denied_operations)),
+            allowed_config_sections=tuple(sorted(task.allowed_config_sections)),
+            denied_config_sections=tuple(sorted(task.denied_config_sections)),
         ),
         investigation_scope=PackScope(
             scope_id=scope.scope_id,
@@ -344,6 +371,7 @@ def build_context_pack(
             resource: budget.available(resource) for resource in sorted(budget.limits)
         },
         discovery_feedback=feedback,
+        read_feedback=read_feedback,
     )
     return pack.model_copy(deep=True)
 

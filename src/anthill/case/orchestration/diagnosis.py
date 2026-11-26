@@ -1,9 +1,12 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import ip_address
 from json import dumps, loads
+from sqlite3 import Error as SQLiteError
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -12,6 +15,15 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import aggregate_hypothesis_lineage, build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
+from anthill.case.orchestration.decision_admission import (
+    admit_conclusion,
+    evidence_version,
+)
+from anthill.case.orchestration.diagnosis_read import (
+    AdmittedDiagnosisRead,
+    admit_diagnosis_read,
+    diagnosis_read_key,
+)
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
@@ -25,6 +37,7 @@ from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
 )
+from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.scoping import revise_scope
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
@@ -36,16 +49,21 @@ from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     ContextPackFocus,
+    EpistemicStateSummary,
     EpochMatch,
     FindingSummary,
     HypothesisLineage,
+    ReadFeedback,
 )
+from anthill.contracts.diagnosis import DiagnosisReadProposal, DiagnosisResult
 from anthill.contracts.enums import (
     AssertionPolarity,
     BudgetResource,
     CaseStatus,
     CoverageCompleteness,
+    DiagnosisDecision,
     EvidenceOrigin,
+    EvidenceReadStatus,
     TruthValue,
 )
 from anthill.contracts.errors import (
@@ -54,6 +72,7 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
+from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     GoalResolutionStatus,
@@ -76,7 +95,7 @@ from anthill.diagnosis.hypothesis_verification.tool import (
     VerifyHypothesisTool,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
     READ_BGP_PEER,
@@ -85,6 +104,8 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
 )
 from anthill.network.context import NetworkContextView, register_relations
+from anthill.network.derivation import relations_from_observation_evidence
+from anthill.network.gateway import GatekeepingReadGateway
 from anthill.verification.predicates import build_first_registry
 
 if TYPE_CHECKING:
@@ -143,8 +164,8 @@ def _review_turn(
         return _AdmissionVerdict(
             reason="DIAGNOSIS_REVISION_MISMATCH", feedback="DIAGNOSIS_REVISION_MISMATCH"
         )
-    if required_stop is not None and turn.abstain is None:
-        reason = f"{required_stop}: the final turn must abstain"
+    if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
+        reason = f"{required_stop}: further investigation is unavailable"
         return _AdmissionVerdict(reason=reason, feedback=reason)
 
     # L4 归因硬闸门（P0-1）：$E$ 设备不能成为根因归因目标，但仍可作证据来源。
@@ -178,9 +199,9 @@ def _review_turn(
             reason=(
                 "EXCLUDED_FAULT_TARGET: an excluded device may be used as an evidence "
                 "source, propagation node, or dependency, but may not be named as the "
-                "candidate root cause fault target. Re-propose these hypotheses with "
-                "fault_targets restricted to non-excluded devices, or without naming the "
-                f"excluded device(s): {', '.join(targets)}."
+                "candidate root cause fault target. If the evidence points to an excluded "
+                "device, explain the conflict with the task constraint and keep the attribution "
+                f"unapproved. Excluded targets: {', '.join(targets)}."
             ),
         )
         return _AdmissionVerdict(
@@ -190,6 +211,18 @@ def _review_turn(
             rejected_fault_targets=targets,
             constraints=constraints,
         )
+
+    declared = known_hypotheses | {item.ref for item in turn.hypotheses}
+    if any(set(item.hypothesis_refs) - declared for item in turn.critical_unknowns):
+        reason = "UNKNOWN_CRITICAL_UNKNOWN_HYPOTHESIS: use committed or newly proposed refs"
+        return _AdmissionVerdict(reason=reason, feedback=reason)
+    visible_evidence = {
+        row.evidence_id for row in context.evidence_summary
+        if row.active and row.epoch_match is not EpochMatch.MISMATCH
+    }
+    if any(set(item.evidence_refs) - visible_evidence for item in turn.hypotheses):
+        reason = "INVALID_HYPOTHESIS_EVIDENCE_REFS: cite visible current Evidence IDs"
+        return _AdmissionVerdict(reason=reason, feedback=reason)
 
     available = {
         item.finding.finding_id: item.finding.assertion_truth
@@ -356,7 +389,7 @@ def _goal_reference_issue(
             field="goal.critical_unknown_refs",
             code="MISSING_GOAL_REFERENCE",
             invalid_refs=(),
-            reference_source="reference at least one critical_unknown in the Host-approved turn",
+            reference_source="reference at least one new or committed critical_unknown",
         )
     active_evidence = {
         item.evidence_id: item.subject_key
@@ -380,14 +413,16 @@ def _goal_reference_issue(
         (
             "hypothesis_refs",
             goal.hypothesis_refs,
-            {item.ref for item in turn.hypotheses},
-            "hypotheses in the Host-approved turn",
+            {item.ref for item in turn.hypotheses}
+            | {item.ref for item in context.epistemic_state.hypotheses},
+            "new or committed hypotheses",
         ),
         (
             "critical_unknown_refs",
             goal.critical_unknown_refs,
-            {item.ref for item in turn.critical_unknowns},
-            "critical_unknowns in the approved turn",
+            {item.ref for item in turn.critical_unknowns}
+            | {item.ref for item in context.epistemic_state.critical_unknowns},
+            "new or committed critical unknowns",
         ),
         (
             "finding_refs",
@@ -522,20 +557,10 @@ def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...
 
 
 def _approved_turn_detail_evidence_ids(
-    approved_turn: DiagnosisTurn | None,
+    approved_turn: DiagnosisTurn | EpistemicStateSummary | None,
     pairs: tuple[tuple[AtomicClaim, VerificationFinding], ...],
 ) -> tuple[str, ...]:
-    """P0-2 按需明细的宿主侧来源：上一轮已受理假设**声明引用**的证据。
-
-    agent 没有输出 evidence-id 的专有字段，但 `Hypothesis.finding_refs` 是它
-    承诺“假设由哪些 Finding 支撑”的唯一表面。Host 把这些 finding 经
-    `finding.evidence_refs` 映射回**已入库**证据，交给下一轮 Pack 投影完整明细
-    （不裁剪 entries / policy_sequences）。这是宿主决定、只读 ledger、绝不触发
-    网络读取；agent 不需要新增输出字段或工具，也不注入任何检查结论。
-
-    纯函数、参数显式，便于单测钉住裁剪与映射规则。返回空元组表示没有已受理
-    假设或没有任何声明 finding 有已入库证据可投影。
-    """
+    """Select detail IDs from Findings cited by accepted hypotheses."""
     if approved_turn is None:
         return ()
     by_finding = {finding.finding_id: finding for _, finding in pairs}
@@ -563,6 +588,10 @@ async def run_diagnosis(
     discovery: DiscoveryPass | None,
     quotas: Mapping[BudgetResource, int],
     max_rounds: int,
+    read_wall_time_seconds: int,
+    read_gateway: Callable[
+        [CaseRecord, InMemoryObservationStore], GatekeepingReadGateway
+    ],
     assemble: Callable[
         [InvestigationScope, VerificationGoal, Sequence[InvestigationTarget], BudgetLedger, str],
         "_Assembly",
@@ -580,6 +609,20 @@ async def run_diagnosis(
     assignment_hosts: list[VerificationHost] = []
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
     approved_turn: DiagnosisTurn | None = None
+    pending_verification: DiagnosisTurn | None = None
+    pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
+    read_feedback: ReadFeedback | None = None
+    uncommitted_read: ReadFeedback | None = None
+    read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]] = {}
+    interpreter = ObservationInterpreter(capabilities)
+    read_deadline = monotonic() + read_wall_time_seconds
+    model_seconds = getattr(model, "remaining_seconds", lambda: None)
+
+    def read_seconds() -> float:
+        remaining = read_deadline - monotonic()
+        seconds = model_seconds()
+        return remaining if seconds is None else min(remaining, seconds)
+
     known_results: set[tuple[str, TruthValue]] = set()
     known_gaps: set[tuple[int, str]] = set()
     known_resolved: set[tuple[object, ...]] = set()
@@ -590,9 +633,33 @@ async def run_diagnosis(
     verification_operations = (
         installed_verification_operations & case.task.allowed_operations
     ) - case.task.denied_operations
+    running = case.advance(CaseStatus.RUNNING)
     if store is not None:
         with store.transaction() as tx:
+            tx.replace(running, case.revision)
             tx.create_budget(case.case_id, "VERIFICATION", budget)
+    case = running
+    formal_result: DiagnosisResult | None = None
+    decision_conflict = False
+
+    def persist_failure(error: Exception) -> None:
+        details: dict[str, JsonValue] = {
+            "status": CaseStatus.FAILED.value, "error_type": type(error).__name__,
+            "reason": str(error),
+        }
+
+        if uncommitted_read is not None:
+            details.update(
+                request_id=uncommitted_read.request.request_id,
+                adapter_calls=uncommitted_read.adapter_calls,
+                physical_reads=uncommitted_read.physical_reads,
+                read_commit="ROLLED_BACK",
+            )
+
+        def fail(tx: DomainTransaction) -> None:
+            tx.replace(case.advance(CaseStatus.FAILED), expected_revision=case.revision)
+
+        trace.append("diagnosis_failed", details, commit=fail)
 
     def persist_budget(tx: DomainTransaction) -> None:
         nonlocal budget_revision
@@ -608,8 +675,30 @@ async def run_diagnosis(
             trace.append("verification_obligations_revised", {"obligations": revised})
         return tuple((claim, finding) for claim, finding, applies in current.values() if applies())
 
+    def active_evidence_ids() -> frozenset[str]:
+        return frozenset(item.evidence_id for item in ledger.active_for_case(case.case_id))
+
     def pack() -> ContextPack:
+        nonlocal case, decision_conflict
+        if store is not None:
+            with store.transaction(write=False) as tx:
+                if decision_conflict:
+                    stored = tx.get(case.case_id)
+                    if stored.status is CaseStatus.RUNNING:
+                        case = stored
+                    decision_conflict = False
+                for record in ledger.active_for_case(case.case_id):
+                    for event in tx.invalidations(case.case_id, record.evidence_id):
+                        ledger.record_invalidation(event)
         pairs = current_pairs()
+        active_ids = active_evidence_ids()
+        state = epistemic.summary()
+        declared_evidence = tuple(
+            ref for row in state.hypotheses for ref in row.evidence_refs if ref in active_ids
+        )
+        finding_evidence = tuple(
+            ref for ref in _approved_turn_detail_evidence_ids(state, pairs) if ref in active_ids
+        )
         result = build_context_pack(
             case=case,
             scope=scope,
@@ -621,23 +710,17 @@ async def run_diagnosis(
             budget_stage="VERIFICATION",
             epochs=epochs,
             findings=pairs,
+            read_feedback=read_feedback,
             discovery=(
                 discovery if discovery is not None and discovery.scope == scope
                 and discovery.context == case_context and discovery.network_view == network_context
                 else None
             ),
-            # Phase 2：把当前已受理假设的 E-C-H 引用交给打包器，投影出**假设级**
-            # 谱系去重视图（仅描述支撑来源的物理采样次数，不删除同源事实、不生成
-            # 读取计划）。只有存在已受理假设时才投影，否则为空元组。
-            hypotheses=(
-                {hypothesis.ref: hypothesis.finding_refs for hypothesis in approved_turn.hypotheses}
-                if approved_turn is not None
-                else None
-            ),
-            # P0-2 按需明细：agent 已承诺的 finding 证据在下一轮 Pack 里完整投影
-            # （不裁剪 entries / policy_sequences）。只看已入库 ledger，不触发读取。
+            hypotheses={row.ref: row.finding_refs for row in state.hypotheses},
             focus=ContextPackFocus(
-                evidence_detail_ids=_approved_turn_detail_evidence_ids(approved_turn, pairs)
+                evidence_detail_ids=tuple(dict.fromkeys((
+                    *declared_evidence, *finding_evidence,
+                ))),
             ),
         )
         return result.model_copy(
@@ -649,14 +732,59 @@ async def run_diagnosis(
                 ),
                 # L4-P1：持久认识状态随 Pack 投影，Agent 能看到跨轮假设/未知历史，
                 # 不需要靠自己的 memory 重建“这条未知之前是否已解决”。
-                "epistemic_state": epistemic.summary(),
+                "epistemic_state": state,
             }
+        )
+
+    def decision_input(
+        context: ContextPack,
+        *,
+        category: DiagnosisDecision = DiagnosisDecision.CONTINUE,
+        state: EpistemicStateSummary | None = None,
+        turn: DiagnosisTurn | None = None,
+    ) -> DiagnosisDecisionInput:
+        state = state if state is not None else context.epistemic_state
+        proposal = turn.proposal if turn else None
+        available = {
+            row.finding.finding_id: row.finding.assertion_truth.value
+            for row in context.finding_summary
+        }
+        return build_decision_input(
+            case_id=case.case_id,
+            case_revision=case.revision,
+            scope_revision=context.investigation_scope.revision,
+            decision_category=category.value,
+            evidence_version=evidence_version(
+                epochs, ledger.active_for_case(case.case_id), available,
+            ),
+            hypotheses=[row.model_dump(mode="json") for row in state.hypotheses],
+            critical_unknowns=[
+                row.model_dump(mode="json") | {"status": "STALE"}
+                if row.status == "RESOLVED" and row.resolutions
+                and (not row.resolutions[-1].finding_refs or not all(
+                    available.get(ref) in {"TRUE", "FALSE"}
+                    for ref in row.resolutions[-1].finding_refs
+                )) else row.model_dump(mode="json")
+                for row in state.critical_unknowns
+            ],
+            available_findings=available,
+            budget_used={key.value: value for key, value in budget.used.items()},
+            budget_limits={key.value: value for key, value in budget.limits.items()},
+            constraints=tuple(sorted(case.task.excluded_fault_targets)),
+            selected_refs=frozenset(proposal.selected_hypotheses if proposal else ()),
+            grounded_anchor_refs=frozenset(row.hypothesis_ref for row in proposal.anchors)
+            if proposal else frozenset(),
+            handled_conflicts=frozenset(row.finding_ref for row in proposal.contradictions)
+            if proposal else frozenset(),
+            nonblocking_unknown_refs=frozenset(proposal.nonblocking_unknowns)
+            if proposal else frozenset(),
         )
 
     def review_turn(
         turn: DiagnosisTurn, revision: int, required_stop: str | None
     ) -> JsonValue | None:
-        nonlocal approved_turn
+        nonlocal approved_turn, pending_verification, case, epistemic, formal_result
+        nonlocal decision_conflict, pending_read
         context = pack()
         # Phase 2：把**当前轮**假设的 E-C-H 引用在带完整 Ledger 的准入侧聚合，
         # 供 `_review_turn` 做确定性消费（非独立性校验）。这与打包器对
@@ -697,6 +825,147 @@ async def run_diagnosis(
         payload.update(
             diagnosis_revision=revision, scope_revision=context.investigation_scope.revision
         )
+        payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
+        proposal = turn.proposal
+        projected = deepcopy(epistemic)
+        candidate_result = None
+        admitted_read = None
+        if verdict is None:
+            try:
+                projected.record_turn(turn, revision=revision)
+                state = projected.summary()
+                for hyp in turn.hypotheses:
+                    associated = {
+                        row.ref for row in state.critical_unknowns if hyp.ref in row.hypothesis_refs
+                    }
+                    if not set(hyp.necessary_unknown_refs) <= associated:
+                        raise ContractViolation(f"INVALID_NECESSARY_UNKNOWN_REFERENCE: {hyp.ref}")
+                if turn.read_network is not None:
+                    observations = InMemoryObservationStore()
+                    admitted_read = admit_diagnosis_read(
+                        case=case, proposal=turn.read_network, context=context,
+                        hypothesis_refs=projected.hypothesis_refs, budget=budget,
+                        gateway=read_gateway(case, observations), observations=observations,
+                        remaining_seconds=read_seconds(), read_evidence=read_evidence,
+                        active_evidence_ids=active_evidence_ids(),
+                    )
+                if proposal is not None:
+                    current_input = decision_input(context)
+                    if proposal.case_revision != case.revision:
+                        raise ContractViolation("DECISION_CASE_REVISION_MISMATCH")
+                    if proposal.scope_revision != scope.revision:
+                        raise ContractViolation("DECISION_SCOPE_REVISION_MISMATCH")
+                    if proposal.evidence_version != current_input.evidence_version:
+                        raise ContractViolation("DECISION_EVIDENCE_VERSION_MISMATCH")
+                    if not set(proposal.selected_hypotheses) <= {
+                        row.ref for row in state.hypotheses
+                    }:
+                        raise ContractViolation("UNKNOWN_SELECTED_HYPOTHESIS")
+                    if not set(proposal.blocking_unknown_refs) <= {
+                        row.ref for row in state.critical_unknowns if row.status == "OPEN"
+                    }:
+                        raise ContractViolation("UNKNOWN_BLOCKING_PRECONDITION")
+                    if turn.decision is DiagnosisDecision.CONTINUE:
+                        if not proposal.investigation_value:
+                            raise ContractViolation("CONTINUE_REQUIRES_DECISION_VALUE")
+                        call = turn.verify_hypothesis
+                        if call and call.requested_operation not in verification_operations:
+                            raise ContractViolation("CONTINUE_CAPABILITY_UNAVAILABLE")
+                        if call:
+                            if any(
+                                not case.task.can_read(target.device) for target in call.targets
+                            ):
+                                raise ContractViolation("CONTINUE_READ_NOT_AUTHORIZED")
+                            if not (call.goal.hypothesis_refs or call.goal.critical_unknown_refs):
+                                raise ContractViolation("CONTINUE_MISSING_DECISION_DEPENDENCY")
+                            issue = _goal_reference_issue(call.goal, turn, context, goal_ids)
+                            if issue is not None:
+                                raise ContractViolation(
+                                    f"CONTINUE_INVALID_GOAL_REFERENCE: {issue.field}"
+                                )
+                        if turn.revise_scope and budget.available(BudgetResource.SCOPE_PIVOT) == 0:
+                            raise ContractViolation("SCOPE_PIVOT_BUDGET_EXHAUSTED")
+                if turn.decision is DiagnosisDecision.CONCLUDE:
+                    ready = decision_input(
+                        context, category=turn.decision, state=state, turn=turn,
+                    )
+                    candidate_result = admit_conclusion(
+                        case, turn, context, state, ready,
+                        {row.evidence_id: row for row in ledger.active_for_case(case.case_id)},
+                    )
+                    payload["host_checks"] = [
+                        check.model_dump(mode="json") for check in ready.checks
+                    ]
+                    payload["host_admission"] = candidate_result.host_admission
+                    completed = case.advance(CaseStatus.COMPLETED, result=candidate_result)
+
+                    def validate_snapshot(tx: DomainTransaction) -> None:
+                        persist_material(tx, case.case_id, InMemoryObservationStore(), ledger)
+                        snapshot = evidence_version(
+                            epochs, tx.evidence(case.case_id),
+                            (row.finding.finding_id for row in context.finding_summary),
+                        )
+                        if snapshot != ready.evidence_version:
+                            raise ContractViolation("DECISION_EVIDENCE_CHANGED")
+
+                    trace.append("diagnosis_turn", payload, completion=completed,
+                                 commit=validate_snapshot)
+                    case, formal_result = completed, candidate_result
+                elif turn.decision is DiagnosisDecision.CONTINUE:
+                    successor = case.advance(CaseStatus.RUNNING)
+                    def commit_turn(tx: DomainTransaction) -> None:
+                        tx.replace(successor, case.revision)
+                        if admitted_read is not None:
+                            if (
+                                tx.scope(case.case_id) != scope
+                                or tx.context(case.case_id).revision != case_context.revision
+                            ):
+                                raise ContractViolation("DIAGNOSIS_READ_SCOPE_CHANGED")
+                            read_proposal = turn.read_network
+                            assert read_proposal is not None
+                            if read_proposal.evidence_refs and not set(
+                                read_proposal.evidence_refs
+                            ) <= {row.evidence_id for row in tx.evidence(case.case_id)}:
+                                raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
+                            budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                            persist_budget(tx)
+
+                    if admitted_read is not None:
+                        payload.update(
+                            case_revision=successor.revision,
+                            read_request_id=admitted_read.request.request_id,
+                            read_role="diagnosis.general",
+                        )
+                        if store is None:
+                            budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                    trace.append("diagnosis_turn", payload, commit=commit_turn)
+                    case = successor
+                    if admitted_read is not None and turn.read_network is not None:
+                        pending_read = (turn.read_network, admitted_read)
+                else:
+                    trace.append("diagnosis_turn", payload)
+            except (
+                BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
+            ) as exc:
+                if admitted_read is not None and admitted_read.lease in budget.reservations:
+                    # A failure while journaling admission must never dispatch this read.
+                    raise
+                reason = str(exc)
+                if turn.read_network is not None and isinstance(exc, (
+                    PermissionDenied, UnsupportedCapability,
+                )):
+                    code = ("UNSUPPORTED_OPERATION" if isinstance(exc, UnsupportedCapability)
+                            else "READ_NOT_AUTHORIZED")
+                    reason = f"{code}: {reason}"
+                if reason.startswith("SQLite domain constraint failed"):
+                    raise
+                if reason.startswith("CASE_REVISION_CONFLICT"):
+                    decision_conflict = True
+                verdict = _AdmissionVerdict(reason=reason, feedback={
+                    "code": reason.partition(":")[0],
+                    "reason": reason,
+                    "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
+                })
         if verdict is not None:
             if verdict.rejected_fault_targets or verdict.constraints:
                 payload["rejected_hypothesis_refs"] = list(verdict.rejected_hypothesis_refs)
@@ -707,19 +976,19 @@ async def run_diagnosis(
             payload["reason"] = verdict.reason
             trace.append("diagnosis_turn_rejected", payload)
             return verdict.feedback
-        trace.append("diagnosis_turn", payload)
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
         approved_turn = turn
+        pending_verification = turn if turn.verify_hypothesis else None
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
-        epistemic.record_turn(turn, revision=revision)
+        epistemic = projected
         return None
-
-    def active_evidence_ids() -> frozenset[str]:
-        return frozenset(item.evidence_id for item in ledger.active_for_case(case.case_id))
 
     def trusted_context(context: ContextPack) -> set[tuple[str, str]]:
         return {
-            ("object", item.subject_key)
+            ("object", dumps([
+                item.subject_key, item.fact, item.coverage.model_dump(mode="json"),
+                item.version.config_epoch, item.version.state_epoch,
+            ], sort_keys=True))
             for item in context.evidence_summary
             if item.active and item.epoch_match is EpochMatch.MATCH
         } | {
@@ -785,6 +1054,64 @@ async def run_diagnosis(
             {"outcome": outcome, "changes": changes, "consecutive_no_progress": no_progress},
         )
 
+    async def execute_read(proposal: DiagnosisReadProposal) -> None:
+        nonlocal pending_read, case, network_context, read_feedback, uncommitted_read
+        pending, pending_read = pending_read, None
+        if pending is None or pending[0] != proposal:
+            raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
+        admitted = pending[1]
+        feedback, result = await admitted.execute(interpreter, remaining_seconds=read_seconds())
+        uncommitted_read = feedback
+        (observation,) = admitted.observations.all_for_case(case.case_id)
+
+        staged = ledger.fork()
+        for record in result.records:
+            staged.append_once(record)
+        invalidations = supersede_stale_evidence(
+            staged, case_id=case.case_id, new_records=result.records,
+            source=f"observation:{observation.observation_id}",
+            recorded_at=observation.collected_at,
+            observation=observation,
+        ) if result.coverage is not None else ()
+        relations = relations_from_observation_evidence(observation, result.records).relations
+        registered = register_relations(network_context, relations)
+        successor = case.advance(CaseStatus.RUNNING)
+        budget.commit(admitted.lease, {
+            BudgetResource.NETWORK_READ: (
+                feedback.adapter_calls if feedback.physical_reads is None
+                else feedback.physical_reads
+            ),
+        })
+
+        def commit_read(tx: DomainTransaction) -> None:
+            tx.replace(successor, case.revision)
+            persist_material(tx, case.case_id, admitted.observations, staged)
+            tx.register_relations(
+                case.case_id, relations, expected_revision=network_context.revision,
+            )
+            persist_budget(tx)
+
+        trace.append("diagnosis_read", {
+            **feedback.model_dump(mode="json"),
+            "role": "diagnosis.general",
+            "initiator": observation.initiator,
+            "executor": observation.executor,
+            "case_revision": successor.revision,
+            "scope_revision": scope.revision,
+            "task_revision": case.task.revision,
+            "epochs": epochs.model_dump(mode="json"),
+            "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
+        }, commit=commit_read)
+        uncommitted_read = None
+        for record in result.records:
+            ledger.append_once(record)
+        for invalidation in invalidations:
+            ledger.record_invalidation(invalidation)
+        case, network_context, read_feedback = successor, registered.view, feedback
+        if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
+            read_evidence[diagnosis_read_key(admitted.request, epochs)] = feedback.evidence_refs
+        record_progress(outcome=f"DIAGNOSIS_READ_{feedback.evidence_status.value}")
+
     async def review_scope(request: ScopeExpansionRequest) -> str:
         nonlocal scope
         lease = f"scope:{request.request_id}"
@@ -822,9 +1149,9 @@ async def run_diagnosis(
         return f"SCOPE_REVISED: {scope.scope_id} revision {scope.revision}"
 
     def authorize(call: VerificationCall) -> VerificationWork | VerificationReport:
-        nonlocal approved_turn
+        nonlocal pending_verification
         goal = call.goal
-        turn, approved_turn = approved_turn, None
+        turn, pending_verification = pending_verification, None
         if turn is None or turn.verify_hypothesis != call:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
         context = pack()
@@ -860,7 +1187,8 @@ async def run_diagnosis(
         if issue is not None:
             return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
         addressed = tuple(
-            item for item in turn.critical_unknowns if item.ref in goal.critical_unknown_refs
+            item for item in context.epistemic_state.critical_unknowns
+            if item.ref in goal.critical_unknown_refs
         )
         mismatched = tuple(
             item.ref
@@ -957,6 +1285,8 @@ async def run_diagnosis(
                     trace.record("verification_report", reused)
                     record_progress(outcome="REUSED_RESULT", turn=turn)
                     return reused
+            if budget.available(BudgetResource.VERIFY_STEP) == 0:
+                return blocked("VERIFICATION_BUDGET_EXHAUSTED", "No verification steps remain")
             assembly = assemble(scope, goal, call.targets, budget, call.requested_operation)
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
@@ -1105,8 +1435,10 @@ async def run_diagnosis(
         return VerificationWork(assembly.assignment, worker, commit)
 
     def required_stop() -> str | None:
-        if budget.available(BudgetResource.VERIFY_STEP) == 0:
-            return "VERIFICATION_BUDGET_EXHAUSTED"
+        if all(budget.available(resource) == 0 for resource in (
+            BudgetResource.VERIFY_STEP, BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT,
+        )):
+            return "INVESTIGATION_BUDGET_EXHAUSTED"
         return "NO_PROGRESS" if no_progress >= MAX_NO_PROGRESS else None
 
     admission_state: dict[str, JsonValue] = {"consecutive_rejections": 0}
@@ -1115,69 +1447,78 @@ async def run_diagnosis(
         admission_state.update(payload)
         trace.append("diagnosis_correction", payload)
 
-    stop = await GeneralDiagnosisAgent(model).run(
-        context_pack=pack,
-        verify_hypothesis=VerifyHypothesisTool(authorize),
-        revise_scope=review_scope,
-        review_turn=review_turn,
-        required_stop=required_stop,
-        verification_operations=verification_operations,
-        committed_hypothesis_refs=lambda: sorted(known_hypotheses),
-        record_correction=record_correction,
+    def model_input(context: ContextPack) -> JsonValue:
+        if context.read_feedback is not None:
+            trace.append("diagnosis_read_context", {
+                "case_revision": case.revision,
+                "observation_id": context.read_feedback.observation_id,
+                "visible_evidence_refs": [
+                    row.evidence_id for row in context.evidence_summary
+                    if row.observation_id == context.read_feedback.observation_id
+                ],
+            })
+        return decision_input(context).model_dump(mode="json")
+
+    try:
+        stop = await GeneralDiagnosisAgent(model).run(
+            context_pack=pack,
+            verify_hypothesis=VerifyHypothesisTool(authorize),
+            revise_scope=review_scope,
+            read_network=execute_read,
+            review_turn=review_turn,
+            required_stop=required_stop,
+            verification_operations=verification_operations,
+            committed_hypothesis_refs=lambda: sorted(known_hypotheses),
+            record_correction=record_correction,
+            decision_input=model_input,
+        )
+    except Exception as exc:
+        if formal_result is not None:
+            raise
+        # Keep the first engineering failure if SQLite also cannot record it.
+        try:
+            persist_failure(exc)
+        except (SQLiteError, ContractViolation):
+            raise exc from None
+        return CaseRunResult(
+            case_id=case.case_id,
+            status=CaseStatus.FAILED,
+            rendered_answer=f"FAILED: {exc}",
+            diagnosis_trace=tuple(trace.events),
+        )
+
+    status = (
+        CaseStatus.COMPLETED if formal_result is not None else
+        CaseStatus.FAILED if stop.code == "SUPERVISOR_MODEL_FAILED" else CaseStatus.ABSTAINED
     )
 
     def persist_stop(tx: DomainTransaction) -> None:
         persist_material(tx, case.case_id, InMemoryObservationStore(), ledger)
-        tx.replace(
-            case.model_copy(update={"status": CaseStatus.ABSTAINED, "revision": case.revision + 1}),
-            expected_revision=case.revision,
-        )
+        tx.replace(case.advance(status), expected_revision=case.revision)
 
-    # L4-P3：在收口审计前，用**当前权威状态**生成 E–C–H 投影与 L5 输入准备。
-    # 全部来自已受理 turn / 已提交 report / ledger，确定性，无模型自述注入。
-    _final_pack = pack()
+    final_pack = pack()
     _final_epistemic = epistemic.summary()
-    _epochs_version = f"{epochs.config_epoch}@{epochs.state_epoch}"
-    _available_findings = {
-        item.finding.finding_id: item.finding.assertion_truth.value
-        for item in _final_pack.finding_summary
-        if item.epoch_match is EpochMatch.MATCH and not item.unavailable_evidence_refs
-    }
+    _l5_input = decision_input(
+        final_pack, category=stop.decision, turn=approved_turn if formal_result else None,
+    )
     _hypotheses_json = [h.model_dump(mode="json") for h in _final_epistemic.hypotheses]
-    _unknowns_json = [u.model_dump(mode="json") for u in _final_epistemic.critical_unknowns]
     _explanation_graph = build_explanation_graph(
         case_id=case.case_id,
         revision=scope.revision,
-        evidence_version=_epochs_version,
+        evidence_version=_l5_input.evidence_version,
         hypotheses=_hypotheses_json,
-        critical_unknowns=_unknowns_json,
+        critical_unknowns=[u.model_dump(mode="json") for u in _final_epistemic.critical_unknowns],
         findings=[
             {
                 "finding_id": item.finding.finding_id,
                 "assertion_truth": item.finding.assertion_truth.value,
                 "evidence_refs": list(item.finding.evidence_refs),
             }
-            for item in _final_pack.finding_summary
-            if item.epoch_match is EpochMatch.MATCH
+            for item in final_pack.finding_summary
         ],
         evidence=[
             record.model_dump(mode="json") for record in ledger.active_for_case(case.case_id)
         ],
-    )
-    _l5_input = build_decision_input(
-        case_id=case.case_id,
-        scope_revision=scope.revision,
-        evidence_version=_epochs_version,
-        hypotheses=_hypotheses_json,
-        critical_unknowns=_unknowns_json,
-        available_findings=_available_findings,
-        budget_used={key.value: value for key, value in budget.used.items()},
-        budget_limits={key.value: value for key, value in budget.limits.items()},
-        constraints=(
-            tuple(sorted(case.task.allowed_operations))
-            + tuple(sorted(case.task.denied_operations))
-            + tuple(sorted(case.task.excluded_fault_targets))
-        ),
     )
     _reasoning = build_reasoning_state(
         case_id=case.case_id,
@@ -1186,11 +1527,58 @@ async def run_diagnosis(
         hypotheses=_hypotheses_json,
     )
 
+    terminal_refs = {
+        row.finding.finding_id for row in final_pack.finding_summary
+        if row.finding.assertion_truth in TERMINAL_TRUTHS
+    }
+    fallback_blockers = {
+        ref for row in _l5_input.hypotheses for ref in row.necessary_unknown_refs
+    } & {row.ref for row in _l5_input.unresolved_critical_unknowns}
+    blocking_refs = (
+        approved_turn.proposal.blocking_unknown_refs
+        if approved_turn and approved_turn.proposal
+        and approved_turn.decision is DiagnosisDecision.ABSTAIN
+        else tuple(sorted(fallback_blockers))
+    )
+    partial: dict[str, JsonValue] = {
+        "decision_stop_code": (
+            stop.code if approved_turn and approved_turn.proposal is not None else None
+        ),
+        "candidate_localizations": {
+            item.ref: item.most_specific_localization
+            for item in _l5_input.hypotheses if item.most_specific_localization
+            and item.explanation_status != "CONTRADICTED"
+        },
+        "candidate_hypotheses": [
+            item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"
+        ],
+        "current_findings": {
+            row.finding.finding_id: row.finding.assertion_truth.value
+            for row in final_pack.finding_summary
+        },
+        "localization_support": {
+            item.ref: [ref for ref in item.supported_findings if ref in terminal_refs]
+            for item in _l5_input.hypotheses
+        },
+        "open_critical_unknowns": [
+            item.model_dump(mode="json") for item in _l5_input.unresolved_critical_unknowns
+        ],
+        "blocking_unknown_refs": [ref for ref in blocking_refs],
+        "follow_up": (
+            approved_turn.proposal.follow_up if approved_turn and approved_turn.proposal else None
+        ),
+    }
+    if _l5_input.unresolved_critical_unknowns and not partial["follow_up"]:
+        partial["follow_up"] = (
+            "Resolve the remaining decision-relevant conditions before repair analysis."
+        )
     trace.append(
         "diagnosis_stopped",
         {
             "reason": stop.reason,
+            "status": status.value,
             "stop_code": stop.code,
+            "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": admission_state["consecutive_rejections"],
             "verification_budget_used": {key.value: value for key, value in budget.used.items()},
@@ -1204,13 +1592,19 @@ async def run_diagnosis(
             "explanation_graph": _explanation_graph.model_dump(mode="json"),
             "l5_input": _l5_input.model_dump(mode="json"),
         },
-        commit=persist_stop,
+        commit=persist_stop if formal_result is None else None,
     )
     return CaseRunResult(
         case_id=case.case_id,
-        status=CaseStatus.ABSTAINED,
-        diagnosis_ref=f"diagnosis-trace:{case.case_id}",
-        rendered_answer=f"ABSTAINED: {stop.reason}",
-        context_pack=pack(),
+        status=status,
+        diagnosis_ref=(f"diagnosis-result:{case.case_id}" if formal_result
+                       else f"diagnosis-trace:{case.case_id}"),
+        diagnosis_result=formal_result,
+        partial_diagnosis=partial if status is CaseStatus.ABSTAINED else None,
+        rendered_answer=(
+            render_diagnosis_result(formal_result, case.task.output_spec)
+            if formal_result else render_diagnosis_stop(status, stop.reason, partial)
+        ),
+        context_pack=final_pack,
         diagnosis_trace=tuple(trace.events),
     )

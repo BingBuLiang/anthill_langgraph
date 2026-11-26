@@ -18,12 +18,16 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 from collections.abc import Mapping, Sequence
 
+from pydantic import JsonValue
+
 from anthill.case.coordination import ContextRevisions, open_context_gaps
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeedStatus
+from anthill.contracts.diagnosis import DiagnosisResult
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.relations import RELATION_SPECS
@@ -558,3 +562,53 @@ def _output_spec_line(spec: OutputSpec | None) -> str:
 def _join(values: frozenset[str] | Sequence[str]) -> str:
     ordered = sorted(values)
     return ", ".join(ordered) if ordered else "(none)"
+
+
+def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) -> str:
+    """Project the committed fields into the requested format when they are available."""
+    anchors = result.proposal.anchors
+    if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
+        lines: list[str] = []
+        for anchor in anchors:
+            reason = result.fault_reasons.get(anchor.hypothesis_ref)
+            values = {
+                "fault-node": anchor.device,
+                "destination-IP": anchor.destination,
+                "fault-reason": reason,
+            }
+            if output.allowed_fault_reasons and reason not in output.allowed_fault_reasons:
+                values["fault-reason"] = None
+            for fields in (output.fields, *output.alternate_field_sets):
+                record = tuple(values.get(field) for field in fields)
+                if all(value and output.delimiter not in value and "\n" not in value
+                       and "\r" not in value for value in record):
+                    lines.append(output.delimiter.join(value for value in record if value))
+                    break
+        if len(lines) == len(anchors) and (output.one_fault_per_line or len(lines) == 1):
+            return "\n".join(lines)
+
+    return "\n".join(
+        f"{anchor.device} / {result.localization[anchor.hypothesis_ref]} — "
+        f"{result.mechanisms[anchor.hypothesis_ref]}. {anchor.contribution}"
+        for anchor in anchors
+    )
+
+def render_diagnosis_stop(
+    status: CaseStatus, reason: str, partial: Mapping[str, JsonValue],
+) -> str:
+    lines = [f"{status.value}: {reason}"]
+    if status is not CaseStatus.ABSTAINED:
+        return lines[0]
+    stop_code = partial.get("decision_stop_code")
+    if isinstance(stop_code, str):
+        lines[0] = f"ABSTAINED [{stop_code}]"
+    candidates = partial.get("candidate_localizations")
+    if isinstance(candidates, dict):
+        lines.extend(f"Candidate {ref}: {label}" for ref, label in candidates.items())
+    blockers = partial.get("blocking_unknown_refs")
+    if isinstance(blockers, list) and blockers:
+        lines.append(f"Blocking conditions: {', '.join(str(ref) for ref in blockers)}")
+    follow_up = partial.get("follow_up")
+    if isinstance(stop_code, str) and isinstance(follow_up, str):
+        lines.append(f"Follow-up: {follow_up}")
+    return "\n".join(lines)

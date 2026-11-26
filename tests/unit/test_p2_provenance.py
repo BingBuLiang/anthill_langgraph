@@ -18,6 +18,8 @@ r"""P2-2：观测来源（Provenance 发起者/操作者）由可信网关绑定
 
 from datetime import UTC, datetime
 
+import pytest
+
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,
@@ -170,17 +172,20 @@ async def test_failure_observations_also_get_trusted_provenance() -> None:
     assert observation.executor == "_TimeoutAdapter"
 
 
-async def test_interpreter_propagates_provenance_into_evidence() -> None:
+@pytest.mark.parametrize("initiator", ("host:discovery", "diagnosis.general", "host:verifier"))
+async def test_interpreter_propagates_provenance_into_evidence(initiator: str) -> None:
     """`EvidenceRecord` 不发明来源，而是原样继承来源观测里已绑定的可信值。"""
     adapter = FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)})
-    gateway = _gateway(adapter, initiator="host:unit")
+    gateway = _gateway(adapter, initiator=initiator)
 
     observation = await gateway.read(route_request())
     (record,) = ObservationInterpreter(_registry()).interpret_result(
         route_request(), observation
     ).records
 
-    assert record.initiator == "host:unit"
+    assert record.initiator == initiator
+    assert record.fact["present"] is True
+    assert record.coverage.completeness.value == "COMPLETE"
     assert record.executor == "FakeReadGateway"
     # 同一次观测派生的多条证据共享同一来源（1:1 时至少继承过来）。
     assert record.observation_id == observation.observation_id

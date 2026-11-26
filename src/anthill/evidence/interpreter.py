@@ -26,7 +26,7 @@ import json
 from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
+from anthill.contracts.enums import CoverageCompleteness, EvidenceReadStatus, ObservationStatus
 from anthill.contracts.errors import (
     ContractViolation,
     ObservationProcessingError,
@@ -178,6 +178,15 @@ class ObservationInterpreter:
             # 能力契约要求显式失败；这里保留能力给出的原因，便于定位越界或
             # Schema 不匹配，而不是把解析失败静默成“没有对象”。
             raise ObservationProcessingError(observation.observation_id, str(exc)) from exc
+
+        if observation.truncated and any(
+            coverage.completeness is CoverageCompleteness.COMPLETE
+            for coverage in (result.coverage, *(draft.coverage for draft in result.evidence))
+            if coverage is not None
+        ):
+            raise ObservationProcessingError(
+                observation.observation_id, "truncated output cannot have complete coverage"
+            )
 
         if not result.evidence:
             return InterpretationResult(status=result.status, coverage=result.coverage)

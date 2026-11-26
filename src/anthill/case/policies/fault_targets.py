@@ -24,14 +24,14 @@ r"""`excluded_fault_targets` 的生效点。
 2. L4 假设提议：`ensure_hypothesis_fault_targets` 拒绝被排除的设备；
 3. L5 结案：`ensure_decision_fault_target` 拒绝把结论锚在被排除的设备上。
 
-**能力状态（T01 标注）：只有第 1 个生效点已接入。**
+**生产接线**
 
 | 函数 | 生产调用者 | 状态 |
 | --- | --- | --- |
 | `fault_search_targets()` | `case/scoping.py` | ✅ 已接入 |
 | `ensure_fault_target_allowed()` | 被下面两个函数复用 | ✅ 已实现 |
 | `ensure_hypothesis_fault_targets()` | `case/orchestration/diagnosis.py`（L4 准入） | ✅ 已接入 |
-| `ensure_decision_fault_target()` | **无**（仅测试） | ⏳ 等 L5 |
+| `ensure_decision_fault_target()` | `case/orchestration/decision_admission.py` | ✅ 已接入 |
 
 第 2 个函数已在 L4 假设准入闸门接线（见 §5.3 目标）：`_review_turn` 对每个
 `Hypothesis.fault_targets` 调用 `ensure_hypothesis_fault_targets`，拒绝时返回结构化
@@ -128,8 +128,7 @@ def ensure_decision_fault_target(task: TaskContract, fault_target: str) -> None:
     这是最后一道闸门：即使前面漏掉了校验，Host 也必须拒绝把最终结论锚定在
     被排除的设备上。
 
-    **状态（T01 标注）**：无生产调用者，仅被单元测试覆盖；等 L5 结案闸门
-    落地后接入。L3 的 `ABSTAIN` 不是“结案归因”，不要在这里强行调用。
+    由 L5 对正式结论的故障锚点调用。
 
     Raises:
         PermissionDenied: 结论的故障设备被排除。

@@ -10,6 +10,8 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
+from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisReadProposal
+from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.goals import ProposalText, VerificationReport
 from anthill.contracts.scopes import ScopeExpansionRequest
@@ -27,6 +29,7 @@ class Hypothesis(StrictModel):
     )
     rationale: ProposalText = Field(max_length=800)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     fault_targets: tuple[ProposalText, ...] = Field(
         default=(),
         max_length=4,
@@ -76,6 +79,10 @@ class Hypothesis(StrictModel):
             "gaps, not excuses; they feed the next Verification Goal or an "
             "explanation_status of INCOMPLETE/INSUFFICIENT."
         ),
+    )
+    necessary_unknown_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description="Critical Unknown IDs that must be resolved for this mechanism to conclude.",
     )
     most_specific_localization: ProposalText | None = Field(
         default=None,
@@ -157,27 +164,60 @@ class CriticalUnknown(StrictModel):
 
 
 class DiagnosisTurn(StrictModel):
-    hypotheses: tuple[Hypothesis, ...] = Field(min_length=1, max_length=4)
+    hypotheses: tuple[Hypothesis, ...] = Field(max_length=4)
     critical_unknowns: tuple[CriticalUnknown, ...] = Field(max_length=6)
     verify_hypothesis: VerificationCall | None = None
     revise_scope: ScopeExpansionRequest | None = None
+    read_network: DiagnosisReadProposal | None = None
     abstain: ProposalText | None = Field(default=None, max_length=1200)
+
+    proposal: DiagnosisDecisionProposal | None = None
+
+    @property
+    def next_action(self) -> NextAction:
+        if self.verify_hypothesis:
+            return NextAction.VERIFY
+        if self.revise_scope:
+            return NextAction.REVISE_SCOPE
+        if self.read_network:
+            return NextAction.READ_NETWORK
+        return NextAction.NONE
+
+    @property
+    def decision(self) -> DiagnosisDecision:
+        if self.proposal is not None:
+            return self.proposal.decision
+        return DiagnosisDecision.ABSTAIN if self.abstain else DiagnosisDecision.CONTINUE
 
     @model_validator(mode="after")
     def validate_refs(self) -> Self:
-        if (
-            sum(
-                action is not None
-                for action in (self.verify_hypothesis, self.revise_scope, self.abstain)
+        actions = sum(
+            action is not None
+            for action in (
+                self.verify_hypothesis, self.revise_scope, self.read_network, self.abstain,
             )
-            != 1
-        ):
+        )
+        valid = {
+            DiagnosisDecision.CONTINUE: actions == 1 and self.abstain is None,
+            DiagnosisDecision.ABSTAIN: actions == 1 and self.abstain is not None,
+            DiagnosisDecision.CONCLUDE: actions == 0,
+        }
+        if not valid[self.decision]:
             raise PydanticCustomError(
                 "diagnosis_exactly_one_action",
-                "Choose exactly one of verify_hypothesis, revise_scope or abstain.",
+                "CONTINUE needs exactly one investigation action, ABSTAIN needs a stop reason, "
+                "and CONCLUDE takes no action.",
                 {"field": "action"},
             )
-        hypotheses = {item.ref for item in self.hypotheses}
+        if self.decision is DiagnosisDecision.CONCLUDE:
+            assert self.proposal is not None
+            if not (
+                self.proposal.selected_hypotheses and self.proposal.anchors
+                and self.proposal.causal_adequacy and self.proposal.explained_symptoms
+            ):
+                raise ValueError("CONCLUDE requires hypotheses, fault anchors, C1 and symptoms")
+        elif self.proposal and (self.proposal.anchors or self.proposal.causal_adequacy):
+            raise ValueError("formal fault anchors and causal adequacy belong to CONCLUDE")
         for field, items in (
             ("hypotheses", self.hypotheses), ("critical_unknowns", self.critical_unknowns),
         ):
@@ -185,13 +225,6 @@ class DiagnosisTurn(StrictModel):
                 raise PydanticCustomError(
                     "diagnosis_duplicate_ref", "Use unique refs in this collection.",
                     {"field": field},
-                )
-        for index, unknown in enumerate(self.critical_unknowns):
-            if not hypotheses.issuperset(unknown.hypothesis_refs):
-                raise PydanticCustomError(
-                    "diagnosis_undeclared_hypothesis",
-                    "Use hypothesis refs declared in this turn.",
-                    {"field": f"critical_unknowns[{index}].hypothesis_refs"},
                 )
         for index, hypothesis in enumerate(self.hypotheses):
             if len(set(hypothesis.finding_refs)) != len(hypothesis.finding_refs):
@@ -211,6 +244,7 @@ ReviewTurn = Callable[[DiagnosisTurn, int, str | None], JsonValue | None]
 class DiagnosisStop:
     code: str
     reason: str
+    decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
 
 
 MAX_CONSECUTIVE_REJECTIONS = 6
@@ -232,7 +266,9 @@ class GeneralDiagnosisAgent:
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
         verification_operations: frozenset[str],
+        read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
+        decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisTurn | None = None
@@ -242,6 +278,7 @@ class GeneralDiagnosisAgent:
         fingerprints: set[frozenset[str]] = set()
         consecutive_rejections = 0
         remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
+        remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
 
         def reject(
             revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
@@ -297,11 +334,23 @@ class GeneralDiagnosisAgent:
             stop_code = required_stop()
             if stop_code is None and revision == self._max_turns - 1:
                 stop_code = "SUPERVISOR_TURN_LIMIT"
+            remaining = remaining_calls()
+            if remaining == 0:
+                return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
+            seconds = remaining_seconds()
+            if seconds == 0:
+                return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
+            if remaining == 1 and stop_code is None:
+                stop_code = "LLM_LAST_CALL"
             try:
                 turn = await self._model.propose(
                     "diagnosis.general",
                     self._instructions,
                     {
+                        "decision_input": decision_input(pack),
+                        "remaining_llm_calls": remaining,
+                        "remaining_case_seconds": seconds,
+                        "remaining_supervisor_turns": self._max_turns - revision,
                         "context_pack": pack.model_dump(mode="json", exclude_defaults=True),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
@@ -334,6 +383,8 @@ class GeneralDiagnosisAgent:
                     if stop := reject(revision, details, str(exc), stop_code):
                         return stop
                     continue
+                if str(exc) == "LLM_CASE_DEADLINE":
+                    return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
             admission_feedback = review_turn(turn, revision, stop_code)
             if admission_feedback is not None:
@@ -362,10 +413,18 @@ class GeneralDiagnosisAgent:
                 consecutive_rejections = 0
                 fingerprints.clear()
             previous = turn
+            if turn.decision is DiagnosisDecision.CONCLUDE:
+                return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
+                                     DiagnosisDecision.CONCLUDE)
             if turn.verify_hypothesis:
                 feedback = await verify_hypothesis(turn.verify_hypothesis)
             elif turn.revise_scope:
                 feedback = await revise_scope(turn.revise_scope)
+            elif turn.read_network:
+                if read_network is None:
+                    raise RuntimeError("Diagnosis read dispatcher is unavailable")
+                await read_network(turn.read_network)
+                feedback = None
             elif turn.abstain:
                 unavailable = isinstance(feedback, VerificationReport) and (
                     feedback.stop_reason == "UNSUPPORTED"

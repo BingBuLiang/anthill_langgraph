@@ -10,10 +10,16 @@ from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import ContextNeed
 from anthill.contracts.discovery import DiscoveryIntent
-from anthill.contracts.enums import BudgetResource, EvidenceOrigin
+from anthill.contracts.enums import (
+    BudgetResource,
+    EvidenceOrigin,
+    EvidenceReadStatus,
+    ObservationStatus,
+)
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
+from anthill.contracts.network import ReadRequest
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
 
@@ -51,6 +57,8 @@ class PackTaskConstraints(StrictModel):
     excluded_fault_targets: tuple[str, ...]
     allowed_operations: tuple[str, ...]
     denied_operations: tuple[str, ...]
+    allowed_config_sections: tuple[str, ...] = ()
+    denied_config_sections: tuple[str, ...] = ()
 
 
 class PackScope(StrictModel):
@@ -328,6 +336,7 @@ class HypothesisAssessmentAudit(StrictModel):
     supported_findings: tuple[str, ...] = ()
     conflicting_findings: tuple[str, ...] = ()
     explanation_status: str | None = None
+    mechanism_changed: bool = False
     note: str = ""
 
 
@@ -346,12 +355,15 @@ class HypothesisStateSummary(StrictModel):
     ref: str
     assessment: str
     rationale: str = ""
+    mechanism: str = ""
     finding_refs: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
     fault_targets: tuple[str, ...] = ()
     explanation_status: str | None = None
     supported_findings: tuple[str, ...] = ()
     conflicting_findings: tuple[str, ...] = ()
     unresolved_preconditions: tuple[str, ...] = ()
+    necessary_unknown_refs: tuple[str, ...] = ()
     most_specific_localization: str | None = None
     alternative_to: tuple[str, ...] = ()
     audits: tuple[HypothesisAssessmentAudit, ...] = ()
@@ -410,6 +422,20 @@ class EpistemicStateSummary(StrictModel):
     critical_unknowns: tuple[CriticalUnknownStateSummary, ...] = ()
 
 
+class ReadFeedback(StrictModel):
+    request: ReadRequest
+    observation_id: str
+    status: ObservationStatus
+    evidence_status: EvidenceReadStatus
+    coverage: Coverage | None = None
+    evidence_refs: tuple[str, ...] = ()
+    error_code: str | None = None
+    truncated: bool = False
+    adapter_calls: int = Field(ge=0, le=1)
+    physical_reads: int | None = Field(default=None, ge=0, le=1)
+    omitted_evidence_refs: int = Field(default=0, ge=0)
+
+
 class ContextPack(StrictModel):
     """面向当前调查问题的快照，各部分沿用原有权威修订号。"""
 
@@ -462,5 +488,6 @@ class ContextPack(StrictModel):
     budget_stage: Literal["DISCOVERY", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int]
     discovery_feedback: DiscoveryFeedback | None = None
+    read_feedback: ReadFeedback | None = None
     omitted_evidence: int = 0
     omitted_findings: int = 0

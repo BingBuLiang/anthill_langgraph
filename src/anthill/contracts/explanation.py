@@ -11,15 +11,7 @@ r"""L4-P3 的 E–C–H 投影 / 解释审计 / L5 决策输入准备契约。
   $\delta_t$ 前的准备）：每候选解释的 $\mathcal A_t(h,g)$ 关键折影、竞争对、
   未决关键未知、约束、预算，以及 C1–C5 的**宿主可核部分**检查。
 
-纪律：
-
-- **Host 只核稿，不判因**：C1 / C5 的核心是 Agent 的结构化判断，宿主以
-  `AGENT_JUDGMENT` 标记、不填 `passed`；C2/C3/C4 的**可检查部分**（引用有效
-  性、锚点存在性、反证是否被点名）由宿主填确定性布尔。
-- **不伪造结论**：`decision_category` 是本次收口的实际类别（本阶段恒为
-  `ABSTAIN`——主循环强制末轮弃权）；`conclude_eligible` 才是“按当前状态 L5
-  是否有资格考虑 CONCLUDE”的保守推断，二者分开，绝不把未完成的假设升级成
-  根因。
+宿主投影局部事实与可检查条件。C1 和 C5 所依赖的开放式判断来自 Diagnosis Agent。
 """
 
 from enum import StrEnum
@@ -86,13 +78,14 @@ class HypothesisDecisionView(StrictModel):
     supported_findings: tuple[str, ...] = ()
     conflicting_findings: tuple[str, ...] = ()
     unresolved_preconditions: tuple[str, ...] = ()
+    necessary_unknown_refs: tuple[str, ...] = ()
     alternative_to: tuple[str, ...] = ()
 
 
 class CriticalUnknownDecisionView(StrictModel):
     ref: str
     question: str = ""
-    status: Literal["OPEN", "RESOLVED", "SUPERSEDED"] = "OPEN"
+    status: Literal["OPEN", "BLOCKED", "STALE", "RESOLVED", "SUPERSEDED"] = "OPEN"
     hypothesis_refs: tuple[str, ...] = ()
     resolution_count: int = 0
 
@@ -115,13 +108,12 @@ class DecisionReadyCheck(StrictModel):
 class DiagnosisDecisionInput(StrictModel):
     r"""给 L5 的诊断决策输入骨架（§5.9/§6.5 的 $\delta_t$ 之前）。
 
-    `decision_category` 是这次收口的**实际**类别（本阶段主循环强制末轮弃权 →
-    恒为 `ABSTAIN`）；`conclude_eligible` 才是按当前状态“L5 是否有资格考虑
-    CONCLUDE”的保守推断。二者分离，避免把未完成假设升级成根因。
+    `conclude_eligible` 表示宿主预检快照。正式提交仍需审查结构化 Agent 判断和版本。
     """
 
     case_id: str
     scope_revision: int
+    case_revision: int | None = None
     decision_category: Literal["CONTINUE", "CONCLUDE", "ABSTAIN"] = "ABSTAIN"
     conclude_eligible: bool = False
     hypotheses: tuple[HypothesisDecisionView, ...] = ()

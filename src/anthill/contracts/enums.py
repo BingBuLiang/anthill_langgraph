@@ -91,6 +91,7 @@ class NextAction(StrEnum):
     REASSESS = "REASSESS"
     """基于最新积累的证据，重新评估各假设的置信度与优先级排序。"""
 
+    READ_NETWORK = "READ_NETWORK"
     REVISE_SCOPE = "REVISE_SCOPE"
     """调整或扩展诊断观察的对象范围（需与 VERIFY 严格区分，不自动允许扩域）。"""
 

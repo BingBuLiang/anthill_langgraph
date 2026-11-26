@@ -1,0 +1,93 @@
+"""Version-bound L5 proposals and Host-committed diagnosis results."""
+
+from typing import Annotated, Literal
+
+from pydantic import Field, JsonValue, StringConstraints
+
+from anthill.contracts.base import StrictModel
+from anthill.contracts.enums import DiagnosisDecision
+from anthill.contracts.evidence import ConfigPath, VersionAnchor
+from anthill.contracts.network import ReadScope
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
+
+
+class FaultAnchor(StrictModel):
+    """Use the exact Evidence subject and slice, or a specific observed-state subject."""
+
+    hypothesis_ref: Text
+    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"]
+    device: Text
+    subject_key: Text
+    evidence_ref: Text
+    finding_refs: tuple[Text, ...] = Field(min_length=1)
+    contribution: Text
+    destination: Text | None = None
+
+
+class DecisionBasis(StrictModel):
+    """Agent interpretation, with its local facts referenced by Finding ID."""
+
+    rationale: Text
+    finding_refs: tuple[Text, ...] = Field(min_length=1)
+
+
+class AlternativeJudgment(DecisionBasis):
+    hypothesis_ref: Text
+    disposition: Literal["REFUTED", "SAME_RCA", "COEXISTS", "CHANGES_RCA", "UNRESOLVED"]
+    anchor_evidence_ref: Text | None = None
+
+
+class ContradictionJudgment(DecisionBasis):
+    finding_ref: Text
+    disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
+
+
+class DiagnosisReadProposal(StrictModel):
+    """Model-facing query and purpose. The Host supplies ReadRequest identity."""
+
+    device: Text
+    operation: Text
+    scope: ReadScope = ReadScope()
+    args: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
+    purpose: Text
+    refresh_reason: Text | None = None
+    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
+    evidence_refs: tuple[Text, ...] = Field(default=(), max_length=12)
+
+
+class DiagnosisDecisionProposal(StrictModel):
+    """The actionable part of delta is carried by the enclosing DiagnosisTurn."""
+
+    decision: DiagnosisDecision
+    case_revision: int = Field(ge=0)
+    scope_revision: int = Field(ge=0)
+    evidence_version: Text
+    selected_hypotheses: tuple[Text, ...] = ()
+    anchors: tuple[FaultAnchor, ...] = ()
+    causal_adequacy: DecisionBasis | None = None
+    explained_symptoms: tuple[Text, ...] = ()
+    alternatives: tuple[AlternativeJudgment, ...] = ()
+    contradictions: tuple[ContradictionJudgment, ...] = ()
+    nonblocking_unknowns: dict[Text, DecisionBasis] = {}
+    blocking_unknown_refs: tuple[Text, ...] = ()
+    investigation_value: Text | None = None
+    follow_up: Text | None = None
+
+
+class DiagnosisResult(StrictModel):
+    """Historical result recorded in the Case by the successful Host commit."""
+
+    case_id: str
+    case_revision: int
+    proposal: DiagnosisDecisionProposal
+    localization: dict[str, str]
+    mechanisms: dict[str, str]
+    configuration_sources: dict[str, ConfigPath] = {}
+    fault_reasons: dict[str, str] = {}
+    finding_refs: tuple[str, ...] = ()
+    supporting_findings: tuple[str, ...]
+    conflicting_findings: tuple[str, ...]
+    evidence_versions: dict[str, VersionAnchor]
+    semantic_profile_digests: tuple[str, ...] = ()
+    host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"

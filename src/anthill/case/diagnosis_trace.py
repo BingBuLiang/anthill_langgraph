@@ -3,10 +3,12 @@
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
+from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel
+from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
 
@@ -26,6 +28,7 @@ class DiagnosisTrace:
         payload: dict[str, JsonValue],
         *,
         commit: Callable[[DomainTransaction], None] | None = None,
+        completion: CaseRecord | None = None,
     ) -> None:
         entry: dict[str, JsonValue] = {
             "kind": kind,
@@ -43,7 +46,11 @@ class DiagnosisTrace:
                         raise ContractViolation(f"CASE_ALREADY_EXISTS: {self.case_id}")
                 if commit is not None:
                     commit(tx)
-                tx.append_diagnosis_event(self.case_id, len(self.events) + 1, entry)
+                if completion is None:
+                    tx.append_diagnosis_event(self.case_id, len(self.events) + 1, entry)
+                else:
+                    tx.complete(completion, completion.revision - 1,
+                                sequence=len(self.events) + 1, audit=entry)
         self.events.append(entry)
 
 
@@ -68,6 +75,16 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
                     if isinstance(row, dict) and isinstance(ref := row.get("obligation_id"), str):
                         obligations[ref] = row
         evidence = tx.evidence(case_id, include_invalid=True)
+        result = case.diagnosis_result if case else None
+        active = {row.evidence_id: row.version for row in tx.evidence(case_id)}
+        invalid_result_refs: list[JsonValue] = [
+            ref for ref, version in result.evidence_versions.items() if active.get(ref) != version
+        ] if result else []
+        findings = tx.findings(case_id)
+        if result:
+            invalid_result_refs.extend(sorted(
+                set(result.finding_refs) - {row.finding_id for row in findings}
+            ))
         budgets: dict[str, JsonValue] = {}
         for stage in ("DISCOVERY", "VERIFICATION"):
             try:
@@ -83,12 +100,38 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
                     for lease, quota in budget.reservations.items()
                 },
             }
+        terminal_event = next(
+            (event.get("payload") for event in reversed(events)
+             if event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}),
+            None,
+        )
+        partial = (
+            TypeAdapter(JsonValue).validate_python(terminal_event.get("partial_diagnosis"))
+            if isinstance(terminal_event, dict) else None
+        )
+        reason = terminal_event.get("reason") if isinstance(terminal_event, dict) else None
+        rendered = None
+        if case and result:
+            rendered = render_diagnosis_result(result, case.task.output_spec)
+        elif case and isinstance(reason, str):
+            rendered = render_diagnosis_stop(
+                case.status, reason, partial if isinstance(partial, dict) else {},
+            )
         return {
             "case_id": case_id,
             "case": case.model_dump(mode="json") if case else None,
             "checkpoint_status": (
-                "COMPLETE" if case and case.status is CaseStatus.ABSTAINED else "INCOMPLETE"
+                "COMPLETE" if case and case.status in {
+                    CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.FAILED,
+                } else "INCOMPLETE"
             ),
+            "diagnosis_result": result.model_dump(mode="json") if result else None,
+            "rendered_answer": rendered,
+            "partial_diagnosis": partial,
+            "result_applicability": (
+                "INVALIDATED" if invalid_result_refs else "HISTORICAL_NETWORK_STATE_UNCHECKED"
+            ) if result else None,
+            "invalid_result_refs": invalid_result_refs,
             "budgets": budgets,
             "diagnosis_admission": next(
                 (event["payload"] for event in reversed(events)
@@ -118,5 +161,5 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
                 for record in evidence
                 for event in tx.invalidations(case_id, record.evidence_id)
             ],
-            "findings": [item.model_dump(mode="json") for item in tx.findings(case_id)],
+            "findings": [item.model_dump(mode="json") for item in findings],
         }

@@ -24,7 +24,7 @@ r"""L4-P3：E–C–H 投影 / 解释审计 / L5 输入准备（宿主侧、确�
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 from anthill.contracts.explanation import (
     CriticalUnknownDecisionView,
@@ -421,6 +421,12 @@ def build_decision_input(
     budget_used: Mapping[str, int],
     budget_limits: Mapping[str, int],
     constraints: Iterable[str],
+    case_revision: int | None = None,
+    decision_category: Literal["CONTINUE", "CONCLUDE", "ABSTAIN"] = "ABSTAIN",
+    selected_refs: frozenset[str] = frozenset(),
+    grounded_anchor_refs: frozenset[str] = frozenset(),
+    handled_conflicts: frozenset[str] = frozenset(),
+    nonblocking_unknown_refs: frozenset[str] = frozenset(),
 ) -> DiagnosisDecisionInput:
     views = tuple(
         HypothesisDecisionView(
@@ -431,6 +437,7 @@ def build_decision_input(
             supported_findings=tuple(h.get("supported_findings") or ()),
             conflicting_findings=tuple(h.get("conflicting_findings") or ()),
             unresolved_preconditions=tuple(h.get("unresolved_preconditions") or ()),
+            necessary_unknown_refs=tuple(h.get("necessary_unknown_refs") or ()),
             alternative_to=tuple(h.get("alternative_to") or ()),
         )
         for h in hypotheses
@@ -441,12 +448,12 @@ def build_decision_input(
         CriticalUnknownDecisionView(
             ref=str(u.get("ref") or ""),
             question=str(u.get("question") or ""),
-            status=str(u.get("status") or "OPEN"),
+            status=u.get("status") or "OPEN",
             hypothesis_refs=tuple(u.get("hypothesis_refs") or ()),
             resolution_count=len(u.get("resolutions") or ()),
         )
         for u in critical_unknowns
-        if isinstance(u, Mapping) and (u.get("status") or "OPEN") == "OPEN"
+        if isinstance(u, Mapping) and (u.get("status") or "OPEN") in {"OPEN", "BLOCKED", "STALE"}
     )
 
     alternatives: list[tuple[str, str]] = []
@@ -463,7 +470,10 @@ def build_decision_input(
     ordered = sorted(
         views, key=lambda v: _candidate_rank(v.assessment, v.explanation_status), reverse=True
     )
-    candidate = ordered[0] if ordered else None
+    candidates = (
+        tuple(view for view in views if view.ref in selected_refs)
+        if selected_refs else tuple(ordered[:1])
+    )
 
     checks: list[DecisionReadyCheck] = []
     # C1 · Causal Adequacy —— Agent 判断，宿主不越权。
@@ -485,15 +495,15 @@ def build_decision_input(
     # 判断。宿主只校验 supported_findings 都在“当前适用且未失效”集合里。
     c2_passed: bool | None = None
     c2_detail = "no eligible candidate"
-    if candidate is not None:
-        bad = sorted(
-            f for f in candidate.supported_findings if f not in available_findings
-        )
-        c2_passed = bool(candidate.supported_findings) and not bad
+    if candidates:
+        bad = sorted({
+            ref for candidate in candidates for ref in candidate.supported_findings
+            if available_findings.get(ref) not in {"TRUE", "FALSE"}
+        })
+        c2_passed = all(candidate.supported_findings for candidate in candidates) and not bad
         c2_detail = (
-            "candidate supported_findings all current and eligible"
-            if c2_passed
-            else f"supported finding(s) outside current/eligible set: {bad}"
+            "selected support has current terminal Findings"
+            if c2_passed else f"missing or non-terminal supported Findings: {bad}"
         )
     checks.append(
         DecisionReadyCheck(
@@ -503,8 +513,12 @@ def build_decision_input(
     )
     # C3 · Root-Cause Localization —— 宿主只校验锚点存在性。
     c3_passed: bool | None = None
-    if candidate is not None:
-        c3_passed = bool(candidate.most_specific_localization)
+    if candidates:
+        c3_passed = all(
+            candidate.ref in grounded_anchor_refs if selected_refs
+            else bool(candidate.most_specific_localization)
+            for candidate in candidates
+        )
     checks.append(
         DecisionReadyCheck(
             code="C3", name="Root-Cause Localization", authority="MIXED",
@@ -517,8 +531,12 @@ def build_decision_input(
     )
     # C4 · Contradiction Handling —— 宿主检查声明反证是否被点名。
     c4_passed: bool | None = None
-    if candidate is not None:
-        c4_passed = not candidate.conflicting_findings
+    if candidates:
+        c4_passed = all(
+            candidate.explanation_status != "CONTRADICTED"
+            and set(candidate.conflicting_findings) <= handled_conflicts
+            for candidate in candidates
+        )
     checks.append(
         DecisionReadyCheck(
             code="C4", name="Contradiction Handling", authority="MIXED",
@@ -539,16 +557,18 @@ def build_decision_input(
     )
 
     host_ready = (
-        candidate is not None
+        bool(candidates)
         and c2_passed is True
         and c3_passed is True
         and c4_passed is True
-        and not unresolved
+        and all(not candidate.unresolved_preconditions for candidate in candidates)
+        and all(item.ref in nonblocking_unknown_refs for item in unresolved)
     )
     return DiagnosisDecisionInput(
         case_id=case_id,
         scope_revision=scope_revision,
-        decision_category="ABSTAIN",
+        case_revision=case_revision,
+        decision_category=decision_category,
         conclude_eligible=host_ready,
         hypotheses=views,
         alternatives=tuple(alternatives),
@@ -559,8 +579,6 @@ def build_decision_input(
         constraints=tuple(constraints),
         evidence_version=evidence_version,
         note=(
-            "ABSTAIN is the mandated closure category (final turn must abstain). "
-            "conclude_eligible only reports whether Host-checkable preconditions for "
-            "CONCLUDE held; C1/C5 remain agent judgment."
+            "conclude_eligible is a Host precheck; C1/C5 require grounded Agent judgments."
         ),
     )

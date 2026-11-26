@@ -99,6 +99,9 @@ class OpenAIStructuredModel:
     def remaining_calls(self) -> int:
         return self.budget.available(BudgetResource.LLM_CALL)
 
+    def remaining_seconds(self) -> float:
+        return max(0.0, self._deadline - monotonic())
+
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T:
@@ -113,7 +116,7 @@ class OpenAIStructuredModel:
         system = instructions + "\nOutput JSON Schema:\n" + schema_json
         if len(content) + len(system.encode()) > MAX_INPUT_BYTES:
             raise ModelCallFailed("LLM_INPUT_LIMIT")
-        seconds = min(definition.max_seconds, self._deadline - monotonic())
+        seconds = min(definition.max_seconds, self.remaining_seconds())
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         count = self.budget.used.get(BudgetResource.LLM_CALL, 0) + 1

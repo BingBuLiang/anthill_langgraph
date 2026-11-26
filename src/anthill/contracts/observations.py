@@ -174,6 +174,8 @@ class ObservationRecord(StrictModel):
     error_code: str | None = None
     request: ReadRequest | None = None
     truncated: bool = False
+    # Whether the adapter reached the device query transport, when supported.
+    query_dispatched: bool | None = None
     initiator: str | None = Field(default=None, min_length=1)
     executor: str | None = Field(default=None, min_length=1)
     task_ref: str | None = Field(default=None, min_length=1)

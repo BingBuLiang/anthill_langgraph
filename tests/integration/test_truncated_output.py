@@ -435,6 +435,7 @@ async def test_truncated_read_failure_carries_output_truncated_error_code(
 
     assert observation.status is ObservationStatus.FAILED
     assert observation.error_code == "OUTPUT_TRUNCATED"
+    assert observation.truncated is True
     result = ObservationInterpreter(capabilities()).interpret_result(
         route_request(), observation
     )

@@ -69,6 +69,9 @@ class HypothesisSnapshot:
     unresolved_preconditions: tuple[str, ...] = ()
     most_specific_localization: str | None = None
     alternative_to: tuple[str, ...] = ()
+    mechanism: str = ""
+    necessary_unknown_refs: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +83,7 @@ class _AssessmentAudit:
     supported_findings: tuple[str, ...]
     conflicting_findings: tuple[str, ...]
     explanation_status: str | None
+    mechanism_changed: bool
     note: str
 
 
@@ -170,12 +174,16 @@ class EpistemicState:
                 ref = hypothesis["ref"]
                 assessment = hypothesis["assessment"]
                 rationale = hypothesis["rationale"]
+                mechanism = hypothesis.get("mechanism", "")
+                necessary_refs = tuple(hypothesis.get("necessary_unknown_refs", ()))
                 finding_refs = tuple(hypothesis.get("finding_refs", ()))
                 fault_targets = tuple(hypothesis.get("fault_targets", ()))
             else:
                 ref = hypothesis.ref
                 assessment = hypothesis.assessment
                 rationale = hypothesis.rationale
+                mechanism = getattr(hypothesis, "mechanism", "")
+                necessary_refs = tuple(getattr(hypothesis, "necessary_unknown_refs", ()))
                 finding_refs = tuple(hypothesis.finding_refs)
                 fault_targets = tuple(hypothesis.fault_targets)
             explanation_status = (
@@ -208,12 +216,20 @@ class EpistemicState:
                 if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "alternative_to", ()))
             )
+            evidence_refs = (
+                tuple(hypothesis.get("evidence_refs", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "evidence_refs", ()))
+            )
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
                 previous.assessment != assessment
                 or previous.rationale != rationale
+                or previous.mechanism != mechanism
+                or previous.necessary_unknown_refs != necessary_refs
                 or previous.finding_refs != finding_refs
+                or previous.evidence_refs != evidence_refs
                 or previous.fault_targets != fault_targets
                 or previous.explanation_status != explanation_status
                 or previous.supported_findings != supported_findings
@@ -230,7 +246,10 @@ class EpistemicState:
                     ref=ref,
                     assessment=assessment,
                     rationale=rationale,
+                    mechanism=mechanism,
+                    necessary_unknown_refs=necessary_refs,
                     finding_refs=finding_refs,
+                    evidence_refs=evidence_refs,
                     fault_targets=fault_targets,
                     explanation_status=explanation_status,
                     supported_findings=supported_findings,
@@ -255,6 +274,7 @@ class EpistemicState:
                         supported_findings=supported_findings,
                         conflicting_findings=conflicting_findings,
                         explanation_status=explanation_status,
+                        mechanism_changed=previous is not None and previous.mechanism != mechanism,
                         note=_audit_note(
                             previous=previous,
                             assessment=assessment,
@@ -343,12 +363,17 @@ class EpistemicState:
                 ref=track.ref,
                 assessment=track.current.assessment,
                 rationale=track.current.rationale,
+                mechanism=track.current.mechanism,
                 finding_refs=track.current.finding_refs,
+                evidence_refs=track.current.evidence_refs,
                 fault_targets=track.current.fault_targets,
                 explanation_status=track.current.explanation_status,
                 supported_findings=track.current.supported_findings,
                 conflicting_findings=track.current.conflicting_findings,
                 unresolved_preconditions=track.current.unresolved_preconditions,
+                necessary_unknown_refs=tuple(sorted({
+                    ref for snapshot in track.history for ref in snapshot.necessary_unknown_refs
+                })),
                 most_specific_localization=track.current.most_specific_localization,
                 alternative_to=track.current.alternative_to,
                 audits=tuple(
@@ -360,6 +385,7 @@ class EpistemicState:
                         supported_findings=audit.supported_findings,
                         conflicting_findings=audit.conflicting_findings,
                         explanation_status=audit.explanation_status,
+                        mechanism_changed=audit.mechanism_changed,
                         note=audit.note,
                     )
                     for audit in track.audits

@@ -35,7 +35,7 @@ from anthill.case.inventory import AttestedInventory
 from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
@@ -122,7 +122,7 @@ class DomainTransaction:
         return CaseRecord.model_validate_json(row["payload"])
 
     def create(self, case: CaseRecord) -> None:
-        if case.revision != 0 or case.status is not CaseStatus.CREATED:
+        if case.revision != 0 or case.status is not CaseStatus.CREATED or case.diagnosis_result:
             raise ContractViolation("a new Case must have status CREATED and revision 0")
         result = self._db.execute(
             "INSERT INTO cases VALUES (?, 0, ?) ON CONFLICT(case_id) DO NOTHING",
@@ -134,6 +134,60 @@ class DomainTransaction:
     def replace(self, case: CaseRecord, expected_revision: int) -> None:
         _next_revision(case.revision, expected_revision)
         current = self.get(case.case_id)
+        _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
+        if current.task != case.task:
+            raise ContractViolation("the Case task contract is frozen")
+        transitions = {
+            CaseStatus.CREATED: {CaseStatus.CREATED, CaseStatus.RUNNING, CaseStatus.FAILED},
+            CaseStatus.RUNNING: {
+                CaseStatus.RUNNING, CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.FAILED,
+            },
+        }
+        if case.status not in transitions.get(current.status, set()):
+            raise ContractViolation(f"ILLEGAL_CASE_TRANSITION: {current.status} -> {case.status}")
+        if case.diagnosis_result is not None or case.status is CaseStatus.COMPLETED:
+            raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
+        self._replace_case(case, expected_revision, current)
+
+    def complete(
+        self,
+        case: CaseRecord,
+        expected_revision: int,
+        *,
+        sequence: int,
+        audit: dict[str, JsonValue],
+    ) -> None:
+        _next_revision(case.revision, expected_revision)
+        current = self.get(case.case_id)
+        _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
+        result = case.diagnosis_result
+        if (current.status is not CaseStatus.RUNNING or case.status is not CaseStatus.COMPLETED
+            or result is None or result.case_id != case.case_id
+            or result.case_revision != case.revision
+            or result.proposal.case_revision != expected_revision
+            or result.proposal.decision is not DiagnosisDecision.CONCLUDE
+            or result.proposal.scope_revision != self.scope(case.case_id).revision
+        ):
+            raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
+        payload = audit.get("payload")
+        if (
+            audit.get("kind") != "diagnosis_turn" or not isinstance(payload, dict)
+            or payload.get("proposal") != result.proposal.model_dump(mode="json")
+            or payload.get("host_admission") != result.host_admission
+        ):
+            raise ContractViolation("DECISION_AUDIT_MISMATCH")
+        versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}
+        if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
+            raise ContractViolation("DECISION_EVIDENCE_CHANGED")
+        findings = {item.finding_id for item in self.findings(case.case_id)}
+        if not set(result.finding_refs) <= findings:
+            raise ContractViolation("DECISION_FINDINGS_CHANGED")
+        self._replace_case(case, expected_revision, current)
+        self.append_diagnosis_event(case.case_id, sequence, audit)
+
+    def _replace_case(
+        self, case: CaseRecord, expected_revision: int, current: CaseRecord
+    ) -> None:
         if current.task != case.task:
             raise ContractViolation("the Case task contract is frozen")
         result = self._db.execute(

@@ -17,6 +17,7 @@ from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
+from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
 
 
@@ -70,5 +71,7 @@ class CaseRunResult(StrictModel):
     status: CaseStatus
     diagnosis_ref: str | None = None
     rendered_answer: str | None = None
+    diagnosis_result: DiagnosisResult | None = None
+    partial_diagnosis: dict[str, JsonValue] | None = None
     context_pack: ContextPack | None = None
     diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()

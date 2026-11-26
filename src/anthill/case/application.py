@@ -678,6 +678,15 @@ class VerificationCaseApplication:
                 network_context=network_context, capabilities=capabilities,
                 epochs=epochs, ledger=ledger, model=model, trace=trace, discovery=discovery,
                 quotas=self._quotas, max_rounds=self._max_rounds,
+                read_wall_time_seconds=self._wall_time_seconds,
+                read_gateway=lambda active_case, observations: session.gateway(
+                    case=active_case, capabilities=capabilities, observations=observations,
+                    permissions=ReadPermissionPolicy(
+                        set(active_case.task.allowed_operations),
+                        set(active_case.task.denied_operations),
+                    ),
+                    initiator="diagnosis.general",
+                ),
                 assemble=lambda active, goal, targets, budget, operation: self._assemble(
                     case=case, scope=active, session=session, capabilities=capabilities,
                     goal=goal, targets=targets, budget=budget, ledger=ledger,
@@ -752,6 +761,10 @@ class VerificationCaseApplication:
                 assembly.host.budget,
                 "VERIFICATION",
             )
+            running = case.advance(CaseStatus.RUNNING)
+            with self._domain_store.transaction() as tx:
+                tx.replace(running, case.revision)
+            case = running
         agent = HypothesisVerificationAgent(
             planner=FakeVerificationPlanner(
                 plan.model_copy(update={"goal_id": assembly.goal.goal_id}) for plan in self._plans
@@ -852,12 +865,7 @@ class VerificationCaseApplication:
                 "payload": report.model_dump(mode="json"),
             })
             tx.replace(
-                CaseRecord(
-                    case_id=case.case_id,
-                    task=case.task,
-                    revision=case.revision + 1,
-                    status=CaseStatus.ABSTAINED,
-                ),
+                case.advance(CaseStatus.ABSTAINED),
                 expected_revision=case.revision,
             )
 

@@ -109,18 +109,25 @@ class ContainerlabReadGateway:
             )
         command = compile_read(request)
         started = datetime.now(UTC)
+        query_dispatched = False
+        truncated = False
         try:
             node = await self._verified_node(device)
+            query_dispatched = True
             capture = await self.transport.exec_read_only(node.container_id, command.argv())
+            truncated = capture.truncated
             payload, truncated = self._payload(command, capture)
         except _AdapterFailure as failure:
             return self._record(
-                request, failure.status, failure.error_code, failure.payload, started_at=started
+                request, failure.status, failure.error_code, failure.payload,
+                truncated=truncated or failure.error_code == "OUTPUT_TRUNCATED", started_at=started,
+                query_dispatched=query_dispatched,
             )
         except TimeoutError:
             # 传输层内部已把超时归一化；此处只防御未归一的实现。
             return self._record(
-                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {}, started_at=started
+                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {}, started_at=started,
+                query_dispatched=query_dispatched,
             )
         if self.snapshot is not None:
             payload = payload | self.snapshot.stamp()
@@ -131,6 +138,7 @@ class ContainerlabReadGateway:
             payload,
             truncated=truncated,
             started_at=started,
+            query_dispatched=query_dispatched,
         )
 
     # ------------------------------------------------------------------ steps
@@ -245,6 +253,7 @@ class ContainerlabReadGateway:
         error_code: str | None,
         payload: dict,
         truncated: bool = False,
+        query_dispatched: bool | None = None,
         *,
         started_at: datetime | None = None,
     ) -> ObservationRecord:
@@ -263,6 +272,7 @@ class ContainerlabReadGateway:
             error_code=error_code,
             request=request.model_copy(deep=True),
             truncated=truncated,
+            query_dispatched=query_dispatched,
         )
 
 

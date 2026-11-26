@@ -103,6 +103,15 @@ def pipeline(
     return gateway, adapter, observations, ObservationInterpreter(capabilities)
 
 
+async def test_truncated_observation_cannot_supply_complete_coverage() -> None:
+    gateway, _, _, interpreter = pipeline(FakeResponse(payload=route_payload()))
+    request = route_request()
+    observation = (await gateway.read(request)).model_copy(update={"truncated": True})
+
+    with pytest.raises(ObservationProcessingError, match="cannot have complete coverage"):
+        interpreter.interpret_result(request, observation)
+
+
 @pytest.mark.parametrize(
     ("payload", "negative_proof", "expected"),
     [

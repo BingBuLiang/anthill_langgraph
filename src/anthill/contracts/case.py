@@ -36,6 +36,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
 
 Identifier = Annotated[str, StringConstraints(min_length=1)]
@@ -686,3 +687,11 @@ class CaseRecord(StrictModel):
     status: CaseStatus = CaseStatus.CREATED
     task: TaskContract
     revision: int = Field(default=0, ge=0)
+    diagnosis_result: DiagnosisResult | None = None
+
+    def advance(
+        self, status: CaseStatus, *, result: DiagnosisResult | None = None
+    ) -> Self:
+        return self.model_copy(update={
+            "status": status, "revision": self.revision + 1, "diagnosis_result": result,
+        })
