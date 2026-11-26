@@ -26,8 +26,8 @@ from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 class Hypothesis(StrictModel):
     ref: ProposalText = Field(max_length=64)
     mechanism: ProposalText = Field(max_length=600)
-    assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] = (
-        "PROPOSED"
+    assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = (
+        None
     )
     rationale: ProposalText = Field(max_length=800)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)

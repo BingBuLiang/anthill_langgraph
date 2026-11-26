@@ -21,7 +21,18 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.evidence_access import EvidenceAction, EvidenceSpan
+from anthill.contracts.evidence_access import (
+    EvidenceAction,
+    EvidenceSpan,
+    GetEvidenceAction,
+    GetRelationAction,
+    ListRelationsAction,
+    ReadEvidenceAction,
+    ReconstructPathAction,
+    RetainEvidenceAction,
+    SearchEvidenceAction,
+    SelectedEvidenceAction,
+)
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
@@ -186,12 +197,13 @@ class EvidenceAccess:
         self, action: EvidenceAction, key: str, offset: int,
     ) -> dict[str, JsonValue]:
         case = self.case()
+        inner = action.root
         filters = {
             name: value for name in (
                 "device", "capability", "vrf", "afi_safi", "table", "section", "stream",
                 "archive_status",
             )
-            if (value := getattr(action, name)) is not None
+            if (value := getattr(inner, name, None)) is not None
         }
         if "device" in filters:
             filters["device"] = filters["device"].upper()
@@ -246,16 +258,17 @@ class EvidenceAccess:
         if self.relations is None:
             raise ContractViolation("RELATION_ACCESS_UNAVAILABLE")
         projection = self.relations()
-        if action.operation == "list_relations":
+        inner = action.root
+        if isinstance(inner, ListRelationsAction):
             page = projection.inventory(
-                device=action.device, relation_type=action.relation_type, offset=offset,
+                device=inner.device, relation_type=inner.relation_type, offset=offset,
             )
             return {
                 "relation_inventory": [row for row in page[:12]],
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(page) > 12 else None,
             }
-        assert action.relation_ref is not None
-        detail = projection.detail(action.relation_ref, offset)
+        assert isinstance(inner, GetRelationAction)
+        detail = projection.detail(inner.relation_ref, offset)
         if detail is None:
             raise ContractViolation("RELATION_NOT_AVAILABLE")
         next_offset = offset + 4
@@ -268,7 +281,8 @@ class EvidenceAccess:
 
     def execute(self, action: EvidenceAction) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
-        op = action.operation
+        inner = action.root
+        op = inner.operation
         spent: dict[BudgetResource, int] = {}
         call = uuid4().hex
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
@@ -279,8 +293,9 @@ class EvidenceAccess:
             if op in _TEXT_OPERATIONS and not self.allow_text:
                 raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
             index, offset, digests = 0, 0, ()
-            if action.cursor:
-                saved = self._cursors.get(action.cursor)
+            cursor_arg = getattr(inner, "cursor", None)
+            if cursor_arg:
+                saved = self._cursors.get(cursor_arg)
                 if saved is None or saved[0] != key:
                     raise ContractViolation("EVIDENCE_CURSOR_MISMATCH")
                 _, index, offset, digests = saved
@@ -325,16 +340,16 @@ class EvidenceAccess:
                         spent[BudgetResource.MODEL_RAW_BYTES] = size
                 elif op == "list_observations":
                     details = self._inventory(action, key, offset)
-                elif op == "reconstruct_path":
+                elif isinstance(inner, ReconstructPathAction):
                     if self.path_query is None:
                         raise ContractViolation("PATH_QUERY_UNAVAILABLE")
-                    path = self.path_query(action.path_goal)
+                    path = self.path_query(inner.path_goal)
                     details = {"path_result": path.model_dump(mode="json", exclude_defaults=True)}
-                elif op in {"get_relation", "list_relations"}:
+                elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
                     details = self._relation(action, key, offset)
                 else:
-                    assert action.evidence_id is not None
-                    details = self._normalized(action.evidence_id)
+                    assert isinstance(inner, GetEvidenceAction)
+                    details = self._normalized(inner.evidence_id)
             finally:
                 self.budget.commit(call, spent)
 
@@ -342,24 +357,26 @@ class EvidenceAccess:
                 "operation": op, "status": "OK", "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
                 "windows": [r.audit(identity) for identity, r in self._pending.items()],
-                "observation_ids": list(action.observation_ids),
-                "span_id": action.span_id, "case_revision": self.case().revision,
-                "relation_ref": action.relation_ref,
+                "observation_ids": list(getattr(inner, "observation_ids", ())),
+                "span_id": getattr(inner, "span_id", None), "case_revision": self.case().revision,
+                "relation_ref": getattr(inner, "relation_ref", None),
             }
 
             if path is not None:
+                path_relation_refs: list[JsonValue] = list(dict.fromkeys(
+                    ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs
+                ))
+                path_gaps: list[JsonValue] = [gap.reason for gap in path.gaps]
                 event.update(
                     structural_completeness=path.completeness,
                     path_states_examined=path.states_examined,
-                    path_relation_refs=list(dict.fromkeys(
-                        ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs
-                    )),
-                    path_gaps=[gap.reason for gap in path.gaps],
+                    path_relation_refs=path_relation_refs,
+                    path_gaps=path_gaps,
                 )
-            if op == "search":
+            if isinstance(inner, SearchEvidenceAction):
                 event.update(
                     scanned_range=details["scanned_range"],
-                    query_sha256=sha256((action.query or "").encode()).hexdigest(),
+                    query_sha256=sha256(inner.query.encode()).hexdigest(),
                 )
 
             def commit(tx: DomainTransaction) -> None:
@@ -448,20 +465,21 @@ class EvidenceAccess:
         tuple[tuple[ObservationRecord, RawOutputRef], ...], EvidenceSpan | None, Receipt | None,
     ]:
         case = self.case()
+        inner = action.root
         targets: tuple[tuple[str, OutputStream], ...]
         span = None
         receipt = None
-        if action.operation == "retain":
-            receipt = self.receipts.get(action.receipt_id or "")
+        if isinstance(inner, RetainEvidenceAction):
+            receipt = self.receipts.get(inner.receipt_id)
             if receipt is None:
                 raise ContractViolation("EVIDENCE_RECEIPT_NOT_DELIVERED")
             targets = ((receipt.observation_id, receipt.stream),)
-        elif action.operation == "selected":
-            span = self._span(action.span_id or "")
+        elif isinstance(inner, SelectedEvidenceAction):
+            span = self._span(inner.span_id)
             targets = ((span.observation_id, span.stream),)
         else:
-            assert action.stream is not None
-            targets = tuple((oid, action.stream) for oid in action.observation_ids)
+            assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction))
+            targets = tuple((oid, inner.stream) for oid in inner.observation_ids)
         sources = tuple(
             self.store.authorized_raw_ref(case, oid, stream) for oid, stream in targets
         )
@@ -474,15 +492,16 @@ class EvidenceAccess:
         index: int, offset: int, capacity: int, account: Callable[[int], None],
     ) -> tuple[dict[str, JsonValue], int, EvidenceSpan | None]:
         row, ref = sources[index]
+        inner = action.root
         def read(**kwargs):
             return self.store.read_raw_output(
                 self.case(), row.observation_id, ref.stream, account=account, **kwargs,
             )
 
-        if action.operation == "search":
-            needle = (action.query or "").encode()
-            start, end = action.byte_range or (0, ref.captured_bytes)
-            start = offset if action.cursor and offset else start
+        if isinstance(inner, SearchEvidenceAction):
+            needle = inner.query.encode()
+            start, end = inner.byte_range or (0, ref.captured_bytes)
+            start = offset if inner.cursor and offset else start
             page = self.store.search_raw_output(
                 self.case(), row.observation_id, ref.stream, needle, start, end, account=account,
             )
@@ -500,14 +519,15 @@ class EvidenceAccess:
             elif index + 1 < len(sources):
                 cursor = self._cursor(key, index + 1, 0, digests)
             return {
-                "query": action.query, "observation_id": row.observation_id, "stream": ref.stream,
+                "query": inner.query, "observation_id": row.observation_id, "stream": ref.stream,
                 "windows": windows, "next_cursor": cursor, "truncated": ref.truncated,
                 "scanned_range": [start, page.scanned_until], "verified_bytes": ref.captured_bytes,
                 "meaning": "Literal matches in the reported archive range only.",
             }, text_bytes, None
 
         if receipt:
-            start, end = action.byte_range or (receipt.start, receipt.end)
+            assert isinstance(inner, RetainEvidenceAction)
+            start, end = inner.byte_range or (receipt.start, receipt.end)
             if not receipt.start <= start < end <= receipt.end or end - start > 2048:
                 raise ContractViolation("EVIDENCE_RETAIN_RANGE_NOT_DELIVERED")
             original = read(byte_range=(receipt.start, receipt.end))
@@ -527,7 +547,7 @@ class EvidenceAccess:
             candidate = EvidenceSpan(
                 span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
                 start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
-                retained_by=self.actor, receipt_id=action.receipt_id or "",
+                retained_by=self.actor, receipt_id=inner.receipt_id,
             )
             return {}, 0, candidate
 
@@ -535,10 +555,11 @@ class EvidenceAccess:
             window = read(byte_range=(span.start_byte, span.end_byte))
             if sha256(window.data).hexdigest() != span.slice_digest:
                 raise ContractViolation("EVIDENCE_SPAN_DIGEST_MISMATCH")
-        elif action.byte_range:
-            window = read(byte_range=action.byte_range)
+        elif isinstance(inner, ReadEvidenceAction) and inner.byte_range:
+            window = read(byte_range=inner.byte_range)
         else:
-            window = read(line=action.line, before=action.before, after=action.after)
+            assert isinstance(inner, ReadEvidenceAction)
+            window = read(line=inner.line, before=inner.before, after=inner.after)
         result, used = self._window(row, ref, window, capacity)
-        return {"windows": [result], "span_id": action.span_id,
+        return {"windows": [result], "span_id": getattr(inner, "span_id", None),
                 "verified_bytes": ref.captured_bytes}, used, None

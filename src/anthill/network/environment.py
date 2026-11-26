@@ -31,7 +31,7 @@ r"""已部署 Containerlab 实验的接入配置与网关装配。
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -229,17 +229,28 @@ class ContainerlabSession:
             raw_only_operations=self.raw_only_operations,
         )
 
-    async def probe_device_capabilities(self) -> ContainerlabSession:
+    async def probe_device_capabilities(
+        self, *, devices: Collection[str] | None = None
+    ) -> ContainerlabSession:
         """Non-intrusive read-only precheck of FRR BGP daemon availability per node.
 
-        Only marks BGP operations as UNSUPPORTED when the container explicitly reports
-        that bgpd/vtysh is absent or not running; timeouts or unprobed errors stay UNKNOWN.
+        Only probes devices in ``devices`` (when provided) so Case authorization
+        boundaries are respected. Only marks BGP operations as UNSUPPORTED when the
+        container explicitly reports that bgpd/vtysh is absent or not running;
+        timeouts or unprobed errors stay UNKNOWN.
         """
         bgp_ops = ("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE")
+        allowed = (
+            {d.strip().upper() for d in devices}
+            if devices is not None
+            else set(self.topology.devices)
+        )
         caps: dict[str, dict[str, str]] = {
             dev: dict(ops) for dev, ops in self.topology.device_capabilities.items()
         }
         for device in sorted(self.topology.devices):
+            if device not in allowed:
+                continue
             try:
                 inspect_capture = await self.transport.inspect(self.topology.name_for(device))
                 if inspect_capture.status != "SUCCESS":

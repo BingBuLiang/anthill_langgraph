@@ -47,7 +47,7 @@ def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]
             else:
                 name = item if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,48}", item) else "<field>"
                 path = f"{path}.{name}" if path else name
-        if error_type.startswith("diagnosis_") and "field" in context:
+        if error_type.startswith(("diagnosis_", "evidence_")) and "field" in context:
             field = context["field"]
             path = f"{path}.{field}" if path else field
         if error_type == "extra_forbidden":
@@ -73,7 +73,11 @@ def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]
                     f"Unexpected field '{extra_key}' is not in the output schema; "
                     "remove it and use only declared fields."
                 )
-        if error_type.startswith("diagnosis_"):
+        elif error_type == "value_error":
+            raw_msg = issue.get("msg", "")
+            if isinstance(raw_msg, str) and raw_msg.strip():
+                message = raw_msg.removeprefix("Value error, ").strip()
+        if error_type.startswith(("diagnosis_", "evidence_")):
             message = issue["msg"]  # Static templates from the diagnosis contracts.
         elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:
             upper = error_type.endswith("_long")

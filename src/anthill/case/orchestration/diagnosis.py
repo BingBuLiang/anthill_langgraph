@@ -34,7 +34,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     scoping_goal_key,
     validate_scoping_goal,
 )
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.case.orchestration.epistemic_state import EpistemicState, HypothesisSnapshot
 from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
     build_explanation_graph,
@@ -176,6 +176,54 @@ class _AdmissionVerdict:
 
 def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
     return [value for value in sorted(values)]
+
+
+def _resolve_hypothesis_assessments(
+    turn: DiagnosisTurn,
+    *,
+    known_hypotheses: set[str],
+    previous_snapshots: Mapping[str, HypothesisSnapshot],
+) -> tuple[DiagnosisTurn, dict[str, str]]:
+    """Bind Host defaults when Hypothesis.assessment is omitted for ordinary updates.
+
+    Explicit assessments are never silently downgraded. When assessment is None:
+    - New hypothesis -> PROPOSED.
+    - Existing hypothesis with non-formal prior -> RETAINED.
+    - Existing hypothesis with formal prior & changed core semantics -> RETAINED (no inheritance).
+    - Existing hypothesis with formal prior & unchanged core semantics + identical finding_refs
+      -> preserve prior formal assessment; otherwise RETAINED.
+    """
+    if not any(h.assessment is None for h in turn.hypotheses):
+        return turn, {}
+    resolved = []
+    bindings: dict[str, str] = {}
+    for hyp in turn.hypotheses:
+        if hyp.assessment is not None:
+            resolved.append(hyp)
+            continue
+        if hyp.ref not in known_hypotheses:
+            resolved.append(hyp.model_copy(update={"assessment": "PROPOSED"}))
+            bindings[hyp.ref] = "HOST_DEFAULT_PROPOSED"
+            continue
+        prev = previous_snapshots.get(hyp.ref)
+        if prev is None or prev.assessment in {"PROPOSED", "RETAINED"}:
+            resolved.append(hyp.model_copy(update={"assessment": "RETAINED"}))
+            bindings[hyp.ref] = "HOST_DEFAULT_RETAINED"
+            continue
+        semantic_changed = (
+            hyp.mechanism != prev.mechanism
+            or tuple(hyp.fault_targets) != prev.fault_targets
+            or hyp.most_specific_localization != prev.most_specific_localization
+        )
+        if not semantic_changed and tuple(hyp.finding_refs) == prev.finding_refs:
+            resolved.append(hyp.model_copy(update={"assessment": prev.assessment}))
+            bindings[hyp.ref] = f"HOST_PRESERVED_{prev.assessment}"
+        else:
+            resolved.append(hyp.model_copy(update={"assessment": "RETAINED"}))
+            bindings[hyp.ref] = (
+                "HOST_RETAINED_SEMANTIC_REVISION" if semantic_changed else "HOST_DEFAULT_RETAINED"
+            )
+    return turn.model_copy(update={"hypotheses": tuple(resolved)}), bindings
 
 
 def _bind_verification_goal(
@@ -320,7 +368,10 @@ def _review_turn(
                 "committed": False,
                 "reason": reason,
             })
-        if hypothesis.assessment == "PROPOSED":
+        assessment = hypothesis.assessment or (
+            "PROPOSED" if hypothesis.ref not in known_hypotheses else "RETAINED"
+        )
+        if assessment == "PROPOSED":
             continue
         if hypothesis.ref not in known_hypotheses:
             reason = f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
@@ -331,21 +382,21 @@ def _review_turn(
                 "constraint": "NEW_HYPOTHESIS_REQUIRES_PROPOSED",
                 "hypothesis_ref": hypothesis.ref,
                 "committed": False,
-                "value": hypothesis.assessment,
+                "value": assessment,
                 "allowed_assessments": ["PROPOSED"],
                 "allowed_corrections": [
                     f"Set assessment='PROPOSED' when introducing new hypothesis {hypothesis.ref}.",
                 ],
                 "reason": reason,
             })
-        if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
+        if assessment != "RETAINED" and (not refs or not refs <= terminal):
             available_terminal = _sorted_json_list(terminal)
             reason = (
-                f"NON_TERMINAL_FINDING_REFS: formal assessment {hypothesis.assessment} on "
+                f"NON_TERMINAL_FINDING_REFS: formal assessment {assessment} on "
                 f"{hypothesis.ref} requires applicable terminal (TRUE or FALSE) Findings in "
                 "finding_refs. Observations, Evidence, and EvidenceSpans can guide investigation "
-                "and be cited in evidence_refs/span_refs under assessment='RETAINED' without "
-                "upgrading the formal assessment."
+                "and be cited in evidence_refs/span_refs under assessment='RETAINED' (or omit "
+                "assessment for ordinary updates) without upgrading the formal assessment."
             )
             return _AdmissionVerdict(reason=reason, feedback={
                 "stage": "HOST_ADMISSION",
@@ -353,14 +404,14 @@ def _review_turn(
                 "field_path": f"hypotheses[{index}].assessment",
                 "constraint": "FORMAL_ASSESSMENT_REQUIRES_TERMINAL_FINDINGS",
                 "hypothesis_ref": hypothesis.ref,
-                "value": hypothesis.assessment,
+                "value": assessment,
                 "available_terminal_finding_refs": available_terminal,
                 "allowed_assessments": (
                     ["RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"]
                     if available_terminal else ["RETAINED"]
                 ),
                 "allowed_corrections": [
-                    f"Keep assessment='RETAINED' on {hypothesis.ref} and preserve valid evidence_refs/span_refs/rationale.",
+                    f"Omit assessment or set assessment='RETAINED' on {hypothesis.ref} and preserve valid evidence_refs/span_refs/rationale.",
                     "Continue investigation with read_network, inspect_evidence, or request verify_hypothesis.",
                 ],
                 "committed": False,
@@ -462,7 +513,7 @@ def _review_turn(
     # 措辞），而不是加大读取。未提供谱系投影时闸门静默放行（缺省默认空元组）。
     lineage_by_ref = {item.hypothesis_ref: item.lineage for item in hypothesis_lineage}
     claims_map = finding_claims or {
-        item.finding.finding_id: item.claim.model_dump_json()
+        item.finding.finding_id: dumps(item.claim.model_dump(mode="json"), sort_keys=True)
         for item in context.finding_summary
     }
     for hypothesis in turn.hypotheses:
@@ -1127,6 +1178,17 @@ async def run_diagnosis(
             })
             delivered_scoping_id = scoping_result.delegation_id
         context = pack()
+        previous_snapshots = {
+            item.ref: item
+            for item in (
+                track.current for track in epistemic._hypotheses.values() if track.history
+            )
+        }
+        turn, assessment_bindings = _resolve_hypothesis_assessments(
+            turn,
+            known_hypotheses=known_hypotheses,
+            previous_snapshots=previous_snapshots,
+        )
         # Phase 2：把**当前轮**假设的 E-C-H 引用在带完整 Ledger 的准入侧聚合，
         # 供 `_review_turn` 做确定性消费（非独立性校验）。这与打包器对
         # `approved_turn` 的投影互补：打包器投影的是上一轮已受理假设，这里
@@ -1162,7 +1224,7 @@ async def run_diagnosis(
                 for hypothesis in epistemic.summary().hypotheses
             },
             finding_claims={
-                finding.finding_id: claim.model_dump_json()
+                finding.finding_id: dumps(claim.model_dump(mode="json"), sort_keys=True)
                 for claim, finding in current_pairs()
             },
         )
@@ -1181,6 +1243,8 @@ async def run_diagnosis(
         payload.update(
             diagnosis_revision=revision, scope_revision=context.investigation_scope.revision
         )
+        if assessment_bindings:
+            payload["hypothesis_assessment_bindings"] = assessment_bindings
         payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
         proposal = turn.proposal
         projected = deepcopy(epistemic)

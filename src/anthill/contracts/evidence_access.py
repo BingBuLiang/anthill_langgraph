@@ -2,7 +2,8 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, RootModel, StringConstraints, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.observations import OutputStream
@@ -12,19 +13,17 @@ ObservationId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Offset = Annotated[int, Field(strict=True, ge=0)]
 
 
-class EvidenceAction(StrictModel):
-    operation: Literal[
-        "list_observations", "search", "read", "retain", "selected", "get_evidence",
-        "get_relation", "list_relations", "reconstruct_path",
-    ]
-    path_goal: PathGoal | None = None
-    observation_ids: tuple[ObservationId, ...] = Field(default=(), max_length=4)
-    stream: OutputStream | None = None
-    query: str | None = Field(default=None, min_length=1, max_length=256)
-    byte_range: tuple[Offset, Offset] | None = None
-    line: int | None = Field(default=None, ge=1)
-    before: int = Field(default=0, ge=0, le=100)
-    after: int = Field(default=0, ge=0, le=100)
+def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
+    if byte_range is not None and not 0 <= byte_range[0] < byte_range[1]:
+        raise PydanticCustomError(
+            "evidence_invalid_byte_range",
+            "Provide a non-empty half-open byte_range [start, end) with 0 <= start < end.",
+            {"field": "byte_range"},
+        )
+
+
+class ListObservationsAction(StrictModel):
+    operation: Literal["list_observations"] = "list_observations"
     device: str | None = Field(default=None, max_length=120)
     capability: str | None = Field(default=None, max_length=120)
     vrf: str | None = Field(default=None, max_length=120)
@@ -32,55 +31,128 @@ class EvidenceAction(StrictModel):
     table: str | None = Field(default=None, max_length=120)
     section: str | None = Field(default=None, max_length=120)
     archive_status: str | None = Field(default=None, max_length=30)
+    stream: OutputStream | None = None
     cursor: str | None = Field(default=None, max_length=80)
-    receipt_id: str | None = Field(default=None, max_length=80)
-    span_id: str | None = Field(default=None, max_length=100)
-    relation_type: str | None = Field(default=None, max_length=100)
-    relation_ref: str | None = Field(default=None, max_length=400)
-    evidence_id: str | None = Field(default=None, max_length=400)
+
+
+class SearchEvidenceAction(StrictModel):
+    operation: Literal["search"] = "search"
+    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
+    stream: OutputStream
+    query: str = Field(min_length=1, max_length=256)
+    byte_range: tuple[Offset, Offset] | None = None
+    cursor: str | None = Field(default=None, max_length=80)
 
     @model_validator(mode="after")
-    def check_action(self) -> Self:
-        allowed = {
-            "list_observations": {
-                "device", "capability", "vrf", "afi_safi", "table", "section",
-                "archive_status", "stream", "cursor",
-            },
-            "search": {"observation_ids", "stream", "query", "byte_range", "cursor"},
-            "read": {"observation_ids", "stream", "byte_range", "line", "before", "after"},
-            "retain": {"receipt_id", "byte_range"},
-            "selected": {"span_id"},
-            "get_evidence": {"evidence_id"},
-            "reconstruct_path": {"path_goal"},
-            "get_relation": {"relation_ref", "cursor"},
-            "list_relations": {"device", "relation_type", "cursor"},
-        }[self.operation]
-        active = self.model_dump(exclude_defaults=True, exclude={"operation"}).keys()
-        if active - allowed:
-            raise ValueError("fields do not match evidence operation")
-        if self.operation == "read" and (
-            len(self.observation_ids) != 1 or self.stream is None
-            or (self.line is None) == (self.byte_range is None)
-            or (self.line is None and (self.before or self.after))
-        ):
-            raise ValueError("read requires one observation, stream and byte range or line")
-        if self.operation == "search" and (
-            not self.observation_ids or len(set(self.observation_ids)) != len(self.observation_ids)
-            or self.stream is None or self.query is None
-            or len(self.query.encode("utf-8")) > 256
-        ):
-            raise ValueError("search needs distinct observations, a stream and bounded UTF-8 query")
-        if self.operation == "retain" and not self.receipt_id:
-            raise ValueError("retain requires a delivered receipt")
-        if self.operation == "selected" and not self.span_id:
-            raise ValueError("selected requires span_id")
-        if self.operation == "get_relation" and not self.relation_ref:
-            raise ValueError("get_relation requires relation_ref")
-        if self.operation == "get_evidence" and not self.evidence_id:
-            raise ValueError("get_evidence requires evidence_id")
-        if self.byte_range is not None and not 0 <= self.byte_range[0] < self.byte_range[1]:
-            raise ValueError("provide a nonempty half-open byte range")
+    def check_search(self) -> Self:
+        if len(set(self.observation_ids)) != len(self.observation_ids):
+            raise PydanticCustomError(
+                "evidence_duplicate_observation_ids",
+                "Use distinct observation_ids in search.",
+                {"field": "observation_ids"},
+            )
+        if len(self.query.encode("utf-8")) > 256:
+            raise PydanticCustomError(
+                "evidence_query_too_long",
+                "Keep search query within 256 UTF-8 bytes.",
+                {"field": "query"},
+            )
+        _validate_byte_range(self.byte_range)
         return self
+
+
+class ReadEvidenceAction(StrictModel):
+    operation: Literal["read"] = "read"
+    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
+    stream: OutputStream
+    byte_range: tuple[Offset, Offset] | None = None
+    line: int | None = Field(default=None, ge=1)
+    before: int = Field(default=0, ge=0, le=100)
+    after: int = Field(default=0, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def check_read(self) -> Self:
+        if self.byte_range is not None and self.line is not None:
+            raise PydanticCustomError(
+                "evidence_read_window_conflict",
+                "Provide either byte_range or line (not both) when reading an observation.",
+                {"field": "byte_range"},
+            )
+        if self.byte_range is None and self.line is None:
+            raise PydanticCustomError(
+                "evidence_read_window_missing",
+                "Provide either byte_range ([start, end)) or line (>= 1) for read.",
+                {"field": "byte_range"},
+            )
+        if self.line is None and (self.before or self.after):
+            raise PydanticCustomError(
+                "evidence_read_context_requires_line",
+                "before/after context lines are only allowed with line, not byte_range.",
+                {"field": "before" if self.before else "after"},
+            )
+        _validate_byte_range(self.byte_range)
+        return self
+
+
+class RetainEvidenceAction(StrictModel):
+    operation: Literal["retain"] = "retain"
+    receipt_id: str = Field(min_length=1, max_length=80)
+    byte_range: tuple[Offset, Offset] | None = None
+
+    @model_validator(mode="after")
+    def check_retain(self) -> Self:
+        _validate_byte_range(self.byte_range)
+        return self
+
+
+class SelectedEvidenceAction(StrictModel):
+    operation: Literal["selected"] = "selected"
+    span_id: str = Field(min_length=1, max_length=100)
+
+
+class GetEvidenceAction(StrictModel):
+    operation: Literal["get_evidence"] = "get_evidence"
+    evidence_id: str = Field(min_length=1, max_length=400)
+
+
+class GetRelationAction(StrictModel):
+    operation: Literal["get_relation"] = "get_relation"
+    relation_ref: str = Field(min_length=1, max_length=400)
+    cursor: str | None = Field(default=None, max_length=80)
+
+
+class ListRelationsAction(StrictModel):
+    operation: Literal["list_relations"] = "list_relations"
+    device: str | None = Field(default=None, max_length=120)
+    relation_type: str | None = Field(default=None, max_length=100)
+    cursor: str | None = Field(default=None, max_length=80)
+
+
+class ReconstructPathAction(StrictModel):
+    operation: Literal["reconstruct_path"] = "reconstruct_path"
+    path_goal: PathGoal
+
+
+EvidenceActionUnion = Annotated[
+    ListObservationsAction
+    | SearchEvidenceAction
+    | ReadEvidenceAction
+    | RetainEvidenceAction
+    | SelectedEvidenceAction
+    | GetEvidenceAction
+    | GetRelationAction
+    | ListRelationsAction
+    | ReconstructPathAction,
+    Field(discriminator="operation"),
+]
+
+
+class EvidenceAction(RootModel[EvidenceActionUnion]):
+    """Discriminated union of bounded EvidenceAccess operations."""
+
+    @property
+    def operation(self) -> str:
+        return self.root.operation
 
 
 class EvidenceSpan(StrictModel):

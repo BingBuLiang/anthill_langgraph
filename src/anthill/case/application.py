@@ -63,6 +63,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from pydantic import JsonValue
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -686,6 +688,7 @@ class VerificationCaseApplication:
             capabilities=capabilities,
             ledger=ledger,
             budget=budget,
+            trace=trace,
         )
         if discovery is not None:
             case_context = discovery.context
@@ -918,6 +921,7 @@ class VerificationCaseApplication:
         budget: BudgetLedger,
         resumed_round: int | None = None,
         recovered_attempts: Sequence[DiscoveryAttempt] = (),
+        trace: DiagnosisTrace | None = None,
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -948,7 +952,20 @@ class VerificationCaseApplication:
             and self._discovery_reads > 0
             and not session.topology.device_capabilities
         ):
-            session = await session.probe_device_capabilities()
+            probed_devices = sorted(
+                d for d in session.topology.devices if case.task.can_read(d)
+            )
+            session = await session.probe_device_capabilities(devices=probed_devices)
+            if trace is not None:
+                probe_payload: dict[str, JsonValue] = {
+                    "probed_devices": list(probed_devices),
+                    "device_capabilities": {
+                        dev: dict(ops)
+                        for dev, ops in session.topology.device_capabilities.items()
+                    },
+                    "probe_commands": len(probed_devices),
+                }
+                trace.append("capability_probe", probe_payload)
         permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations)
         )
