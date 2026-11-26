@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -253,7 +254,12 @@ class ContainerlabTopology:
     与现有 ``ReadRequest.device`` 的命名习惯一致。
     """
 
-    def __init__(self, lab_name: str, devices: frozenset[str]) -> None:
+    def __init__(
+        self,
+        lab_name: str,
+        devices: frozenset[str],
+        device_capabilities: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> None:
         self.lab_name = validate_lab_name(lab_name)
         if not devices:
             raise LabConfigurationError("Containerlab inventory is empty")
@@ -263,6 +269,9 @@ class ContainerlabTopology:
         if len(normalized) != len(devices):
             raise LabConfigurationError("Containerlab inventory contains duplicate devices")
         self.devices = normalized
+        self.device_capabilities: dict[str, dict[str, str]] = {
+            dev.upper(): dict(ops) for dev, ops in (device_capabilities or {}).items()
+        }
 
     def name_for(self, device: str) -> str:
         r"""把设备标识映射为 Containerlab 容器名。

@@ -1460,7 +1460,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
             step = revision - int(try_invalid_assessment)
             if step == 0 and try_invalid_assessment:
                 assert payload["previous_turn"] is None
-                assert payload["admission_feedback"].startswith("INVALID_FINDING_REFS")
+                assert payload["admission_feedback"]["code"] == "INVALID_FINDING_REFS"
             if force_no_progress:
                 assert payload["required_stop"] == ("NO_PROGRESS" if revision == 4 else None)
             if step == 3 and not force_no_progress:
@@ -1505,13 +1505,8 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                             else "READ_BGP_ROUTE"
                         ),
                         "goal": {
-                            "goal_id": f"goal:{revision}",
-                            "case_id": case_id,
-                            "diagnosis_revision": revision,
                             "question": "Does the route exist?",
                             "purpose": "RESOLVE_CAUSAL_LINK",
-                            "requested_scope_ref": context.investigation_scope.scope_id,
-                            "evaluation_context_ref": f"eval:{case_id}",
                             "expected_decision_impact": "Distinguish route absence.",
                             "critical_unknown_refs": ["U1"],
                         },
@@ -1625,7 +1620,7 @@ async def test_goal_reference_repair_and_result_reuse(
                     and event["payload"]["diagnosis_revision"] == goal.diagnosis_revision
                     for event in events
                 )
-                if goal.goal_id == "goal:2":
+                if goal.diagnosis_revision == 2:
                     evidence_ref = goal.evidence_refs[0]
                     if verifier_calls.count(goal.goal_id) == 1:
                         refs.append(evidence_ref)
@@ -1712,7 +1707,7 @@ async def test_goal_reference_repair_and_result_reuse(
                 if invalidate_before_reuse:
                     assert not context.finding_summary
                     assert payload["unavailable_hypothesis_findings"]["H2"]
-                    assert payload["admission_feedback"].startswith("INVALID_FINDING_REFS")
+                    assert payload["admission_feedback"]["code"] == "INVALID_FINDING_REFS"
                 else:
                     assert payload["feedback"].stop_reason == "REUSED_RESULT"
                 return schema.model_validate({**turn, "abstain": "Route absence has many causes."})
@@ -1727,13 +1722,8 @@ async def test_goal_reference_repair_and_result_reuse(
                         "requested_operation": "READ_BGP_ROUTE",
                         "targets": [selector],
                         "goal": {
-                            "goal_id": f"goal:{revision}",
-                            "case_id": case_id,
-                            "diagnosis_revision": revision,
                             "question": "Does the route exist?",
                             "purpose": "RESOLVE_CAUSAL_LINK",
-                            "requested_scope_ref": context.investigation_scope.scope_id,
-                            "evaluation_context_ref": f"eval:{case_id}",
                             "expected_decision_impact": "Measure the selected route.",
                             "hypothesis_refs": (
                                 ["invented"]
@@ -1769,7 +1759,9 @@ async def test_goal_reference_repair_and_result_reuse(
         )
     )
     assert outcome.status is CaseStatus.ABSTAINED
-    assert verifier_calls == ["goal:1", "goal:2", "goal:2"]
+    assert len(verifier_calls) == 3
+    assert verifier_calls[0] != verifier_calls[1]
+    assert verifier_calls[1] == verifier_calls[2]
     assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
     if invalidate_before_reuse:
         recovered = recover_diagnosis_trace(store, case_id)
@@ -2282,12 +2274,8 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                         if discover else [target, policy | {"prefix": PREFIX}]
                     ),
                     "goal": {
-                        "goal_id": "goal:p3-binding", "case_id": case_id,
-                        "diagnosis_revision": revision,
                         "question": "What is the model action of the confirmed import binding?",
                         "purpose": "RESOLVE_CAUSAL_LINK",
-                        "requested_scope_ref": context.investigation_scope.scope_id,
-                        "evaluation_context_ref": f"eval:{case_id}",
                         "expected_decision_impact": "Distinguish binding from configured action.",
                         "critical_unknown_refs": ["U1"],
                     },
@@ -2549,10 +2537,8 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 "requested_operation": "READ_BGP_ROUTE",
                 "targets": [{"device": device, **selectors}],
                 "goal": {
-                    "goal_id": f"route:{device}", "case_id": case_id,
-                    "diagnosis_revision": revision, "question": "Is the selected route present?",
-                    "purpose": "RESOLVE_CAUSAL_LINK", "requested_scope_ref": scope.scope_id,
-                    "evaluation_context_ref": f"eval:{case_id}",
+                    "question": "Is the selected route present?",
+                    "purpose": "RESOLVE_CAUSAL_LINK",
                     "expected_decision_impact": "Compare adjacent hops.",
                     "critical_unknown_refs": ["U1"],
                 },
@@ -2628,11 +2614,8 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
                 }],
                 "verify_hypothesis": {
                     "goal": {
-                        "goal_id": f"route:{revision}", "case_id": case_id,
-                        "diagnosis_revision": revision, "question": "Is the route selected?",
+                        "question": "Is the route selected?",
                         "purpose": "DISCOVER_DEPENDENCY",
-                        "requested_scope_ref": f"scope:{case_id}:0",
-                        "evaluation_context_ref": f"eval:{case_id}",
                         "expected_decision_impact": "Test the route on CE.",
                         "critical_unknown_refs": ["U1"],
                     },
@@ -2872,12 +2855,9 @@ async def test_l5_formal_decision_through_case_application(
                         ),
                         "targets": [selector],
                         "goal": {
-                            "goal_id": "goal:l5", "case_id": case_id,
-                            "diagnosis_revision": revision, "question": "Is it established?",
+                            "question": "Is it established?",
                             "purpose": "RESOLVE_CAUSAL_LINK", "hypothesis_refs": ["H1"],
                             "critical_unknown_refs": ["U-state"],
-                            "requested_scope_ref": context.investigation_scope.scope_id,
-                            "evaluation_context_ref": f"eval:{case_id}",
                             "expected_decision_impact": "Distinguish operational session failure.",
                         },
                     },
@@ -3173,12 +3153,8 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                         "requested_operation": "READ_DEVICE_CONFIG",
                         "targets": [target | {"prefix": PREFIX}],
                         "goal": {
-                            "goal_id": "goal:p0a", "case_id": case_id,
-                            "diagnosis_revision": rev,
                             "question": "Does the import policy deny the exact test prefix?",
                             "purpose": "RESOLVE_CAUSAL_LINK",
-                            "requested_scope_ref": context.investigation_scope.scope_id,
-                            "evaluation_context_ref": f"eval:{case_id}",
                             "expected_decision_impact": "Distinguish the configured policy effect.",
                             "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U1"],
                             "evidence_refs": [cited],
@@ -3737,11 +3713,8 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                     "verify_hypothesis": {
                         "requested_operation": "READ_DEVICE_CONFIG", "targets": [{"device": "CE"}],
                         "goal": {
-                            "goal_id": "goal:p0c", "case_id": case_id,
-                            "diagnosis_revision": rev, "purpose": "RESOLVE_CAUSAL_LINK",
+                            "purpose": "RESOLVE_CAUSAL_LINK",
                             "question": "Can the proposed address conflict be verified?",
-                            "requested_scope_ref": ctx.investigation_scope.scope_id,
-                            "evaluation_context_ref": f"eval:{case_id}",
                             "expected_decision_impact": "Establish whether the settings conflict.",
                             "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U1"],
                             "span_refs": spans,

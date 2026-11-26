@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -227,6 +227,56 @@ class ContainerlabSession:
         return ContainerlabReadGateway(
             self.topology, self.transport, self.snapshot, raw_outputs=self.raw_outputs,
             raw_only_operations=self.raw_only_operations,
+        )
+
+    async def probe_device_capabilities(self) -> ContainerlabSession:
+        """Non-intrusive read-only precheck of FRR BGP daemon availability per node.
+
+        Only marks BGP operations as UNSUPPORTED when the container explicitly reports
+        that bgpd/vtysh is absent or not running; timeouts or unprobed errors stay UNKNOWN.
+        """
+        bgp_ops = ("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE")
+        caps: dict[str, dict[str, str]] = {
+            dev: dict(ops) for dev, ops in self.topology.device_capabilities.items()
+        }
+        for device in sorted(self.topology.devices):
+            try:
+                inspect_capture = await self.transport.inspect(self.topology.name_for(device))
+                if inspect_capture.status != "SUCCESS":
+                    continue
+                node = self.topology.parse_inspect(device, inspect_capture.stdout)
+                capture = await self.transport.exec_read_only(
+                    node.container_id,
+                    (
+                        "vtysh",
+                        "-d",
+                        "bgpd",
+                        "-c",
+                        "show bgp vrf default ipv4 unicast summary json",
+                    ),
+                )
+            except Exception:
+                continue
+            text = (
+                (capture.stdout + b"\n" + capture.stderr)
+                .decode("utf-8", errors="replace")
+                .lower()
+            )
+            if capture.status == "SUCCESS" and capture.exit_code == 0:
+                caps.setdefault(device, {}).update({op: "SUPPORTED" for op in bgp_ops})
+            elif (
+                "failed to connect to any daemons" in text
+                or "bgpd is not running" in text
+                or "executable file not found" in text
+            ):
+                caps.setdefault(device, {}).update({op: "UNSUPPORTED" for op in bgp_ops})
+        return replace(
+            self,
+            topology=ContainerlabTopology(
+                self.topology.lab_name,
+                self.topology.devices,
+                device_capabilities=caps,
+            ),
         )
 
     def gateway(

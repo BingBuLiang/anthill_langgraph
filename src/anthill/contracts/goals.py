@@ -30,6 +30,126 @@ class VerificationPurpose(StrEnum):
     RESOLVE_CONTRADICTION = "RESOLVE_CONTRADICTION"
 
 
+def _validate_goal_fields(
+    *,
+    purpose: VerificationPurpose,
+    hypothesis_refs: tuple[str, ...],
+    critical_unknown_refs: tuple[str, ...],
+    causal_link_refs: tuple[str, ...] = (),
+    object_refs: tuple[str, ...],
+    evidence_refs: tuple[str, ...],
+    span_refs: tuple[str, ...],
+    finding_refs: tuple[str, ...],
+    parent_goal_ref: str | None,
+    goal_id: str | None = None,
+) -> None:
+    for name, refs in (
+        ("hypothesis_refs", hypothesis_refs),
+        ("critical_unknown_refs", critical_unknown_refs),
+        ("causal_link_refs", causal_link_refs),
+        ("object_refs", object_refs),
+        ("evidence_refs", evidence_refs),
+        ("span_refs", span_refs),
+        ("finding_refs", finding_refs),
+    ):
+        if len(set(refs)) != len(refs):
+            raise PydanticCustomError(
+                "diagnosis_duplicate_goal_ref", "Use unique refs in this field.",
+                {"field": name},
+            )
+    if goal_id is not None and parent_goal_ref == goal_id:
+        raise PydanticCustomError(
+            "diagnosis_self_parent_goal", "A goal must not reference itself as its parent.",
+            {"field": "parent_goal_ref"},
+        )
+    if (
+        purpose
+        in {
+            VerificationPurpose.CONFIRM_MECHANISM,
+            VerificationPurpose.FALSIFY_MECHANISM,
+        }
+        and not hypothesis_refs
+    ):
+        raise PydanticCustomError(
+            "diagnosis_missing_goal_hypothesis",
+            "Confirming or falsifying needs a hypothesis ref.",
+            {"field": "hypothesis_refs"},
+        )
+    if (
+        purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES
+        and len(hypothesis_refs) < 2
+    ):
+        raise PydanticCustomError(
+            "diagnosis_distinguish_hypotheses",
+            "Include at least two distinct hypothesis refs.",
+            {"field": "hypothesis_refs"},
+        )
+
+
+class VerificationGoalProposal(StrictModel):
+    """Agent-facing verification proposal; Host binds internal IDs, scope, and revision."""
+
+    question: str = Field(min_length=1)
+    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
+    hypothesis_refs: tuple[Ref, ...] = ()
+    critical_unknown_refs: tuple[Ref, ...] = ()
+    object_refs: tuple[Ref, ...] = ()
+    span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
+    evidence_refs: tuple[Ref, ...] = ()
+    finding_refs: tuple[Ref, ...] = ()
+    expected_decision_impact: str = Field(
+        default="Determine whether the targeted hypothesis mechanism holds.",
+        min_length=1,
+    )
+    parent_goal_ref: Ref | None = None
+    # A missing route source retains the legacy modeled (what-if) evaluation.
+    route_input_evidence_ref: Ref | None = None
+
+    @model_validator(mode="after")
+    def validate_purpose_and_refs(self) -> "VerificationGoalProposal":
+        _validate_goal_fields(
+            purpose=self.purpose,
+            hypothesis_refs=self.hypothesis_refs,
+            critical_unknown_refs=self.critical_unknown_refs,
+            object_refs=self.object_refs,
+            evidence_refs=self.evidence_refs,
+            span_refs=self.span_refs,
+            finding_refs=self.finding_refs,
+            parent_goal_ref=self.parent_goal_ref,
+        )
+        return self
+
+    def bind(
+        self,
+        *,
+        goal_id: str,
+        case_id: str,
+        diagnosis_revision: int,
+        requested_scope_ref: str,
+        evaluation_context_ref: str,
+    ) -> "VerificationGoal":
+        """Bind Host-owned identity, case, scope, and revision into a full VerificationGoal."""
+        return VerificationGoal(
+            goal_id=goal_id,
+            case_id=case_id,
+            diagnosis_revision=diagnosis_revision,
+            question=self.question,
+            purpose=self.purpose,
+            requested_scope_ref=requested_scope_ref,
+            evaluation_context_ref=evaluation_context_ref,
+            hypothesis_refs=self.hypothesis_refs,
+            critical_unknown_refs=self.critical_unknown_refs,
+            causal_link_refs=(),
+            object_refs=self.object_refs,
+            span_refs=self.span_refs,
+            evidence_refs=self.evidence_refs,
+            finding_refs=self.finding_refs,
+            expected_decision_impact=self.expected_decision_impact,
+            parent_goal_ref=self.parent_goal_ref,
+            route_input_evidence_ref=self.route_input_evidence_ref,
+        )
+
+
 class VerificationGoal(StrictModel):
     """Agent-proposed verification QUESTION, never a permission grant."""
 
@@ -61,48 +181,18 @@ class VerificationGoal(StrictModel):
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoal":
-        for name in (
-            "hypothesis_refs",
-            "critical_unknown_refs",
-            "causal_link_refs",
-            "object_refs",
-            "evidence_refs",
-            "span_refs",
-            "finding_refs",
-        ):
-            refs = getattr(self, name)
-            if len(set(refs)) != len(refs):
-                raise PydanticCustomError(
-                    "diagnosis_duplicate_goal_ref", "Use unique refs in this field.",
-                    {"field": name},
-                )
-        if self.parent_goal_ref == self.goal_id:
-            raise PydanticCustomError(
-                "diagnosis_self_parent_goal", "A goal must not reference itself as its parent.",
-                {"field": "parent_goal_ref"},
-            )
-        if (
-            self.purpose
-            in {
-                VerificationPurpose.CONFIRM_MECHANISM,
-                VerificationPurpose.FALSIFY_MECHANISM,
-            }
-            and not self.hypothesis_refs
-        ):
-            raise PydanticCustomError(
-                "diagnosis_missing_goal_hypothesis",
-                "Confirming or falsifying needs a hypothesis ref.",
-                {"field": "hypothesis_refs"},
-            )
-        if (
-            self.purpose is VerificationPurpose.DISTINGUISH_HYPOTHESES
-            and len(self.hypothesis_refs) < 2
-        ):
-            raise PydanticCustomError(
-                "diagnosis_distinguish_hypotheses",
-                "Include at least two distinct hypothesis refs.",
-                {"field": "hypothesis_refs"},
-            )
+        _validate_goal_fields(
+            purpose=self.purpose,
+            hypothesis_refs=self.hypothesis_refs,
+            critical_unknown_refs=self.critical_unknown_refs,
+            causal_link_refs=self.causal_link_refs,
+            object_refs=self.object_refs,
+            evidence_refs=self.evidence_refs,
+            span_refs=self.span_refs,
+            finding_refs=self.finding_refs,
+            parent_goal_ref=self.parent_goal_ref,
+            goal_id=self.goal_id,
+        )
         return self
 
 

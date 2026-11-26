@@ -60,4 +60,5 @@ def build_application(
         scoping_agent=scoping_agent,
         allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT") == "1",
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
+        probe_capabilities=live_agents,
     )

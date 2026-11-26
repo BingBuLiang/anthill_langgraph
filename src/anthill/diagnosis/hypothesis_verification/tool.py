@@ -6,13 +6,17 @@ from dataclasses import dataclass
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.goals import VerificationAssignment, VerificationGoal, VerificationReport
+from anthill.contracts.goals import (
+    VerificationAssignment,
+    VerificationGoalProposal,
+    VerificationReport,
+)
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
 
 
 class VerificationCall(StrictModel):
-    goal: VerificationGoal
+    goal: VerificationGoalProposal
     requested_operation: str = Field(min_length=1, max_length=80)
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
 

@@ -51,13 +51,28 @@ def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]
             field = context["field"]
             path = f"{path}.{field}" if path else field
         if error_type == "extra_forbidden":
-            path = f"{path}.<extra>" if path else "<extra>"
+            extra_key = issue["loc"][-1] if issue["loc"] else None
+            if isinstance(extra_key, str) and re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]{0,48}", extra_key
+            ):
+                path = f"{path}.<extra:{extra_key}>" if path else f"<extra:{extra_key}>"
+            else:
+                path = f"{path}.<extra>" if path else "<extra>"
         message = {
             "missing": "Supply this required field.",
             "literal_error": "Use an allowed value from the output schema.",
             "value_error": "This object violates a validation constraint in the output schema.",
         }.get(error_type, "Use the type and constraints declared in the output schema.")
         constraint = error_type
+        if error_type == "literal_error" and isinstance(expected := context.get("expected"), str):
+            message = f"Use one of the allowed values: {expected}."
+        elif error_type == "extra_forbidden":
+            extra_key = issue["loc"][-1] if issue["loc"] else None
+            if isinstance(extra_key, str):
+                message = (
+                    f"Unexpected field '{extra_key}' is not in the output schema; "
+                    "remove it and use only declared fields."
+                )
         if error_type.startswith("diagnosis_"):
             message = issue["msg"]  # Static templates from the diagnosis contracts.
         elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:

@@ -257,6 +257,7 @@ class VerificationCaseApplication:
         allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         semantics_directory: Path | None = None,
+        probe_capabilities: bool = False,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -276,6 +277,7 @@ class VerificationCaseApplication:
         self._domain_store = domain_store
         self._model_factory = model_factory
         self._allow_model_raw_output = allow_model_raw_output
+        self._probe_capabilities = probe_capabilities
         directory = (
             semantics_directory if semantics_directory is not None
             else Path(__file__).resolve().parents[3] / "config/semantics"
@@ -941,6 +943,12 @@ class VerificationCaseApplication:
         """
         if not case_context.open_needs:
             return None
+        if (
+            self._probe_capabilities
+            and self._discovery_reads > 0
+            and not session.topology.device_capabilities
+        ):
+            session = await session.probe_device_capabilities()
         permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations)
         )
@@ -949,6 +957,7 @@ class VerificationCaseApplication:
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
             config_epoch=None if snapshot is None else snapshot.config_epoch,
+            device_capabilities=session.topology.device_capabilities,
         )
         persistence = None
         if self._domain_store is not None:

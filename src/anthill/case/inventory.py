@@ -29,11 +29,21 @@ Evaluation 仍然不写任何记录。
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from enum import StrEnum
 from typing import Self
 
 from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
+
+
+class DeviceCapabilityApplicability(StrEnum):
+    """Whether an operation is attested as supported, unsupported, or unknown on a device."""
+
+    SUPPORTED = "SUPPORTED"
+    UNSUPPORTED = "UNSUPPORTED"
+    UNKNOWN = "UNKNOWN"
 
 
 class EndpointAlias(StrictModel):
@@ -77,6 +87,9 @@ class AttestedInventory(StrictModel):
     config_epoch: str | None = Field(default=None, min_length=1)
     devices: frozenset[str] = Field(min_length=1)
     endpoint_aliases: tuple[EndpointAlias, ...] = ()
+    device_capabilities: Mapping[str, Mapping[str, DeviceCapabilityApplicability]] = Field(
+        default_factory=dict
+    )
 
     @model_validator(mode="after")
     def canonical_device_names(self) -> Self:
@@ -99,6 +112,16 @@ class AttestedInventory(StrictModel):
         key = device.strip().upper()
         return any(key == candidate for candidate in self.devices)
 
+    def capability_applicability(
+        self, device: str, operation: str
+    ) -> DeviceCapabilityApplicability:
+        """Return attested capability applicability for a device/operation, or UNKNOWN."""
+        key = device.strip().upper()
+        ops = self.device_capabilities.get(key)
+        if not ops:
+            return DeviceCapabilityApplicability.UNKNOWN
+        return ops.get(operation, DeviceCapabilityApplicability.UNKNOWN)
+
 
 def attested_inventory(
     *,
@@ -107,6 +130,8 @@ def attested_inventory(
     source_ref: str | None = None,
     config_epoch: str | None = None,
     endpoint_aliases: tuple[EndpointAlias, ...] = (),
+    device_capabilities: Mapping[str, Mapping[str, DeviceCapabilityApplicability | str]]
+    | None = None,
 ) -> AttestedInventory:
     r"""从已发现节点构造设备目录，统一大写并生成默认来源引用。
 
@@ -115,6 +140,7 @@ def attested_inventory(
         devices: 已发现的节点名，大小写不限。
         source_ref: 来源引用；省略时用 `inventory:clab:<lab>`。
         config_epoch: 该清单对应的部署标识；省略表示未对齐版本。
+        device_capabilities: 可选的设备级能力适用性映射。
 
     Returns:
         规范化后的目录记录。
@@ -122,13 +148,25 @@ def attested_inventory(
     Raises:
         ValueError: 设备名为空或清单为空时（由 `AttestedInventory` 强制）。
     """
+    normalized_caps: dict[str, dict[str, DeviceCapabilityApplicability]] = {}
+    if device_capabilities:
+        for dev, ops in device_capabilities.items():
+            normalized_caps[dev.strip().upper()] = {
+                op: DeviceCapabilityApplicability(val) for op, val in ops.items()
+            }
     return AttestedInventory(
         source_ref=source_ref or f"inventory:clab:{lab_name}",
         lab_name=lab_name,
         config_epoch=config_epoch,
         devices=frozenset(device.strip().upper() for device in devices),
         endpoint_aliases=endpoint_aliases,
+        device_capabilities=normalized_caps,
     )
 
 
-__all__ = ["AttestedInventory", "EndpointAlias", "attested_inventory"]
+__all__ = [
+    "AttestedInventory",
+    "DeviceCapabilityApplicability",
+    "EndpointAlias",
+    "attested_inventory",
+]

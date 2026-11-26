@@ -553,10 +553,9 @@ def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -
             "prefix": "10.10.10.10/32" if variant in {"host", "what_if"} else "10.10.10.0/24",
         }],
         "goal": {
-            "goal_id": "goal", "case_id": case.case_id, "diagnosis_revision": 0,
             "question": "Check the policy action for its route input.",
-            "purpose": "DISCOVER_DEPENDENCY", "requested_scope_ref": scope.scope_id,
-            "evaluation_context_ref": "eval:case", "expected_decision_impact": "Locate loss.",
+            "purpose": "DISCOVER_DEPENDENCY",
+            "expected_decision_impact": "Locate loss.",
             "route_input_evidence_ref": None if variant == "what_if" else "ev:route",
         },
     })

@@ -61,7 +61,7 @@ detail 里的一行，而不是一个新的、需要各自维护生产分支的�
 
 from __future__ import annotations
 
-from anthill.case.inventory import AttestedInventory
+from anthill.case.inventory import AttestedInventory, DeviceCapabilityApplicability
 from anthill.case.need_evaluation import (
     NeedEvaluationContext,
     evaluate_context_need,
@@ -217,20 +217,40 @@ def plan_context_discovery(
     candidates: list[DiscoveryCandidate] = []
     out_of_scope: list[str] = []
     unauthorized: list[str] = []
+    unsupported: list[str] = []
     for capability in matched:
-        blocked_by_scope, blocked_by_policy = False, False
+        blocked_by_scope, blocked_by_policy, blocked_by_capability = False, False, False
         if device is not None:
-            if not task.can_read(device):
+            if (
+                inventory is not None
+                and inventory.capability_applicability(device, capability.operation)
+                is DeviceCapabilityApplicability.UNSUPPORTED
+            ):
+                unsupported.append(f"{capability.operation}({device})")
+                blocked_by_capability = True
+            elif not task.can_read(device):
                 unauthorized.append(f"{capability.operation}({device})")
                 blocked_by_policy = True
             elif not scope.ready or not scope.observes(device):
                 out_of_scope.append(f"{capability.operation}({device})")
                 blocked_by_scope = True
-        if blocked_by_scope or blocked_by_policy:
+        if blocked_by_scope or blocked_by_policy or blocked_by_capability:
             continue
         candidates.append(_candidate(capability, intents, device))
 
     candidates.sort(key=lambda candidate: candidate.operation)
+    if not candidates and not unauthorized and not out_of_scope and unsupported:
+        return DiscoveryPlan(
+            need_id=need.need_id,
+            case_id=need.case_id,
+            status=DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
+            detail=(
+                "failure_stage=CAPABILITY_APPLICABILITY: "
+                + ", ".join(sorted(unsupported))
+                + f" is unsupported by attested device capability profile on {device}; "
+                "skipping inapplicable discovery read"
+            ),
+        )
     status = _status(candidates, out_of_scope, unauthorized)
     return DiscoveryPlan(
         need_id=need.need_id,

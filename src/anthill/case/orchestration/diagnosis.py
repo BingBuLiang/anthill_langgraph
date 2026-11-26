@@ -90,6 +90,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     GoalResolutionStatus,
     VerificationGoal,
+    VerificationGoalProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -177,6 +178,30 @@ def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
     return [value for value in sorted(values)]
 
 
+def _bind_verification_goal(
+    proposal: VerificationGoalProposal | VerificationGoal,
+    *,
+    case_id: str,
+    diagnosis_revision: int,
+    scope_id: str,
+    goal_ids: set[str],
+) -> VerificationGoal:
+    if isinstance(proposal, VerificationGoal):
+        return proposal
+    index = len(goal_ids) + 1
+    goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
+    while goal_id in goal_ids:
+        index += 1
+        goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
+    return proposal.bind(
+        goal_id=goal_id,
+        case_id=case_id,
+        diagnosis_revision=diagnosis_revision,
+        requested_scope_ref=scope_id,
+        evaluation_context_ref=f"eval:{case_id}",
+    )
+
+
 def _review_turn(
     turn: DiagnosisTurn,
     *,
@@ -187,8 +212,13 @@ def _review_turn(
     required_stop: str | None,
     hypothesis_lineage: tuple[HypothesisLineage, ...] = (),
     previous_hypothesis_state: Mapping[str, tuple[str, tuple[str, ...]]] | None = None,
+    finding_claims: Mapping[str, str] | None = None,
 ) -> _AdmissionVerdict | None:
-    if turn.verify_hypothesis and turn.verify_hypothesis.goal.diagnosis_revision != revision:
+    if (
+        turn.verify_hypothesis
+        and isinstance(turn.verify_hypothesis.goal, VerificationGoal)
+        and turn.verify_hypothesis.goal.diagnosis_revision != revision
+    ):
         return _AdmissionVerdict(
             reason="DIAGNOSIS_REVISION_MISMATCH", feedback="DIAGNOSIS_REVISION_MISMATCH"
         )
@@ -248,9 +278,23 @@ def _review_turn(
         row.evidence_id for row in context.evidence_summary
         if row.active and row.epoch_match is not EpochMatch.MISMATCH
     }
-    if any(set(item.evidence_refs) - visible_evidence for item in turn.hypotheses):
-        reason = "INVALID_HYPOTHESIS_EVIDENCE_REFS: cite visible current Evidence IDs"
-        return _AdmissionVerdict(reason=reason, feedback=reason)
+    for index, hypothesis in enumerate(turn.hypotheses):
+        if invalid_ev := _sorted_json_list(set(hypothesis.evidence_refs) - visible_evidence):
+            reason = "INVALID_HYPOTHESIS_EVIDENCE_REFS: cite visible current Evidence IDs"
+            return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION",
+                "code": "INVALID_HYPOTHESIS_EVIDENCE_REFS",
+                "field_path": f"hypotheses[{index}].evidence_refs",
+                "constraint": "VISIBLE_CURRENT_EVIDENCE_REFS",
+                "hypothesis_ref": hypothesis.ref,
+                "invalid_refs": invalid_ev,
+                "available_evidence_refs": _sorted_json_list(visible_evidence),
+                "allowed_corrections": [
+                    "Cite only active, visible Evidence IDs from context_pack.evidence_summary.",
+                ],
+                "committed": False,
+                "reason": reason,
+            })
 
     available = {
         item.finding.finding_id: item.finding.assertion_truth
@@ -260,14 +304,28 @@ def _review_turn(
     terminal = {ref for ref, truth in available.items() if truth in TERMINAL_TRUTHS}
     for index, hypothesis in enumerate(turn.hypotheses):
         refs = set(hypothesis.finding_refs)
-        if not refs <= available.keys():
+        if invalid_f := _sorted_json_list(refs - available.keys()):
             reason = "INVALID_FINDING_REFS: use current Finding IDs from ContextPack"
-            return _AdmissionVerdict(reason=reason, feedback=reason)
+            return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION",
+                "code": "INVALID_FINDING_REFS",
+                "field_path": f"hypotheses[{index}].finding_refs",
+                "constraint": "CURRENT_FINDING_REFS",
+                "hypothesis_ref": hypothesis.ref,
+                "invalid_refs": invalid_f,
+                "available_finding_refs": _sorted_json_list(available.keys()),
+                "allowed_corrections": [
+                    "Cite only current Finding IDs from context_pack.finding_summary, or omit finding_refs.",
+                ],
+                "committed": False,
+                "reason": reason,
+            })
         if hypothesis.assessment == "PROPOSED":
             continue
         if hypothesis.ref not in known_hypotheses:
             reason = f"UNKNOWN_HYPOTHESIS_REF: {hypothesis.ref}; use PROPOSED for new refs"
             return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION",
                 "code": "UNKNOWN_HYPOTHESIS_REF",
                 "field_path": f"hypotheses[{index}].assessment",
                 "constraint": "NEW_HYPOTHESIS_REQUIRES_PROPOSED",
@@ -275,11 +333,39 @@ def _review_turn(
                 "committed": False,
                 "value": hypothesis.assessment,
                 "allowed_assessments": ["PROPOSED"],
+                "allowed_corrections": [
+                    f"Set assessment='PROPOSED' when introducing new hypothesis {hypothesis.ref}.",
+                ],
                 "reason": reason,
             })
         if hypothesis.assessment != "RETAINED" and (not refs or not refs <= terminal):
-            reason = "NON_TERMINAL_FINDING_REFS: cite current TRUE or FALSE Findings"
-            return _AdmissionVerdict(reason=reason, feedback=reason)
+            available_terminal = _sorted_json_list(terminal)
+            reason = (
+                f"NON_TERMINAL_FINDING_REFS: formal assessment {hypothesis.assessment} on "
+                f"{hypothesis.ref} requires applicable terminal (TRUE or FALSE) Findings in "
+                "finding_refs. Observations, Evidence, and EvidenceSpans can guide investigation "
+                "and be cited in evidence_refs/span_refs under assessment='RETAINED' without "
+                "upgrading the formal assessment."
+            )
+            return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION",
+                "code": "NON_TERMINAL_FINDING_REFS",
+                "field_path": f"hypotheses[{index}].assessment",
+                "constraint": "FORMAL_ASSESSMENT_REQUIRES_TERMINAL_FINDINGS",
+                "hypothesis_ref": hypothesis.ref,
+                "value": hypothesis.assessment,
+                "available_terminal_finding_refs": available_terminal,
+                "allowed_assessments": (
+                    ["RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"]
+                    if available_terminal else ["RETAINED"]
+                ),
+                "allowed_corrections": [
+                    f"Keep assessment='RETAINED' on {hypothesis.ref} and preserve valid evidence_refs/span_refs/rationale.",
+                    "Continue investigation with read_network, inspect_evidence, or request verify_hypothesis.",
+                ],
+                "committed": False,
+                "reason": reason,
+            })
 
     # L4-P2 最小解释结构闸门（§5.2/5.4，gap 对照分析 §10.1“最小档”）。
     # 宿主只核稿**结构自洽**与**引用完整性**，绝不把模型的自评当真值来源：
@@ -375,12 +461,22 @@ def _review_turn(
     # Phase 2 不变式 4）：修复方式是改述（只明确引用那一条源、或去掉“独立印证”的
     # 措辞），而不是加大读取。未提供谱系投影时闸门静默放行（缺省默认空元组）。
     lineage_by_ref = {item.hypothesis_ref: item.lineage for item in hypothesis_lineage}
+    claims_map = finding_claims or {
+        item.finding.finding_id: item.claim.model_dump_json()
+        for item in context.finding_summary
+    }
     for hypothesis in turn.hypotheses:
         refs = set(hypothesis.finding_refs)
         if len(refs) < 2:
             continue
         lineage = lineage_by_ref.get(hypothesis.ref)
         if lineage is None or lineage.evidence_count < 2 or lineage.source_observation_count != 1:
+            continue
+        # Distinct complementary claims (e.g. policy binding + policy evaluation) from one
+        # observation are allowed in logical conjunction; only redundant corroboration of
+        # the same claim from one observation is rejected as NON_INDEPENDENT_SOURCE.
+        distinct_claims = {claims_map[ref] for ref in refs if ref in claims_map}
+        if len(distinct_claims) == len(refs):
             continue
         shared = lineage.known_shared_sources
         shared_evidence_ids = sorted(
@@ -574,7 +670,7 @@ def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...
         goal.purpose,
         tuple(sorted(goal.hypothesis_refs)),
         tuple(sorted(goal.critical_unknown_refs)),
-        tuple(sorted(goal.causal_link_refs)),
+        tuple(sorted(getattr(goal, "causal_link_refs", ()))),
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(goal.evidence_refs)),
@@ -640,7 +736,7 @@ async def run_diagnosis(
     assignment_hosts: list[VerificationHost] = []
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
     approved_turn: DiagnosisTurn | None = None
-    pending_verification: DiagnosisTurn | None = None
+    pending_verification: tuple[DiagnosisTurn, int] | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     read_feedback: ReadFeedback | None = None
     scoping_result: ScopingResult | None = None
@@ -1065,6 +1161,10 @@ async def run_diagnosis(
                 )
                 for hypothesis in epistemic.summary().hypotheses
             },
+            finding_claims={
+                finding.finding_id: claim.model_dump_json()
+                for claim, finding in current_pairs()
+            },
         )
         span_refs = {ref for item in turn.hypotheses for ref in item.span_refs}
         if turn.verify_hypothesis:
@@ -1160,8 +1260,51 @@ async def run_diagnosis(
                                 raise ContractViolation("CONTINUE_READ_NOT_AUTHORIZED")
                             if not (call.goal.hypothesis_refs or call.goal.critical_unknown_refs):
                                 raise ContractViolation("CONTINUE_MISSING_DECISION_DEPENDENCY")
-                            issue = _goal_reference_issue(call.goal, turn, context, goal_ids)
+                            bound_goal = _bind_verification_goal(
+                                call.goal,
+                                case_id=context.case_id,
+                                diagnosis_revision=revision,
+                                scope_id=context.investigation_scope.scope_id,
+                                goal_ids=goal_ids,
+                            )
+                            issue = _goal_reference_issue(bound_goal, turn, context, goal_ids)
                             if issue is not None:
+                                verdict = _AdmissionVerdict(
+                                    reason=f"CONTINUE_INVALID_GOAL_REFERENCE: {issue.field}",
+                                    feedback={
+                                        "stage": "HOST_ADMISSION",
+                                        "code": "CONTINUE_INVALID_GOAL_REFERENCE",
+                                        "field_path": f"verify_hypothesis.{issue.field}",
+                                        "constraint": issue.code,
+                                        "invalid_refs": list(issue.invalid_refs),
+                                        "reference_source": issue.reference_source,
+                                        "available_references": {
+                                            "hypothesis_refs": _sorted_json_list(
+                                                {item.ref for item in turn.hypotheses}
+                                                | {
+                                                    item.ref
+                                                    for item in context.epistemic_state.hypotheses
+                                                }
+                                            ),
+                                            "critical_unknown_refs": _sorted_json_list(
+                                                {item.ref for item in turn.critical_unknowns}
+                                                | {
+                                                    item.ref
+                                                    for item in context.epistemic_state.critical_unknowns
+                                                }
+                                            ),
+                                        },
+                                        "allowed_corrections": [
+                                            f"Fix verify_hypothesis.{issue.field}: {issue.reference_source}.",
+                                            "Or choose another valid action (read_network, inspect_evidence, delegate_scoping).",
+                                        ],
+                                        "committed": False,
+                                        "reason": (
+                                            f"CONTINUE_INVALID_GOAL_REFERENCE: {issue.field} "
+                                            f"({issue.reference_source})"
+                                        ),
+                                    },
+                                )
                                 raise ContractViolation(
                                     f"CONTINUE_INVALID_GOAL_REFERENCE: {issue.field}"
                                 )
@@ -1241,11 +1384,13 @@ async def run_diagnosis(
                     raise
                 if reason.startswith("CASE_REVISION_CONFLICT"):
                     decision_conflict = True
-                verdict = _AdmissionVerdict(reason=reason, feedback={
-                    "code": reason.partition(":")[0],
-                    "reason": reason,
-                    "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
-                })
+                if verdict is None:
+                    verdict = _AdmissionVerdict(reason=reason, feedback={
+                        "stage": "HOST_ADMISSION",
+                        "code": reason.partition(":")[0],
+                        "reason": reason,
+                        "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
+                    })
         if verdict is not None:
             if verdict.rejected_fault_targets or verdict.constraints:
                 payload["rejected_hypothesis_refs"] = list(verdict.rejected_hypothesis_refs)
@@ -1258,7 +1403,7 @@ async def run_diagnosis(
             return verdict.feedback
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
         approved_turn = turn
-        pending_verification = turn if turn.verify_hypothesis else None
+        pending_verification = (turn, revision) if turn.verify_hypothesis else None
         pending_access = turn.inspect_evidence
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
         epistemic = projected
@@ -1655,11 +1800,19 @@ async def run_diagnosis(
 
     def authorize(call: VerificationCall) -> VerificationWork | VerificationReport:
         nonlocal pending_verification
-        goal = call.goal
-        turn, pending_verification = pending_verification, None
-        if turn is None or turn.verify_hypothesis != call:
+        committed = pending_verification
+        pending_verification = None
+        if committed is None or committed[0].verify_hypothesis != call:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
+        turn, turn_revision = committed
         context = pack()
+        goal = _bind_verification_goal(
+            call.goal,
+            case_id=case.case_id,
+            diagnosis_revision=turn_revision,
+            scope_id=scope.scope_id,
+            goal_ids=goal_ids,
+        )
 
         def blocked(
             stop: str,
@@ -1920,17 +2073,17 @@ async def run_diagnosis(
                                 )
                             ),
                         )
-            if resolved_goal is not None and call.goal.critical_unknown_refs:
+            if resolved_goal is not None and goal.critical_unknown_refs:
                 # L4-P1：一条 Goal 被决定性回答 → 该 Goal 引用的关键未知判为
                 # RESOLVED，并记录支撑 Finding（随后若被重新声明则回到 OPEN）。
                 epistemic.record_resolution(
-                    cu_refs=call.goal.critical_unknown_refs,
+                    cu_refs=goal.critical_unknown_refs,
                     finding_refs=(
                         finding.finding_id
                         for _, finding in current_pairs()
                         if finding.finding_id in report.finding_refs
                     ),
-                    revision=call.goal.diagnosis_revision,
+                    revision=goal.diagnosis_revision,
                 )
             record_progress(
                 resolved_goal=resolved_goal,
