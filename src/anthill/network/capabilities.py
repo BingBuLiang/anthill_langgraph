@@ -2099,13 +2099,94 @@ class DeviceConfigCapability(StrictModel):
     def summarize_fact(
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
-        keys = ("kind", "device", "vrf", "afi_safi", "stage", "peer", "policy",
-                "direction", "route_map", "sequence", "name")
-        fields = {key: fact[key] for key in keys if key in fact}
-        return FactSummary(
-            fields=fields,
-            match_tokens=tuple(str(value) for value in fields.values() if isinstance(value, str)),
-        )
+        r"""把本能力产出的配置语义事实投影成可展示字段（纯函数）。
+
+        设备配置切片有四种语义事实（见 `config_slicer`）：
+
+        - `route_map_sequence`：路由策略条目。投影 `route_map`/`sequence`/
+          **`action`**（PERMIT/DENY）、被引用的 **`match` 前缀列表名**、以及该
+          策略的 **`policy_sequences`** 全貌；
+        - `prefix_list`：前缀列表。投影 `name` 与 **`entries`**
+          （sequence/action/prefix 明细）；
+        - `bgp_peer`：邻居，投影 `peer`/`remote_as`；
+        - `peer_policy_binding`：邻居↔策略绑定，投影 `peer`/`policy`/`direction`。
+
+        `action`、`match` 与 `entries` 是 L4 能否定位到**具体配置条目**的关键字段；
+        `policy_sequences`/`entries` 是列表，按 `limit` 裁剪并由 `omitted` 如实计数
+        ——“这里还有没显示的条目”必须可见，不能悄悄丢。
+
+        **匹配标识不随展示裁剪**：`match_tokens` 完整保留被引用前缀列表名与每个
+        entry 的前缀，条目被裁掉不代表这条证据与目标无关。
+        """
+        fields: dict[str, JsonValue] = {}
+        tokens: list[str] = []
+        omitted = 0
+        kind = fact.get("kind")
+
+        def put(key: str, *, token: bool = True) -> None:
+            value = fact.get(key)
+            if isinstance(value, (str, int, bool)):
+                fields[key] = value
+                if token and isinstance(value, str):
+                    tokens.append(value)
+
+        # 身份与完整性字段（四种切片共享）。
+        for key in ("kind", "device", "vrf", "afi_safi", "stage"):
+            put(key)
+        put("normalization_complete", token=False)
+
+        if kind == "route_map_sequence":
+            for key in ("route_map", "sequence", "action"):
+                put(key, token=(key == "route_map"))
+            match = fact.get("match")
+            if isinstance(match, dict):
+                match_kind = match.get("kind")
+                match_name = match.get("name")
+                if isinstance(match_kind, str):
+                    fields["match_kind"] = match_kind
+                if isinstance(match_name, str):
+                    fields["match_name"] = match_name
+                    tokens.append(match_name)
+            sequences = fact.get("policy_sequences")
+            if isinstance(sequences, list):
+                ordered = sorted(int(item) for item in sequences if isinstance(item, int))
+                visible = ordered[: max(limit, 0)]
+                fields["policy_sequences"] = visible
+                omitted += len(ordered) - len(visible)
+        elif kind == "prefix_list":
+            put("name")
+            raw_entries = fact.get("entries")
+            if isinstance(raw_entries, list):
+                rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
+                for position, entry in enumerate(raw_entries):
+                    if not isinstance(entry, dict):
+                        continue
+                    sequence = entry.get("sequence")
+                    action = entry.get("action")
+                    prefix = entry.get("prefix")
+                    if (
+                        not isinstance(sequence, int)
+                        or not isinstance(action, str)
+                        or not isinstance(prefix, str)
+                    ):
+                        continue
+                    rows.append((
+                        prefix.casefold() not in relevant,
+                        position,
+                        {"sequence": sequence, "action": action, "prefix": prefix},
+                    ))
+                    tokens.append(prefix)
+                rows.sort(key=lambda item: (item[0], item[1]))
+                visible = [row for _, _, row in rows[: max(limit, 0)]]
+                fields["entries"] = visible
+                omitted += len(rows) - len(visible)
+        elif kind == "bgp_peer":
+            put("peer")
+            put("remote_as", token=False)
+        elif kind == "peer_policy_binding":
+            for key in ("peer", "policy", "direction"):
+                put(key)
+        return FactSummary(fields=fields, omitted=omitted, match_tokens=tuple(tokens))
 
 
 def containerlab_capabilities() -> CapabilityRegistry:

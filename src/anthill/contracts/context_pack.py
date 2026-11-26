@@ -25,6 +25,9 @@ class ContextPackFocus(StrictModel):
 
     object_hints: tuple[FocusRef, ...] = ()
     need_ids: tuple[FocusRef, ...] = ()
+    # 请求按证据 ID 投影**已提交**证据的明细（如被裁剪的 prefix-list 条目 /
+    # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
+    evidence_detail_ids: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
 
 
@@ -102,6 +105,9 @@ class EvidenceSummary(StrictModel):
     派生记录**共享同一物理采样**（INV-10 谱系去重），不能被当作多次独立的
     交叉验证计权。
     """
+    # P0-2 按需明细：命中了 `ContextPackFocus.evidence_detail_ids` 的已提交证据，
+    # 在此投影其完整事实（不裁剪条目），且只读已入库记录、绝不触发网络读取。
+    detail_requested: bool = False
 
 
 class EvidenceSourceGroup(StrictModel):
@@ -298,6 +304,112 @@ class PackCapabilityTransparency(StrictModel):
     observed_evidence_operations: tuple[str, ...] = ()
 
 
+class HypothesisAssessmentAudit(StrictModel):
+    r"""L4-P2 某次**已受理**的假设档位变更的确定性审计痕。
+
+    宿主在受理 `DiagnosisTurn` 时，把该假设上一快照与本次快照做纯函数对比，
+    记录“这轮档位为什么变了”的结构化证据（新增 Finding、声明冲突、声明解释档），
+    并给出一条**不读语义**的判定 `note`：
+
+    - `DOWNGRADE_CONFLICT_BACKED`：降档且本轮声明了至少一条冲突 Finding；
+    - `DOWNGRADE_INSUFFICIENT_BACKED` / `DOWNGRADE_CONTRADICTED_BACKED`：降档但
+      解释档位声明为 `INSUFFICIENT`/`CONTRADICTED`（机制不足/决定性反证）；
+    - `DOWNGRADE_WITHOUT_CONFLICT_BACKING`：降档但既无冲突 Finding 也无
+      `INSUFFICIENT`/`CONTRADICTED` 声明——收入审计而非拒绝（定位迁移式弱化也
+      合法），由审计把“这次弱化的理由滞留在自由文本”这个问题显性化；
+    - `PROMOTION_FRESH_EVIDENCE` / `PROMOTION_WITHOUT_FRESH_EVIDENCE`：升档
+      是否伴随本轮新增 Finding。
+    """
+
+    revision: int
+    previous_assessment: str | None = None
+    assessment: str = ""
+    finding_delta: tuple[str, ...] = ()
+    supported_findings: tuple[str, ...] = ()
+    conflicting_findings: tuple[str, ...] = ()
+    explanation_status: str | None = None
+    note: str = ""
+
+
+class HypothesisStateSummary(StrictModel):
+    r"""L4-P1/P2 持久假设状态的**单条投影**（宿主侧累加，确定性、无 LLM 输入）。
+
+    每次被受理的 `DiagnosisTurn` 都会 upsert 这条假设快照；`assessment`、
+    `rationale`、`finding_refs`、`fault_targets`、`explanation_status`、
+    `supported/conflicting_findings`、`unresolved_preconditions`、
+    `most_specific_localization` 或 `alternative_to` 与上一轮不同时向
+    `revisions` 追加一条，并生成一条确定性审计 `audits`（§5.4 档位变更的
+    证据基础）。它给出 Case 级“这条假设现在什么状态、为何改档、依据哪些
+    Finding”，是被轮内 `approved_turn` 之外可以跨轮引用的唯一事实来源。
+    """
+
+    ref: str
+    assessment: str
+    rationale: str = ""
+    finding_refs: tuple[str, ...] = ()
+    fault_targets: tuple[str, ...] = ()
+    explanation_status: str | None = None
+    supported_findings: tuple[str, ...] = ()
+    conflicting_findings: tuple[str, ...] = ()
+    unresolved_preconditions: tuple[str, ...] = ()
+    most_specific_localization: str | None = None
+    alternative_to: tuple[str, ...] = ()
+    audits: tuple[HypothesisAssessmentAudit, ...] = ()
+    first_revision: int = 0
+    last_revision: int = 0
+    revisions: tuple[int, ...] = ()
+
+
+class CriticalUnknownResolution(StrictModel):
+    r"""一次把该关键未知判为 `RESOLVED` 的验证决议（宿主侧记录）。
+
+    只由 `VerificationReport`（答案是 ANSWERED/REUSED_RESULT 且引用该 CU 的
+    Goal）写入：`revision` 是该决议发生时被受理的轮次（goal.diagnosis_revision），
+    `question` 是决议发生时该 CU 的问题形态，`finding_refs` 是支撑该决议的
+    终结 Finding。绝不由模型声明。
+    """
+
+    revision: int
+    question: str = ""
+    finding_refs: tuple[str, ...] = ()
+
+
+class CriticalUnknownStateSummary(StrictModel):
+    r"""L4-P1 持久关键未知状态的**单条投影**（宿主侧累加）。
+
+    - `OPEN`：尚未被任何已提交验证决议直接回答（或被回答后又以同形态重申而
+      重开；历史决议保留在 `resolutions`）；
+    - `RESOLVED`：至少一次验证决议（`resolutions`）直接引用了这条 CU 并返回
+      终结 Finding；
+    - `SUPERSEDED`：预留——本阶段把“被改写成新形态”表达为 `questions` 演变
+      + 状态回 `OPEN`，不销毁旧决议；整条 ref 的退役语义留给 P3 审计阶段。
+
+    `questions` 是该 ref 跨轮出现过的全部问题形态（按时间序）；`question` 是
+    当前形态。
+    """
+
+    ref: str
+    question: str
+    questions: tuple[str, ...] = ()
+    hypothesis_refs: tuple[str, ...] = ()
+    observation_operation: str | None = None
+    status: Literal["OPEN", "RESOLVED", "SUPERSEDED"] = "OPEN"
+    first_revision: int = 0
+    last_revision: int = 0
+    resolutions: tuple[CriticalUnknownResolution, ...] = ()
+
+
+class EpistemicStateSummary(StrictModel):
+    r"""L4-P1 Case 级持久认识状态投影（宿主侧确定性累加）。
+
+    只包含经 `_review_turn` 受理的假设/未知，与经验证报告决议的解析——
+    两个权威来源都不是模型自述。默认空元组。
+    """
+
+    hypotheses: tuple[HypothesisStateSummary, ...] = ()
+    critical_unknowns: tuple[CriticalUnknownStateSummary, ...] = ()
+
+
 class ContextPack(StrictModel):
     """面向当前调查问题的快照，各部分沿用原有权威修订号。"""
 
@@ -335,6 +447,13 @@ class ContextPack(StrictModel):
     observation_id` 聚合每一条假设所依托的源观测；只描述“该假设的支撑来自
     多少次独立物理采样”，不删除同源语义不同的事实，不因重放新增物理采集，
     也不据此强制再采集。默认空元组（尚未提出假设或未投影）。
+    """
+    epistemic_state: EpistemicStateSummary = EpistemicStateSummary()
+    r"""L4-P1 Case 级持久认识状态（宿主侧确定性累加投影）。
+
+    假设与关键未知的跨轮状态（当前档位、修订历史、决议记录），由受理的
+    `DiagnosisTurn` 与已提交验证报告确定性推导；模型不声明自己的生命周期。
+    默认空——尚未提出假设或构造方未注入时为零投影。
     """
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]

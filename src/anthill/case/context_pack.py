@@ -55,6 +55,9 @@ from anthill.knowledge import knowledge_for_domains
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.context import NetworkContextView
 
+# P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
+EVIDENCE_DETAIL_LIMIT = 200
+
 
 class ContextPackEvidence(Protocol):
     def active_for_case(self, case_id: str) -> tuple[EvidenceRecord, ...]: ...
@@ -142,6 +145,14 @@ def build_context_pack(
     )
 
     active = {record.evidence_id: record for record in ledger.active_for_case(case.case_id)}
+    detail_ids = {ref for ref in selection.evidence_detail_ids if ref in active}
+    unknown_detail = set(selection.evidence_detail_ids) - detail_ids
+    if unknown_detail:
+        # P0-2 按需明细只针对**已入库**证据：引用未知/未提交的 evidence_id 是
+        # 宿主侧错误，显式拒绝而不是悄悄忽略（明细不应触发任何网络读取）。
+        raise ContractViolation(
+            "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
+        )
     new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
     relation_summaries: list[RelationSummary] = []
     for relation in network_view.relations:
@@ -207,7 +218,9 @@ def build_context_pack(
         }
     )
     new_evidence = set(() if discovery is None else discovery.progress.new_evidence_refs)
-    evidence = _select_evidence(case.case_id, ledger, active, hints, source_refs, capabilities)
+    evidence = _select_evidence(
+        case.case_id, ledger, active, hints, source_refs, capabilities, detail_ids=detail_ids
+    )
     evidence.sort(
         key=lambda record: (
             record.evidence_id not in source_refs,
@@ -230,6 +243,7 @@ def build_context_pack(
             hints=hints,
             limit=limit,
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
+            detail_requested=record.evidence_id in detail_ids,
         )
         for record in evidence[:limit]
     )
@@ -458,11 +472,16 @@ def _select_evidence(
     hints: set[str],
     source_refs: set[str],
     capabilities: CapabilityRegistry,
+    detail_ids: set[str] | None = None,
 ) -> list[EvidenceRecord]:
     records = [
         record
         for record in active.values()
-        if record.evidence_id in source_refs or _evidence_matches(record, hints, capabilities)
+        if (
+            record.evidence_id in source_refs
+            or (detail_ids is not None and record.evidence_id in detail_ids)
+            or _evidence_matches(record, hints, capabilities)
+        )
     ]
     # An invalidated source remains useful for explaining provenance, but is marked inactive.
     for ref in sorted(source_refs - active.keys()):
@@ -526,6 +545,7 @@ def _summarize_evidence(
     hints: set[str],
     limit: int,
     shared_source_count: int = 1,
+    detail_requested: bool = False,
 ) -> EvidenceSummary:
     """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
 
@@ -533,6 +553,11 @@ def _summarize_evidence(
     保留类型、主体、来源、覆盖、版本与引用，不展示任何 `fact` 字段，
     但把未展示的条目数如实记进 `omitted_fact_items`。
     绝不把原始回显整块塞进 Pack。
+
+    `detail_requested`（P0-2）表示调用方按 `evidence_detail_ids` 指名要看这条
+    **已入库**证据的明细：此时把能力投影的条目上限放宽到 `EVIDENCE_DETAIL_LIMIT`，
+    让被普通裁剪掉的 prefix-list 条目 / route-map 序号在 Pack 里完整可见。这只读
+    已提交的 `EvidenceRecord.fact`，**绝不触发网络读取**，也不会重放观测。
 
     `shared_source_count` 是 P2-1 谱系去重视图：本 Case 里与该证据共享同一
     源观测的证据条数（`>=1`），由 `_shared_source_counts` 在全量活跃证据上算好
@@ -542,7 +567,10 @@ def _summarize_evidence(
     fact: dict[str, JsonValue] = {}
     omitted = len(record.fact)
     if capability is not None:
-        summary = capability.summarize_fact(record.fact, limit=limit, relevant=hints)
+        effective_limit = EVIDENCE_DETAIL_LIMIT if detail_requested else limit
+        summary = capability.summarize_fact(
+            record.fact, limit=effective_limit, relevant=hints
+        )
         fact = dict(summary.fields)
         omitted = summary.omitted
     return EvidenceSummary(
@@ -559,6 +587,7 @@ def _summarize_evidence(
         fact=fact,
         omitted_fact_items=omitted,
         shared_source_evidence_count=max(1, shared_source_count),
+        detail_requested=detail_requested,
     )
 
 

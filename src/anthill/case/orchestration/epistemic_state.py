@@ -1,0 +1,406 @@
+r"""L4-P1 假设与关键未知的**持久认识状态**（宿主侧确定性累加）。
+
+当前主循环里假设/未知的跨轮状态只存在于两处短命对象：
+
+- `known_hypotheses`：只是一组 ref，不含任何档位/依据；
+- `approved_turn`：只是“上一轮”的完整 `DiagnosisTurn`，再往前全部沉没在
+  `DiagnosisTrace` 事件里，`ContextPack` 不消费、Agent 看不到历史。
+
+本模块补上缺失的 **Case 级认识状态**，但它**不是新的并行状态库**，而是对
+两个既有权威来源的确定性投影：
+
+- 经 `_review_turn` 受理的 `DiagnosisTurn`（假设/关键未知的唯一声明入口）；
+- 已提交的 `VerificationReport`（关键未知“是否已被直接回答”的唯一判定入口）。
+
+因此生命周期完全由宿主导、与模型自述无关：模型不能把自己的 `assessment`
+当作“已解决”，必须等到一条引用该 CU 的 Goal 返回终结 Finding 才算
+`RESOLVED`。这正是 INV-12 的对称方向在状态上的落地：**验证成功才能改判
+关键未知已解决**。
+
+状态转换（确定性，全部在宿主内完成）：
+
+- 假设 `HypothesisTrack`：首次出现建轨；之后每次受理都 upsert 快照，档位/
+  依据/归因有变化时向 `revisions` 追加；历史永不被覆盖。
+- 关键未知 `CriticalUnknownTrack`（每条 ref 一条轨，永不丢）：
+  - 首次出现 → `OPEN`，记录起始问题；
+  - 验证决议（`record_resolution`）直接引用该 ref → `RESOLVED`，保存决议
+    （`(revision, 当时的问题, finding_refs)`）；
+  - `RESOLVED` 之后若仍以相同问题被声明为关键 → 回到 `OPEN`（重开），但
+    **保留**历史决议（不抹掉“它曾经被直接回答过”）；
+  - 问题/绑定前提被改写成新形态（同 ref 不同 question/refs/op）→ 新形态
+    状态回 `OPEN`（新问题未被同样直接回答过），`questions` 记录该演变，
+    旧决议仍在 `resolutions` 里按 revision 可查。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from anthill.contracts.context_pack import (
+    CriticalUnknownResolution,
+    CriticalUnknownStateSummary,
+    EpistemicStateSummary,
+    HypothesisAssessmentAudit,
+    HypothesisStateSummary,
+)
+
+_CU_OPEN = "OPEN"
+_CU_RESOLVED = "RESOLVED"
+
+# 升档/降档关键词集合（仅用于审计标注的方向分类，不做强弱打分）。
+_UPGRADE_ASSESSMENTS = frozenset({"STRENGTHENED", "SUPPORTED"})
+_DOWNGRADE_ASSESSMENTS = frozenset({"WEAKENED"})
+_CONFLICT_BACKING_STATUSES = frozenset({"INSUFFICIENT", "CONTRADICTED"})
+
+
+@dataclass(frozen=True, slots=True)
+class HypothesisSnapshot:
+    ref: str
+    assessment: str
+    rationale: str
+    finding_refs: tuple[str, ...]
+    fault_targets: tuple[str, ...]
+    revision: int
+    explanation_status: str | None = None
+    supported_findings: tuple[str, ...] = ()
+    conflicting_findings: tuple[str, ...] = ()
+    unresolved_preconditions: tuple[str, ...] = ()
+    most_specific_localization: str | None = None
+    alternative_to: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _AssessmentAudit:
+    revision: int
+    previous_assessment: str | None
+    assessment: str
+    finding_delta: tuple[str, ...]
+    supported_findings: tuple[str, ...]
+    conflicting_findings: tuple[str, ...]
+    explanation_status: str | None
+    note: str
+
+
+def _audit_note(
+    *,
+    previous: HypothesisSnapshot | None,
+    assessment: str,
+    finding_delta: tuple[str, ...],
+    conflicting_findings: tuple[str, ...],
+    explanation_status: str | None,
+) -> str:
+    """对一次已受理的档位变更给出**不读语义**的确定性标注（§5.4）。"""
+    if previous is None:
+        return "FIRST_DECLARATION"
+    if previous.assessment == assessment:
+        return "STANDING_HELD_REVISED"
+    if assessment in _DOWNGRADE_ASSESSMENTS:
+        if conflicting_findings:
+            return "DOWNGRADE_CONFLICT_BACKED"
+        if explanation_status == "CONTRADICTED":
+            return "DOWNGRADE_CONTRADICTED_BACKED"
+        if explanation_status == "INSUFFICIENT":
+            return "DOWNGRADE_INSUFFICIENT_BACKED"
+        return "DOWNGRADE_WITHOUT_CONFLICT_BACKING"
+    if assessment in _UPGRADE_ASSESSMENTS:
+        if finding_delta:
+            return "PROMOTION_FRESH_EVIDENCE"
+        return "PROMOTION_WITHOUT_FRESH_EVIDENCE"
+    return "ASSESSMENT_CHANGED"
+
+
+@dataclass(slots=True)
+class _HypothesisTrack:
+    ref: str
+    first_revision: int
+    history: list[HypothesisSnapshot] = field(default_factory=list)
+    audits: list[_AssessmentAudit] = field(default_factory=list)
+
+    @property
+    def current(self) -> HypothesisSnapshot:
+        return self.history[-1]
+
+
+@dataclass(slots=True)
+class _CriticalUnknownTrack:
+    ref: str
+    first_revision: int
+    last_revision: int
+    questions: list[str] = field(default_factory=list)
+    hypothesis_refs: tuple[str, ...] = ()
+    observation_operation: str | None = None
+    status: str = _CU_OPEN
+    resolutions: list[CriticalUnknownResolution] = field(default_factory=list)
+
+    @property
+    def question(self) -> str:
+        return self.questions[-1]
+
+
+class EpistemicState:
+    """宿主侧、确定性的假设/关键未知跨轮累加器（纯内存，无 I/O）。"""
+
+    def __init__(self, *, case_id: str) -> None:
+        self.case_id = case_id
+        self._hypotheses: dict[str, _HypothesisTrack] = {}
+        self._critical_unknowns: dict[str, _CriticalUnknownTrack] = {}
+
+    # ------------------------------------------------------------------ #
+    # 写入：来自受理的 DiagnosisTurn（唯一声明入口）
+    # ------------------------------------------------------------------ #
+
+    def record_turn(self, turn: Any, *, revision: int) -> None:
+        """受理一轮 `DiagnosisTurn`：upsert 假设快照与关键未知生命周期。
+
+        `turn` 只用到 `.hypotheses`（ref/assessment/rationale/finding_refs/
+        fault_targets）与 `.critical_unknowns`（ref/question/hypothesis_refs/
+        observation_operation），与 supervisor 契约保持解耦；接受已受理 turn
+        的对象或其在 trace 里的 JSON 形态（`Mapping`），便于离线回放。
+        """
+        if isinstance(turn, dict):
+            hypotheses = turn.get("hypotheses", ())
+            unknowns = turn.get("critical_unknowns", ())
+        else:
+            hypotheses = turn.hypotheses
+            unknowns = turn.critical_unknowns
+        for hypothesis in hypotheses:
+            if isinstance(hypothesis, dict):
+                ref = hypothesis["ref"]
+                assessment = hypothesis["assessment"]
+                rationale = hypothesis["rationale"]
+                finding_refs = tuple(hypothesis.get("finding_refs", ()))
+                fault_targets = tuple(hypothesis.get("fault_targets", ()))
+            else:
+                ref = hypothesis.ref
+                assessment = hypothesis.assessment
+                rationale = hypothesis.rationale
+                finding_refs = tuple(hypothesis.finding_refs)
+                fault_targets = tuple(hypothesis.fault_targets)
+            explanation_status = (
+                hypothesis.get("explanation_status")
+                if isinstance(hypothesis, dict)
+                else getattr(hypothesis, "explanation_status", None)
+            )
+            supported_findings = (
+                tuple(hypothesis.get("supported_findings", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "supported_findings", ()))
+            )
+            conflicting_findings = (
+                tuple(hypothesis.get("conflicting_findings", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "conflicting_findings", ()))
+            )
+            unresolved_preconditions = (
+                tuple(hypothesis.get("unresolved_preconditions", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "unresolved_preconditions", ()))
+            )
+            most_specific_localization = (
+                hypothesis.get("most_specific_localization")
+                if isinstance(hypothesis, dict)
+                else getattr(hypothesis, "most_specific_localization", None)
+            )
+            alternative_to = (
+                tuple(hypothesis.get("alternative_to", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "alternative_to", ()))
+            )
+            track = self._hypotheses.get(ref)
+            previous = track.current if track is not None else None
+            changed = previous is None or (
+                previous.assessment != assessment
+                or previous.rationale != rationale
+                or previous.finding_refs != finding_refs
+                or previous.fault_targets != fault_targets
+                or previous.explanation_status != explanation_status
+                or previous.supported_findings != supported_findings
+                or previous.conflicting_findings != conflicting_findings
+                or previous.unresolved_preconditions != unresolved_preconditions
+                or previous.most_specific_localization != most_specific_localization
+                or previous.alternative_to != alternative_to
+            )
+            if track is None:
+                track = _HypothesisTrack(ref=ref, first_revision=revision)
+                self._hypotheses[ref] = track
+            if changed:
+                snapshot = HypothesisSnapshot(
+                    ref=ref,
+                    assessment=assessment,
+                    rationale=rationale,
+                    finding_refs=finding_refs,
+                    fault_targets=fault_targets,
+                    explanation_status=explanation_status,
+                    supported_findings=supported_findings,
+                    conflicting_findings=conflicting_findings,
+                    unresolved_preconditions=unresolved_preconditions,
+                    most_specific_localization=most_specific_localization,
+                    alternative_to=alternative_to,
+                    revision=revision,
+                )
+                track.history.append(snapshot)
+                # L4-P2：已受理档位变更的确定性审计（不读语义，纯粹对比快照）。
+                track.audits.append(
+                    _AssessmentAudit(
+                        revision=revision,
+                        previous_assessment=previous.assessment if previous else None,
+                        assessment=assessment,
+                        finding_delta=tuple(
+                            sorted(set(finding_refs) - set(previous.finding_refs))
+                            if previous is not None
+                            else tuple(sorted(set(finding_refs)))
+                        ),
+                        supported_findings=supported_findings,
+                        conflicting_findings=conflicting_findings,
+                        explanation_status=explanation_status,
+                        note=_audit_note(
+                            previous=previous,
+                            assessment=assessment,
+                            finding_delta=(
+                                tuple(sorted(set(finding_refs) - set(previous.finding_refs)))
+                                if previous is not None
+                                else ()
+                            ),
+                            conflicting_findings=conflicting_findings,
+                            explanation_status=explanation_status,
+                        ),
+                    )
+                )
+        for unknown in unknowns:
+            if isinstance(unknown, dict):
+                ref = unknown["ref"]
+                question = unknown["question"]
+                refs = tuple(unknown.get("hypothesis_refs", ()))
+                operation = unknown.get("observation_operation")
+            else:
+                ref = unknown.ref
+                question = unknown.question
+                refs = tuple(unknown.hypothesis_refs)
+                operation = unknown.observation_operation
+            track = self._critical_unknowns.get(ref)
+            if track is None:
+                self._critical_unknowns[ref] = _CriticalUnknownTrack(
+                    ref=ref,
+                    first_revision=revision,
+                    last_revision=revision,
+                    questions=[question],
+                    hypothesis_refs=refs,
+                    observation_operation=operation,
+                )
+                continue
+            reformulated = (
+                track.question != question
+                or track.hypothesis_refs != refs
+                or track.observation_operation != operation
+            )
+            track.last_revision = revision
+            if reformulated:
+                # 新形态未被同样直接回答过：历史保留在 questions/resolutions。
+                track.questions.append(question)
+                track.hypothesis_refs = refs
+                track.observation_operation = operation
+                track.status = _CU_OPEN
+                continue
+            # 同形态重申：若曾被直接回答过，视为“仍然关键”而重开，决议保留。
+            if track.status == _CU_RESOLVED:
+                track.status = _CU_OPEN
+
+    # ------------------------------------------------------------------ #
+    # 写入：来自已提交验证决议（唯一判定入口）
+    # ------------------------------------------------------------------ #
+
+    def record_resolution(
+        self, *, cu_refs: Iterable[str], finding_refs: Iterable[str], revision: int
+    ) -> None:
+        """一条 Goal 返回终结 Finding 且引用了这些 CU → 判定 `RESOLVED`。
+
+        只作用于**已声明**的关键未知；未声明的 ref 静默跳过。
+        """
+        resolved = tuple(sorted(set(finding_refs)))
+        for ref in cu_refs:
+            track = self._critical_unknowns.get(ref)
+            if track is None:
+                continue
+            track.status = _CU_RESOLVED
+            track.last_revision = revision
+            track.resolutions.append(
+                CriticalUnknownResolution(
+                    revision=revision,
+                    question=track.question,
+                    finding_refs=resolved,
+                )
+            )
+
+    # ------------------------------------------------------------------ #
+    # 读取：持久状态投影（无模型自述）
+    # ------------------------------------------------------------------ #
+
+    def summary(self) -> EpistemicStateSummary:
+        hypotheses = tuple(
+            HypothesisStateSummary(
+                ref=track.ref,
+                assessment=track.current.assessment,
+                rationale=track.current.rationale,
+                finding_refs=track.current.finding_refs,
+                fault_targets=track.current.fault_targets,
+                explanation_status=track.current.explanation_status,
+                supported_findings=track.current.supported_findings,
+                conflicting_findings=track.current.conflicting_findings,
+                unresolved_preconditions=track.current.unresolved_preconditions,
+                most_specific_localization=track.current.most_specific_localization,
+                alternative_to=track.current.alternative_to,
+                audits=tuple(
+                    HypothesisAssessmentAudit(
+                        revision=audit.revision,
+                        previous_assessment=audit.previous_assessment,
+                        assessment=audit.assessment,
+                        finding_delta=audit.finding_delta,
+                        supported_findings=audit.supported_findings,
+                        conflicting_findings=audit.conflicting_findings,
+                        explanation_status=audit.explanation_status,
+                        note=audit.note,
+                    )
+                    for audit in track.audits
+                ),
+                first_revision=track.first_revision,
+                last_revision=track.current.revision,
+                revisions=tuple(snapshot.revision for snapshot in track.history),
+            )
+            for track in sorted(self._hypotheses.values(), key=lambda t: t.ref)
+        )
+        unknowns = tuple(
+            CriticalUnknownStateSummary(
+                ref=track.ref,
+                questions=tuple(track.questions),
+                question=track.question,
+                hypothesis_refs=track.hypothesis_refs,
+                observation_operation=track.observation_operation,
+                status=track.status,
+                first_revision=track.first_revision,
+                last_revision=track.last_revision,
+                resolutions=tuple(track.resolutions),
+            )
+            for track in sorted(
+                self._critical_unknowns.values(), key=lambda t: t.ref
+            )
+        )
+        return EpistemicStateSummary(
+            hypotheses=hypotheses, critical_unknowns=unknowns
+        )
+
+    @property
+    def unresolved_critical_unknowns(self) -> tuple[str, ...]:
+        """当前仍处 `OPEN` 的关键未知 ref（供 L4 收口/审计消费）。"""
+        return tuple(
+            sorted(
+                ref
+                for ref, track in self._critical_unknowns.items()
+                if track.status == _CU_OPEN
+            )
+        )
+
+    @property
+    def hypothesis_refs(self) -> tuple[str, ...]:
+        return tuple(sorted(self._hypotheses))

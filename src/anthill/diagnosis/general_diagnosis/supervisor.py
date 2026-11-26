@@ -38,6 +38,65 @@ class Hypothesis(StrictModel):
             "an evidence source, propagation node, or dependency in finding_refs or prose."
         ),
     )
+    # L4-P2 最小解释结构（§5.2/5.4，gap 对照分析 §10.1 的“最小档”）：由模型声明、
+    # 宿主按确定性纪律核稿（只校验引用完整性/结构自洽，绝不作为真值来源）。
+    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = (
+        None
+    )
+    r"""`A_t(h,g)` 四档解释力自评（§5.4），与 `VerificationReport.overall_status`
+    和 `TruthValue` 互相独立：`INCOMPLETE` ≠ FALSE，`INSUFFICIENT` ≠ 被反驳。
+    它是模型对“这条解释离决策还差什么”的判断，并非检查结论。
+    """
+    supported_findings: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=8,
+        description=(
+            "Findings that positively support this candidate root-cause judgment "
+            "($SUPPORTS$, §5.2). Must be a subset of finding_refs; the Host rejects "
+            "anything supported-demanding that is not itself cited."
+        ),
+    )
+    conflicting_findings: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=8,
+        description=(
+            "Findings that counter this mechanism or one of its core preconditions "
+            "($WEAKENS$ / the X dimension, §5.3/5.4). By nature usually OUTSIDE "
+            "finding_refs (counter-evidence is not support); the Host verifies they are "
+            "current available Findings. A CONTRADICTED explanation_status requires at "
+            "least one conflicting_finding."
+        ),
+    )
+    unresolved_preconditions: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=8,
+        description=(
+            "Preconditions / user-propositions this mechanism requires but which are NOT "
+            "yet met or verified (the A/U dimensions, §5.3 REQUIRES). These are honest "
+            "gaps, not excuses; they feed the next Verification Goal or an "
+            "explanation_status of INCOMPLETE/INSUFFICIENT."
+        ),
+    )
+    most_specific_localization: ProposalText | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "The most specific localization this explanation defends (the L dimension, "
+            "§5.4): fault domain -> device -> configuration object -> configuration "
+            "entry. Plain descriptive text; the Host does not interpret it."
+        ),
+    )
+    alternative_to: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=4,
+        description=(
+            "Refs of competing candidate explanations this hypothesis explicitly sets "
+            "itself against ($ALTERNATIVE_TO$, §5.3). Two hypotheses may both be checked; "
+            "declaring competition does NOT assert mutual exclusion and does NOT assert "
+            "co-occurrence. Used by the Host to audit whether the decisive evidence "
+            "actually discriminates them."
+        ),
+    )
 
     @model_validator(mode="after")
     def unique_fault_targets(self) -> Self:
