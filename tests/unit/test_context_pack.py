@@ -73,6 +73,7 @@ def _evidence(evidence_id: str, device: str, epoch: int, *, case_id: str = _CASE
         # 能力指纹：ContextPack 靠它找回能力做摘要，不再按主体键前缀猜协议。
         capability=READ_BGP_PEER_STATUS,
         parser_version="frr/test",
+        semantic_model_version="frr/test",
     )
 
 
@@ -195,16 +196,25 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
         item.relation.relation_id: item for item in pack.network_context.relevant_relations
     }
     assert relations["relation:reported"].relation.origin is RelationOrigin.USER_REPORTED
-    assert relations["relation:lab"].relation.origin is RelationOrigin.LAB_DECLARED
+    groups = {group.relation_type: group for group in pack.network_context.relation_groups}
+    assert {row.origin for row in groups["REPORTED_CONNECTIVITY"].sources} == {
+        RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
+    }
     assert relations["relation:reported"].epoch_match is EpochMatch.UNKNOWN
-    assert relations["relation:ev:old"].epoch_match is EpochMatch.MISMATCH
+    assert groups["BGP_PEER_ON_DEVICE"].historical_count == 1
+    assert relations["relation:ev:current"].applicability == "CURRENT"
     assert relations["relation:ev:current"].epoch_match is EpochMatch.MATCH
     assert relations["relation:ev:current"].relation.source_refs == ("ev:current",)
 
     evidence = {item.evidence_id: item for item in pack.evidence_summary}
     assert "ev:foreign" not in evidence
-    assert evidence["ev:old"].active is False
-    assert evidence["ev:old"].epoch_match is EpochMatch.MISMATCH
+    assert "ev:old" not in evidence
+    (historical,) = [
+        row for row in groups["BGP_PEER_ON_DEVICE"].sources
+        if row.record_ref == "relation:ev:old"
+    ]
+    assert historical.applicability == "SUPERSEDED"
+    assert historical.evidence_refs == ("ev:old",)
     assert evidence["ev:current"].fact["peer_count"] == 2
     assert "private command transcript" not in pack.model_dump_json()
     assert ContextPack.model_validate_json(pack.model_dump_json()) == pack
@@ -225,7 +235,7 @@ def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None
     (relation,) = pack.network_context.relevant_relations
     assert relation.relation.origin is RelationOrigin.OBSERVATION_DERIVED
     assert relation.relation.relation_id == "relation:ev:current"
-    assert pack.network_context.omitted == 1
+    assert pack.network_context.relation_groups[0].historical_count == 1
     (record,) = pack.evidence_summary
     assert record.evidence_id == "ev:current"
     assert record.omitted_fact_items == 1

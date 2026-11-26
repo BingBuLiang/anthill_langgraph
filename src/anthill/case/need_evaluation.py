@@ -142,6 +142,7 @@ from anthill.contracts.relations import (
 from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.context import NetworkContextView
+from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.verification.objects import validate_object
 
 
@@ -250,7 +251,10 @@ class ContextNeedAssessment:
 _TYPE_RELEVANCE: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
     ContextNeedKind.OBJECT_IDENTITY: frozenset(NetworkRelationType),
     ContextNeedKind.PHYSICAL_ADJACENCY: frozenset(
-        {NetworkRelationType.PHYSICAL_LINK, NetworkRelationType.REPORTED_CONNECTIVITY}
+        {
+            NetworkRelationType.PHYSICAL_LINK, NetworkRelationType.REPORTED_CONNECTIVITY,
+            NetworkRelationType.NEIGHBOR_REPORTED,
+        }
     ),
     ContextNeedKind.LOGICAL_RELATION: frozenset(
         {
@@ -770,7 +774,10 @@ def _supporting_evidence(
     refs: list[str] = []
     for ref in relation.source_refs:
         record = active.get(ref)
-        if record is None:
+        if record is None or (
+            relation.relation_type is NetworkRelationType.PHYSICAL_LINK
+            and record.capability == READ_LLDP_NEIGHBORS
+        ):
             continue
         if _version_issue(record.version, target) is not None:
             continue

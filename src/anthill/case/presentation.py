@@ -263,9 +263,10 @@ def _network_context_lines(
     for relation in view.relations:
         anchor = relation.version_anchor
         epoch = "none" if anchor is None else f"{anchor.config_epoch}/{anchor.state_epoch}"
+        arrow = "→" if relation.directed else "—"
         lines.append(
             f"  - {relation.relation_type.value} [{relation.origin.value}] "
-            f"{_ref_line(relation.source_object)} — {_ref_line(relation.target_object)}"
+            f"{_ref_line(relation.source_object)} {arrow} {_ref_line(relation.target_object)}"
         )
         lines.append(
             f"    refs: {', '.join(relation.source_refs)} | epoch: {epoch}"

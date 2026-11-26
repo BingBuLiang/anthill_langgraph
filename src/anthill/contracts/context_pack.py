@@ -22,9 +22,10 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
+from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
-from anthill.contracts.scoping import ScopingResult
+from anthill.contracts.scoping import RelationApplicability, ScopingResult, StructuralRelationGroup
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -81,12 +82,16 @@ class PackScope(StrictModel):
 class RelationSummary(StrictModel):
     relation: NetworkRelation
     epoch_match: EpochMatch
+    applicability: RelationApplicability | None = None
 
 
 class PackNetworkContext(StrictModel):
     revision: int
     relevant_relations: tuple[RelationSummary, ...]
     omitted: int = 0
+    relation_groups: tuple[StructuralRelationGroup, ...] = ()
+    omitted_groups: int = 0
+    omitted_relevant_conflict_groups: int = 0
 
 
 class PackContextNeeds(StrictModel):
@@ -511,6 +516,8 @@ class ContextPack(StrictModel):
     read_feedback: ReadFeedback | None = None
     observation_summary: tuple[ObservationSummary, ...] = ()
     scoping_result: ScopingResult | None = None
+    path_result: PathResult | None = None
+    prior_path_goals: tuple[PathGoal, ...] = ()
     retained_spans: tuple[EvidenceSpan, ...] = ()
     evidence_access_options: dict[str, JsonValue] = {}
     evidence_access_feedback: dict[str, JsonValue] | None = None

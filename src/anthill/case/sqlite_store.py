@@ -44,6 +44,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scoping import ScopingResult
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
 from anthill.network.raw_outputs import (
@@ -568,6 +569,13 @@ class DomainTransaction:
         )
         return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
 
+    def case_invalidations(self, case_id: str) -> tuple[EvidenceInvalidation, ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM evidence_invalidations WHERE case_id = ? ORDER BY rowid",
+            (case_id,),
+        )
+        return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
+
     def network_view(self, case_id: str) -> NetworkContextView:
         row = self._one("SELECT revision FROM network_views WHERE case_id = ?", case_id)
         relations = self._db.execute(
@@ -608,6 +616,22 @@ class DomainTransaction:
             (case_id,),
         )
         return tuple(loads(row["payload"]) for row in rows)
+
+    def scoping_results(self, case_id: str) -> tuple[ScopingResult, ...]:
+        """Read committed results from the existing diagnosis event log."""
+        rows = self._db.execute(
+            """SELECT json_extract(payload, '$.payload') AS result FROM diagnosis_events
+               WHERE case_id = ? AND json_extract(payload, '$.kind') = 'scoping_result'
+               ORDER BY sequence""",
+            (case_id,),
+        )
+        return tuple(
+            ScopingResult.model_validate({
+                key: value for key, value in loads(row["result"]).items()
+                if key in ScopingResult.model_fields
+            })
+            for row in rows
+        )
 
     def findings(self, case_id: str) -> tuple[VerificationFinding, ...]:
         rows = self._db.execute(
@@ -812,6 +836,13 @@ class DomainTransaction:
             (case_id, source_ref),
         ).fetchone()
         return None if row is None else AttestedInventory.model_validate_json(row["payload"])
+
+    def inventories(self, case_id: str) -> tuple[AttestedInventory, ...]:
+        rows = self._db.execute(
+            "SELECT payload FROM case_inventories WHERE case_id = ? ORDER BY source_ref",
+            (case_id,),
+        )
+        return tuple(AttestedInventory.model_validate_json(row["payload"]) for row in rows)
 
     def append_inventory(self, case_id: str, inventory: AttestedInventory) -> None:
         self._db.execute(

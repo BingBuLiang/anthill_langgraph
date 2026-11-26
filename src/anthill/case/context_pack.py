@@ -21,7 +21,7 @@ from anthill.case.discovery_progress import DiscoveryProgress
 from anthill.case.intent import derive_network_intents
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
@@ -52,12 +52,19 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType
+from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
 from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge import knowledge_for_domains
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.context import NetworkContextView
+from anthill.network.relation_projection import (
+    ProjectedGroup,
+    RelationProjection,
+    project_relations,
+    summarize_group,
+)
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
 EVIDENCE_DETAIL_LIMIT = 200
@@ -104,6 +111,7 @@ def build_context_pack(
     hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
+    relation_projection: RelationProjection | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -164,36 +172,46 @@ def build_context_pack(
     new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
     requested_relations = set(selection.relation_refs)
     recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
-    relation_summaries: list[RelationSummary] = []
-    for relation in network_view.relations:
-        if (
-            relation.relation_type is NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER
-            and not set(relation.source_refs).issubset(active)
-        ):
-            continue
-        identities = (
-            *relation.source_object.identity.values(),
-            *relation.target_object.identity.values(),
-        )
-        if (
-            relation.relation_id in requested_relations
-            or recent_read_refs.intersection(relation.source_refs)
-            or hints & _normalized(identities)
-        ):
-            relation_summaries.append(
-                RelationSummary(
-                    relation=relation, epoch_match=_epoch_match(relation.version_anchor, target)
-                )
-            )
-    relation_summaries.sort(
-        key=lambda item: (
-            item.relation.relation_id not in requested_relations,
-            not recent_read_refs.intersection(item.relation.source_refs),
-            item.relation.relation_id not in new_relations,
-            item.epoch_match is not EpochMatch.MATCH,
-        )
+    projection = relation_projection or project_relations(
+        view=network_view, results=(), spans=(),
+        observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
+        findings=findings, invalidations=getattr(ledger, "invalidations", None),
     )
-    relations = relation_summaries[:limit]
+    selected_groups = _select_relation_groups(
+        projection, hints, requested_relations, recent_read_refs, new_relations,
+    )
+    visible_groups = selected_groups[:limit]
+    relation_summaries: list[RelationSummary] = []
+    for group in visible_groups:
+        if group.summary.conflicting_relation_refs:
+            continue
+        records = sorted(group.rows, key=lambda row: (
+            row.source.record_ref not in requested_relations,
+            row.source.applicability is not RelationApplicability.CURRENT,
+            not recent_read_refs.intersection(row.source.evidence_refs),
+            row.source.record_ref not in new_relations,
+        ))
+        visible = [
+            row for row in records if row.record is not None and (
+                row.source.applicability is RelationApplicability.CURRENT
+                or row.source.record_ref in requested_relations
+                or row.source.origin in (RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED)
+            )
+        ]
+        for row in visible[:1]:
+            relation = row.record
+            assert relation is not None
+            if relation.relation_type.value != row.key[0]:
+                relation = relation.model_copy(update={
+                    "relation_type": NetworkRelationType(row.key[0]),
+                    "target_object": row.right,
+                })
+            applicability = row.source.applicability
+            relation_summaries.append(RelationSummary(
+                relation=relation, epoch_match=_epoch_match(relation.version_anchor, target),
+                applicability=applicability,
+            ))
+    relations = relation_summaries
 
     finding_summaries: list[FindingSummary] = []
     for claim, finding in findings:
@@ -302,8 +320,8 @@ def build_context_pack(
         observed_relation_types=tuple(
             sorted(
                 {
-                    record.relation_type.value
-                    for record in network_view.relations
+                    row.key[0] for group in projection.groups for row in group.rows
+                    if row.record is not None
                 }
             )
         ),
@@ -384,7 +402,17 @@ def build_context_pack(
         network_context=PackNetworkContext(
             revision=network_view.revision,
             relevant_relations=tuple(relations),
-            omitted=len(relation_summaries) - len(relations),
+            omitted=len(selected_groups) - len(visible_groups),
+            relation_groups=tuple(
+                summarize_group(
+                    group.rows, group.summary.conflicting_relation_refs, group.summary.compositions,
+                    requested=requested_relations,
+                ) for group in visible_groups
+            ),
+            omitted_groups=len(projection.groups) - len(visible_groups),
+            omitted_relevant_conflict_groups=sum(
+                _has_relation_conflict(group) for group in selected_groups[limit:]
+            ),
         ),
         context_needs=context_needs,
         network_intents=derive_network_intents(task),
@@ -460,6 +488,75 @@ def _protocol_knowledge(
             )
         )
     return tuple(items)
+
+
+def _has_relation_conflict(group: ProjectedGroup) -> bool:
+    return (
+        bool(group.summary.conflicting_relation_refs)
+        or any(
+            row.source.disposition in (
+                CandidateDisposition.CONTRADICTED, CandidateDisposition.DISPUTED,
+            ) or "IDENTITY_CONFLICT" in row.source.reasons
+            for row in group.rows
+        )
+        or any(
+            premise.status is PremiseStatus.REFUTED
+            or premise.reason == "REVERSE_TABLE_REPORTS_CONFLICT"
+            for composition in group.summary.compositions
+            for premise in composition.required_premises
+        )
+    )
+
+
+def _selection_tokens(endpoint: ObjectRef) -> set[str]:
+    return _normalized(tuple(
+        value for key, value in endpoint.identity.items()
+        if key not in {"observation", "vrf", "afi_safi", "stage"}
+    ))
+
+
+def _select_relation_groups(
+    projection: RelationProjection, hints: set[str], requested: set[str],
+    recent: set[str], new: set[str],
+) -> list[ProjectedGroup]:
+    direct, nearby = [], []
+    neighborhood = set()
+    directly_matched = set()
+    for group in projection.groups:
+        endpoints = set(group.rows[0].key[1:])
+        explicit = any(row.source.record_ref in requested for row in group.rows)
+        just_read = any(recent.intersection(row.source.evidence_refs) for row in group.rows)
+        summary = group.summary
+        related = bool(hints & (
+            _selection_tokens(summary.source_object) | _selection_tokens(summary.target_object)
+        ))
+        current = any(
+            row.source.applicability is RelationApplicability.CURRENT for row in group.rows
+        )
+        leads = any(
+            row.source.candidate is not None or row.source.origin in (
+                RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
+            ) for row in group.rows
+        )
+        if explicit or just_read or (related and (current or leads)):
+            direct.append(group)
+            directly_matched.add(group.rows[0].key)
+            neighborhood.update(endpoints)
+    for group in projection.groups:
+        if (
+            group.rows[0].key not in directly_matched
+            and neighborhood.intersection(group.rows[0].key[1:])
+            and any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows)
+        ):
+            nearby.append(group)
+    return sorted([*direct, *nearby], key=lambda group: (
+        not any(row.source.record_ref in requested for row in group.rows),
+        not _has_relation_conflict(group),
+        not any(composition.unmet_premises for composition in group.summary.compositions),
+        not any(row.source.record_ref in new for row in group.rows),
+        not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
+        not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
+    ))
 
 
 def _select_needs(

@@ -170,6 +170,7 @@ class NetworkRelationType(StrEnum):
     | --- | --- | --- | --- |
     | `REPORTED_CONNECTIVITY` | `UNSPECIFIED` | 无向 | 设备 — 设备 |
     | `PHYSICAL_LINK` | `PHYSICAL` | 无向 | 接口 — 接口 |
+    | `NEIGHBOR_REPORTED` | `PHYSICAL` | 有向 | 本地接口 → LLDP 对端报告 |
     | `VRRP_INSTANCE_ON_INTERFACE` | `LOGICAL` | 有向 | VRRP 实例 → 接口 |
     | `BGP_PEER_CONFIGURED` | `LOGICAL` | 有向 | BGP 邻居 → BGP 邻居 |
     | `BGP_PEER_ON_DEVICE` | `LOGICAL` | 有向 | BGP 邻居 → 设备 |
@@ -187,7 +188,7 @@ class NetworkRelationType(StrEnum):
 
     ```text
     DEVICE(CE)    —REPORTED_CONNECTIVITY— DEVICE(ISP)        # 用户报告，层次未知
-    INTERFACE(CE/eth1) —PHYSICAL_LINK—     INTERFACE(ISP/eth1)  # 观测，物理邻接
+    INTERFACE(CE/eth1) →NEIGHBOR_REPORTED→ INTERFACE(ISP/eth1)  # 本地 LLDP 报告
     ```
 
     即使将来用户报告了接口（“CE 的 eth1 连着 ISP 的 eth1”），那也仍然只是
@@ -235,6 +236,7 @@ class NetworkRelationType(StrEnum):
 
     REPORTED_CONNECTIVITY = "REPORTED_CONNECTIVITY"
     PHYSICAL_LINK = "PHYSICAL_LINK"
+    NEIGHBOR_REPORTED = "NEIGHBOR_REPORTED"
     VRRP_INSTANCE_ON_INTERFACE = "VRRP_INSTANCE_ON_INTERFACE"
     BGP_PEER_CONFIGURED = "BGP_PEER_CONFIGURED"
     BGP_PEER_ON_DEVICE = "BGP_PEER_ON_DEVICE"
@@ -278,6 +280,13 @@ RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
         source_types=frozenset({ObjectType.INTERFACE}),
         target_types=frozenset({ObjectType.INTERFACE}),
         caveat="physical adjacency does not prove the link is up or carries any VLAN",
+    ),
+    NetworkRelationType.NEIGHBOR_REPORTED: RelationSpec(
+        kind=NetworkRelationKind.PHYSICAL,
+        directed=True,
+        source_types=frozenset({ObjectType.INTERFACE}),
+        target_types=frozenset({ObjectType.INTERFACE}),
+        caveat="one local LLDP report; reciprocal reporting and forwarding require other evidence",
     ),
     NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE: RelationSpec(
         kind=NetworkRelationKind.LOGICAL,
@@ -465,3 +474,19 @@ class NetworkRelation(StrictModel):
             return (self.relation_type.value, left, right)
         first, second = sorted((left, right))
         return (self.relation_type.value, first, second)
+
+
+class PremiseStatus(StrEnum):
+    SATISFIED = "SATISFIED"
+    REFUTED = "REFUTED"
+    UNKNOWN = "UNKNOWN"
+
+
+class RelationPremise(StrictModel):
+    requirement: str
+    status: PremiseStatus
+    reason: str | None = None
+    observation_refs: tuple[str, ...] = ()
+    relation_refs: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    finding_refs: tuple[str, ...] = ()

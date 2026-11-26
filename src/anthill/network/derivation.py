@@ -121,6 +121,7 @@ from anthill.network.capabilities import (
     CONFIG_SEMANTIC_MODEL_VERSION,
     READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
+    READ_LLDP_NEIGHBORS,
     READ_VRRP_STATUS,
     BgpPeerResponse,
     ConfigSnapshotResponse,
@@ -420,30 +421,43 @@ def relations_from_observation(
     anchor = _observation_anchor(observation)
     relations: list[NetworkRelation] = []
     gaps: list[DerivationGap] = []
+    lldp = observation.operation == READ_LLDP_NEIGHBORS
     for ordinal, entry in enumerate(entries):
         try:
             adjacency = ObservedAdjacency.model_validate(entry)
+            if (
+                lldp
+                and adjacency.local_device.strip().upper() != observation.device.strip().upper()
+            ):
+                raise ValueError("LLDP reporting endpoint does not match the queried device")
+            remote = _interface_endpoint(adjacency.remote_device, adjacency.remote_interface)
+            if lldp:
+                remote = unresolved_neighbor(remote, observation)
             relation = NetworkRelation(
                 relation_id=f"relation:observation:{observation.observation_id}:{ordinal}",
                 case_id=observation.case_id,
                 kind=NetworkRelationKind.PHYSICAL,
-                relation_type=NetworkRelationType.PHYSICAL_LINK,
+                relation_type=(
+                    NetworkRelationType.NEIGHBOR_REPORTED if lldp
+                    else NetworkRelationType.PHYSICAL_LINK
+                ),
                 source_object=_interface_endpoint(
                     adjacency.local_device, adjacency.local_interface
                 ),
-                target_object=_interface_endpoint(
-                    adjacency.remote_device, adjacency.remote_interface
-                ),
+                target_object=remote,
                 origin=RelationOrigin.OBSERVATION_DERIVED,
                 source_refs=refs,
                 version_anchor=anchor,
             )
-        except ValidationError as exc:
+        except ValueError as exc:
             gaps.append(
                 DerivationGap(
                     source_ref=source_ref,
                     reason=DerivationGapReason.MALFORMED_ADJACENCY,
-                    detail=f"{ADJACENCY_PAYLOAD_KEY}[{ordinal}]: {_first_error(exc)}",
+                    detail=(
+                        f"{ADJACENCY_PAYLOAD_KEY}[{ordinal}]: "
+                        + (_first_error(exc) if isinstance(exc, ValidationError) else str(exc))
+                    ),
                 )
             )
             continue
@@ -1048,6 +1062,19 @@ def _interface_endpoint(device: str, interface: str) -> ObjectRef:
     return ObjectRef(
         object_type=ObjectType.INTERFACE,
         identity={"device": device.strip().upper(), "name": interface.strip()},
+    )
+
+
+def unresolved_neighbor(ref: ObjectRef, observation: ObservationRecord) -> ObjectRef:
+    """Keep a remote LLDP name scoped to the report that supplied it."""
+    return ObjectRef(
+        object_type=ref.object_type,
+        identity={
+            "reported_device": ref.identity.get("reported_device", ref.identity.get("device", "")),
+            "name": ref.identity["name"],
+            "reporter": observation.device.strip().upper(),
+            "observation": observation.observation_id,
+        },
     )
 
 

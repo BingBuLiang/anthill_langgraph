@@ -6,6 +6,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.observations import OutputStream
+from anthill.contracts.paths import PathGoal
 
 ObservationId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Offset = Annotated[int, Field(strict=True, ge=0)]
@@ -14,7 +15,9 @@ Offset = Annotated[int, Field(strict=True, ge=0)]
 class EvidenceAction(StrictModel):
     operation: Literal[
         "list_observations", "search", "read", "retain", "selected", "get_evidence",
+        "get_relation", "list_relations", "reconstruct_path",
     ]
+    path_goal: PathGoal | None = None
     observation_ids: tuple[ObservationId, ...] = Field(default=(), max_length=4)
     stream: OutputStream | None = None
     query: str | None = Field(default=None, min_length=1, max_length=256)
@@ -32,6 +35,8 @@ class EvidenceAction(StrictModel):
     cursor: str | None = Field(default=None, max_length=80)
     receipt_id: str | None = Field(default=None, max_length=80)
     span_id: str | None = Field(default=None, max_length=100)
+    relation_type: str | None = Field(default=None, max_length=100)
+    relation_ref: str | None = Field(default=None, max_length=400)
     evidence_id: str | None = Field(default=None, max_length=400)
 
     @model_validator(mode="after")
@@ -46,6 +51,9 @@ class EvidenceAction(StrictModel):
             "retain": {"receipt_id", "byte_range"},
             "selected": {"span_id"},
             "get_evidence": {"evidence_id"},
+            "reconstruct_path": {"path_goal"},
+            "get_relation": {"relation_ref", "cursor"},
+            "list_relations": {"device", "relation_type", "cursor"},
         }[self.operation]
         active = self.model_dump(exclude_defaults=True, exclude={"operation"}).keys()
         if active - allowed:
@@ -66,6 +74,8 @@ class EvidenceAction(StrictModel):
             raise ValueError("retain requires a delivered receipt")
         if self.operation == "selected" and not self.span_id:
             raise ValueError("selected requires span_id")
+        if self.operation == "get_relation" and not self.relation_ref:
+            raise ValueError("get_relation requires relation_ref")
         if self.operation == "get_evidence" and not self.evidence_id:
             raise ValueError("get_evidence requires evidence_id")
         if self.byte_range is not None and not 0 <= self.byte_range[0] < self.byte_range[1]:

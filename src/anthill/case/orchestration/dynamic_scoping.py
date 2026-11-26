@@ -14,7 +14,12 @@ from anthill.contracts.diagnosis import DiagnosisReadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
-from anthill.contracts.scoping import ScopingFindings, ScopingGoal, ScopingResult
+from anthill.contracts.scoping import (
+    RelationApplicability,
+    ScopingFindings,
+    ScopingGoal,
+    ScopingResult,
+)
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.network.frr import READ_LLDP_NEIGHBORS
@@ -31,7 +36,12 @@ def scoping_goal_key(goal: ScopingGoal) -> str:
     data = goal.model_dump(mode="json", exclude={
         "observation_refs", "span_refs", "relation_refs", "evidence_refs",
     })
+    if goal.path_goal is not None:
+        data = {"path_goal": data["path_goal"]}
     data["boundary_devices"] = sorted({item.upper() for item in goal.boundary_devices})
+    if goal.path_goal is not None:
+        data["hypothesis_refs"] = sorted(set(goal.hypothesis_refs))
+        return dumps(data, sort_keys=True)
     data["known_objects"] = sorted(
         dumps(obj.model_dump(mode="json"), sort_keys=True) for obj in goal.known_objects
     )
@@ -73,14 +83,22 @@ def validate_scoping_findings(
     observed: set[str],
     retrieved: set[str],
     active: frozenset[str],
+    prior_candidates: set[str] | None = None,
 ) -> None:
     if not set(findings.relation_refs) <= {
         row.relation.relation_id for row in context.network_context.relevant_relations
-        if row.epoch_match is EpochMatch.MATCH and row.relation.origin in (
+        if row.applicability is RelationApplicability.CURRENT and row.relation.origin in (
             RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
         )
     }:
         raise ContractViolation("SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT")
+    visible_candidates = {
+        row.record_ref for group in context.network_context.relation_groups for row in group.sources
+        if row.candidate is not None
+    } | (prior_candidates or set())
+    corrections = [candidate.revises for candidate in findings.candidates if candidate.revises]
+    if len(corrections) != len(set(corrections)) or not set(corrections) <= visible_candidates:
+        raise ContractViolation("SCOPING_INVALID_CANDIDATE_REVISION")
     evidence_refs = set(findings.evidence_refs)
     span_refs = set(findings.span_refs)
     for candidate in findings.candidates:
@@ -120,6 +138,7 @@ async def investigate_structure(
     blocked_resources: set[str] = set()
     observed = set(goal.observation_refs)
     retrieved: set[str] = set()
+    prior_candidates: set[str] = set()
     max_rounds = agent.max_investigation_turns
     for _ in range(max_rounds):
         if seconds() <= 0:
@@ -150,6 +169,10 @@ async def investigate_structure(
             "span_refs": [row.span_id for row in context.retained_spans],
             "relation_refs": [row.relation.relation_id
                               for row in context.network_context.relevant_relations],
+            "candidate_refs": [
+                row.record_ref for group in context.network_context.relation_groups
+                for row in group.sources if row.candidate is not None
+            ],
         })
         try:
             async with timeout(max(0, seconds())):
@@ -185,6 +208,12 @@ async def investigate_structure(
             access.delivered(prepared, f"{delegation_id}:{calls}")
         observed.update(row.observation_id for row in context.observation_summary)
         if prepared:
+            expanded = prepared.get("relation_group")
+            if isinstance(expanded, dict) and isinstance(sources := expanded.get("sources"), list):
+                prior_candidates.update(
+                    ref for row in sources if isinstance(row, dict) and row.get("candidate")
+                    and isinstance(ref := row.get("record_ref"), str)
+                )
             normalized = prepared.get("normalized_evidence")
             if (
                 isinstance(normalized, dict) and prepared.get("active") is True
@@ -206,6 +235,7 @@ async def investigate_structure(
             try:
                 validate_scoping_findings(
                     turn.return_result, context, access, observed, retrieved, active_evidence_ids(),
+                    prior_candidates,
                 )
             except ContractViolation as exc:
                 feedback = str(exc)

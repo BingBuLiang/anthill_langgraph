@@ -3900,8 +3900,8 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
                                for item in ctx.observation_summary)
                     (relation,) = [
                         entry.relation for entry in ctx.network_context.relevant_relations
-                        if entry.relation.relation_type.value == "PHYSICAL_LINK"
-                        and entry.relation.target_object.identity["device"].upper() == "ISP"
+                        if entry.relation.relation_type.value == "NEIGHBOR_REPORTED"
+                        and entry.relation.target_object.identity["reported_device"] == "ISP"
                     ]
                     return schema.model_validate({"read_network": {
                         "device": "OUTSIDE", "operation": "READ_LLDP_NEIGHBORS",
@@ -3966,13 +3966,17 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
             assert ctx.scoping_result.physical_reads == 1
             assert scoping_span in ctx.scoping_result.span_refs
             assert relation in ctx.scoping_result.relations
-            assert {obj.identity["device"] for obj in ctx.scoping_result.discovered_objects} == {
-                "ISP", "OUTSIDE",
-            }
+            assert {
+                group.target_object.identity.get("reported_device")
+                for group in ctx.network_context.relation_groups
+                if group.relation_type == "NEIGHBOR_REPORTED"
+            } == {"ISP", "OUTSIDE"}
             assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
-            assert ctx.scoping_result.findings.candidates[0].span_refs == (
-                diagnosis_span, scoping_span,
-            )
+            (candidate,) = [
+                row for group in ctx.network_context.relation_groups
+                for row in group.sources if row.candidate is not None
+            ]
+            assert candidate.span_refs == (diagnosis_span, scoping_span)
             assert ctx.investigation_scope == initial_scope and ctx.task_constraints == initial_task
             assert not ctx.finding_summary
             if rev == 4:
@@ -4017,8 +4021,8 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
         assert lldp.task_ref is not None
         stored_relations = tx.network_view(case_id).relations
         assert relation in stored_relations
-        assert all(row.relation_type.value == "PHYSICAL_LINK" for row in stored_relations)
-        assert any(row.target_object.identity["device"].upper() == "OUTSIDE"
+        assert all(row.relation_type.value == "NEIGHBOR_REPORTED" for row in stored_relations)
+        assert any(row.target_object.identity["reported_device"].upper() == "OUTSIDE"
                    for row in stored_relations)
         assert all(row.observation_id == lldp.observation_id for row in tx.evidence(case_id))
         assert not tx.findings(case_id)
@@ -4354,3 +4358,624 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     assert sum("vtysh" in call for call in fake_docker.calls()) == 3
     with store.transaction(write=False) as tx:
         assert len(tx.observations(case_id)) == 3 and not tx.findings(case_id)
+
+
+async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from fixtures.config_evidence import SAMPLE_BGP_RAW
+
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.contracts.scoping import ScopingTurn, StructuralRelationGroup
+    from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
+    from anthill.network.adapters.containerlab import ContainerlabReadGateway
+
+    raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p1b.sqlite")
+    case_id = "case:p1b"
+    normalize = ContainerlabReadGateway._normalize
+    config_reads = 0
+
+    def first_capture_without_parser(command, capture, *, raw_only):
+        nonlocal config_reads
+        if command.operation == "READ_DEVICE_CONFIG":
+            config_reads += 1
+            raw_only = config_reads == 1
+        return normalize(command, capture, raw_only=raw_only)
+
+    monkeypatch.setattr(
+        ContainerlabReadGateway, "_normalize", staticmethod(first_capture_without_parser),
+    )
+    common = {"device": "CE", "vrf": "default", "afi_safi": "ipv4"}
+    peer = {"object_type": "BGP_PEER", "identity": common | {"peer": "192.0.2.6"}}
+    goal = {
+        "objective": "Find the policy attached to the peer and its literal references.",
+        "known_objects": [peer],
+        "structural_unknowns": ["What policy is explicitly attached?"],
+        "expected_result": "Evidence-backed binding and policy references.",
+        "boundary_devices": ["CE"],
+    }
+    read = {
+        "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+        "purpose": "Inspect the exact peer binding and related named policy configuration.",
+    }
+    first_span = candidate_ref = wrong_ref = None
+    prior_turns = second_turns = 0
+    metrics = {}
+
+    def source(ctx, ref):
+        return next(
+            (group, row) for group in ctx.network_context.relation_groups
+            for row in group.sources if row.record_ref == ref
+        )
+
+    def candidate(name):
+        return {
+            "source_object": {
+                "object_type": "ROUTING_POLICY",
+                "identity": common | {"policy_name": name, "stage": "bgp_import"},
+            },
+            "target_object": peer,
+            "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+            "interpretation": "This policy may occupy the peer's import slot.",
+            "conditions": ["Confirm the exact import slot against the effective configuration."],
+            "span_refs": [first_span],
+        }
+
+    def first_window(ctx: ContextPack) -> dict:
+        windows = (ctx.evidence_access_feedback or {})["windows"]
+        assert isinstance(windows, list) and windows
+        window = windows[0]
+        assert isinstance(window, dict)
+        return window
+
+    class Model:
+        calls = 0
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal first_span, candidate_ref, wrong_ref, prior_turns, second_turns
+            self.calls += 1
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            feedback = ctx.evidence_access_feedback or {}
+            if role == "diagnosis.scoping" and not payload["scoping_goal"].get("relation_refs"):
+                prior_turns += 1
+                if prior_turns == 1:
+                    return schema.model_validate({"read_network": read})
+                if prior_turns == 2:
+                    assert ctx.read_feedback is not None
+                    assert ctx.read_feedback.evidence_status.value != "ACQUIRED"
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "search", "query": "route-map FROM-ISP in",
+                        "observation_ids": [ctx.read_feedback.observation_id], "stream": "stdout",
+                    }})
+                if prior_turns == 3:
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "retain", "receipt_id": first_window(ctx)["receipt_id"],
+                    }})
+                assert prior_turns == 4
+                retained = feedback["span"]
+                assert isinstance(retained, dict) and isinstance(retained["span_id"], str)
+                first_span = retained["span_id"]
+                return schema.model_validate({"return_result": {
+                    "summary": "The retained source suggests a policy attachment.",
+                    "unresolved": goal["structural_unknowns"],
+                    "candidates": [candidate("FROM-ISP"), candidate("TO-ISP")],
+                }})
+            if role == "diagnosis.scoping":
+                second_turns += 1
+                group, row = source(ctx, candidate_ref)
+                if second_turns == 1:
+                    assert row.disposition == "UNVERIFIED" and row.span_refs == (first_span,)
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "get_relation", "relation_ref": candidate_ref,
+                    }})
+                if second_turns == 2:
+                    found = StructuralRelationGroup.model_validate(feedback["relation_group"])
+                    assert found.sources[0].record_ref == candidate_ref
+                    assert found.sources[0].span_refs == (first_span,)
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "list_relations", "device": "CE",
+                        "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+                    }})
+                if second_turns == 3:
+                    inventory = feedback["relation_inventory"]
+                    assert isinstance(inventory, list)
+                    assert any(
+                        isinstance(entry, dict) and entry.get("record_ref") == candidate_ref
+                        for entry in inventory
+                    )
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "selected", "span_id": first_span,
+                    }})
+                if second_turns == 4:
+                    content = first_window(ctx)["text"]
+                    assert isinstance(content, str) and "route-map FROM-ISP in" in content
+                    return schema.model_validate({"read_network": read | {
+                        "refresh_reason": "The earlier output lacks normalized policy facts.",
+                    }})
+                assert second_turns == 5
+                assert row.disposition == "CONFIRMED" and group.root_observation_count == 2
+                assert set(row.observation_refs).isdisjoint(
+                    item.observation_refs[0] for item in group.sources if item.origin.value
+                    == "OBSERVATION_DERIVED"
+                )
+                assert group.compositions and not group.compositions[0].unmet_premises
+                assert source(ctx, wrong_ref)[1].disposition == "CONTRADICTED"
+                return schema.model_validate({"return_result": {
+                    "summary": "A fresh normalized capture confirmed the import binding.",
+                    "relation_refs": list(row.authority_refs), "unresolved": [], "answered": True,
+                }})
+
+            assert role == "diagnosis.general"
+            revision = payload["diagnosis_revision"]
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            if revision == 0:
+                return schema.model_validate(turn | {"delegate_scoping": goal})
+            if revision == 1:
+                candidates = {
+                    group.source_object.identity["policy_name"]: row.record_ref
+                    for group in ctx.network_context.relation_groups
+                    for row in group.sources if row.candidate is not None
+                }
+                candidate_ref, wrong_ref = candidates["FROM-ISP"], candidates["TO-ISP"]
+                return schema.model_validate(turn | {"delegate_scoping": goal | {
+                    "objective": "Normalize the retained binding and check its dependencies.",
+                    "relation_refs": [candidate_ref, wrong_ref], "span_refs": [first_span],
+                }})
+            if revision == 2:
+                group, row = source(ctx, candidate_ref)
+                assert row.disposition == "CONFIRMED"
+                assert source(ctx, wrong_ref)[1].required_premises[0].status == "REFUTED"
+                assert not ctx.finding_summary
+                metrics["groups"] = len(ctx.network_context.relation_groups)
+                metrics["roots"] = len({
+                    ref for group in ctx.network_context.relation_groups
+                    for item in group.sources for ref in item.observation_refs
+                })
+                metrics["confirmed"] = sum(
+                    item.disposition == "CONFIRMED" for group in ctx.network_context.relation_groups
+                    for item in group.sources
+                )
+                metrics["contradicted"] = sum(
+                    item.disposition == "CONTRADICTED"
+                    for group in ctx.network_context.relation_groups for item in group.sources
+                )
+                metrics["unmet"] = sum(
+                    len(comp.unmet_premises) for group in ctx.network_context.relation_groups
+                    for comp in group.compositions
+                ) + sum(
+                    premise.status != "SATISFIED"
+                    for group in ctx.network_context.relation_groups for item in group.sources
+                    for premise in item.required_premises
+                )
+                authoritative = next(
+                    item for item in group.sources if item.record_ref == row.authority_refs[0]
+                )
+                with store.transaction() as tx:
+                    tx.append_invalidation(case_id, EvidenceInvalidation(
+                        evidence_id=authoritative.evidence_refs[0], recorded_at=datetime.now(UTC),
+                        kind=InvalidationKind.RELIABILITY, reason="Fixture withdraws source",
+                    ))
+                return schema.model_validate(turn | {"inspect_evidence": {
+                    "operation": "get_relation", "relation_ref": candidate_ref,
+                }})
+            assert revision == 3
+            group, row = source(ctx, candidate_ref)
+            assert row.disposition == "UNVERIFIED" and not row.authority_refs
+            assert source(ctx, wrong_ref)[1].disposition == "UNVERIFIED"
+            assert not group.compositions
+            assert any(item.applicability == "INVALIDATED" for item in group.sources)
+            expanded = StructuralRelationGroup.model_validate(feedback["relation_group"])
+            assert expanded.sources[0].disposition == "UNVERIFIED"
+            return schema.model_validate(turn | {"abstain": "The binding needs confirmation."})
+
+    model = Model()
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        allow_model_raw_output=True, model_factory=lambda _: model,
+        quotas=dict(DEFAULT_QUOTAS) | {
+            BudgetResource.NETWORK_READ: 2, BudgetResource.VERIFY_STEP: 0,
+        },
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1b", requested_read_devices={"CE"},
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert (prior_turns, second_turns, config_reads, model.calls) == (4, 5, 2, 14)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        results = tx.scoping_results(case_id)
+        assert len(results) == 2 and results[0].findings is not None
+        assert len(results[0].findings.candidates) == 2
+        assert not tx.findings(case_id)
+        assert len(tx.network_view(case_id).relations) == 2
+        assert len(tx.spans(case_id)) == 1
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 2
+        assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 6
+        assert budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] > 0
+        assert budget.used[BudgetResource.MODEL_RAW_BYTES] > 0
+        costs = {key.value: value for key, value in budget.used.items()}
+        print("P1-B acceptance:", metrics, costs)
+
+
+async def test_p1b_inventory_attestation_changes_projection_without_granting_reads(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from anthill.case.inventory import EndpointAlias, attested_inventory
+    from anthill.contracts.scoping import ScopingTurn
+
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {
+        f"clab-{LAB}-{device}": {"stdout": inspect_row(device)} for device in ("ce", "isp")
+    }}
+    data["exec"] = {"stdout": json.dumps({"interface": {"eth1": {
+        "chassis": {"name": "peer-name"}, "port": {"id": {"value": "eth2"}},
+    }}})}
+    fake_docker.configure(data)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p1b-identity.sqlite")
+    case_id = "case:p1b:identity"
+    read = {
+        "device": "CE", "operation": "READ_LLDP_NEIGHBORS",
+        "purpose": "Locate the interface named in the local observation.",
+    }
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                assert schema is not ScopingTurn
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            revision = payload["diagnosis_revision"]
+            if revision == 0:
+                return schema.model_validate(turn | {"read_network": read})
+            (group,) = ctx.network_context.relation_groups
+            assert ctx.task_constraints.readable_devices == ("CE",)
+            if revision == 1:
+                assert group.target_object.identity["reported_device"] == "PEER-NAME"
+                assert ctx.read_feedback is not None and ctx.read_feedback.observation_id
+                with store.transaction() as tx:
+                    tx.append_inventory(case_id, attested_inventory(
+                        lab_name=LAB, devices=("CE", "ISP"), source_ref="inventory:p1b:port-alias",
+                        config_epoch=ctx.target_epochs.config_epoch,
+                        endpoint_aliases=(EndpointAlias(
+                            observation_id=ctx.read_feedback.observation_id, reporter="CE",
+                            reported_device="PEER-NAME", reported_interface="eth2",
+                            device="ISP", interface="eth2",
+                        ),),
+                    ))
+                return schema.model_validate(turn | {"inspect_evidence": {
+                    "operation": "get_relation", "relation_ref": group.sources[0].record_ref,
+                }})
+            assert group.target_object.identity == {"device": "ISP", "name": "eth2"}
+            assert group.sources[0].alias_refs == ("inventory:p1b:port-alias",)
+            if revision == 2:
+                return schema.model_validate(turn | {"read_network": read | {"device": "ISP"}})
+            assert payload["admission_feedback"]["code"] == "READ_NOT_AUTHORIZED"
+            return schema.model_validate(turn | {"abstain": "The remote read needs authorization."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1b-identity", requested_read_devices={"CE"},
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert sum(call[-1] == "show lldp neighbor json" for call in fake_docker.calls()) == 1
+    with store.transaction(write=False) as tx:
+        (record,) = tx.network_view(case_id).relations
+        assert record.target_object.identity["reported_device"] == "PEER-NAME"
+
+
+async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdrawal(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from anthill.case.inventory import EndpointAlias, attested_inventory
+    from anthill.contracts.paths import PathResult
+    from anthill.contracts.scoping import ScopingTurn
+    from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
+    from anthill.network.adapters.containerlab import ContainerlabReadGateway
+
+    devices = ("CE", "ISP", "ORIGIN")
+    case_id = "case:p1c:topology"
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {
+        f"clab-{LAB}-{device.lower()}": {"stdout": inspect_row(device.lower())}
+        for device in devices
+    }}
+
+    def reply(port: str, peer: str, remote_port: str) -> None:
+        data["exec"] = {"stdout": json.dumps({"interface": {port: {
+            "chassis": {"name": peer}, "port": {"id": {"value": remote_port}},
+        }}})}
+        fake_docker.configure(data)
+
+    reply("eth1", "isp-label", "eth2")
+    record = ContainerlabReadGateway._record
+    captured_at = datetime(2026, 11, 27, tzinfo=UTC)
+
+    def same_capture_slice(*args, **kwargs):
+        row = record(*args, **kwargs)
+        # The fixtures represent two device captures from one sample time.
+        return row.model_copy(update={
+            "collected_at": captured_at, "collection_ended_at": captured_at,
+            "collection_started_at": captured_at,
+        })
+
+    monkeypatch.setattr(ContainerlabReadGateway, "_record", staticmethod(same_capture_slice))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p1c-topology.sqlite")
+    objects = {
+        device: {"object_type": "DEVICE", "identity": {"device": device}} for device in devices
+    }
+    goal = {
+        "objective": "Trace the structural association toward the destination device.",
+        "known_objects": [objects["CE"], objects["ORIGIN"]],
+        "structural_unknowns": ["Which intermediate devices have supported associations?"],
+        "expected_result": "A partial or complete topology with explicit provenance.",
+        "boundary_devices": list(devices),
+        "path_goal": {"kind": "TOPOLOGICAL", "start": objects["CE"], "target": objects["ORIGIN"]},
+    }
+
+    def read(device: str) -> dict:
+        return {
+            "read_network": {"operation": "READ_LLDP_NEIGHBORS", "device": device,
+                             "purpose": "Inspect the reported frontier interfaces."},
+        }
+
+    def attest(ctx: ContextPack, reporter: str, label: str, device: str, port: str) -> None:
+        assert ctx.read_feedback is not None and ctx.read_feedback.observation_id
+        with store.transaction() as tx:
+            tx.append_inventory(case_id, attested_inventory(
+                lab_name=LAB, devices=devices, source_ref=f"inventory:alias:{reporter}",
+                config_epoch=ctx.target_epochs.config_epoch,
+                endpoint_aliases=(EndpointAlias(
+                    observation_id=ctx.read_feedback.observation_id,
+                    reporter=reporter, reported_device=label, reported_interface=port,
+                    device=device, interface=port,
+                ),),
+            ))
+
+    local_path = {"inspect_evidence": {"operation": "reconstruct_path"}}
+    child_turns = 0
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal child_turns
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            if role == "diagnosis.scoping":
+                child_turns += 1
+                feedback = ctx.evidence_access_feedback or {}
+                if child_turns == 1:
+                    assert payload["scoping_goal"]["path_goal"]["kind"] == "TOPOLOGICAL"
+                    return schema.model_validate(local_path)
+                if child_turns == 2:
+                    partial = PathResult.model_validate(feedback["path_result"])
+                    assert partial.completeness == "PARTIAL"
+                    (hop,) = partial.paths[0].hops
+                    assert hop.end and hop.end.identity["device"] == "ISP"
+                    assert any(gap.frontier.identity.get("device") == "ISP" for gap in partial.gaps)
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "get_evidence", "evidence_id": hop.evidence_refs[0],
+                    }})
+                if child_turns == 3:
+                    assert feedback["active"] is True
+                    assert sum(call[-1] == "show lldp neighbor json"
+                               for call in fake_docker.calls()) == 1
+                    reply("eth3", "origin-label", "eth4")
+                    return schema.model_validate(read("ISP"))
+                if child_turns == 4:
+                    attest(ctx, "ISP", "ORIGIN-LABEL", "ORIGIN", "eth4")
+                    return schema.model_validate(local_path)
+                path = PathResult.model_validate(feedback["path_result"])
+                assert path.completeness == "COMPLETE" and path.operational_status == "UNVERIFIED"
+                first, second = path.paths[0].hops
+                assert first.end and first.end.identity == {"device": "ISP", "name": "eth2"}
+                assert second.start.identity == {"device": "ISP", "name": "eth3"}
+                assert path.paths[0].root_observation_count == 2
+                return schema.model_validate({"return_result": {
+                    "summary": "Two directed local reports establish the device association chain.",
+                    "unresolved": ["Forwarding remains outside this result."],
+                }})
+
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            revision = payload["diagnosis_revision"]
+            if revision == 0:
+                return schema.model_validate(turn | read("CE"))
+            if revision == 1:
+                attest(ctx, "CE", "ISP-LABEL", "ISP", "eth2")
+                return schema.model_validate(turn | {"delegate_scoping": goal})
+            path = ctx.path_result
+            assert path is not None
+            if revision == 2:
+                assert path.completeness == "COMPLETE"
+                assert ctx.scoping_result and ctx.scoping_result.outcome == "ANSWERED"
+                ref = path.paths[0].hops[-1].evidence_refs[0]
+                with store.transaction() as tx:
+                    tx.append_invalidation(case_id, EvidenceInvalidation(
+                        evidence_id=ref, kind=InvalidationKind.RELIABILITY,
+                        reason="Test withdrew the second report", recorded_at=datetime.now(UTC),
+                    ))
+                return schema.model_validate(turn | local_path)
+            assert path.completeness == "PARTIAL"
+            assert any(gap.reason == "APPLICABILITY_GAP" for gap in path.gaps)
+            return schema.model_validate(turn | {"abstain": "The topology needs resampling."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1c-topology", requested_read_devices=set(devices),
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert child_turns == 5
+    path_accesses = [
+        payload for event in result.diagnosis_trace
+        if event["kind"] == "evidence_access" and isinstance(payload := event["payload"], dict)
+        and payload.get("operation") == "reconstruct_path" and payload.get("status") == "OK"
+    ]
+    assert [event["structural_completeness"] for event in path_accesses] == [
+        "PARTIAL", "COMPLETE", "PARTIAL",
+    ]
+    assert [event["path_states_examined"] for event in path_accesses] == [2, 3, 2]
+    assert [event["completeness"] for entry in result.diagnosis_trace
+            if entry["kind"] == "diagnosis_path_context"
+            and isinstance(event := entry["payload"], dict)] == ["COMPLETE", "PARTIAL"]
+    with store.transaction(write=False) as tx:
+        (saved,) = tx.scoping_results(case_id)
+        assert saved.path_result and saved.path_result.completeness == "COMPLETE"
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 2
+        assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 4
+        assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
+        assert budget.used.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0) == 0
+        assert not tx.findings(case_id)
+
+
+@pytest.mark.parametrize("raw_only", [False, True])
+async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
+    tmp_path, monkeypatch, fake_docker, raw_only,
+) -> None:
+    from dataclasses import replace
+
+    from fixtures.config_evidence import SAMPLE_BGP_RAW
+
+    from anthill.contracts.paths import PathResult
+    from anthill.contracts.scoping import ScopingTurn
+
+    raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    environment = replace(LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    ), raw_only_operations=frozenset({"READ_DEVICE_CONFIG"}) if raw_only else frozenset())
+    store = SQLiteDomainStore(tmp_path / "p1c-config.sqlite")
+    case_id = "case:p1c:config"
+    binding = {"device": "CE", "vrf": "default", "afi_safi": "ipv4"}
+    peer = {"object_type": "BGP_PEER", "identity": binding | {"peer": "192.0.2.6"}}
+    goal = {
+        "objective": "Find the prefix list referenced by the configured import policy.",
+        "known_objects": [peer],
+        "structural_unknowns": ["Which configured policy references the target list?"],
+        "expected_result": "A sourced configuration dependency.",
+        "boundary_devices": ["CE"],
+        "path_goal": {
+            "kind": "CONFIGURATION_DEPENDENCY", "start": peer,
+            "target_prefix_list": "P", "policy_stage": "bgp_import",
+        },
+    }
+    child_turns = 0
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal child_turns
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            feedback = ctx.evidence_access_feedback or {}
+            if role == "diagnosis.scoping":
+                child_turns += 1
+                if child_turns == 1:
+                    return schema.model_validate({"read_network": {
+                        "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                        "args": {"section": "bgp"}, "purpose": "Read the current policy binding.",
+                    }})
+                if child_turns == 2:
+                    if not raw_only:
+                        return schema.model_validate({"inspect_evidence": {
+                            "operation": "reconstruct_path",
+                        }})
+                    assert ctx.read_feedback and ctx.read_feedback.observation_id
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "search", "query": "route-map FROM-ISP in",
+                        "observation_ids": [ctx.read_feedback.observation_id], "stream": "stdout",
+                    }})
+                if raw_only and child_turns == 3:
+                    windows = feedback["windows"]
+                    assert isinstance(windows, list) and isinstance(windows[0], dict)
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "retain", "receipt_id": windows[0]["receipt_id"],
+                    }})
+                candidates = []
+                if raw_only:
+                    span = feedback["span"]
+                    assert isinstance(span, dict)
+                    policy = {
+                        "object_type": "ROUTING_POLICY",
+                        "identity": binding | {"policy_name": "FROM-ISP", "stage": "bgp_import"},
+                    }
+                    candidates.append({
+                        "source_object": policy, "target_object": peer,
+                        "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+                        "interpretation": "The observed text suggests an import binding.",
+                        "conditions": ["Confirm policy and prefix-list semantics."],
+                        "span_refs": [span["span_id"]],
+                    })
+                else:
+                    path = PathResult.model_validate(feedback["path_result"])
+                    assert path.completeness == "COMPLETE"
+                    bound, reference = path.paths[0].hops
+                    assert bound.direction == "INVERSE_QUERY"
+                    assert bound.original_source.identity["stage"] == "bgp_import"
+                    assert reference.direction == "LOCAL_COMPOSITION"
+                    assert reference.prefix_list == "P" and reference.route_map_sequence
+                    assert reference.evidence_refs
+                return schema.model_validate({"return_result": {
+                    "summary": "Preserve the observed dependency and remaining semantic checks.",
+                    "unresolved": ["Policy effect is unverified."], "candidates": candidates,
+                }})
+
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            if payload["diagnosis_revision"] == 0:
+                return schema.model_validate(turn | {"delegate_scoping": goal})
+            assert ctx.path_result is not None
+            assert ctx.path_result.operational_status == "UNVERIFIED"
+            if raw_only:
+                assert ctx.path_result.completeness == "PARTIAL"
+                (hop,) = ctx.path_result.paths[0].hops
+                assert hop.span_refs and hop.origin == "AGENT_PROPOSED"
+            else:
+                assert ctx.path_result.completeness == "COMPLETE"
+                assert ctx.path_result.paths[0].root_observation_count == 1
+            return schema.model_validate(turn | {"abstain": "The policy effect is still unknown."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        model_factory=lambda _: Model(), allow_model_raw_output=raw_only,
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1c-config", requested_read_devices={"CE"},
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    with store.transaction(write=False) as tx:
+        (saved,) = tx.scoping_results(case_id)
+        assert saved.path_result
+        assert saved.path_result.completeness == ("PARTIAL" if raw_only else "COMPLETE")
+        assert not tx.findings(case_id)
+        assert len(tx.network_view(case_id).relations) == (0 if raw_only else 2)

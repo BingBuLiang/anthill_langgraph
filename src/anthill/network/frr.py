@@ -1332,7 +1332,7 @@ def _parse_lldp_neighbors(command: FrrCommand, payload: dict[str, Any]) -> dict[
 
     一条邻居记录没有 ``chassis.name`` 时，两端接口身份凑不齐
     ``ObservedAdjacency``（remote_device 必须非空）。宁可不派生这条
-    `PHYSICAL_LINK`，也不把 chassis MAC 冒充成设备名——那会把“设备身份未知”
+    `NEIGHBOR_REPORTED`，也不把 chassis MAC 冒充成设备名——那会把“设备身份未知”
     悄悄变成“有个叫 MAC 的设备”。其余可表达的邻接照常派生。
 
     **空邻接表 ≠ 无链路**
@@ -1354,6 +1354,7 @@ def _parse_lldp_neighbors(command: FrrCommand, payload: dict[str, Any]) -> dict[
         raise ValueError("LLDP output does not contain an interface collection")
 
     adjacencies: list[dict[str, Any]] = []
+    complete = True
     for ordinal, (local_interface, records) in enumerate(interfaces.items()):
         if not isinstance(local_interface, str) or not local_interface:
             raise ValueError(f"LLDP interface key {ordinal} is not a non-empty name")
@@ -1371,7 +1372,8 @@ def _parse_lldp_neighbors(command: FrrCommand, payload: dict[str, Any]) -> dict[
 
             remote_device = chassis.get("name")
             if not isinstance(remote_device, str) or not remote_device:
-                # 远端除了名字没有别的可靠身份来源；跳过，不编造。
+                # 该条目未纳入规范化列表，因此列表不具有完整覆盖。
+                complete = False
                 continue
 
             port_id = port.get("id")
@@ -1394,7 +1396,9 @@ def _parse_lldp_neighbors(command: FrrCommand, payload: dict[str, Any]) -> dict[
     return {
         "device": command.device,
         "adjacencies": adjacencies,
-        "completeness": str(CoverageCompleteness.COMPLETE),
+        "completeness": str(
+            CoverageCompleteness.COMPLETE if complete else CoverageCompleteness.PARTIAL
+        ),
     }
 
 

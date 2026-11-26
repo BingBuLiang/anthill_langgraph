@@ -23,7 +23,9 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.evidence_access import EvidenceAction, EvidenceSpan
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
+from anthill.contracts.paths import PathGoal, PathResult
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
+from anthill.network.relation_projection import RelationProjection
 
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: 64,
@@ -56,6 +58,8 @@ class EvidenceAccess:
         allow_text: bool, budget: BudgetLedger, trace: DiagnosisTrace, epochs: ContextEpochs,
         remaining_seconds: Callable[[], float],
         persist_budget: Callable[[DomainTransaction], None],
+        relations: Callable[[], RelationProjection] | None = None,
+        path_query: Callable[[PathGoal | None], PathResult] | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -66,6 +70,8 @@ class EvidenceAccess:
         self.epochs = epochs
         self.seconds = remaining_seconds
         self.persist_budget = persist_budget
+        self.relations = relations
+        self.path_query = path_query
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
@@ -79,13 +85,15 @@ class EvidenceAccess:
         return tuple(span for span in rows if self.has_span(span.span_id))
 
     def has_span(self, span_id: str) -> bool:
+        return self.visible_span(span_id) is not None
+
+    def visible_span(self, span_id: str) -> EvidenceSpan | None:
         if not self.allow_text:
-            return False
+            return None
         try:
-            self._span(span_id)
+            return self._span(span_id)
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
-            return False
-        return True
+            return None
 
     def _span(self, span_id: str) -> EvidenceSpan:
         case = self.case()
@@ -234,6 +242,30 @@ class EvidenceAccess:
             data["fact_omitted"] = True
         return {"normalized_evidence": data, "active": active, "epoch_match": self._epoch(origin)}
 
+    def _relation(self, action: EvidenceAction, key: str, offset: int) -> dict[str, JsonValue]:
+        if self.relations is None:
+            raise ContractViolation("RELATION_ACCESS_UNAVAILABLE")
+        projection = self.relations()
+        if action.operation == "list_relations":
+            page = projection.inventory(
+                device=action.device, relation_type=action.relation_type, offset=offset,
+            )
+            return {
+                "relation_inventory": [row for row in page[:12]],
+                "next_cursor": self._cursor(key, 0, offset + 12) if len(page) > 12 else None,
+            }
+        assert action.relation_ref is not None
+        detail = projection.detail(action.relation_ref, offset)
+        if detail is None:
+            raise ContractViolation("RELATION_NOT_AVAILABLE")
+        next_offset = offset + 4
+        more = (
+            detail.record_count > next_offset or detail.omitted_conflicts > 0
+            or detail.omitted_compositions > 0 or detail.omitted_selected_authority_refs > 0
+        )
+        cursor = self._cursor(key, 0, next_offset) if more else None
+        return {"relation_group": detail.model_dump(mode="json"), "next_cursor": cursor}
+
     def execute(self, action: EvidenceAction) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         op = action.operation
@@ -277,6 +309,8 @@ class EvidenceAccess:
                         raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
                     quota[BudgetResource.MODEL_RAW_BYTES] = capacity
             candidate = None
+            path = None
+            details: dict[str, JsonValue]
             self.budget.reserve(call, quota)
             try:
                 if sources:
@@ -291,6 +325,13 @@ class EvidenceAccess:
                         spent[BudgetResource.MODEL_RAW_BYTES] = size
                 elif op == "list_observations":
                     details = self._inventory(action, key, offset)
+                elif op == "reconstruct_path":
+                    if self.path_query is None:
+                        raise ContractViolation("PATH_QUERY_UNAVAILABLE")
+                    path = self.path_query(action.path_goal)
+                    details = {"path_result": path.model_dump(mode="json", exclude_defaults=True)}
+                elif op in {"get_relation", "list_relations"}:
+                    details = self._relation(action, key, offset)
                 else:
                     assert action.evidence_id is not None
                     details = self._normalized(action.evidence_id)
@@ -303,8 +344,18 @@ class EvidenceAccess:
                 "windows": [r.audit(identity) for identity, r in self._pending.items()],
                 "observation_ids": list(action.observation_ids),
                 "span_id": action.span_id, "case_revision": self.case().revision,
+                "relation_ref": action.relation_ref,
             }
 
+            if path is not None:
+                event.update(
+                    structural_completeness=path.completeness,
+                    path_states_examined=path.states_examined,
+                    path_relation_refs=list(dict.fromkeys(
+                        ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs
+                    )),
+                    path_gaps=[gap.reason for gap in path.gaps],
+                )
             if op == "search":
                 event.update(
                     scanned_range=details["scanned_range"],
@@ -351,6 +402,23 @@ class EvidenceAccess:
     ) -> bool:
         if op == "retain":
             return details["created"] is True
+        if op == "reconstruct_path":
+            path = PathResult.model_validate(details["path_result"])
+            signature = (
+                op, key, path.completeness,
+                tuple(
+                    (chain.completeness, chain.joint_applicability, tuple(
+                        (hop.start.model_dump_json(), hop.end.model_dump_json() if hop.end else "",
+                         hop.prefix_list, hop.origin, hop.corroborated)
+                        for hop in chain.hops
+                    )) for chain in path.paths
+                ),
+                tuple((gap.reason, gap.frontier.model_dump_json()) for gap in path.gaps),
+            )
+            if signature in self._presented:
+                return False
+            self._presented.add(signature)
+            return True
         if op in {"read", "search", "selected"} and self._pending:
             markers = [
                 (row.observation_id, row.stream, row.start, row.end)

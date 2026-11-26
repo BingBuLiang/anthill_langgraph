@@ -31,9 +31,28 @@ from __future__ import annotations
 
 from typing import Self
 
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
+
+
+class EndpointAlias(StrictModel):
+    """An inventory attestation for one observed remote endpoint."""
+
+    observation_id: str = Field(min_length=1)
+    reporter: str = Field(min_length=1)
+    reported_device: str = Field(min_length=1)
+    reported_interface: str = Field(min_length=1)
+    device: str = Field(min_length=1)
+    interface: str = Field(min_length=1)
+    valid_from: AwareDatetime | None = None
+    valid_until: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def ordered_validity(self) -> Self:
+        if self.valid_from and self.valid_until and self.valid_from >= self.valid_until:
+            raise ValueError("endpoint alias validity must have a positive duration")
+        return self
 
 
 class AttestedInventory(StrictModel):
@@ -57,6 +76,7 @@ class AttestedInventory(StrictModel):
     lab_name: str = Field(min_length=1)
     config_epoch: str | None = Field(default=None, min_length=1)
     devices: frozenset[str] = Field(min_length=1)
+    endpoint_aliases: tuple[EndpointAlias, ...] = ()
 
     @model_validator(mode="after")
     def canonical_device_names(self) -> Self:
@@ -69,6 +89,9 @@ class AttestedInventory(StrictModel):
                 "attested inventory device names must be upper case: "
                 + ", ".join(wrong_case)
             )
+        for alias in self.endpoint_aliases:
+            if self.config_epoch is None or {alias.reporter, alias.device} - self.devices:
+                raise ValueError("endpoint aliases require a version and inventoried devices")
         return self
 
     def mentions(self, device: str) -> bool:
@@ -83,6 +106,7 @@ def attested_inventory(
     devices: frozenset[str] | set[str] | tuple[str, ...],
     source_ref: str | None = None,
     config_epoch: str | None = None,
+    endpoint_aliases: tuple[EndpointAlias, ...] = (),
 ) -> AttestedInventory:
     r"""从已发现节点构造设备目录，统一大写并生成默认来源引用。
 
@@ -103,7 +127,8 @@ def attested_inventory(
         lab_name=lab_name,
         config_epoch=config_epoch,
         devices=frozenset(device.strip().upper() for device in devices),
+        endpoint_aliases=endpoint_aliases,
     )
 
 
-__all__ = ["AttestedInventory", "attested_inventory"]
+__all__ = ["AttestedInventory", "EndpointAlias", "attested_inventory"]
