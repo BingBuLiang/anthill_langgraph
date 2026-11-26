@@ -26,6 +26,14 @@ from anthill.case.orchestration.diagnosis_read import (
     admit_diagnosis_read,
     diagnosis_read_key,
 )
+from anthill.case.orchestration.dynamic_scoping import (
+    SCOPING_ROLE,
+    SCOPING_SECONDS,
+    build_scoping_result,
+    investigate_structure,
+    scoping_goal_key,
+    validate_scoping_goal,
+)
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
@@ -84,6 +92,7 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
+from anthill.contracts.scoping import ScopingGoal, ScopingResult
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
@@ -97,6 +106,7 @@ from anthill.diagnosis.hypothesis_verification.tool import (
     VerificationWork,
     VerifyHypothesisTool,
 )
+from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
@@ -595,7 +605,7 @@ async def run_diagnosis(
     read_wall_time_seconds: int,
     allow_model_raw_output: bool,
     read_gateway: Callable[
-        [CaseRecord, InMemoryObservationStore], GatekeepingReadGateway
+        [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
     ],
     assemble: Callable[
         [InvestigationScope, VerificationGoal, Sequence[InvestigationTarget], BudgetLedger, str],
@@ -618,7 +628,12 @@ async def run_diagnosis(
     pending_verification: DiagnosisTurn | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     read_feedback: ReadFeedback | None = None
-    raw_reads: set[tuple[str, str | None, str | None]] = set()
+    scoping_result: ScopingResult | None = None
+    delivered_scoping_id: str | None = None
+    pending_scoping: tuple[ScopingGoal, int, str] | None = None
+    previous_delegations: dict[str, tuple[object, ...]] = {}
+    model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
+    raw_reads: dict[tuple[str, str | None, str | None], str] = {}
     pending_access: EvidenceAction | None = None
     committed_observations = list(discovery.observations if discovery else ())
     archive_failed = any(o.raw_archive_status == "FAILED" for o in committed_observations)
@@ -699,7 +714,9 @@ async def run_diagnosis(
     def active_evidence_ids() -> frozenset[str]:
         return frozenset(item.evidence_id for item in ledger.active_for_case(case.case_id))
 
-    def pack() -> ContextPack:
+    def pack(
+        goal: ScopingGoal | None = None, *, relation_refs: tuple[str, ...] = (),
+    ) -> ContextPack:
         nonlocal case, decision_conflict
         if store is not None:
             with store.transaction(write=False) as tx:
@@ -720,6 +737,17 @@ async def run_diagnosis(
         finding_evidence = tuple(
             ref for ref in _approved_turn_detail_evidence_ids(state, pairs) if ref in active_ids
         )
+        scoping_evidence = goal.evidence_refs if goal else (
+            scoping_result.evidence_refs if scoping_result else ()
+        )
+        if goal is None and scoping_result is not None:
+            relation_refs = tuple(row.relation_id for row in scoping_result.relations)
+        if goal is not None:
+            relation_refs = (*relation_refs, *goal.relation_refs)
+        goal_hints = tuple(dict.fromkeys((
+            *(value for obj in goal.known_objects for value in obj.identity.values()),
+            *goal.boundary_devices,
+        ))) if goal else ()
         result = build_context_pack(
             case=case,
             scope=scope,
@@ -740,7 +768,10 @@ async def run_diagnosis(
             ),
             hypotheses={row.ref: row.finding_refs for row in state.hypotheses},
             focus=ContextPackFocus(
+                object_hints=goal_hints,
+                relation_refs=relation_refs,
                 evidence_detail_ids=tuple(dict.fromkeys((
+                    *(ref for ref in scoping_evidence if ref in active_ids),
                     *declared_evidence, *finding_evidence,
                 ))),
             ),
@@ -755,6 +786,7 @@ async def run_diagnosis(
                 # L4-P1：持久认识状态随 Pack 投影，Agent 能看到跨轮假设/未知历史，
                 # 不需要靠自己的 memory 重建“这条未知之前是否已解决”。
                 "epistemic_state": state,
+                "scoping_result": scoping_result if goal is None else None,
                 "retained_spans": access.spans() if access else (),
                 "evidence_access_options": (
                     {"available": True, "raw_text_authorized": allow_model_raw_output,
@@ -807,11 +839,59 @@ async def run_diagnosis(
             if proposal else frozenset(),
         )
 
+    def prepare_read(
+        proposal: DiagnosisReadProposal, context: ContextPack, hypothesis_refs: set[str],
+        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
+    ) -> AdmittedDiagnosisRead:
+        observations = InMemoryObservationStore()
+        admitted = admit_diagnosis_read(
+            case=case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
+            budget=budget, gateway=read_gateway(case, observations, role),
+            observations=observations, remaining_seconds=seconds, read_evidence=read_evidence,
+            active_evidence_ids=active_evidence_ids(), task_ref=task_ref,
+        )
+        if (
+            allow_model_raw_output and not proposal.refresh_reason
+            and diagnosis_read_key(admitted.request, epochs) in raw_reads
+        ):
+            raise ContractViolation("RAW_OBSERVATION_ALREADY_AVAILABLE")
+        return admitted
+
+    def scoping_snapshot() -> tuple[object, ...]:
+        return (
+            case.task.revision, scope.revision, case_context.revision, network_context.revision,
+            epochs.config_epoch, epochs.state_epoch,
+            tuple(row.observation_id for row in committed_observations),
+            active_evidence_ids(), tuple(span.span_id for span in access.spans()) if access else (),
+        )
+
+    def require_current_read_context(
+        tx: DomainTransaction, evidence_refs: tuple[str, ...],
+    ) -> None:
+        if (
+            tx.scope(case.case_id) != scope
+            or tx.context(case.case_id).revision != case_context.revision
+        ):
+            raise ContractViolation("DIAGNOSIS_READ_SCOPE_CHANGED")
+        if evidence_refs and not set(evidence_refs) <= {
+            row.evidence_id for row in tx.evidence(case.case_id)
+        }:
+            raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
+
     def review_turn(
         turn: DiagnosisTurn, revision: int, required_stop: str | None
     ) -> JsonValue | None:
         nonlocal approved_turn, pending_verification, case, epistemic, formal_result
-        nonlocal decision_conflict, pending_read, pending_access
+        nonlocal decision_conflict, pending_read, pending_access, pending_scoping
+        nonlocal delivered_scoping_id
+        if scoping_result is not None and scoping_result.delegation_id != delivered_scoping_id:
+            trace.append("scoping_diagnosis_context", {
+                "delegation_id": scoping_result.delegation_id,
+                "case_revision": case.revision, "diagnosis_revision": revision,
+                "network_revision": network_context.revision,
+                "relation_refs": [row.relation_id for row in scoping_result.relations],
+            })
+            delivered_scoping_id = scoping_result.delegation_id
         context = pack()
         # Phase 2：把**当前轮**假设的 E-C-H 引用在带完整 Ledger 的准入侧聚合，
         # 供 `_review_turn` 做确定性消费（非独立性校验）。这与打包器对
@@ -879,19 +959,30 @@ async def run_diagnosis(
                     if not set(hyp.necessary_unknown_refs) <= associated:
                         raise ContractViolation(f"INVALID_NECESSARY_UNKNOWN_REFERENCE: {hyp.ref}")
                 if turn.read_network is not None:
-                    observations = InMemoryObservationStore()
-                    admitted_read = admit_diagnosis_read(
-                        case=case, proposal=turn.read_network, context=context,
-                        hypothesis_refs=projected.hypothesis_refs, budget=budget,
-                        gateway=read_gateway(case, observations), observations=observations,
-                        remaining_seconds=read_seconds(), read_evidence=read_evidence,
-                        active_evidence_ids=active_evidence_ids(),
+                    admitted_read = prepare_read(
+                        turn.read_network, context, set(projected.hypothesis_refs), read_seconds(),
                     )
-                    if (
-                        allow_model_raw_output and not turn.read_network.refresh_reason
-                        and diagnosis_read_key(admitted_read.request, epochs) in raw_reads
-                    ):
-                        raise ContractViolation("RAW_OBSERVATION_ALREADY_AVAILABLE")
+                if goal := turn.delegate_scoping:
+                    validate_scoping_goal(
+                        goal, case.task, projected.hypothesis_refs,
+                        {row.observation_id for row in committed_observations},
+                        {row.relation_id for row in network_context.relations},
+                        {
+                            ref for ref in goal.evidence_refs
+                            if (record := ledger.get(ref)) is not None
+                            and record.case_id == case.case_id
+                        },
+                        access,
+                    )
+                    if read_seconds() <= 0:
+                        raise ContractViolation("SCOPING_DEADLINE")
+                    remaining = model_calls_remaining()
+                    if remaining is not None and remaining < 2:
+                        raise ContractViolation("SCOPING_REQUIRES_DIAGNOSIS_FOLLOW_UP")
+                    if previous_delegations.get(scoping_goal_key(goal)) == scoping_snapshot():
+                        raise ContractViolation("SCOPING_GOAL_ALREADY_INVESTIGATED")
+                    payload["scoping_delegation_id"] = f"scoping:{case.case_id}:{case.revision + 1}"
+                    payload["parent_action_id"] = f"diagnosis:{revision}"
                 if proposal is not None:
                     current_input = decision_input(context)
                     if proposal.case_revision != case.revision:
@@ -959,17 +1050,9 @@ async def run_diagnosis(
                     def commit_turn(tx: DomainTransaction) -> None:
                         tx.replace(successor, case.revision)
                         if admitted_read is not None:
-                            if (
-                                tx.scope(case.case_id) != scope
-                                or tx.context(case.case_id).revision != case_context.revision
-                            ):
-                                raise ContractViolation("DIAGNOSIS_READ_SCOPE_CHANGED")
                             read_proposal = turn.read_network
                             assert read_proposal is not None
-                            if read_proposal.evidence_refs and not set(
-                                read_proposal.evidence_refs
-                            ) <= {row.evidence_id for row in tx.evidence(case.case_id)}:
-                                raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
+                            require_current_read_context(tx, read_proposal.evidence_refs)
                             budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                             persist_budget(tx)
 
@@ -981,10 +1064,16 @@ async def run_diagnosis(
                         )
                         if store is None:
                             budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                    if turn.delegate_scoping:
+                        payload["case_revision"] = successor.revision
                     trace.append("diagnosis_turn", payload, commit=commit_turn)
                     case = successor
                     if admitted_read is not None and turn.read_network is not None:
                         pending_read = (turn.read_network, admitted_read)
+                    if turn.delegate_scoping:
+                        pending_scoping = (
+                            turn.delegate_scoping, successor.revision, f"diagnosis:{revision}",
+                        )
                 else:
                     trace.append("diagnosis_turn", payload)
             except (
@@ -1101,13 +1190,19 @@ async def run_diagnosis(
         )
 
     async def execute_read(proposal: DiagnosisReadProposal) -> None:
-        nonlocal pending_read, case, network_context, read_feedback, uncommitted_read
-        nonlocal archive_failed
+        nonlocal pending_read
         pending, pending_read = pending_read, None
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
-        admitted = pending[1]
-        feedback, result = await admitted.execute(interpreter, remaining_seconds=read_seconds())
+        fresh_raw = await commit_read(pending[1], "diagnosis.general", read_seconds())
+        assert read_feedback is not None
+        record_progress(
+            outcome=f"DIAGNOSIS_READ_{read_feedback.evidence_status.value}", new_material=fresh_raw,
+        )
+
+    async def commit_read(admitted: AdmittedDiagnosisRead, role: str, seconds: float) -> bool:
+        nonlocal case, network_context, read_feedback, uncommitted_read, archive_failed
+        feedback, result = await admitted.execute(interpreter, remaining_seconds=seconds)
         uncommitted_read = feedback
         (observation,) = admitted.observations.all_for_case(case.case_id)
 
@@ -1130,7 +1225,7 @@ async def run_diagnosis(
             ),
         })
 
-        def commit_read(tx: DomainTransaction) -> None:
+        def persist_read(tx: DomainTransaction) -> None:
             tx.replace(successor, case.revision)
             persist_material(tx, case.case_id, admitted.observations, staged)
             tx.register_relations(
@@ -1138,9 +1233,12 @@ async def run_diagnosis(
             )
             persist_budget(tx)
 
-        trace.append("diagnosis_read", {
+        trace.append("scoping_read" if role == SCOPING_ROLE else "diagnosis_read", {
             **feedback.model_dump(mode="json"),
-            "role": "diagnosis.general",
+            "role": role,
+            "delegation_id": admitted.request.task_ref,
+            "new_relation_refs": list(registered.added),
+            "network_revision": registered.view.revision,
             "initiator": observation.initiator,
             "executor": observation.executor,
             "raw_archive_status": observation.raw_archive_status,
@@ -1152,7 +1250,7 @@ async def run_diagnosis(
             "task_revision": case.task.revision,
             "epochs": epochs.model_dump(mode="json"),
             "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
-        }, commit=commit_read)
+        }, commit=persist_read)
         uncommitted_read = None
         committed_observations.append(observation)
         archive_failed |= observation.raw_archive_status == "FAILED"
@@ -1164,19 +1262,157 @@ async def run_diagnosis(
         if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
             read_evidence[diagnosis_read_key(admitted.request, epochs)] = feedback.evidence_refs
         raw_key = diagnosis_read_key(admitted.request, epochs)
-        raw_usable = observation.raw_archive_status == "AVAILABLE" and (
-            observation.status.value == "SUCCEEDED" and not observation.truncated
-            and any(ref.stream == "stdout" and ref.capture_complete
-                    for ref in observation.raw_output_refs)
+        stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
+        digest = (
+            stdout.digest if stdout and stdout.capture_complete
+            and observation.raw_archive_status == "AVAILABLE"
+            and observation.status.value == "SUCCEEDED" and not observation.truncated else None
         )
-        fresh_raw = raw_usable and raw_key not in raw_reads
-        if raw_usable:
-            raw_reads.add(raw_key)
+        fresh_raw = digest is not None and digest != raw_reads.get(raw_key)
+        if digest is not None:
+            raw_reads[raw_key] = digest
         else:
-            raw_reads.discard(raw_key)
+            raw_reads.pop(raw_key, None)
+        return fresh_raw and allow_model_raw_output
+
+    async def delegate_scoping(goal: ScopingGoal) -> None:
+        nonlocal pending_scoping, scoping_result, case
+        pending, pending_scoping = pending_scoping, None
+        if pending is None or pending[:2] != (goal, case.revision):
+            raise ContractViolation("SCOPING_TURN_NOT_COMMITTED")
+        delegation_id = f"scoping:{case.case_id}:{case.revision}"
+        deadline = monotonic() + SCOPING_SECONDS
+
+        def seconds() -> float:
+            return min(deadline - monotonic(), read_seconds())
+
+        child_access = local_access(f"{SCOPING_ROLE}:{delegation_id}", seconds)
+        initial_budget = dict(budget.used)
+        initial_model_calls = model_calls_remaining()
+        initial_relations = {row.relation_id for row in network_context.relations}
+        initial_spans = {row.span_id for row in child_access.spans()} if child_access else set()
+        first_observation = len(committed_observations)
+        child_hypotheses = set(goal.hypothesis_refs)
+
+        def audit(kind: str, details: dict[str, JsonValue]) -> None:
+            trace.append(kind, {
+                **details, "case_id": case.case_id, "case_revision": case.revision,
+                "role": SCOPING_ROLE, "delegation_id": delegation_id,
+                "parent_action_id": pending[2],
+                "task_revision": case.task.revision, "scope_revision": scope.revision,
+            })
+
+        def child_pack() -> ContextPack:
+            context = pack(goal, relation_refs=tuple(
+                row.relation_id for row in network_context.relations
+                if row.relation_id not in initial_relations
+            ))
+            state = context.epistemic_state
+            return context.model_copy(update={
+                "epistemic_state": state.model_copy(update={
+                    "hypotheses": tuple(row for row in state.hypotheses
+                                        if row.ref in child_hypotheses),
+                    "critical_unknowns": tuple(
+                        row for row in state.critical_unknowns
+                        if child_hypotheses.intersection(row.hypothesis_refs)
+                    ),
+                }),
+                "retained_spans": child_access.spans() if child_access else (),
+            })
+
+        async def child_read(read: DiagnosisReadProposal) -> tuple[bool, str | None]:
+            nonlocal case
+            context = child_pack()
+            try:
+                admitted = prepare_read(
+                    read, context, child_hypotheses, seconds(), role=SCOPING_ROLE,
+                    task_ref=delegation_id,
+                )
+            except (
+                BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
+            ) as exc:
+                return False, str(exc)
+            successor = case.advance(CaseStatus.RUNNING)
+
+            def reserve(tx: DomainTransaction) -> None:
+                tx.replace(successor, case.revision)
+                require_current_read_context(tx, read.evidence_refs)
+                budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
+                persist_budget(tx)
+
+            if store is None:
+                budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
+            trace.append("scoping_read_admitted", {
+                "request": admitted.request.model_dump(mode="json"),
+                "purpose": read.purpose, "evidence_refs": list(read.evidence_refs),
+                "hypothesis_refs": list(read.hypothesis_refs), "case_revision": successor.revision,
+                "delegation_id": delegation_id, "parent_action_id": pending[2],
+                "role": SCOPING_ROLE,
+            }, commit=reserve)
+            case = successor
+            previously_known = trusted_context(context)
+            fresh_raw = await commit_read(admitted, SCOPING_ROLE, seconds())
+            if archive_failed:
+                return False, "RAW_OUTPUT_ARCHIVE_FAILED"
+            return fresh_raw or bool(trusted_context(child_pack()) - previously_known), None
+
+        audit("scoping_started", {"network_revision": network_context.revision})
+        findings, stop_reason, calls = await investigate_structure(
+            agent=ModelScopingAgent(model), delegation_id=delegation_id, goal=goal,
+            pack=child_pack, read=child_read, access=child_access, budget=budget,
+            active_evidence_ids=active_evidence_ids, remaining_calls=model_calls_remaining,
+            seconds=seconds, audit=audit,
+        )
+        rows = committed_observations[first_observation:]
+        observation_ids = {row.observation_id for row in rows}
+        new_evidence = tuple(
+            row.evidence_id for row in ledger.active_for_case(case.case_id)
+            if row.observation_id in observation_ids
+        )
+        new_spans = tuple(
+            row.span_id for row in child_access.spans() if row.span_id not in initial_spans
+        ) if child_access else ()
+        selected = set(findings.relation_refs if findings else ())
+        new_relations = tuple(
+            row for row in network_context.relations if row.relation_id not in initial_relations
+        )
+        used = {
+            resource.value: count - initial_budget.get(resource, 0)
+            for resource, count in budget.used.items() if count > initial_budget.get(resource, 0)
+        }
+        remaining = model_calls_remaining()
+        if remaining is not None and initial_model_calls is not None:
+            used[BudgetResource.LLM_CALL.value] = initial_model_calls - remaining
+        successor = case.advance(CaseStatus.RUNNING)
+        result = build_scoping_result(
+            delegation_id=delegation_id, goal=goal, findings=findings, stop_reason=stop_reason,
+            model_calls=calls, case_revision=successor.revision, scope_revision=scope.revision,
+            network_revision=network_context.revision, new_relations=new_relations,
+            selected_relations=tuple(
+                row for row in network_context.relations if row.relation_id in selected
+            ),
+            observation_operations={row.observation_id: row.operation for row in rows},
+            active_evidence_ids=active_evidence_ids(), new_evidence=new_evidence,
+            new_spans=new_spans, budget_used=used, allow_raw=allow_model_raw_output,
+            local_access_available=child_access is not None,
+        )
+
+        def persist_result(tx: DomainTransaction) -> None:
+            tx.replace(successor, case.revision)
+            require_current_read_context(tx, ())
+            if tx.network_view(case.case_id).revision != network_context.revision:
+                raise ContractViolation("SCOPING_NETWORK_CONTEXT_CHANGED")
+
+        trace.append("scoping_result", {
+            **result.model_dump(mode="json"), "parent_action_id": pending[2], "role": SCOPING_ROLE,
+            "remaining_llm_calls": remaining, "task_revision": case.task.revision,
+            "epochs": epochs.model_dump(mode="json"),
+        }, commit=persist_result)
+        case, scoping_result = successor, result
+        previous_delegations[scoping_goal_key(goal)] = scoping_snapshot()
         record_progress(
-            outcome=f"DIAGNOSIS_READ_{feedback.evidence_status.value}",
-            new_material=fresh_raw and allow_model_raw_output,
+            outcome=f"SCOPING_{result.outcome}",
+            new_material=bool(new_spans or new_evidence or new_relations),
         )
 
     def inspect_evidence(action: EvidenceAction) -> None:
@@ -1553,6 +1789,7 @@ async def run_diagnosis(
             revise_scope=review_scope,
             read_network=execute_read,
             inspect_evidence=inspect_evidence,
+            delegate_scoping=delegate_scoping,
             evidence_input=access.take_feedback if access else lambda: None,
             evidence_delivered=access.delivered if access else lambda *_: None,
             review_turn=review_turn,

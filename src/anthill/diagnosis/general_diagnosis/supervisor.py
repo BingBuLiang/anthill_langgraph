@@ -16,6 +16,7 @@ from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import ProposalText, VerificationReport
 from anthill.contracts.scopes import ScopeExpansionRequest
+from anthill.contracts.scoping import ScopingGoal
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -172,6 +173,7 @@ class DiagnosisTurn(StrictModel):
     revise_scope: ScopeExpansionRequest | None = None
     read_network: DiagnosisReadProposal | None = None
     inspect_evidence: EvidenceAction | None = None
+    delegate_scoping: ScopingGoal | None = None
     abstain: ProposalText | None = Field(default=None, max_length=1200)
 
     proposal: DiagnosisDecisionProposal | None = None
@@ -186,6 +188,8 @@ class DiagnosisTurn(StrictModel):
             return NextAction.READ_NETWORK
         if self.inspect_evidence:
             return NextAction.INSPECT_EVIDENCE
+        if self.delegate_scoping:
+            return NextAction.DELEGATE_SCOPING
         return NextAction.NONE
 
     @property
@@ -200,7 +204,7 @@ class DiagnosisTurn(StrictModel):
             action is not None
             for action in (
                 self.verify_hypothesis, self.revise_scope, self.read_network,
-                self.inspect_evidence, self.abstain,
+                self.inspect_evidence, self.delegate_scoping, self.abstain,
             )
         )
         valid = {
@@ -274,6 +278,7 @@ class GeneralDiagnosisAgent:
         verification_operations: frozenset[str],
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
+        delegate_scoping: Callable[[ScopingGoal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
@@ -442,6 +447,11 @@ class GeneralDiagnosisAgent:
                 if inspect_evidence is None:
                     raise RuntimeError("Evidence access dispatcher is unavailable")
                 inspect_evidence(turn.inspect_evidence)
+                feedback = None
+            elif turn.delegate_scoping:
+                if delegate_scoping is None:
+                    raise RuntimeError("Scoping dispatcher is unavailable")
+                await delegate_scoping(turn.delegate_scoping)
                 feedback = None
             elif turn.abstain:
                 unavailable = isinstance(feedback, VerificationReport) and (

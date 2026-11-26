@@ -67,6 +67,7 @@ def admit_diagnosis_read(
     remaining_seconds: float | None,
     active_evidence_ids: frozenset[str],
     read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]],
+    task_ref: str | None = None,
 ) -> AdmittedDiagnosisRead:
     if remaining_seconds is not None and remaining_seconds <= 0:
         raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
@@ -84,6 +85,7 @@ def admit_diagnosis_read(
         operation=proposal.operation,
         scope=proposal.scope,
         args=proposal.args,
+        task_ref=task_ref,
     )
     gateway.validate_request(request)
     key = diagnosis_read_key(request, context.target_epochs)

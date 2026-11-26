@@ -3781,3 +3781,576 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
     events = [e for e in result.diagnosis_trace if e["kind"].startswith("evidence_")]
     assert any(e["kind"] == "evidence_window_delivered" for e in events)
     assert "10.1.120.2" not in json.dumps(events)
+
+
+async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from dataclasses import replace
+
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.contracts.scoping import ScopingTurn
+
+    raw = "! config\ninterface eth1\n port trunk allow-pass vlan 120\n! end\n"
+    adjacency = json.dumps({
+        "lldp": {"interface": {"eth1": [{
+            "chassis": {"name": "isp", "id": {"value": "00:11:22:33:44:55"}},
+            "port": {"id": {"value": "eth2"}}, "ttl": 120,
+        }, {
+            "chassis": {"name": "outside", "id": {"value": "00:11:22:33:44:56"}},
+            "port": {"id": {"value": "eth3"}}, "ttl": 120,
+        }]}}
+    })
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {
+        f"clab-{LAB}-{device}": {"stdout": inspect_row(device)} for device in ("ce", "isp")
+    }}
+    data["exec"] = {"by_target": {
+        "show running-config bgp": {"stdout": raw},
+        "show lldp neighbor json": {"stdout": adjacency},
+    }}
+    fake_docker.configure(data)
+    environment = replace(LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    ), raw_only_operations=frozenset({"READ_DEVICE_CONFIG"}))
+    store = SQLiteDomainStore(tmp_path / "p1a.sqlite")
+    case_id = "case:p1a"
+    config_observation = diagnosis_receipt = diagnosis_span = scoping_span = relation = None
+    initial_scope = initial_task = None
+    scoping_round = initial_calls = 0
+    config_read = {
+        "device": "CE", "operation": "READ_DEVICE_CONFIG",
+        "args": {"section": "bgp"}, "purpose": "Inspect the reported device configuration.",
+    }
+    goal = {
+        "objective": "Find reported adjacent interfaces and investigate VLAN 120 carriage.",
+        "known_objects": [{"object_type": "INTERFACE",
+                           "identity": {"device": "CE", "name": "eth1"}}],
+        "structural_unknowns": ["Is VLAN 120 forwarding to the neighbor?"],
+        "expected_result": "Adjacency and coverage limitations.",
+        "boundary_devices": ["CE"],
+    }
+
+    class Model:
+        calls = 0
+
+        def remaining_calls(self) -> int:
+            return 36 - self.calls
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal scoping_round, initial_calls
+            nonlocal config_observation, diagnosis_receipt, diagnosis_span, scoping_span, relation
+            nonlocal initial_scope, initial_task
+            self.calls += 1
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                initial_calls += 1
+                assert "scoping_goal" not in payload
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            feedback = ctx.evidence_access_feedback
+            if role == "diagnosis.scoping":
+                assert "one-sided LLDP" in instructions
+                assert payload["authorized_boundary_devices"] == ["CE"]
+                assert payload["scoping_goal"]["span_refs"] == [diagnosis_span]
+                assert ctx.investigation_scope == initial_scope
+                assert ctx.task_constraints == initial_task
+                assert not ctx.finding_summary and not ctx.epistemic_state.hypotheses
+                rev = scoping_round
+                scoping_round += 1
+                if rev == 0:
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "retain", "receipt_id": diagnosis_receipt,
+                    }})
+                if rev == 1:
+                    assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "selected", "span_id": diagnosis_span,
+                    }})
+                if rev == 2:
+                    assert "port trunk allow-pass vlan 120" in feedback["windows"][0]["text"]
+                    assert feedback["windows"][0]["receipt_id"] != diagnosis_receipt
+                    assert not any(call[-1] == "show lldp neighbor json"
+                                   for call in fake_docker.calls())
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "search", "query": "interface eth1",
+                        "observation_ids": [config_observation], "stream": "stdout",
+                    }})
+                if rev == 3:
+                    (window,) = feedback["windows"]
+                    start = raw.encode().index(b"interface eth1")
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "retain", "receipt_id": window["receipt_id"],
+                        "byte_range": (start, start + len(b"interface eth1")),
+                    }})
+                if rev == 4:
+                    scoping_span = feedback["span"]["span_id"]
+                    assert scoping_span != diagnosis_span
+                    return schema.model_validate({"read_network": {
+                        "device": "CE", "operation": "READ_LLDP_NEIGHBORS",
+                        "purpose": "Identify peers reported by the local device.",
+                    }})
+                if rev == 5:
+                    assert ctx.read_feedback.request.task_ref == payload["delegation_id"]
+                    assert ctx.read_feedback.physical_reads == 1
+                    assert any(item.observation_id == ctx.read_feedback.observation_id
+                               and item.raw_archive_status == "AVAILABLE"
+                               for item in ctx.observation_summary)
+                    (relation,) = [
+                        entry.relation for entry in ctx.network_context.relevant_relations
+                        if entry.relation.relation_type.value == "PHYSICAL_LINK"
+                        and entry.relation.target_object.identity["device"].upper() == "ISP"
+                    ]
+                    return schema.model_validate({"read_network": {
+                        "device": "OUTSIDE", "operation": "READ_LLDP_NEIGHBORS",
+                        "purpose": "Try to inspect the reported external neighbor.",
+                    }})
+                if rev == 6:
+                    assert payload["admission_feedback"] == "SCOPING_READ_OUTSIDE_BOUNDARY"
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "get_evidence", "evidence_id": relation.source_refs[0],
+                    }})
+                assert rev == 7
+                assert feedback["active"] and feedback["epoch_match"] == "MATCH"
+                assert feedback["normalized_evidence"]["evidence_id"] in relation.source_refs
+                return schema.model_validate({"return_result": {
+                    "summary": "The local LLDP report identifies a neighbor.",
+                    "relation_refs": [relation.relation_id],
+                    "evidence_refs": list(relation.source_refs),
+                    "span_refs": [diagnosis_span, scoping_span],
+                    "observation_refs": [ctx.read_feedback.observation_id],
+                    "candidates": [{
+                        "source_object": {
+                            "object_type": "INTERFACE",
+                            "identity": {"device": "CE", "name": "eth1"},
+                        },
+                        "target_object": {
+                            "object_type": "VLAN", "identity": {"device": "CE", "vlan_id": "120"},
+                        },
+                        "relation_type": "VLAN_CARRIAGE",
+                        "interpretation": "The local interface may carry VLAN 120.",
+                        "conditions": ["Confirm the running forwarding state."],
+                        "span_refs": [diagnosis_span, scoping_span],
+                    }],
+                    "unresolved": goal["structural_unknowns"],
+                    "limitations": ["One-sided adjacency does not establish VLAN forwarding."],
+                }})
+
+            assert role == "diagnosis.general"
+            rev = payload["diagnosis_revision"]
+            empty = {"hypotheses": [], "critical_unknowns": []}
+            if rev == 0:
+                initial_scope, initial_task = ctx.investigation_scope, ctx.task_constraints
+                return schema.model_validate(empty | {"read_network": config_read})
+            if rev == 1:
+                config_observation = ctx.read_feedback.observation_id
+                return schema.model_validate(empty | {"inspect_evidence": {
+                    "operation": "read", "observation_ids": [config_observation],
+                    "stream": "stdout", "line": 3,
+                }})
+            if rev == 2:
+                diagnosis_receipt = feedback["windows"][0]["receipt_id"]
+                return schema.model_validate(empty | {"inspect_evidence": {
+                    "operation": "retain", "receipt_id": diagnosis_receipt,
+                }})
+            if rev == 3:
+                diagnosis_span = feedback["span"]["span_id"]
+                goal["span_refs"] = [diagnosis_span]
+                goal["observation_refs"] = [config_observation]
+                return schema.model_validate(empty | {"delegate_scoping": goal})
+            assert ctx.scoping_result is not None
+            assert ctx.scoping_result.outcome == "PARTIAL"
+            assert ctx.scoping_result.model_calls == 8
+            assert ctx.scoping_result.physical_reads == 1
+            assert scoping_span in ctx.scoping_result.span_refs
+            assert relation in ctx.scoping_result.relations
+            assert {obj.identity["device"] for obj in ctx.scoping_result.discovered_objects} == {
+                "ISP", "OUTSIDE",
+            }
+            assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
+            assert ctx.scoping_result.findings.candidates[0].span_refs == (
+                diagnosis_span, scoping_span,
+            )
+            assert ctx.investigation_scope == initial_scope and ctx.task_constraints == initial_task
+            assert not ctx.finding_summary
+            if rev == 4:
+                return schema.model_validate(empty | {"inspect_evidence": {
+                    "operation": "selected", "span_id": scoping_span,
+                }})
+            if rev == 5:
+                assert feedback["windows"][0]["text"] == "interface eth1"
+                return schema.model_validate(empty | {"delegate_scoping": goal})
+            if rev == 6:
+                assert payload["admission_feedback"]["code"] == "SCOPING_GOAL_ALREADY_INVESTIGATED"
+                assert "ISP" not in ctx.investigation_scope.observation_targets
+                return schema.model_validate(empty | {"read_network": config_read | {
+                    "device": "ISP", "purpose": "Inspect the peer identified by Scoping.",
+                    "evidence_refs": list(relation.source_refs),
+                }})
+            assert rev == 7
+            assert ctx.read_feedback.request.device == "ISP"
+            return schema.model_validate(empty | {"abstain": "VLAN forwarding remains unknown."})
+
+    model = Model()
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        allow_model_raw_output=True, model_factory=lambda _: model,
+        quotas=dict(DEFAULT_QUOTAS) | {
+            BudgetResource.NETWORK_READ: 3, BudgetResource.VERIFY_STEP: 0,
+        },
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1a", requested_read_devices=("CE", "ISP"),
+        excluded_fault_targets=("CE",),
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert initial_calls == 1 and scoping_round == 8
+    calls = [call[-1] for call in fake_docker.calls() if "vtysh" in call]
+    assert calls == ["show running-config bgp", "show lldp neighbor json",
+                     "show running-config bgp"]
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        rows = tx.observations(case_id)
+        (lldp,) = [row for row in rows if row.operation == "READ_LLDP_NEIGHBORS"]
+        assert lldp.initiator == "diagnosis.scoping"
+        assert lldp.task_ref is not None
+        stored_relations = tx.network_view(case_id).relations
+        assert relation in stored_relations
+        assert all(row.relation_type.value == "PHYSICAL_LINK" for row in stored_relations)
+        assert any(row.target_object.identity["device"].upper() == "OUTSIDE"
+                   for row in stored_relations)
+        assert all(row.observation_id == lldp.observation_id for row in tx.evidence(case_id))
+        assert not tx.findings(case_id)
+        assert {row.span_id for row in tx.spans(case_id)} == {diagnosis_span, scoping_span}
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 3
+        assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
+    events = result.diagnosis_trace
+    (scoped,) = [event["payload"] for event in events if event["kind"] == "scoping_result"]
+    assert scoped["delegation_id"] == lldp.task_ref
+    assert scoped["budget_used"]["NETWORK_READ"] == 1
+    assert scoped["budget_used"]["EVIDENCE_ACCESS"] == 4
+    assert scoped["budget_used"]["LLM_CALL"] == 8
+    assert any(event["kind"] == "scoping_diagnosis_context" for event in events)
+    assert "port trunk allow-pass vlan 120" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("mode", [
+    "invalid-hypothesis", "foreign-span", "forbidden-boundary", "bad-parameters",
+    "unsupported-operation", "bad-relation", "raw-disabled", "empty-lldp",
+    "reserve-diagnosis", "deadline", "rollback", "reuse-normalized",
+])
+async def test_p1a_scoping_host_admission_and_partial_stops(
+    mode, tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.case.orchestration import diagnosis
+    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.contracts.scoping import ScopingTurn
+
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {f"clab-{LAB}-isp": {"stdout": inspect_row("isp")}}}
+    lldp_rows = {"eth2": [{
+        "chassis": {"name": "ce", "id": {"value": "00:11:22:33:44:55"}},
+        "port": {"id": {"value": "eth1"}}, "ttl": 120,
+    }]} if mode in {"rollback", "reuse-normalized"} else {}
+    data["exec"] = {"stdout": json.dumps({"lldp": {"interface": lldp_rows}})}
+    fake_docker.configure(data)
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "p1a-bounds.sqlite")
+    case_id = f"case:p1a:{mode}"
+    goal = {
+        "objective": "Investigate a possible neighboring switch.",
+        "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
+        "structural_unknowns": ["Is there a relevant directly reported adjacency?"],
+        "expected_result": "Reported adjacency or preserved uncertainty.",
+        "boundary_devices": ["ISP"],
+    }
+    rejections = {
+        "invalid-hypothesis": "SCOPING_UNKNOWN_HYPOTHESIS",
+        "foreign-span": "SCOPING_INVALID_SPAN_REF",
+        "forbidden-boundary": "SCOPING_BOUNDARY_NOT_AUTHORIZED",
+    }
+    if mode == "invalid-hypothesis":
+        goal["hypothesis_refs"] = ["H-from-other-case"]
+    elif mode == "foreign-span":
+        goal["span_refs"] = ["span:from-other-case"]
+    elif mode == "forbidden-boundary":
+        goal["boundary_devices"] = ["OUTSIDE"]
+    elif mode == "deadline":
+        monkeypatch.setattr(diagnosis, "SCOPING_SECONDS", 0)
+    elif mode == "rollback":
+        register = DomainTransaction.register_relations
+
+        def fail(self, case_id, relations, **kwargs):
+            result = register(self, case_id, relations, **kwargs)
+            if relations:
+                raise ContractViolation("injected scoping material transaction failure")
+            return result
+
+        monkeypatch.setattr(DomainTransaction, "register_relations", fail)
+    calls = child_rounds = 0
+
+    class Model:
+        def remaining_calls(self) -> int:
+            return (4 if mode == "reserve-diagnosis" else 50) - calls
+
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal calls, child_rounds
+            calls += 1
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            if role == "diagnosis.scoping":
+                assert "ISP" not in ctx.investigation_scope.observation_targets
+                assert payload["authorized_boundary_devices"] == ["ISP"]
+                child_rounds += 1
+                read = {
+                    "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
+                    "purpose": "Check which local adjacencies are reported.",
+                }
+                if mode == "reuse-normalized":
+                    assert payload["remaining_network_reads"] == 0
+                    (row,) = ctx.network_context.relevant_relations
+                    if child_rounds == 1:
+                        return schema.model_validate({"inspect_evidence": {
+                            "operation": "get_evidence", "evidence_id": row.relation.source_refs[0],
+                        }})
+                    assert ctx.evidence_access_feedback["active"]
+                    assert ctx.evidence_access_feedback["epoch_match"] == "MATCH"
+                    return schema.model_validate({"return_result": {
+                        "summary": "Existing LLDP material reports the local adjacency.",
+                        "relation_refs": [row.relation.relation_id], "answered": True,
+                        "unresolved": [],
+                    }})
+                if mode == "raw-disabled":
+                    assert payload["remaining_network_reads"] == 0
+                    assert ctx.evidence_access_options["raw_text_authorized"] is False
+                    if child_rounds == 1:
+                        return schema.model_validate({"inspect_evidence": {
+                            "operation": "search", "observation_ids": ["obs:guessed"],
+                            "stream": "stdout", "query": "secret",
+                        }})
+                    assert ctx.evidence_access_feedback["code"] == "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"
+                    assert "windows" not in ctx.evidence_access_feedback
+                elif mode == "bad-relation":
+                    if child_rounds == 2:
+                        assert payload["admission_feedback"] == (
+                            "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT"
+                        )
+                    return schema.model_validate({"return_result": {
+                        "summary": "An uncommitted link.",
+                        "relation_refs": ["r:guessed"], "answered": True, "unresolved": [],
+                    }})
+                elif mode == "reserve-diagnosis":
+                    assert payload["remaining_model_turns"] == 0
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "list_observations",
+                    }})
+                elif mode in {"bad-parameters", "unsupported-operation"}:
+                    if mode == "bad-parameters":
+                        read["args"] = {"unsafe": "show version"}
+                    else:
+                        read["operation"] = "show version"
+                    return schema.model_validate({"read_network": read})
+                elif mode in {"empty-lldp", "rollback"}:
+                    if child_rounds == 1:
+                        return schema.model_validate({"read_network": read})
+                    assert ctx.read_feedback.physical_reads == 1
+                    assert not ctx.network_context.relevant_relations
+                    assert not ctx.finding_summary
+                return schema.model_validate({"return_result": {
+                    "summary": "No trustworthy conclusion about adjacency or isolation.",
+                    "unresolved": goal["structural_unknowns"],
+                }})
+            assert role == "diagnosis.general"
+            empty = {"hypotheses": [], "critical_unknowns": []}
+            revision = payload["diagnosis_revision"]
+            if mode == "reuse-normalized":
+                if revision == 0:
+                    return schema.model_validate(empty | {"read_network": {
+                        "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
+                        "purpose": "Collect the local report of adjacent interfaces.",
+                    }})
+                if revision == 1:
+                    return schema.model_validate(empty | {"delegate_scoping": goal | {
+                        "evidence_refs": list(ctx.read_feedback.evidence_refs),
+                        "observation_refs": [ctx.read_feedback.observation_id],
+                    }})
+                assert revision == 2 and ctx.scoping_result.outcome == "ANSWERED"
+                assert ctx.scoping_result.physical_reads == 0 and ctx.scoping_result.relations
+                return schema.model_validate(empty | {"abstain": "Cause requires other evidence."})
+            if revision == 0:
+                return schema.model_validate(empty | {"delegate_scoping": goal})
+            assert revision == 1
+            if mode in rejections:
+                assert ctx.scoping_result is None
+                assert payload["admission_feedback"]["code"] == rejections[mode]
+            else:
+                assert ctx.scoping_result is not None
+                stop = {
+                    "reserve-diagnosis": "DIAGNOSIS_MODEL_CALL_RESERVED",
+                    "deadline": "SCOPING_DEADLINE",
+                    "bad-relation": "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT",
+                }.get(mode)
+                if stop:
+                    assert ctx.scoping_result.stop_reason == stop
+                assert ctx.scoping_result.outcome != "ANSWERED"
+                assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
+                assert not ctx.scoping_result.relations
+            return schema.model_validate(empty | {"abstain": "Relevant structure remains unknown."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        allow_model_raw_output=mode == "foreign-span", model_factory=lambda _: Model(),
+        quotas=dict(DEFAULT_QUOTAS) | {
+            BudgetResource.NETWORK_READ: int(mode != "raw-disabled"),
+        },
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1a-bounds", requested_read_devices=("CE", "ISP"),
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is (
+        CaseStatus.FAILED if mode == "rollback" else CaseStatus.ABSTAINED
+    ), result.rendered_answer
+    physical = int(mode in {"empty-lldp", "rollback", "reuse-normalized"})
+    assert sum("vtysh" in call for call in fake_docker.calls()) == physical
+    assert child_rounds == (
+        0 if mode in {*rejections, "deadline"}
+        else 1 if mode in {"reserve-diagnosis", "rollback"} else 2
+    )
+    if mode == "rollback":
+        (failure,) = [event["payload"] for event in result.diagnosis_trace
+                      if event["kind"] == "diagnosis_failed"]
+        assert failure["physical_reads"] == 1 and failure["read_commit"] == "ROLLED_BACK"
+        assert not any(event["kind"] == "scoping_result" for event in result.diagnosis_trace)
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(case_id)) == int(mode in {"empty-lldp", "reuse-normalized"})
+        assert not tx.findings(case_id)
+        assert len(tx.network_view(case_id).relations) == int(mode == "reuse-normalized")
+        if mode == "rollback":
+            assert not tx.evidence(case_id)
+            _, budget = tx.budget(case_id, "VERIFICATION")
+            assert len(budget.reservations) == 1
+
+
+async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redelegation(
+    tmp_path, monkeypatch, fake_docker,
+) -> None:
+    from dataclasses import replace
+
+    from anthill.case.application import DEFAULT_QUOTAS
+    from anthill.contracts.scoping import ScopingTurn
+
+    old = "interface eth1\n! original sample\n"
+    fresh = "interface eth1\n! refreshed sample\n"
+    data = scenario(present=False)
+    data["inspect"] = {"by_target": {
+        f"clab-{LAB}-{device}": {"stdout": inspect_row(device)} for device in ("ce", "isp")
+    }}
+    data["exec"] = {"stdout": old}
+    fake_docker.configure(data)
+    environment = replace(LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    ), raw_only_operations=frozenset({"READ_DEVICE_CONFIG"}))
+    store = SQLiteDomainStore(tmp_path / "p1a-refresh.sqlite")
+    case_id = "case:p1a:refresh"
+    old_observation = None
+    invocations = {}
+    goal = {
+        "objective": "Identify the local interface related to the reported path.",
+        "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
+        "structural_unknowns": ["Which interface leads to the peer?"],
+        "expected_result": "An interface relationship with a traceable source.",
+        "boundary_devices": ["CE"],
+        "hypothesis_refs": ["H1"],
+    }
+    read = {
+        "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+        "purpose": "Inspect configured local interfaces.",
+    }
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            nonlocal old_observation
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            ctx = ContextPack.model_validate(payload["context_pack"])
+            if role == "diagnosis.scoping":
+                assert [row.ref for row in ctx.epistemic_state.hypotheses] == ["H1"]
+                identity = payload["delegation_id"]
+                invocations[identity] = current = invocations.get(identity, 0) + 1
+                if len(invocations) == 1 and current == 1:
+                    (source,) = ctx.observation_summary
+                    assert source.observation_id == old_observation
+                    (blob,) = tmp_path.rglob(source.raw_output_refs[0].digest)
+                    blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
+                    return schema.model_validate({"inspect_evidence": {
+                        "operation": "search", "query": "interface",
+                        "observation_ids": [old_observation], "stream": "stdout",
+                    }})
+                if len(invocations) == 1 and current == 2:
+                    assert ctx.evidence_access_feedback["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
+                    data["exec"] = {"stdout": fresh}
+                    fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
+                    return schema.model_validate({"read_network": read | {
+                        "refresh_reason": "The original retained output failed integrity checks.",
+                        "hypothesis_refs": ["H1"],
+                    }})
+                if len(invocations) == 1:
+                    assert current == 3
+                    assert ctx.read_feedback.observation_id != old_observation
+                    assert ctx.read_feedback.physical_reads == 1
+                return schema.model_validate({"return_result": {
+                    "summary": "The current material leaves the relationship open.",
+                    "unresolved": goal["structural_unknowns"],
+                }})
+
+            assert role == "diagnosis.general"
+            turn = {"hypotheses": [], "critical_unknowns": []}
+            rev = payload["diagnosis_revision"]
+            if rev == 0:
+                return schema.model_validate(turn | {"read_network": read})
+            if rev == 1:
+                old_observation = ctx.read_feedback.observation_id
+                return schema.model_validate(turn | {
+                    "hypotheses": [{
+                        "ref": "H1",
+                        "mechanism": "The reported path may leave by another interface.",
+                        "rationale": "The relevant forwarding context has not been established.",
+                    }],
+                    "delegate_scoping": goal | {"observation_refs": [old_observation]},
+                })
+            if rev == 2:
+                assert ctx.scoping_result.physical_reads == 1
+                return schema.model_validate(turn | {"read_network": read | {
+                    "device": "ISP", "purpose": "Find new structural material at the peer.",
+                }})
+            if rev == 3:
+                assert ctx.read_feedback.request.device == "ISP"
+                return schema.model_validate(turn | {"delegate_scoping": goal})
+            assert rev == 4 and ctx.scoping_result.physical_reads == 0
+            return schema.model_validate(turn | {"abstain": "The structural premise remains open."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0, allow_model_raw_output=True,
+        model_factory=lambda _: Model(),
+        quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p1a-refresh", requested_read_devices=("CE", "ISP"),
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert list(invocations.values()) == [3, 1]
+    assert sum("vtysh" in call for call in fake_docker.calls()) == 3
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(case_id)) == 3 and not tx.findings(case_id)

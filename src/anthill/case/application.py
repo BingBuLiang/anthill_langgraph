@@ -698,13 +698,13 @@ class VerificationCaseApplication:
                 quotas=self._quotas, max_rounds=self._max_rounds,
                 read_wall_time_seconds=self._wall_time_seconds,
                 allow_model_raw_output=self._allow_model_raw_output,
-                read_gateway=lambda active_case, observations: session.gateway(
+                read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,
                     permissions=ReadPermissionPolicy(
                         set(active_case.task.allowed_operations),
                         set(active_case.task.denied_operations),
                     ),
-                    initiator="diagnosis.general",
+                    initiator=initiator,
                 ),
                 assemble=lambda active, goal, targets, budget, operation: self._assemble(
                     case=case, scope=active, session=session, capabilities=capabilities,

@@ -212,7 +212,7 @@ class GatekeepingReadGateway:
         # 分支都会绑定并覆盖请求/适配器携带的同名值；`executor` 只在真正派发到适配器
         # 时绑定（`executed=True`）——被门禁拦截的请求不产生“伪造执行记录”，保持
         # `None`。请求上的 `proposer`（规划层自述）遵循“Agent 自述永不落档”，**不**
-        # 进入记录；`task_ref`（验证任务引用）作为结构性溯源元数据原样转发。
+        # 进入记录；`task_ref`（验证任务或 Scoping 委派引用）作为结构性溯源元数据原样转发。
         update: dict = {"initiator": self._initiator}
         if executed:
             update["executor"] = self._executor

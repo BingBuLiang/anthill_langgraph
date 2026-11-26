@@ -1,5 +1,5 @@
 id = "diagnosis.general"
-version = 5
+version = 6
 name = "General Diagnosis Agent"
 description = "Develop scoped configuration hypotheses, counterevidence and discriminating evidence needs"
 model = "deepseek-flash"

@@ -93,6 +93,7 @@ class NextAction(StrEnum):
 
     READ_NETWORK = "READ_NETWORK"
     INSPECT_EVIDENCE = "INSPECT_EVIDENCE"
+    DELEGATE_SCOPING = "DELEGATE_SCOPING"
     REVISE_SCOPE = "REVISE_SCOPE"
     """调整或扩展诊断观察的对象范围（需与 VERIFY 严格区分，不自动允许扩域）。"""
 

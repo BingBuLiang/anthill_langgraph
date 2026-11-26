@@ -174,7 +174,7 @@ class ReadRequest(StrictModel):
       上作为排查线索，**不会被网关搬进观测记录**（观测记录只保留可信的身份）。
     - `initiator`（发起者，请求端为自述提示）：见上；记录里真正的 `initiator` 由
       可信网关覆盖请求值后绑定。
-    - `task_ref`（任务引用）：这次读取服务哪个**验证任务**（`assignment_ref` /
+    - `task_ref`（任务引用）：这次读取服务哪个**受理任务**（`assignment_ref` /
       Goal 身份）。生产链路里由**验证宿主**在签发授权读取时标注
       （`VerificationHost.next_authorized_read`），使观测可按任务粒度溯源；网关会把
       它作为**显式标注的任务维度**转发进记录（结构性元数据，不是身份声明）。
@@ -191,7 +191,7 @@ class ReadRequest(StrictModel):
             `None` 表示未声明（未知）。真正落档的 `initiator` 由可信网关绑定。
         proposer: 规划方自述的**提议者**身份提示；**不可信、不落档**，
             `None` 表示未声明。用于区分“谁要求读”与“谁发起了读”。
-        task_ref: 本次读取服务的验证任务引用（`assignment_ref` / Goal 身份）；
+        task_ref: 本次读取服务的验证任务或 Scoping 委派引用；
             生产链路由验证宿主在授权点标注；网关作为任务维度转发进记录
             （结构性溯源元数据，不是身份声明、不是授权依据）。
     """

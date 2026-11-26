@@ -162,6 +162,8 @@ def build_context_pack(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
     new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
+    requested_relations = set(selection.relation_refs)
+    recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
     relation_summaries: list[RelationSummary] = []
     for relation in network_view.relations:
         if (
@@ -173,7 +175,11 @@ def build_context_pack(
             *relation.source_object.identity.values(),
             *relation.target_object.identity.values(),
         )
-        if hints & _normalized(identities):
+        if (
+            relation.relation_id in requested_relations
+            or recent_read_refs.intersection(relation.source_refs)
+            or hints & _normalized(identities)
+        ):
             relation_summaries.append(
                 RelationSummary(
                     relation=relation, epoch_match=_epoch_match(relation.version_anchor, target)
@@ -181,6 +187,8 @@ def build_context_pack(
             )
     relation_summaries.sort(
         key=lambda item: (
+            item.relation.relation_id not in requested_relations,
+            not recent_read_refs.intersection(item.relation.source_refs),
             item.relation.relation_id not in new_relations,
             item.epoch_match is not EpochMatch.MATCH,
         )

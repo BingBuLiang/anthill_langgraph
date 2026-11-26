@@ -24,6 +24,7 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
+from anthill.contracts.scoping import ScopingResult
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -36,6 +37,7 @@ class ContextPackFocus(StrictModel):
     # 请求按证据 ID 投影**已提交**证据的明细（如被裁剪的 prefix-list 条目 /
     # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
     evidence_detail_ids: tuple[FocusRef, ...] = ()
+    relation_refs: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
 
 
@@ -508,6 +510,7 @@ class ContextPack(StrictModel):
     discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
     observation_summary: tuple[ObservationSummary, ...] = ()
+    scoping_result: ScopingResult | None = None
     retained_spans: tuple[EvidenceSpan, ...] = ()
     evidence_access_options: dict[str, JsonValue] = {}
     evidence_access_feedback: dict[str, JsonValue] | None = None
