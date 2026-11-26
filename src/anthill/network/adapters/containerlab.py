@@ -8,7 +8,7 @@ ReadRequest
   -> 编译白名单 FRR 命令（固定 argv）
   -> docker inspect 核对实验标签 / 节点标签 / 运行状态 -> 容器 ID
   -> docker --host <endpoint> exec <容器 ID> vtysh ...
-  -> 解析回显 -> ObservationRecord
+  -> 归档原始字节 -> 可选解析 -> ObservationRecord
 ```
 
 **不变量**
@@ -17,10 +17,10 @@ ReadRequest
    只记录执行失败，不尝试修复。
 2. **设备来自运行时发现**：设备必须出现在 ``docker ps`` 的 Containerlab 标签清单中，
    适配器不使用硬编码容器名。
-3. **执行状态与语义事实解耦（INV-04）**：超时、连接失败、命令失败、回显不可识别
-   都是执行层结果，绝不表示“没有该路由”或“邻居不存在”。
+3. **执行状态与语义事实解耦（INV-04）**：超时、连接失败和命令失败是执行层结果；
+   回显不可识别是解析结果，绝不表示“没有该路由”或“邻居不存在”。
 4. **回显不做补全**：成功回显交由 :mod:`anthill.network.frr` 归一化为能力载荷；
-   无法确认作用域时记录失败，而不是返回空集合冒充“无数据”。
+   无法确认作用域时记录解析失败，而不是返回空集合冒充“无数据”。
 5. **版本标签来自接入快照**：成功载荷会并入接入时固定的
    ``config_epoch`` / ``state_epoch``（见 `LabSnapshot`），使同一 Case 内的证据
    可通过 L2 适用性检查；这两个标签是接入标识，不是从设备读出的配置版本。
@@ -34,6 +34,12 @@ from uuid import uuid4
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.network import ReadRequest
+from anthill.contracts.observations import (
+    ArchiveStatus,
+    NormalizationStatus,
+    OutputStream,
+    RawOutputRef,
+)
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.containerlab import (
     Capture,
@@ -44,6 +50,7 @@ from anthill.network.containerlab import (
     is_frr_image,
 )
 from anthill.network.frr import FrrCommand, compile_read, parse_read, salvage_truncated_read
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 _EXCERPT_BYTES = 4096
 
@@ -75,10 +82,15 @@ class ContainerlabReadGateway:
         topology: ContainerlabTopology,
         transport: DockerExecTransport,
         snapshot: LabSnapshot | None = None,
+        *,
+        raw_outputs: RawOutputStore | None = None,
+        raw_only_operations: frozenset[str] = frozenset(),
     ) -> None:
         self.topology = topology
         self.transport = transport
         self.snapshot = snapshot
+        self.raw_outputs = raw_outputs
+        self.raw_only_operations = raw_only_operations
 
     @property
     def identity(self) -> str:
@@ -110,36 +122,103 @@ class ContainerlabReadGateway:
         command = compile_read(request)
         started = datetime.now(UTC)
         query_dispatched = False
-        truncated = False
         try:
             node = await self._verified_node(device)
             query_dispatched = True
             capture = await self.transport.exec_read_only(node.container_id, command.argv())
-            truncated = capture.truncated
-            payload, truncated = self._payload(command, capture)
         except _AdapterFailure as failure:
             return self._record(
                 request, failure.status, failure.error_code, failure.payload,
-                truncated=truncated or failure.error_code == "OUTPUT_TRUNCATED", started_at=started,
-                query_dispatched=query_dispatched,
+                started_at=started, query_dispatched=query_dispatched,
             )
         except TimeoutError:
-            # 传输层内部已把超时归一化；此处只防御未归一的实现。
             return self._record(
-                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {}, started_at=started,
-                query_dispatched=query_dispatched,
+                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {},
+                started_at=started, query_dispatched=query_dispatched,
             )
-        if self.snapshot is not None:
-            payload = payload | self.snapshot.stamp()
-        return self._record(
-            request,
-            ObservationStatus.SUCCEEDED,
-            None,
-            payload,
-            truncated=truncated,
-            started_at=started,
-            query_dispatched=query_dispatched,
+
+        status = {
+            "SUCCESS": ObservationStatus.SUCCEEDED,
+            "TIMEOUT": ObservationStatus.TIMED_OUT,
+        }.get(capture.status, ObservationStatus.FAILED)
+        if capture.status == "OUTPUT_TRUNCATED" and capture.exit_code == 0:
+            status = ObservationStatus.SUCCEEDED
+        error = None if capture.status == "SUCCESS" else (
+            "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
         )
+
+        refs: tuple[RawOutputRef, ...] = ()
+        archive_status: ArchiveStatus = "UNAVAILABLE"
+        archive_error = None
+        normalization: NormalizationStatus = "NOT_ATTEMPTED"
+        normalization_error = None
+        payload = (
+            {"command": command.command}
+            if capture.status not in {"SUCCESS", "OUTPUT_TRUNCATED"} else {}
+        )
+        if self.snapshot is not None:
+            payload.update(self.snapshot.stamp())
+        try:
+            refs = self._archive(capture)
+        except RawOutputError as exc:
+            archive_status, archive_error = "FAILED", str(exc)
+        else:
+            if refs and self.raw_outputs is not None:
+                archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
+            if capture.status in {"SUCCESS", "OUTPUT_TRUNCATED"}:
+                parsed, normalization, normalization_error = self._normalize(
+                    command, capture, raw_only=request.operation in self.raw_only_operations,
+                )
+                payload = parsed | payload
+
+        return self._record(
+            request, status, error, payload, truncated=capture.truncated,
+            query_dispatched=True, started_at=started, exit_code=capture.exit_code,
+            raw_archive_status=archive_status, raw_archive_error=archive_error,
+            raw_output_refs=refs, normalization_status=normalization,
+            normalization_error=normalization_error,
+        )
+
+    def _archive(self, capture: Capture) -> tuple[RawOutputRef, ...]:
+        if self.raw_outputs is None or not capture.streams_observed:
+            return ()
+        streams: tuple[tuple[OutputStream, bytes, bool], ...] = (
+            ("stdout", capture.stdout, capture.stdout_truncated),
+            ("stderr", capture.stderr, capture.stderr_truncated),
+        )
+        unknown_truncation = capture.truncated and not (
+            capture.stdout_truncated or capture.stderr_truncated
+        )
+        return tuple(
+            RawOutputRef(
+                stream=stream, digest=self.raw_outputs.put(data), captured_bytes=len(data),
+                capture_complete=(
+                    None if unknown_truncation else capture.streams_completed and not truncated
+                ),
+                truncated=truncated,
+            )
+            for stream, data, truncated in streams
+            if data or (capture.streams_completed and not unknown_truncation) or truncated
+        )
+
+    @staticmethod
+    def _normalize(
+        command: FrrCommand, capture: Capture, *, raw_only: bool,
+    ) -> tuple[dict, NormalizationStatus, str | None]:
+        if raw_only:
+            return {}, "UNSUPPORTED", "PARSER_UNAVAILABLE"
+        try:
+            if capture.truncated:
+                salvaged = salvage_truncated_read(command, capture.stdout)
+                if salvaged is None:
+                    return {}, "FAILED", "OUTPUT_TRUNCATED"
+                return salvaged, "PARTIAL", None
+            return parse_read(command, capture.stdout), "READY", None
+        except (ValueError, KeyError, TypeError):
+            return {}, "FAILED", "DEVICE_OUTPUT_UNRECOGNISED"
+        except Exception:
+            # Parser failures retain the raw source without copying its content into logs.
+            return {}, "FAILED", "PARSER_FAILED"
 
     # ------------------------------------------------------------------ steps
 
@@ -187,63 +266,6 @@ class ContainerlabReadGateway:
             )
         return node
 
-    @staticmethod
-    def _payload(command: FrrCommand, capture: Capture) -> tuple[dict, bool]:
-        r"""把 Docker 执行结果转换为观测载荷。
-
-        Returns:
-            `(载荷, 是否截断)`。截断是**传输层事实**，与载荷声明的解析完整性
-            （`completeness`）分开：截断后仍能打捞出完整目标条目时，载荷是
-            `PARTIAL`，而这里的标记保留 `OUTPUT_TRUNCATED` 的诊断信息。
-
-        Raises:
-            _AdapterFailure: 执行失败、超时、越权，或截断且**无法安全打捞**时。
-        """
-        if capture.status == "TIMEOUT":
-            raise _AdapterFailure(
-                ObservationStatus.TIMED_OUT, "COMMAND_TIMEOUT", {"command": command.command}
-            )
-        if capture.status == "OUTPUT_TRUNCATED":
-            # 截断不等于失败：先尝试从保留前缀里打捞“可证明完整”的单条记录。
-            # 打捞结果是 PARTIAL，永远不足以证明“不存在”；打捞不出来就仍然失败，
-            # 不用半截数据猜状态。
-            salvaged = salvage_truncated_read(command, capture.stdout)
-            if salvaged is None:
-                raise _AdapterFailure(
-                    ObservationStatus.FAILED,
-                    "OUTPUT_TRUNCATED",
-                    {"command": command.command, "stdout": _excerpt(capture.stdout)},
-                )
-            return salvaged, True
-        if capture.status == "CONNECTION_FAILED":
-            raise _AdapterFailure(
-                ObservationStatus.FAILED,
-                "CONNECTION_FAILED",
-                {"command": command.command, "stderr": _excerpt(capture.stderr)},
-            )
-        if capture.status != "SUCCESS":
-            raise _AdapterFailure(
-                ObservationStatus.FAILED,
-                capture.status,
-                {
-                    "command": command.command,
-                    "exit_code": capture.exit_code,
-                    "stderr": _excerpt(capture.stderr),
-                },
-            )
-        try:
-            return parse_read(command, capture.stdout), False
-        except (ValueError, KeyError, TypeError) as exc:
-            raise _AdapterFailure(
-                ObservationStatus.FAILED,
-                "DEVICE_OUTPUT_UNRECOGNISED",
-                {
-                    "command": command.command,
-                    "reason": str(exc),
-                    "stdout": _excerpt(capture.stdout),
-                },
-            ) from exc
-
     # ---------------------------------------------------------------- records
 
     @staticmethod
@@ -256,6 +278,12 @@ class ContainerlabReadGateway:
         query_dispatched: bool | None = None,
         *,
         started_at: datetime | None = None,
+        exit_code: int | None = None,
+        raw_archive_status: ArchiveStatus = "UNAVAILABLE",
+        raw_archive_error: str | None = None,
+        raw_output_refs: tuple[RawOutputRef, ...] = (),
+        normalization_status: NormalizationStatus = "NOT_ATTEMPTED",
+        normalization_error: str | None = None,
     ) -> ObservationRecord:
         ended = datetime.now(UTC)
         return ObservationRecord(
@@ -273,6 +301,12 @@ class ContainerlabReadGateway:
             request=request.model_copy(deep=True),
             truncated=truncated,
             query_dispatched=query_dispatched,
+            exit_code=exit_code,
+            raw_archive_status=raw_archive_status,
+            raw_archive_error=raw_archive_error,
+            raw_output_refs=raw_output_refs,
+            normalization_status=normalization_status,
+            normalization_error=normalization_error,
         )
 
 

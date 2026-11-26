@@ -114,6 +114,7 @@ def recover_discovery(
         network_view = tx.network_view(case_id)
         evidence = tx.evidence(case_id)
         executions = tx.executions(case_id)
+        observations = tx.observations(case_id)
         binding = tx.discovery_binding(case_id)
         history = {
             record.evidence_id: record for record in tx.evidence(case_id, include_invalid=True)
@@ -142,6 +143,7 @@ def recover_discovery(
             budget_stage="DISCOVERY",
             epochs=epochs,
             discovery=feedback,
+            observations=observations,
         ),
         binding=binding,
         query_history=tuple(query_history.values()),

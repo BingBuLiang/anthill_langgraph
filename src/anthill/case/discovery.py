@@ -627,6 +627,8 @@ def commit_discovery(
         records = ()
     else:
         evidence_status = interpretation.status
+        if observation.raw_archive_error or observation.normalization_status == "FAILED":
+            processing_error = interpretation.error_code
         records = interpretation.records
         for record in records:
             ledger.append_once(record)
@@ -981,6 +983,8 @@ async def run_context_discovery(
         increments.append(commit.increment)
         evidence_delta.extend(fresh_evidence)
         relation_delta.extend(fresh_relations)
+        if observation.raw_archive_status == "FAILED":
+            break
 
     if evidence_delta or relation_delta:
         answered: set[str] = set()

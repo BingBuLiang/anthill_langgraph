@@ -327,12 +327,19 @@ class HypothesisVerificationAgent:
                     new_evidence = False
                     continue
                 self._host.finish_read(assignment, request, observation)
-                if observation.status is not ObservationStatus.SUCCEEDED:
+                if issue := observation.raw_archive_error or observation.normalization_error:
+                    acquisition_gaps.add(issue)
+                    annotate_acquisition_failure(None, issue, served)
+                elif (observation.status is not ObservationStatus.SUCCEEDED
+                      and not observation.has_partial_normalization):
                     failure = observation.error_code or observation.status.value
                     acquisition_gaps.add(f"READ_FAILED: {failure}")
                     annotate_acquisition_failure(observation.status, failure, served)
                 statuses.append(interpreted.status.value)
                 coverages.append(interpreted.coverage)
+                if observation.raw_archive_status == "FAILED":
+                    stop = "RAW_OUTPUT_ARCHIVE_FAILED"
+                    break
                 new_evidence = self._host.record_observation(observation, interpreted.records)
                 if new_evidence:
                     rejected_batches.clear()

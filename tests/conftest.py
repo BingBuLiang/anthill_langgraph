@@ -47,8 +47,13 @@ _FAKE_DOCKER = textwrap.dedent(
         raise SystemExit(126)
 
     time.sleep(float(step.get("delay", 0)))
-    sys.stdout.write(step.get("stdout", ""))
-    sys.stderr.write(step.get("stderr", ""))
+    for stream in ("stdout", "stderr"):
+        pipe = getattr(sys, stream).buffer
+        content = step.get(stream + "_hex")
+        pipe.write(bytes.fromhex(content) if content is not None
+                   else step.get(stream, "").encode("utf-8"))
+        pipe.flush()
+    time.sleep(float(step.get("post_delay", 0)))
     raise SystemExit(int(step.get("code", 0)))
     '''
 )

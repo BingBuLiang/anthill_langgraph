@@ -308,6 +308,8 @@ def supersede_stale_evidence(
     if observation is not None and observation.operation == READ_DEVICE_CONFIG:
         if observation.case_id != case_id or observation.status is not ObservationStatus.SUCCEEDED:
             return ()
+        if observation.normalization_status not in {None, "READY", "PARTIAL"}:
+            return ()
         snapshot = ConfigSnapshotResponse.model_validate(observation.payload)
         if snapshot.completeness is not CoverageCompleteness.COMPLETE:
             return ()

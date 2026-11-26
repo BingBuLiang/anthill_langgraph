@@ -1,0 +1,202 @@
+"""Case-local raw bytes. Authority to use a blob comes from its committed Observation."""
+
+import os
+import re
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.observations import RawOutputRef
+
+MAX_CAPTURE_BYTES = 1_048_576
+MAX_WINDOW_BYTES = 4096
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class RawOutputError(ContractViolation):
+    """Unavailable, corrupt or otherwise unsafe raw material."""
+
+
+@dataclass(frozen=True, slots=True)
+class RawOutputWindow:
+    start_byte: int
+    data: bytes
+    scanned_bytes: int
+    start_line: int | None = None
+    observation_id: str | None = None
+    ref: RawOutputRef | None = None
+
+    @property
+    def end_byte(self) -> int:
+        return self.start_byte + len(self.data)
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace")
+
+
+@contextmanager
+def _directory(
+    name: str | Path, *, parent: int | None = None, create: bool = False,
+) -> Iterator[int]:
+    if create:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if parent is not None and os.fstat(fd).st_mode & 0o077:
+            raise RawOutputError("RAW_OUTPUT_UNSAFE_DIRECTORY")
+        if create and parent is not None:
+            os.fsync(parent)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class RawOutputStore:
+    def __init__(self, root: Path, case_id: str, *, persistent: bool = True) -> None:
+        self.persistent = persistent
+        self._root = root
+        self._case = sha256(case_id.encode()).hexdigest()
+
+    @contextmanager
+    def _base(self, *, create: bool = False) -> Iterator[int]:
+        with (
+            _directory(self._root.parent) as parent,
+            _directory(self._root.name, parent=parent, create=create) as root,
+            _directory(self._case, parent=root, create=create) as case,
+            _directory("sha256", parent=case, create=create) as base,
+        ):
+            yield base
+
+    @staticmethod
+    def _read(blob_dir: int, digest: str, size: int) -> bytes:
+        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=blob_dir)
+        with os.fdopen(fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                raise RawOutputError("RAW_OUTPUT_UNSAFE_FILE")
+            if metadata.st_size != size:
+                raise RawOutputError("RAW_OUTPUT_SIZE_MISMATCH")
+            data = stream.read(size + 1)
+        if len(data) != size or sha256(data).hexdigest() != digest:
+            raise RawOutputError("RAW_OUTPUT_DIGEST_MISMATCH")
+        return data
+
+    @staticmethod
+    def _publish(blob_dir: int, digest: str, data: bytes) -> None:
+        temp = f".{uuid4().hex}.tmp"
+        fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=blob_dir)
+        try:
+            with os.fdopen(fd, "w+b") as stream:
+                stream.write(data)
+                stream.flush()
+                stream.seek(0)
+                captured = stream.read(len(data) + 1)
+                if len(captured) != len(data) or sha256(captured).hexdigest() != digest:
+                    raise RawOutputError("RAW_OUTPUT_STAGING_MISMATCH")
+                os.fsync(stream.fileno())
+            os.link(temp, digest, src_dir_fd=blob_dir, dst_dir_fd=blob_dir)
+        finally:
+            os.unlink(temp, dir_fd=blob_dir)
+
+    def put(self, data: bytes) -> str:
+        if len(data) > MAX_CAPTURE_BYTES:
+            raise RawOutputError("RAW_OUTPUT_CAPTURE_LIMIT")
+        digest = sha256(data).hexdigest()
+        try:
+            with self._base(create=True) as base, _directory(
+                digest[:2], parent=base, create=True,
+            ) as blob_dir:
+                try:
+                    self._read(blob_dir, digest, len(data))
+                except FileNotFoundError:
+                    try:
+                        self._publish(blob_dir, digest, data)
+                    except FileExistsError:
+                        # A concurrent publisher won. Verify the bytes through one descriptor.
+                        pass
+                    self._read(blob_dir, digest, len(data))
+                os.fsync(blob_dir)
+        except OSError as exc:
+            raise RawOutputError("RAW_OUTPUT_WRITE_FAILED") from exc
+        return digest
+
+    def _verified(self, digest: str, size: int) -> bytes:
+        if (
+            not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+            or type(size) is not int or not 0 <= size <= MAX_CAPTURE_BYTES
+        ):
+            raise RawOutputError("RAW_OUTPUT_INVALID_REFERENCE")
+        try:
+            with self._base() as base, _directory(digest[:2], parent=base) as blob_dir:
+                return self._read(blob_dir, digest, size)
+        except FileNotFoundError as exc:
+            raise RawOutputError("RAW_OUTPUT_MISSING") from exc
+        except OSError as exc:
+            raise RawOutputError("RAW_OUTPUT_READ_FAILED") from exc
+
+    def read_range(self, digest: str, size: int, start: int, end: int) -> RawOutputWindow:
+        if any(type(value) is not int for value in (start, end, size)) or not (
+            0 <= start <= end <= size and end - start <= MAX_WINDOW_BYTES
+        ):
+            raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
+        data = self._verified(digest, size)
+        return RawOutputWindow(start, data[start:end], len(data))
+
+    def read_lines(
+        self, digest: str, size: int, line: int, *, before: int = 0, after: int = 0,
+    ) -> RawOutputWindow:
+        """Return a window of LF-delimited lines with 1-based line numbers."""
+        if any(type(value) is not int for value in (line, before, after)) or not (
+            line >= 1 and 0 <= before <= 100 and 0 <= after <= 100
+        ):
+            raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
+        data = self._verified(digest, size)
+        first = max(1, line - before)
+        start = center = 0
+        for current in range(1, line):
+            newline = data.find(b"\n", center)
+            if newline < 0 or newline + 1 == size:
+                raise RawOutputError("RAW_OUTPUT_LINE_MISSING")
+            center = newline + 1
+            if current + 1 == first:
+                start = center
+        if size == 0:
+            raise RawOutputError("RAW_OUTPUT_LINE_MISSING")
+        end = center
+        for _ in range(after + 1):
+            newline = data.find(b"\n", end)
+            end = size if newline < 0 else newline + 1
+            if end == size:
+                break
+        # Prefer the requested line when preceding context alone would fill the window.
+        if center - start >= MAX_WINDOW_BYTES:
+            start, first = center, line
+        return RawOutputWindow(start, data[start:min(end, start + MAX_WINDOW_BYTES)], size, first)
+
+    def digests(self) -> frozenset[str]:
+        """Read-only inventory for orphan auditing. Ignores staging files."""
+        try:
+            with self._base() as base:
+                found: set[str] = set()
+                for shard in os.listdir(base):
+                    if not re.fullmatch(r"[0-9a-f]{2}", shard):
+                        continue
+                    with _directory(shard, parent=base) as blob_dir:
+                        found.update(
+                            name for name in os.listdir(blob_dir)
+                            if name.startswith(shard) and _SHA256.fullmatch(name)
+                        )
+                return frozenset(found)
+        except FileNotFoundError:
+            return frozenset()
+        except OSError as exc:
+            raise RawOutputError("RAW_OUTPUT_INVENTORY_FAILED") from exc

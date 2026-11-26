@@ -148,7 +148,19 @@ class ObservationInterpreter:
         """
         if not observation.matches_request(request):
             raise ObservationProcessingError(observation.observation_id, "request mismatch")
-        if observation.status is not ObservationStatus.SUCCEEDED:
+        if observation.raw_archive_status == "FAILED":
+            return InterpretationResult(
+                status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
+            )
+        if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
+            return InterpretationResult(
+                status=(EvidenceReadStatus.UNSUPPORTED
+                        if observation.normalization_status == "UNSUPPORTED"
+                        else EvidenceReadStatus.ERROR),
+                error_code=observation.normalization_error,
+            )
+        partial = observation.has_partial_normalization
+        if observation.status is not ObservationStatus.SUCCEEDED and not partial:
             status = {
                 ObservationStatus.PERMISSION_DENIED: EvidenceReadStatus.BLOCKED,
                 ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
@@ -160,7 +172,11 @@ class ObservationInterpreter:
                 status=status,
                 error_code=observation.error_code,
             )
-        if observation.error_code is not None:
+        if observation.normalization_status == "NOT_ATTEMPTED":
+            return InterpretationResult(
+                status=EvidenceReadStatus.INCOMPLETE, error_code=observation.normalization_error,
+            )
+        if observation.error_code is not None and not partial:
             raise ObservationProcessingError(observation.observation_id, "unexpected tool error")
 
         try:

@@ -753,6 +753,17 @@ def test_open_need_triggers_one_authorized_discovery_read(
         assert "assessment: PARTIAL (INCOMPLETE_COVERAGE)" in answer
         assert "[ACTIVE]" in answer
     pack = result["context_pack"]
+    (observation,) = pack["observation_summary"]
+    assert observation["raw_archive_status"] == "AVAILABLE"
+    assert observation["normalization_status"] == "READY"
+    raw_store = SQLiteDomainStore(state_db)
+    with raw_store.transaction(write=False) as tx:
+        case = tx.get(result["case_id"])
+    stdout = raw_store.read_raw_output(
+        case, observation["observation_id"], "stdout",
+        byte_range=(0, len(scenario_data["exec"]["stdout"].encode())),
+    )
+    assert stdout.data == scenario_data["exec"]["stdout"].encode()
     feedback = pack["discovery_feedback"]
     assert pack["budget_stage"] == "DISCOVERY"
     assert pack["remaining_budget"] == {"NETWORK_READ": 1}
@@ -3035,7 +3046,10 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
 
     case_id = "case:p0a"
     raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
-    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
+    warning = (
+        "% Can't open configuration file /etc/frr/vtysh.conf due to 'No such file or directory'."
+    )
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw, "stderr": warning}})
     environment = LabEnvironment.from_env(
         dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
     )
@@ -3108,6 +3122,21 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                     (observation,) = tx.observations(case_id)
                     assert observation.observation_id == source
                     assert observation.initiator == "diagnosis.general"
+                    case = tx.get(case_id)
+                    assert observation.raw_archive_status == "AVAILABLE"
+                    assert observation.normalization_status == "READY"
+                    assert len(observation.raw_output_refs) == 2
+                    for ref, expected in zip(observation.raw_output_refs,
+                                             (raw.encode(), warning.encode()), strict=True):
+                        assert ref.capture_complete is True
+                        window = store.read_raw_output(
+                            case, source, ref.stream, byte_range=(0, ref.captured_bytes),
+                        )
+                        assert window.data == expected and window.ref == ref
+                (summary,) = context.observation_summary
+                assert summary.observation_id == source
+                assert summary.raw_archive_status == "AVAILABLE"
+                with store.transaction(write=False) as tx:
                     assert {e.evidence_id for e in tx.evidence(case_id)} == set(
                         feedback.evidence_refs
                     )
@@ -3187,6 +3216,7 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
     assert len(reads) == (2 if mode == "invalidated" else 1)
     assert reads[0][-1] == "show running-config bgp"
     with store.transaction(write=False) as tx:
+        final_case = tx.get(case_id)
         observation, *supplementary = tx.observations(case_id)
         evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
         findings = tx.findings(case_id)
@@ -3207,6 +3237,15 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
         assert report.finding_refs == (finding.finding_id,)
     else:
         assert any(row.assertion_truth is TruthValue.UNKNOWN for row in findings)
+        assert supplementary[0].observation_id != observation.observation_id
+        assert supplementary[0].raw_output_refs == observation.raw_output_refs
+        assert len(store.raw_outputs(case_id).digests()) == 2
+        assert not store.orphan_raw_digests(case_id)
+        historical = store.read_raw_output(
+            final_case, observation.observation_id, "stdout", byte_range=(0, len(raw.encode())),
+        )
+        assert historical.data == raw.encode()
+        assert cited not in evidence
     assert result.context_pack is not None
     assert result.context_pack.epistemic_state.hypotheses[0].ref == "H1"
 
@@ -3368,8 +3407,11 @@ async def test_p0a_direct_read_guards_and_feedback(
                 }]
             if mode in {"unreachable", "parser", "timeout", "repeat-failure"}:
                 assert context.read_feedback is not None
-                assert context.read_feedback.status == ("TIMED_OUT" if mode == "timeout"
-                                                       else "FAILED")
+                expected_execution = (
+                    "TIMED_OUT" if mode == "timeout"
+                    else "SUCCEEDED" if mode in {"parser", "repeat-failure"} else "FAILED"
+                )
+                assert context.read_feedback.status == expected_execution
                 assert context.read_feedback.error_code == reason
                 assert not context.read_feedback.evidence_refs and not context.finding_summary
                 if mode == "repeat-failure":
@@ -3406,6 +3448,8 @@ async def test_p0a_direct_read_guards_and_feedback(
         assert result.status is CaseStatus.FAILED
         assert len(reads) == 1 and len(budget.reservations) == 1
         assert not observations and not evidence and not ledger.active_for_case(case_id)
+        assert store.orphan_raw_digests(case_id) == store.raw_outputs(case_id).digests()
+        assert store.orphan_raw_digests(case_id)
         assert roles.count("diagnosis.general") == 1
         failed = next(e["payload"] for e in result.diagnosis_trace
                       if e["kind"] == "diagnosis_failed")
@@ -3430,3 +3474,116 @@ async def test_p0a_direct_read_guards_and_feedback(
             if event["kind"] == "diagnosis_turn_rejected"
         ]
         assert str(rejected["reason"]).startswith(reason)
+
+
+@pytest.mark.parametrize("mode", ["unsupported", "parser-crash", "archive-failure", "ephemeral"])
+async def test_p0b_raw_config_observation_without_normalized_evidence(
+    tmp_path, monkeypatch, fake_docker, mode,
+) -> None:
+    from dataclasses import replace
+    from hashlib import sha256
+
+    from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+
+    stdout = b"\r\n\x1b[31m" + "interface Vlanif120 备注\r\n".encode() + b" ip address \xff\r\n"
+    fake_docker.configure(scenario(present=False) | {"exec": {"stdout_hex": stdout.hex()}})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    execution_modes = {"unsupported", "ephemeral"}
+    if mode in execution_modes:
+        environment = replace(environment, raw_only_operations=frozenset({"READ_DEVICE_CONFIG"}))
+    elif mode == "parser-crash":
+        def crash(*_args):
+            raise RuntimeError("synthetic parser exception")
+
+        monkeypatch.setattr("anthill.network.adapters.containerlab.parse_read", crash)
+    else:
+        def fail(*_args):
+            raise RawOutputError("RAW_OUTPUT_WRITE_FAILED")
+
+        monkeypatch.setattr(RawOutputStore, "put", fail)
+
+    store = SQLiteDomainStore(tmp_path / "p0b.sqlite")
+    case_id = "case:p0b"
+    normalization = (
+        "UNSUPPORTED" if mode in execution_modes
+        else "NOT_ATTEMPTED" if mode == "archive-failure" else "FAILED"
+    )
+    archive = (
+        "FAILED" if mode == "archive-failure"
+        else "EPHEMERAL" if mode == "ephemeral" else "AVAILABLE"
+    )
+
+    class Model:
+        async def propose[T: BaseModel](
+            self, role: str, _instructions: str, payload: object, schema: type[T],
+        ) -> T:
+            assert isinstance(payload, dict)
+            if role == "diagnosis.scoping":
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+            assert role == "diagnosis.general"
+            empty = {"hypotheses": [], "critical_unknowns": []}
+            if payload["diagnosis_revision"] == 0:
+                return schema.model_validate(empty | {
+                    "read_network": {
+                        "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                        "args": {"section": "bgp"}, "purpose": "Inspect the reported device.",
+                    },
+                })
+
+            context = ContextPack.model_validate(payload["context_pack"])
+            assert context.read_feedback is not None
+            assert context.read_feedback.status == "SUCCEEDED"
+            assert not context.evidence_summary and not context.finding_summary
+            (summary,) = context.observation_summary
+            assert summary.observation_id == context.read_feedback.observation_id
+            assert summary.status == "SUCCEEDED" and summary.error_code is None
+            assert summary.normalization_status == normalization
+            assert summary.raw_archive_status == archive
+            if mode == "archive-failure":
+                assert payload["required_stop"] == "RAW_OUTPUT_ARCHIVE_FAILED"
+                assert not summary.raw_output_refs
+                assert summary.raw_archive_error == "RAW_OUTPUT_WRITE_FAILED"
+            else:
+                out, err = summary.raw_output_refs
+                assert out.digest == sha256(stdout).hexdigest()
+                assert err.digest == sha256(b"").hexdigest() and err.captured_bytes == 0
+                assert out.capture_complete and err.capture_complete
+            assert "Vlanif" not in json.dumps(payload["context_pack"])
+            return schema.model_validate(empty | {"abstain": "No applicable semantic evidence."})
+
+    result = await VerificationCaseApplication(
+        environment=environment, domain_store=store if mode != "ephemeral" else None,
+        model_factory=lambda _: Model(), discovery_reads=0,
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="p0b",
+        question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert len([call for call in fake_docker.calls() if "vtysh" in call]) == 1
+    if mode == "ephemeral":
+        with store.transaction(write=False) as tx:
+            assert not tx.observations(case_id)
+        return
+
+    reopened = SQLiteDomainStore(store.path)
+    with reopened.transaction(write=False) as tx:
+        case = tx.get(case_id)
+        (observation,) = tx.observations(case_id)
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used == {BudgetResource.NETWORK_READ: 1}
+        assert not tx.findings(case_id) and not tx.evidence(case_id)
+    assert observation.exit_code == 0 and observation.normalization_status == normalization
+    if mode == "archive-failure":
+        with pytest.raises(RawOutputError, match="RAW_OUTPUT_UNAVAILABLE"):
+            reopened.read_raw_output(case, observation.observation_id, "stdout", byte_range=(0, 0))
+    else:
+        window = reopened.read_raw_output(
+            case, observation.observation_id, "stdout", byte_range=(0, len(stdout)),
+        )
+        assert window.data == stdout and window.scanned_bytes == len(stdout)
+        assert window.ref == observation.raw_output_refs[0]
+        assert not reopened.orphan_raw_digests(case_id)
+        if mode == "parser-crash":
+            assert observation.normalization_error == "PARSER_FAILED"

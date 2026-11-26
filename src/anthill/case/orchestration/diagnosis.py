@@ -612,6 +612,8 @@ async def run_diagnosis(
     pending_verification: DiagnosisTurn | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     read_feedback: ReadFeedback | None = None
+    committed_observations = list(discovery.observations if discovery else ())
+    archive_failed = any(o.raw_archive_status == "FAILED" for o in committed_observations)
     uncommitted_read: ReadFeedback | None = None
     read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]] = {}
     interpreter = ObservationInterpreter(capabilities)
@@ -711,6 +713,7 @@ async def run_diagnosis(
             epochs=epochs,
             findings=pairs,
             read_feedback=read_feedback,
+            observations=committed_observations,
             discovery=(
                 discovery if discovery is not None and discovery.scope == scope
                 and discovery.context == case_context and discovery.network_view == network_context
@@ -1056,6 +1059,7 @@ async def run_diagnosis(
 
     async def execute_read(proposal: DiagnosisReadProposal) -> None:
         nonlocal pending_read, case, network_context, read_feedback, uncommitted_read
+        nonlocal archive_failed
         pending, pending_read = pending_read, None
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
@@ -1096,6 +1100,10 @@ async def run_diagnosis(
             "role": "diagnosis.general",
             "initiator": observation.initiator,
             "executor": observation.executor,
+            "raw_archive_status": observation.raw_archive_status,
+            "raw_archive_error": observation.raw_archive_error,
+            "normalization_status": observation.normalization_status,
+            "normalization_error": observation.normalization_error,
             "case_revision": successor.revision,
             "scope_revision": scope.revision,
             "task_revision": case.task.revision,
@@ -1103,6 +1111,8 @@ async def run_diagnosis(
             "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
         }, commit=commit_read)
         uncommitted_read = None
+        committed_observations.append(observation)
+        archive_failed |= observation.raw_archive_status == "FAILED"
         for record in result.records:
             ledger.append_once(record)
         for invalidation in invalidations:
@@ -1328,7 +1338,7 @@ async def run_diagnosis(
                 tx.append_finding(case.case_id, finding)
 
         def commit(report: VerificationReport | None) -> None:
-            nonlocal network_context
+            nonlocal network_context, archive_failed
             if report is None:
                 trace.append(
                     "verification_interrupted",
@@ -1345,6 +1355,9 @@ async def run_diagnosis(
             trace.append(
                 "verification_report", report.model_dump(mode="json"), commit=persist_verification
             )
+            rows = assembly.observations.all_for_case(case.case_id)
+            committed_observations.extend(rows)
+            archive_failed |= any(row.raw_archive_status == "FAILED" for row in rows)
             network_context = register_relations(network_context, assembly.host.relations).view
             pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
             for ref in report.current_finding_refs:
@@ -1435,6 +1448,8 @@ async def run_diagnosis(
         return VerificationWork(assembly.assignment, worker, commit)
 
     def required_stop() -> str | None:
+        if archive_failed:
+            return "RAW_OUTPUT_ARCHIVE_FAILED"
         if all(budget.available(resource) == 0 for resource in (
             BudgetResource.VERIFY_STEP, BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT,
         )):

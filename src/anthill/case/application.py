@@ -60,9 +60,10 @@ from __future__ import annotations
 
 from asyncio import to_thread
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
@@ -155,6 +156,7 @@ from anthill.network.frr import (
     VRRP_PARSER_VERSION,
 )
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.raw_outputs import RawOutputStore
 from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
 from anthill.verification.predicates import PredicateRegistry, build_first_registry
 from anthill.verification.requirements import EvidenceRequirementResolver
@@ -281,6 +283,17 @@ class VerificationCaseApplication:
             self._semantics_profiles = SemanticsProfileRegistry()
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
+        if self._domain_store is not None:
+            return await self._start(command, self._domain_store.raw_outputs(command.case_id))
+        with TemporaryDirectory(prefix="anthill-raw-") as directory:
+            return await self._start(
+                command, RawOutputStore(Path(directory) / "raw_outputs", command.case_id,
+                                        persistent=False),
+            )
+
+    async def _start(
+        self, command: StartDiagnosisCommand, raw_outputs: RawOutputStore,
+    ) -> CaseRunResult:
         r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
 
         Args:
@@ -301,7 +314,7 @@ class VerificationCaseApplication:
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = containerlab_capabilities()
-        session = await self._environment.connect()
+        session = replace(await self._environment.connect(), raw_outputs=raw_outputs)
 
         trace = DiagnosisTrace(command.case_id, self._domain_store)
         model = self._model_factory(trace) if self._model_factory is not None else None
@@ -389,7 +402,9 @@ class VerificationCaseApplication:
             raise ContractViolation(f"DISCOVERY_BINDING_UNAVAILABLE: {case_id}")
         if binding.query_scope != self._discovery_scope:
             raise ContractViolation(f"DISCOVERY_QUERY_SCOPE_CHANGED: {case_id}")
-        session = await self._environment.connect()
+        session = replace(
+            await self._environment.connect(), raw_outputs=store.raw_outputs(case_id),
+        )
         if (
             session.snapshot is None
             or binding.lab_name != session.topology.lab_name
@@ -812,6 +827,7 @@ class VerificationCaseApplication:
                 budget=assembly.host.budget,
                 budget_stage="VERIFICATION",
                 epochs=epochs,
+                observations=assembly.observations.all_for_case(case.case_id),
                 findings=finding_claims,
             ),
         )

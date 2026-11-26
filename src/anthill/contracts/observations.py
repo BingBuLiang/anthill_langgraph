@@ -7,11 +7,31 @@ Case、Network、Evidence 三方共同引用，不应反向依赖任何实现层
 `anthill.evidence.observations`，并继续导出本模型以兼容既有导入路径。
 """
 
+from typing import Literal, Self
+
 from pydantic import AwareDatetime, Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.network import ReadRequest
+
+OutputStream = Literal["stdout", "stderr"]
+ArchiveStatus = Literal["AVAILABLE", "EPHEMERAL", "UNAVAILABLE", "FAILED"]
+NormalizationStatus = Literal["READY", "PARTIAL", "UNSUPPORTED", "FAILED", "NOT_ATTEMPTED"]
+
+
+class RawOutputRef(StrictModel):
+    stream: OutputStream
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    captured_bytes: int = Field(ge=0)
+    capture_complete: bool | None = None
+    truncated: bool = False
+
+    @model_validator(mode="after")
+    def check_capture(self) -> Self:
+        if self.truncated and self.capture_complete is True:
+            raise ValueError("truncated stream cannot be complete")
+        return self
 
 
 class ObservationRecord(StrictModel):
@@ -84,7 +104,7 @@ class ObservationRecord(StrictModel):
        `ObservationRecord`（附带 `error_code`），确保每次发起的尝试都具备审计与预算核算依据。
 
     3. **原始数据保留与不可变性**：
-       `payload` 保留未经裁切或推导的原始回显（或适配器规范化的基础响应字典）。
+       `raw_output_refs` 指向实际捕获的分流字节，`payload` 可保留规范化载荷及执行元数据。
        后续所有 `EvidenceRecord` 均需保留指向本记录的 `observation_id`，以支持谱系回溯与证据复核。
 
     **特别不能混同的事**
@@ -114,6 +134,9 @@ class ObservationRecord(StrictModel):
     **不得**用来证明“不存在”，只能作为有界正向见证。反过来，
     整体 JSON 被截断到无法安全解析时，`status` 仍应是失败，
     不能拿半截数据猜状态。
+
+    `raw_archive_status=None` 表示历史记录没有归档状态。原始流完整性仅描述
+    Capture 的可见边界。独立的 `normalization_status` 说明结构化载荷是否可用。
 
     **谱系与执行归属（P2-2 / P4）**
 
@@ -176,6 +199,12 @@ class ObservationRecord(StrictModel):
     truncated: bool = False
     # Whether the adapter reached the device query transport, when supported.
     query_dispatched: bool | None = None
+    exit_code: int | None = None
+    raw_archive_status: ArchiveStatus | None = None
+    raw_archive_error: str | None = None
+    raw_output_refs: tuple[RawOutputRef, ...] = ()
+    normalization_status: NormalizationStatus | None = None
+    normalization_error: str | None = None
     initiator: str | None = Field(default=None, min_length=1)
     executor: str | None = Field(default=None, min_length=1)
     task_ref: str | None = Field(default=None, min_length=1)
@@ -189,7 +218,21 @@ class ObservationRecord(StrictModel):
             and self.collection_started_at > self.collection_ended_at
         ):
             raise ValueError("collection window must start at or before it ends")
+        if (self.raw_archive_status in {"AVAILABLE", "EPHEMERAL"}) != bool(self.raw_output_refs):
+            raise ValueError("available archive requires stream references")
+        if len({ref.stream for ref in self.raw_output_refs}) != len(self.raw_output_refs):
+            raise ValueError("raw output streams must be unique")
+        if self.normalization_status == "PARTIAL" and not self.truncated:
+            raise ValueError("partial salvage requires capture truncation")
         return self
+
+    @property
+    def has_partial_normalization(self) -> bool:
+        return (
+            self.truncated and self.normalization_status == "PARTIAL"
+            and self.status in {ObservationStatus.SUCCEEDED, ObservationStatus.FAILED}
+            and self.error_code in {None, "OUTPUT_TRUNCATED"}
+        )
 
     def matches_request(self, request: ReadRequest) -> bool:
         r"""验证本观测记录是否与给定的查询请求在核心维度上严格匹配。

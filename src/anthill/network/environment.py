@@ -53,6 +53,7 @@ from anthill.network.containerlab import (
     validate_lab_name,
 )
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.raw_outputs import RawOutputStore
 
 NETWORK_MODE = "containerlab"
 DEFAULT_DOTENV_PATH = Path(".env")
@@ -122,6 +123,7 @@ class LabEnvironment:
     engine_id: str | None = None
     timeout: float = 20.0
     docker_cli: str | None = None
+    raw_only_operations: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(
@@ -165,6 +167,10 @@ class LabEnvironment:
             docker_endpoint=validate_docker_endpoint(resolved["ANTHILL_DOCKER_ENDPOINT"]),
             engine_id=engine_id,
             docker_cli=docker_cli,
+            raw_only_operations=frozenset(
+                name.strip() for name in resolved.get("ANTHILL_RAW_ONLY_OPERATIONS", "").split(",")
+                if name.strip()
+            ),
         )
 
     def transport(self) -> DockerExecTransport:
@@ -191,6 +197,7 @@ class LabEnvironment:
             topology=ContainerlabTopology(self.lab_name, devices),
             transport=transport,
             engine_id=engine_id,
+            raw_only_operations=self.raw_only_operations,
             snapshot=LabSnapshot.at_attach(
                 self.lab_name, engine_id or self.docker_endpoint, datetime.now(UTC)
             ),
@@ -212,10 +219,15 @@ class ContainerlabSession:
     transport: DockerExecTransport
     engine_id: str | None = None
     snapshot: LabSnapshot | None = None
+    raw_outputs: RawOutputStore | None = None
+    raw_only_operations: frozenset[str] = frozenset()
 
     def adapter(self) -> ContainerlabReadGateway:
         r"""构造只读网关适配器。"""
-        return ContainerlabReadGateway(self.topology, self.transport, self.snapshot)
+        return ContainerlabReadGateway(
+            self.topology, self.transport, self.snapshot, raw_outputs=self.raw_outputs,
+            raw_only_operations=self.raw_only_operations,
+        )
 
     def gateway(
         self,

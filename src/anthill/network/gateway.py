@@ -251,5 +251,7 @@ class GatekeepingReadGateway:
             status=status,
             collected_at=datetime.now(UTC),
             error_code=error_code,
+            raw_archive_status="UNAVAILABLE",
+            normalization_status="NOT_ATTEMPTED",
             request=request,
         )

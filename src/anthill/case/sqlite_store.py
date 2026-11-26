@@ -32,6 +32,7 @@ from anthill.case.discovery_state import (
     DiscoveryBinding,
 )
 from anthill.case.inventory import AttestedInventory
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
@@ -39,11 +40,12 @@ from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecisio
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.evidence.observations import ObservationRecord
 from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore, RawOutputWindow
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
@@ -80,6 +82,63 @@ class SQLiteDomainStore:
                     for statement in migration.strip().rstrip(";").split(";"):
                         db.execute(statement)
                     db.execute(f"PRAGMA user_version = {next_version}")
+
+    def raw_outputs(self, case_id: str) -> RawOutputStore:
+        return RawOutputStore(self.path.with_name(f"{self.path.name}.raw_outputs"), case_id)
+
+    def read_raw_output(
+        self,
+        case: CaseRecord,
+        observation_id: str,
+        stream: OutputStream,
+        *,
+        byte_range: tuple[int, int] | None = None,
+        line: int | None = None,
+        before: int = 0,
+        after: int = 0,
+    ) -> RawOutputWindow:
+        """Read material resolved through a trusted Case and its committed Observation."""
+        with self.transaction(write=False) as tx:
+            try:
+                current = tx.get(case.case_id)
+            except KeyError as exc:
+                raise RawOutputError("RAW_OUTPUT_CASE_NOT_FOUND") from exc
+            if current.task != case.task:
+                raise RawOutputError("RAW_OUTPUT_CASE_CONTEXT_MISMATCH")
+            observation = tx.observation(case.case_id, observation_id)
+        if observation is None:
+            raise RawOutputError("RAW_OUTPUT_OBSERVATION_NOT_COMMITTED")
+        if (
+            observation.raw_archive_status != "AVAILABLE" or observation.request is None
+            or not observation.matches_request(observation.request)
+        ):
+            raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
+        ReadPermissionPolicy(
+            set(current.task.allowed_operations), set(current.task.denied_operations),
+        ).check(current.task, observation.request)
+        ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
+        if ref is None:
+            raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
+        outputs = self.raw_outputs(case.case_id)
+        if byte_range is not None and line is None and before == after == 0:
+            window = outputs.read_range(ref.digest, ref.captured_bytes, *byte_range)
+        elif line is not None and byte_range is None:
+            window = outputs.read_lines(
+                ref.digest, ref.captured_bytes, line, before=before, after=after,
+            )
+        else:
+            raise RawOutputError("RAW_OUTPUT_SELECT_BYTE_RANGE_OR_LINE")
+        return replace(window, observation_id=observation_id, ref=ref)
+
+    def orphan_raw_digests(self, case_id: str) -> frozenset[str]:
+        """Read-only diagnostic snapshot. A publisher may still be committing a reference."""
+        candidates = self.raw_outputs(case_id).digests()
+        with self.transaction(write=False) as tx:
+            tx.get(case_id)
+            referenced = {
+                ref.digest for row in tx.observations(case_id) for ref in row.raw_output_refs
+            }
+        return candidates - referenced
 
     def _connect(self) -> Connection:
         db = connect(self.path, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
@@ -339,6 +398,13 @@ class DomainTransaction:
             "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,)
         )
         return tuple(ObservationRecord.model_validate_json(row["payload"]) for row in rows)
+
+    def observation(self, case_id: str, observation_id: str) -> ObservationRecord | None:
+        row = self._db.execute(
+            "SELECT payload FROM observations WHERE case_id = ? AND observation_id = ?",
+            (case_id, observation_id),
+        ).fetchone()
+        return ObservationRecord.model_validate_json(row["payload"]) if row else None
 
     def append_observation(self, record: ObservationRecord) -> None:
         self._db.execute(

@@ -315,7 +315,7 @@ async def test_peer_detail_reads_one_container_frr_session(
     assert fake_docker.calls()[-1][-2:] == ["-c", "show bgp neighbors 192.0.2.2 json"]
 
 
-async def test_peer_detail_for_another_peer_is_not_an_observation(
+async def test_peer_detail_for_another_peer_is_not_normalized(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
     fake_docker.configure(scenario(stdout=peer_detail_json("192.0.2.9")))
@@ -335,8 +335,11 @@ async def test_peer_detail_for_another_peer_is_not_an_observation(
     observation = await session.adapter().read(request)
 
     # 回显讲的是另一个邻居：记为回显不可识别，绝不把它当成目标 Peer 的状态。
-    assert observation.status is ObservationStatus.FAILED
-    assert observation.error_code == "DEVICE_OUTPUT_UNRECOGNISED"
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.error_code is None
+    assert observation.normalization_status == "FAILED"
+    assert observation.normalization_error == "DEVICE_OUTPUT_UNRECOGNISED"
+    assert "peer" not in observation.payload
 
 
 async def test_missing_container_is_an_execution_failure(
@@ -411,7 +414,7 @@ async def test_command_timeout_is_not_reported_as_absence(
 
     assert observation.status is ObservationStatus.TIMED_OUT
     assert observation.error_code == "COMMAND_TIMEOUT"
-    assert set(observation.payload) == {"command"}
+    assert set(observation.payload) == {"command", "config_epoch", "state_epoch"}
 
 
 async def test_unreachable_engine_is_configured_failure(fake_docker) -> None:
@@ -494,3 +497,73 @@ async def test_default_lab_gateway_distinguishes_access_capability_and_parameter
         if index == 2:
             assert observation.error_code == "INVALID_REQUEST"
     assert [call[2] for call in fake_docker.calls()] == ["info", "ps", "inspect"]
+
+
+@pytest.mark.parametrize(
+    "mode", ["timeout", "truncated", "command-failed", "not-captured", "empty"],
+)
+async def test_transport_archives_actual_capture_before_normalization(
+    tmp_path, fake_docker, monkeypatch, mode,
+) -> None:
+    from anthill.network.adapters.containerlab import ContainerlabReadGateway
+    from anthill.network.raw_outputs import RawOutputStore
+
+    prefix = b"\x1b[0m\r\n\xff"
+    raw = prefix * 512 if mode == "truncated" else prefix
+    options = {
+        "timeout": {"stdout_hex": raw.hex(), "post_delay": 5},
+        "truncated": {"stdout_hex": raw.hex()},
+        "command-failed": {"stderr_hex": raw.hex(), "code": 1},
+        "not-captured": {},
+        "empty": {},
+    }[mode]
+    fake_docker.configure(scenario() | {"exec": options})
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    session = await environment.connect()
+    output_store = RawOutputStore(tmp_path / "raw", "case-1")
+    transport = DockerExecTransport(
+        ENDPOINT, executable=str(fake_docker.binary), timeout=2.0,
+        max_stream_bytes=1024 if mode == "truncated" else 4096,
+    )
+    if mode == "not-captured":
+        original_exec = DockerExecTransport.exec_read_only
+
+        async def not_started(self, *args):
+            self._docker = str(tmp_path / "missing-docker")
+            return await original_exec(self, *args)
+
+        monkeypatch.setattr(DockerExecTransport, "exec_read_only", not_started)
+    gateway = ContainerlabReadGateway(
+        session.topology, transport, session.snapshot,
+        raw_outputs=output_store, raw_only_operations=frozenset({"READ_BGP_ROUTE"}),
+    )
+    observation = await gateway.read(route_request())
+    assert observation.normalization_status in {"NOT_ATTEMPTED", "UNSUPPORTED"}
+    streams = {
+        ref.stream: output_store.read_range(ref.digest, ref.captured_bytes, 0, ref.captured_bytes)
+        for ref in observation.raw_output_refs
+    }
+    if mode == "timeout":
+        assert observation.status is ObservationStatus.TIMED_OUT
+        assert set(streams) == {"stdout"} and streams["stdout"].data == raw
+        assert observation.raw_output_refs[0].capture_complete is False
+    elif mode == "truncated":
+        assert observation.truncated
+        assert streams["stdout"].data == raw[:1024]
+        assert observation.raw_output_refs[0].truncated
+    elif mode == "command-failed":
+        assert observation.status is ObservationStatus.FAILED
+        assert streams["stderr"].data == raw
+        assert all(ref.capture_complete is True for ref in observation.raw_output_refs)
+    elif mode == "not-captured":
+        assert observation.status is ObservationStatus.FAILED
+        assert observation.raw_archive_status == "UNAVAILABLE" and not streams
+    else:
+        assert observation.status is ObservationStatus.SUCCEEDED
+        assert {name: window.data for name, window in streams.items()} == {
+            "stdout": b"", "stderr": b"",
+        }
+        assert all(ref.capture_complete is True for ref in observation.raw_output_refs)
+        assert len(output_store.digests()) == 1

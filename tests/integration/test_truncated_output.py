@@ -304,8 +304,10 @@ async def test_truncated_read_keeps_the_witness_and_the_truncation_flag(
 
     observation = await gateway.read(route_request())
 
-    # 传输成功 + 截断标记 + 解析完整性，三者各自独立表达。
-    assert observation.status is ObservationStatus.SUCCEEDED
+    # 进程被截断保护中止，保留独立的部分解析结果。
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "OUTPUT_TRUNCATED"
+    assert observation.normalization_status == "PARTIAL"
     assert observation.truncated is True
     assert observation.payload["completeness"] == CoverageCompleteness.PARTIAL.value
     assert observation.payload["routes"] == [{"prefix": PREFIX}]
@@ -408,13 +410,15 @@ def test_only_complete_coverage_may_prove_absence(completeness) -> None:
 async def test_truncated_salvage_success_is_not_an_acquisition_failure(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    """打捞成功：状态 SUCCEEDED、截断标记 True、error_code 为 None（P2-3 不误判失败）。"""
+    """传输截断后可打捞的正向见证仍可成为部分 Evidence。"""
     raw = document({PREFIX: [path()], **filler_prefixes(80)}).decode("utf-8")
     gateway, _ = await truncated_gateway(tmp_path, fake_docker, monkeypatch, raw)
 
     observation = await gateway.read(route_request())
 
-    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "OUTPUT_TRUNCATED"
+    assert observation.normalization_status == "PARTIAL"
     assert observation.truncated is True
     result = ObservationInterpreter(capabilities()).interpret_result(
         route_request(), observation

@@ -553,7 +553,12 @@ class VerificationHost:
             self._timeouts.setdefault(assignment.assignment_ref, {})[key] = claim_ids
         if interpretation_failed:
             reason = "INTERPRETATION_ERROR"
-        elif observation.status is ObservationStatus.SUCCEEDED:
+        elif issue := observation.raw_archive_error or observation.normalization_error:
+            reason = issue
+        elif (
+            observation.status is ObservationStatus.SUCCEEDED
+            or observation.has_partial_normalization
+        ):
             reason = "OBSERVATION_RECORDED"
         else:
             reason = observation.error_code or observation.status.value

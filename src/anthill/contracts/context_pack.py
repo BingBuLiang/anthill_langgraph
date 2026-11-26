@@ -20,6 +20,7 @@ from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
+from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
 
@@ -436,6 +437,21 @@ class ReadFeedback(StrictModel):
     omitted_evidence_refs: int = Field(default=0, ge=0)
 
 
+class ObservationSummary(StrictModel):
+    observation_id: str
+    device: str
+    operation: str
+    status: ObservationStatus
+    error_code: str | None = None
+    raw_archive_status: ArchiveStatus | None = None
+    raw_archive_error: str | None = None
+    raw_output_refs: tuple[RawOutputRef, ...] = ()
+    normalization_status: NormalizationStatus | None = None
+    normalization_error: str | None = None
+    truncated: bool = False
+    epochs: ContextEpochs = ContextEpochs()
+
+
 class ContextPack(StrictModel):
     """面向当前调查问题的快照，各部分沿用原有权威修订号。"""
 
@@ -489,5 +505,6 @@ class ContextPack(StrictModel):
     remaining_budget: dict[BudgetResource, int]
     discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
+    observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_evidence: int = 0
     omitted_findings: int = 0

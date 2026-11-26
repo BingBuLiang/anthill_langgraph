@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
@@ -34,6 +35,7 @@ from anthill.contracts.context_pack import (
     EvidenceSummary,
     FindingSummary,
     HypothesisLineage,
+    ObservationSummary,
     PackCapabilityTransparency,
     PackContextNeeds,
     PackForensicLead,
@@ -49,6 +51,7 @@ from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import source_observation_ids
@@ -100,6 +103,7 @@ def build_context_pack(
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
+    observations: Sequence[ObservationRecord] = (),
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -317,6 +321,31 @@ def build_context_pack(
         if hypotheses
         else ()
     )
+    committed_observations = observations or (
+        discovery.observations if isinstance(discovery, DiscoveryPass) else ()
+    )
+    summaries = tuple(islice((
+        ObservationSummary(
+            observation_id=row.observation_id,
+            device=row.device,
+            operation=row.operation,
+            status=row.status,
+            error_code=row.error_code,
+            raw_archive_status=row.raw_archive_status,
+            raw_archive_error=row.raw_archive_error,
+            raw_output_refs=row.raw_output_refs,
+            normalization_status=row.normalization_status,
+            normalization_error=row.normalization_error,
+            truncated=row.truncated,
+            epochs=ContextEpochs(
+                config_epoch=row.payload.get("config_epoch"),
+                state_epoch=row.payload.get("state_epoch"),
+            ),
+        )
+        for row in reversed(committed_observations)
+        if row.case_id == case.case_id and task.can_read(row.device)
+        and row.operation in allowed_operations
+    ), limit))
     pack = ContextPack(
         case_id=case.case_id,
         diagnosis_goal=task.goal,
@@ -372,6 +401,7 @@ def build_context_pack(
         },
         discovery_feedback=feedback,
         read_feedback=read_feedback,
+        observation_summary=summaries,
     )
     return pack.model_copy(deep=True)
 

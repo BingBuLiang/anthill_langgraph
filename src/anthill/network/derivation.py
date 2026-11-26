@@ -893,7 +893,10 @@ def relations_from_observation_evidence(
         派生结果；`relations` 与 `gaps` 都可以为空。
     """
     source_ref = f"observation:{observation.observation_id}"
-    if observation.status is not ObservationStatus.SUCCEEDED:
+    if (
+        observation.status is not ObservationStatus.SUCCEEDED
+        and not observation.has_partial_normalization
+    ):
         return RelationDerivation(
             gaps=(
                 DerivationGap(

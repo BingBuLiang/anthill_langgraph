@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
+from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
+
 DEFAULT_DOCKER_ENDPOINT: Final = "unix:///var/run/docker.sock"
 
 # 容器状态取自 Docker Engine 的 State.Status 值域。
@@ -203,7 +205,7 @@ class Capture:
     Attributes:
         stdout: 标准输出原始字节（受 ``max_stream_bytes`` 限制）。
         stderr: 标准错误原始字节（同一上限）。
-        exit_code: 进程退出码；超时或被信号终止时为 ``None``。
+        exit_code: 进程退出码，负数表示信号终止。没有进程结果时为 ``None``。
         status: 归一化执行状态，见 :meth:`DockerExecTransport._classify`。
         truncated: 输出是否因超过上限被截断。
     """
@@ -213,6 +215,16 @@ class Capture:
     exit_code: int | None
     status: str
     truncated: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    streams_observed: bool = True
+
+    @property
+    def streams_completed(self) -> bool:
+        return (
+            self.streams_observed and self.status != "TIMEOUT"
+            and self.exit_code is not None and self.exit_code >= 0
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,7 +345,7 @@ class DockerExecTransport:
         self.endpoint = validate_docker_endpoint(endpoint)
         if not 0 < timeout <= 30:
             raise LabConfigurationError("Docker transport timeout must be within (0, 30]")
-        if not 0 < max_stream_bytes <= 1_048_576:
+        if not 0 < max_stream_bytes <= MAX_CAPTURE_BYTES:
             raise LabConfigurationError("Docker transport output bound must be within (0, 1 MiB]")
         self.timeout = timeout
         self.max_stream_bytes = max_stream_bytes
@@ -474,7 +486,9 @@ class DockerExecTransport:
 
     async def _run(self, argv: tuple[str, ...]) -> Capture:
         if self._docker is None:
-            return Capture(b"", b"docker CLI not found", None, "CONNECTION_FAILED")
+            return Capture(
+                b"", b"docker CLI not found", None, "CONNECTION_FAILED", streams_observed=False,
+            )
         try:
             process = await asyncio.create_subprocess_exec(
                 self._docker,
@@ -485,9 +499,9 @@ class DockerExecTransport:
                 start_new_session=True,
             )
         except OSError as exc:
-            return Capture(b"", str(exc).encode(), None, "CONNECTION_FAILED")
-
-        truncated = False
+            return Capture(
+                b"", str(exc).encode(), None, "CONNECTION_FAILED", streams_observed=False,
+            )
 
         def stop() -> None:
             try:
@@ -495,22 +509,26 @@ class DockerExecTransport:
             except (ProcessLookupError, PermissionError):
                 pass
 
-        async def capture_stream(reader: asyncio.StreamReader) -> bytes:
-            nonlocal truncated
+        async def capture_stream(reader: asyncio.StreamReader) -> tuple[bytes, bool]:
             data = bytearray()
+            truncated = False
             while chunk := await reader.read(8192):
                 room = self.max_stream_bytes - len(data)
                 data.extend(chunk[:room])
                 if len(chunk) > room:
                     truncated = True
                     stop()
-            return bytes(data)
+            return bytes(data), truncated
 
         stdout_pipe = process.stdout
         stderr_pipe = process.stderr
         if stdout_pipe is None or stderr_pipe is None:
             stop()
-            return Capture(b"", b"docker stream unavailable", None, "CONNECTION_FAILED")
+            await process.wait()
+            return Capture(
+                b"", b"docker stream unavailable", None, "CONNECTION_FAILED",
+                streams_observed=False,
+            )
 
         readers = asyncio.gather(
             capture_stream(stdout_pipe),
@@ -528,13 +546,16 @@ class DockerExecTransport:
             stop()
             await readers
             raise
-        stdout, stderr, exit_code = await readers
+        (stdout, stdout_truncated), (stderr, stderr_truncated), exit_code = await readers
+        truncated = stdout_truncated or stderr_truncated
         return Capture(
             stdout,
             stderr,
             exit_code,
             self._classify(exit_code, stdout, stderr, timed_out, truncated),
             truncated,
+            stdout_truncated,
+            stderr_truncated,
         )
 
     @staticmethod
