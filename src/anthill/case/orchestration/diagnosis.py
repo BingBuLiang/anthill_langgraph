@@ -23,6 +23,7 @@ from anthill.case.orchestration.decision_admission import (
 )
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
+    admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
 )
@@ -70,7 +71,7 @@ from anthill.contracts.context_pack import (
     HypothesisLineage,
     ReadFeedback,
 )
-from anthill.contracts.diagnosis import DiagnosisReadProposal, DiagnosisResult
+from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, DiagnosisResult
 from anthill.contracts.enums import (
     AssertionPolarity,
     BudgetResource,
@@ -835,6 +836,7 @@ async def run_diagnosis(
     approved_turn: DiagnosisTurn | None = None
     pending_verification: tuple[DiagnosisTurn, int] | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
+    pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     read_feedback: ReadFeedback | None = None
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = []
@@ -1178,6 +1180,18 @@ async def run_diagnosis(
             raise ContractViolation("RAW_OBSERVATION_ALREADY_AVAILABLE")
         return admitted
 
+    def prepare_cli_read(
+        proposal: CliReadProposal, context: ContextPack, hypothesis_refs: set[str],
+        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
+    ) -> AdmittedDiagnosisRead:
+        observations = InMemoryObservationStore()
+        return admit_cli_read(
+            case=case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
+            budget=budget, gateway=read_gateway(case, observations, role),
+            observations=observations, remaining_seconds=seconds, raw_reads=raw_reads,
+            task_ref=task_ref,
+        )
+
     def scoping_snapshot(
         goal: PathGoal | None, path: PathResult | None = None,
     ) -> tuple[object, ...]:
@@ -1212,7 +1226,7 @@ async def run_diagnosis(
         turn: DiagnosisTurn, revision: int, required_stop: str | None
     ) -> JsonValue | None:
         nonlocal approved_turn, pending_verification, case, epistemic, formal_result
-        nonlocal decision_conflict, pending_read, pending_access, pending_scoping
+        nonlocal decision_conflict, pending_read, pending_cli_read, pending_access, pending_scoping
         nonlocal delivered_scoping_id
         if scoping_result is not None and scoping_result.delegation_id != delivered_scoping_id:
             trace.append("scoping_diagnosis_context", {
@@ -1309,6 +1323,10 @@ async def run_diagnosis(
                 if turn.read_network is not None:
                     admitted_read = prepare_read(
                         turn.read_network, context, set(projected.hypothesis_refs), read_seconds(),
+                    )
+                if turn.read_cli is not None:
+                    admitted_read = prepare_cli_read(
+                        turn.read_cli, context, set(projected.hypothesis_refs), read_seconds(),
                     )
                 if goal := turn.delegate_scoping:
                     scoped_refs = structural_projection(current_pairs()).groups
@@ -1451,9 +1469,11 @@ async def run_diagnosis(
                     def commit_turn(tx: DomainTransaction) -> None:
                         tx.replace(successor, case.revision)
                         if admitted_read is not None:
-                            read_proposal = turn.read_network
-                            assert read_proposal is not None
-                            require_current_read_context(tx, read_proposal.evidence_refs)
+                            evidence_refs = (
+                                turn.read_network.evidence_refs
+                                if turn.read_network is not None else ()
+                            )
+                            require_current_read_context(tx, evidence_refs)
                             budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                             persist_budget(tx)
 
@@ -1471,6 +1491,8 @@ async def run_diagnosis(
                     case = successor
                     if admitted_read is not None and turn.read_network is not None:
                         pending_read = (turn.read_network, admitted_read)
+                    if admitted_read is not None and turn.read_cli is not None:
+                        pending_cli_read = (turn.read_cli, admitted_read)
                     if turn.delegate_scoping:
                         pending_scoping = (
                             turn.delegate_scoping, successor.revision, f"diagnosis:{revision}",
@@ -1484,9 +1506,9 @@ async def run_diagnosis(
                     # A failure while journaling admission must never dispatch this read.
                     raise
                 reason = str(exc)
-                if turn.read_network is not None and isinstance(exc, (
-                    PermissionDenied, UnsupportedCapability,
-                )):
+                if (turn.read_network is not None or turn.read_cli is not None) and isinstance(
+                    exc, (PermissionDenied, UnsupportedCapability),
+                ):
                     code = ("UNSUPPORTED_OPERATION" if isinstance(exc, UnsupportedCapability)
                             else "READ_NOT_AUTHORIZED")
                     reason = f"{code}: {reason}"
@@ -1602,6 +1624,17 @@ async def run_diagnosis(
         assert read_feedback is not None
         record_progress(
             outcome=f"DIAGNOSIS_READ_{read_feedback.evidence_status.value}", new_material=fresh_raw,
+        )
+
+    async def execute_cli_read(proposal: CliReadProposal) -> None:
+        nonlocal pending_cli_read
+        pending, pending_cli_read = pending_cli_read, None
+        if pending is None or pending[0] != proposal:
+            raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
+        fresh_raw = await commit_read(pending[1], "diagnosis.general", read_seconds())
+        assert read_feedback is not None
+        record_progress(
+            outcome=f"DIAGNOSIS_CLI_{read_feedback.status.value}", new_material=fresh_raw,
         )
 
     async def commit_read(admitted: AdmittedDiagnosisRead, role: str, seconds: float) -> bool:
@@ -2269,6 +2302,7 @@ async def run_diagnosis(
             verify_hypothesis=VerifyHypothesisTool(authorize),
             revise_scope=review_scope,
             read_network=execute_read,
+            read_cli=execute_cli_read,
             inspect_evidence=inspect_evidence,
             delegate_scoping=delegate_scoping,
             evidence_input=access.take_feedback if access else lambda: None,

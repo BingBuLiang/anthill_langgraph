@@ -33,7 +33,7 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.observations import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
     BgpRouteEntry,
@@ -151,6 +151,16 @@ class ObservationInterpreter:
         if observation.raw_archive_status == "FAILED":
             return InterpretationResult(
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
+            )
+        if request.operation == READ_CLI or observation.operation == READ_CLI:
+            if observation.status is not ObservationStatus.SUCCEEDED:
+                status = {
+                    ObservationStatus.PERMISSION_DENIED: EvidenceReadStatus.BLOCKED,
+                    ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
+                }.get(observation.status, EvidenceReadStatus.ERROR)
+                return InterpretationResult(status=status, error_code=observation.error_code)
+            return InterpretationResult(
+                status=EvidenceReadStatus.UNSUPPORTED, error_code="RAW_CLI_UNPARSED",
             )
         if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
             return InterpretationResult(

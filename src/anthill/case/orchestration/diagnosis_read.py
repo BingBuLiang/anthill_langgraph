@@ -8,10 +8,10 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, EpochMatch, ReadFeedback
-from anthill.contracts.diagnosis import DiagnosisReadProposal
+from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
 from anthill.contracts.enums import BudgetResource, EvidenceReadStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, ObservationProcessingError
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.gateway import GatekeepingReadGateway
@@ -103,3 +103,40 @@ def diagnosis_read_key(
     request: ReadRequest, epochs: ContextEpochs,
 ) -> tuple[str, str | None, str | None]:
     return read_option_key(request), epochs.config_epoch, epochs.state_epoch
+
+
+def admit_cli_read(
+    *,
+    case: CaseRecord,
+    proposal: CliReadProposal,
+    context: ContextPack,
+    hypothesis_refs: Collection[str],
+    budget: BudgetLedger,
+    gateway: GatekeepingReadGateway,
+    observations: InMemoryObservationStore,
+    remaining_seconds: float | None,
+    raw_reads: dict[tuple[str, str | None, str | None], str],
+    task_ref: str | None = None,
+) -> AdmittedDiagnosisRead:
+    """Validate and admit a general-purpose `read_cli` proposal."""
+    if remaining_seconds is not None and remaining_seconds <= 0:
+        raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
+    if not set(proposal.hypothesis_refs) <= set(hypothesis_refs):
+        raise ContractViolation("DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS")
+    raw_request = ReadRequest(
+        case_id=case.case_id,
+        request_id=f"diagnosis-cli:{case.case_id}:{case.revision + 1}",
+        device=proposal.device.upper(),
+        operation=READ_CLI,
+        args={"command": proposal.command},
+        task_ref=task_ref,
+    )
+    request, _ = gateway.admit_cli_request(raw_request)
+    key = diagnosis_read_key(request, context.target_epochs)
+    if key in raw_reads and not proposal.refresh_reason:
+        raise ContractViolation(
+            "RAW_OBSERVATION_ALREADY_AVAILABLE: use current observation or explain the resample"
+        )
+    if budget.available(BudgetResource.NETWORK_READ) == 0:
+        raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
+    return AdmittedDiagnosisRead(request, gateway, observations)

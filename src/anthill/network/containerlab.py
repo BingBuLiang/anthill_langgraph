@@ -487,8 +487,19 @@ class DockerExecTransport:
         r"""核对单个容器（不下载、不启动、不修改任何容器）。"""
         return await self._run(self.inspect_argv(container_name))
 
-    async def exec_read_only(self, container_id: str, command: tuple[str, ...]) -> Capture:
+    async def exec_read_only(
+        self,
+        container_id: str,
+        command: tuple[str, ...],
+        *,
+        allowed_argv_prefixes: tuple[tuple[str, ...], ...] | None = None,
+    ) -> Capture:
         r"""在目标容器内执行固定的只读 FRR 命令。"""
+        if allowed_argv_prefixes is not None and not any(
+            len(command) >= len(prefix) and command[: len(prefix)] == prefix
+            for prefix in allowed_argv_prefixes
+        ):
+            raise LabConfigurationError("command argv prefix is not allowed by transport policy")
         return await self._run(self.exec_argv(container_id, command))
 
     # -------------------------------------------------------------- internal

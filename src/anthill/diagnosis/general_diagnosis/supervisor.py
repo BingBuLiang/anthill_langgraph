@@ -10,7 +10,11 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisReadProposal
+from anthill.contracts.diagnosis import (
+    CliReadProposal,
+    DiagnosisDecisionProposal,
+    DiagnosisReadProposal,
+)
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.evidence_access import EvidenceAction
@@ -172,6 +176,7 @@ class DiagnosisTurn(StrictModel):
     verify_hypothesis: VerificationCall | None = None
     revise_scope: ScopeExpansionRequest | None = None
     read_network: DiagnosisReadProposal | None = None
+    read_cli: CliReadProposal | None = None
     inspect_evidence: EvidenceAction | None = None
     delegate_scoping: ScopingGoal | None = None
     abstain: ProposalText | None = Field(default=None, max_length=1200)
@@ -186,6 +191,8 @@ class DiagnosisTurn(StrictModel):
             return NextAction.REVISE_SCOPE
         if self.read_network:
             return NextAction.READ_NETWORK
+        if self.read_cli:
+            return NextAction.READ_CLI
         if self.inspect_evidence:
             return NextAction.INSPECT_EVIDENCE
         if self.delegate_scoping:
@@ -204,7 +211,7 @@ class DiagnosisTurn(StrictModel):
             action is not None
             for action in (
                 self.verify_hypothesis, self.revise_scope, self.read_network,
-                self.inspect_evidence, self.delegate_scoping, self.abstain,
+                self.read_cli, self.inspect_evidence, self.delegate_scoping, self.abstain,
             )
         )
         valid = {
@@ -277,6 +284,7 @@ class GeneralDiagnosisAgent:
         required_stop: Callable[[], str | None],
         verification_operations: frozenset[str],
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
+        read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
         delegate_scoping: Callable[[ScopingGoal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
@@ -442,6 +450,11 @@ class GeneralDiagnosisAgent:
                 if read_network is None:
                     raise RuntimeError("Diagnosis read dispatcher is unavailable")
                 await read_network(turn.read_network)
+                feedback = None
+            elif turn.read_cli:
+                if read_cli is None:
+                    raise RuntimeError("Diagnosis CLI read dispatcher is unavailable")
+                await read_cli(turn.read_cli)
                 feedback = None
             elif turn.inspect_evidence:
                 if inspect_evidence is None:

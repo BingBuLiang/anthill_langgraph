@@ -4,6 +4,8 @@ from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 
+READ_CLI = "READ_CLI"
+
 
 class ReadScope(StrictModel):
     r"""只读查询的协议与表作用域。

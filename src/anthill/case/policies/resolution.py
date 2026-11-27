@@ -47,6 +47,7 @@ from pydantic import Field, model_validator
 from anthill.case.interpretation import UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.network import READ_CLI
 
 
 def _normalize(devices: Iterable[str]) -> frozenset[str]:
@@ -206,7 +207,9 @@ def resolve_policy(
             "the task cannot start without authorized read access"
         )
 
-    registered = frozenset(registered_operations)
+    registered = frozenset(registered_operations) | (
+        frozenset({READ_CLI}) if READ_CLI in host_policy.allowed_operations else frozenset()
+    )
     allowed_operations = (
         frozenset(host_policy.allowed_operations) & registered
     ) - _normalize_operations(

@@ -56,6 +56,16 @@ class DiagnosisReadProposal(StrictModel):
     evidence_refs: tuple[Text, ...] = Field(default=(), max_length=12)
 
 
+class CliReadProposal(StrictModel):
+    """Model-facing general CLI read proposal. The Host supplies ReadRequest identity."""
+
+    device: Text
+    command: Text
+    purpose: Text
+    refresh_reason: Text | None = None
+    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
+
+
 class DiagnosisDecisionProposal(StrictModel):
     """The actionable part of delta is carried by the enclosing DiagnosisTurn."""
 

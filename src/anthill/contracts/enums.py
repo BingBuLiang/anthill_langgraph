@@ -92,6 +92,7 @@ class NextAction(StrEnum):
     """基于最新积累的证据，重新评估各假设的置信度与优先级排序。"""
 
     READ_NETWORK = "READ_NETWORK"
+    READ_CLI = "READ_CLI"
     INSPECT_EVIDENCE = "INSPECT_EVIDENCE"
     DELEGATE_SCOPING = "DELEGATE_SCOPING"
     REVISE_SCOPE = "REVISE_SCOPE"

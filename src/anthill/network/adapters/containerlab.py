@@ -32,8 +32,8 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import UnsupportedCapability
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import (
     ArchiveStatus,
     NormalizationStatus,
@@ -41,6 +41,11 @@ from anthill.contracts.observations import (
     RawOutputRef,
 )
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.cli_policy import (
+    DEFAULT_CLI_SAFETY_POLICY,
+    FRR_PLATFORM,
+    CommandSafetyPolicy,
+)
 from anthill.network.containerlab import (
     Capture,
     ContainerlabTopology,
@@ -91,12 +96,19 @@ class ContainerlabReadGateway:
         *,
         raw_outputs: RawOutputStore | None = None,
         raw_only_operations: frozenset[str] = frozenset(),
+        cli_policy: CommandSafetyPolicy | None = None,
     ) -> None:
         self.topology = topology
         self.transport = transport
         self.snapshot = snapshot
         self.raw_outputs = raw_outputs
         self.raw_only_operations = raw_only_operations
+        self._cli_policy = cli_policy or DEFAULT_CLI_SAFETY_POLICY
+
+    @property
+    def device_platforms(self) -> dict[str, str]:
+        """Declared target platform per discovered topology device."""
+        return {dev: FRR_PLATFORM for dev in self.topology.devices}
 
     @property
     def identity(self) -> str:
@@ -125,6 +137,8 @@ class ContainerlabReadGateway:
             raise UnsupportedCapability(
                 f"{request.device} is outside Containerlab topology {self.topology.lab_name}"
             )
+        if request.operation == READ_CLI:
+            return await self._read_cli(request, device)
         command = compile_read(request)
         started = datetime.now(UTC)
         query_dispatched = False
@@ -183,6 +197,81 @@ class ContainerlabReadGateway:
             raw_archive_status=archive_status, raw_archive_error=archive_error,
             raw_output_refs=refs, normalization_status=normalization,
             normalization_error=normalization_error,
+        )
+
+    async def _read_cli(self, request: ReadRequest, device: str) -> ObservationRecord:
+        """Execute an admitted general-purpose FRR CLI read without a business Parser."""
+        if set(request.args.keys()) != {"command"} or not isinstance(
+            request.args.get("command"), str
+        ):
+            raise ContractViolation("READ_CLI requires only a string 'command' argument")
+        decision = self._cli_policy.admit(
+            platform=FRR_PLATFORM, command=request.args["command"]
+        )
+        if not decision.admitted or decision.argv is None:
+            raise PermissionDenied(f"{decision.reason_code}: {decision.reason}")
+
+        started = datetime.now(UTC)
+        query_dispatched = False
+        try:
+            node = await self._verified_node(device)
+            query_dispatched = True
+            capture = await self.transport.exec_read_only(
+                node.container_id,
+                decision.argv,
+                allowed_argv_prefixes=(("vtysh", "-c"), ("vtysh", "-d")),
+            )
+        except _AdapterFailure as failure:
+            return self._record(
+                request, failure.status, failure.error_code, failure.payload,
+                started_at=started, query_dispatched=query_dispatched,
+            )
+        except TimeoutError:
+            return self._record(
+                request, ObservationStatus.TIMED_OUT, "TIMEOUT", {},
+                started_at=started, query_dispatched=query_dispatched,
+            )
+
+        status = {
+            "SUCCESS": ObservationStatus.SUCCEEDED,
+            "TIMEOUT": ObservationStatus.TIMED_OUT,
+        }.get(capture.status, ObservationStatus.FAILED)
+        if capture.status == "OUTPUT_TRUNCATED" and capture.exit_code == 0:
+            status = ObservationStatus.SUCCEEDED
+        error = None if capture.status == "SUCCESS" else (
+            "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
+        )
+
+        refs: tuple[RawOutputRef, ...] = ()
+        archive_status: ArchiveStatus = "UNAVAILABLE"
+        archive_error = None
+        payload: dict = {
+            "requested_command": decision.requested_command,
+            "executed_command": decision.normalized_command,
+            "command_family": decision.command_family,
+            "platform": decision.platform,
+            "platform_version": None,
+            "execution_mode": "vtysh",
+            "output_format": decision.output_format,
+            "safety_policy_version": decision.policy_version,
+            "admission_decision": "ADMITTED",
+        }
+        if self.snapshot is not None:
+            payload.update(self.snapshot.stamp())
+        try:
+            refs = self._archive(capture)
+        except RawOutputError as exc:
+            archive_status, archive_error = "FAILED", str(exc)
+        else:
+            if refs and self.raw_outputs is not None:
+                archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
+
+        return self._record(
+            request, status, error, payload, truncated=capture.truncated,
+            query_dispatched=True, started_at=started, exit_code=capture.exit_code,
+            raw_archive_status=archive_status, raw_archive_error=archive_error,
+            raw_output_refs=refs, normalization_status="UNSUPPORTED",
+            normalization_error="RAW_CLI_UNPARSED",
         )
 
     def _archive(self, capture: Capture) -> tuple[RawOutputRef, ...]:

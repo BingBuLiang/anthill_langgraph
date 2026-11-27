@@ -43,6 +43,7 @@ from anthill.contracts.case import CaseRecord
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.cli_policy import DEFAULT_CLI_SAFETY_POLICY, CommandSafetyPolicy
 from anthill.network.containerlab import (
     DEFAULT_DOCKER_ENDPOINT,
     ContainerlabTopology,
@@ -305,6 +306,7 @@ class ContainerlabSession:
         observations: InMemoryObservationStore,
         permissions: ReadPermissionPolicy,
         initiator: str | None = "host",
+        cli_policy: CommandSafetyPolicy | None = DEFAULT_CLI_SAFETY_POLICY,
     ) -> GatekeepingReadGateway:
         r"""把实验适配器装入现有门禁网关。
 
@@ -331,6 +333,7 @@ class ContainerlabSession:
             observations=observations,
             permissions=permissions,
             initiator=initiator,
+            cli_policy=cli_policy,
         )
 
 

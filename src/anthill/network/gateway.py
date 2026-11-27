@@ -1,4 +1,5 @@
 from asyncio import timeout
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
@@ -7,9 +8,10 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 
 
 @runtime_checkable
@@ -147,6 +149,8 @@ class GatekeepingReadGateway:
         observations: InMemoryObservationStore,
         permissions: ReadPermissionPolicy,
         initiator: str | None = None,
+        cli_policy: CommandSafetyPolicy | None = None,
+        device_platforms: Mapping[str, str] | None = None,
     ) -> None:
         self._adapter = adapter
         self._case = case.model_copy(deep=True)
@@ -163,11 +167,45 @@ class GatekeepingReadGateway:
         # 仍是适配器身份的诚实表示，不是 Agent 提供的字符串。
         self._initiator = initiator
         self._executor = getattr(self._adapter, "identity", None) or type(self._adapter).__name__
+        self._cli_policy = cli_policy
+        raw_platforms = (
+            device_platforms
+            if device_platforms is not None
+            else getattr(self._adapter, "device_platforms", {})
+        )
+        self._device_platforms: dict[str, str] = {
+            str(dev).upper(): str(plat).lower() for dev, plat in raw_platforms.items()
+        }
+
+    def admit_cli_request(self, request: ReadRequest) -> tuple[ReadRequest, CliAdmissionDecision]:
+        """Validate Case, permission, and platform CommandSafetyPolicy for `READ_CLI`."""
+        if request.case_id != self._case.case_id:
+            raise PermissionDenied("request belongs to a different case")
+        self._permissions.check(self._case.task, request)
+        if self._cli_policy is None:
+            raise UnsupportedCapability("READ_CLI safety policy is not configured on this gateway")
+        if set(request.args.keys()) != {"command"} or not isinstance(
+            request.args.get("command"), str
+        ):
+            raise ContractViolation("READ_CLI requires only a string 'command' argument")
+        platform = self._device_platforms.get(request.device.upper())
+        decision = self._cli_policy.admit(platform=platform, command=request.args["command"])
+        if not decision.admitted:
+            if decision.reason_code == "UNSUPPORTED_PLATFORM":
+                raise UnsupportedCapability(decision.reason)
+            raise PermissionDenied(f"{decision.reason_code}: {decision.reason}")
+        normalized = request.model_copy(
+            deep=True, update={"args": {"command": decision.normalized_command}}
+        )
+        return normalized, decision
 
     def validate_request(self, request: ReadRequest) -> None:
         if request.case_id != self._case.case_id:
             raise PermissionDenied("request belongs to a different case")
         self._permissions.check(self._case.task, request)
+        if request.operation == READ_CLI:
+            self.admit_cli_request(request)
+            return
         self._capabilities.get(request.operation).validate_request(request)
 
     async def read(
@@ -184,7 +222,10 @@ class GatekeepingReadGateway:
         request = request.model_copy(deep=True)
         executed = False
         try:
-            self.validate_request(request)
+            if request.operation == READ_CLI:
+                request, _ = self.admit_cli_request(request)
+            else:
+                self.validate_request(request)
             if timeout_seconds is not None and timeout_seconds <= 0:
                 raise TimeoutError
         except TimeoutError:
