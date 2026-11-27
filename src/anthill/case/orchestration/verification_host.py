@@ -44,13 +44,17 @@ from anthill.contracts.goals import (
     AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
+    DiscoverBindingAction,
+    EvaluateAction,
     GoalAssessment,
     GoalResolutionStatus,
     ObligationStatus,
     ObligationTransition,
+    ReadCliAction,
+    ReadNetworkAction,
+    RetryObligationAction,
     VerificationAssignment,
     VerificationObligation,
-    VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -183,7 +187,7 @@ class VerificationHost:
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
         self._attempted: dict[str, set[ReadAttemptKey]] = {}
         self._retried: dict[str, set[ReadAttemptKey]] = {}
-        self._retry_requested: dict[str, set[str]] = {}
+        self._retry_requested: dict[str, dict[ReadAttemptKey, set[str]]] = {}
         self._discovery_reads = {
             key: option.model_copy(deep=True) for key, option in (discovery_reads or {}).items()
         }
@@ -229,12 +233,13 @@ class VerificationHost:
             self.revoked,
             self.case,
             self.active_scope,
-            assignment.goal.goal_id,
             self.diagnosis_revision,
             self.now(),
         )
         if issue is not None:
             raise PermissionDenied(issue.code)
+        if authoritative is not None and authoritative.goal.goal_id != assignment.goal.goal_id:
+            raise PermissionDenied("GOAL_MISMATCH")
         if authoritative != assignment:
             raise PermissionDenied("ASSIGNMENT_MISMATCH")
 
@@ -293,30 +298,29 @@ class VerificationHost:
             and self.active_scope.admits(target)
         )
 
-    def admit_investigation(
-        self, assignment: VerificationAssignment, proposal: VerificationPlanProposal,
-    ) -> None:
+    def authorize_turn(self, assignment: VerificationAssignment) -> None:
         self._check(assignment)
-        if proposal.goal_id != assignment.goal.goal_id:
-            raise PermissionDenied("GOAL_MISMATCH")
-        if assignment.granted_scope.revision != self.active_scope.revision:
-            raise PermissionDenied("STALE_ASSIGNMENT_SCOPE")
-        if assignment.budget.lease_ref not in self.budget.reservations:
+        lease = assignment.budget.lease_ref
+        if lease not in self._usage or lease not in self.budget.reservations:
             raise PermissionDenied("ASSIGNMENT_LEASE_UNAVAILABLE")
-        if proposal.read_network is not None or proposal.read_cli is not None:
-            refs = {row.premise_id for row in self.assessments(assignment)}
-            if not proposal.investigation_refs or set(proposal.investigation_refs) - refs:
-                raise ContractViolation("INVALID_INVESTIGATION_PREMISE_REF")
-            assessment = self.aggregate(assignment)
-            if assessment is None or "ASSESSMENT_CONTEXT_CHANGED" in assessment.reason_codes:
-                raise ContractViolation("INVESTIGATION_ASSESSMENT_NOT_CURRENT")
-            current_refs = set(assessment.investigation_premise_refs)
-            if proposal.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}:
-                current_refs.update(assessment.relevant_premise_refs)
-            if set(proposal.investigation_refs) - current_refs:
-                raise ContractViolation("INVESTIGATION_PREMISE_NOT_CURRENT_GAP")
-            if assignment.goal.assessment_tier is not None and not proposal.expected_outcomes:
-                raise ContractViolation("INVESTIGATION_EXPECTED_OUTCOMES_REQUIRED")
+
+    def admit_investigation(
+        self, assignment: VerificationAssignment, action: ReadNetworkAction | ReadCliAction,
+    ) -> None:
+        self.authorize_turn(assignment)
+        refs = {row.premise_id for row in self.assessments(assignment)}
+        if not action.investigation_refs or set(action.investigation_refs) - refs:
+            raise ContractViolation("INVALID_INVESTIGATION_PREMISE_REF")
+        assessment = self.aggregate(assignment)
+        if assessment is None or "ASSESSMENT_CONTEXT_CHANGED" in assessment.reason_codes:
+            raise ContractViolation("INVESTIGATION_ASSESSMENT_NOT_CURRENT")
+        current_refs = set(assessment.investigation_premise_refs)
+        if action.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}:
+            current_refs.update(assessment.relevant_premise_refs)
+        if set(action.investigation_refs) - current_refs:
+            raise ContractViolation("INVESTIGATION_PREMISE_NOT_CURRENT_GAP")
+        if assignment.goal.assessment_tier is not None and not action.expected_outcomes:
+            raise ContractViolation("INVESTIGATION_EXPECTED_OUTCOMES_REQUIRED")
 
     def charge_model_call(self, assignment: VerificationAssignment) -> None:
         self._charge(assignment, BudgetResource.LLM_CALL)
@@ -384,7 +388,7 @@ class VerificationHost:
             "Use earlier Host-issued obligation refs and preserve admitted dependencies.",
             index,
             reference_issue=VerificationReferenceIssue(
-                field=f"claims[{index}].requires_true",
+                field=f"action.claims[{index}].requires_true",
                 code="INVALID_OBLIGATION_DEPENDENCY",
                 invalid_refs=invalid or refs,
                 reference_source="progress.obligations for this assignment",
@@ -482,11 +486,11 @@ class VerificationHost:
         return frozenset(ids)
 
     def admit(
-        self, assignment: VerificationAssignment, proposal: VerificationPlanProposal
+        self, assignment: VerificationAssignment, action: EvaluateAction
     ) -> PlanAdmissionResult:
-        self._check(assignment)
+        self.authorize_turn(assignment)
         result = admit_verification_plan(
-            proposal,
+            action,
             assignment_ref=assignment.assignment_ref,
             assignments=self._assignments,
             revoked_assignment_refs=self.revoked,
@@ -548,7 +552,7 @@ class VerificationHost:
         )
         if result.plan_error is not None:
             return result
-        return self._register_admission(assignment, result, proposal)
+        return self._register_admission(assignment, result, action)
 
     def _can_reuse(
         self, assignment: VerificationAssignment, claim_id: str, evaluation: EvaluationContext,
@@ -565,13 +569,11 @@ class VerificationHost:
 
     def _register_admission(
         self, assignment: VerificationAssignment, result: PlanAdmissionResult,
-        proposal: VerificationPlanProposal,
+        action: EvaluateAction,
     ) -> PlanAdmissionResult:
         states = self._obligations.setdefault(assignment.assignment_ref, {})
         admitted = self._admitted.setdefault(assignment.assignment_ref, {})
-        known = {item.obligation_id: item.claim_id for item in states.values()}
         accepted = []
-        rejected = list(result.rejected)
         for item in result.accepted:
             previous = states.get(item.claim_id)
             refs = item.proposal.requires_true
@@ -637,7 +639,7 @@ class VerificationHost:
             for issue in result.blocked:
                 if issue.index is None:
                     continue
-                candidate = proposal.claims[issue.index]
+                candidate = action.claims[issue.index]
                 for item in admitted.values():
                     if item.proposal.claim == candidate.claim:
                         self._refresh_current(assignment, states[item.claim_id])
@@ -646,22 +648,11 @@ class VerificationHost:
                                 assignment, item.claim_id, ObligationStatus.BLOCKED, issue.code,
                             )
 
-        timeouts = self._timeouts.get(assignment.assignment_ref, {})
-        retries = self._retried.get(assignment.assignment_ref, set())
-        requested = self._retry_requested.setdefault(assignment.assignment_ref, set())
-        for ref in proposal.retry_obligation_refs:
-            if any(key not in retries and known.get(ref) in claim_ids
-                   for key, claim_ids in timeouts.items()):
-                requested.add(ref)
-            else:
-                rejected.append(AdmissionIssue(
-                    "RETRY_NOT_ELIGIBLE", f"No retryable timeout for {ref}.",
-                ))
         if result.accepted_assessments:
             stored = self._assessments.setdefault(assignment.assignment_ref, {})
             for rec in result.accepted_assessments:
                 stored.setdefault(rec.assessment_id, rec.model_copy(deep=True))
-        return replace(result, accepted=tuple(accepted), rejected=tuple(rejected))
+        return replace(result, accepted=tuple(accepted))
 
     def _transition(
         self, assignment: VerificationAssignment, claim_id: str, status: ObligationStatus,
@@ -748,14 +739,20 @@ class VerificationHost:
             )
         return tuple(revised)
 
-    def refresh(self, assignment: VerificationAssignment) -> PlanAdmissionResult:
+    def refresh(
+        self, assignment: VerificationAssignment, *, obligation_refs: frozenset[str] | None = None,
+    ) -> PlanAdmissionResult:
         """Re-run normal admission for the active assignment's canonical proposals."""
         admitted = self._admitted.get(assignment.assignment_ref, {})
-        proposals = [item.proposal for item in admitted.values()]
+        states = self._obligations.get(assignment.assignment_ref, {})
+        proposals = [
+            item.proposal for claim_id, item in admitted.items()
+            if obligation_refs is None or states[claim_id].obligation_id in obligation_refs
+        ]
         if not proposals:
             return PlanAdmissionResult(goal_id=assignment.goal.goal_id)
         return self.admit(
-            assignment, VerificationPlanProposal(goal_id=assignment.goal.goal_id, claims=proposals)
+            assignment, EvaluateAction(kind="EVALUATE", claims=proposals)
         )
 
     def _dependency_state(
@@ -896,7 +893,7 @@ class VerificationHost:
         return min(reserved, quota) - self._usage[lease].get(resource, 0)
 
     def _charge(self, assignment: VerificationAssignment, resource: BudgetResource) -> None:
-        self._check(assignment)
+        self.authorize_turn(assignment)
         if self._remaining(assignment, resource) <= 0:
             raise BudgetExceeded(resource.value)
         usage = self._usage[assignment.budget.lease_ref]
@@ -1016,44 +1013,89 @@ class VerificationHost:
         )
         return read_option_key(option), config, state
 
+    def discover_binding(
+        self, assignment: VerificationAssignment, action: DiscoverBindingAction,
+    ) -> tuple[ReadRequest | None, str | None]:
+        self.authorize_turn(assignment)
+        option = policy_binding_discovery(assignment).get(action.token)
+        if option is None:
+            option = self._discovery_reads.get(action.token)
+        target = _option_target(option) if option is not None else None
+        if option is None or target is None or not (
+            assignment.granted_scope.contains_exact_target(target)
+            and self.active_scope.admits(target)
+        ):
+            return None, "DISCOVERY_UNAVAILABLE"
+        if issue := _option_issue(
+            option, target, self.case, assignment, self.permissions, self.runtime.resolver,
+        ):
+            return None, issue.code
+        request, reason = self._schedule_read(assignment, [(option, target, None)], {})
+        return request, "DISCOVERY_UNAVAILABLE" if reason == "NO_ELIGIBLE_NEXT_READ" else reason
+
+    def request_retries(
+        self, assignment: VerificationAssignment, action: RetryObligationAction,
+    ) -> tuple[frozenset[str], tuple[AdmissionIssue, ...]]:
+        self.authorize_turn(assignment)
+        task = assignment.assignment_ref
+        states = {
+            item.obligation_id: item for item in self.obligations(assignment)
+            if item.status is not ObligationStatus.DISCHARGED
+        }
+        timeouts = self._timeouts.get(task, {})
+        retries = self._retried.get(task, ())
+        requested = self._retry_requested.setdefault(task, {})
+        accepted = set()
+        for ref in action.obligation_refs:
+            state = states.get(ref)
+            if state is None:
+                continue
+            item = self._admitted[task][state.claim_id]
+            for option in item.evidence_plan.query_options:
+                key = self._read_attempt_key(option, self.evaluation_for(item.proposal.claim))
+                if key not in retries and state.claim_id in timeouts.get(key, ()):
+                    requested.setdefault(key, set()).add(ref)
+                    accepted.add(ref)
+        rejected = tuple(
+            AdmissionIssue("RETRY_NOT_ELIGIBLE", f"No retryable timeout for {ref}.")
+            for ref in dict.fromkeys(action.obligation_refs) if ref not in accepted
+        )
+        return frozenset(accepted), rejected
+
     def next_authorized_read(
         self,
         assignment: VerificationAssignment,
         admitted: tuple[AdmittedClaim, ...],
-        discovery_intent: str | None,
+        *,
+        retry_refs: frozenset[str] | None = None,
     ) -> tuple[ReadRequest | None, str | None]:
-        self._check(assignment)
+        self.authorize_turn(assignment)
         active = self._active_refs()
         states = {item.claim_id: item for item in self.obligations(assignment)}
-        candidates = admitted
         options: list[tuple[EvidenceQueryOption, InvestigationTarget | None, str | None]] = [
             (option, _investigation_target(item.proposal.claim), item.claim_id)
-            for item in candidates
-            if self.ready_to_verify(assignment, item)
+            for item in admitted
+            if (retry_refs is None or states[item.claim_id].obligation_id in retry_refs)
+            and self.ready_to_verify(assignment, item)
             and states[item.claim_id].status is not ObligationStatus.DISCHARGED
             and self._claim_target_issue(assignment, item.proposal.claim) is None
             for option in item.evidence_plan.ready_for_acquisition(active).query_options
         ]
-        discovery_issue = None
-        if discovery_intent is not None:
-            discovery = policy_binding_discovery(assignment).get(discovery_intent)
-            if discovery is None:
-                discovery = self._discovery_reads.get(discovery_intent)
-            if discovery is not None and (anchor := _option_target(discovery)) is not None:
-                if (assignment.granted_scope.contains_exact_target(anchor)
-                        and self.active_scope.admits(anchor)):
-                    discovery_issue = _option_issue(
-                        discovery, anchor, self.case, assignment, self.permissions,
-                        self.runtime.resolver,
-                    )
-                    if discovery_issue is None:
-                        options.append((discovery, anchor, None))
+        return self._schedule_read(assignment, options, states, retry_only=retry_refs is not None)
 
+    def _schedule_read(
+        self,
+        assignment: VerificationAssignment,
+        options: list[tuple[EvidenceQueryOption, InvestigationTarget | None, str | None]],
+        states: Mapping[str, VerificationObligation],
+        *,
+        retry_only: bool = False,
+    ) -> tuple[ReadRequest | None, str | None]:
         task = assignment.assignment_ref
         retries = self._retried.setdefault(task, set())
         seen = self._attempted.setdefault(task, set())
         timeouts = self._timeouts.get(task, {})
-        requested = self._retry_requested.get(task, set())
+        requested = self._retry_requested.get(task, {})
         repeated = False
         needs_verification_budget = False
         for option, target, claim_id in options:
@@ -1073,8 +1115,10 @@ class VerificationHost:
             )
             eligible_retry = (
                 claim_id is not None and key not in retries and claim_id in timeouts.get(key, ())
-                and states[claim_id].obligation_id in requested
+                and states[claim_id].obligation_id in requested.get(key, ())
             )
+            if retry_only and not eligible_retry:
+                continue
             previously_discovered = (key[0], None, None) in seen
             already_read = key in seen or previously_discovered or (
                 not requires_verification and any(prior[0] == key[0] for prior in seen)
@@ -1102,6 +1146,7 @@ class VerificationHost:
             self._charge(assignment, BudgetResource.NETWORK_READ)
             if eligible_retry:
                 retries.add(key)
+                requested.pop(key, None)
             seen.add(key)
             served = tuple(dict.fromkeys(
                 served_claim for candidate, candidate_target, served_claim in options
@@ -1123,9 +1168,7 @@ class VerificationHost:
             raise BudgetExceeded(BudgetResource.VERIFY_STEP.value)
         if repeated:
             return None, "REPEATED_READ"
-        if discovery_issue is not None:
-            return None, discovery_issue.code
-        return None, "DISCOVERY_UNAVAILABLE" if discovery_intent else "NO_ELIGIBLE_NEXT_READ"
+        return None, "NO_ELIGIBLE_RETRY" if retry_only else "NO_ELIGIBLE_NEXT_READ"
 
     def required_claim_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
         r"""本 Goal 目前已知的必需 Claim 身份集合（`DECISIVE` 的那些）。"""

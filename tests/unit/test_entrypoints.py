@@ -34,12 +34,12 @@ def scenario_file(tmp_path: Path, **task) -> Path:
     return path
 
 
-def plan_file(tmp_path: Path, *, goal_id: str = "goal:pending", prefix: str = "10.10.10.0/24"):
+def plan_file(tmp_path: Path, *, prefix: str = "10.10.10.0/24"):
     path = tmp_path / "plan.json"
     path.write_text(
         json.dumps(
-            {
-                "goal_id": goal_id,
+            {"action": {
+                "kind": "EVALUATE",
                 "claims": [
                     {
                         "role": "DECISIVE",
@@ -60,7 +60,7 @@ def plan_file(tmp_path: Path, *, goal_id: str = "goal:pending", prefix: str = "1
                         },
                     }
                 ],
-            }
+            }}
         ),
         encoding="utf-8",
     )
@@ -128,7 +128,9 @@ def test_missing_input_file_is_reported(tmp_path, capsys) -> None:
 
 def test_invalid_plan_file_is_rejected(tmp_path, capsys) -> None:
     path = tmp_path / "bad-plan.json"
-    path.write_text('[{"goal_id": "goal:x", "claims": [], "unexpected": true}]', encoding="utf-8")
+    path.write_text(
+        '[{"action": {"kind": "STOP", "reason": "done"}, "unexpected": true}]', encoding="utf-8"
+    )
 
     code = main(
         [
@@ -150,7 +152,8 @@ def test_read_verification_plans_accepts_single_object_and_rejects_empty(tmp_pat
     single = plan_file(tmp_path)
     plans = read_verification_plans(single)
     assert len(plans) == 1
-    assert plans[0].claims[0].role == "DECISIVE"
+    assert plans[0].action.kind == "EVALUATE"
+    assert plans[0].action.claims[0].role == "DECISIVE"
 
     empty = tmp_path / "empty.json"
     empty.write_text("[]", encoding="utf-8")

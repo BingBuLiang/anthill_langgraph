@@ -309,7 +309,7 @@ async def test_e7_case_application_pins_profile_and_commits_binding(tmp_path) ->
     from anthill.case.application import VerificationCaseApplication
     from anthill.case.sqlite_store import SQLiteDomainStore
     from anthill.contracts.commands import StartDiagnosisCommand
-    from anthill.contracts.goals import ClaimProposal, VerificationPlanProposal
+    from anthill.contracts.goals import ClaimProposal, EvaluateAction, VerificationTurnProposal
     from anthill.contracts.relations import NetworkRelationType
 
     store = SQLiteDomainStore(tmp_path / "live-policy.sqlite3")
@@ -325,14 +325,14 @@ async def test_e7_case_application_pins_profile_and_commits_binding(tmp_path) ->
             "policy": policy.subject.model_dump(mode="json"),
         },
     })
-    plan = VerificationPlanProposal(
-        goal_id="pending",
+    plan = VerificationTurnProposal(action=EvaluateAction(
+        kind="EVALUATE",
         claims=[ClaimProposal(
             role="DECISIVE",
             relevance="Verify the explicit binding or model action of the import policy.",
             claim=claim,
         ) for claim in (binding, policy)],
-    )
+    ))
     result = await VerificationCaseApplication(
         environment=LabEnvironment.from_env(), plans=[plan], domain_store=store,
     ).start(StartDiagnosisCommand(
@@ -480,13 +480,13 @@ async def test_live_observed_route_prefix_reaches_policy_finding(tmp_path: Path)
                         "scope": {"device": "ISP"},
                     }
                 )
-                return schema.model_validate({
-                    "goal_id": goal.goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE", "relevance": "Resolve the delegated observation.",
                         "claim": claim, "addresses_refs": goal.critical_unknown_refs,
                     }],
-                })
+                }})
 
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])

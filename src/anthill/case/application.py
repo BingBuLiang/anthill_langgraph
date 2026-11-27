@@ -118,11 +118,12 @@ from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    EvaluateAction,
     VerificationAssignment,
     VerificationGoal,
-    VerificationPlanProposal,
     VerificationPurpose,
     VerificationReport,
+    VerificationTurnProposal,
 )
 from anthill.contracts.network import READ_CLI, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
@@ -259,7 +260,7 @@ class VerificationCaseApplication:
         self,
         *,
         environment: LabEnvironment,
-        plans: Sequence[VerificationPlanProposal] = (),
+        plans: Sequence[VerificationTurnProposal] = (),
         host_policy: HostPolicy | None = None,
         scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
@@ -893,9 +894,7 @@ class VerificationCaseApplication:
                 tx.replace(running, case.revision)
             case = running
         agent = HypothesisVerificationAgent(
-            planner=FakeVerificationPlanner(
-                plan.model_copy(update={"goal_id": assembly.goal.goal_id}) for plan in self._plans
-            ),
+            planner=FakeVerificationPlanner(self._plans),
             host=assembly.host,
             gateway=assembly.gateway,
             interpreter=ObservationInterpreter(assembly.capabilities),
@@ -1207,7 +1206,9 @@ class VerificationCaseApplication:
         """
         targets: dict[_TargetKey, InvestigationTarget] = {}
         for plan in self._plans:
-            for item in plan.claims:
+            if not isinstance(plan.action, EvaluateAction):
+                continue
+            for item in plan.action.claims:
                 target = _investigation_target(item.claim)
                 if target is None:
                     continue

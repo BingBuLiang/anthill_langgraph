@@ -22,14 +22,14 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import ContextPack
 from anthill.case.orchestration.verification_admission import issue_verification_assignment
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus
-from anthill.contracts.goals import VerificationGoal, VerificationPlanProposal
+from anthill.contracts.goals import VerificationGoal, VerificationTurnProposal
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -48,8 +48,8 @@ READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 
 
 def proposal_dict() -> dict:
-    return {
-        "goal_id": "goal",
+    return {"action": {
+        "kind": "EVALUATE",
         "claims": [
             {
                 "role": "DECISIVE",
@@ -70,7 +70,7 @@ def proposal_dict() -> dict:
                 },
             }
         ],
-    }
+    }}
 
 
 def harness() -> tuple[object, VerificationRuntime, object]:
@@ -139,7 +139,7 @@ def harness() -> tuple[object, VerificationRuntime, object]:
 
 
 def build_planner(model, assignment, runtime, context, *, structured_retries=1) -> ModelVerificationPlanner:
-    recorded: list[tuple[str, VerificationPlanProposal]] = []
+    recorded: list[tuple[str, dict[str, JsonValue]]] = []
     planner = ModelVerificationPlanner(
         model, assignment, runtime, context,
         record=lambda event, value: recorded.append((event, value)),
@@ -149,7 +149,7 @@ def build_planner(model, assignment, runtime, context, *, structured_retries=1) 
     return planner
 
 
-async def _propose_once(planner: ModelVerificationPlanner) -> VerificationPlanProposal:
+async def _propose_once(planner: ModelVerificationPlanner) -> VerificationTurnProposal:
     goal = VerificationGoal.model_validate(
         {
             "goal_id": "goal",
@@ -187,7 +187,7 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
 
     proposal = await _propose_once(planner)
 
-    assert proposal.goal_id == "goal"
+    assert proposal.action.kind == "EVALUATE"
     # 两次模型调用；第二次指令携带纠正提示，第一次不带。
     assert len(model.calls) == 2
     first_instructions, second_instructions = model.calls[0][0], model.calls[1][0]
@@ -288,8 +288,8 @@ async def test_raw_pydantic_validation_error_is_retried() -> None:
             if self.calls == 1:
                 # 模拟一次野生的 pydantic ValidationError（缺 schema 必需字段）。
                 raise ValidationError.from_exception_data(
-                    "VerificationPlanProposal",
-                    [{"type": "missing", "loc": ("goal_id",), "input": {}}],
+                    "VerificationTurnProposal",
+                    [{"type": "missing", "loc": ("action",), "input": {}}],
                 )
             return schema.model_validate(proposal_dict())
 
@@ -298,7 +298,7 @@ async def test_raw_pydantic_validation_error_is_retried() -> None:
     planner = build_planner(model, assignment, runtime, context)
 
     proposal = await _propose_once(planner)
-    assert proposal.goal_id == "goal"
+    assert proposal.action.kind == "EVALUATE"
     assert model.calls == 2
 
 

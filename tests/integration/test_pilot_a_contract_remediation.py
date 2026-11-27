@@ -504,8 +504,8 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
                 goal = payload["goal"]
                 bound_goals.append(goal.goal_id)
                 assert goal.case_id == case_id
-                return schema.model_validate({
-                    "goal_id": goal.goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
                         "relevance": "Check whether route exists.",
@@ -525,7 +525,7 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
                             "scope": {"device": "CE"},
                         },
                     }],
-                })
+                }})
             rev = payload["diagnosis_revision"]
             if rev == 0:
                 return schema.model_validate({

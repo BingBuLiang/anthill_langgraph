@@ -8,9 +8,12 @@ from anthill.contracts.goals import (
     AssessmentRecord,
     AssessmentStop,
     GoalAssessment,
+    InspectEvidenceAction,
     InvestigationFeedback,
     InvestigationProgress,
-    VerificationPlanProposal,
+    ReadCliAction,
+    ReadNetworkAction,
+    VerificationAction,
 )
 
 
@@ -74,10 +77,12 @@ class InvestigationProgressTracker:
         return AssessmentStop(kind="EPISTEMIC", reason_code=reason)
 
     def action(
-        self, proposal: VerificationPlanProposal, key: str, reason: str | None = None,
+        self, action: VerificationAction, key: str, reason: str | None = None,
         *, repeated: bool = False, resource: bool = False,
     ) -> None:
-        signature = (key, reason or "", tuple(sorted(proposal.investigation_refs)))
+        is_read = isinstance(action, (ReadNetworkAction, ReadCliAction))
+        refs = action.investigation_refs if is_read else ()
+        signature = (key, reason or "", tuple(sorted(refs)))
         repeated = repeated or signature in self._actions
         self._actions.add(signature)
         self._steps += 1
@@ -85,13 +90,19 @@ class InvestigationProgressTracker:
             self._unavailable += 1
             if resource:
                 self._resource_boundary = reason
-            self._boundaries.setdefault(signature, InvestigationFeedback(
-                action=(proposal.inspect_evidence.operation if proposal.inspect_evidence else key),
-                reason=reason, premise_refs=proposal.investigation_refs,
-            ))
-        if not reason and (read := proposal.read_cli or proposal.read_network):
+            self._boundaries.setdefault(
+                signature,
+                InvestigationFeedback(
+                    action=action.request.operation
+                    if isinstance(action, InspectEvidenceAction)
+                    else action.kind,
+                    reason=reason,
+                    premise_refs=refs,
+                ),
+            )
+        if not reason and is_read:
             self._directions.setdefault(key, InvestigationFeedback(
-                action=key, reason=read.purpose, premise_refs=proposal.investigation_refs,
+                action=action.kind, reason=action.request.purpose, premise_refs=refs,
             ))
         if repeated:
             self._repeated += 1

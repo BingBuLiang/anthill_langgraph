@@ -10,7 +10,7 @@ from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.goals import VerificationPlanProposal
+from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
@@ -18,7 +18,7 @@ from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
 
 def build_application(
     *,
-    plans: Sequence[VerificationPlanProposal] = (),
+    plans: Sequence[VerificationTurnProposal] = (),
     dotenv_path: str | Path = DEFAULT_DOTENV_PATH,
     scoping_agent: ScopingAgent | None = None,
     state_db: str | Path | None = None,

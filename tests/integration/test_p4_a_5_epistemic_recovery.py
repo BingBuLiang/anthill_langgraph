@@ -64,8 +64,14 @@ async def test_restart_and_epoch_reopen(tmp_path, judgment, stop):
         fact_steps(statement, judgment)[:-1], targets=[{"device": "CE"}], question=statement,
     )
     _, report, store = await run(tmp_path, model)
-    with store.transaction(write=False) as tx:
+    legacy = {
+        "kind": "verification_plan",
+        "payload": {"goal_id": report["goal_id"], "claims": [], "read_network": None,
+                    "stopping_rationale": "Historical suggestion"},
+    }
+    with store.transaction() as tx:
         source = tx.observations(CASE)[0]
+        tx.append_diagnosis_event(CASE, len(tx.diagnosis_events(CASE)) + 1, legacy)
         events = tx.diagnosis_events(CASE)
         _, budget = tx.budget(CASE, "VERIFICATION")
     epochs = ContextEpochs(
@@ -80,6 +86,7 @@ async def test_restart_and_epoch_reopen(tmp_path, judgment, stop):
     restarted = json.loads(process.stdout)
     current = recovered["current_epistemic"]
     independent = restarted["current_epistemic"]
+    assert legacy in restarted["events"]
     assert independent["open_assessments"] == current["open_assessments"]
     assert independent["explanation_graph"] == current["explanation_graph"]
     assert independent["metrics"]["device_reads"] == independent["metrics"]["llm_calls"] == 0
@@ -128,16 +135,23 @@ async def test_formal_finding_rechecked_after_local_invalidation(tmp_path):
     from test_p4_a_4_vertical_slices import ROUTE_CLAIM, ROUTE_READ, ROUTE_STATEMENT, Hybrid
 
     def support(payload, _):
-        return {"assessments": [fact(
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
             ROUTE_STATEMENT, assessment="SUPPORTED",
             evidence_refs=payload["context"]["read_feedback"]["evidence_refs"],
-        )]}
+        )]}}
 
-    model = Hybrid([
-        {"assessments": [fact(ROUTE_STATEMENT)]},
-        lambda p, _: discriminative_read(p, ROUTE_STATEMENT, action=ROUTE_READ, key="read_network"),
-        support, {"claims": [ROUTE_CLAIM]},
-    ], targets=[ROUTE], question=ROUTE_STATEMENT)
+    model = Hybrid(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            lambda p, _: discriminative_read(
+                p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
+            ),
+            support,
+            {"action": {"kind": "EVALUATE", "claims": [ROUTE_CLAIM]}},
+        ],
+        targets=[ROUTE],
+        question=ROUTE_STATEMENT,
+    )
     result, report, store = await run(tmp_path, model)
     epochs = original_epochs(store)
     [ref] = report["current_finding_refs"]
@@ -239,9 +253,9 @@ async def test_resource_stop_requires_persisted_quota_change(tmp_path):
     from anthill.contracts.enums import BudgetResource
 
     model = ScopedInvestigation([
-        {"assessments": [fact(CE_MTU)]},
+        {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
         lambda p, _: discriminative_read(p, CE_MTU),
-        {"stopping_rationale": "The Case has exhausted the read quota."},
+        {"action": {"kind": "STOP", "reason": "The Case has exhausted the read quota."}},
     ], targets=[{"device": "CE"}], question=CE_MTU)
     _, report, store = await run(tmp_path, model, quota_overrides={BudgetResource.NETWORK_READ: 0})
     assert report["investigation"]["assessment_stop"]["kind"] == "RESOURCE"
@@ -312,16 +326,27 @@ async def test_interpretation_revision_and_bound_assessment_survive_restart(tmp_
 
     def propose(payload, _):
         [span] = payload["context"]["retained_spans"]
-        return {"inspect_evidence": {"operation": "selected", "span_id": span["span_id"]}}
+        return {
+            "action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": {"operation": "selected", "span_id": span["span_id"]},
+            }
+        }
 
     def assess(payload, _):
-        return {"assessments": [fact(
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
             CE_MTU, assessment="SUPPORTED", interpretation_refs=["mtu-derived"],
-        )]}
+        )]}}
 
-    model = Revising([
-        propose, assess, {"stopping_rationale": "The versioned interpretation gives the MTU."},
-    ], targets=[{"device": "CE"}], question=CE_MTU)
+    model = Revising(
+        [
+            propose,
+            assess,
+            {"action": {"kind": "STOP", "reason": "The versioned interpretation gives the MTU."}},
+        ],
+        targets=[{"device": "CE"}],
+        question=CE_MTU,
+    )
     _, report, store = await run(tmp_path, model)
     assert report["agent_assessment"]["status"] == "SUPPORTED"
     recovered = await recover(application(store.path), original_epochs(store))
@@ -352,17 +377,26 @@ async def test_missing_knowledge_projection_reopens_only_dependent_assessment(tm
         [slice_] = payload["context"]["knowledge_slices"]
         ref = (f"{slice_['skill_id']}:{slice_['section_id']}@{slice_['skill_version']}"
                f"#{slice_['content_digest'][:12]}")
-        return {"assessments": [fact(
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
             CE_MTU, assessment="SUPPORTED",
             span_refs=[payload["context"]["retained_spans"][0]["span_id"]],
             knowledge_refs=[ref],
-        )]}
+        )]}}
 
-    model = ScopedInvestigation([
-        *fact_steps(CE_MTU, "SUPPORTED")[:4],
-        {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}},
-        assess,
-    ], targets=[{"device": "CE"}], question=CE_MTU)
+    model = ScopedInvestigation(
+        [
+            *fact_steps(CE_MTU, "SUPPORTED")[:4],
+            {
+                "action": {
+                    "kind": "LOAD_SKILL",
+                    "request": {"skill_id": "diagnostic.ospf", "section": "adjacency"},
+                }
+            },
+            assess,
+        ],
+        targets=[{"device": "CE"}],
+        question=CE_MTU,
+    )
     _, report, store = await run(tmp_path, model)
     assert report["agent_assessment"]["status"] == "SUPPORTED"
     epochs = original_epochs(store)
@@ -471,11 +505,20 @@ async def test_epistemic_stop_ignores_repeat_and_detects_new_observation(
                 }
             return turn
 
-    model = Boundary([
-        {"assessments": [fact(CE_MTU)]},
-        lambda p, _: discriminative_read(p, CE_MTU),
-        {"stopping_rationale": "This observation alone leaves the premise unresolved."},
-    ], targets=[{"device": "CE"}], question=CE_MTU)
+    model = Boundary(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
+            lambda p, _: discriminative_read(p, CE_MTU),
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "This observation alone leaves the premise unresolved.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        question=CE_MTU,
+    )
     _, report, store = await run(tmp_path, model)
     assert report["investigation"]["assessment_stop"]["kind"] == "EPISTEMIC"
     with store.transaction(write=False) as tx:

@@ -27,10 +27,11 @@ from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
     AssessmentProposal,
+    EvaluateAction,
     GoalResolutionStatus,
     VerificationGoal,
-    VerificationPlanProposal,
     VerificationPurpose,
+    VerificationTurnProposal,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -210,57 +211,6 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_dual_path_plan_envelope_rules() -> None:
-    # assessments-only is valid
-    plan = VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal:open-1",
-            "assessments": [
-                {
-                    "statement": "CE eth0 MTU is 1500.",
-                    "assessment": "SUPPORTED",
-                    "span_refs": ["span:1"],
-                    "explanation": "Observed mtu 1500 in span:1.",
-                }
-            ],
-        }
-    )
-    assert len(plan.assessments) == 1
-    assert plan.claims == []
-
-    # inspect_evidence cannot mix with assessments
-    with pytest.raises(ValidationError, match="Separate evidence access"):
-        VerificationPlanProposal.model_validate(
-            {
-                "goal_id": "goal:open-1",
-                "inspect_evidence": {"operation": "list_observations"},
-                "assessments": [
-                    {
-                        "statement": "CE eth0 MTU is 1500.",
-                        "assessment": "UNRESOLVED",
-                        "explanation": "Pending.",
-                    }
-                ],
-            }
-        )
-
-    # stopping_rationale cannot mix with assessments
-    with pytest.raises(ValidationError, match="Stopping proposal cannot include new work"):
-        VerificationPlanProposal.model_validate(
-            {
-                "goal_id": "goal:open-1",
-                "stopping_rationale": "Done.",
-                "assessments": [
-                    {
-                        "statement": "CE eth0 MTU is 1500.",
-                        "assessment": "UNRESOLVED",
-                        "explanation": "Pending.",
-                    }
-                ],
-            }
-        )
-
-
 def test_assessment_proposal_forbids_authority_fields() -> None:
     for forbidden in (
         {"authority": "runtime"},
@@ -304,9 +254,9 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
         # 1. Skill-only SUPPORTED -> rejected (SKILL_ONLY_ASSESSMENT_REJECTED)
         res = host.admit(
             assignment,
-            VerificationPlanProposal.model_validate(
+            EvaluateAction.model_validate(
                 {
-                    "goal_id": goal.goal_id,
+                    "kind": "EVALUATE",
                     "assessments": [
                         {
                             "statement": "OSPF ExStart is caused by MTU mismatch.",
@@ -325,9 +275,9 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
         # 2. Non-existent span -> rejected (INVALID_SPAN_REFERENCE)
         res2 = host.admit(
             assignment,
-            VerificationPlanProposal.model_validate(
+            EvaluateAction.model_validate(
                 {
-                    "goal_id": goal.goal_id,
+                    "kind": "EVALUATE",
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
@@ -345,9 +295,9 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
         # 3. Valid span + valid knowledge -> accepted with Host-bound authority='agent'
         res3 = host.admit(
             assignment,
-            VerificationPlanProposal.model_validate(
+            EvaluateAction.model_validate(
                 {
-                    "goal_id": goal.goal_id,
+                    "kind": "EVALUATE",
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
@@ -401,9 +351,9 @@ async def test_agent_handles_checker_unavailable_alongside_assessment() -> None:
         checker_ids=(),
         has_span=lambda ref: ref == "span:ce-mtu",
     )
-    hybrid_plan = VerificationPlanProposal.model_validate(
-        {
-            "goal_id": goal.goal_id,
+    hybrid_plan = VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -434,7 +384,7 @@ async def test_agent_handles_checker_unavailable_alongside_assessment() -> None:
                     "explanation": "Observed in span:ce-mtu.",
                 }
             ],
-        }
+        }}
     )
     agent = HypothesisVerificationAgent(
         planner=FakeVerificationPlanner([hybrid_plan]),
@@ -464,9 +414,9 @@ async def test_receive_report_rejects_spoofed_assessments() -> None:
     agent = HypothesisVerificationAgent(
         planner=FakeVerificationPlanner(
             [
-                VerificationPlanProposal.model_validate(
-                    {
-                        "goal_id": goal.goal_id,
+                VerificationTurnProposal.model_validate(
+                    {"action": {
+                        "kind": "EVALUATE",
                         "assessments": [
                             {
                                 "statement": "CE eth0 MTU is 1500.",
@@ -475,7 +425,7 @@ async def test_receive_report_rejects_spoofed_assessments() -> None:
                                 "explanation": "Observed.",
                             }
                         ],
-                    }
+                    }}
                 )
             ]
         ),
@@ -515,8 +465,8 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
             seen_instructions.append(instructions)
             seen_schemas.append(schema)
             return schema.model_validate(
-                {
-                    "goal_id": goal.goal_id,
+                {"action": {
+                    "kind": "EVALUATE",
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
@@ -526,7 +476,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
                             "explanation": "Grounded in span:ce-mtu.",
                         }
                     ],
-                }
+                }}
             )
 
     from anthill.case.context import initial_case_context
@@ -567,8 +517,9 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert "Never force-fit" in prompt_text
     assert "Domain knowledge" in prompt_text
     assert "span_refs" in prompt_text
-    assert seen_schemas[0] is VerificationPlanProposal
-    assert "assessments" in VerificationPlanProposal.model_json_schema()["properties"]
+    assert seen_schemas[0] is VerificationTurnProposal
+    schema = VerificationTurnProposal.model_json_schema()
+    assert "assessments" in schema["$defs"]["EvaluateAction"]["properties"]
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1
     assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"

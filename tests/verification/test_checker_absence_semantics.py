@@ -54,7 +54,7 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
     ObligationStatus,
     VerificationGoal,
-    VerificationPlanProposal,
+    VerificationTurnProposal,
 )
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -82,10 +82,10 @@ READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="route-v1")
 
 
-def _plan(*, polarity: str = "POSITIVE") -> VerificationPlanProposal:
-    return VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+def _plan(*, polarity: str = "POSITIVE") -> VerificationTurnProposal:
+    return VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -107,7 +107,7 @@ def _plan(*, polarity: str = "POSITIVE") -> VerificationPlanProposal:
                     },
                 }
             ],
-        }
+        }}
     )
 
 
@@ -174,7 +174,8 @@ class _Assembly:
         self.store = MemoryFindingStore()
         self.resolver = EvidenceRequirementResolver(self.registry)
         self.plan = _plan(polarity=polarity)
-        self.claim: AtomicClaim = self.plan.claims[0].claim
+        assert self.plan.action.kind == "EVALUATE"
+        self.claim: AtomicClaim = self.plan.action.claims[0].claim
         self.reinstall()
         self.build_host()
 
@@ -209,7 +210,9 @@ class _Assembly:
     def admitted(self):
         host = self.host
         host.begin(self.assignment)
-        admission = host.admit(self.assignment, self.plan)
+        action = self.plan.action
+        assert action.kind == "EVALUATE"
+        admission = host.admit(self.assignment, action)
         assert not admission.rejected and not admission.blocked, (
             "装配必须让 Claim 通过准入，才能单独观察执行期的能力缺失"
         )
@@ -389,10 +392,10 @@ def test_closed_predicate_vocabulary_rejects_unknown_names_at_the_contract() -> 
     Predicate ID 去骗 Checker。
     """
     raw = _plan().model_dump(mode="json")
-    raw["claims"][0]["claim"]["predicate"] = "ROUTE_PREFERENCE"
+    raw["action"]["claims"][0]["claim"]["predicate"] = "ROUTE_PREFERENCE"
 
     with pytest.raises(ValidationError):
-        VerificationPlanProposal.model_validate(raw)
+        VerificationTurnProposal.model_validate(raw)
 
 
 def test_predicate_registered_only_for_other_object_types_is_rejected() -> None:
@@ -410,14 +413,14 @@ def test_predicate_registered_only_for_other_object_types_is_rejected() -> None:
         assembly.resolver.validate_claim(claim)
 
     raw = _plan().model_dump(mode="json")
-    raw["claims"][0]["claim"]["predicate"] = "EQUALS"
-    raw["claims"][0]["claim"]["args"] = {
+    raw["action"]["claims"][0]["claim"]["predicate"] = "EQUALS"
+    raw["action"]["claims"][0]["claim"]["args"] = {
         "attribute": "session_state",
         "expected": "Established",
     }
-    admission = assembly.host.admit(
-        assembly.assignment, VerificationPlanProposal.model_validate(raw)
-    )
+    action = VerificationTurnProposal.model_validate(raw).action
+    assert action.kind == "EVALUATE"
+    admission = assembly.host.admit(assembly.assignment, action)
 
     assert not admission.accepted
     assert [issue.code for issue in admission.rejected] == ["INVALID_CLAIM"]

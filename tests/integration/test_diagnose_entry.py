@@ -137,8 +137,8 @@ def write_plan(tmp_path: Path, *, device: str = "CE", prefix: str = PREFIX) -> P
     path.write_text(
         json.dumps(
             [
-                {
-                    "goal_id": "goal:pending",
+                {"action": {
+                    "kind": "EVALUATE",
                     "claims": [
                         {
                             "role": "DECISIVE",
@@ -159,7 +159,7 @@ def write_plan(tmp_path: Path, *, device: str = "CE", prefix: str = PREFIX) -> P
                             },
                         }
                     ],
-                }
+                }}
             ]
         ),
         encoding="utf-8",
@@ -1417,8 +1417,8 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
             if role == "diagnosis.verifier":
                 return schema.model_validate(
-                    {
-                        "goal_id": payload["goal"].goal_id,
+                    {"action": {
+                        "kind": "EVALUATE",
                         "claims": [
                             {
                                 "claim": {
@@ -1433,7 +1433,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                                 "relevance": "Tests the CE selected route.",
                             }
                         ],
-                    }
+                    }}
                 )
 
             revision = payload["diagnosis_revision"]
@@ -1626,15 +1626,15 @@ async def test_goal_reference_repair_and_result_reuse(
                         refs.append(evidence_ref)
                     else:
                         (issue,) = payload["progress"].reference_issues
-                        assert issue.field == "claims[0].addresses_refs"
+                        assert issue.field == "action.claims[0].addresses_refs"
                         assert issue.invalid_refs == (evidence_ref,)
                         assert (
                             issue.retryable and "allowed_addresses_refs" in issue.reference_source
                         )
                         assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
                 return schema.model_validate(
-                    {
-                        "goal_id": goal.goal_id,
+                    {"action": {
+                        "kind": "EVALUATE",
                         "claims": [
                             {
                                 "claim": {
@@ -1647,7 +1647,7 @@ async def test_goal_reference_repair_and_result_reuse(
                                 "addresses_refs": refs,
                             }
                         ],
-                    }
+                    }}
                 )
 
             assert "Delegate bounded verification through VerifyHypothesisTool" in instructions
@@ -1955,7 +1955,7 @@ async def test_policy_verification_through_case_application(
     from anthill.contracts.goals import (
         ObligationStatus,
         VerificationObligation,
-        VerificationPlanProposal,
+        VerificationTurnProposal,
     )
     from anthill.contracts.relations import NetworkRelationType
     from anthill.verification.semantics import SemanticsProfileRegistry
@@ -1977,8 +1977,8 @@ async def test_policy_verification_through_case_application(
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     environment = LabEnvironment.from_env(dotenv_path=dotenv)
     store = SQLiteDomainStore(tmp_path / "policy.sqlite3")
-    plan = VerificationPlanProposal.model_validate({
-        "goal_id": "pending",
+    plan = VerificationTurnProposal.model_validate({"action": {
+        "kind": "EVALUATE",
         "claims": [{
             "role": "DECISIVE",
             "relevance": "Evaluate the policy against the destination prefix.",
@@ -1996,16 +1996,19 @@ async def test_policy_verification_through_case_application(
                 "polarity": polarity,
             },
         }],
-    })
+    }})
     app_options = {}
     if change == "shared":
-        (first,) = plan.claims
+        assert plan.action.kind == "EVALUATE"
+        (first,) = plan.action.claims
         second = first.model_copy(update={
             "claim": first.claim.model_copy(update={"args": {
                 **first.claim.args, "expected_action": "PERMIT",
             }})
         })
-        plan = plan.model_copy(update={"claims": [first, second]})
+        plan = plan.model_copy(
+            update={"action": plan.action.model_copy(update={"claims": [first, second]})}
+        )
         app_options["quotas"] = {BudgetResource.NETWORK_READ: 1, BudgetResource.VERIFY_STEP: 6}
     policy = None
     if change == "denied":
@@ -2202,18 +2205,19 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                 assert caps["IN_SET"]["checker_installed"]
                 assert "SET_CONTAINS" not in caps
                 progress = payload["progress"]
-                goal_id = payload["goal"].goal_id
                 verifier_rounds.append(progress.rounds)
                 if discover and progress.rounds == 1:
                     (token,) = payload["binding_discovery"]
-                    return schema.model_validate({"goal_id": goal_id, "discovery_intent": token})
+                    return schema.model_validate(
+                        {"action": {"kind": "DISCOVER_BINDING", "token": token}}
+                    )
                 if discover and not binding:
                     assert not any(item.fact.get("kind") == "peer_policy_binding"
                                    and item.fact.get("direction") == "in"
                                    for item in progress.observed_evidence)
-                    return schema.model_validate({
-                        "goal_id": goal_id, "stopping_rationale": "No explicit binding observed.",
-                    })
+                    return schema.model_validate({"action": {
+                        "kind": "STOP", "reason": "No explicit binding observed.",
+                    }})
                 if not progress.obligations:
                     if discover:
                         (observed,) = [
@@ -2222,28 +2226,28 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                             and item.fact["direction"] == "in"
                         ]
                         assert observed.fact["policy"] == policy["policy_name"]
-                    return schema.model_validate({
-                        "goal_id": goal_id,
+                    return schema.model_validate({"action": {
+                        "kind": "EVALUATE",
                         "claims": [{
                             "role": "DEPENDENCY",
                             "relevance": "Confirm the explicit import binding.",
                             "claim": relation_claim,
                         }],
-                    })
+                    }})
                 if len(progress.obligations) == 1:
                     (predecessor,) = progress.obligations
-                    return schema.model_validate({
-                        "goal_id": goal_id,
+                    return schema.model_validate({"action": {
+                        "kind": "EVALUATE",
                         "claims": [{
                             "role": "DECISIVE", "relevance": "Evaluate the bound policy.",
                             "requires_true": [predecessor.obligation_id], "claim": policy_claim,
                         }],
-                    })
+                    }})
                 assert expected_dependency is not None
                 assert progress.obligations[-1].reason_code == expected_dependency
-                return schema.model_validate({
-                    "goal_id": goal_id, "stopping_rationale": "Binding is not confirmed true.",
-                })
+                return schema.model_validate({"action": {
+                    "kind": "STOP", "reason": "Binding is not confirmed true.",
+                }})
 
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -2365,7 +2369,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
 async def test_p3_peer_membership_and_equality_share_one_device_read(
     tmp_path, monkeypatch, fake_docker,
 ) -> None:
-    from anthill.contracts.goals import VerificationPlanProposal
+    from anthill.contracts.goals import VerificationTurnProposal
 
     peer = "192.0.2.6"
     raw = json.dumps({peer: {"bgpState": "Active"}})
@@ -2377,8 +2381,8 @@ async def test_p3_peer_membership_and_equality_share_one_device_read(
     subject = {"object_type": "BGP_PEER", "identity": {
         "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer,
     }}
-    plan = VerificationPlanProposal.model_validate({
-        "goal_id": "pending",
+    plan = VerificationTurnProposal.model_validate({"action": {
+        "kind": "EVALUATE",
         "claims": [
             {"role": "DECISIVE", "relevance": "Check the observed FSM state.", "claim": {
                 "subject": subject, "scope": {"device": "CE"},
@@ -2389,7 +2393,7 @@ async def test_p3_peer_membership_and_equality_share_one_device_read(
                 ("EQUALS", {"expected": "Established"}),
             )
         ],
-    })
+    }})
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, plans=[plan],
     ).start(StartDiagnosisCommand(
@@ -2411,7 +2415,7 @@ async def test_p3_peer_membership_and_equality_share_one_device_read(
 async def test_p3_compare_observed_vrrp_priority_through_case_application(
     tmp_path, monkeypatch, fake_docker,
 ) -> None:
-    from anthill.contracts.goals import VerificationPlanProposal
+    from anthill.contracts.goals import VerificationTurnProposal
 
     raw = json.dumps([{
         "interface": "eth1", "vrid": 42, "version": 3,
@@ -2423,8 +2427,8 @@ async def test_p3_compare_observed_vrrp_priority_through_case_application(
         dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
     )
     store = SQLiteDomainStore(tmp_path / "p3-vrrp.sqlite")
-    plan = VerificationPlanProposal.model_validate({
-        "goal_id": "pending",
+    plan = VerificationTurnProposal.model_validate({"action": {
+        "kind": "EVALUATE",
         "claims": [
             {"role": "DECISIVE", "relevance": "Check VRRP effective priority.", "claim": {
                 "predicate": "COMPARE",
@@ -2436,7 +2440,7 @@ async def test_p3_compare_observed_vrrp_priority_through_case_application(
             }}
             for op in ("LT", "LE")
         ],
-    })
+    }})
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, plans=[plan],
     ).start(StartDiagnosisCommand(
@@ -2480,8 +2484,8 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
                 identity = payload["exact_targets"][0]
-                return schema.model_validate({
-                    "goal_id": payload["goal"].goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE", "relevance": "Check the selected route.",
                         "claim": {
@@ -2490,7 +2494,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                             "scope": {"device": identity["device"]},
                         },
                     }],
-                })
+                }})
 
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -2586,8 +2590,8 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
             if role == "diagnosis.verifier":
                 (target,) = payload["exact_targets"]
                 verifier_prefixes.append(target["prefix"])
-                return schema.model_validate({
-                    "goal_id": payload["goal"].goal_id, "claims": [{
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE", "claims": [{
                         "role": "DECISIVE", "relevance": "Check the selected route.",
                         "claim": {
                             "predicate": "EXISTS",
@@ -2595,7 +2599,7 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
                             "scope": {"device": "CE"},
                         },
                     }],
-                })
+                }})
             revision = payload["diagnosis_revision"]
             if revision == 2:
                 assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
@@ -2811,8 +2815,8 @@ async def test_l5_formal_decision_through_case_application(
             if role == "diagnosis.verifier":
                 if mode == "budget-exhausted":
                     self.remaining = 0
-                return schema.model_validate({
-                    "goal_id": payload["goal"].goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE", "relevance": "Check the session state.",
                         "addresses_refs": ["U-state"],
@@ -2824,7 +2828,7 @@ async def test_l5_formal_decision_through_case_application(
                         },
                     } for expected in (("Established", "Active") if mode == "decisive"
                                        else ("Established",))],
-                })
+                }})
             context = ContextPack.model_validate(payload["context_pack"])
             revision = payload["diagnosis_revision"]
             versions = {key: payload["decision_input"][key]
@@ -3061,8 +3065,8 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
             if role == "diagnosis.scoping":
                 return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
-                return schema.model_validate({
-                    "goal_id": payload["goal"].goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
                         "relevance": "Test the configured policy action for the reported prefix.",
@@ -3076,7 +3080,7 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                             },
                         },
                     }],
-                })
+                }})
 
             rev = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -3610,37 +3614,41 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                 assert "Raw text" in instructions
                 goal = payload["goal"]
                 assert list(goal.span_refs) == spans
-                plan = {"goal_id": goal.goal_id}
                 rev = verifier_round
                 verifier_round += 1
                 feedback = payload.get("evidence_access_feedback")
                 if rev == 0:
-                    return schema.model_validate(plan | {
-                        "inspect_evidence": {"operation": "retain", "receipt_id": receipt},
-                    })
+                    return schema.model_validate({"action": {
+                        "kind": "INSPECT_EVIDENCE",
+                        "request": {"operation": "retain", "receipt_id": receipt},
+                    }})
                 if rev == 1:
                     assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-                    return schema.model_validate(plan | {
-                        "inspect_evidence": {"operation": "selected", "span_id": spans[0]},
-                    })
+                    return schema.model_validate({"action": {
+                        "kind": "INSPECT_EVIDENCE",
+                        "request": {"operation": "selected", "span_id": spans[0]},
+                    }})
                 if rev == 2:
                     assert feedback["windows"][0]["observation_id"] == obs[0]
                     assert "10.1.120.2" in feedback["windows"][0]["text"]
-                    return schema.model_validate(plan | {
-                        "inspect_evidence": {"operation": "selected", "span_id": spans[1]},
-                    })
+                    return schema.model_validate({"action": {
+                        "kind": "INSPECT_EVIDENCE",
+                        "request": {"operation": "selected", "span_id": spans[1]},
+                    }})
                 if rev == 3:
                     assert feedback["windows"][0]["observation_id"] == obs[1]
-                    return schema.model_validate(plan | {
-                        "inspect_evidence": {
+                    return schema.model_validate({"action": {
+                        "kind": "INSPECT_EVIDENCE",
+                        "request": {
                             "operation": "read", "observation_ids": [obs[1]], "stream": "stdout",
                             "line": 2, "before": 1, "after": 2,
                         },
-                    })
+                    }})
                 assert "header for this experiment" in feedback["windows"][0]["text"]
-                return schema.model_validate(plan | {
-                    "stopping_rationale": "The shared text does not establish an actual conflict.",
-                })
+                return schema.model_validate({"action": {
+                    "kind": "STOP",
+                    "reason": "The shared text does not establish an actual conflict.",
+                }})
 
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
@@ -3758,6 +3766,15 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
     events = [e for e in result.diagnosis_trace if e["kind"].startswith("evidence_")]
     assert any(e["kind"] == "evidence_window_delivered" for e in events)
     assert "10.1.120.2" not in json.dumps(events)
+    access_proposals = [
+        action for e in result.diagnosis_trace
+        if e["kind"] == "verification_plan" and isinstance(payload := e["payload"], dict)
+        and isinstance(action := payload["action"], dict) and action["kind"] == "INSPECT_EVIDENCE"
+    ]
+    assert len(access_proposals) == 4
+    assert all(set(action) == {"kind", "operation"} for action in access_proposals)
+    assert "10.1.120.2" not in json.dumps(result.diagnosis_trace)
+
 
 
 async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(

@@ -2,7 +2,7 @@
 
 import json
 
-from anthill.contracts.goals import VerificationPlanProposal
+from anthill.contracts.goals import VerificationTurnProposal
 from anthill.verification.predicates import PredicateRegistry
 
 
@@ -34,24 +34,29 @@ def build_verification_plan_prompt(
             "You receive a VerificationGoal and Host-authorized investigation context.",
             "This Goal may be a formal registered proposition, an open natural-language "
             "proposition without a registered Predicate, or a hybrid of both.",
-            "Use the formal claims channel ONLY for registered (predicate, object_type) pairs "
+            "Return one action object with one action.kind. The Host supplies task identity. "
+            "Use EVALUATE with claims, assessments, or both. Each candidate follows its own "
+            "admission path. Cite only Findings already available in the current context.",
+            "Use EVALUATE claims ONLY for registered (predicate, object_type) pairs "
             "listed below. Never force-fit an unmatched open proposition into an unrelated "
             "registered predicate or fabricate a fake AtomicClaim.",
-            "Use the parallel assessments channel (AssessmentProposal) for open evidence "
+            "Use EVALUATE assessments (AssessmentProposal) for open evidence "
             "assessments when no registered Predicate or Checker covers the proposition, or "
             "to record grounded local premise judgments alongside formal claims.",
             "A missing Predicate or Checker does NOT prevent autonomous field investigation. "
-            "Prefer existing current observations and evidence. Use read_network for the "
-            "listed structured operations and read_cli for permitted platform show commands. "
-            "Select one action per turn. Choose investigation_refs from "
-            "progress.investigation.gap_refs. Explain the read purpose, the material_gap in "
-            "available material, and expected_outcomes with at least two distinct observations "
+            "Prefer existing current observations and evidence. Use READ_NETWORK for the "
+            "listed structured operations and READ_CLI for permitted platform show commands. "
+            "Supply the query and purpose in action.request. Choose action.investigation_refs from "
+            "progress.investigation.gap_refs. Explain the read purpose, the action.material_gap in "
+            "available material, and action.expected_outcomes with at least two distinct "
+            "observations "
             "and their corresponding decision impacts. Prioritize evidence that could change "
             "a necessary premise, blocking conflict, material rival, or required witness. "
             "Reuse exact current observations for a new premise or material window. "
-            "A fresh repeat needs a refresh_reason and sampling_intent (TIME_SERIES, STATE_CHANGE "
+            "A fresh repeat needs action.request.refresh_reason and action.sampling_intent "
+            "(TIME_SERIES, STATE_CHANGE "
             "or CONFLICT). Describe the concrete temporal comparison or outstanding conflict. "
-            "Use load_skill for applicable catalog sections, and inspect_evidence for bounded "
+            "Use LOAD_SKILL for applicable catalog sections, and INSPECT_EVIDENCE for bounded "
             "windows, selection, and retention. Use only your own delivered receipts.",
             "Use the assigned assessment_tier and causal_scope for the plan and the assigned "
             "assessment_scope as each premise's conclusion_scope. Give local premises concrete "
@@ -92,15 +97,15 @@ def build_verification_plan_prompt(
             "When progress.investigation.assessment_stop is present, continue any remaining "
             "formal requirements through claims and authorized verification reads. "
             "Use feedback and consecutive_no_progress to avoid repeating failed actions. "
-            "A stopping_rationale should identify the unresolved gap and the observed limit "
+            "For STOP, action.reason should identify the unresolved gap and the observed limit "
             "or state that no further effective action was identified. "
             "EXCLUSIVITY_NOT_ESTABLISHED and INDEPENDENT_REPAIR_VERIFICATION_REQUIRED mark "
             "unsupported assurance strength. A narrower statement needs a new linked Goal.",
             "Each entry is one (predicate, object type) pair: the same predicate "
             "on a different object type has different evidence rules and may need a different "
             "checker. Do not assume a predicate registered for one type works on another.",
-            "Use complete object identities. If a peer, VRID, VRF, or other key is unknown, "
-            "describe the discovery in discovery_intent.",
+            "Use complete object identities. Use DISCOVER_BINDING with an authorized token "
+            "from binding_discovery when a peer policy binding must be resolved.",
             "Explain role and relevance for each claim. "
             "Use addresses_refs only for assigned hypothesis, critical unknown, or causal "
             "link refs. Omit it if none applies.",
@@ -113,15 +118,20 @@ def build_verification_plan_prompt(
             "Revise rejected claims using Host feedback and the current registry.",
             "Use requires_true only for a genuine execution prerequisite on an earlier "
             "Host-issued obligation in this assignment. It requires a current TRUE finding.",
-            "Suggest retries only through retry_obligation_refs for a reported timeout. "
+            "Use RETRY_OBLIGATION with action.obligation_refs from this assignment for a reported "
+            "timeout. "
             "The Host authorizes a bounded retry. It does not accept proposed lifecycle states.",
-            "Use stopping_rationale alone when proposing a stop. The upper-layer Host decides.",
+            "STOP proposes an end to investigation. The Host determines completion and formal "
+            "status.",
             "Registered predicate and argument schemas",
             json.dumps(supported, sort_keys=True),
             *(
-                ("Required output JSON Schema",
-                 json.dumps(VerificationPlanProposal.model_json_schema(), sort_keys=True))
-                if include_output_schema else ()
+                (
+                    "Required output JSON Schema",
+                    json.dumps(VerificationTurnProposal.model_json_schema(), sort_keys=True),
+                )
+                if include_output_schema
+                else ()
             ),
         )
     )

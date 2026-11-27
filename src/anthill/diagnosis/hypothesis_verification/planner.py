@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
@@ -12,13 +13,17 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
+    EvaluateAction,
     GoalAssessment,
+    InspectEvidenceAction,
     InvestigationProgress,
+    ReadNetworkAction,
+    RetryObligationAction,
     VerificationAssignment,
     VerificationGoal,
     VerificationObligation,
-    VerificationPlanProposal,
     VerificationReferenceIssue,
+    VerificationTurnProposal,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -54,21 +59,19 @@ class PlannerExhausted(Exception):
 class VerificationPlanner(Protocol):
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationPlanProposal: ...
+    ) -> VerificationTurnProposal: ...
 
 
 class FakeVerificationPlanner:
-    def __init__(self, plans: Iterable[VerificationPlanProposal]) -> None:
+    def __init__(self, plans: Iterable[VerificationTurnProposal]) -> None:
         self._plans = iter(plan.model_copy(deep=True) for plan in plans)
 
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationPlanProposal:
+    ) -> VerificationTurnProposal:
         plan = next(self._plans, None)
         if plan is None:
             raise PlannerExhausted
-        if plan.goal_id != goal.goal_id:
-            raise ValueError("Goal mismatch")
         return plan
 
 
@@ -82,7 +85,7 @@ class ModelVerificationPlanner:
         runtime: VerificationRuntime,
         context: ContextPack,
         *,
-        record: Callable[[str, VerificationPlanProposal], None],
+        record: Callable[[str, dict[str, JsonValue]], None],
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         structured_retries: int = 2,
@@ -111,7 +114,12 @@ class ModelVerificationPlanner:
 
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationPlanProposal:
+    ) -> VerificationTurnProposal:
+        if (goal.case_id, goal.goal_id) != (
+            self._assignment.goal.case_id, self._assignment.goal.goal_id,
+        ):
+            raise ValueError("Goal mismatch")
+        goal = self._assignment.goal
         if self._refresh_context is not None:
             self._context = self._refresh_context()
         payload = {
@@ -151,7 +159,7 @@ class ModelVerificationPlanner:
                     "diagnosis.verifier",
                     instructions,
                     payload,
-                    VerificationPlanProposal,
+                    VerificationTurnProposal,
                 )
             except (ModelCallFailed, ValidationError) as exc:
                 payload.pop("evidence_access_feedback", None)
@@ -164,11 +172,33 @@ class ModelVerificationPlanner:
                 corrections.append((marker, _failure_hint(exc)))
                 continue
             self._evidence_delivered(evidence_feedback, f"verification:{progress.rounds}:{attempt}")
-            self._record(
-                "verification_plan", proposal.model_copy(update={"inspect_evidence": None}),
-            )
+            self._record("verification_plan", {
+                "case_id": goal.case_id,
+                "goal_id": goal.goal_id,
+                "assignment_ref": self._assignment.assignment_ref,
+                "round": progress.rounds,
+                "action": self._trace_action(proposal),
+            })
             return proposal
         raise PlannerExhausted  # pragma: no cover — 循环必然在 attempt >= total 时抛出/返回
+
+    def _trace_action(self, proposal: VerificationTurnProposal) -> dict[str, JsonValue]:
+        action = proposal.action
+        projection: dict[str, JsonValue] = {"kind": action.kind}
+        if isinstance(action, InspectEvidenceAction):
+            # Omit request coordinates, selectors and evidence access material.
+            projection["operation"] = action.request.operation
+            return projection
+        # Model-supplied text can quote delivered material. Keep a bounded fingerprint.
+        projection["parameters_sha256"] = sha256(action.model_dump_json().encode()).hexdigest()
+        if isinstance(action, EvaluateAction):
+            projection.update(claims=len(action.claims), assessments=len(action.assessments))
+        elif isinstance(action, ReadNetworkAction):
+            if action.request.operation in self._assignment.observation_operations:
+                projection["operation"] = action.request.operation
+        elif isinstance(action, RetryObligationAction):
+            projection["obligations"] = len(action.obligation_refs)
+        return projection
 
     def _instructions_for(self, corrections: list[tuple[str, str]]) -> str:
         base = (
@@ -181,7 +211,7 @@ class ModelVerificationPlanner:
                 "For policy, an unconfirmed profile may become known through a permitted "
                 "configuration read. Unsupported scopes and semantics must stop that branch. "
                 "If a peer's policy name is unknown, copy the corresponding binding_discovery "
-                "token verbatim into discovery_intent with no claims. Use the observed "
+                "token verbatim into DISCOVER_BINDING action.token. Use the observed "
                 "peer_policy_binding in the next plan. Use bgp_import or bgp_export for stage. "
                 "RELATION_EXISTS identifies the binding without a prefix. POLICY_EVALUATES_TO "
                 "identifies the observed policy and uses only the delegated input prefix. "
@@ -193,12 +223,12 @@ class ModelVerificationPlanner:
                 "Do not invent a discovery permission. Copy addresses_refs only from "
                 "allowed_addresses_refs. Repair structured reference issues before retrying. "
                 "Consult obligations, remaining budget and requirement gaps to choose work. "
-                "For an unanswerable goal, submit goal_id and a specific stopping_rationale."
+                "Propose STOP with a specific reason if the goal cannot be answered."
             )
         )
         if getattr(self._context, "evidence_access_options", {}).get("available"):
             base += (
-                "\nPropose inspect_evidence on its own to inspect committed Case materials. "
+                "\nUse INSPECT_EVIDENCE to inspect committed Case materials. "
                 "Use selected with an authorized retained span_id, read with an observation ID "
                 "and a line "
                 "or byte range, and get_evidence with a normalized evidence_id. Raw text is "
@@ -214,8 +244,8 @@ class ModelVerificationPlanner:
             (
                 "Repair the proposal, do not repeat it. Do not invent addresses_refs, "
                 "permissions, evidence, operations or targets: reuse only the allowed sets "
-                "already provided. Submit a schema-valid VerificationPlanProposal; "
-                "an unanswerable goal is a stopping_rationale, not fabricated work."
+                "already provided. Submit a schema-valid VerificationTurnProposal; "
+                "Use STOP to propose ending an unanswerable goal."
             ),
         ]
         return base + "\n".join(lines)

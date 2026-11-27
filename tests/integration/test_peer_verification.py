@@ -158,8 +158,8 @@ def write_peer_plan(
     path.write_text(
         json.dumps(
             [
-                {
-                    "goal_id": "goal:pending",
+                {"action": {
+                    "kind": "EVALUATE",
                     "claims": [
                         {
                             "role": "DECISIVE",
@@ -170,7 +170,7 @@ def write_peer_plan(
                             "claim": claim,
                         }
                     ],
-                }
+                }}
             ]
         ),
         encoding="utf-8",

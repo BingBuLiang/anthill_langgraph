@@ -11,7 +11,13 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus, TruthValue
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.goals import GoalResolutionStatus, VerificationGoal, VerificationPlanProposal
+from anthill.contracts.goals import (
+    DiscoverBindingAction,
+    EvaluateAction,
+    GoalResolutionStatus,
+    VerificationGoal,
+    VerificationTurnProposal,
+)
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.hypothesis_verification import (
@@ -33,10 +39,10 @@ READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="route-v1")
 
 
-def proposal(*, prefix: str = PREFIX, device: str = "CE") -> VerificationPlanProposal:
-    return VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+def proposal(*, prefix: str = PREFIX, device: str = "CE") -> VerificationTurnProposal:
+    return VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -57,8 +63,13 @@ def proposal(*, prefix: str = PREFIX, device: str = "CE") -> VerificationPlanPro
                     },
                 }
             ],
-        }
+        }}
     )
+
+
+def evaluation(turn: VerificationTurnProposal) -> EvaluateAction:
+    assert isinstance(turn.action, EvaluateAction)
+    return turn.action
 
 
 def payload(*, present=False, complete=True) -> dict:
@@ -193,9 +204,12 @@ def setup(
 @pytest.mark.parametrize("corrected", [False, True])
 async def test_invalid_claim_may_be_corrected_but_repetition_stops(corrected) -> None:
     invalid = proposal(prefix="10.10.10.10/24")
-    reworded = invalid.model_copy(update={"claims": [
-        invalid.claims[0].model_copy(update={"relevance": "Check the reported route again."}),
-    ]})
+    assert isinstance(invalid.action, EvaluateAction)
+    reworded = VerificationTurnProposal(action=EvaluateAction(kind="EVALUATE", claims=[
+        invalid.action.claims[0].model_copy(
+            update={"relevance": "Check the reported route again."},
+        ),
+    ]))
     next_plan = proposal() if corrected else reworded
     host, agent, adapter, _, _, assignment, _ = setup(
         [invalid, next_plan, proposal()], response=payload(),
@@ -307,9 +321,9 @@ async def test_out_of_scope_and_forged_assignment_cannot_reach_tools() -> None:
 
 @pytest.mark.parametrize("approved", [False, True])
 async def test_discovery_intent_requires_host_mapping_and_never_creates_a_claim(approved) -> None:
-    discovery = VerificationPlanProposal(
-        goal_id="goal", discovery_intent="Read the approved target"
-    )
+    discovery = VerificationTurnProposal(action=DiscoverBindingAction(
+        kind="DISCOVER_BINDING", token="Read the approved target",
+    ))
     host, agent, adapter, _, _, _, _ = setup(
         [discovery],
         discovery=approved,
@@ -320,7 +334,29 @@ async def test_discovery_intent_requires_host_mapping_and_never_creates_a_claim(
 
     assert len(adapter.calls) == int(approved)
     assert report.stop_reason == ("PLANNER_EXHAUSTED" if approved else "DISCOVERY_UNAVAILABLE")
+    assert ("DISCOVERY_UNAVAILABLE" in report.unresolved_conditions) is not approved
     assert not report.finding_refs
+
+
+async def test_discovery_keeps_the_current_assignment_obligation() -> None:
+    host, _, _, _, _, assignment, _ = setup([], discovery=True)
+    host.begin(assignment)
+    try:
+        turn = proposal()
+        assert isinstance(turn.action, EvaluateAction)
+        host.admit(assignment, turn.action)
+        before = host.obligations(assignment)
+        assert len(before) == 1
+        request, issue = host.discover_binding(assignment, DiscoverBindingAction(
+            kind="DISCOVER_BINDING", token="Read the approved target",
+        ))
+        assert request is not None and issue is None
+        assert host.obligations(assignment) == before
+        assert not host.read_claims(assignment, request)
+        assert host.refresh(assignment).accepted
+        assert host.obligations(assignment) == before
+    finally:
+        host.close(assignment)
 
 
 async def test_incomplete_read_without_an_alternate_terminates_as_no_progress() -> None:
@@ -355,7 +391,7 @@ async def test_revocation_during_planning_is_rechecked_before_admission(monkeypa
     assert host.budget.used == {}
 
 
-def two_claim_plan() -> VerificationPlanProposal:
+def two_claim_plan() -> VerificationTurnProposal:
     r"""同一目标上的两条决定性命题：正向断言与反向断言。
 
     它们共享证据但**不可互换**——一条说“有”，一条说“没有”。旧判据
@@ -375,9 +411,9 @@ def two_claim_plan() -> VerificationPlanProposal:
         },
         "scope": {"device": "CE"},
     }
-    return VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+    return VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -398,7 +434,7 @@ def two_claim_plan() -> VerificationPlanProposal:
                     },
                 },
             ],
-        }
+        }}
     )
 
 
@@ -422,7 +458,7 @@ async def test_two_decisive_claims_must_both_be_final_before_the_goal_is_answere
     for record in interpreter.interpret(request, await seed.read(request)):
         host.runtime.ledger.append_once(record)
 
-    admission = host.admit(assignment, two_claim_plan())
+    admission = host.admit(assignment, evaluation(two_claim_plan()))
     assert len(admission.accepted) == 2
     # 两条 DECISIVE 都登记为必需；顺序不影响集合语义。
     assert host.required_claim_ids(assignment) == {item.claim_id for item in admission.accepted}
@@ -440,7 +476,7 @@ async def test_an_unknown_finding_does_not_complete_the_goal() -> None:
     r"""`UNKNOWN` 是“没查清”，不能拿来关闭 Goal。"""
     host, _, _, _, _, assignment, _ = setup([proposal()])
     host.begin(assignment)
-    admission = host.admit(assignment, proposal())
+    admission = host.admit(assignment, evaluation(proposal()))
     (item,) = admission.accepted
     finding = host.verify(assignment, item)
 
@@ -450,9 +486,9 @@ async def test_an_unknown_finding_does_not_complete_the_goal() -> None:
 
 async def test_only_decisive_claims_are_required() -> None:
     r"""`DEPENDENCY` / `AUXILIARY` 是支撑材料：它们出结果不构成“已回答”。"""
-    plan = VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+    plan = VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "AUXILIARY",
@@ -473,11 +509,11 @@ async def test_only_decisive_claims_are_required() -> None:
                     },
                 }
             ],
-        }
+        }}
     )
     host, _, _, _, _, assignment, _ = setup([plan])
     host.begin(assignment)
-    admission = host.admit(assignment, plan)
+    admission = host.admit(assignment, evaluation(plan))
 
     assert len(admission.accepted) == 1
     assert host.required_claim_ids(assignment) == frozenset()
@@ -542,21 +578,21 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
             progress_history.append(progress)
             raw = proposal().model_dump(mode="json")
             if len(progress_history) == 1:
-                raw["claims"][0]["addresses_refs"] = ["forged-finding"]
-                proposal_template = proposal().model_dump(mode="json")["claims"][0]
+                raw["action"]["claims"][0]["addresses_refs"] = ["forged-finding"]
+                proposal_template = proposal().model_dump(mode="json")["action"]["claims"][0]
                 for status in ("WAIVED", "DISCHARGED"):
-                    raw["claims"].append({**proposal_template, "status": status})
+                    raw["action"]["claims"].append({**proposal_template, "status": status})
                 invalid_claim = proposal_template["claim"]
-                raw["claims"].append({
+                raw["action"]["claims"].append({
                     **proposal_template, "claim": {**invalid_claim, "args": {"selection": "bad"}},
                 })
-                raw["claims"].append({
+                raw["action"]["claims"].append({
                     **proposal_template, "claim": {**invalid_claim, "predicate": "SET_CONTAINS"},
                 })
                 with pytest.raises(ValueError):
                     schema.model_validate(raw)
                 return schema.model_validate({
-                    **raw, "claims": raw["claims"][:1],
+                    "action": {**raw["action"], "claims": raw["action"]["claims"][:1]},
                 })
             elif len(progress_history) == 2:
                 assert progress.reference_issues[0].invalid_refs == ("forged-finding",)
@@ -564,8 +600,9 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
                 (blocked,) = progress.obligations
                 assert blocked.status is ObligationStatus.BLOCKED
                 assert any(event.reason_code == "TIMEOUT" for event in blocked.transitions)
-                raw["claims"] = []
-                raw["retry_obligation_refs"] = [blocked.obligation_id]
+                raw = {"action": {
+                    "kind": "RETRY_OBLIGATION", "obligation_refs": [blocked.obligation_id],
+                }}
             return schema.model_validate(raw)
 
     context = Mock(spec=ContextPack)
@@ -607,21 +644,22 @@ async def test_obligation_dependencies_require_current_true_and_survive_plan_omi
     from anthill.evidence.ledger import InvalidationKind
 
     plan = two_claim_plan()
-    initial, downstream = plan.claims
+    assert isinstance(plan.action, EvaluateAction)
+    initial, downstream = plan.action.claims
     host, _, _, _, interpreter, assignment, _ = setup([])
     host.begin(assignment)
 
     bad = downstream.model_copy(update={"requires_true": ("forged-obligation",)})
-    rejected = host.admit(assignment, plan.model_copy(update={"claims": [bad]}))
+    rejected = host.admit(assignment, EvaluateAction(kind="EVALUATE", claims=[bad]))
     assert not rejected.accepted
     assert rejected.rejected[0].reference_issue is not None
     assert rejected.rejected[0].reference_issue.invalid_refs == ("forged-obligation",)
 
-    first_plan = plan.model_copy(update={"claims": [initial]})
+    first_plan = EvaluateAction(kind="EVALUATE", claims=[initial])
     (first,) = host.admit(assignment, first_plan).accepted
     (predecessor,) = host.obligations(assignment)
     downstream = downstream.model_copy(update={"requires_true": (predecessor.obligation_id,)})
-    second_plan = plan.model_copy(update={"claims": [downstream]})
+    second_plan = EvaluateAction(kind="EVALUATE", claims=[downstream])
     (dependent,) = host.admit(assignment, second_plan).accepted
     assert not host.ready_to_verify(assignment, dependent)
     assert any(item.reason_code == "DEPENDENCY_PENDING" for item in host.obligations(assignment))
@@ -682,9 +720,9 @@ def test_same_atomic_claim_has_a_separate_obligation_under_another_goal() -> Non
     second_host, _, _, _, _, second_assignment, _ = setup([], goal_id="second-goal")
     for host, assignment in ((first_host, first_assignment), (second_host, second_assignment)):
         host.begin(assignment)
-        plan = proposal().model_copy(update={"goal_id": assignment.goal.goal_id})
-        host.admit(assignment, plan)
-        host.admit(assignment, plan)
+        plan = proposal()
+        host.admit(assignment, evaluation(plan))
+        host.admit(assignment, evaluation(plan))
     (first,) = first_host.obligations(first_assignment)
     (second,) = second_host.obligations(second_assignment)
     assert first.claim_id == second.claim_id
@@ -696,16 +734,16 @@ async def test_physical_read_can_repeat_after_trusted_epoch_change() -> None:
     host, _, adapter, _, _, assignment, _ = setup([])
     host.begin(assignment)
     plan = proposal()
-    admission = host.admit(assignment, plan)
-    request, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    admission = host.admit(assignment, evaluation(plan))
+    request, reason = host.next_authorized_read(assignment, admission.accepted)
     assert request is not None, reason
     host.finish_read(assignment, request, await adapter.read(request))
-    duplicate, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    duplicate, reason = host.next_authorized_read(assignment, admission.accepted)
     assert duplicate is None and reason == "REPEATED_READ"
 
     host.evaluation_for = lambda _: CONTEXT.model_copy(update={"state_epoch": "S2"})
     revised = host.refresh(assignment)
-    next_request, reason = host.next_authorized_read(assignment, revised.accepted, None)
+    next_request, reason = host.next_authorized_read(assignment, revised.accepted)
     assert next_request is not None, reason
     assert next_request.request_id != request.request_id
     assert next_request.args == request.args

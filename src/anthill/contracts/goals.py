@@ -4,7 +4,6 @@ Contracts are frozen Pydantic records; enforcement still belongs to the trusted 
 Case budget ledger, and Gateway. A deserialized assignment is never proof of authority.
 """
 
-from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -501,31 +500,16 @@ class InvestigationOutcome(StrictModel):
     impact: ProposalText
 
 
-class _PlanEnvelope(StrictModel):
-    goal_id: ProposalText
-    discovery_intent: ProposalText | None = None
-    inspect_evidence: EvidenceAction | None = None
-    read_network: DiagnosisReadProposal | None = None
-    read_cli: CliReadProposal | None = None
-    load_skill: SkillLoadProposal | None = None
+class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)](StrictModel):
+    request: Request
     investigation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     sampling_intent: Literal["TIME_SERIES", "STATE_CHANGE", "CONFLICT"] | None = None
     material_gap: ProposalText | None = None
     expected_outcomes: tuple[InvestigationOutcome, ...] = Field(default=(), max_length=4)
-    stopping_rationale: ProposalText | None = None
-    retry_obligation_refs: tuple[ProposalText, ...] = ()
 
-    def check_work(self, has_claims: bool, has_assessments: bool = False) -> None:
-        has_plan_work = has_claims or has_assessments
-        actions = (self.inspect_evidence, self.read_network, self.read_cli, self.load_skill)
-        action_count = sum(action is not None for action in actions)
-        if (
-            self.investigation_refs or self.material_gap or self.expected_outcomes
-            or self.sampling_intent
-        ) and self.read_network is None and self.read_cli is None:
-            raise ValueError("Investigation details accompany a device read")
-        read = self.read_cli or self.read_network
-        if self.sampling_intent and (read is None or not read.refresh_reason):
+    @model_validator(mode="after")
+    def validate_investigation(self) -> Self:
+        if self.sampling_intent and not self.request.refresh_reason:
             raise ValueError("A sampling intent requires a refresh reason")
         if self.material_gap or self.expected_outcomes:
             if (
@@ -534,52 +518,65 @@ class _PlanEnvelope(StrictModel):
                 or len({item.impact.strip() for item in self.expected_outcomes}) < 2
             ):
                 raise ValueError("Describe the material gap and at least two distinct outcomes")
-        if action_count:
-            if (
-                action_count != 1 or has_plan_work or self.discovery_intent
-                or self.stopping_rationale or self.retry_obligation_refs
-            ):
-                if self.inspect_evidence is not None:
-                    raise ValueError("Separate evidence access from other investigation work")
-                raise ValueError("Select one investigation action per turn")
-            return
-        if not (has_plan_work or self.discovery_intent or self.stopping_rationale
-                or self.retry_obligation_refs):
-            raise ValueError(
-                "Plan must propose claims, assessments, discovery, or stopping"
-            )
-        if self.stopping_rationale and (
-            has_plan_work or self.discovery_intent or self.retry_obligation_refs
-        ):
-            raise ValueError("Stopping proposal cannot include new work")
+        return self
 
 
-class VerificationPlanProposal(_PlanEnvelope):
-    """Agent's proposal for Host review."""
+class ReadNetworkAction(_ReadInvestigationAction[DiagnosisReadProposal]):
+    kind: Literal["READ_NETWORK"]
 
+
+class ReadCliAction(_ReadInvestigationAction[CliReadProposal]):
+    kind: Literal["READ_CLI"]
+
+
+class InspectEvidenceAction(StrictModel):
+    kind: Literal["INSPECT_EVIDENCE"]
+    request: EvidenceAction
+
+
+class LoadSkillAction(StrictModel):
+    kind: Literal["LOAD_SKILL"]
+    request: SkillLoadProposal
+
+
+class EvaluateAction(StrictModel):
+    kind: Literal["EVALUATE"]
     claims: list[ClaimProposal] = Field(default_factory=list)
     assessments: list[AssessmentProposal] = Field(default_factory=list, max_length=16)
 
     @model_validator(mode="after")
-    def validate_plan(self) -> Self:
-        self.check_work(bool(self.claims), bool(self.assessments))
+    def require_work(self) -> Self:
+        if not (self.claims or self.assessments):
+            raise ValueError("EVALUATE requires at least one claim or assessment")
         return self
 
-    @staticmethod
-    def parse_envelope(
-        raw: Mapping[str, object],
-    ) -> tuple[_PlanEnvelope, list[object], list[object]]:
-        """Validate the envelope independently of individual candidates."""
-        fields = dict(raw)
-        claims = fields.pop("claims", [])
-        assessments = fields.pop("assessments", [])
-        if not isinstance(claims, list):
-            raise ValueError("claims must be a JSON array")
-        if not isinstance(assessments, list) or len(assessments) > 16:
-            raise ValueError("assessments must be a JSON array with at most 16 items")
-        envelope = _PlanEnvelope.model_validate(fields)
-        envelope.check_work(bool(claims), bool(assessments))
-        return envelope, claims, assessments
+
+class DiscoverBindingAction(StrictModel):
+    kind: Literal["DISCOVER_BINDING"]
+    token: ProposalText
+
+
+class RetryObligationAction(StrictModel):
+    kind: Literal["RETRY_OBLIGATION"]
+    obligation_refs: tuple[ProposalText, ...] = Field(min_length=1)
+
+
+class StopAction(StrictModel):
+    kind: Literal["STOP"]
+    reason: ProposalText
+
+
+VerificationAction = Annotated[
+    ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
+    | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction,
+    Field(discriminator="kind"),
+]
+
+
+class VerificationTurnProposal(StrictModel):
+    """One action proposed for the Host's current verification assignment."""
+
+    action: VerificationAction
 
 
 class GoalAssessment(StrictModel):

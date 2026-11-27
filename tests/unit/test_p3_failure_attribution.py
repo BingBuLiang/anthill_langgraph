@@ -36,7 +36,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import VerificationGoal, VerificationPlanProposal
+from anthill.contracts.goals import VerificationGoal, VerificationTurnProposal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.hypothesis_verification import (
@@ -66,7 +66,7 @@ CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_v
 # --------------------------------------------------------------------------- #
 # 构造工具
 # --------------------------------------------------------------------------- #
-def _plan(*, prefixes: tuple[str, ...]) -> VerificationPlanProposal:
+def _plan(*, prefixes: tuple[str, ...]) -> VerificationTurnProposal:
     claims = []
     for prefix in prefixes:
         claims.append(
@@ -89,14 +89,18 @@ def _plan(*, prefixes: tuple[str, ...]) -> VerificationPlanProposal:
                 },
             }
         )
-    return VerificationPlanProposal.model_validate({"goal_id": "goal", "claims": claims})
+    return VerificationTurnProposal.model_validate(
+        {"action": {"kind": "EVALUATE", "claims": claims}}
+    )
 
 
 def _claim(prefix: str) -> AtomicClaim:
-    return _plan(prefixes=(prefix,)).claims[0].claim
+    action = _plan(prefixes=(prefix,)).action
+    assert action.kind == "EVALUATE"
+    return action.claims[0].claim
 
 
-def _dual_plan(prefix: str) -> VerificationPlanProposal:
+def _dual_plan(prefix: str) -> VerificationTurnProposal:
     """同一目标上的两条**不同**命题（正/负极性）共享同一条查询选项。
 
     正负断言因极性不同不会被 admission 去重，但二者的 `evidence_plan.query_options`
@@ -115,9 +119,9 @@ def _dual_plan(prefix: str) -> VerificationPlanProposal:
         },
         "scope": {"device": "CE"},
     }
-    return VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+    return VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -130,7 +134,7 @@ def _dual_plan(prefix: str) -> VerificationPlanProposal:
                     "claim": {"predicate": "EXISTS", **base, "polarity": "NEGATIVE"},
                 },
             ],
-        }
+        }}
     )
 
 
@@ -197,7 +201,7 @@ class _SelectiveFailAdapter:
         )
 
 
-def _harness(plans: list[VerificationPlanProposal], adapter) -> tuple:
+def _harness(plans: list[VerificationTurnProposal], adapter) -> tuple:
     case = CaseRecord(
         case_id="case",
         task=TaskContract(
@@ -317,14 +321,14 @@ def test_claims_served_by_returns_only_the_serving_claim() -> None:
     plans = [_plan(prefixes=(PREFIX_A, PREFIX_B))]
     host, agent, _, assignment = _harness(plans, FakeReadGateway({("CE", READ_BGP_ROUTE): {}}))
     host.begin(assignment)
-    admission = host.admit(assignment, plans[0])
+    admission = host.admit(assignment, plans[0].action)
     assert len(admission.accepted) == 2
     (a, b) = admission.accepted
     assert a.claim_id != b.claim_id
 
-    request_a, reason = host.next_authorized_read(assignment, (a,), None)
+    request_a, reason = host.next_authorized_read(assignment, (a,))
     assert request_a is not None, reason
-    request_b, reason = host.next_authorized_read(assignment, (b,), None)
+    request_b, reason = host.next_authorized_read(assignment, (b,))
     assert request_b is not None, reason
     served_a = host.read_claims(assignment, request_a)
     served_b = host.read_claims(assignment, request_b)
@@ -338,7 +342,7 @@ def test_claims_served_by_returns_all_claims_sharing_the_query() -> None:
     shared = _dual_plan(PREFIX_A)
     host, _, _, assignment = _harness([shared], FakeReadGateway({("CE", READ_BGP_ROUTE): {}}))
     host.begin(assignment)
-    admission = host.admit(assignment, shared)
+    admission = host.admit(assignment, shared.action)
     assert len(admission.accepted) == 2
     ids = {item.claim_id for item in admission.accepted}
     option_keys = {
@@ -353,7 +357,7 @@ def test_claims_served_by_returns_all_claims_sharing_the_query() -> None:
     # 两条 Claim 的查询选项键一致（共享同一条查询）。
     assert len(option_keys) == 1
 
-    request, reason = host.next_authorized_read(assignment, admission.accepted, None)
+    request, reason = host.next_authorized_read(assignment, admission.accepted)
     assert request is not None, reason
     served = host.read_claims(assignment, request)
     assert served == frozenset(ids)
@@ -364,7 +368,7 @@ def test_claims_served_by_is_empty_for_non_claim_request() -> None:
     plans = [_plan(prefixes=(PREFIX_A,))]
     host, _, _, assignment = _harness(plans, FakeReadGateway({("CE", READ_BGP_ROUTE): {}}))
     host.begin(assignment)
-    host.admit(assignment, plans[0])
+    host.admit(assignment, plans[0].action)
     orphan = ReadRequest(
         request_id="discovery",
         case_id="case",
@@ -670,7 +674,7 @@ async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation(
     observation = await adapter.read(request)
     (witness,) = interpreter.interpret(request, observation)
     host.record_observation(observation, (witness,))
-    (admitted,) = host.admit(assignment, plan).accepted
+    (admitted,) = host.admit(assignment, plan.action).accepted
     finding = host.verify(assignment, admitted)
     current = ((admitted.proposal.claim, finding),)
     assert finding.assertion_truth is TruthValue.TRUE
@@ -693,7 +697,7 @@ async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation(
     (invalidated,) = host.obligations(assignment)
     assert invalidated.status is ObligationStatus.INVALIDATED
     assert invalidated.transitions[-1].basis_ref == finding.finding_id
-    (updated,) = host.admit(assignment, plan).accepted
+    (updated,) = host.admit(assignment, plan.action).accepted
     conflict = host.verify(assignment, updated)
     assert conflict.assertion_truth is TruthValue.INCONSISTENT
     assert not host.goal_answered(assignment, (conflict,))
@@ -704,7 +708,7 @@ async def test_current_finding_is_rechecked_after_new_evidence_and_invalidation(
     assert not host.current_findings(assignment, current)
     assert store.get(finding.finding_id) == finding
     assert store.get(conflict.finding_id) == conflict
-    (refreshed,) = host.admit(assignment, plan).accepted
+    (refreshed,) = host.admit(assignment, plan.action).accepted
     current_result = host.verify(assignment, refreshed)
     assert current_result.assertion_truth is TruthValue.FALSE
     (recompleted,) = host.obligations(assignment)
@@ -736,13 +740,13 @@ async def test_historical_admission_reuses_only_a_scoped_superseded_observation(
     host.runtime.ledger.mark_invalid(
         record.evidence_id, "replaced", kind=InvalidationKind.SUPERSEDED,
     )
-    (current,) = host.admit(assignment, plan).accepted
+    (current,) = host.admit(assignment, plan.action).accepted
     assert host.verify(assignment, current).assertion_truth is TruthValue.UNKNOWN
 
     host.evaluation_for = lambda _: CONTEXT.model_copy(
         update={"target_time": record.version.observed_at}
     )
-    (historical,) = host.admit(assignment, plan).accepted
+    (historical,) = host.admit(assignment, plan.action).accepted
     assert not historical.evidence_plan.query_options
     result = host.verify(assignment, historical)
     assert result.assertion_truth is TruthValue.TRUE

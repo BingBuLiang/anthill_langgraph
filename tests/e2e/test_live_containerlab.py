@@ -15,7 +15,7 @@ import pytest
 
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus, CoverageCompleteness, ObservationStatus
-from anthill.contracts.goals import VerificationPlanProposal
+from anthill.contracts.goals import VerificationTurnProposal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.entrypoints.bootstrap import build_application
 from anthill.network.environment import LabEnvironment
@@ -61,9 +61,9 @@ async def test_live_bgp_peer_summary() -> None:
 
 async def test_live_diagnose_entry_returns_a_verification_report() -> None:
     r"""CLI 装配出的应用在真实实验上跑完一次验证（只读，不部署）。"""
-    plan = VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal:pending",
+    plan = VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -84,7 +84,7 @@ async def test_live_diagnose_entry_returns_a_verification_report() -> None:
                     },
                 }
             ],
-        }
+        }}
     )
     app = build_application(plans=[plan])
 

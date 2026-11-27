@@ -1,7 +1,7 @@
 """Host authority boundary for issuing assignments and admitting verification plans.
 
 Host callers supply authoritative Case, Assignment, and budget state.
-Agent JSON supplies the plan proposal.
+The planner supplies structurally validated evaluation candidates.
 Persistence of assignment + budget reservation must be transactionally designed
 when the project adopts a database-backed Host.
 """
@@ -28,11 +28,11 @@ from anthill.contracts.goals import (
     AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
+    EvaluateAction,
     LocalBudgetGrant,
     ResourceQuota,
     VerificationAssignment,
     VerificationGoal,
-    VerificationPlanProposal,
     VerificationReferenceIssue,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
@@ -187,8 +187,6 @@ class PlanAdmissionResult:
     accepted_assessments: tuple[AssessmentRecord, ...] = ()
     rejected_assessments: tuple[AdmissionIssue, ...] = ()
     plan_error: AdmissionIssue | None = None
-    discovery_intent: str | None = None
-    stopping_rationale: str | None = None
 
 
 def stable_claim_id(case_id: str, claim: AtomicClaim) -> str:
@@ -228,7 +226,7 @@ def stable_premise_id(assignment: VerificationAssignment, proposal: AssessmentPr
 
 
 def admit_verification_plan(
-    raw_plan: Mapping[str, object] | str | bytes | VerificationPlanProposal,
+    action: EvaluateAction,
     *,
     assignment_ref: str,
     assignments: Mapping[str, VerificationAssignment],
@@ -273,20 +271,6 @@ def admit_verification_plan(
     Budget is inspected against the existing reservation lease. Execution must
     recheck and account for resources through the Host and Gateway.
     """
-    try:
-        raw = (
-            raw_plan.model_dump()
-            if isinstance(raw_plan, VerificationPlanProposal)
-            else json.loads(raw_plan)
-            if isinstance(raw_plan, (str, bytes))
-            else raw_plan
-        )
-        if not isinstance(raw, Mapping):
-            raise ValueError("plan must be a JSON object")
-        envelope, candidates, assessment_candidates = VerificationPlanProposal.parse_envelope(raw)
-    except ValueError as exc:
-        return PlanAdmissionResult(plan_error=AdmissionIssue("INVALID_PLAN", _error_reason(exc)))
-
     assignment = assignments.get(assignment_ref)
     issue = _check_assignment(
         assignment_ref,
@@ -294,12 +278,11 @@ def admit_verification_plan(
         revoked_assignment_refs,
         case,
         active_scope,
-        envelope.goal_id,
         diagnosis_revision,
         now,
     )
     if issue is not None:
-        return PlanAdmissionResult(goal_id=envelope.goal_id, plan_error=issue)
+        return PlanAdmissionResult(plan_error=issue)
     assert assignment is not None
 
     accepted: list[AdmittedClaim] = []
@@ -312,9 +295,8 @@ def admit_verification_plan(
     goal = assignment.goal
     allowed_refs = goal.plan_addressable_refs
 
-    for index, candidate in enumerate(candidates):
+    for index, proposal in enumerate(action.claims):
         try:
-            proposal = ClaimProposal.model_validate(candidate)
             subject, spec, args = resolver.validate_claim(proposal.claim)
             claim = _normalize_claim(proposal.claim, subject, args.model_dump(mode="python"))
             key = stable_claim_id(case.case_id, claim)
@@ -348,7 +330,7 @@ def admit_verification_plan(
                     "Use only assigned hypothesis, critical unknown, or causal link references.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"claims[{index}].addresses_refs",
+                        field=f"action.claims[{index}].addresses_refs",
                         code="INVALID_GOAL_REFERENCE",
                         invalid_refs=invalid_refs,
                         reference_source="allowed_addresses_refs in the Verifier input",
@@ -498,7 +480,7 @@ def admit_verification_plan(
         seen[key] = admitted
 
     accepted_assessments, rejected_assessments = _admit_assessments(
-        assessment_candidates,
+        action.assessments,
         history=assessment_history,
         evidence_refs=assessment_evidence_refs,
         finding_check=assessment_finding_check,
@@ -520,20 +502,18 @@ def admit_verification_plan(
     )
 
     return PlanAdmissionResult(
-        goal_id=envelope.goal_id,
+        goal_id=goal.goal_id,
         accepted=tuple(accepted),
         rejected=tuple(rejected),
         blocked=tuple(blocked),
         deduplicated=tuple(duplicates),
         accepted_assessments=accepted_assessments,
         rejected_assessments=rejected_assessments,
-        discovery_intent=envelope.discovery_intent,
-        stopping_rationale=envelope.stopping_rationale,
     )
 
 
 def _admit_assessments(
-    candidates: list[object],
+    candidates: list[AssessmentProposal],
     *,
     history: tuple[AssessmentRecord, ...],
     evidence_refs: Collection[str] | None,
@@ -590,13 +570,7 @@ def _admit_assessments(
     accepted: list[AssessmentRecord] = []
     rejected: list[AdmissionIssue] = []
 
-    for index, raw_candidate in enumerate(candidates):
-        try:
-            item = AssessmentProposal.model_validate(raw_candidate)
-        except (ValidationError, ValueError) as exc:
-            rejected.append(AdmissionIssue("INVALID_ASSESSMENT", _error_reason(exc), index))
-            continue
-
+    for index, item in enumerate(candidates):
         if item.goal_id is not None and item.goal_id != goal.goal_id:
             rejected.append(
                 AdmissionIssue(
@@ -604,7 +578,7 @@ def _admit_assessments(
                     "Assessment goal_id does not match the assigned goal.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].goal_id",
+                        field=f"action.assessments[{index}].goal_id",
                         code="GOAL_MISMATCH",
                         invalid_refs=(item.goal_id,),
                         reference_source="assigned goal.goal_id",
@@ -688,7 +662,7 @@ def _admit_assessments(
                     "Use only assigned hypothesis, critical unknown, or causal link references.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].addresses_refs",
+                        field=f"action.assessments[{index}].addresses_refs",
                         code="INVALID_GOAL_REFERENCE",
                         invalid_refs=invalid_refs,
                         reference_source="allowed_addresses_refs in the Verifier input",
@@ -704,7 +678,7 @@ def _admit_assessments(
                     "Span references must be committed and accessible to this Verifier.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].span_refs",
+                        field=f"action.assessments[{index}].span_refs",
                         code="INVALID_SPAN_REFERENCE",
                         invalid_refs=invalid_spans,
                         reference_source="committed EvidenceSpans accessible to this assignment",
@@ -720,7 +694,7 @@ def _admit_assessments(
                     "Evidence references must be active in the current Case.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].evidence_refs",
+                        field=f"action.assessments[{index}].evidence_refs",
                         code="INVALID_EVIDENCE_REFERENCE",
                         invalid_refs=invalid_ev,
                         reference_source="active EvidenceRecords in the current Case",
@@ -736,7 +710,7 @@ def _admit_assessments(
                     "Finding references must be current and applicable in the current Case.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].finding_refs",
+                        field=f"action.assessments[{index}].finding_refs",
                         code="INVALID_FINDING_REFERENCE",
                         invalid_refs=invalid_findings,
                         reference_source="current applicable VerificationFindings in this Case",
@@ -752,7 +726,7 @@ def _admit_assessments(
                     "Interpretation references must exist in the current Case.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].interpretation_refs",
+                        field=f"action.assessments[{index}].interpretation_refs",
                         code="INVALID_INTERPRETATION_REFERENCE",
                         invalid_refs=invalid_interps,
                         reference_source="committed CandidateInterpretations in this Case",
@@ -768,7 +742,7 @@ def _admit_assessments(
                     "Knowledge references must be loaded in the current Case session.",
                     index,
                     reference_issue=VerificationReferenceIssue(
-                        field=f"assessments[{index}].knowledge_refs",
+                        field=f"action.assessments[{index}].knowledge_refs",
                         code="INVALID_KNOWLEDGE_REFERENCE",
                         invalid_refs=invalid_knowledge,
                         reference_source="loaded KnowledgeSlices in context",
@@ -836,7 +810,7 @@ def _admit_assessments(
                         "domain knowledge alone cannot support a field judgment.",
                         index,
                         reference_issue=VerificationReferenceIssue(
-                            field=f"assessments[{index}]",
+                            field=f"action.assessments[{index}]",
                             code=code,
                             invalid_refs=item.knowledge_refs,
                             reference_source=(
@@ -900,7 +874,6 @@ def _check_assignment(
     revoked: Collection[str],
     case: CaseRecord,
     active_scope: InvestigationScope,
-    goal_id: str,
     diagnosis_revision: int,
     now: datetime,
 ) -> AdmissionIssue | None:
@@ -908,14 +881,19 @@ def _check_assignment(
         return AdmissionIssue("ASSIGNMENT_REVOKED", "The Host revoked the assignment.")
     if assignment is None or assignment.assignment_ref != assignment_ref:
         return AdmissionIssue("ASSIGNMENT_NOT_FOUND", "No authoritative assignment exists.")
-    if assignment.goal.goal_id != goal_id:
-        return AdmissionIssue("GOAL_MISMATCH", "The proposal does not match the assigned goal.")
     if case.case_id != assignment.goal.case_id or active_scope.case_id != case.case_id:
         return AdmissionIssue(
             "CASE_MISMATCH", "The assignment or active scope belongs to another Case."
         )
     if case.status not in {CaseStatus.CREATED, CaseStatus.RUNNING}:
         return AdmissionIssue("CASE_INACTIVE", "The current Case is closed.")
+    if assignment.granted_scope.revision != active_scope.revision:
+        return AdmissionIssue("STALE_ASSIGNMENT_SCOPE", "The active investigation scope changed.")
+    if (
+        assignment.granted_scope.task_contract_revision != case.task.revision
+        or active_scope.task_contract_revision != case.task.revision
+    ):
+        return AdmissionIssue("STALE_TASK_CONTRACT", "The task contract changed.")
     if assignment.goal.diagnosis_revision != diagnosis_revision:
         return AdmissionIssue("STALE_DIAGNOSIS_REVISION", "Ask the Host for a current assignment.")
     deadline = min(

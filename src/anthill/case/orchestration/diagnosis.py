@@ -114,10 +114,12 @@ from anthill.contracts.goals import (
     AssessmentRecord,
     GoalAssessment,
     GoalResolutionStatus,
+    LoadSkillAction,
+    ReadCliAction,
+    ReadNetworkAction,
     VerificationAssignment,
     VerificationGoal,
     VerificationGoalProposal,
-    VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -3000,37 +3002,47 @@ async def run_diagnosis(
                 },
             })
 
-        async def investigate(proposal: VerificationPlanProposal) -> ReadFeedback | str:
+        def check_verifier_context() -> None:
+            if store is not None:
+                with store.transaction(write=False) as tx:
+                    stored = tx.get(case.case_id)
+                    if stored.task != case.task:
+                        raise PermissionDenied("STALE_TASK_CONTRACT")
+                    if stored.status is not CaseStatus.RUNNING:
+                        raise PermissionDenied("CASE_INACTIVE")
+                    require_current_read_context(tx, ())
+
+        async def investigate(
+            action: ReadNetworkAction | ReadCliAction | LoadSkillAction,
+        ) -> ReadFeedback | str:
             nonlocal verifier_feedback
             if verifier_seconds() <= 0:
                 raise ContractViolation("VERIFICATION_INVESTIGATION_DEADLINE")
-            if proposal.load_skill is not None:
+            if isinstance(action, LoadSkillAction):
                 return load_skill(
-                    proposal.load_skill, verifier_skills, goal.hypothesis_refs, verifier_actor,
+                    action.request, verifier_skills, goal.hypothesis_refs, verifier_actor,
                 )
-            read = proposal.read_cli or proposal.read_network
-            assert read is not None
-            op = proposal.read_network.operation if proposal.read_network else READ_CLI
+            read = action.request
+            op = action.request.operation if isinstance(action, ReadNetworkAction) else READ_CLI
             try:
                 if op not in assignment.observation_operations:
                     raise PermissionDenied("OBSERVATION_OPERATION_NOT_AUTHORIZED")
-                if proposal.read_network is not None and op == READ_CLI:
+                if isinstance(action, ReadNetworkAction) and op == READ_CLI:
                     raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
                 observations = InMemoryObservationStore()
                 gateway = read_gateway(case, observations, verifier_role)
                 context = verifier_pack()
                 seconds = verifier_seconds()
-                if proposal.read_cli is not None:
+                if isinstance(action, ReadCliAction):
                     admitted = admit_cli_read(
-                        case=case, proposal=proposal.read_cli, context=context,
+                        case=case, proposal=action.request, context=context,
                         hypothesis_refs=goal.hypothesis_refs, budget=None, gateway=gateway,
                         observations=observations, remaining_seconds=seconds, raw_reads={},
                         task_ref=assignment.assignment_ref,
                     )
                 else:
-                    assert proposal.read_network is not None
                     admitted = admit_diagnosis_read(
-                        case=case, proposal=proposal.read_network, context=context,
+                        case=case, proposal=action.request, context=context,
                         hypothesis_refs=goal.hypothesis_refs, budget=None, gateway=gateway,
                         observations=observations, remaining_seconds=seconds, read_evidence={},
                         active_evidence_ids=active_evidence_ids(),
@@ -3072,7 +3084,7 @@ async def run_diagnosis(
                             "assignment_ref": assignment.assignment_ref,
                             "goal_id": goal.goal_id,
                             "observation_id": cached.observation_id,
-                            "premise_refs": list(proposal.investigation_refs),
+                            "premise_refs": list(action.investigation_refs),
                             "purpose": read.purpose,
                         })
                         verifier_feedback = cached.model_copy(update={
@@ -3081,11 +3093,11 @@ async def run_diagnosis(
                         return verifier_feedback
                     current = host.aggregate(assignment)
                     conflict = current is not None and bool(
-                        set(proposal.investigation_refs) & set(current.blocking_conflict_refs)
+                        set(action.investigation_refs) & set(current.blocking_conflict_refs)
                     )
                     if not (
-                        proposal.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}
-                        or proposal.sampling_intent == "CONFLICT" and conflict
+                        action.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}
+                        or action.sampling_intent == "CONFLICT" and conflict
                     ):
                         raise ContractViolation(
                             "REFRESH_REQUIRES_TEMPORAL_PLAN_OR_CURRENT_CONFLICT",
@@ -3110,11 +3122,11 @@ async def run_diagnosis(
             trace.append("verification_read_admitted", {
                 "assignment_ref": assignment.assignment_ref, "goal_id": goal.goal_id,
                 "request": admitted.request.model_dump(mode="json"),
-                "premise_refs": list(proposal.investigation_refs), "purpose": read.purpose,
-                "sampling_intent": proposal.sampling_intent,
-                "material_gap": proposal.material_gap,
+                "premise_refs": list(action.investigation_refs), "purpose": read.purpose,
+                "sampling_intent": action.sampling_intent,
+                "material_gap": action.material_gap,
                 "expected_outcomes": [row.model_dump(mode="json")
-                                      for row in proposal.expected_outcomes],
+                                      for row in action.expected_outcomes],
             })
             await commit_read(
                 admitted, verifier_role, verifier_seconds(), assignment=assignment, host=host,
@@ -3155,7 +3167,7 @@ async def run_diagnosis(
 
         planner = ModelVerificationPlanner(
             model, assignment, host.runtime, context,
-            record=trace.record,
+            record=trace.append,
             evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
             evidence_delivered=note_verifier_delivery,
             refresh_context=verifier_pack,
@@ -3216,6 +3228,8 @@ async def run_diagnosis(
             formal_requested=call.requested_operation is not None,
             material_identity=material_identity,
             assessments_admitted=note_assessments_admitted,
+            record_action=trace.append,
+            check_action_context=check_verifier_context,
         )
 
         def persist_verification(

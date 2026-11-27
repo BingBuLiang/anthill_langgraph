@@ -25,7 +25,7 @@ from pydantic import Field, field_validator
 
 from anthill.case.interpretation import TaskInterpretationDraft, draft_interpretation
 from anthill.contracts.base import StrictModel
-from anthill.contracts.goals import VerificationPlanProposal
+from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
 
 
@@ -111,12 +111,12 @@ def scenario_gaps(
     return detect_gaps(draft)
 
 
-def read_verification_plans(path: Path) -> tuple[VerificationPlanProposal, ...]:
+def read_verification_plans(path: Path) -> tuple[VerificationTurnProposal, ...]:
     r"""读取并校验验证提案文件。
 
     接受两种形状：单个提案对象，或提案对象数组。每个提案都按
-    `VerificationPlanProposal` 严格校验（未知字段直接拒绝），因此文件里的
-    内容只可能是“已声明形状的 Claim 提案”，不会被整包透传给下游。
+    `VerificationTurnProposal` 严格校验（未知字段直接拒绝），因此文件里的
+    内容必须是已声明的单动作，开发执行模式从 EVALUATE 的 Claim 提取授权目标。
 
     Args:
         path: 提案文件路径。
@@ -130,7 +130,7 @@ def read_verification_plans(path: Path) -> tuple[VerificationPlanProposal, ...]:
     """
     raw = json.loads(path.read_text(encoding="utf-8"))
     items = raw if isinstance(raw, list) else [raw]
-    plans = tuple(VerificationPlanProposal.model_validate(item) for item in items)
+    plans = tuple(VerificationTurnProposal.model_validate(item) for item in items)
     if not plans:
         raise ValueError("verification plan file contains no proposals")
     return plans

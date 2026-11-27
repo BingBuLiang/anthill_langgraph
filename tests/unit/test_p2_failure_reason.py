@@ -39,7 +39,7 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
     GoalResolutionStatus,
     VerificationGoal,
-    VerificationPlanProposal,
+    VerificationTurnProposal,
 )
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -161,10 +161,10 @@ def test_succeeded_observation_has_no_error_code_and_parses() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _proposal(*, prefix: str = PREFIX) -> VerificationPlanProposal:
-    return VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal",
+def _proposal(*, prefix: str = PREFIX) -> VerificationTurnProposal:
+    return VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -185,7 +185,7 @@ def _proposal(*, prefix: str = PREFIX) -> VerificationPlanProposal:
                     },
                 }
             ],
-        }
+        }}
     )
 
 

@@ -1,4 +1,3 @@
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock
@@ -17,7 +16,7 @@ from anthill.contracts.enums import (
     BudgetResource,
 )
 from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.goals import VerificationGoal, VerificationPlanProposal
+from anthill.contracts.goals import EvaluateAction, VerificationGoal
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
@@ -181,32 +180,18 @@ def host() -> dict[str, Any]:
     )
 
 
-def test_f1_raw_plan_is_processed_by_index_and_only_accepted_claim_reaches_resolver(host) -> None:
+def evaluation(*claims) -> EvaluateAction:
+    return EvaluateAction.model_validate({"kind": "EVALUATE", "claims": list(claims)})
+
+
+def test_f1_semantic_candidates_are_admitted_independently(host) -> None:
     resolver = host["resolver"]
     resolver.resolve = Mock(wraps=resolver.resolve)
-    claim = route()
     duplicate = route(role="AUXILIARY", args={"selection": "selected"}, refs=["h-advertisement"])
-    unknown_binding = route()
-    unknown_binding["claim"]["predicate"] = "POLICY_BOUND_TO_PEER"
     wrong_type = route()
     wrong_type["claim"]["predicate"] = "EQUALS"
     result = admit_verification_plan(
-        json.dumps(
-            {
-                "goal_id": "goal-f1",
-                "claims": [
-                    claim,
-                    {"claim": []},
-                    duplicate,
-                    policy(),
-                    peer(),
-                    wrong_type,
-                    unknown_binding,
-                    route(device="ISP"),
-                ],
-                "discovery_intent": "Find a supported Peer binding and advertisement check.",
-            }
-        ),
+        evaluation(route(), duplicate, policy(), peer(), wrong_type, route(device="ISP")),
         **host,
     )
 
@@ -217,30 +202,25 @@ def test_f1_raw_plan_is_processed_by_index_and_only_accepted_claim_reaches_resol
     assert accepted.proposal.claim.args == {"selection": "selected"}
     assert [option.operation for option in accepted.evidence_plan.query_options] == [READ_BGP_ROUTE]
     assert [(issue.index, issue.code) for issue in result.rejected] == [
-        (1, "INVALID_CLAIM"),
-        (4, "INCOMPLETE_OBJECT_IDENTITY"),
-        (5, "INVALID_CLAIM"),
-        (6, "INVALID_CLAIM"),
+        (3, "INCOMPLETE_OBJECT_IDENTITY"), (4, "INVALID_CLAIM"),
     ]
-    assert result.rejected[1].missing_keys == ("peer",)
+    assert result.rejected[0].missing_keys == ("peer",)
     assert [(issue.index, issue.code) for issue in result.blocked] == [
-        (3, "SEMANTIC_PROFILE_UNAVAILABLE"),
-        (7, "OUT_OF_GRANTED_SCOPE"),
+        (2, "SEMANTIC_PROFILE_UNAVAILABLE"), (5, "OUT_OF_GRANTED_SCOPE"),
     ]
     (duplicate_feedback,) = result.deduplicated
-    assert (duplicate_feedback.index, duplicate_feedback.first_index) == (2, 0)
+    assert (duplicate_feedback.index, duplicate_feedback.first_index) == (1, 0)
     assert duplicate_feedback.claim_id == accepted.claim_id
     assert duplicate_feedback.proposal.role == "AUXILIARY"
     assert duplicate_feedback.proposal.addresses_refs == ("h-advertisement",)
     resolver.resolve.assert_called_once()
     assert resolver.resolve.call_args.args[0] == accepted.proposal.claim
-    assert result.discovery_intent
     assert host["case_budget"].used == {}
     assert host["case"].revision == 0
 
 
 def test_structured_admission_reuses_case_identity_across_evaluations(host) -> None:
-    plan = VerificationPlanProposal.model_validate({"goal_id": "goal-f1", "claims": [route()]})
+    plan = evaluation(route())
     first = admit_verification_plan(plan, **host)
     host["evaluation_for"] = lambda _: EvaluationContext(
         config_epoch="C2", state_epoch="S2", checker_model_version="bgp-v1"
@@ -253,13 +233,12 @@ def test_structured_admission_reuses_case_identity_across_evaluations(host) -> N
 
 
 @pytest.mark.parametrize(
-    ("changes", "goal_id", "expected"),
+    ("changes", "expected"),
     [
-        ({}, "other-goal", "GOAL_MISMATCH"),
-        ({"assignments": {}}, "goal-f1", "ASSIGNMENT_NOT_FOUND"),
-        ({"revoked_assignment_refs": ("assignment",)}, "goal-f1", "ASSIGNMENT_REVOKED"),
-        ({"now": NOW + timedelta(minutes=1)}, "goal-f1", "ASSIGNMENT_INACTIVE"),
-        ({"diagnosis_revision": 8}, "goal-f1", "STALE_DIAGNOSIS_REVISION"),
+        ({"assignments": {}}, "ASSIGNMENT_NOT_FOUND"),
+        ({"revoked_assignment_refs": ("assignment",)}, "ASSIGNMENT_REVOKED"),
+        ({"now": NOW + timedelta(minutes=1)}, "ASSIGNMENT_INACTIVE"),
+        ({"diagnosis_revision": 8}, "STALE_DIAGNOSIS_REVISION"),
         (
             {
                 "case": CaseRecord(
@@ -271,42 +250,25 @@ def test_structured_admission_reuses_case_identity_across_evaluations(host) -> N
                     ),
                 )
             },
-            "goal-f1",
             "CASE_MISMATCH",
         ),
     ],
 )
-def test_whole_plan_errors_do_not_admit_any_claim(host, changes, goal_id, expected) -> None:
-    result = admit_verification_plan({"goal_id": goal_id, "claims": [route()]}, **(host | changes))
+def test_whole_plan_errors_do_not_admit_any_claim(host, changes, expected) -> None:
+    result = admit_verification_plan(evaluation(route()), **(host | changes))
     assert result.plan_error is not None
     assert result.plan_error.code == expected
     assert not result.accepted
 
 
-@pytest.mark.parametrize("intent", ["discovery_intent", "stopping_rationale"])
-def test_intents_are_returned_without_evaluating_or_resolving_claims(host, intent) -> None:
-    host["evaluation_for"] = Mock(side_effect=AssertionError("unexpected evaluation"))
-    result = admit_verification_plan(
-        {"goal_id": "goal-f1", intent: "planner recommendation"}, **host
-    )
-    assert result.plan_error is None
-    assert getattr(result, intent) == "planner recommendation"
-    assert not result.accepted
-    host["evaluation_for"].assert_not_called()
-    assert host["case_budget"].used == {}
-
-
 def test_contract_errors_and_unknown_goal_refs_are_local(host) -> None:
     result = admit_verification_plan(
-        {
-            "goal_id": "goal-f1",
-            "claims": [
-                route(args={"command": "illegal"}),
-                route(scope={"device": "CE", "vrf": "blue"}),
-                route(refs=["unrelated-hypothesis"]),
-                route(),
-            ],
-        },
+        evaluation(
+            route(args={"command": "illegal"}),
+            route(scope={"device": "CE", "vrf": "blue"}),
+            route(refs=["unrelated-hypothesis"]),
+            route(),
+        ),
         **host,
     )
     assert [issue.code for issue in result.rejected] == [
@@ -347,7 +309,7 @@ def test_preflight_blocks_without_calling_resolver_entrypoint(host, change, expe
         host["active_scope"] = InvestigationScope(
             scope_id=active.scope_id,
             case_id=active.case_id,
-            revision=4,
+            revision=active.revision,
             targets=(
                 InvestigationTarget(device="CE", vrf="default", afi_safi="ipv4", table="loc_rib"),
             ),
@@ -355,18 +317,19 @@ def test_preflight_blocks_without_calling_resolver_entrypoint(host, change, expe
 
     resolver = host["resolver"]
     resolver.resolve = Mock(wraps=resolver.resolve)
-    result = admit_verification_plan({"goal_id": "goal-f1", "claims": [route()]}, **host)
+    result = admit_verification_plan(evaluation(route()), **host)
     assert not result.accepted
     assert result.blocked[0].code == expected
     resolver.resolve.assert_not_called()
 
 
-def test_envelope_error_is_separate_from_invalid_claim(host) -> None:
-    result = admit_verification_plan(
-        {"goal_id": "goal-f1", "claims": [route()], "stopping_rationale": "stop"}, **host
-    )
-    assert result.plan_error is not None and result.plan_error.code == "INVALID_PLAN"
-    assert not result.rejected
+def test_stale_scope_revision_rejects_the_entire_evaluation(host) -> None:
+    active = host["active_scope"]
+    host["active_scope"] = active.model_copy(update={"revision": active.revision + 1})
+    result = admit_verification_plan(evaluation(route()), **host)
+    assert result.plan_error is not None
+    assert result.plan_error.code == "STALE_ASSIGNMENT_SCOPE"
+    assert not result.accepted
 
 
 def test_policy_with_existing_snapshot_is_admitted_with_a_profile_pin(host) -> None:
@@ -385,7 +348,7 @@ def test_policy_with_existing_snapshot_is_admitted_with_a_profile_pin(host) -> N
     host["available_evidence"] = produce_sample_records(case_id=host["case"].case_id)
     host["permissions"] = ReadPermissionPolicy(set())
 
-    result = admit_verification_plan({"goal_id": "goal-f1", "claims": [policy()]}, **host)
+    result = admit_verification_plan(evaluation(policy()), **host)
 
     (accepted,) = result.accepted
     assert not accepted.semantic_confirmation_pending
@@ -407,7 +370,7 @@ def test_batch_checks_minimum_lease_demand_without_charging_budget(host, steps) 
     negative["claim"]["polarity"] = "NEGATIVE"
 
     result = admit_verification_plan(
-        {"goal_id": "goal-f1", "claims": [route(), {}, negative]}, **host
+        evaluation(route(), route(args={"command": "illegal"}), negative), **host
     )
 
     assert [item.index for item in result.accepted] == ([0] if steps == 1 else [0, 2])
@@ -443,7 +406,7 @@ def test_readmission_changes_profile_digest_and_preserves_claim_and_previous_fin
         ledger.append_once(record)
     parsers = frozenset({CONFIG_PARSER_VERSION})
     host.update(available_evidence=evidence, approved_parsers=parsers, profiles=first_registry)
-    proposal = {"goal_id": "goal-f1", "claims": [policy()]}
+    proposal = evaluation(policy())
     (first,) = admit_verification_plan(proposal, **host).accepted
     store = MemoryFindingStore()
     runtime = VerificationRuntime(
@@ -605,7 +568,7 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
             assert semantics["afi_safi"] == ["ipv4"]
             assert semantics["stages"] == ["bgp_import"]
             assert payload["progress"].obligations == ()
-            return schema.model_validate({"goal_id": goal.goal_id, "claims": [policy()]})
+            return schema.model_validate({"action": {"kind": "EVALUATE", "claims": [policy()]}})
 
     context = Mock(spec=ContextPack)
     context.model_dump.return_value = {}
@@ -672,7 +635,7 @@ def test_policy_dependency_cannot_widen_the_peer_assignment(host, variation, rea
     elif variation == "device":
         claim["scope"]["device"] = claim["subject"]["identity"]["device"] = "OUTSIDE"
     result = admit_verification_plan(
-        {"goal_id": "goal-f1", "claims": [proposal]}, **host,
+        evaluation(proposal), **host,
     )
 
     assert not result.accepted

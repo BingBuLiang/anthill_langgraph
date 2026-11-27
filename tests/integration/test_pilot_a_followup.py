@@ -279,8 +279,8 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                 })
             if role == "diagnosis.verifier":
                 goal = payload["goal"]
-                return schema.model_validate({
-                    "goal_id": goal.goal_id,
+                return schema.model_validate({"action": {
+                    "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
                         "relevance": "Verify route.",
@@ -297,7 +297,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                             "scope": {"device": "CE"},
                         },
                     }],
-                })
+                }})
             rev = payload["diagnosis_revision"]
             if rev == 0:
                 return schema.model_validate({

@@ -88,11 +88,12 @@ def fact(statement, **fields):
     }
 
 
-def discriminative_read(payload, statement, *, action=None, key="read_cli", witness=False):
+def discriminative_read(payload, statement, *, action=None, kind="READ_CLI", witness=False):
     premise_id = ref(payload, statement)
     assert premise_id in payload["progress"].investigation.gap_refs
-    return {
-        key: action if action is not None else cli(),
+    return {"action": {
+        "kind": kind,
+        "request": action if action is not None else cli(),
         "investigation_refs": [premise_id],
         "material_gap": "Current retained material does not cover the assigned premise.",
         "expected_outcomes": [
@@ -107,14 +108,15 @@ def discriminative_read(payload, statement, *, action=None, key="read_cli", witn
                 "impact": "Challenges this scoped premise if coverage matches",
             },
         ],
-    }
+    }}
 
 
 def fact_steps(statement, judgment):
     def assess(payload, _):
         assert '"mtu": 1500' in payload["evidence_access_feedback"]["retained_text"]
         assert payload["progress"].agent_assessment.status == "UNDETERMINED"
-        return {
+        return {"action": {
+            "kind": "EVALUATE",
             "assessments": [
                 fact(
                     statement,
@@ -123,17 +125,19 @@ def fact_steps(statement, judgment):
                     coverage_explanation="The explicit MTU value is present on CE eth0.",
                 )
             ]
-        }
+        }}
 
     def stop(payload, _):
         assert payload["progress"].agent_assessment.status == judgment
-        return {"stopping_rationale": "The current scope has been evaluated."}
+        return {"action": {"kind": "STOP", "reason": "The current scope has been evaluated."}}
 
     return [
-        {"assessments": [fact(statement)]},
+        {"action": {"kind": "EVALUATE", "assessments": [fact(statement)]}},
         lambda p, _: discriminative_read(p, statement),
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
+        lambda p, _: {
+            "action": {"kind": "INSPECT_EVIDENCE", "request": inspect(seen_observation(p, "CE"))}
+        },
+        lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
         assess,
         stop,
     ]
@@ -232,7 +236,8 @@ def causal_steps(scope):
         assert "synthetic P4-A.3" in window["retained_text"]
         span = window["span"]["span_id"]
         supported = {"assessment": "SUPPORTED", "span_refs": [span]}
-        return {
+        return {"action": {
+            "kind": "EVALUATE",
             "assessments": [
                 item(CE_MTU, **supported),
                 item(RELATION, "STRUCTURAL", **supported),
@@ -259,13 +264,14 @@ def causal_steps(scope):
                     coverage_explanation="Independent loss can coexist with DBD rejection.",
                 ),
             ]
-        }
+        }}
 
     def witness(payload, _):
         window = payload["evidence_access_feedback"]
         assert "DBD_REJECT_MTU" in window["retained_text"]
         assert payload["progress"].agent_assessment.status == "PROVISIONAL"
-        return {
+        return {"action": {
+            "kind": "EVALUATE",
             "assessments": [
                 item(ISP_MTU, assessment="SUPPORTED", span_refs=[window["span"]["span_id"]]),
                 item(
@@ -280,28 +286,35 @@ def causal_steps(scope):
                     coverage_explanation="The event ID, direction and MTUs match the target DBD.",
                 ),
             ]
-        }
+        }}
 
     steps = [
-        {"assessments": [item(CE_MTU)]},
+        {"action": {"kind": "EVALUATE", "assessments": [item(CE_MTU)]}},
         lambda p, _: discriminative_read(p, CE_MTU),
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
+        lambda p, _: {
+            "action": {"kind": "INSPECT_EVIDENCE", "request": inspect(seen_observation(p, "CE"))}
+        },
+        lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
         premises,
         lambda p, _: {
-            "assessments": [
-                item(
-                    WITNESS,
-                    "MECHANISM_WITNESS",
-                    necessity="SUFFICIENT_BRANCH",
-                    alternative_group="mtu",
-                    requires_premise_refs=[ref(p, RELATION), ref(p, CONDITION)],
-                )
-            ]
+            "action": {
+                "kind": "EVALUATE",
+                "assessments": [
+                    item(
+                        WITNESS,
+                        "MECHANISM_WITNESS",
+                        necessity="SUFFICIENT_BRANCH",
+                        alternative_group="mtu",
+                        requires_premise_refs=[ref(p, RELATION), ref(p, CONDITION)],
+                    )
+                ],
+            }
         },
         lambda p, _: discriminative_read(p, WITNESS, action=cli("ISP"), witness=True),
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "ISP"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
+        lambda p, _: {
+            "action": {"kind": "INSPECT_EVIDENCE", "request": inspect(seen_observation(p, "ISP"))}
+        },
+        lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
         witness,
     ]
     return steps
@@ -447,7 +460,8 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
         [finding] = payload["progress"].findings
         [requirement] = payload["progress"].requirements
         # The scripted Agent deliberately misinterprets a valid normalized route entry.
-        return {
+        return {"action": {
+            "kind": "EVALUATE",
             "assessments": [
                 premise(
                     assessment="REFUTED",
@@ -456,7 +470,7 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
                     coverage_explanation="The Agent claims the entry is absent from this view.",
                 )
             ]
-        }
+        }}
 
     hosts = []
     original = VerificationHost.receive_report
@@ -469,9 +483,12 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
     monkeypatch.setattr(VerificationHost, "receive_report", capture)
     model = Mixed(
         [
-            {"assessments": [premise()]},
+            {"action": {"kind": "EVALUATE", "assessments": [premise()]}},
             lambda p, _: discriminative_read(
-                p, statement, key="read_network", action={
+                p,
+                statement,
+                kind="READ_NETWORK",
+                action={
                     "device": "CE",
                     "operation": "READ_BGP_ROUTE",
                     "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
@@ -479,9 +496,19 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
                     "purpose": "Observe the exact route",
                 },
             ),
-            {"claims": [{"claim": atom, "role": "AUXILIARY", "relevance": statement}]},
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "claims": [{"claim": atom, "role": "AUXILIARY", "relevance": statement}],
+                }
+            },
             adjudicate,
-            {"stopping_rationale": "Preserve the scoped conflict and the independent Finding."},
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "Preserve the scoped conflict and the independent Finding.",
+                }
+            },
         ],
         targets=[ROUTE],
         question="The CE route state contributed to the reachability issue.",
@@ -576,8 +603,13 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
 async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
     model = ScopedInvestigation(
         [
-            {"assessments": [fact(CE_MTU)]},
-            {"stopping_rationale": "No valid assignment-level classification was supplied."},
+            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "No valid assignment-level classification was supplied.",
+                }
+            },
         ],
         targets=[{"device": "CE"}],
         question=ACTUAL,

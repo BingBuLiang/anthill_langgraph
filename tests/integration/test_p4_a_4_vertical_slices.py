@@ -102,14 +102,19 @@ async def test_ospf_read_targets_missing_witness_and_preserves_provisional(tmp_p
 
     def value(device, statement):
         def assess(p, _):
-            return {"assessments": [premise(
+            return {"action": {"kind": "EVALUATE", "assessments": [premise(
                 statement, assessment="SUPPORTED",
                 span_refs=[p["context"]["retained_spans"][0]["span_id"]],
-            )]}
+            )]}}
         return [
             lambda p, _: discriminative_read(p, statement, action=cli(device)),
-            lambda p, _: {"inspect_evidence": inspect(seen_observation(p, device))},
-            lambda p, _: {"inspect_evidence": retain(p)},
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, device)),
+                }
+            },
+            lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
             assess,
         ]
 
@@ -123,17 +128,34 @@ async def test_ospf_read_targets_missing_witness_and_preserves_provisional(tmp_p
                                            "purpose": "Look for scoped DBD rejection evidence"},
                                    witness=True)
 
-    model = Causal([
-        {"assessments": [
-            premise(CE_MTU), premise(ISP_MTU),
-            premise("Endpoint relationship", "STRUCTURAL"),
-            premise("Receiver applies the check", "MECHANISM_CONDITION"),
-            premise(WITNESS, "MECHANISM_WITNESS"),
-            premise("Auxiliary inventory", necessity="AUXILIARY"),
-        ]},
-        *value("CE", CE_MTU), *value("ISP", ISP_MTU), seek,
-        {"stopping_rationale": "The authorized neighbor query gives no DBD rejection coverage."},
-    ], targets=[{"device": "CE"}, {"device": "ISP"}], question=ACTUAL)
+    model = Causal(
+        [
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "assessments": [
+                        premise(CE_MTU),
+                        premise(ISP_MTU),
+                        premise("Endpoint relationship", "STRUCTURAL"),
+                        premise("Receiver applies the check", "MECHANISM_CONDITION"),
+                        premise(WITNESS, "MECHANISM_WITNESS"),
+                        premise("Auxiliary inventory", necessity="AUXILIARY"),
+                    ],
+                }
+            },
+            *value("CE", CE_MTU),
+            *value("ISP", ISP_MTU),
+            seek,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The authorized neighbor query gives no DBD rejection coverage.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}, {"device": "ISP"}],
+        question=ACTUAL,
+    )
     result, report, _ = await run(
         tmp_path, model, configure_docker=lambda script: script.replace(
             "sys.stdout.write(CE_IF)",
@@ -150,17 +172,34 @@ async def test_ospf_read_targets_missing_witness_and_preserves_provisional(tmp_p
 
 @pytest.mark.asyncio
 async def test_skill_observation_repetition_and_aliases_reach_checkpoint_limit(tmp_path):
-    skill = {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}}
+    skill = {
+        "action": {
+            "kind": "LOAD_SKILL",
+            "request": {"skill_id": "diagnostic.ospf", "section": "adjacency"},
+        }
+    }
     statement = "CE eth0 has MTU 1400."
 
     def reuse(p, _):
         return discriminative_read(p, statement)
 
-    model = ScopedInvestigation([
-        {"assessments": [fact(statement)]},
-        reuse, reuse, skill, skill,
-        {"assessments": [fact("Another way to word the still unresolved target.")]},
-    ], targets=[{"device": "CE"}], question=statement)
+    model = ScopedInvestigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(statement)]}},
+            reuse,
+            reuse,
+            skill,
+            skill,
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "assessments": [fact("Another way to word the still unresolved target.")],
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        question=statement,
+    )
     result, report, _ = await run(tmp_path, model)
     info = stop_report(report, "EPISTEMIC", "INVESTIGATION_NO_PROGRESS")
     assert info["consecutive_no_progress"] == 3
@@ -213,21 +252,28 @@ class Hybrid(ScopedInvestigation):
 @pytest.mark.asyncio
 async def test_sufficient_open_assessment_keeps_formal_obligation_live(tmp_path):
     def support(p, _):
-        return {"assessments": [fact(
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
             ROUTE_STATEMENT, assessment="SUPPORTED",
             evidence_refs=p["context"]["read_feedback"]["evidence_refs"],
-        )]}
+        )]}}
 
     def formal(p, _):
         assert p["progress"].investigation.assessment_stop.kind == "SUFFICIENT"
         assert not p["progress"].formal_answered
-        return {"claims": [ROUTE_CLAIM]}
+        return {"action": {"kind": "EVALUATE", "claims": [ROUTE_CLAIM]}}
 
-    model = Hybrid([
-        {"assessments": [fact(ROUTE_STATEMENT)]},
-        lambda p, _: discriminative_read(p, ROUTE_STATEMENT, action=ROUTE_READ, key="read_network"),
-        support, formal,
-    ], targets=[ROUTE], question=ROUTE_STATEMENT)
+    model = Hybrid(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            lambda p, _: discriminative_read(
+                p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
+            ),
+            support,
+            formal,
+        ],
+        targets=[ROUTE],
+        question=ROUTE_STATEMENT,
+    )
     _, report, _ = await run(tmp_path, model)
     stop_report(report, "SUFFICIENT", "CURRENT_ASSESSMENT_SUPPORTED")
     assert report["stop_reason"] == report["formal_stop_reason"] == "GOAL_ANSWERED"
@@ -242,11 +288,27 @@ async def test_formal_answer_does_not_finish_an_unresolved_open_lane(tmp_path):
         assert p["progress"].formal_answered
         assert p["progress"].agent_assessment.status == "UNDETERMINED"
         assert p["progress"].investigation.assessment_stop is None
-        return {"stopping_rationale": "The route result does not supply the additional material."}
+        return {
+            "action": {
+                "kind": "STOP",
+                "reason": "The route result does not supply the additional material.",
+            }
+        }
 
-    model = Hybrid([
-        {"claims": [ROUTE_CLAIM], "assessments": [fact(ROUTE_STATEMENT)]}, still_open,
-    ], targets=[ROUTE], question=ROUTE_STATEMENT)
+    model = Hybrid(
+        [
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "claims": [ROUTE_CLAIM],
+                    "assessments": [fact(ROUTE_STATEMENT)],
+                }
+            },
+            still_open,
+        ],
+        targets=[ROUTE],
+        question=ROUTE_STATEMENT,
+    )
     _, report, _ = await run(tmp_path, model)
     stop_report(report, "EPISTEMIC", "PLANNER_NO_EFFECTIVE_INVESTIGATION")
     assert report["status"] == "ANSWERED"
@@ -255,11 +317,20 @@ async def test_formal_answer_does_not_finish_an_unresolved_open_lane(tmp_path):
 
 @pytest.mark.asyncio
 async def test_resource_stop_preserves_budget_reason_and_open_state(tmp_path):
-    model = ScopedInvestigation([
-        {"assessments": [fact(CE_MTU)]},
-        lambda p, _: discriminative_read(p, CE_MTU),
-        {"stopping_rationale": "The Case cannot authorize a read under the remaining quota."},
-    ], targets=[{"device": "CE"}], question=CE_MTU)
+    model = ScopedInvestigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
+            lambda p, _: discriminative_read(p, CE_MTU),
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The Case cannot authorize a read under the remaining quota.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        question=CE_MTU,
+    )
     result, report, _ = await run(tmp_path, model, quota_overrides={
         BudgetResource.NETWORK_READ: 0,
     })
@@ -286,7 +357,7 @@ async def test_hard_deadline_applies_to_unfinished_chain(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(VerificationHost, "admit", admit)
-    model = ScopedInvestigation([{"assessments": [fact(CE_MTU)]}],
+    model = ScopedInvestigation([{"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}}],
                                 targets=[{"device": "CE"}], question=CE_MTU)
     _, report, _ = await run(tmp_path, model)
     stop_report(report, "RESOURCE", "DEADLINE_REACHED")
@@ -324,15 +395,29 @@ async def test_expired_basis_cannot_be_used_as_a_stop_candidate(tmp_path, monkey
 async def test_epistemic_stop_can_be_followed_by_formal_discharge(tmp_path):
     def formal(p, _):
         assert p["progress"].investigation.assessment_stop.kind == "EPISTEMIC"
-        return {"claims": [ROUTE_CLAIM]}
+        return {"action": {"kind": "EVALUATE", "claims": [ROUTE_CLAIM]}}
 
-    model = Hybrid([
-        {"assessments": [fact(ROUTE_STATEMENT)]},
-        {"stopping_rationale": "No discriminating open assessment has been proposed."},
-        formal,
-        # The newly committed observation allows a fresh assessment checkpoint.
-        {"stopping_rationale": "Return the formal result and keep the open plan unresolved."},
-    ], targets=[ROUTE], question=ROUTE_STATEMENT)
+    model = Hybrid(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "No discriminating open assessment has been proposed.",
+                }
+            },
+            formal,
+            # The newly committed observation allows a fresh assessment checkpoint.
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "Return the formal result and keep the open plan unresolved.",
+                }
+            },
+        ],
+        targets=[ROUTE],
+        question=ROUTE_STATEMENT,
+    )
     _, report, _ = await run(tmp_path, model)
     assert report["status"] == "ANSWERED"
     assert report["obligations"][0]["status"] == "DISCHARGED"
@@ -349,18 +434,26 @@ async def test_formal_capability_boundary_leaves_open_investigation_available(
 
     monkeypatch.setattr(VerificationRuntime, "checker_ids", property(lambda _: frozenset()))
     script = [
-        {"claims": [ROUTE_CLAIM], "assessments": [fact(ROUTE_STATEMENT)]},
-        lambda p, _: discriminative_read(p, ROUTE_STATEMENT, action=ROUTE_READ, key="read_network"),
+        {
+            "action": {
+                "kind": "EVALUATE",
+                "claims": [ROUTE_CLAIM],
+                "assessments": [fact(ROUTE_STATEMENT)],
+            }
+        },
+        lambda p, _: discriminative_read(
+            p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
+        ),
     ]
 
     def support(p, _):
         assert p["progress"].findings == ()
         assert not p["progress"].formal_answered
         assert p["context"]["read_feedback"]["evidence_refs"]
-        return {"assessments": [fact(
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
             ROUTE_STATEMENT, assessment="SUPPORTED",
             evidence_refs=p["context"]["read_feedback"]["evidence_refs"],
-        )]}
+        )]}}
 
     model = Hybrid([*script, support], targets=[ROUTE], question=ROUTE_STATEMENT)
     _, report, _ = await run(tmp_path, model)
@@ -376,12 +469,21 @@ async def test_refresh_text_alone_cannot_bypass_exact_reuse(tmp_path):
     def arbitrary(p, _):
         return discriminative_read(p, CE_MTU, action={**cli(), "refresh_reason": "Try again."})
 
-    model = ScopedInvestigation([
-        {"assessments": [fact(CE_MTU)]},
-        lambda p, _: discriminative_read(p, CE_MTU),
-        arbitrary,
-        {"stopping_rationale": "The same fresh query cannot resolve the remaining gap."},
-    ], targets=[{"device": "CE"}], question=CE_MTU)
+    model = ScopedInvestigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
+            lambda p, _: discriminative_read(p, CE_MTU),
+            arbitrary,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The same fresh query cannot resolve the remaining gap.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        question=CE_MTU,
+    )
     result, report, _ = await run(tmp_path, model)
     [denied] = event_rows(result, "verification_read_rejected")
     assert denied["reason"] == "REFRESH_REQUIRES_TEMPORAL_PLAN_OR_CURRENT_CONFLICT"
@@ -394,13 +496,15 @@ async def test_supported_constituent_and_foreign_ref_cannot_start_an_open_read(t
 
     def support_one(p, _):
         span = p["context"]["retained_spans"][0]["span_id"]
-        return {"assessments": [
+        return {"action": {"kind": "EVALUATE", "assessments": [
             fact(CE_MTU, assessment="SUPPORTED", span_refs=[span]), fact(second),
-        ]}
+        ]}}
 
     def resolved(p, _):
         assert ref(p, CE_MTU) not in p["progress"].investigation.gap_refs
-        return {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]}
+        return {
+            "action": {"kind": "READ_CLI", "request": cli(), "investigation_refs": [ref(p, CE_MTU)]}
+        }
 
     def support_second(p, _):
         info = p["progress"].investigation
@@ -408,16 +512,37 @@ async def test_supported_constituent_and_foreign_ref_cannot_start_an_open_read(t
             "INVALID_INVESTIGATION_PREMISE_REF", "INVESTIGATION_PREMISE_NOT_CURRENT_GAP",
         }
         span = p["context"]["retained_spans"][0]["span_id"]
-        return {"assessments": [fact(second, assessment="SUPPORTED", span_refs=[span])]}
+        return {
+            "action": {
+                "kind": "EVALUATE",
+                "assessments": [fact(second, assessment="SUPPORTED", span_refs=[span])],
+            }
+        }
 
-    model = ScopedInvestigation([
-        {"assessments": [fact(CE_MTU), fact(second)]},
-        *fact_steps(CE_MTU, "SUPPORTED")[1:4],
-        support_one, resolved,
-        {"read_cli": cli(), "investigation_refs": ["premise:foreign"]},
-        support_second,
-        {"stopping_rationale": "Both constituents have been assessed separately."},
-    ], targets=[{"device": "CE"}], question=f"{CE_MTU} AND {second}")
+    model = ScopedInvestigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU), fact(second)]}},
+            *fact_steps(CE_MTU, "SUPPORTED")[1:4],
+            support_one,
+            resolved,
+            {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": ["premise:foreign"],
+                }
+            },
+            support_second,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "Both constituents have been assessed separately.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        question=f"{CE_MTU} AND {second}",
+    )
     model.assessment_conjuncts = (CE_MTU, second)
     _, report, _ = await run(tmp_path, model)
     info = stop_report(report, "SUFFICIENT", "CURRENT_ASSESSMENT_SUPPORTED")

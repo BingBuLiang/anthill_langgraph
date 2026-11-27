@@ -35,6 +35,13 @@ def _compact_schema(value: object) -> object:
     return value
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ModelCallFailed("INVALID_MODEL_OUTPUT: $:duplicate_json_key")
+    return obj
+
+
 def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]:
     details: list[dict[str, JsonValue]] = []
     for issue in exc.errors(include_input=False, include_url=False)[:8]:
@@ -206,6 +213,8 @@ class OpenAIStructuredModel:
             if choice is None or finish_reason != "stop" or not choice.message.content:
                 raise ModelCallFailed("INCOMPLETE_MODEL_RESPONSE")
             result = schema.model_validate_json(choice.message.content)
+            if role == "diagnosis.verifier":
+                json.loads(choice.message.content, object_pairs_hook=_unique_json_object)
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:

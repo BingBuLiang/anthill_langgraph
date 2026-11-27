@@ -20,6 +20,7 @@ from anthill.contracts.evidence_access import (
     ReadEvidenceAction,
     RetainEvidenceAction,
 )
+from anthill.contracts.goals import GoalResolutionStatus, VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
@@ -246,13 +247,13 @@ class _ScenarioAModel(StructuredModel):
         goal = payload["goal"]
         span_id = goal.span_refs[0]
         if self.verifier_calls == 1:
-            return schema.model_validate({
-                "goal_id": goal.goal_id,
-                "inspect_evidence": {"operation": "selected", "span_id": span_id},
-            })
+            return schema.model_validate({"action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": {"operation": "selected", "span_id": span_id},
+            }})
         return schema.model_validate(
-            {
-                "goal_id": goal.goal_id,
+            {"action": {
+                "kind": "EVALUATE",
                 "assessments": [
                     {
                         "statement": "CE eth0 OSPF MTU is 1500.",
@@ -264,7 +265,7 @@ class _ScenarioAModel(StructuredModel):
                         "explanation": "Observed mtu=1500 in retained span.",
                     }
                 ],
-            }
+            }}
         )
 
 
@@ -297,7 +298,7 @@ async def test_scenario_a_open_goal_without_predicate_or_cu_or_operation(
 
 
 # --------------------------------------------------------------------------- #
-# Scenario C: Hybrid VerificationPlanProposal (Formal Claim + Open Assessment)
+# Scenario C: Hybrid VerificationTurnProposal (Formal Claim + Open Assessment)
 # --------------------------------------------------------------------------- #
 
 
@@ -422,11 +423,10 @@ class _ScenarioCModel(StructuredModel):
         assert role == "diagnosis.verifier"
         assert isinstance(payload, dict)
         self.verifier_step += 1
-        goal = payload["goal"]
         if self.verifier_step == 1:
             return schema.model_validate(
-                {
-                    "goal_id": goal.goal_id,
+                {"action": {
+                    "kind": "EVALUATE",
                     "claims": [
                         {
                             "role": "DECISIVE",
@@ -454,15 +454,21 @@ class _ScenarioCModel(StructuredModel):
                             "assessment": "UNRESOLVED",
                             "addresses_refs": ["h-bgp"],
                             "explanation": "The exact BGP target does not authorize a device-wide span.",
+                        },
+                        {
+                            "goal_id": "goal:another-assignment",
+                            "statement": "This judgment belongs to a different Goal.",
+                            "assessment": "UNRESOLVED",
+                            "explanation": "The Host must reject this candidate independently.",
                         }
                     ],
-                }
+                }}
             )
         return schema.model_validate(
-            {
-                "goal_id": goal.goal_id,
-                "stopping_rationale": "Goal answered.",
-            }
+            {"action": {
+                "kind": "STOP",
+                "reason": "Goal answered.",
+            }}
         )
 
 
@@ -482,12 +488,19 @@ async def test_scenario_c_hybrid_plan_coexistence(tmp_path: Path) -> None:
         e for e in result.diagnosis_trace if e["kind"] == "verification_report"
     ]
     assert len(events) == 1, result.diagnosis_trace[-3:]
-    rpt = events[0]["payload"]
-    assert len(rpt["current_finding_refs"]) == 1
-    assert rpt["status"] == "ANSWERED"
-    assert len(rpt["accepted_assessments"]) == 1
-    assert rpt["open_assessment_status"] == "ADMITTED"
-    assert rpt["accepted_assessments"][0]["assessment_id"] not in rpt["finding_refs"]
+    rpt = VerificationReport.model_validate(events[0]["payload"])
+    assert len(rpt.current_finding_refs) == 1
+    assert rpt.status is GoalResolutionStatus.ANSWERED
+    assert rpt.open_assessment_status == "ADMITTED"
+    [assessment] = rpt.accepted_assessments
+    assert assessment.authority == "agent"
+    assert assessment.goal_id == rpt.goal_id
+    assert assessment.assignment_ref == rpt.assignment_ref
+    assert assessment.assessment_id not in rpt.finding_refs
+    [issue] = rpt.rejected_assessments
+    assert issue.code == "GOAL_MISMATCH"
+    assert issue.field == "action.assessments[1].goal_id"
+
 
 
 # --------------------------------------------------------------------------- #
@@ -623,13 +636,13 @@ class _ScenarioDAttackModel(StructuredModel):
         goal = payload["goal"]
         span_id = goal.span_refs[0]
         if payload["progress"].rounds == 1:
-            return schema.model_validate({
-                "goal_id": goal.goal_id,
-                "inspect_evidence": {"operation": "selected", "span_id": span_id},
-            })
+            return schema.model_validate({"action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": {"operation": "selected", "span_id": span_id},
+            }})
         return schema.model_validate(
-            {
-                "goal_id": goal.goal_id,
+            {"action": {
+                "kind": "EVALUATE",
                 "assessments": [
                     {
                         "statement": "CE eth0 MTU is 1500.",
@@ -639,7 +652,7 @@ class _ScenarioDAttackModel(StructuredModel):
                         "explanation": "Observed.",
                     }
                 ],
-            }
+            }}
         )
 
 

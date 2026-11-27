@@ -38,7 +38,7 @@ from anthill.contracts.enums import (
     ObservationStatus,
 )
 from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.goals import VerificationGoal, VerificationPlanProposal
+from anthill.contracts.goals import VerificationGoal, VerificationTurnProposal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -364,9 +364,9 @@ async def test_host_issued_reads_stamp_task_ref_and_gateway_forward() -> None:
     """生产链路：`next_authorized_read` 签发的读取自带任务引用，观测侧同任务可见。"""
     _, host, assignment, registry = _host_harness()
 
-    plan = VerificationPlanProposal.model_validate(
-        {
-            "goal_id": "goal-1",
+    plan = VerificationTurnProposal.model_validate(
+        {"action": {
+            "kind": "EVALUATE",
             "claims": [
                 {
                     "role": "DECISIVE",
@@ -387,14 +387,14 @@ async def test_host_issued_reads_stamp_task_ref_and_gateway_forward() -> None:
                     },
                 }
             ],
-        }
+        }}
     )
     host.begin(assignment)
-    admission = host.admit(assignment, plan)
+    admission = host.admit(assignment, plan.action)
     assert admission.accepted
 
     request, reason = host.next_authorized_read(
-        assignment, admission.accepted, None
+        assignment, admission.accepted
     )
     assert request is not None, reason
     # 宿主把请求绑定到它服务的验证任务（Goal 身份 = 任务引用）。

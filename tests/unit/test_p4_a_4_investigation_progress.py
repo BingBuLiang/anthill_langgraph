@@ -12,7 +12,7 @@ from anthill.case.orchestration.verification_admission import issue_verification
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.goals import VerificationPlanProposal
+from anthill.contracts.goals import InspectEvidenceAction
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
 
@@ -89,12 +89,14 @@ def test_incomplete_chains_are_bounded_independently_from_model_calls():
     grant = assignment()
     assessment = aggregate_assessment(grant, (), snapshot(()))
     tracker = InvestigationProgressTracker(2, 4, lambda _, origin: origin)
-    proposal = VerificationPlanProposal(goal_id=grant.goal.goal_id, discovery_intent="fixture")
+    action = InspectEvidenceAction.model_validate({
+        "kind": "INSPECT_EVIDENCE", "request": {"operation": "get_evidence", "evidence_id": "ev"},
+    })
     for i in range(7):
-        tracker.action(proposal, f"evidence action {i}")
+        tracker.action(action, f"evidence action {i}")
         tracker.checkpoint(assessment, (), adjudicated=False)
     assert tracker.snapshot(assessment, {}).consecutive_no_progress == 1
-    tracker.action(proposal, "evidence action 7")
+    tracker.action(action, "evidence action 7")
     progress = tracker.snapshot(assessment, {})
     assert progress.consecutive_no_progress == 2
     assert progress.assessment_stop is not None

@@ -67,14 +67,15 @@ class Investigation:
         if role == "diagnosis.general":
             return schema.model_validate(self.general(payload))
         assert role == "diagnosis.verifier"
-        assert {"read_network", "read_cli", "inspect_evidence", "load_skill"} <= (
-            schema.model_json_schema()["properties"].keys()
+        action = schema.model_json_schema()["properties"]["action"]
+        assert {"READ_NETWORK", "READ_CLI", "INSPECT_EVIDENCE", "LOAD_SKILL"} <= (
+            action["discriminator"]["mapping"].keys()
         )
         assert "mechanism witness" in instructions
         self.actor_inputs.append(payload)
         step = next(self.steps)
         fields = step(payload, self) if callable(step) else step
-        return schema.model_validate({"goal_id": payload["goal"].goal_id, **fields})
+        return schema.model_validate(fields)
 
     def general(self, payload):
         self.gda_calls += 1
@@ -149,7 +150,7 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
         assert skill["skill_id"] == "diagnostic.ospf"
         assert "Causal Assessment Checklist" in skill["content"]
         assert "receiving side checks" in skill["content"]
-        return {"assessments": [
+        return {"action": {"kind": "EVALUATE", "assessments": [
             premise(CE_MTU),
             premise(ISP_MTU),
             premise("Both interfaces belong to the reported adjacency.", "STRUCTURAL"),
@@ -169,7 +170,7 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
             premise("Link loss may affect the adjacency independently.", "RIVAL_EXPLANATION",
                     necessity="AUXILIARY", rival_relation="CO_CONTRIBUTOR",
                     rival_disposition="MAY_COEXIST"),
-        ]}
+        ]}}
 
     def update(payload, _, *, device, statement, mtu):
         evidence = payload["evidence_access_feedback"]
@@ -177,34 +178,79 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
         span = evidence["span"]
         assert span in payload["context"]["retained_spans"]
         assert span["observation_id"] == seen_observation(payload, device)
-        return {"assessments": [premise(
+        return {"action": {"kind": "EVALUATE", "assessments": [premise(
             statement, assessment="SUPPORTED",
             explanation=f"The archived interface JSON reports MTU {mtu} on {device}.eth0.",
             span_refs=[span["span_id"]],
-        )]}
+        )]}}
 
     def archive_window(payload, _, *, mtu):
         text = payload["evidence_access_feedback"]["windows"][0]["text"]
         assert f'"mtu": {mtu}' in text
-        return {"inspect_evidence": retain(payload)}
+        return {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(payload)}}
 
-    model = Investigation([
-        {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}},
-        decompose,
-        lambda p, _: {"assessments": [premise(
-            WITNESS, "MECHANISM_WITNESS", necessity="SUFFICIENT_BRANCH", alternative_group="mtu",
-            requires_premise_refs=[ref(p, CE_MTU), ref(p, ISP_MTU)],
-        )]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, m: archive_window(p, m, mtu=1500),
-        lambda p, m: update(p, m, device="CE", statement=CE_MTU, mtu=1500),
-        lambda p, _: {"read_cli": cli("ISP"), "investigation_refs": [ref(p, ISP_MTU)]},
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "ISP"))},
-        lambda p, m: archive_window(p, m, mtu=9000),
-        lambda p, m: update(p, m, device="ISP", statement=ISP_MTU, mtu=9000),
-        {"stopping_rationale": "No DBD rejection witness or discriminating combination was found."},
-    ], targets=[{"device": "CE"}, {"device": "ISP"}])
+    model = Investigation(
+        [
+            {
+                "action": {
+                    "kind": "LOAD_SKILL",
+                    "request": {"skill_id": "diagnostic.ospf", "section": "adjacency"},
+                }
+            },
+            decompose,
+            lambda p, _: {
+                "action": {
+                    "kind": "EVALUATE",
+                    "assessments": [
+                        premise(
+                            WITNESS,
+                            "MECHANISM_WITNESS",
+                            necessity="SUFFICIENT_BRANCH",
+                            alternative_group="mtu",
+                            requires_premise_refs=[ref(p, CE_MTU), ref(p, ISP_MTU)],
+                        )
+                    ],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "CE")),
+                }
+            },
+            lambda p, m: archive_window(p, m, mtu=1500),
+            lambda p, m: update(p, m, device="CE", statement=CE_MTU, mtu=1500),
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli("ISP"),
+                    "investigation_refs": [ref(p, ISP_MTU)],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "ISP")),
+                }
+            },
+            lambda p, m: archive_window(p, m, mtu=9000),
+            lambda p, m: update(p, m, device="ISP", statement=ISP_MTU, mtu=9000),
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "No DBD rejection witness or discriminating combination was found.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}, {"device": "ISP"}],
+    )
     result, report, store = await run(
         tmp_path, model, configure_docker=lambda script: script.replace(
             "sys.stdout.write(CE_IF)",
@@ -268,7 +314,8 @@ async def test_open_goal_structured_read_checker_and_assessment_coexist(tmp_path
         evidence = payload["context"]["evidence_summary"]
         assert evidence and payload["context"]["read_feedback"]["evidence_refs"]
         assert any(item["fact"] for item in evidence)
-        return {
+        return {"action": {
+            "kind": "EVALUATE",
             "claims": [{
                 "claim": claim, "role": "DECISIVE", "relevance": "Check local route presence",
             }],
@@ -277,33 +324,60 @@ async def test_open_goal_structured_read_checker_and_assessment_coexist(tmp_path
                 evidence_refs=[evidence[0]["evidence_id"]],
                 explanation="Valid route entry observed.",
             )],
-        }
+        }}
 
     def assess_finding(payload, _):
         [finding] = payload["progress"].findings
         [requirement] = payload["progress"].requirements
         assert payload["context"]["finding_summary"]
-        return {"assessments": [
+        return {"action": {"kind": "EVALUATE", "assessments": [
             route_premise("The exact CE loc-RIB route exists.", assessment="SUPPORTED",
                     finding_refs=[finding.finding_id], finding_claim=requirement["claim"],
                     explanation="The registered EXISTS assertion is true."),
             route_premise(WITNESS, "MECHANISM_WITNESS", assessment="SUPPORTED",
                     finding_refs=[finding.finding_id], finding_claim=requirement["claim"],
                     explanation="A route presence result cannot cover this witness."),
-        ]}
+        ]}}
 
-    model = Investigation([
-        {"assessments": [route_premise("The exact CE loc-RIB route exists.")]},
-        lambda p, _: {"read_network": {
-            "device": "CE", "operation": "READ_BGP_ROUTE",
-            "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
-            "args": {"prefix": ROUTE["prefix"]}, "purpose": "Observe the exact route",
-        }, "investigation_refs": [ref(p, "The exact CE loc-RIB route exists.")]},
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        propose_claim,
-        assess_finding,
-        {"stopping_rationale": "The local route check leaves the open causal question unresolved."},
-    ], targets=[ROUTE], question="Does the CE route state explain the current reachability issue?")
+    model = Investigation(
+        [
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "assessments": [route_premise("The exact CE loc-RIB route exists.")],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_NETWORK",
+                    "request": {
+                        "device": "CE",
+                        "operation": "READ_BGP_ROUTE",
+                        "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
+                        "args": {"prefix": ROUTE["prefix"]},
+                        "purpose": "Observe the exact route",
+                    },
+                    "investigation_refs": [ref(p, "The exact CE loc-RIB route exists.")],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "CE")),
+                }
+            },
+            propose_claim,
+            assess_finding,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The local route check leaves the open causal question unresolved.",
+                }
+            },
+        ],
+        targets=[ROUTE],
+        question="Does the CE route state explain the current reachability issue?",
+    )
     result, report, _ = await run(tmp_path, model)
     [read] = event_rows(result, "verification_read")
     assert read["evidence_refs"]
@@ -325,24 +399,49 @@ async def test_current_observation_reuse_and_actor_private_receipt(tmp_path):
     def check_rejected_and_request_own_window(payload, _):
         assert payload["evidence_access_feedback"]["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
         assert payload["context"]["read_feedback"]["physical_reads"] == 0
-        return {"inspect_evidence": inspect(seen_observation(payload, "CE"))}
+        return {
+            "action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": inspect(seen_observation(payload, "CE")),
+            }
+        }
 
     def cite_span(payload, _):
         [span] = payload["context"]["retained_spans"]
-        return {"assessments": [
+        return {"action": {"kind": "EVALUATE", "assessments": [
             premise(CE_MTU, assessment="SUPPORTED", span_refs=[span["span_id"]],
                     explanation="The independently delivered span shows mtu 1500."),
-        ]}
+        ]}}
 
-    model = Investigation([
-        {"assessments": [premise(CE_MTU)]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
-        lambda _, m: {"inspect_evidence": {"operation": "retain", "receipt_id": m.receipt}},
-        check_rejected_and_request_own_window,
-        lambda p, _: {"inspect_evidence": retain(p)},
-        cite_span,
-        {"stopping_rationale": "The field observation supports the local MTU premise."},
-    ], targets=[{"device": "CE"}], gda_reads=True)
+    model = Investigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}},
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            lambda _, m: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": {"operation": "retain", "receipt_id": m.receipt},
+                }
+            },
+            check_rejected_and_request_own_window,
+            lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
+            cite_span,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The field observation supports the local MTU premise.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+        gda_reads=True,
+    )
     result, report, _ = await run(tmp_path, model)
     [shared] = event_rows(result, "diagnosis_read")
     [reused] = event_rows(result, "verification_observation_reused")
@@ -388,11 +487,24 @@ async def test_host_rejects_overreach_chained_skill_only_and_cross_case_refs(tmp
 
     def initial(payload, _):
         assert not payload["context"].get("knowledge_slices")
-        return {"assessments": [premise(CE_MTU), premise(unknown, "RIVAL_EXPLANATION",
-                                                       rival_relation="DEFEATER")]}
+        return {
+            "action": {
+                "kind": "EVALUATE",
+                "assessments": [
+                    premise(CE_MTU),
+                    premise(unknown, "RIVAL_EXPLANATION", rival_relation="DEFEATER"),
+                ],
+            }
+        }
 
     def read_cli(payload, _, *, device="CE", command=OSPF_COMMAND):
-        return {"read_cli": cli(device, command), "investigation_refs": [ref(payload, CE_MTU)]}
+        return {
+            "action": {
+                "kind": "READ_CLI",
+                "request": cli(device, command),
+                "investigation_refs": [ref(payload, CE_MTU)],
+            }
+        }
 
     def attacks(payload, _):
         [skill] = payload["context"]["knowledge_slices"]
@@ -401,7 +513,7 @@ async def test_host_rejects_overreach_chained_skill_only_and_cross_case_refs(tmp
         assert {row["ref"] for row in payload["candidate_interpretations"]} == {
             candidate_id, "derived-inference",
         }
-        return {"assessments": [
+        return {"action": {"kind": "EVALUATE", "assessments": [
             premise(CE_MTU, assessment="SUPPORTED", knowledge_refs=[kref]),
             premise(CE_MTU, assessment="SUPPORTED", interpretation_refs=["derived-inference"]),
             premise(CE_MTU, assessment="SUPPORTED", span_refs=["span:another-case"]),
@@ -411,18 +523,18 @@ async def test_host_rejects_overreach_chained_skill_only_and_cross_case_refs(tmp
             premise(unknown, "RIVAL_EXPLANATION", rival_relation="DEFEATER",
                     requires_premise_refs=["premise:another-goal"]),
             premise(CE_MTU, tier=1, causal_scope=None),
-        ]}
+        ]}}
 
     model = KnowledgeCase([
         initial,
-        {"load_skill": {"skill_id": "diagnostic.ospf"}},
+        {"action": {"kind": "LOAD_SKILL", "request": {"skill_id": "diagnostic.ospf"}}},
         lambda p, m: read_cli(p, m, device="ISP"),
         lambda p, m: read_cli(p, m, device="NOT_AUTHORIZED"),
         lambda p, m: read_cli(p, m, command="configure terminal"),
         lambda p, m: read_cli(p, m, command="show shell"),
         lambda p, m: read_cli(p, m, command="show running-config"),
         attacks,
-        {"stopping_rationale": "No usable field material was admitted."},
+        {"action": {"kind": "STOP", "reason": "No usable field material was admitted."}},
     ], targets=[{"device": "CE"}])
     result, report, store = await run(tmp_path, model)
     assert not event_rows(result, "verification_read")
@@ -450,35 +562,78 @@ async def test_local_conflict_preserves_both_samples_and_pending_branch(tmp_path
         span = payload["context"]["retained_spans"][0]["span_id"]
         mtu = 1500 if state == "SUPPORTED" else 9000
         assert f'"mtu": {mtu}' in payload["evidence_access_feedback"]["retained_text"]
-        return {"assessments": [premise(
+        return {"action": {"kind": "EVALUATE", "assessments": [premise(
             CE_MTU, assessment=state, span_refs=[span],
             explanation=f"The sampled interface value {'matches' if state == 'SUPPORTED'
                                                          else 'differs from'} 1500.",
             coverage_explanation="Explicit field on CE.eth0 at the resample." if coverage else None,
-        )]}
+        )]}}
 
-    model = Investigation([
-        {"assessments": [
-            premise(CE_MTU),
-            premise(WITNESS, "MECHANISM_WITNESS", necessity="SUFFICIENT_BRANCH",
-                    alternative_group="mtu"),
-            premise("Alternate mechanism remains unknown.", "MECHANISM_CONDITION",
-                    necessity="SUFFICIENT_BRANCH", alternative_group="other"),
-        ]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
-        lambda p, m: adjudicate(p, m, state="SUPPORTED"),
-        lambda p, _: {
-            "read_cli": {**cli(), "refresh_reason": "Compare consecutive CE interface samples."},
-            "sampling_intent": "TIME_SERIES",
-            "investigation_refs": [ref(p, CE_MTU)],
-        },
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
-        lambda p, m: adjudicate(p, m, state="REFUTED", coverage=True),
-        {"stopping_rationale": "The two current-run measurements disagree. Preserve both."},
-    ], targets=[{"device": "CE"}])
+    model = Investigation(
+        [
+            {
+                "action": {
+                    "kind": "EVALUATE",
+                    "assessments": [
+                        premise(CE_MTU),
+                        premise(
+                            WITNESS,
+                            "MECHANISM_WITNESS",
+                            necessity="SUFFICIENT_BRANCH",
+                            alternative_group="mtu",
+                        ),
+                        premise(
+                            "Alternate mechanism remains unknown.",
+                            "MECHANISM_CONDITION",
+                            necessity="SUFFICIENT_BRANCH",
+                            alternative_group="other",
+                        ),
+                    ],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "CE")),
+                }
+            },
+            lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
+            lambda p, m: adjudicate(p, m, state="SUPPORTED"),
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": {
+                        **cli(),
+                        "refresh_reason": "Compare consecutive CE interface samples.",
+                    },
+                    "sampling_intent": "TIME_SERIES",
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "CE")),
+                }
+            },
+            lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
+            lambda p, m: adjudicate(p, m, state="REFUTED", coverage=True),
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The two current-run measurements disagree. Preserve both.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+    )
 
     def vary_capture(script):
         counter = str(tmp_path / "sample_count")
@@ -514,17 +669,23 @@ async def test_observation_lease_exhaustion_still_allows_cache_reuse(tmp_path):
         action = cli()
         if refresh:
             action["refresh_reason"] = "Request another independently sampled value."
-        result = {"read_cli": action, "investigation_refs": [ref(payload, CE_MTU)]}
+        result = {
+            "action": {
+                "kind": "READ_CLI",
+                "request": action,
+                "investigation_refs": [ref(payload, CE_MTU)],
+            }
+        }
         if refresh:
-            result["sampling_intent"] = "TIME_SERIES"
+            result["action"]["sampling_intent"] = "TIME_SERIES"
         return result
 
     model = Investigation([
-        {"assessments": [premise(CE_MTU)]},
+        {"action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}},
         attempt,
         attempt,
         lambda p, m: attempt(p, m, refresh=True),
-        {"stopping_rationale": "The physical read allowance is exhausted."},
+        {"action": {"kind": "STOP", "reason": "The physical read allowance is exhausted."}},
     ], targets=[{"device": "CE"}])
     result, report, store = await run(tmp_path, model, quota_overrides={
         BudgetResource.NETWORK_READ: 1, BudgetResource.VERIFY_STEP: 0,
@@ -546,23 +707,49 @@ async def test_empty_raw_object_and_search_miss_cannot_refute_a_premise(tmp_path
         feedback = payload["evidence_access_feedback"]
         assert feedback["status"] == "OK" and feedback["windows"] == []
         [span] = payload["context"]["retained_spans"]
-        return {"assessments": [premise(
+        return {"action": {"kind": "EVALUATE", "assessments": [premise(
             CE_MTU, assessment="REFUTED", span_refs=[span["span_id"]],
             coverage_explanation="The search returned no matching field.",
-        )]}
+        )]}}
 
-    model = Investigation([
-        {"assessments": [premise(CE_MTU)]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
-        lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
-        lambda p, _: {"inspect_evidence": retain(p)},
-        lambda p, _: {"inspect_evidence": {
-            "operation": "search", "observation_ids": [seen_observation(p, "CE")],
-            "query": "mtu", "stream": "stdout",
-        }},
-        refute,
-        {"stopping_rationale": "The capture did not cover the required interface field."},
-    ], targets=[{"device": "CE"}])
+    model = Investigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}},
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": inspect(seen_observation(p, "CE")),
+                }
+            },
+            lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
+            lambda p, _: {
+                "action": {
+                    "kind": "INSPECT_EVIDENCE",
+                    "request": {
+                        "operation": "search",
+                        "observation_ids": [seen_observation(p, "CE")],
+                        "query": "mtu",
+                        "stream": "stdout",
+                    },
+                }
+            },
+            refute,
+            {
+                "action": {
+                    "kind": "STOP",
+                    "reason": "The capture did not cover the required interface field.",
+                }
+            },
+        ],
+        targets=[{"device": "CE"}],
+    )
     _, report, _ = await run(
         tmp_path, model,
         configure_docker=lambda script: script.replace("sys.stdout.write(CE_IF)",
@@ -581,11 +768,20 @@ async def test_empty_raw_object_and_search_miss_cannot_refute_a_premise(tmp_path
 async def test_case_denied_cli_cannot_be_signed_into_observation_grant(tmp_path):
     from anthill.case.policies.resolution import HostPolicy
 
-    model = Investigation([
-        {"assessments": [premise(CE_MTU)]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
-        {"stopping_rationale": "CLI is explicitly denied by Case policy."},
-    ], targets=[{"device": "CE"}])
+    model = Investigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}},
+            lambda p, _: {
+                "action": {
+                    "kind": "READ_CLI",
+                    "request": cli(),
+                    "investigation_refs": [ref(p, CE_MTU)],
+                }
+            },
+            {"action": {"kind": "STOP", "reason": "CLI is explicitly denied by Case policy."}},
+        ],
+        targets=[{"device": "CE"}],
+    )
     result, report, _ = await run(tmp_path, model, host_policy=HostPolicy(
         readable_devices={"CE", "ISP"}, allowed_operations={"READ_BGP_ROUTE"},
         denied_operations={"READ_CLI"},
