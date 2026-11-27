@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.discovery import DiscoveryIntent
@@ -98,7 +99,9 @@ def pipeline(
     )
     observations = InMemoryObservationStore()
     gateway = GatekeepingReadGateway(
-        adapter, case=case, capabilities=capabilities, observations=observations
+        adapter, case=case, capabilities=capabilities, observations=observations,
+        # 显式的测试策略：本用例只注册一个能力，宽口径由测试自己声明。
+        permissions=ReadPermissionPolicy(set(capabilities.operations)),
     )
     return gateway, adapter, observations, ObservationInterpreter(capabilities)
 
@@ -341,7 +344,8 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
         ),
     )
     gateway = GatekeepingReadGateway(
-        adapter, case=case, capabilities=capabilities, observations=observations
+        adapter, case=case, capabilities=capabilities, observations=observations,
+        permissions=ReadPermissionPolicy(set(capabilities.operations)),
     )
     interpreter = ObservationInterpreter(capabilities)
 

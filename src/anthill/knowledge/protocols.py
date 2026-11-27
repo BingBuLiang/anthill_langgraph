@@ -344,10 +344,11 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         object_types=(
             ObjectType.BGP_PEER,
             ObjectType.BGP_ROUTE,
+            ObjectType.IP_ROUTE,
             ObjectType.ROUTING_POLICY,
             ObjectType.ROUTE_MAP_ENTRY,
         ),
-        operations=("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE"),
+        operations=("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE", "READ_IP_ROUTE"),
         relation_types=(
             NetworkRelationType.BGP_PEER_ON_DEVICE,
             NetworkRelationType.BGP_PEER_CONFIGURED,

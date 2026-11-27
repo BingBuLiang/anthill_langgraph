@@ -29,6 +29,7 @@ from typing import Any, ClassVar
 import pytest
 
 from anthill.contracts.base import StrictModel
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
@@ -152,7 +153,9 @@ def _pipeline(
     observations = InMemoryObservationStore()
     adapter = FakeReadGateway({("CE", _OPERATION): FakeResponse(payload={"value": "ok"})})
     gateway = GatekeepingReadGateway(
-        adapter, case=_case(), capabilities=registry, observations=observations
+        adapter, case=_case(), capabilities=registry, observations=observations,
+        # 显式的测试策略（生产装配传任务契约白名单，见 SDO-P0.4 / R-10）。
+        permissions=ReadPermissionPolicy(set(registry.operations)),
     )
     return gateway, observations, ObservationInterpreter(registry)
 

@@ -140,13 +140,15 @@ def _gateway(
     initiator: str | None = "host:unit",
     permissions: ReadPermissionPolicy | None = None,
 ):
+    registry = _registry()
     return GatekeepingReadGateway(
         adapter,
         case=_case(),
-        capabilities=_registry(),
+        capabilities=registry,
         observations=InMemoryObservationStore(),
         initiator=initiator,
-        permissions=permissions,
+        # 未显式指定时用测试自己的宽口径策略（生产装配必须传任务契约白名单）。
+        permissions=permissions or ReadPermissionPolicy(set(registry.operations)),
     )
 
 

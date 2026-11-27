@@ -523,7 +523,19 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
             assert set(capabilities) == {
                 "EXISTS", "EQUALS", "POLICY_EVALUATES_TO", "IN_SET", "RELATION_EXISTS", "COMPARE",
             }
-            assert capabilities["EXISTS"]["authorized_operations"] == [READ_BGP_ROUTE]
+            # Pilot-B：EXISTS 现在注册两个对象类型（BGP_ROUTE 与 IP_ROUTE），各自申报
+            # 自己的只读操作；本测试批复只授予 READ_BGP_ROUTE（尚无 READ_IP_ROUTE 能力）。
+            exists_entries = [
+                entry for entry in inputs["verification_capabilities"]
+                if entry["predicate"] == "EXISTS"
+            ]
+            assert {entry["object_type"] for entry in exists_entries} == {
+                "BGP_ROUTE", "IP_ROUTE",
+            }
+            assert {
+                entry["object_type"]: entry["authorized_operations"]
+                for entry in exists_entries
+            } == {"BGP_ROUTE": [READ_BGP_ROUTE], "IP_ROUTE": []}
             assert capabilities["POLICY_EVALUATES_TO"]["checker_installed"]
             assert not capabilities["POLICY_EVALUATES_TO"]["authorized_operations"]
             progress = inputs["progress"]

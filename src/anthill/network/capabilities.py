@@ -47,14 +47,19 @@ from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config
 from anthill.network.frr import (
+    _PER_PEER_SEMANTICS,
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,
+    IP_ROUTE_PARSER_VERSION,
+    IP_ROUTE_SEMANTIC_MODEL_VERSION,
     LLDP_PARSER_VERSION,
     LLDP_SEMANTIC_MODEL_VERSION,
     PARSER_VERSION,
     PEER_SEMANTIC_MODEL_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
+    READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
+    READ_IP_ROUTE,
     READ_LLDP_NEIGHBORS,
     READ_VRRP_STATUS,
     SEMANTIC_MODEL_VERSION,
@@ -69,7 +74,8 @@ from anthill.network.frr import (
 #: “协议知识没收录”误判成“能力拼错了协议名”。
 _NON_PROTOCOL_CAPABILITY_DOMAINS = frozenset({"config", "qos"})
 
-READ_BGP_ROUTE = "READ_BGP_ROUTE"
+# `READ_BGP_ROUTE` / `READ_IP_ROUTE` 归一化操作码统一由 `anthill.network.frr`
+# 定义并在此导入（避免同整数值在两处漂移）；其余操作码仍由本模块声明。
 READ_BGP_PEER_STATUS = "READ_BGP_PEER_STATUS"
 READ_BGP_PEER = "READ_BGP_PEER"
 
@@ -404,51 +410,50 @@ class CapabilityRegistry:
 class BgpRouteArgs(StrictModel):
     r"""`READ_BGP_ROUTE` 操作的操作参数（`ReadRequest.args` 的类型化 Schema）。
 
-    当前操作接受一个精确 CIDR 前缀与一个查询语义：
+    当前操作接受一个精确 CIDR 前缀、一个查询语义与一个**可选 Peer 选择子**：
 
     \[
-    a=(\mathrm{prefix},\mathrm{semantics}),
+    a=(\mathrm{prefix},\mathrm{semantics},\pi),
     \qquad
     \mathrm{prefix}\in\mathcal P_{\mathrm{CIDR}},
     \qquad
-    \mathrm{semantics}\in\mathcal S_{\mathrm{query}}.
+    \mathrm{semantics}\in\mathcal S_{\mathrm{query}},
+    \qquad
+    \pi\in\mathcal A_{\mathrm{ip}}\cup\{\bot\}.
     \]
 
     **参数不是作用域**
 
     - `prefix` 是被查询的目标路由条件，属于操作参数 `args`；
     - VRF、AFI/SAFI 与表种类属于 `ReadScope`，由 `BgpRouteScope` 与
-      参数合并后统一校验。
-
-    两者不能互相替代：只给前缀而缺少 VRF/AFI/表，无法确定查询的
-    精确作用域；只给作用域而缺少前缀，也无法表达本次前缀查询。
+      参数合并后统一校验；
+    - `peer` 是**逐 Peer 视图**（`adj_rib_out` / `adj_rib_in_pre_policy` /
+      `adj_rib_in_post_policy`）的选择子：它回答"哪个邻居方向"。`loc_rib`
+      **禁止**携带 `peer`（Loc-RIB 是最优路径选择结果，不属于任何邻居）。
 
     **不变量**
 
-    1. **显式 CIDR**：`prefix` 必须带斜杠前缀长度；裸 IP 不会被静默
-       推导为 `/32`，以免破坏路由身份与覆盖域的精确性。
-   2. **语义必须显式**：`semantics` 缺省为 `EXACT_PREFIX`（兼容历史
-       请求），但除了真正的精确前缀断言外，调用方应显式声明语义——
-       宿主前缀（`/32`、`/128`）的可达性断言必须用 `COVERING_PREFIXES`，
-       否则一次 `EXACT_PREFIX` 空结果会被错读成“不存在”。
-   3. **封闭参数**：`StrictModel` 拒绝未声明的额外键，防止把自由文本
-       或猜测字段传入适配器。
-   4. **参数合法不等于覆盖完整**：本模型只校验请求形状，不证明查询
-       结果完整或具备负向证明能力。
+    **（沿用原文档 1-4 条：显式 CIDR / 语义显式 / 封闭参数 / 参数合法≠覆盖完整）**
+
+    5. **`peer` 的正交性由视图决定**：`BgpRouteScope` 校验"视图 ↔ Peer"条件，
+       单个 `BgpRouteArgs` 不自己规定——同一参数在 Loc-RIB 上是越界、在
+       逐 Peer 视图上是必需，建模成"可选字段 + 视图校验"而不是两套参数类。
 
     Attributes:
         prefix: 待查询的目标网络前缀（如 `192.0.2.0/24`、宿主 `10.0.0.1/32`）。
         semantics: 本次查询的前缀查询语义，缺省 `EXACT_PREFIX`。
+        peer: 逐 Peer 视图的邻居地址；`loc_rib` 下必须缺省。
     """
 
     prefix: RoutePrefix
     semantics: PrefixQuerySemantics = PrefixQuerySemantics.EXACT_PREFIX
+    peer: IPvAnyAddress | None = None
 
 
 class BgpRouteScope(BgpRouteArgs):
     r"""BGP 路由查询规范化后的完整多维确定性作用域。
 
-    形式化表达为六元组：
+    `loc_rib`（无 Peer）形式化表达为六元组：
 
     \[
     \sigma_{\mathrm{bgp}} = (d, v, \alpha, \theta, \mathrm{prefix}, s)
@@ -458,78 +463,113 @@ class BgpRouteScope(BgpRouteArgs):
     \times\mathcal S_{\mathrm{query}},
     \]
 
+    逐 Peer 视图再叠加 Peer 维度，成为七元组：
+
+    \[
+    \sigma_{\mathrm{bgp}} = (d, v, \alpha, \theta, \pi, \mathrm{prefix}, s).
+    \]
+
     其中：
     - $d$ 为目标设备；
     - $v$ 为 VRF 标识；
     - $\alpha$ 为地址族（`ipv4` 或 `ipv6`）；
-    - $\theta$ 为表类型（当前固定为 `loc_rib`）；
+    - $\theta$ 为表类型（`loc_rib` / `adj_rib_out` / `adj_rib_in_pre_policy` /
+      `adj_rib_in_post_policy`）；
+    - $\pi$ 为 Peer 选择子（仅逐 Peer 视图存在）；
     - $\mathrm{prefix}$ 为严格对齐地址族的网络前缀；
-    - $s$ 为前缀查询语义（决定“看到什么”与“没看到意味着什么”）。
+    - $s$ 为前缀查询语义（决定"看到什么"与"没看到意味着什么"）。
 
     **作用域语义**
 
-    1. **五个维度共同确定查询范围**：缺少设备、VRF、AFI/SAFI 或表种类
-       都不是“查所有”，而是无法构成一个合法的 `READ_BGP_ROUTE` 请求。
+    1. **维度共同确定查询范围**：缺少设备、VRF、AFI/SAFI 或表种类
+       都不是"查所有"，而是无法构成一个合法的 `READ_BGP_ROUTE` 请求。
     2. **`None` 不是通配符**：`ReadScope` 中未声明的维度会在本模型校验时
        失败，而不是被 Gateway 猜测为默认 VRF 或默认表。
     3. **地址族严格匹配**：$\mathrm{prefix}$ 的 IP 版本必须与 $\alpha$
        一致；IPv4 前缀不能配 `ipv6`，反之亦然。
-    4. **本能力只观察 `loc_rib`**：`RouteView`（身份侧）已能表达
-       `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`，
-       但 `READ_BGP_ROUTE` 只能读 Loc-RIB。其他视图上的 Claim 因此是
-       **可表达但不可验证**：需求层返回 `unimplemented + NO_ROUTE_VIEW_CAPABILITY`，
-       不会退化成一次 Loc-RIB 读取。`requested_scope` 接受 `loc-rib` 作为别名。
-    5. **域标识不是真值**：`domain` 只用于对齐 Claim/证据的覆盖作用域，
+    4. **视图 ↔ Peer 条件必填**：`loc_rib` 下 `peer` 必须为 `None`（本机最优路径
+       不隶属于邻居）；三种逐 Peer 视图下 `peer` 必须给出。这与
+       `BgpRouteIdentity` 的身份约束完全一致，确保 Claim / 证据 / 请求三段域对齐。
+    5. **本能力观察四种视图**（Pilot-B）：`RouteView`（身份侧）的四种视图现在都能
+       读。逐 Peer 视图只接受 `EXACT_PREFIX` 语义（读该邻居完整集合做成员判定）。
+    6. **域标识不是真值**：`domain` 只用于对齐 Claim/证据的覆盖作用域，
        不证明该作用域内一定存在或不存在路由。
 
     Attributes:
         device: 目标设备标识 $d$，必须非空。
         vrf: VRF 标识 $v$，必须非空。
         afi_safi: 地址族标识 $\alpha$，当前只允许 `ipv4` 或 `ipv6`。
-        table: 表类型 $\theta$，当前固定为 `loc_rib`。
+        table: 表类型 $\theta$，四种 `RouteView` 之一。
         prefix: 精确 CIDR 前缀，必须与 `afi_safi` 的地址族一致。
         semantics: 前缀查询语义（继承自 `BgpRouteArgs`），缺省 `EXACT_PREFIX`。
+        peer: Peer 选择子 $\pi$；仅逐 Peer 视图可携带（且必需）。
     """
 
     device: str = Field(min_length=1)
     vrf: str = Field(min_length=1)
     afi_safi: Literal["ipv4", "ipv6"]
-    table: Literal["loc_rib"]
+    table: Literal[
+        "loc_rib",
+        "adj_rib_out",
+        "adj_rib_in_pre_policy",
+        "adj_rib_in_post_policy",
+    ]
 
     @model_validator(mode="after")
     def validate_address_family(self) -> "BgpRouteScope":
-        r"""校验前缀地址族与 `afi_safi` 严格一致。
+        r"""校验前缀地址族、视图 ↔ Peer 条件必填、逐 Peer 语义白名单。
 
         Raises:
-            ValueError: 当前缀版本与 `afi_safi` 不匹配时；由 Pydantic
-                转换为 `ValidationError`，再由能力层转为 `ContractViolation`。
+            ValueError: 当前缀版本与 `afi_safi` 不匹配、`loc_rib` 携带 peer、
+                逐 Peer 视图缺 peer、或逐 Peer 视图使用非 `EXACT_PREFIX` 语义时；
+                由 Pydantic 转换为 `ValidationError`，再由能力层转为 `ContractViolation`。
         """
         if self.afi_safi != f"ipv{self.prefix.version}":
             raise ValueError("prefix address family does not match afi_safi")
+        if self.table == "loc_rib":
+            if self.peer is not None:
+                raise ValueError(
+                    "loc_rib is the best-path selection result, not a per-peer view; "
+                    "the peer selector is not allowed"
+                )
+        else:
+            if self.peer is None:
+                raise ValueError(
+                    f"{self.table} is a per-peer view; the peer selector is required"
+                )
+            if self.semantics not in _PER_PEER_SEMANTICS:
+                raise ValueError(
+                    f"{self.table} reads the peer's full collection; supported "
+                    "per-peer semantics: "
+                    + ", ".join(sorted(s.value for s in _PER_PEER_SEMANTICS))
+                )
         return self
 
     @property
     def domain(self) -> str:
         r"""生成无歧义、规范化的证据覆盖域（Coverage Domain）唯一字符串。
 
-        格式为标准紧凑 JSON 数组字符串：
+        格式为标准紧凑 JSON 数组字符串。`loc_rib`（无 Peer）保持历史 7 段：
 
         ```text
         ["BGP_ROUTE", device, vrf, afi_safi, table, prefix, semantics]
         ```
 
-        固定的字段顺序与紧凑编码使同一作用域在不同组件中产生完全相同的
-        域标识，从而支持 `Coverage.domain`、`EvidenceRecord.subject_key`
-        与 Claim 身份之间的精确对齐。
+        逐 Peer 视图在 prefix 前插入 Peer 段（8 段）：
+
+        ```text
+        ["BGP_ROUTE", device, vrf, afi_safi, table, peer, prefix, semantics]
+        ```
 
         查询语义是**判别维度**：`EXACT_PREFIX` 与 `COVERING_PREFIXES` 对
-        同一前缀产生不同域标识，两者的空结果永远不能互相顶替。
+        同一前缀产生不同域标识，两者的空结果永远不能互相顶替；Peer 同样进域，
+        "从 A 收到"与"从 B 收到"永远不会落在同一个覆盖域。
 
         Returns:
             规范化后的覆盖域字符串。
 
         Note:
-            该字符串是作用域身份，不是“路由存在/不存在”的结论。
+            该字符串是作用域身份，不是"路由存在/不存在"的结论。
         """
         # 逐维编码并固定顺序，避免字符串拼接在设备/VRF 含分隔符时产生歧义。
         parts = [
@@ -538,9 +578,11 @@ class BgpRouteScope(BgpRouteArgs):
             self.vrf,
             self.afi_safi,
             self.table,
-            str(self.prefix),
-            self.semantics.value,
         ]
+        if self.peer is not None:
+            parts.append(str(self.peer))
+        parts.append(str(self.prefix))
+        parts.append(self.semantics.value)
         return json.dumps(parts, separators=(",", ":"))
 
 
@@ -755,6 +797,7 @@ class BgpRouteCapability(StrictModel):
                 {
                     "prefix": str(args.prefix),
                     "semantics": args.semantics,
+                    "peer": str(args.peer) if args.peer is not None else None,
                     "device": request.device,
                     "vrf": request.scope.vrf,
                     "afi_safi": request.scope.afi_safi,
@@ -872,6 +915,248 @@ class BgpRouteCapability(StrictModel):
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
         """Expose the query selector and the separately observed NLRIs."""
+        fields: dict[str, JsonValue] = {}
+        prefix = fact.get("prefix")
+        if isinstance(prefix, str):
+            fields["prefix"] = prefix
+        present = fact.get("present")
+        if isinstance(present, bool):
+            fields["present"] = present
+        observed = fact.get("observed_prefixes")
+        if isinstance(observed, list) and all(isinstance(item, str) for item in observed):
+            fields["observed_prefixes"] = observed[:limit]
+            fields["observed_prefix_count"] = len(observed)
+            return FactSummary(fields=fields, omitted=max(0, len(observed) - limit))
+        return FactSummary(fields=fields)
+
+
+class IpRouteArgs(StrictModel):
+    r"""`READ_IP_ROUTE` 操作的操作参数（`ReadRequest.args` 的类型化 Schema）。
+
+    接受一个精确 CIDR 前缀与一个查询语义；**没有 `peer`**——IP RIB/FIB 是
+    本机最优路由与转发平面的结果，不隶属于任何邻居。
+
+    Attributes:
+        prefix: 待查询的目标网络前缀（如 `10.0.0.0/24`）。
+        semantics: 查询语义，缺省 `EXACT_PREFIX`。
+    """
+
+    prefix: RoutePrefix
+    semantics: PrefixQuerySemantics = PrefixQuerySemantics.EXACT_PREFIX
+
+
+class IpRouteScope(IpRouteArgs):
+    r"""`READ_IP_ROUTE` 规范化后的多维确定性作用域。
+
+    ```text
+    ["IP_ROUTE", device, vrf, afi_safi, table, prefix]
+    ```
+
+    - `table` 取值 `ip_rib`（zebra IP RIB，最优路由汇聚）或 `fib`
+      （Linux 主路由表，转发平面）；
+    - `vrf` 在 Pilot-B 只支持 `default`（zebra 默认 VRF / Linux main 表），
+      其他 VRF 显式拒绝而不是猜默认；
+    - 查询语义进入 `domain`：同上，`EXACT_PREFIX` 的"FIB 里没有这条前缀"
+      与 `FULL_TABLE` 的空结果语义不同，永不互相顶替。
+    """
+
+    device: str = Field(min_length=1)
+    vrf: str = Field(min_length=1)
+    afi_safi: Literal["ipv4", "ipv6"]
+    table: Literal["ip_rib", "fib"]
+
+    @model_validator(mode="after")
+    def validate_address_family(self) -> "IpRouteScope":
+        r"""前缀地址族必须与 `afi_safi` 一致。"""
+        if self.afi_safi != f"ipv{self.prefix.version}":
+            raise ValueError("prefix address family does not match afi_safi")
+        return self
+
+    @property
+    def domain(self) -> str:
+        parts = [
+            "IP_ROUTE",
+            self.device,
+            self.vrf,
+            self.afi_safi,
+            self.table,
+            str(self.prefix),
+            self.semantics.value,
+        ]
+        return json.dumps(parts, separators=(",", ":"))
+
+
+class IpRouteEntry(StrictModel):
+    r"""`READ_IP_ROUTE` 结果中的单条 IP 路由条目。
+
+    `selected` 恒为 `True`：本能力只报告**已进入最终 RIB / FIB 表**的路由条目，
+    与 `BgpRouteEntry` 的"只返回 selected"契约同构，但语义是"已安装/已存在"，
+    不是"被 BGP 优选"。
+    """
+
+    prefix: RoutePrefix
+    selected: Literal[True] = True
+
+    @field_validator("selected", mode="before")
+    @classmethod
+    def require_selected_route(cls, value: object) -> object:
+        if value is not True:
+            raise ValueError("only installed/selected IP routes are supported")
+        return value
+
+
+class IpRouteResponse(StrictModel):
+    r"""`READ_IP_ROUTE` 适配器成功回显的规范化结果载荷契约。"""
+
+    scope: IpRouteScope
+    selection: Literal["selected"] = "selected"
+    routes: list[IpRouteEntry]
+    completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
+    config_epoch: str | None = Field(default=None, min_length=1)
+    state_epoch: str | None = Field(default=None, min_length=1)
+
+
+def _ip_route_matches_semantics(
+    scope: IpRouteScope, route_prefix: RoutePrefix
+) -> bool:
+    r"""Bounds-check：单条 IP 路由前缀是否满足请求声明的查询语义关系。"""
+    target = scope.prefix
+    if scope.semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        return route_prefix == target
+    if scope.semantics is PrefixQuerySemantics.FULL_TABLE:
+        return True
+    return False
+
+
+class IpRouteCapability(StrictModel):
+    r"""zebra IP RIB / Linux FIB 精确前缀只读查询能力（`READ_IP_ROUTE`）。
+
+    该能力回答的是"某条前缀是否已进入**本机路由表 / 转发平面**"，与 BGP 各视图
+    （Loc-RIB、Adj-RIB-*）完全解耦，用于证明故障是否出在"路由已选出但没落地"
+    与"BGP 层面根本没收到/没受理"之间。
+
+    **为什么 `negative_proof` 取 `CLOSED_WORLD`**
+
+    对精确前缀查询，zebra ``show ip route <prefix> json`` 回显 ``{}`` 是**权威缺失**
+    信号；``ip -j route show table main`` 是整表枚举，缺席前缀不在 `dst` 里同样是
+    权威缺失。两者配 `COMPLETE` 覆盖即可证明"该前缀不在 RIB/FIB"。这与 Loc-RIB 的
+    闭域约定一致，但**只在 `EXACT_PREFIX` 语义下成立**（`FULL_TABLE` 的空表不等于
+    任何单条前缀的缺席）。
+
+    **支持语义白名单**
+
+    `supported_semantics = {EXACT_PREFIX, FULL_TABLE}`；`COVERING_PREFIXES` /
+    `MORE_SPECIFIC_PREFIXES` / `LONGEST_PREFIX_MATCH` 需要 `show ip route <prefix>
+    longer-prefixes` 等本能力未校验的行为，不纳入 Pilot-B——宿主可达性断言因此是
+    **可表达但不可验证**（需求层给出明确的缺口，而不是退回一次退化查询）。
+    """
+
+    operation: ClassVar[str] = READ_IP_ROUTE
+    selection: ClassVar[str] = "selected"
+    response_model: ClassVar[type[StrictModel]] = IpRouteResponse
+    evidence_kind: ClassVar[str] = "ip-route"
+    # 证据描述 IP 路由表；路由取证（含 BGP）共用 bgp 协议域，使发现规划在指向
+    # 路由问题时考虑本能力。
+    protocol_domains: ClassVar[frozenset[str]] = frozenset({"bgp"})
+    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
+    required_parameters: ClassVar[tuple[str, ...]] = ("prefix", "semantics")
+    supported_semantics: ClassVar[frozenset[PrefixQuerySemantics]] = frozenset(
+        {PrefixQuerySemantics.EXACT_PREFIX, PrefixQuerySemantics.FULL_TABLE}
+    )
+    parser_version: str = Field(min_length=1)
+    semantic_model_version: str = Field(min_length=1)
+    # 精确前缀查询空结果在 zebra / ip route 上权威，闭域负向证明成立（EXACT 语义下）。
+    negative_proof: NegativeProofStatus = NegativeProofStatus.UNKNOWN
+
+    def requested_scope(self, request: ReadRequest) -> IpRouteScope:
+        r"""从原始读取请求提取并校验规范化的 `IpRouteScope`。"""
+        if request.operation != self.operation:
+            raise ContractViolation(
+                f"{self.operation} cannot validate request for {request.operation}"
+            )
+        try:
+            args = IpRouteArgs.model_validate(request.args)
+            table = request.scope.table
+            return IpRouteScope.model_validate(
+                {
+                    "prefix": str(args.prefix),
+                    "semantics": args.semantics,
+                    "device": request.device,
+                    "vrf": request.scope.vrf,
+                    "afi_safi": request.scope.afi_safi,
+                    "table": "ip_rib" if table == "ip-rib" else table,
+                }
+            )
+        except ValidationError as exc:
+            raise ContractViolation(f"invalid {self.operation} request parameters") from exc
+
+    def interpret_payload(
+        self, request: ReadRequest, payload: Mapping[str, Any]
+    ) -> CapabilityReadResult:
+        r"""解释 `READ_IP_ROUTE` 回显并生成 IP 路由事实草稿。"""
+        scope = self.requested_scope(request)
+        try:
+            body = IpRouteResponse.model_validate(payload)
+        except ValidationError as exc:
+            raise ContractViolation("invalid IP route response or request") from exc
+        if body.selection != self.selection:
+            raise ContractViolation(
+                f"invalid IP route response or request: selection must be {self.selection}"
+            )
+        if body.scope != scope:
+            raise ContractViolation("response outside the requested IP route scope")
+        if any(not _ip_route_matches_semantics(scope, route.prefix) for route in body.routes):
+            raise ContractViolation(
+                "response routes violate the requested IP route query semantics"
+            )
+
+        coverage = Coverage(
+            domain=body.scope.domain,
+            completeness=body.completeness,
+            negative_proof=self.negative_proof,
+        )
+        # `present` 是“目标前缀在表里”，不是“表非空”：FULL_TABLE 整表枚举时，
+        # `routes` 含有整张表的所有前缀，缺席目标前缀仍返回一张非空表。改为
+        # 成员判定（EXACT 解析层已只剩 0/1 条，成员判定与之等价且更稳健）。
+        observed = {str(route.prefix) for route in body.routes}
+        present = str(scope.prefix) in observed
+        if not present and not can_prove_absence(coverage, scope.domain):
+            # 空结果 + 覆盖不足/开域：只能说明"未完成取证"，不能形成不存在事实。
+            return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
+
+        status = (
+            EvidenceReadStatus.ACQUIRED
+            if coverage.completeness is CoverageCompleteness.COMPLETE
+            else EvidenceReadStatus.INCOMPLETE
+        )
+        return CapabilityReadResult(
+            status=status,
+            coverage=coverage,
+            evidence=(CapabilityEvidenceDraft(
+                subject_key=scope.domain,
+                fact={
+                    "prefix": str(scope.prefix), "present": present,
+                    **({"observed_prefixes": sorted(observed)} if present else {}),
+                },
+                coverage=coverage,
+                config_epoch=body.config_epoch,
+                state_epoch=body.state_epoch,
+                origin=EvidenceOrigin.OBSERVED_STATE,
+            ),
+            ),
+        )
+
+    def validate_request(self, request: ReadRequest) -> None:
+        scope = self.requested_scope(request)
+        if scope.semantics not in self.supported_semantics:
+            raise UnsupportedCapability(
+                f"{self.operation} does not support query semantics {scope.semantics.value}"
+            )
+
+    def summarize_fact(
+        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
+    ) -> FactSummary:
+        r"""投影查询选择子与本次观测到的前缀。"""
         fields: dict[str, JsonValue] = {}
         prefix = fact.get("prefix")
         if isinstance(prefix, str):
@@ -2192,22 +2477,31 @@ class DeviceConfigCapability(StrictModel):
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。
 
-    六项状态/配置能力：
+    七项状态/配置能力：
 
-    - `READ_BGP_ROUTE`：需要精确前缀，是**检验**工具；
+    - `READ_BGP_ROUTE`：需要精确前缀与视图，是**检验**工具；读 Loc-RIB 以及
+      逐 Peer 的 `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`
+      （Pilot-B）；
+    - `READ_IP_ROUTE`：读 zebra IP RIB / Linux FIB，检验"路由是否已落地到
+      路由表 / 转发平面"（Pilot-B）；
     - `READ_BGP_PEER_STATUS`：枚举邻居，是**发现**工具；
     - `READ_BGP_PEER`：读取一个已知邻居的会话状态，是**检验**工具；
     - `READ_DEVICE_CONFIG`：读取指定切片的设备运行配置（Step 2-a）；
     - `READ_LLDP_NEIGHBORS`：LLDP 邻接发现（Part-3；当前 FRR 镜像未集成
-      lldpd，命令成功与否由传输层如实上报，空表不作“无链路”）；
+      lldpd，命令成功与否由传输层如实上报，空表不作"无链路"）；
     - `READ_VRRP_STATUS`：VRRP 实例表读取（Part-3；未运行时命令显式失败，
-      空实例表不作“无 VRRP”）。
+      空实例表不作"无 VRRP"）。
     """
     return CapabilityRegistry(
         [
             BgpRouteCapability(
                 parser_version=PARSER_VERSION,
                 semantic_model_version=SEMANTIC_MODEL_VERSION,
+                negative_proof=NegativeProofStatus.CLOSED_WORLD,
+            ),
+            IpRouteCapability(
+                parser_version=IP_ROUTE_PARSER_VERSION,
+                semantic_model_version=IP_ROUTE_SEMANTIC_MODEL_VERSION,
                 negative_proof=NegativeProofStatus.CLOSED_WORLD,
             ),
             BgpPeerStatusCapability(

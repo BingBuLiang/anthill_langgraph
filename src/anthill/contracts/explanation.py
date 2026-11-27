@@ -40,6 +40,24 @@ class ExplanationNode(StrictModel):
 
 
 class ExplanationEdge(StrictModel):
+    r"""E–C–H 投影的一条边。
+
+    `authority` 只区分"这条关系是**运行时**确定的还是 **Agent** 声明的"两档。
+    它回答不了审计 R-05 追问的那一层："是哪一次 Agent 判断 / 哪个 Checker 版本
+    生成了这条边"。因此补两个**可选**溯源字段（SDO-P0.3）：
+
+    - `producer_ref`：生产者引用。运行时边为 `runtime:<checker_id>@<version>`
+      （无 Checker 身份时为 `runtime`），Agent 边为 `agent:<hypothesis_ref>@<rev>`；
+    - `produced_at_revision`：产生这条边时的投影 revision。
+
+    **两条硬约束**：
+
+    1. 两个字段都由**宿主在投影时赋值**，绝不来自 Agent 提交的字段——Agent 不能
+       通过声明 `producer_ref` 把自己标成 runtime（见 R-05 / I19）。
+    2. 它们**不参与任何裁决语义**：`authority` 仍是唯一的权威分档，`producer_ref`
+       只用于审计与回放，不能作为可采纳性判据（否则又是一条"抄近路的真值来源"）。
+    """
+
     kind: ExplanationEdgeKind
     source_kind: Literal["hypothesis", "finding", "evidence", "critical_unknown"]
     source: str
@@ -48,6 +66,8 @@ class ExplanationEdge(StrictModel):
     authority: Literal["runtime", "agent"] = "agent"
     basis_refs: tuple[str, ...] = ()
     unresolved_conditions: tuple[str, ...] = ()
+    producer_ref: str | None = None
+    produced_at_revision: int | None = None
 
 
 class ExplanationGraphSummary(StrictModel):

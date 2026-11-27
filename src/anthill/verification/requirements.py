@@ -67,6 +67,7 @@ from anthill.network.capabilities import (
     BgpRouteCapability,
     CapabilityRegistry,
     DeviceConfigCapability,
+    IpRouteCapability,
     VrrpStatusCapability,
 )
 from anthill.network.frr import CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION
@@ -88,6 +89,7 @@ from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
+    IpRouteIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
     RoutingPolicyIdentity,
@@ -96,7 +98,11 @@ from anthill.verification.objects import (
 )
 from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
-from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS, route_support
+from anthill.verification.route_support import (
+    ROUTE_SELECTION_CONTRACTS,
+    ip_route_support,
+    route_support,
+)
 
 
 class RequirementRole(StrEnum):
@@ -671,13 +677,15 @@ class BgpRouteRequirementRule:
 
         - 只支持单前缀查询，不支持分页或多前缀查询；查询语义按前缀性质确定：
           宿主前缀（IPv4 `/32`、IPv6 `/128`）按 `COVERING_PREFIXES` 读、
-          真实网络前缀按 `EXACT_PREFIX` 读；
-        - 只支持 `loc_rib` 视图：`BgpRouteIdentity.table` 已可表达
-          `adj_rib_out` / `adj_rib_in_pre_policy` / `adj_rib_in_post_policy`，
-          但没有任何能力声明能观察它们。这类 Claim 返回
-          `unimplemented=True` + `NO_ROUTE_VIEW_CAPABILITY`，**不复用**
-          Loc-RIB 的证明计划——否则会生成一条指向 `READ_BGP_ROUTE` 的查询候选，
-          读回来的证据 domain 必然不匹配，白读一次还给出误导性缺口；
+          真实网络前缀按 `EXACT_PREFIX` 读（仅 `loc_rib` 视图；逐 Peer 视图统一
+          按 `EXACT_PREFIX` 读——它们读的是该邻居的完整集合，不存在 /32 退化
+          查询陷阱）；
+        - 四种视图（`loc_rib` / `adj_rib_out` / `adj_rib_in_pre_policy` /
+          `adj_rib_in_post_policy`）Pilot-B 起均可由 `READ_BGP_ROUTE` 观察；
+          逐 Peer 视图的 Peer 选择子进入查询参数（`args.peer`）与覆盖域。
+          若某视图当前没有能力或设备不支持（如 soft-reconfiguration 未开启），
+          `_route_queries` 产出无候选 + 明确缺口，**决不**用 Loc-RIB 的证明计划
+          顶替——那样读回来的证据 domain 必然不匹配，白读一次还误导；
         - 只支持 `ROUTE_SELECTION_CONTRACTS` 中已定义证明条件的 selection；
         - 不判定正反证据之间的冲突，联合一致性留给 Checker。
 
@@ -706,22 +714,15 @@ class BgpRouteRequirementRule:
             reason=f"Confirm no matching path with selection={args.selection} in the complete "
             "closed-world domain.",
         )
-        # 视图闸：能表达不等于能验证。`RouteView` 允许四种视图，但当前注册的能力
-        # 只能观察 `loc_rib`。这里显式标 `unimplemented`，而不是复用 Loc-RIB 的
-        # 证明计划——后者会生成一条指向 `READ_BGP_ROUTE` 的查询候选，真的去读
-        # Loc-RIB，再用 domain 不匹配失败，白读一次并给出误导性的缺口文案。
-        if subject.table != "loc_rib":
-            return EvidenceRequirementPlan(
-                positive_proof_needs=[witness],
-                negative_proof_needs=[absence],
-                missing_needs=[witness, absence],
-                unresolved_reason=(
-                    f"NO_ROUTE_VIEW_CAPABILITY: no registered capability observes "
-                    f"{subject.table}; the claim is expressible but not verifiable "
-                    "until a capability declares that view"
-                ),
-                unimplemented=True,
-            )
+        # 视图闸（Pilot-B 起按视图收窄为"按能力申报"）：`RouteView` 的四种视图现在
+        # 都由 `READ_BGP_ROUTE` 观察（`loc_rib` 读本机最优路由；逐 Peer 视图读该邻居
+        # 方向的完整集合做成员判定）。不再一刀切拒绝非 `loc_rib`，而是把视图传入
+        # 查询候选，由 `BgpRouteCapability.validate_request` 逐视图确认能力——若某个
+        # 视图当前没有能力（或设备不支持，如 soft-reconfiguration 未开启），
+        # `_route_queries` 自然产出无候选 + 明确缺口，而不是退化成一次 Loc-RIB 读取。
+        #
+        # 逐 Peer 视图统一使用 `EXACT_PREFIX` 语义（读该邻居完整集合做成员判定，
+        # 见 `BgpRouteScope` 校验）。
         # Γ 只对 selected 定义了证据语义；即使某个能力支持 any，也不能因此
         # 把按 selected 语义采集的证据复用于 any。
         if args.selection not in ROUTE_SELECTION_CONTRACTS:
@@ -822,9 +823,221 @@ class BgpRouteRequirementRule:
         if not capabilities:
             return [], "No supported capability can read the exact selected route."
 
-        # 查询语义按目标前缀做确定性推导：宿主前缀（/32、/128）是可达性断言，
-        # 必须按 COVERING_PREFIXES 读（否则 /32 longer-prefixes 是退化查询，
-        # 空结果会被错读成“不存在”）；真实网络前缀按 EXACT_PREFIX 读。
+        # 查询语义按目标前缀做确定性推导（与 Checker `route_support_detail` 共用
+        # `default_route_query_semantics`，保证"规划读取的查询语义"与"证据判定
+        # 的证明域"一致）：宿主前缀（/32、/128）是"目标主机是否被覆盖/可达"断言，
+        # 必须按 COVERING_PREFIXES 读（否则 /32 精确查询会把"精确 /32 不在集合"
+        # 错读成"没人通告该地址"）；真实网络前缀按 EXACT_PREFIX 读。该规则对
+        # `loc_rib` 与逐 Peer 视图一视同仁：逐 Peer 视图是整读集合 + 本地按语义
+        # 过滤（frr `_PER_PEER_SEMANTICS` v4 支持 EXACT/COVERING/MORE_SPECIFIC），
+        # 覆盖语义尤其用于"邻居确实通告了某条覆盖目标主机的路由"的取证。
+        semantics = default_route_query_semantics(subject.prefix)
+        scope = ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi, table=subject.table)
+        args: dict[str, object] = {"prefix": str(subject.prefix), "semantics": semantics.value}
+        if subject.peer is not None:
+            # 逐 Peer 视图：Peer 选择子进入查询参数，能力层据此构造带 Peer 的作用域；
+            # 证据覆盖域因此含 Peer 段，永远不会与"另一个邻居/本机 Loc-RIB"串味。
+            args["peer"] = str(subject.peer)
+        options: list[EvidenceQueryOption] = []
+        proof_statuses: set[NegativeProofStatus] = set()
+        for capability in capabilities:
+            if (
+                capability.parser_version not in parsers
+                or capability.semantic_model_version != evaluation.evidence_model_version
+            ):
+                continue
+            try:
+                capability.validate_request(
+                    ReadRequest(
+                        request_id="requirement-preview",
+                        case_id=case_id,
+                        operation=capability.operation,
+                        device=subject.device,
+                        scope=scope,
+                        args=args,
+                    )
+                )
+            except (ContractViolation, UnsupportedCapability):
+                continue
+            proof_statuses.add(capability.negative_proof)
+            need_ids = [witness.need_id]
+            if capability.negative_proof is NegativeProofStatus.CLOSED_WORLD:
+                need_ids.append(absence.need_id)
+            options.append(
+                EvidenceQueryOption(
+                    operation=capability.operation,
+                    device=subject.device,
+                    scope=scope,
+                    args=args,
+                    need_ids=need_ids,
+                )
+            )
+        if not options:
+            return [], "No route capability accepts the target scope, parser and semantic model."
+        if NegativeProofStatus.CLOSED_WORLD not in proof_statuses:
+            statuses = ", ".join(sorted(status.value for status in proof_statuses))
+            return (
+                options,
+                f"The available reads cannot establish absence: negative_proof={statuses}.",
+            )
+        return options, None
+
+
+class IpRouteRequirementRule:
+    r"""`EXISTS(IP_ROUTE)` 的 IP RIB/FIB 证据需求规则。
+
+    与 `BgpRouteRequirementRule` 同构，但作用于 `IpRouteIdentity`：回答"某条前缀
+    是否已进入 zebra IP RIB / Linux FIB"。IP RIB/FIB 是**本机最优结果**，没有
+    逐 Peer 视图，因此这里没有 `peer`、没有 RouteView 拆分。
+
+    **语义推导与 `BgpRoute` 相同**
+
+    `default_route_query_semantics`：真实网络前缀 → `EXACT_PREFIX`（支持）；
+    宿主前缀 `/32`、`/128` → `COVERING_PREFIXES`（`IpRouteCapability` 当前不支持，
+    这类 Claim 得到"可表达但不可验证"的明确缺口，而不是退回一次精确查询）。
+
+    **查询候选**
+
+    只规划 `READ_IP_ROUTE`（`ip_rib` / `fib` + `{prefix, semantics}`）。
+    若 `ip_rib` 的 `EXACT_PREFIX` 空结果配 `COMPLETE + CLOSED_WORLD`，
+    就能证明"该前缀不在 zebra IP RIB"，从而把证伪点从 BGP 层推进到转发平面。
+    """
+
+    rule_id: ClassVar[str] = "ip-route.exists.v1"
+
+    def supports(self, claim: AtomicClaim, subject: ObjectIdentity, args: PredicateArgs) -> bool:
+        r"""仅匹配 `EXISTS` + `IpRouteIdentity` + `ExistsArgs`。"""
+        return (
+            claim.predicate is PredicateName.EXISTS
+            and isinstance(subject, IpRouteIdentity)
+            and isinstance(args, ExistsArgs)
+        )
+
+    def resolve(self, request: RequirementResolution) -> EvidenceRequirementPlan:
+        r"""把已校验的 IP 路由存在性 Claim 交给路由需求解析。"""
+        return self._resolve_route(
+            cast(IpRouteIdentity, request.subject),
+            cast(ExistsArgs, request.args),
+            request.evaluation,
+            request.case_id,
+            request.evidence,
+            request.parser_version,
+            request.capabilities,
+        )
+
+    def _resolve_route(
+        self,
+        subject: IpRouteIdentity,
+        args: ExistsArgs,
+        evaluation: EvaluationContext,
+        case_id: str,
+        evidence: Iterable[EvidenceRecord],
+        parser_version: str | None,
+        capabilities: CapabilityRegistry,
+    ) -> EvidenceRequirementPlan:
+        r"""解析 `EXISTS(IP_ROUTE, selection=...)` 的正反证明条件。"""
+        witness = EvidenceNeed(
+            need_id="ip_route.witness",
+            role=RequirementRole.MANDATORY,
+            evidence_kind="IP_ROUTE_WITNESS",
+            reason=f"Observe an exact route match with selection={args.selection} in "
+            f"the {subject.device}/{subject.vrf} {subject.table} table.",
+        )
+        absence = EvidenceNeed(
+            need_id="ip_route.absence",
+            role=RequirementRole.MANDATORY,
+            evidence_kind="IP_ROUTE_ABSENCE",
+            reason=f"Confirm no matching path with selection={args.selection} in the complete "
+            "closed-world domain.",
+        )
+        if args.selection not in ROUTE_SELECTION_CONTRACTS:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[witness],
+                negative_proof_needs=[absence],
+                missing_needs=[witness, absence],
+                unresolved_reason=(
+                    f"No IP route evidence contract covers selection={args.selection}."
+                ),
+            )
+
+        route_capabilities = [
+            capability
+            for operation in sorted(capabilities.operations)
+            if isinstance(capability := capabilities.get(operation), IpRouteCapability)
+            and capability.selection == args.selection
+        ]
+        parsers = (
+            {parser_version}
+            if parser_version is not None
+            else {capability.parser_version for capability in route_capabilities}
+        )
+
+        satisfied: dict[str, list[str]] = {}
+        for record in evidence:
+            support = ip_route_support(
+                record, subject, args, evaluation, case_id=case_id, parser_versions=parsers
+            )
+            if support is not None:
+                need = witness if support else absence
+                satisfied.setdefault(need.need_id, []).append(record.evidence_id)
+
+        if satisfied:
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[witness],
+                negative_proof_needs=[absence],
+                satisfied_needs={need_id: sorted(set(ids)) for need_id, ids in satisfied.items()},
+            )
+
+        if not evaluation.config_epoch or not evaluation.state_epoch:
+            binding = EvidenceNeed(
+                need_id="evaluation.epochs",
+                role=RequirementRole.UNRESOLVED_BINDING,
+                evidence_kind="EVALUATION_EPOCHS",
+                reason="Bind the target config and state epochs before reusing IP route evidence.",
+            )
+            witness = witness.model_copy(update={"depends_on": [binding.need_id]})
+            absence = absence.model_copy(update={"depends_on": [binding.need_id]})
+            return EvidenceRequirementPlan(
+                positive_proof_needs=[witness],
+                negative_proof_needs=[absence],
+                missing_needs=[binding],
+                unresolved_reason=binding.reason,
+            )
+
+        query_options, reason = self._route_queries(
+            subject, evaluation, case_id, parsers, route_capabilities, witness, absence
+        )
+        return EvidenceRequirementPlan(
+            positive_proof_needs=[witness],
+            negative_proof_needs=[absence],
+            missing_needs=[witness, absence],
+            query_options=query_options,
+            unresolved_reason=reason,
+        )
+
+    @staticmethod
+    def _route_queries(
+        subject: IpRouteIdentity,
+        evaluation: EvaluationContext,
+        case_id: str,
+        parsers: set[str],
+        capabilities: Sequence[IpRouteCapability],
+        witness: EvidenceNeed,
+        absence: EvidenceNeed,
+    ) -> tuple[list[EvidenceQueryOption], str | None]:
+        """Offer each compatible prefix-semantics IP route read as a separate path."""
+        if evaluation.target_time is not None or evaluation.target_time_end is not None:
+            return [], (
+                "The live IP route capability cannot read a fixed target timestamp or window."
+            )
+        if not parsers:
+            return [], (
+                "NO_SUPPORTED_PARSER: no registered capability supplies a parser version "
+                "for this claim, so no evidence may be reused and no read may be planned."
+            )
+        if not capabilities:
+            return [], "No supported capability can read the exact selected IP route."
+
         semantics = default_route_query_semantics(subject.prefix)
         scope = ReadScope(vrf=subject.vrf, afi_safi=subject.afi_safi, table=subject.table)
         args = {"prefix": str(subject.prefix), "semantics": semantics.value}
@@ -863,7 +1076,7 @@ class BgpRouteRequirementRule:
                 )
             )
         if not options:
-            return [], "No route capability accepts the target scope, parser and semantic model."
+            return [], "No IP route capability accepts the target scope, parser and semantic model."
         if NegativeProofStatus.CLOSED_WORLD not in proof_statuses:
             statuses = ", ".join(sorted(status.value for status in proof_statuses))
             return (
@@ -1403,8 +1616,9 @@ def build_default_requirement_rules() -> RequirementRuleRegistry:
     """
     return RequirementRuleRegistry(
         [
-            BgpRouteRequirementRule(), BgpPeerRequirementRule(), PolicyConfigRequirementRule(),
-            PolicyBindingRequirementRule(), VrrpPriorityRequirementRule(),
+            BgpRouteRequirementRule(), IpRouteRequirementRule(), BgpPeerRequirementRule(),
+            PolicyConfigRequirementRule(), PolicyBindingRequirementRule(),
+            VrrpPriorityRequirementRule(),
         ]
     )
 

@@ -235,11 +235,18 @@ class ContainerlabSession:
         """Non-intrusive read-only precheck of FRR BGP daemon availability per node.
 
         Only probes devices in ``devices`` (when provided) so Case authorization
-        boundaries are respected. Only marks BGP operations as UNSUPPORTED when the
+        boundaries are respected. Only marks probe operations as UNSUPPORTED when the
         container explicitly reports that bgpd/vtysh is absent or not running;
-        timeouts or unprobed errors stay UNKNOWN.
+        timeouts or unprobed errors stay UNKNOWN. ``READ_IP_ROUTE`` is probed in the
+        same pass because the same FRR container hosts the routing stack whose
+        zebra RIB and kernel forwarding table the operation reads.
         """
-        bgp_ops = ("READ_BGP_PEER_STATUS", "READ_BGP_PEER", "READ_BGP_ROUTE")
+        probe_ops = (
+            "READ_BGP_PEER_STATUS",
+            "READ_BGP_PEER",
+            "READ_BGP_ROUTE",
+            "READ_IP_ROUTE",
+        )
         allowed = (
             {d.strip().upper() for d in devices}
             if devices is not None
@@ -274,13 +281,13 @@ class ContainerlabSession:
                 .lower()
             )
             if capture.status == "SUCCESS" and capture.exit_code == 0:
-                caps.setdefault(device, {}).update({op: "SUPPORTED" for op in bgp_ops})
+                caps.setdefault(device, {}).update({op: "SUPPORTED" for op in probe_ops})
             elif (
                 "failed to connect to any daemons" in text
                 or "bgpd is not running" in text
                 or "executable file not found" in text
             ):
-                caps.setdefault(device, {}).update({op: "UNSUPPORTED" for op in bgp_ops})
+                caps.setdefault(device, {}).update({op: "UNSUPPORTED" for op in probe_ops})
         return replace(
             self,
             topology=ContainerlabTopology(
@@ -296,7 +303,7 @@ class ContainerlabSession:
         case: CaseRecord,
         capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore,
-        permissions: ReadPermissionPolicy | None = None,
+        permissions: ReadPermissionPolicy,
         initiator: str | None = "host",
     ) -> GatekeepingReadGateway:
         r"""把实验适配器装入现有门禁网关。
@@ -305,7 +312,10 @@ class ContainerlabSession:
             case: 当前 Case；请求的 ``case_id`` 必须与之一致。
             capabilities: 已注册只读能力，用于请求 Schema 预检。
             observations: 观测存储库，所有执行结果都会追加。
-            permissions: 可选的设备/操作授权策略。
+            permissions: **必填**的设备/操作授权策略。装配点必须显式传入
+                （生产路径传 ``ReadPermissionPolicy(task.allowed_operations,
+                task.denied_operations)``）。不提供默认值，避免“漏传即全量”的
+                静默扩权（SDO-P0.4 / 审计 R-10）。
             initiator: **受信任**的发起者身份（Provenance 四要素的发起者维度）。
                 这是 Host/Runtime 在装配点绑定下来的值，**不来自 Agent 自述**；
                 网关会用它覆盖请求里携带的任何同名值。``None`` 表示未知，

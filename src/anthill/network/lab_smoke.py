@@ -8,6 +8,18 @@ r"""手工冒烟：连接已部署的 Containerlab 实验并做一次只读查�
     uv run python -m anthill.network.lab_smoke --device CE --peer 192.0.2.2 --vrf blue
     uv run python -m anthill.network.lab_smoke --device CE --lldp --vrrp
 
+Pilot-B（逐 Peer 路由视图 + IP RIB / FIB）::
+
+    uv run python -m anthill.network.lab_smoke --route 10.10.10.0/24 \\
+        --route-view adj_rib_in_pre_policy --route-peer 192.0.2.6
+    uv run python -m anthill.network.lab_smoke --route 10.20.20.0/24 \\
+        --route-view adj_rib_in_post_policy --route-peer 192.0.2.6
+    uv run python -m anthill.network.lab_smoke --route 10.10.10.0/24 \\
+        --route-view adj_rib_out --route-peer 192.0.2.6
+    uv run python -m anthill.network.lab_smoke --ip-rib 10.20.20.0/24
+    uv run python -m anthill.network.lab_smoke --ip-rib-full 10.20.20.0/24
+    uv run python -m anthill.network.lab_smoke --fib 10.20.20.0/24
+
 输出为 JSON，便于在真实环境（Colima 或 ``ssh://server4``）里逐项核对：
 Engine、实验名、发现的节点，以及 FRR 查询的观测状态。
 
@@ -32,8 +44,19 @@ from anthill.network.frr import (
     READ_BGP_PEER,
     READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
+    READ_IP_ROUTE,
     READ_LLDP_NEIGHBORS,
     READ_VRRP_STATUS,
+)
+
+_ROUTE_VIEWS = (
+    "loc_rib",
+    "adj_rib_out",
+    "adj_rib_in_pre_policy",
+    "adj_rib_in_post_policy",
+)
+_PER_PEER_VIEWS = frozenset(
+    {"adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"}
 )
 
 
@@ -46,7 +69,36 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", help="device id, e.g. CE; default: every discovered node")
     parser.add_argument("--summary", action="store_true", help="read the BGP neighbour summary")
     parser.add_argument(
-        "--route", metavar="PREFIX", help="read the BGP Loc-RIB for one CIDR prefix"
+        "--route", metavar="PREFIX", help="read one BGP route view for a CIDR prefix"
+    )
+    parser.add_argument(
+        "--route-view",
+        choices=_ROUTE_VIEWS,
+        default="loc_rib",
+        help="BGP route view to read for --route (default: loc_rib)",
+    )
+    parser.add_argument(
+        "--route-peer",
+        metavar="ADDRESS",
+        help="peer address for per-peer --route-view (required for "
+        "adj_rib_out / adj_rib_in_pre_policy / adj_rib_in_post_policy)",
+    )
+    parser.add_argument(
+        "--ip-rib",
+        metavar="PREFIX",
+        help="read the zebra IP RIB for one exact CIDR prefix (READ_IP_ROUTE, ip_rib)",
+    )
+    parser.add_argument(
+        "--ip-rib-full",
+        metavar="PREFIX",
+        help="enumerate the full zebra IP RIB and check membership of PREFIX "
+        "(READ_IP_ROUTE, ip_rib, FULL_TABLE)",
+    )
+    parser.add_argument(
+        "--fib",
+        metavar="PREFIX",
+        help="enumerate the Linux FIB (`ip -j route show table main`) and check "
+        "membership of PREFIX (READ_IP_ROUTE, fib, FULL_TABLE)",
     )
     parser.add_argument(
         "--peer",
@@ -95,6 +147,7 @@ async def _run(args: argparse.Namespace) -> int:
     )
     if not (
         args.summary or args.route or args.peer or args.lldp or args.vrrp
+        or args.ip_rib or args.ip_rib_full or args.fib
     ):
         return 0
 
@@ -114,14 +167,79 @@ async def _run(args: argparse.Namespace) -> int:
                 )
             )
         if args.route:
+            if args.route_view in _PER_PEER_VIEWS:
+                if not args.route_peer:
+                    print(
+                        json.dumps(
+                            {
+                                "device": device,
+                                "operation": READ_BGP_ROUTE,
+                                "status": "ERROR",
+                                "error_code": "SMOKE_ARGUMENT",
+                                "payload": f"--route-view {args.route_view} requires --route-peer",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 1
+                requests.append(
+                    ReadRequest(
+                        request_id=f"smoke:{device}:route",
+                        case_id="smoke",
+                        device=device,
+                        operation=READ_BGP_ROUTE,
+                        scope=ReadScope(
+                            vrf="default", afi_safi="ipv4", table=args.route_view
+                        ),
+                        args={
+                            "prefix": args.route,
+                            "peer": args.route_peer,
+                            "semantics": "exact_prefix",
+                        },
+                    )
+                )
+            else:
+                requests.append(
+                    ReadRequest(
+                        request_id=f"smoke:{device}:route",
+                        case_id="smoke",
+                        device=device,
+                        operation=READ_BGP_ROUTE,
+                        scope=base_scope,
+                        args={"prefix": args.route},
+                    )
+                )
+        if args.ip_rib:
             requests.append(
                 ReadRequest(
-                    request_id=f"smoke:{device}:route",
+                    request_id=f"smoke:{device}:ip-rib",
                     case_id="smoke",
                     device=device,
-                    operation=READ_BGP_ROUTE,
-                    scope=base_scope,
-                    args={"prefix": args.route},
+                    operation=READ_IP_ROUTE,
+                    scope=ReadScope(vrf="default", afi_safi="ipv4", table="ip_rib"),
+                    args={"prefix": args.ip_rib, "semantics": "exact_prefix"},
+                )
+            )
+        if args.ip_rib_full:
+            requests.append(
+                ReadRequest(
+                    request_id=f"smoke:{device}:ip-rib-full",
+                    case_id="smoke",
+                    device=device,
+                    operation=READ_IP_ROUTE,
+                    scope=ReadScope(vrf="default", afi_safi="ipv4", table="ip_rib"),
+                    args={"prefix": args.ip_rib_full, "semantics": "full_table"},
+                )
+            )
+        if args.fib:
+            requests.append(
+                ReadRequest(
+                    request_id=f"smoke:{device}:fib",
+                    case_id="smoke",
+                    device=device,
+                    operation=READ_IP_ROUTE,
+                    scope=ReadScope(vrf="default", afi_safi="ipv4", table="fib"),
+                    args={"prefix": args.fib, "semantics": "full_table"},
                 )
             )
         if args.peer:

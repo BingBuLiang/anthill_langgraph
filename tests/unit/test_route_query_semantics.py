@@ -66,6 +66,35 @@ def route_request(prefix: str, semantics: PrefixQuerySemantics) -> ReadRequest:
     )
 
 
+def pre_policy_request(prefix: str, peer: str = "192.0.2.6") -> ReadRequest:
+    r"""Pilot-B：`adj_rib_in_pre_policy` 的 received-routes 读取请求（含 Peer）。"""
+    return ReadRequest(
+        request_id="req-pre-policy",
+        case_id=CASE_ID,
+        device="CE",
+        operation=READ_BGP_ROUTE,
+        scope=ReadScope(vrf="default", afi_safi="ipv4", table="adj_rib_in_pre_policy"),
+        args={"prefix": prefix, "semantics": "exact_prefix", "peer": peer},
+    )
+
+
+def received_routes(*prefixes: str) -> bytes:
+    r"""构造 `received-routes` 的 FRR JSON 回显（每个前缀一个路径数组，无 vrf 头）。"""
+    return json.dumps({
+        "receivedRoutes": {
+            prefix: [{
+                "network": str(IPv4Network(prefix, strict=True).network_address),
+                "prefixLen": IPv4Network(prefix, strict=True).prefixlen,
+                "nextHop": "192.0.2.6",
+                "path": [],
+                "appliedStatusSymbols": {"*": True},
+            }] for prefix in prefixes
+        },
+        "totalPrefixCounter": len(prefixes),
+        "filteredPrefixCounter": 0,
+    }).encode()
+
+
 def route_response(routes: dict) -> bytes:
     return json.dumps(
         {
@@ -518,12 +547,12 @@ def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -
     from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
     device = "ISP" if variant == "wrong_device" else "CE"
-    table = ["10.10.10.0/24"]
-    if variant == "ambiguous":
-        table.append("10.10.0.0/16")
-    request = route_request("10.10.10.10/32", PrefixQuerySemantics.COVERING_PREFIXES)
+    # Pilot-B：`bgp_import` 的路由输入是“从 Peer 收到、还没过入向策略”的 NLRI，
+    # 必须来自 adj_rib_in_pre_policy（8 段域，含 Peer）。这里用真正的
+    # received-routes 解析产物构造证据。
+    request = pre_policy_request("10.10.10.0/24")
     request = request.model_copy(update={"device": device})
-    payload = parse_read(compile_read(request), full_table(*table))
+    payload = parse_read(compile_read(request), received_routes("10.10.10.0/24"))
     (draft,) = _route_capability().interpret_payload(request, payload).evidence
     case = CaseRecord(case_id="case", task=TaskContract(
         question="The destination is unreachable.",
@@ -535,9 +564,13 @@ def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -
     )
     ledger = InMemoryEvidenceLedger()
     if variant != "missing":
+        fact = dict(draft.fact)
+        if variant == "ambiguous":
+            # 两条候选 NLRI：无法唯一绑定本次策略输入，等价于“选哪条该策略”。
+            fact["observed_prefixes"] = ["10.10.10.0/24", "10.0.0.0/16"]
         ledger.append_once(EvidenceRecord(
             evidence_id="ev:route", observation_id="obs:route", case_id=case.case_id,
-            subject_key=draft.subject_key, fact=draft.fact, coverage=draft.coverage,
+            subject_key=draft.subject_key, fact=fact, coverage=draft.coverage,
             origin=draft.origin, capability="READ_BGP_ROUTE",
             version=VersionAnchor(
                 observed_at=TIME, config_epoch="C1",
@@ -550,7 +583,10 @@ def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -
         "targets": [{
             "device": "CE", "vrf": "other" if variant == "wrong_vrf" else "default",
             "afi_safi": "ipv4", "stage": "bgp_import",
-            "prefix": "10.10.10.10/32" if variant in {"host", "what_if"} else "10.10.10.0/24",
+            "peer": "192.0.2.6",
+            "prefix": "10.10.10.10/32"
+            if variant in {"host", "what_if"}
+            else "10.10.10.0/24",
         }],
         "goal": {
             "question": "Check the policy action for its route input.",

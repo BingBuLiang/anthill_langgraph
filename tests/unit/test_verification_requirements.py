@@ -528,44 +528,125 @@ def per_peer_view_claim(view: str = "adj_rib_in_post_policy") -> AtomicClaim:
 @pytest.mark.parametrize(
     "view", ["adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"]
 )
-def test_a_per_peer_view_is_expressible_but_not_verifiable(view) -> None:
-    r"""身份可以表达四种视图，但没有能力观察 `loc_rib` 之外的视图。
+def test_per_peer_views_are_verifiable_with_exact_membership(view) -> None:
+    r"""Pilot-B：`READ_BGP_ROUTE` 现在能读三种逐 Peer 视图。
 
-    这类 Claim 必须显式标 `unimplemented`，而不是复用 Loc-RIB 的证明计划——
-    后者会生成一条指向 `READ_BGP_ROUTE` 的查询候选，读回来的证据 `domain`
-    必然不匹配（差一个 Peer 段），白白消耗一次读取还给出误导性的缺口文案。
+    身份合法 + 提供 Peer 时，需求层生成指向 `READ_BGP_ROUTE` 的查询候选：
+    读该邻居方向的**完整集合**做 `EXACT_PREFIX` 成员判定，Peer 进入 `args`，
+    而不是像 Pilot-A 那样标 `unimplemented`。三种视图的 `negative_proof`
+    契约（CLOSED_WORLD）都吃下 `absence` 需求。
     """
     plan = EvidenceRequirementResolver(capabilities()).resolve(
         per_peer_view_claim(view), EVALUATION, case_id=CASE_ID, evidence=[]
     )
 
-    assert plan.unimplemented is True
-    assert plan.unresolved_reason is not None
-    assert "NO_ROUTE_VIEW_CAPABILITY" in plan.unresolved_reason
-    assert view in plan.unresolved_reason
-    # 关键：不提供任何查询候选。没有能读该视图的能力，就不该产生读取意图。
-    assert plan.query_options == []
-    # 需求仍然列出来，用于说明"缺的是哪种证据"。
+    assert plan.unimplemented is False
+    assert plan.unresolved_reason is None
+    (option,) = plan.query_options
+    assert option.operation == READ_BGP_ROUTE
+    assert option.scope.table == view
+    assert option.args["peer"] == "192.0.2.1"
+    assert option.args["semantics"] == "exact_prefix"
+    # 需求仍然列出，说明"缺的是哪种证据"。
     assert {need.need_id for need in plan.missing_needs} == {WITNESS, ABSENCE}
+    assert option.need_ids == [WITNESS, ABSENCE]
+    # 关键：带 peer 的请求能通过能力校验，读该视图是真正可执行的意图。
+    request = ReadRequest(
+        request_id="per-peer",
+        case_id=CASE_ID,
+        operation=option.operation,
+        device=option.device,
+        scope=option.scope,
+        args=option.args,
+    )
+    capabilities().get(option.operation).validate_request(request)
+
+
+def test_per_peer_host_prefix_is_planned_as_covering_like_the_checker() -> None:
+    r"""Pilot-B v4：逐 Peer 视图的宿主前缀（/32）与 Loc-RIB 一致按 COVERING 规划。
+
+    三次真实 B 运行的教训：模型用 10.10.10.10/32 EXACT 查逐 Peer 视图，凭证
+    “精确 /32 不在集合”误判“没人通告该地址”，而邻居实际通告的是 10.10.10.0/24。
+    语义推导必须与 Checker `route_support_detail` 的 `default_route_query_semantics`
+    一致（宿主前缀 → COVERING），否则“规划读取的查询语义”与“证据判定的证明域”
+    对不上，/32 逐 Peer Claim 会再次走进“精确查询永远缺席”的死路（v3 前的
+    静默死路：规划 EXACT、判定 COVERING、结论恒为 UNKNOWN）。
+    """
+    host_claim = AtomicClaim(
+        predicate=PredicateName.EXISTS,
+        subject=ObjectRef(
+            object_type=ObjectType.BGP_ROUTE,
+            identity=IDENTITY.model_dump(mode="json", exclude_none=True)
+            | {
+                "prefix": "10.10.10.10/32",
+                "table": "adj_rib_in_pre_policy",
+                "peer": "192.0.2.1",
+            },
+        ),
+        scope=ClaimScope(device=IDENTITY.device),
+        args={"selection": "selected"},
+    )
+    plan = EvidenceRequirementResolver(capabilities()).resolve(
+        host_claim, EVALUATION, case_id=CASE_ID, evidence=[]
+    )
+
+    assert plan.unimplemented is False
+    (option,) = plan.query_options
+    assert option.operation == READ_BGP_ROUTE
+    assert option.scope.table == "adj_rib_in_pre_policy"
+    assert option.args["peer"] == "192.0.2.1"
+    assert option.args["semantics"] == "covering_prefixes"
+    # 规划的覆盖读取必须能通过能力校验（逐 Peer 视图 v4 支持 COVERING）。
+    request = ReadRequest(
+        request_id="per-peer-cover",
+        case_id=CASE_ID,
+        operation=option.operation,
+        device=option.device,
+        scope=option.scope,
+        args=option.args,
+    )
+    capabilities().get(option.operation).validate_request(request)
+
+
+def test_per_peer_view_never_reuses_a_loc_rib_query() -> None:
+    r"""视图闸按“能力声明”收窄，不把逐 Peer 视图退化成 Loc-RIB 读取。
+
+    逐 Peer 视图的候选 `scope.table` 必须是该视图本身、Peer 进 `args`；
+    它绝不能复用 Loc-RIB 的证明计划（读错表会让证据 domain 对不上）。
+    """
+    plan = EvidenceRequirementResolver(capabilities()).resolve(
+        per_peer_view_claim("adj_rib_in_pre_policy"), EVALUATION, case_id=CASE_ID, evidence=[]
+    )
+
+    assert plan.unimplemented is False
+    (option,) = plan.query_options
+    assert option.operation == READ_BGP_ROUTE
+    assert option.scope.table == "adj_rib_in_pre_policy"
+    assert option.args.get("peer") == "192.0.2.1"
+    # 逐 Peer 视图必须走它自己的域，绝不能落在 loc_rib 的证明计划上。
+    assert option.scope.table != "loc_rib"
 
 
 def test_loc_rib_still_takes_the_verifiable_path() -> None:
-    r"""视图闸只拦非 `loc_rib`：既有 Loc-RIB 链路完全不受影响。"""
+    r"""既有 Loc-RIB 链路完全不受影响：无 Peer、语义按前缀性质推导。"""
     plan = EvidenceRequirementResolver(capabilities()).resolve(
         route_claim(), EVALUATION, case_id=CASE_ID, evidence=[]
     )
 
     assert plan.unimplemented is False
     assert plan.query_options != []
+    (option,) = plan.query_options
+    assert option.scope.table == "loc_rib"
+    assert "peer" not in option.args
 
 
 def test_evidence_from_another_route_view_never_satisfies_a_loc_rib_claim() -> None:
     r"""跨视图证据不复用：pre-policy 的记录不能当作 Loc-RIB 的存在见证。
 
-    这条钉住的是"视图进 domain"的**用途**，而不只是格式：如果两个视图共享域，
-    Loc-RIB 的断言就会被一条 pre-policy 的观测悄悄满足，反之亦然。当前 pre-policy
-    视图根本没有能力读取，所以这里直接构造该域的证据，模拟"将来某天有了能力、
-    但证据被错误跨域复用"的情形。
+    这条钉住的是“视图进 domain”的**用途**，而不只是格式：如果两个视图共享域，
+    Loc-RIB 的断言就会被一条 pre-policy 的观测悄悄满足，反之亦然。Pilot-B 起
+    pre-policy 视图可读，但那条证据仍落在另一个证明域（多了 Peer 段、语义
+    EXACT），同一情况继续有效——这里直接构造该域的证据来钉住禁止复用契约。
     """
     record = evidence_record()
     other_identity = IDENTITY.model_copy(

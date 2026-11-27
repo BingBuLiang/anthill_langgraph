@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from anthill.case.interpretation import UserTaskConstraints
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
@@ -218,7 +219,15 @@ async def test_route_read_reaches_existing_evidence_pipeline(
         ),
     )
     observations = InMemoryObservationStore()
-    gateway = session.gateway(case=case, capabilities=capabilities, observations=observations)
+    gateway = session.gateway(
+        case=case,
+        capabilities=capabilities,
+        observations=observations,
+        # 显式的测试策略：本用例只验证"路由读取能进入既有证据管道"，
+        # 所以把已注册能力整集作为可读集合（生产装配传任务契约白名单，
+        # 见 SDO-P0.4 / 审计 R-10：权限策略不再有"漏传即全量"的默认值）。
+        permissions=ReadPermissionPolicy(set(capabilities.operations)),
+    )
     request = route_request()
 
     observation = await gateway.read(request)
@@ -479,7 +488,14 @@ async def test_default_lab_gateway_distinguishes_access_capability_and_parameter
         ),
     )
     gateway = session.gateway(
-        case=case, capabilities=capabilities, observations=InMemoryObservationStore(),
+        case=case,
+        capabilities=capabilities,
+        observations=InMemoryObservationStore(),
+        # 用任务契约解析出的策略（本用例的检查重点是设备/操作/参数的**拒绝**分支，
+        # 因此这里传的是生产形式而非整集放行）。
+        permissions=ReadPermissionPolicy(
+            case.task.allowed_operations, case.task.denied_operations
+        ),
     )
     requests = [
         (route_request(device="UNDEPLOYED"), ObservationStatus.PERMISSION_DENIED),

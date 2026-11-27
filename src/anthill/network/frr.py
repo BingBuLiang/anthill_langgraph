@@ -90,7 +90,7 @@ from anthill.contracts.enums import (
     PrefixQuerySemantics,
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import ReadRequest, ReadScope
 
 READ_BGP_PEER_STATUS: Final = "READ_BGP_PEER_STATUS"
 READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
@@ -98,6 +98,7 @@ READ_BGP_PEER: Final = "READ_BGP_PEER"
 READ_DEVICE_CONFIG: Final = "READ_DEVICE_CONFIG"
 READ_LLDP_NEIGHBORS: Final = "READ_LLDP_NEIGHBORS"
 READ_VRRP_STATUS: Final = "READ_VRRP_STATUS"
+READ_IP_ROUTE: Final = "READ_IP_ROUTE"
 
 SUPPORTED_OPERATIONS: Final = frozenset(
     {
@@ -107,6 +108,7 @@ SUPPORTED_OPERATIONS: Final = frozenset(
         READ_DEVICE_CONFIG,
         READ_LLDP_NEIGHBORS,
         READ_VRRP_STATUS,
+        READ_IP_ROUTE,
     }
 )
 
@@ -118,8 +120,20 @@ SUPPORTED_OPERATIONS: Final = frozenset(
 # v2：引入前缀查询语义维度（PrefixQuerySemantics）并把它纳入覆盖域。宿主前缀
 # （/32、/128）的读取从“退化精确查询”改为“覆盖前缀语义”，空结果的语义发生
 # 实质变化，故两个版本号都必须提升——旧证据（v1、无语义域）不得被复用。
-PARSER_VERSION: Final = "containerlab-frr-v2"
-SEMANTIC_MODEL_VERSION: Final = "bgp-route-v2"
+#
+# v3（Pilot-B）：`READ_BGP_ROUTE` 由 Loc-RIB 扩展到全部四种 `RouteView`——逐 Peer
+# 的 `adj_rib_out`（advertised-routes）、`adj_rib_in_pre_policy`（received-routes，
+# 依赖 inbound soft-reconfiguration）与 `adj_rib_in_post_policy`（routes / accepted）。
+# 新增 `READ_IP_ROUTE`（zebra IP RIB / Linux FIB）。逐 Peer 视图的规范化结果现在携带
+# Peer 选择子并进入覆盖域，且出现整集合枚举形状（``advertisedRoutes`` /
+# ``receivedRoutes``），因此 PARSER_VERSION 与 SEMANTIC_MODEL_VERSION 必须提升——
+# 旧证据（无 Peer 段、仅 Loc-RIB）不得在视图语义变化后被复用。设备侧无法提供某视图
+# （如 inbound soft-reconfiguration 未开启）时，解析层显式归类为不支持
+# （`RouteViewUnsupported`），绝不解释成“路由未收到”。
+PARSER_VERSION: Final = "containerlab-frr-v3"
+SEMANTIC_MODEL_VERSION: Final = "bgp-route-v4"
+IP_ROUTE_PARSER_VERSION: Final = "containerlab-frr-iproute-v1"
+IP_ROUTE_SEMANTIC_MODEL_VERSION: Final = "ip-route-v1"
 PEER_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-v1"
 PEER_SESSION_SEMANTIC_MODEL_VERSION: Final = "bgp-peer-session-v1"
 CONFIG_PARSER_VERSION: Final = "containerlab-frr-config-v1"
@@ -133,8 +147,58 @@ _PEER_STATES: Final = frozenset(state.value for state in BgpPeerState)
 # 单一定义源：适配器接受的会话状态与能力层解析共用同一个枚举，避免两处漂移。
 _DEFAULT_VRF: Final = "default"
 _SUPPORTED_TABLE: Final = "loc_rib"
+#: `READ_BGP_ROUTE` 在 Pilot-B 支持的四种 `RouteView`。`loc_rib` 是历史唯一视图；
+#: 三种逐 Peer 视图（advertised-routes / received-routes / routes）各自读取**某个邻居**
+#: 在该方向的完整集合，本地按查询语义过滤，因此必须携带 `args.peer`。
+_BGP_ROUTE_TABLES: Final = frozenset(
+    {"loc_rib", "adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"}
+)
+#: 实际要在 bgpd 里执行的 CLI 名词片段（在 ``neighbors <peer> …`` 之后、``json`` 之前）。
+_VIEW_COMMANDS: Final = {
+    "adj_rib_out": "advertised-routes",
+    "adj_rib_in_pre_policy": "received-routes",
+    "adj_rib_in_post_policy": "routes",
+}
+#: 每种 `RouteView` 的 FRR JSON 集合键。`adj_rib_in_post_policy` 与 `loc_rib` 都叫
+#: ``routes``，但前者是“该 Peer 被受理的路径”，后者是“本机最优路径”，二者靠
+#: `command.table` 区分，绝不含混。
+_VIEW_COLLECTION_KEYS: Final = {
+    "loc_rib": "routes",
+    "adj_rib_out": "advertisedRoutes",
+    "adj_rib_in_pre_policy": "receivedRoutes",
+    "adj_rib_in_post_policy": "routes",
+}
+#: 逐 Peer 视图支持精确、覆盖、更具体三种语义：`advertised-routes` / `received-routes` /
+#: `routes` 返回的是“该邻居方向的完整集合”，本地按查询语义过滤后回答“目标前缀是否在该
+#: 集合里 / 是否有覆盖 / 是否有更具体”。这与 Loc-RIB 的 ``longer-prefixes`` 子树查询不同，
+#: 没有“/32 退化查询”陷阱。`COVERING_PREFIXES` 让“目标主机是否在某条已通告/已受理
+#: 覆盖路由里”（如 10.10.10.10/32 ⊆ 10.10.10.0/24）可以直接取证，避免把“精确 /32 不在
+#: 集合”误读成“没人通告该地址”。`FULL_TABLE` 会让“整集合非空”被误读成“目标存在”，
+#: 不纳入 Pilot-B 支持面（见 `_parse_route_view` 文档）。
+_PER_PEER_SEMANTICS: Final = frozenset(
+    {
+        PrefixQuerySemantics.EXACT_PREFIX,
+        PrefixQuerySemantics.COVERING_PREFIXES,
+        PrefixQuerySemantics.MORE_SPECIFIC_PREFIXES,
+    }
+)
+#: `READ_IP_ROUTE` 支持的表种类：zebra IP RIB 与 Linux 主路由表（FIB）。
+_IP_ROUTE_TABLES: Final = frozenset({"ip_rib", "fib"})
+_IP_ROUTE_SEMANTICS: Final = frozenset(
+    {PrefixQuerySemantics.EXACT_PREFIX, PrefixQuerySemantics.FULL_TABLE}
+)
 _PEER_AFI: Final = frozenset({"ipv4", "ipv6"})
 _AFI_LABEL: Final = {"ipv4": "ipv4-unicast", "ipv6": "ipv6-unicast"}
+
+#: 设备侧无法提供某个 BGP 路由视图时的显式异常（如 inbound soft-reconfiguration
+#: 未开启导致 ``received-routes`` 不可用）。它**不是**“没有路由”：适配器据此把
+#: 观测归类为 `UNSUPPORTED` / BLOCKED，解释器不生成任何存在性事实。
+class RouteViewUnsupported(Exception):
+    r"""该视图在当前设备/配置下不可用；绝不能解释为“路由未收到”。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"BGP route view unavailable: {reason}")
+        self.reason = reason
 
 #: 允许进入 vtysh 命令串的 VRF 名。
 #:
@@ -175,13 +239,24 @@ class FrrCommand:
     peer: IPv4Address | IPv6Address | None = None
     section: ConfigSection | None = None
     semantics: PrefixQuerySemantics = PrefixQuerySemantics.EXACT_PREFIX
+    #: 本次命令对应的 BGP 路由视图（`loc_rib` / `adj_rib_out` / …）或 `READ_IP_ROUTE`
+    #: 的表种类（`ip_rib` / `fib`）。非路由类操作为 ``"loc_rib"``（不参与解释）。
+    table: str = _SUPPORTED_TABLE
+    #: 直接执行模式：为 ``True`` 时 `argv()` 返回命令字符串按空白切分后的原始参数
+    #: （供 ``ip -j route …`` 这类非 vtysh 命令使用）。命令串来自固定模板，不含
+    #: 任何用户自由文本，因此按空白切分是安全的。
+    direct: bool = False
 
     def argv(self) -> tuple[str, ...]:
         r"""返回容器内执行的固定 argv。
 
+        - `direct` 为 True 时（如 ``ip -j route show table main``）：不经 vtysh，
+          命令字符串按空白切分后原样执行；
         - daemon 为 None 时（如 show running-config 整机配置）：省略 -d 参数；
         - daemon 非 None 时（如 show running-config bgp）：带 -d <daemon>。
         """
+        if self.direct:
+            return tuple(self.command.split())
         if self.daemon is None:
             return ("vtysh", "-c", self.command)
         return ("vtysh", "-d", self.daemon, "-c", self.command)
@@ -258,30 +333,76 @@ def compile_read(request: ReadRequest) -> FrrCommand:
         )
 
     if request.operation == READ_BGP_ROUTE:
-        table = "loc_rib" if scope.table == "loc-rib" else scope.table
-        if table is None:
-            raise ContractViolation("BGP route reads require an explicit table in scope")
-        if table != _SUPPORTED_TABLE:
-            raise ContractViolation(f"only {_SUPPORTED_TABLE} is supported, got {scope.table}")
-        if set(request.args) not in ({"prefix"}, {"prefix", "semantics"}):
+        return _compile_bgp_route(request, vrf, scope)
+
+    if request.operation == READ_IP_ROUTE:
+        return _compile_ip_route(request, vrf, scope)
+
+    raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
+
+
+def _compile_bgp_route(
+    request: ReadRequest, vrf: str, scope: ReadScope
+) -> FrrCommand:
+    r"""编译 `READ_BGP_ROUTE`：四种 `RouteView` 的只读命令。
+
+    - `loc_rib`：读本机最优路由视图（历史行为不变）；
+    - `adj_rib_out`：``neighbors <peer> advertised-routes json``；
+    - `adj_rib_in_pre_policy`：``neighbors <peer> received-routes json``
+      （设备需开启 inbound soft-reconfiguration，否则回显 warning，解析层归类为不支持）；
+    - `adj_rib_in_post_policy`：``neighbors <peer> routes json``。
+
+    逐 Peer 视图必须携带 `args.peer`；`loc_rib` 禁止携带。逐 Peer 视图统一读回
+    该邻居方向的完整集合并用 `EXACT_PREFIX` 做本地成员判定（见 `_PER_PEER_SEMANTICS`）。
+
+    Raises:
+        ContractViolation: 表不在支持面、peer 缺失/多余、参数非法、
+            前缀地址族与 AFI 不一致，或邻居地址非规范形式。
+    """
+    table = "loc_rib" if scope.table == "loc-rib" else scope.table
+    if table is None:
+        raise ContractViolation("BGP route reads require an explicit table in scope")
+    if table not in _BGP_ROUTE_TABLES:
+        raise ContractViolation(
+            f"unsupported BGP route view {scope.table!r}; expected one of "
+            + ", ".join(sorted(_BGP_ROUTE_TABLES))
+        )
+    # `compile_read` 入口已要求显式 AFI/SAFI；子函数内再窄化一次类型，
+    # 避免把 ``str | None`` 喂进命令模板或 `_exact_prefix`。
+    afi_safi = scope.afi_safi
+    if afi_safi is None:
+        raise ContractViolation("BGP reads require an explicit AFI/SAFI in scope")
+    if set(request.args) not in (
+        {"prefix"},
+        {"prefix", "semantics"},
+        {"prefix", "peer"},
+        {"prefix", "semantics", "peer"},
+    ):
+        raise ContractViolation(
+            f"{READ_BGP_ROUTE} accepts only the prefix, semantics and peer arguments"
+        )
+    prefix = _exact_prefix(request.args["prefix"], afi_safi)
+    semantics = _route_semantics_arg(request.args.get("semantics"))
+
+    if table == _SUPPORTED_TABLE:
+        if "peer" in request.args:
             raise ContractViolation(
-                f"{READ_BGP_ROUTE} accepts only the prefix and semantics arguments"
+                f"{table} is the best-path selection result, not a per-peer view; "
+                "the peer argument is not allowed"
             )
-        prefix = _exact_prefix(request.args["prefix"], scope.afi_safi)
-        semantics = _route_semantics_arg(request.args.get("semantics"))
         if semantics in (
             PrefixQuerySemantics.COVERING_PREFIXES,
             PrefixQuerySemantics.LONGEST_PREFIX_MATCH,
             PrefixQuerySemantics.FULL_TABLE,
         ):
             # 覆盖 / 最长匹配 / 整表：读回整张 Loc-RIB 表，解析层按语义局部过滤。
-            command = f"show bgp vrf {vrf} {scope.afi_safi} unicast json"
+            command = f"show bgp vrf {vrf} {afi_safi} unicast json"
         else:
             # 精确 / 更具体：读“<prefix> 及其更具体子前缀”视图，解析层按语义过滤。
             # 注意：`longer-prefixes` 只枚举更具体前缀，对 /32 退化为只含 /32 本身，
             # 因此除非请求语义就是 EXACT/MORE_SPECIFIC，否则宿主查询不能走此命令。
             command = (
-                f"show bgp vrf {vrf} {scope.afi_safi} unicast {prefix} longer-prefixes json"
+                f"show bgp vrf {vrf} {afi_safi} unicast {prefix} longer-prefixes json"
             )
         return FrrCommand(
             READ_BGP_ROUTE,
@@ -290,11 +411,112 @@ def compile_read(request: ReadRequest) -> FrrCommand:
             request.device,
             prefix,
             vrf,
-            scope.afi_safi,
+            afi_safi,
             semantics=semantics,
+            table=table,
         )
 
-    raise UnsupportedCapability(f"{request.operation} has no Containerlab FRR template")
+    if "peer" not in request.args:
+        raise ContractViolation(
+            f"{table} is a per-peer view; the peer argument is required"
+        )
+    peer = _exact_ip_address(request.args["peer"])
+    if semantics not in _PER_PEER_SEMANTICS:
+        raise ContractViolation(
+            f"{table} reads the peer's full view; only these semantics are supported: "
+            + ", ".join(sorted(semantics.value for semantics in _PER_PEER_SEMANTICS))
+        )
+    command = (
+        f"show bgp vrf {vrf} {afi_safi} unicast neighbors {peer} "
+        f"{_VIEW_COMMANDS[table]} json"
+    )
+    return FrrCommand(
+        READ_BGP_ROUTE,
+        "bgpd",
+        command,
+        request.device,
+        prefix,
+        vrf,
+        afi_safi,
+        peer,
+        semantics=semantics,
+        table=table,
+    )
+
+
+def _compile_ip_route(request: ReadRequest, vrf: str, scope: ReadScope) -> FrrCommand:
+    r"""编译 `READ_IP_ROUTE`：zebra IP RIB / Linux FIB 的只读命令。
+
+    - `ip_rib` + `EXACT_PREFIX`：`vtysh -d zebra -c "show ip route <prefix> json"`；
+    - `ip_rib` + `FULL_TABLE`：`vtysh -d zebra -c "show ip route json"`；
+    - `fib`：`ip -j route show table main`（全表枚举，恒为 `FULL_TABLE` 语义）。
+
+    Pilot-B 只支持默认（IPv4）主 VRF / 主路由表，其他 VRF 显式拒绝而不是猜默认。
+    `fib` 等价于“该前缀是否已安装进 Linux 转发平面”，与 BGP 视图无关。
+
+    Raises:
+        ContractViolation: 表种类或语义不支持、VRF 不是 default、参数非法、
+            前缀地址族与 AFI 不一致。
+    """
+    if vrf != _DEFAULT_VRF:
+        raise ContractViolation(
+            f"{READ_IP_ROUTE} currently only reads the default VRF / main table, got {vrf!r}"
+        )
+    table = scope.table
+    if table == "ip-rib":
+        table = "ip_rib"
+    if table is None:
+        raise ContractViolation("IP route reads require an explicit table in scope")
+    if table not in _IP_ROUTE_TABLES:
+        raise ContractViolation(
+            f"unsupported IP route table {scope.table!r}; expected one of "
+            + ", ".join(sorted(_IP_ROUTE_TABLES))
+        )
+    # `compile_read` 入口已要求显式 AFI/SAFI；子函数内再窄化一次类型。
+    afi_safi = scope.afi_safi
+    if afi_safi is None:
+        raise ContractViolation("BGP reads require an explicit AFI/SAFI in scope")
+    if set(request.args) not in ({"prefix"}, {"prefix", "semantics"}):
+        raise ContractViolation(
+            f"{READ_IP_ROUTE} accepts only the prefix and semantics arguments"
+        )
+    prefix = _exact_prefix(request.args["prefix"], afi_safi)
+    semantics = _route_semantics_arg(request.args.get("semantics"))
+    if semantics not in _IP_ROUTE_SEMANTICS:
+        raise ContractViolation(
+            f"{READ_IP_ROUTE} for {table} supports only these semantics: "
+            + ", ".join(sorted(semantics.value for semantics in _IP_ROUTE_SEMANTICS))
+        )
+    if table == "fib":
+        # 全表喂给解析层做 dst 成员判定。`ip -j route get` 对缺席前缀会回退到默认
+        # 路由，绝不能用来证明“没有路由”，因此 FIB 只支持全表枚举。
+        return FrrCommand(
+            READ_IP_ROUTE,
+            None,
+            "ip -j route show table main",
+            request.device,
+            prefix,
+            vrf,
+            afi_safi,
+            semantics=semantics,
+            table=table,
+            direct=True,
+        )
+    if semantics is PrefixQuerySemantics.FULL_TABLE:
+        command = "show ip route json"
+    else:
+        command = f"show ip route {prefix} json"
+    return FrrCommand(
+        READ_IP_ROUTE,
+        "zebra",
+        command,
+        request.device,
+        prefix,
+        vrf,
+        afi_safi,
+        semantics=semantics,
+        table=table,
+    )
 
 
 def _compile_device_config(request: ReadRequest) -> FrrCommand:
@@ -415,6 +637,11 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
         # 检查之前分派，避免合法数组被当成不可识别的回显。
         return _parse_vrrp_status(command, payload)
 
+    if command.operation == READ_IP_ROUTE and command.table == "fib":
+        # `ip -j route show table main` 的顶层形状也是 JSON **数组**；同样必须
+        # 在“必须为 JSON 对象”检查之前分派，否则 FIB 全表回显永远不可识别。
+        return _parse_fib(command, payload)
+
     if not isinstance(payload, dict):
         raise ValueError("device output is not a JSON object")
 
@@ -423,7 +650,14 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
     if command.operation == READ_BGP_ROUTE:
         if command.prefix is None:
             raise ValueError("BGP route command has no compiled prefix")
+        _reject_route_view_warnings(payload)
+        if command.peer is not None:
+            return _parse_route_view(command, payload)
         return _parse_bgp_route(command, payload)
+    if command.operation == READ_IP_ROUTE:
+        if command.prefix is None:
+            raise ValueError("IP route command has no compiled prefix")
+        return _parse_ip_rib(command, payload)
     if command.operation == READ_BGP_PEER:
         if command.peer is None:
             raise ValueError("BGP peer command has no compiled peer")
@@ -1015,12 +1249,333 @@ def _parse_bgp_route(command: FrrCommand, payload: dict[str, Any]) -> dict[str, 
             "device": command.device,
             "vrf": command.vrf,
             "afi_safi": command.afi_safi,
-            "table": _SUPPORTED_TABLE,
+            "table": command.table,
             "prefix": str(prefix),
             "semantics": command.semantics.value,
         },
         "selection": "selected",
         "routes": [{"prefix": str(network)} for network in matched],
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }
+
+
+def _reject_route_view_warnings(payload: dict[str, Any]) -> None:
+    r"""把 BGP 路由视图回显里的 ``warning`` 显式归类，绝不解释成“没有路由”。
+
+    - ``warning`` 提到 inbound soft-reconfiguration：`received-routes` 需要设备开启
+      inbound soft-reconfiguration；未开启时 FRR 返回该 warning。这不是“该前缀没被
+      收到”，而是“该视图不可用”——抛 `RouteViewUnsupported`，适配器把它归为
+      `UNSUPPORTED` / BLOCKED，不生成任何存在性事实。
+    - 其他任何 warning（如 ``No such neighbor in this view/vrf``，即查询一个不在本
+      VRF 或已消失的邻居）：同样不能当作空集合。抛 `ValueError`，整体归类为
+      `DEVICE_OUTPUT_UNRECOGNISED`，由调用方按“这次读取失败”处理。
+    """
+    warning = payload.get("warning")
+    if not isinstance(warning, str) or not warning:
+        return
+    lowered = warning.casefold()
+    if "soft reconfiguration" in lowered:
+        raise RouteViewUnsupported(lowered)
+    raise ValueError(f"BGP route view warning: {warning}")
+
+
+def _parse_route_view(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析逐 Peer 的 BGP 路由视图（`adj_rib_out` / `adj_rib_in_pre_policy` /
+    `adj_rib_in_post_policy`）。
+
+    三种命令都返回“该邻居方向上的**完整集合**”：
+
+    - `advertised-routes`：``{"advertisedRoutes": {...}}``（无 vrf 头）；
+    - `received-routes`：``{"receivedRoutes": {...}}``（无 vrf 头）；
+    - `routes`（accepted）：``{"routes": {...}}``（带 vrf 头）。
+
+    语义是本地成员过滤（见 `_PER_PEER_SEMANTICS`），回答“目标前缀是否
+    **在该集合里**（`EXACT_PREFIX`）／目标主机在某条覆盖路由里
+    （`COVERING_PREFIXES`）／存在更具体的路由（`MORE_SPECIFIC_PREFIXES`）”。
+    集合是整读，因此：
+
+    - 匹配前缀出现在集合里 → 正向见证（``present=True``，返回所有匹配前缀）；
+    - 没有任何匹配前缀 → 该方向上**确实没有（满足该语义的）前缀**，配 `COMPLETE`
+      与 `CLOSED_WORLD` 能力即可构成负向证明；
+    - 集合里与目标无关的其他前缀**不是错误**（逐 Peer 视图天然是完整集合），
+      直接跳过，不做子树拒绝。
+
+    `COVERING_PREFIXES` 尤其用于“邻居确实通告/受理了某条覆盖该主机的路由”
+    （如 10.10.10.10/32 ⊆ 10.10.10.0/24）：它不会把“精确 /32 不在集合”误读成
+    “没人通告该地址”。
+
+    **为什么不像 Loc-RIB 那样逐路径校验 bestpath/valid**
+
+    `advertised-routes` / `received-routes` 的条目只有 ``appliedStatusSymbols``，
+    没有 ``bestpath`` / ``valid`` 布尔；`routes`（accepted）才有。集合键出现与否
+    才是“是否在该视图”的判据。对 `adj_rib_in_post_policy` 我们仍要求至少存在一条
+    `valid` 且 `bestpath` 的路径，因为“被受理”能力契约只承诺 selected 路径。
+
+    Args:
+        command: 编译后的逐 Peer 路由视图命令（`command.peer` / `command.table`
+            均已设置）。
+        payload: 已解析的 JSON 回显对象。
+
+    Returns:
+        与 `BgpRouteResponse` 对齐的载荷（`scope` 带 `peer` 段）。
+    """
+    table = command.table
+    if command.peer is None:
+        raise ValueError("BGP route view command has no compiled peer")
+    collection_key = _VIEW_COLLECTION_KEYS.get(table)
+    if collection_key is None or table == "loc_rib":
+        raise ValueError(f"not a per-peer route view: {table}")
+    _recheck_vrf_header(payload, f"BGP {table} view", command.vrf)
+    routes = payload.get(collection_key)
+    if not isinstance(routes, dict):
+        raise ValueError(
+            f"BGP {table} view does not contain a {collection_key!r} collection"
+        )
+    prefix = _prefix_from_command(command)
+    prefix_str = str(prefix)
+
+    matched: list[str] = []
+    for key, value in routes.items():
+        try:
+            network = _canonical_network(key)
+        except ValueError:
+            # 集合里一条畸形键不影响成员判定；跳过不整体失败。
+            continue
+        if network.version != prefix.version:
+            # 异族前缀与目标无关，正常跳过。
+            continue
+        if not _route_view_key_matches(command.semantics, network, prefix):
+            continue
+        if not _recognised_route_view_entry(table, value, network):
+            # 匹配前缀出现了，但条目形状不认识：不能猜，整体放弃这次回显。
+            raise ValueError(f"BGP {table} view path for {key} is not recognisable")
+        matched.append(str(network))
+
+    routes_out = [{"prefix": str(network)} for network in sorted(set(matched))]
+    return {
+        "scope": {
+            "device": command.device,
+            "vrf": command.vrf,
+            "afi_safi": command.afi_safi,
+            "table": table,
+            "peer": str(command.peer),
+            "prefix": prefix_str,
+            "semantics": command.semantics.value,
+        },
+        "selection": "selected",
+        "routes": routes_out,
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }
+
+
+def _route_view_key_matches(
+    semantics: PrefixQuerySemantics,
+    network: IPv4Network | IPv6Network,
+    prefix: IPv4Network | IPv6Network,
+) -> bool:
+    r"""判断逐 Peer 视图集合中的单条前缀是否满足请求声明的相对位置语义。
+
+    与能力层的 `_route_matches_semantics` 语义一致（本地过滤用途）：
+
+    - `EXACT_PREFIX`：集合键 == 目标；
+    - `COVERING_PREFIXES`：目标 ⊆ 集合键（目标主机在某条覆盖路由里）；
+    - `MORE_SPECIFIC_PREFIXES`：集合键 ⊂ 目标（存在更具体路由）。
+    """
+    if semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        return network == prefix
+    if semantics is PrefixQuerySemantics.MORE_SPECIFIC_PREFIXES:
+        return network != prefix and _same_family_subnet(network, prefix)
+    if semantics is PrefixQuerySemantics.COVERING_PREFIXES:
+        return _same_family_subnet(prefix, network)
+    return False
+
+
+def _recognised_route_view_entry(
+    table: str, value: Any, network: IPv4Network | IPv6Network
+) -> bool:
+    r"""判断逐 Peer 视图里某条前缀对应的值是否是已识别形状。
+
+    - `adj_rib_out`：单对象；``prefixLen`` 为整数且等于网络前缀长度。
+    - `adj_rib_in_pre_policy`：单对象**或**路径数组。FRR 对 ``received-routes``
+      的形状随发行有差异——2026-11-27 在 f1v2 实测（FRR 8.4_git）是**单对象**
+      （``addrPrefix``/``prefixLen``/``network``/``nextHop``/``path``/
+      ``appliedStatusSymbols``，无 vrf 头）；早期 8.x 也有版本按路径数组回显。
+      两种形状都表达“该前缀在收到的集合里”，都接受；形状不能识别则整体失败，
+      不猜。目标前缀在集合里就是 pre-policy 存在见证，无需 valid/bestpath。
+    - `adj_rib_in_post_policy`：路径数组；要求至少一条 ``valid`` 且 ``bestpath`` 的
+      “被受理”路径，其 ``network`` 与键一致（能力契约只承诺 selected 路径）。
+    """
+    if table == "adj_rib_out":
+        if not isinstance(value, dict):
+            return False
+        return (
+            type(value.get("prefixLen")) is int
+            and value["prefixLen"] == network.prefixlen
+            and value.get("network") == str(network)
+        )
+    if table == "adj_rib_in_pre_policy":
+        if isinstance(value, list):
+            return any(
+                isinstance(path, dict) and _route_network_matches(path, network)
+                for path in value
+            )
+        if isinstance(value, dict):
+            return (
+                type(value.get("prefixLen")) is int
+                and value["prefixLen"] == network.prefixlen
+                and value.get("network") == str(network)
+            )
+        return False
+    if table == "adj_rib_in_post_policy":
+        if not isinstance(value, list) or not value:
+            return False
+        for path in value:
+            if not isinstance(path, dict) or not _route_network_matches(path, network):
+                continue
+            if path.get("bestpath") is True and path.get("valid") is True:
+                return True
+        return False
+    return False
+
+
+def _parse_ip_rib(command: FrrCommand, payload: dict[str, Any]) -> dict[str, Any]:
+    r"""解析 zebra IP RIB 回显（``show ip route [<prefix>] json``）。
+
+    形状（2026-11-27 实测，CE）：
+
+    ```json
+    {}                                        # <prefix> 不存在的精确查询
+    {"10.20.20.0/24": [ { "prefix":"10.20.20.0/24", "prefixLen":24,
+                          "protocol":"bgp", "selected":true, "installed":true, ...} ]}
+    ```
+
+    **空对象 ≠ 查询失败**：`show ip route <prefix> json` 在没有该前缀时返回 ``{}``，
+    对精确前缀查询是**权威的缺失信号**（zebra 只回显匹配的路由）。配合
+    `COMPLETE` 覆盖与 `CLOSED_WORLD` 能力，可构成负向证明。
+
+    - `EXACT_PREFIX`：回显键必须等于请求前缀（zebra 只回显精确匹配）；出现其它前缀
+      说明读错了表，整体拒绝。
+    - `FULL_TABLE`：回显是整张 RIB，键为所有前缀；逐键验证并全部纳入结果。
+    """
+    prefix = _prefix_from_command(command)
+    _recheck_vrf_header(payload, "IP RIB", command.vrf)
+
+    if command.semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        if not payload:
+            routes_out: list[dict[str, Any]] = []
+        else:
+            if set(payload.keys()) != {str(prefix)}:
+                raise ValueError("IP RIB exact-prefix query echoed a different prefix")
+            paths = payload.get(str(prefix))
+            if not _zebra_rib_paths_recognised(paths, prefix):
+                raise ValueError(f"IP RIB path for {prefix} is not recognisable")
+            routes_out = [{"prefix": str(prefix)}]
+    elif command.semantics is PrefixQuerySemantics.FULL_TABLE:
+        routes_out = []
+        for key, paths in payload.items():
+            network = _canonical_network(key)
+            if network.version != prefix.version:
+                raise ValueError("IP RIB full table returned a route of a different family")
+            if not _zebra_rib_paths_recognised(paths, network):
+                raise ValueError(f"IP RIB full table path for {key} is not recognisable")
+            routes_out.append({"prefix": str(network)})
+    else:
+        raise ValueError(f"unsupported IP RIB semantics: {command.semantics.value}")
+
+    return {
+        "scope": {
+            "device": command.device,
+            "vrf": command.vrf,
+            "afi_safi": command.afi_safi,
+            "table": command.table,
+            "prefix": str(prefix),
+            "semantics": command.semantics.value,
+        },
+        "selection": "selected",
+        "routes": routes_out,
+        "completeness": str(CoverageCompleteness.COMPLETE),
+    }
+
+
+def _zebra_rib_paths_recognised(
+    paths: Any, network: IPv4Network | IPv6Network
+) -> bool:
+    r"""zebra IP RIB 的一个前缀值必须是**非空**路径数组，且每条路径形状可识别。
+
+    zebra 的 ``show ip route json`` 路径**没有** BGP 视图里的 ``network`` 字段，
+    而是用 ``prefix``（完整 CIDR 字符串）+ ``prefixLen`` 标识路由（2026-11-27
+    实测 CE）。因此这里用 zebra 自己的字段匹配，不复用 BGP 的 ``_route_network_matches``。
+
+    只验证身份字段（``prefix`` 匹配 + ``prefixLen`` 为整数且等于前缀长度）。
+    不要求显式 ``selected``：zebra 的 ``show ip route json`` 返回的就是最终 RIB
+    （最优路径已收敛），前缀键出现即“该前缀在 RIB 里”。FIB 是否安装是
+    `fib` 表（``ip -j route``）的管辖范围，不在这里推断。
+    """
+    if not isinstance(paths, list) or not paths:
+        return False
+    for path in paths:
+        if (
+            not isinstance(path, dict)
+            or path.get("prefix") != str(network)
+            or type(path.get("prefixLen")) is not int
+            or path["prefixLen"] != network.prefixlen
+        ):
+            return False
+    return True
+
+
+def _parse_fib(command: FrrCommand, payload: Any) -> dict[str, Any]:
+    r"""解析 Linux 主路由表 FIB（``ip -j route show table main``）。
+
+    回显是一个 JSON **数组**：
+
+    ```json
+    [{"dst":"default","gateway":"172.20.20.1","dev":"eth0","flags":[]},
+     {"dst":"10.20.20.0/24","nhid":15,"gateway":"192.0.2.6","dev":"eth2",
+      "protocol":"bgp","metric":20,"flags":[]}, ...]
+    ```
+
+    **`ip route get` 不能用于证明缺失**：对缺席前缀它会回退到默认路由并成功退出，
+    产生“可达”假象。因此 FIB 只支持全表枚举（``show table main``），由本函数做
+    ``dst`` 成员判定。`EXACT_PREFIX` 空结果在整表上权威，配 `CLOSED_WORLD`
+    可构成负向证明。
+
+    主路由表的默认路由以 ``dst == "default"`` 出现（等价于 ``0.0.0.0/0``，与 zebra
+    IP RIB 一致）；归一化成 ``0.0.0.0/0`` 后参与成员判定与枚举，不能被当成
+    “无法识别”或直接丢弃——默认路由是否安装是转发平面的真实事实。
+    """
+    prefix = _prefix_from_command(command)
+    if not isinstance(payload, list):
+        raise ValueError("FIB output is not a JSON array of routes")
+    dsts: list[str] = []
+    for item in payload:
+        if not isinstance(item, dict) or not isinstance(item.get("dst"), str):
+            raise ValueError("FIB route entry is not recognisable")
+        dst = item["dst"]
+        dsts.append("0.0.0.0/0" if dst == "default" else dst)
+    if command.semantics is PrefixQuerySemantics.EXACT_PREFIX:
+        routes_out = [{"prefix": str(prefix)}] if str(prefix) in dsts else []
+    elif command.semantics is PrefixQuerySemantics.FULL_TABLE:
+        routes_out = []
+        for dst in dsts:
+            network = _canonical_network(dst)
+            if network.version != prefix.version:
+                raise ValueError("FIB full table returned a route of a different family")
+            routes_out.append({"prefix": str(network)})
+    else:
+        raise ValueError(f"unsupported FIB semantics: {command.semantics.value}")
+
+    return {
+        "scope": {
+            "device": command.device,
+            "vrf": command.vrf,
+            "afi_safi": command.afi_safi,
+            "table": command.table,
+            "prefix": str(prefix),
+            "semantics": command.semantics.value,
+        },
+        "selection": "selected",
+        "routes": routes_out,
         "completeness": str(CoverageCompleteness.COMPLETE),
     }
 
@@ -1115,6 +1670,11 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
         return _salvage_peer_detail(command, raw)
     if command.operation != READ_BGP_ROUTE or command.prefix is None:
         return None
+    if command.peer is not None:
+        # 逐 Peer 视图（advertised-routes / received-routes / routes）的集合键与路径
+        # 形状各不相同，且没有“按前缀子树截断”的语义——截断文本无法证明该空结果是
+        # 完整的集合。Pilot-B 不做逐 Peer 视图的截断打捞，一律保持 OUTPUT_TRUNCATED。
+        return None
     if command.semantics is not PrefixQuerySemantics.EXACT_PREFIX:
         # 截断打捞只处理“恰好等于目标前缀”的单条记录；其余语义（覆盖/整表/
         # 更具体/最长匹配）要求整表或子树完整性，截断文本既不能证明“覆盖集合
@@ -1152,7 +1712,7 @@ def salvage_truncated_read(command: FrrCommand, raw: bytes) -> dict[str, Any] | 
             "device": command.device,
             "vrf": command.vrf,
             "afi_safi": command.afi_safi,
-            "table": _SUPPORTED_TABLE,
+            "table": command.table,
             "prefix": str(prefix),
             "semantics": command.semantics.value,
         },

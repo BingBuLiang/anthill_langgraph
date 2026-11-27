@@ -39,10 +39,14 @@ from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
     build_explanation_graph,
     build_reasoning_state,
+    decisive_finding_ids,
     reasoning_state_projection,
 )
 from anthill.case.orchestration.verification_admission import stable_claim_id
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.case.orchestration.verification_host import (
+    CAPABILITY_GAP_CODES,
+    VerificationHost,
+)
 from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
@@ -124,6 +128,7 @@ from anthill.network.capabilities import (
     READ_BGP_PEER,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
+    READ_IP_ROUTE,
     CapabilityRegistry,
 )
 from anthill.network.context import NetworkContextView, register_relations
@@ -141,20 +146,17 @@ TERMINAL_TRUTHS = frozenset({TruthValue.TRUE, TruthValue.FALSE})
 _ROUTE_PREFIX = TypeAdapter(RoutePrefix)
 _BGP_VERIFICATION_SELECTORS = {
     READ_BGP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
+    READ_IP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
     READ_BGP_PEER: ("vrf", "afi_safi", "peer"),
 }
 VERIFICATION_OPERATIONS = frozenset(
     operation for spec in build_first_registry().specifications
     for operation in spec.acquisition_operations
 )
-CAPABILITY_GAP_CODES = frozenset(
-    {
-        "CAPABILITY_UNAVAILABLE",
-        "CHECKER_UNAVAILABLE",
-        "REQUIREMENT_RULE_UNAVAILABLE",
-        "UNSUPPORTED_SEMANTICS",
-    }
-)
+# 「能力缺口」判据只有一处定义（`verification_host.CAPABILITY_GAP_CODES`，本模块
+# 第 45 行直接导入）：义务状态机用它决定 BLOCKED，协调层用它决定计入 `no_progress`。
+# 两边共用同一集合，避免"同一原因在投影里算缺口、在闸门里算证据不足"
+# （审计 R-01 / R-02：判据必须单点）。
 
 
 @dataclass(frozen=True)
@@ -659,6 +661,39 @@ def _route_input_issue(
 
     record = next((item for item in ledger.active_for_case(case.case_id)
                    if item.evidence_id == ref), None)
+
+    # 输入证据的“读哪个视图”由策略阶段决定（Pilot-B 起逐 Peer 视图可验证）：
+    # - `bgp_import` 的输入是“从某个 Peer 收到、还没过入向策略”的实际 NLRI，
+    #   必须来自 `adj_rib_in_pre_policy`（8 段域，Peer 在 index 5）；
+    # - `bgp_export` 的输入是“本机已选定的在 Loc-RIB 里的路由”（7 段域）。
+    # 一个验证调用里所有策略目标阶段必须一致，混合方向的目标拒绝。
+    targets = tuple(target for target in call.targets if target.prefix is not None)
+    if not targets:
+        return rejected(
+            "ROUTE_INPUT_TARGET_MISMATCH",
+            "Provide a policy target with a concrete NLRI prefix for the observed route.",
+        )
+    stages = {target.stage for target in targets}
+    if stages - {"bgp_import", "bgp_export"}:
+        return rejected(
+            "ROUTE_INPUT_TARGET_MISMATCH",
+            "Policy route input is only defined for bgp_import / bgp_export targets.",
+        )
+    if len(stages) != 1:
+        return rejected(
+            "ROUTE_INPUT_TARGET_MISMATCH",
+            "Route input evidence cannot bind both an import and an export policy stage.",
+        )
+    stage = next(iter(stages))
+    if stage == "bgp_import":
+        expected_table = "adj_rib_in_pre_policy"
+        expected_len = 8
+        semantics_index = 7
+    else:
+        expected_table = "loc_rib"
+        expected_len = 7
+        semantics_index = 6
+
     if (
         call.requested_operation != READ_DEVICE_CONFIG
         or record is None or record.capability != READ_BGP_ROUTE
@@ -678,14 +713,17 @@ def _route_input_issue(
     except ValueError:
         domain = None
     if not (
-        isinstance(domain, list) and len(domain) == 7 and domain[0] == "BGP_ROUTE"
+        isinstance(domain, list) and len(domain) == expected_len and domain[0] == "BGP_ROUTE"
         and all(isinstance(value, str) for value in domain)
-        and domain[4] == "loc_rib"
-        and domain[6] in {"exact_prefix", "covering_prefixes", "longest_prefix_match"}
+        and domain[4] == expected_table
+        and domain[semantics_index] in {"exact_prefix", "covering_prefixes", "longest_prefix_match"}
         and record.subject_key == record.coverage.domain
         and case.task.can_read(domain[1]) and scope.observes(domain[1])
     ):
-        return rejected("ROUTE_INPUT_SCOPE_MISMATCH", "Use an authorized Loc-RIB evidence scope.")
+        return rejected(
+            "ROUTE_INPUT_SCOPE_MISMATCH",
+            f"Use an authorized {expected_table} evidence scope for the {stage} policy stage.",
+        )
     prefixes = record.fact.get("observed_prefixes")
     if not isinstance(prefixes, list) or len(prefixes) != 1 or not isinstance(prefixes[0], str):
         return rejected(
@@ -693,16 +731,24 @@ def _route_input_issue(
             "Select evidence for one actual NLRI. If multiple routes cover the address, "
             "observe the relevant route separately before evaluating its policy.",
         )
-    targets = tuple(target for target in call.targets if target.prefix is not None)
-    if not targets or any(
+    if any(
         (target.vrf, target.afi_safi, target.prefix) != (domain[2], domain[3], prefixes[0])
-        or target.stage not in {"bgp_import", "bgp_export"}
+        or target.stage != stage
         for target in targets
     ):
         return rejected(
             "ROUTE_INPUT_TARGET_MISMATCH",
             "Use the observed NLRI verbatim as the policy target prefix, in the same VRF and AFI.",
         )
+    if stage == "bgp_import":
+        # 8 段域里 Peer 在 index 5：被评估的入向策略必须绑定到“观察到收到的那个 Peer”，
+        # 不能把 A 收到的路由硬套在 B 的入向策略上。
+        peer = domain[5]
+        if any(target.peer is None or target.peer != peer for target in targets):
+            return rejected(
+                "ROUTE_INPUT_TARGET_MISMATCH",
+                "Use the observed peer verbatim as the policy input peer for the import stage.",
+            )
     return None
 
 
@@ -1964,7 +2010,7 @@ async def run_diagnosis(
                         f"INCOMPLETE_VERIFICATION_TARGET: {target.device} needs "
                         f"{', '.join(missing)} for {call.requested_operation}"
                     )
-                if call.requested_operation == READ_BGP_ROUTE:
+                if call.requested_operation in (READ_BGP_ROUTE, READ_IP_ROUTE):
                     try:
                         _ROUTE_PREFIX.validate_python(target.prefix)
                     except ValidationError as exc:
@@ -2149,12 +2195,25 @@ async def run_diagnosis(
                     ),
                     revision=goal.diagnosis_revision,
                 )
+            capability_reasons = tuple(
+                sorted({code for code in report.reason_codes if code in CAPABILITY_GAP_CODES})
+            )
+            if resolved_goal is None and capability_reasons and goal.critical_unknown_refs:
+                # SDO-P0.2（审计 R-01）：这条 Goal 没能被回答，且原因是**能力缺口**
+                # （无 Checker / Checker 执行异常 / 需求规则缺失 / 语义不支持）。
+                # 这种情况下的"仍然 OPEN"是误导性的：OPEN 的语义是"还缺证据，
+                # 再查可能解决"，而能力缺口在结构上无法通过继续取证解决。
+                # 落 `BLOCKED` 并保留原因，让报告与结案准入看到真实未决理由
+                # （`BLOCKED` 仍算未决，不放宽结案）。
+                epistemic.record_capability_block(
+                    cu_refs=goal.critical_unknown_refs,
+                    reason="; ".join(capability_reasons),
+                    revision=goal.diagnosis_revision,
+                )
             record_progress(
                 resolved_goal=resolved_goal,
                 capability_gaps=tuple(
-                    f"{call.requested_operation}:{code}"
-                    for code in report.reason_codes
-                    if code in CAPABILITY_GAP_CODES
+                    f"{call.requested_operation}:{code}" for code in capability_reasons
                 ),
                 outcome=(
                     "INVALID_REFERENCE"
@@ -2262,6 +2321,12 @@ async def run_diagnosis(
                 "finding_id": item.finding.finding_id,
                 "assertion_truth": item.finding.assertion_truth.value,
                 "evidence_refs": list(item.finding.evidence_refs),
+                # 判据所需的三项**必须**一起传：少了它们，投影只能退回"只看真值"，
+                # 而这正是审计 R-02 指出的"图谱与准入判据不一致"的根因。
+                "epoch_match": item.epoch_match.value,
+                "unavailable_evidence_refs": list(item.unavailable_evidence_refs),
+                "checker_id": item.finding.checker_id,
+                "checker_version": item.finding.checker_version,
             }
             for item in final_pack.finding_summary
         ],
@@ -2276,10 +2341,10 @@ async def run_diagnosis(
         hypotheses=_hypotheses_json,
     )
 
-    terminal_refs = {
-        row.finding.finding_id for row in final_pack.finding_summary
-        if row.finding.assertion_truth in TERMINAL_TRUTHS
-    }
+    # 终结 ref 与图谱支撑边**共用同一判据**（`decisive_finding_ids`）：此前这里
+    # 只看 `assertion_truth ∈ TERMINAL_TRUTHS`，与投影、与结案准入各有一套条件，
+    # 于是同一个 Finding 可能"在 terminal_refs 里算终结、在图里不算支撑"（R-02）。
+    terminal_refs = decisive_finding_ids(final_pack.finding_summary)
     fallback_blockers = {
         ref for row in _l5_input.hypotheses for ref in row.necessary_unknown_refs
     } & {row.ref for row in _l5_input.unresolved_critical_unknowns}

@@ -5,13 +5,13 @@ from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from json import dumps
 
+from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.case.policies.fault_targets import ensure_decision_fault_target
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     EpistemicStateSummary,
-    EpochMatch,
     FindingSummary,
 )
 from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor
@@ -21,8 +21,6 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
-
-TERMINAL_TRUTHS = frozenset({TruthValue.TRUE, TruthValue.FALSE})
 
 
 def evidence_version(
@@ -233,13 +231,15 @@ def admit_conclusion(
         "UNKNOWN_SELECTED_HYPOTHESIS",
         str(sorted(selected - hypotheses.keys())),
     )
+    # 判据与 E–C–H 投影共用（SDO-P0.3 / 审计 R-02）：`decisive_finding_ids()`
+    # 是"当前适用且终结"的唯一定义处。本处在此基础上**再加一条**只属于结案准入
+    # 的条件——引用证据必须真的存在于本 Case 证据集（那是证据集条件，不是
+    # Finding 自身条件，所以留在这一层）。
+    decisive_ids = decisive_finding_ids(context.finding_summary)
     finding_refs = {
         row.finding.finding_id: row
         for row in context.finding_summary
-        if row.epoch_match is EpochMatch.MATCH
-        and not row.unavailable_evidence_refs
-        and row.finding.assertion_truth in TERMINAL_TRUTHS
-        and row.finding.evidence_refs
+        if row.finding.finding_id in decisive_ids
         and set(row.finding.evidence_refs) <= evidence.keys()
     }
     chosen = tuple(hypotheses[ref] for ref in proposal.selected_hypotheses)

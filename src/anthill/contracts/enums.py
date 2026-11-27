@@ -495,6 +495,8 @@ class ObjectType(StrEnum):
         VRRP_INSTANCE: VRRP 虚拟路由器冗余协议实例对象（身份键不同于 BGP_ROUTE）。
         INTERFACE: 网络物理或逻辑接口对象（身份键包含 device 与接口名）。
         VLAN: 二层广播域标识对象（身份键 device + vlan_id）。
+        IP_ROUTE: IP 路由表条目对象（zebra IP RIB / Linux FIB，身份键
+            包含 device、vrf、afi_safi、table 与 prefix；不是 BGP 会话对象）。
     """
 
     DEVICE = "DEVICE"
@@ -520,6 +522,15 @@ class ObjectType(StrEnum):
 
     VLAN = "VLAN"
     """二层 VLAN 广播域标识对象；不是接口，不表示任何转发状态。"""
+
+    IP_ROUTE = "IP_ROUTE"
+    """IP 路由表条目对象（zebra IP RIB / Linux FIB）。
+
+    与 `BGP_ROUTE` 不同：它描述"这台设备的转发/路由表里是否存在（或缺失）
+    某条前缀"，不携带 BGP 邻居、AS_PATH 或选路视图信息。它的表选择子取值
+    ``ip_rib``（zebra 的 RIB）与 ``fib``（Linux 主路由表），用于回答
+    "路由是否已进入路由表/转发平面"，从而与 BGP 各视图解耦。
+    """
 
 
 class BgpPeerState(StrEnum):

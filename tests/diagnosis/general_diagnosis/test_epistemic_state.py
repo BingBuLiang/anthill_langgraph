@@ -326,3 +326,97 @@ def test_contract_epistemic_state_can_be_injected_via_model_copy() -> None:
     assert (summary.model_dump(mode="json")["critical_unknowns"][0]["status"]) == "OPEN"
     assert isinstance(summary.model_dump(mode="json"), dict)
     assert summary.critical_unknowns[0].ref == _CU
+
+
+# --------------------------------------------------------------------------- #
+# 5. 能力缺口：`BLOCKED` 是独立状态（SDO-P0.2 / 审计 R-01）
+# --------------------------------------------------------------------------- #
+def test_capability_gap_blocks_unknown_with_a_reason() -> None:
+    """无 Checker 的 Goal 不得让关键未知停在 `OPEN`（那等于说"再查就能解决"）。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+
+    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
+
+    (unknown,) = state.summary().critical_unknowns
+    assert unknown.status == "BLOCKED"
+    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"
+    assert unknown.last_revision == 2
+    # 阻塞**仍然算未决**：收口时不得让它消失。
+    assert state.unresolved_critical_unknowns == (_CU,)
+
+
+def test_capability_block_does_not_downgrade_a_resolved_unknown() -> None:
+    """已获确定性回答的 CU 不因后续能力缺口而失效（失效传播属另一职责）。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+    state.record_resolution(cu_refs=(_CU,), finding_refs=("vf-1",), revision=2)
+
+    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=3)
+
+    (unknown,) = state.summary().critical_unknowns
+    assert unknown.status == "RESOLVED"
+    assert unknown.blocked_reason is None
+    assert len(unknown.resolutions) == 1
+    assert state.unresolved_critical_unknowns == ()
+
+
+def test_capability_block_skips_undeclared_refs_and_keeps_history() -> None:
+    """未声明的 ref 静默跳过；阻塞不删除问题形态与既有决议历史。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+
+    state.record_capability_block(
+        cu_refs=("cu-never-declared", _CU), reason="UNSUPPORTED_SEMANTICS", revision=2
+    )
+
+    assert [item.ref for item in state.summary().critical_unknowns] == [_CU]
+    (unknown,) = state.summary().critical_unknowns
+    assert unknown.questions == (unknown.question,)
+    assert unknown.blocked_reason == "UNSUPPORTED_SEMANTICS"
+
+
+def test_redeclaring_a_blocked_unknown_reopens_it_for_retry() -> None:
+    """同形态重申 → 回到 `OPEN` 并清除阻塞理由（能力可能已补齐，应重新尝试）。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
+
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=3)
+
+    (unknown,) = state.summary().critical_unknowns
+    assert unknown.status == "OPEN"
+    assert unknown.blocked_reason is None
+
+
+def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
+    """问题形态变了 → 旧形态的阻塞理由绝不能张冠李戴到新问题上。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
+
+    state.record_turn(
+        _turn(
+            hypotheses=(_hypothesis(),),
+            unknowns=(_unknown(question="is the peer session established instead?"),),
+        ),
+        revision=3,
+    )
+
+    (unknown,) = state.summary().critical_unknowns
+    assert unknown.status == "OPEN"
+    assert unknown.blocked_reason is None
+    assert unknown.questions[-1] == "is the peer session established instead?"
+
+
+def test_blocked_status_survives_serialization_round_trip() -> None:
+    """`BLOCKED` 可跨进程序列化（写进 ContextPack 再读回不丢状态与理由）。"""
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
+    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
+
+    summary = state.summary()
+    restored = EpistemicStateSummary.model_validate_json(summary.model_dump_json())
+    (unknown,) = restored.critical_unknowns
+    assert unknown.status == "BLOCKED"
+    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"

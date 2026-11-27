@@ -1654,7 +1654,8 @@ async def test_goal_reference_repair_and_result_reuse(
             assert "propose read_network to obtain structured observations" in instructions
             assert "initial audit report" not in instructions
             assert set(payload["verification_operations"]) <= {
-                "READ_BGP_ROUTE", "READ_BGP_PEER", "READ_DEVICE_CONFIG", "READ_VRRP_STATUS"
+                "READ_BGP_ROUTE", "READ_IP_ROUTE", "READ_BGP_PEER",
+                "READ_DEVICE_CONFIG", "READ_VRRP_STATUS",
             }
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -4727,7 +4728,12 @@ async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdra
                 ),),
             ))
 
-    local_path = {"inspect_evidence": {"operation": "reconstruct_path"}}
+    # `ReconstructPathAction.path_goal` 是必填契约（`contracts/evidence_access.py`），
+    # 且 Host 的 `query_path` 要求请求目标与委派目标一致（`PATH_GOAL_OUTSIDE_DELEGATION`）。
+    # 这里显式复用被委派的 path_goal，只修过期 fixture，不改任何断言。
+    local_path = {
+        "inspect_evidence": {"operation": "reconstruct_path", "path_goal": goal["path_goal"]},
+    }
     child_turns = 0
 
     class Model:
@@ -4881,8 +4887,9 @@ async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
                     }})
                 if child_turns == 2:
                     if not raw_only:
+                        # 见上：`path_goal` 必填，且必须等于本次委派的目标。
                         return schema.model_validate({"inspect_evidence": {
-                            "operation": "reconstruct_path",
+                            "operation": "reconstruct_path", "path_goal": goal["path_goal"],
                         }})
                     assert ctx.read_feedback and ctx.read_feedback.observation_id
                     return schema.model_validate({"inspect_evidence": {

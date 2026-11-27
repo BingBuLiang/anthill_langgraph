@@ -117,7 +117,9 @@ a.\mathrm{selection}\in\mathcal C_{\mathrm{sel}}, & (1)\\
 """
 
 from collections.abc import Set
+from typing import Protocol
 
+from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.evidence.applicability import assess_applicability_detail
@@ -125,8 +127,20 @@ from anthill.evidence.coverage import can_prove_absence
 from anthill.verification.args import ExistsArgs
 from anthill.verification.objects import (
     BgpRouteIdentity,
+    IpRouteIdentity,
     default_route_query_semantics,
 )
+
+
+class _RouteEvidenceSubject(Protocol):
+    r"""`_route_evidence_support` 所需的最小对象接口（鸭子类型收敛）。
+
+    两个合法的具体对象是 `BgpRouteIdentity` 与 `IpRouteIdentity`：两者都有
+    ``prefix: RoutePrefix``（身份主体键）。协议让支撑内核不绑定具体身份类，
+    同时让静态检查能验证 ``subject.prefix`` 的类型。
+    """
+
+    prefix: RoutePrefix
 
 # 当前**已定义证明契约**的路由选取语义集合（设计文档 4.4 的 $\mathcal C_{\mathrm{sel}}$）。
 #
@@ -229,6 +243,79 @@ def route_support_detail(
     # 证明域 = 对象身份域 + 按空前缀性质确定的前缀查询语义。语义进入域后，
     # EXACT 空结果与 COVERING 空结果落在不同证明域，永远不能互相顶替。
     domain = subject.proof_domain(default_route_query_semantics(subject.prefix))
+    return _route_evidence_support(
+        record,
+        subject,
+        args,
+        evaluation,
+        case_id=case_id,
+        parser_versions=parser_versions,
+        domain=domain,
+    )
+
+
+def ip_route_support(
+    record: EvidenceRecord,
+    subject: IpRouteIdentity,
+    args: ExistsArgs,
+    evaluation: EvaluationContext,
+    *,
+    case_id: str,
+    parser_versions: Set[str] | None,
+) -> bool | None:
+    r"""`EXISTS(IP_ROUTE)` 的单条证据支撑分类（zebra IP RIB / Linux FIB）。
+
+    与 `route_support` 完全同构：同一套命题对齐（selection、来源、域、前缀、
+    选取语义）、同一套适用性过滤（Case / 主体 / 时间 / Epoch / 版本），
+    以及同一套“正向见证不看完整性、负向证明必须 `COMPLETE + CLOSED_WORLD`”
+    的不对称证明纪律。区别只在 `subject` 换成了 `IpRouteIdentity`：
+    证明域是 `IP_ROUTE` 的 6 段身份 + 语义（无 `peer`），且不引入视图拆分——
+    IP RIB/FIB 是本机最优结果，不是逐邻居视图。
+
+    Returns:
+        `True`（$\sigma=+1$）、`False`（$\sigma=-1$）或 `None`（$\bot$）。
+    """
+    return ip_route_support_detail(
+        record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions
+    )[0]
+
+
+def ip_route_support_detail(
+    record: EvidenceRecord,
+    subject: IpRouteIdentity,
+    args: ExistsArgs,
+    evaluation: EvaluationContext,
+    *,
+    case_id: str,
+    parser_versions: Set[str] | None,
+) -> tuple[bool | None, str | None]:
+    # 语义推导与 BgpRoute 共用：真实网络前缀 → EXACT_PREFIX，宿主前缀 → COVERING。
+    domain = subject.proof_domain(default_route_query_semantics(subject.prefix))
+    return _route_evidence_support(
+        record,
+        subject,
+        args,
+        evaluation,
+        case_id=case_id,
+        parser_versions=parser_versions,
+        domain=domain,
+    )
+
+
+def _route_evidence_support(
+    record: EvidenceRecord,
+    subject: _RouteEvidenceSubject,
+    args: ExistsArgs,
+    evaluation: EvaluationContext,
+    *,
+    case_id: str,
+    parser_versions: Set[str] | None,
+    domain: str,
+) -> tuple[bool | None, str | None]:
+    r"""BGP / IP 路由证据共享的支撑判定内核。`domain` 由调用方按对象身份计算。
+
+    `subject` 采用鸭子类型：只使用 `prefix` 与 `coverage.domain` 对齐所需的属性。
+    """
     _, reason = assess_applicability_detail(
         record, evaluation, case_id=case_id, subject_key=domain
     )

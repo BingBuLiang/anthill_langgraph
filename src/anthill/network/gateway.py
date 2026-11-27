@@ -123,12 +123,17 @@ class GatekeepingReadGateway:
           溯源元数据**原样转发进记录（不是身份声明、不参与授权）。
         - 请求端四处：`proposer`、`initiator`、`executor`、`task_ref` 语义互为独立。
 
+    8. **权限策略必须显式（SDO-P0.4 / R-10）**：
+       `permissions` 是构造必填参数。缺省的“全部已注册能力”策略会让装配点在不
+       报错的情况下获得比任务契约更宽的操作白名单，属于“漏配置即扩权”。构造期
+       缺参数直接 `TypeError`，比运行期静默放宽更安全，也更可审计。
+
     Attributes:
         _adapter: 底层具体网络查询适配器实现。
         _case: 当前绑定的 Case 记录深拷贝。
         _capabilities: 系统已注册的只读能力注册表。
         _observations: 关联的全局观测记录存储库。
-        _permissions: 只读权限与设备访问策略检查器。
+        _permissions: 只读权限与设备访问策略检查器（显式必填，无默认回退）。
         _initiator: 受信任的发起者身份（Host/Runtime 绑定）；`None` 表示未知。
         _executor: 实际执行采集的适配器身份（构造时从适配器解析）。
     """
@@ -140,14 +145,19 @@ class GatekeepingReadGateway:
         case: CaseRecord,
         capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore,
-        permissions: ReadPermissionPolicy | None = None,
+        permissions: ReadPermissionPolicy,
         initiator: str | None = None,
     ) -> None:
         self._adapter = adapter
         self._case = case.model_copy(deep=True)
         self._capabilities = capabilities
         self._observations = observations
-        self._permissions = permissions or ReadPermissionPolicy(set(capabilities.operations))
+        # SDO-P0.4（审计 R-10）：`permissions` 是**必填**的显式策略，不再回退到
+        # “全部已注册能力”。旧默认值会让漏传策略的装配点静默获得比
+        # `TaskContract.allowed_operations` 更宽的权限（策略只白名单已注册能力，
+        # 不看任务契约允许的操作集合）——那是一条“缺配置即扩权”的路径。
+        # 离线测试若确实需要宽口径，必须自己构造并显式声明策略，而不是依赖默认值。
+        self._permissions = permissions
         # 谱系归属（P2-2）：initiator 是可信 Host 在装配点固定下来的；executor 是
         # 实际执行回显的适配器身份。若适配器没有声明 `identity`，退化为类名——
         # 仍是适配器身份的诚实表示，不是 Agent 提供的字符串。

@@ -157,6 +157,46 @@ class RawOutputStore:
         except OSError as exc:
             raise RawOutputError("RAW_OUTPUT_READ_FAILED") from exc
 
+    def assert_archived(self, digest: str, size: int) -> None:
+        r"""确认某条 `RawOutputRef` 指向的归档**确实存在且大小相符**。
+
+        用途（SDO-P0.4 / 审计 R-07）：`ObservationRecord` 声明
+        `raw_archive_status="AVAILABLE"` 意味着“这条原始回显已经归档”。但
+        "声明"与"事实"之间原先是没有任何校验的：任何能调用
+        `append_observation()` 的代码都可以写一条指向不存在摘要的记录，之后
+        `EvidenceAccess` 只能靠下游读盘失败才发现。
+
+        本方法只做**廉价的可用性核对**（存在性 + 大小 + 文件属性），**不重算摘要**：
+        重算会在每次事务提交时把整份回显再读一遍，属于 I/O 放大。摘要一致性由
+        读取路径 `_verified()` 在真正消费内容时重算，两者分工不同：
+        这里防"记录指向不存在的归档"，那里防"归档内容被改写"。
+
+        Args:
+            digest: 期望的 SHA-256 摘要（小写十六进制）。
+            size: 期望的归档字节数。
+
+        Raises:
+            RawOutputError: 引用形状非法、归档缺失、大小不符或文件属性不安全。
+        """
+        if (
+            not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+            or type(size) is not int or not 0 <= size <= MAX_CAPTURE_BYTES
+        ):
+            raise RawOutputError("OBSERVATION_ARCHIVE_INVALID_REF")
+        try:
+            with self._base() as base, _directory(digest[:2], parent=base) as blob_dir:
+                fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=blob_dir)
+                with os.fdopen(fd, "rb") as stream:
+                    metadata = os.fstat(stream.fileno())
+        except FileNotFoundError as exc:
+            raise RawOutputError("OBSERVATION_ARCHIVE_MISSING") from exc
+        except OSError as exc:
+            raise RawOutputError("OBSERVATION_ARCHIVE_UNREADABLE") from exc
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+            raise RawOutputError("OBSERVATION_ARCHIVE_UNSAFE_FILE")
+        if metadata.st_size != size:
+            raise RawOutputError("OBSERVATION_ARCHIVE_SIZE_MISMATCH")
+
     def read_range(
         self, digest: str, size: int, start: int, end: int, *,
         account: Callable[[int], None] | None = None,

@@ -233,6 +233,83 @@ def reasoning_state_projection(state: ReasoningState) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # G_t^D：E–C–H 投影（节点 + 边）。
 # --------------------------------------------------------------------------- #
+# 「可采纳的确定性 Finding」判据——**唯一定义处**（SDO-P0.3 / 审计 R-02）。
+#
+# 审计指出的真实缺陷是"判据分裂"：投影只看 `assertion_truth`，结案准入
+# （`decision_admission.finding_refs`）还看 `epoch_match` 与
+# `unavailable_evidence_refs`。于是同一个 Finding 可能"在图上算支撑、在准入里被
+# 排除"，下游谁看图谁就被误导。
+#
+# 本函数的四个条件是四件不同的事，缺一不可：
+#   1. `assertion_truth ∈ {TRUE, FALSE}` —— 它**终结**了（不是 UNKNOWN/INCONSISTENT）；
+#   2. `epoch_match == MATCH` —— 它**当前适用**（版本/时间窗口没漂）；
+#   3. 无 `unavailable_evidence_refs` —— 它依据的证据**都还在**（没有失效引用）；
+#   4. `evidence_refs` 非空 —— 它**确有依据**（空引用不是证明）。
+#
+# 只满足第 1 条就当作"确定性支撑"正是 R-02 的反例。
+_DECISIVE_TRUTHS = frozenset({"TRUE", "FALSE"})
+
+
+def finding_is_decisive(
+    *,
+    assertion_truth: object,
+    epoch_match: object,
+    unavailable_evidence_refs: Iterable[object] = (),
+    evidence_refs: Iterable[object] = (),
+) -> bool:
+    """判定一条 Finding 是否"当前适用且终结"（图谱支撑边与结案准入共用）。"""
+    return (
+        assertion_truth in _DECISIVE_TRUTHS
+        and epoch_match == "MATCH"
+        and not tuple(unavailable_evidence_refs)
+        and bool(tuple(evidence_refs))
+    )
+
+
+def decisive_finding_ids(rows: Iterable[Any]) -> frozenset[str]:
+    """从 `FindingSummary` 行集里取"当前适用且终结"的 Finding ID。
+
+    `decision_admission` 与 `diagnosis` 的 `terminal_refs` 都调用它，因此
+    "图上的确定性边"、"可被引用的 finding_refs"、"终结 ref 集合"三者判据一致。
+    调用方若还需要"证据必须存在于本 Case 证据集"这一层，可以在此基础上再过滤
+    （那是**证据集**条件，不是 Finding 自身条件）。
+    """
+    return frozenset(
+        row.finding.finding_id
+        for row in rows
+        if finding_is_decisive(
+            assertion_truth=row.finding.assertion_truth,
+            epoch_match=row.epoch_match,
+            unavailable_evidence_refs=row.unavailable_evidence_refs,
+            evidence_refs=row.finding.evidence_refs,
+        )
+    )
+
+
+def _checker_ref(finding: Mapping[str, Any]) -> str:
+    r"""运行时边的生产者引用。
+
+    形如 `runtime:<checker_id>@<checker_version>`；没有 Checker 身份时退回
+    裸 `"runtime"`（例如"无 Checker"的 UNKNOWN Finding，`checker_id` 为 `None`）。
+    绝不从 Agent 提供的字段取值——这里只读 Findings 的**执行侧**字段。
+    """
+    checker_id = str(finding.get("checker_id") or "")
+    version = str(finding.get("checker_version") or "")
+    if checker_id and version:
+        return f"runtime:{checker_id}@{version}"
+    return "runtime"
+
+
+def _agent_producer(ref: str, declared_at: object, fallback: int) -> str:
+    r"""Agent 边的生产者引用：`agent:<hypothesis_ref>@<declared_at_revision>`。
+
+    `declared_at` 取自宿主侧 `EpistemicState` 快照的 `last_revision`（整数），
+    不是 Agent 自述。非整数或缺失时退回投影 revision——**只降级精度，不猜**。
+    """
+    revision = declared_at if isinstance(declared_at, int) and declared_at >= 0 else fallback
+    return f"agent:{ref}@{revision}"
+
+
 def build_explanation_graph(
     *,
     case_id: str,
@@ -243,7 +320,20 @@ def build_explanation_graph(
     findings: Iterable[Mapping[str, Any]],
     evidence: Iterable[Mapping[str, Any]],
 ) -> ExplanationGraphSummary:
-    """从既有权威来源生成 E–C–H 投影（不新开真值数据库）。"""
+    r"""从既有权威来源生成 E–C–H 投影（不新开真值数据库）。
+
+    **认识隔离约束（SDO-P0.3 / 审计 R-02）**：找节点与找"确定性支撑"是两件事。
+
+    - **节点**：所有传入的 Finding 都建节点，包括 `UNKNOWN` / 不适用 / 失效的。
+      删掉它们等于让"曾经被检查过但没定论"从图里消失，那是最坏的一种认识泄漏。
+    - **边**：只有 `finding_is_decisive()` 为真的 Finding 才允许产生 `SUPPORTS` /
+      `WEAKENS` 这类**确定性支撑**边。指向 `UNKNOWN` Finding 的 `SUPPORTS` 边
+      （`authority="agent"`）是本模块原先最危险的产物：图上一旦出现，报告/UI/结案
+      预览都可能把"候选支持"读成"Claim 为真"。
+
+    过滤放在**投影内部**而不是调用方：调用方会漏（审计已记录 `diagnosis.py` 与
+    `terminal_refs` 判据不一致就是这个漏法）。
+    """
     nodes: list[ExplanationNode] = []
     edges: list[ExplanationEdge] = []
     evidence_ids: set[str] = set()
@@ -265,13 +355,20 @@ def build_explanation_graph(
             )
         )
 
-    finding_ids: set[str] = set()
+    decisive_ids: set[str] = set()
     for finding in findings:
         finding = _as_mapping(finding)
         fid = str(finding.get("finding_id") or "")
         if not fid:
             continue
-        finding_ids.add(fid)
+        decisive = finding_is_decisive(
+            assertion_truth=finding.get("assertion_truth") or finding.get("predicate_truth"),
+            epoch_match=finding.get("epoch_match", "MATCH"),
+            unavailable_evidence_refs=finding.get("unavailable_evidence_refs") or (),
+            evidence_refs=finding.get("evidence_refs") or (),
+        )
+        if decisive:
+            decisive_ids.add(fid)
         nodes.append(
             ExplanationNode(
                 kind="finding",
@@ -280,7 +377,14 @@ def build_explanation_graph(
                 status=str(
                     finding.get("assertion_truth") or finding.get("predicate_truth") or ""
                 ),
-                payload={"evidence_refs": list(finding.get("evidence_refs") or ())},
+                payload={
+                    "evidence_refs": list(finding.get("evidence_refs") or ()),
+                    # 显式标注终结性：让下游不必再猜"这条 Finding 算不算数"。
+                    # `terminal=true` 才代表它可以支撑确定性的解释关系。
+                    "terminal": decisive,
+                    "epoch_match": str(finding.get("epoch_match") or "MATCH"),
+                    "checker_ref": _checker_ref(finding),
+                },
             )
         )
         for ref in finding.get("evidence_refs") or ():
@@ -294,6 +398,9 @@ def build_explanation_graph(
                         target=ref,
                         authority="runtime",
                         basis_refs=(ref,),
+                        # 溯源：这条接地边由哪个 Checker 版本产出（Host 赋值）。
+                        producer_ref=_checker_ref(finding),
+                        produced_at_revision=revision,
                     )
                 )
 
@@ -307,6 +414,7 @@ def build_explanation_graph(
         ref = str(hypothesis.get("ref") or "")
         if not ref:
             continue
+        producer = _agent_producer(ref, hypothesis.get("last_revision"), revision)
         nodes.append(
             ExplanationNode(
                 kind="hypothesis",
@@ -320,7 +428,8 @@ def build_explanation_graph(
             )
         )
         for supported in hypothesis.get("supported_findings") or ():
-            if supported in finding_ids:
+            # 只有"当前适用且终结"的 Finding 才能被 Agent 声明的 SUPPORTS 边引用。
+            if supported in decisive_ids:
                 edges.append(
                     ExplanationEdge(
                         kind=ExplanationEdgeKind.SUPPORTS,
@@ -330,10 +439,12 @@ def build_explanation_graph(
                         target=supported,
                         authority="agent",
                         basis_refs=(supported,),
+                        producer_ref=producer,
+                        produced_at_revision=revision,
                     )
                 )
         for conflicted in hypothesis.get("conflicting_findings") or ():
-            if conflicted in finding_ids:
+            if conflicted in decisive_ids:
                 edges.append(
                     ExplanationEdge(
                         kind=ExplanationEdgeKind.WEAKENS,
@@ -346,6 +457,8 @@ def build_explanation_graph(
                         unresolved_conditions=tuple(
                             hypothesis.get("unresolved_preconditions") or ()
                         ),
+                        producer_ref=producer,
+                        produced_at_revision=revision,
                     )
                 )
         for other in hypothesis.get("alternative_to") or ():
@@ -358,6 +471,8 @@ def build_explanation_graph(
                         target_kind="hypothesis",
                         target=other,
                         authority="agent",
+                        producer_ref=producer,
+                        produced_at_revision=revision,
                     )
                 )
 
@@ -372,6 +487,7 @@ def build_explanation_graph(
                 id=ref,
                 label=str(unknown.get("question") or "")[:120],
                 status=str(unknown.get("status") or "OPEN"),
+                payload={"blocked_reason": unknown.get("blocked_reason")},
             )
         )
         for h in unknown.get("hypothesis_refs") or ():
@@ -384,6 +500,10 @@ def build_explanation_graph(
                         target_kind="critical_unknown",
                         target=ref,
                         authority="agent",
+                        producer_ref=_agent_producer(
+                            h, unknown.get("last_revision"), revision
+                        ),
+                        produced_at_revision=revision,
                     )
                 )
 

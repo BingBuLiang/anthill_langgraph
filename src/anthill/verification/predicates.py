@@ -16,11 +16,13 @@ EXISTS(ROUTE_MAP_ENTRY)  →  配置节的完整覆盖
 
 **能力状态（T01 标注）：枚举预留 ≠ 可用谓词。**
 
-`PredicateName` 声明了七种谓词，但 `build_first_registry()` 目前只注册三条 spec：
+`PredicateName` 声明了七种谓词，`build_first_registry()` 注册了对应组合的 spec
+（Pilot-B 起新增 `EXISTS` / `IP_ROUTE`）：
 
 | 谓词 / 对象类型 | 是否有 Checker | 说明 |
 | --- | --- | --- |
 | `EXISTS` / `BGP_ROUTE` | ✅ `core.exists.v1` | 闭域存在性，负向证明需要完整覆盖 |
+| `EXISTS` / `IP_ROUTE` | ✅ `core.exists.v1` | zebra IP RIB / Linux FIB 的闭域存在性（Pilot-B） |
 | `EQUALS` / `BGP_PEER` | ✅ `core.equals.v1` | 单对象属性型；负向证明是“观测到另一个取值” |
 | `POLICY_EVALUATES_TO` / `ROUTING_POLICY` | ✅ FRR 前缀模型 | 需注入 `SemanticsProfile`，见下 |
 | `IN_SET` | ✅ | BGP_PEER session_state |
@@ -44,10 +46,12 @@ from anthill.network.capabilities import (
     READ_BGP_PEER,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
+    READ_IP_ROUTE,
     READ_VRRP_STATUS,
 )
 from anthill.network.frr import (
     CONFIG_SEMANTIC_MODEL_VERSION,
+    IP_ROUTE_SEMANTIC_MODEL_VERSION,
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
     SEMANTIC_MODEL_VERSION,
     VRRP_SEMANTIC_MODEL_VERSION,
@@ -221,6 +225,18 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             acquisition_operations=(READ_BGP_ROUTE,),
             evidence_model_version=SEMANTIC_MODEL_VERSION,
             proof_scope="Loc-RIB selected route.",
+            checker_version="2",
+        )
+    )
+    registry.register(
+        PredicateSpec(
+            name=PredicateName.EXISTS,
+            subject_type=ObjectType.IP_ROUTE,
+            args_model=ExistsArgs,
+            checker_id="core.exists.v1",
+            acquisition_operations=(READ_IP_ROUTE,),
+            evidence_model_version=IP_ROUTE_SEMANTIC_MODEL_VERSION,
+            proof_scope="Installed zebra IP RIB / Linux FIB selected route.",
             checker_version="2",
         )
     )

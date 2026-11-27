@@ -53,11 +53,12 @@ from anthill.verification.extended_support import binding_support, compare_prior
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
+    IpRouteIdentity,
     ObjectIdentity,
     VrrpInstanceIdentity,
 )
 from anthill.verification.peer_support import peer_predicate_support
-from anthill.verification.route_support import route_support_detail
+from anthill.verification.route_support import ip_route_support_detail, route_support_detail
 from anthill.verification.truth import truth_from_support
 
 
@@ -144,6 +145,30 @@ def check_exists(
     )
 
 
+def check_ip_route_exists(
+    subject: IpRouteIdentity,
+    args: ExistsArgs,
+    evidence: EvidenceBundle,
+    evaluation: EvaluationContext,
+    *,
+    parser_versions: Set[str],
+) -> CheckerOutcome:
+    """IP RIB/FIB existence: one witness, or one closed-world absence.
+
+    `EXISTS(IP_ROUTE)` 与 `EXISTS(BGP_ROUTE)` 共用同一套单条记录证明契约，
+    差别只在支撑判定换成 `ip_route_support_detail`（IP 身份、无 peer、
+    无视图拆分，其余对齐/覆盖/闭域纪律完全一致）。
+    """
+    return check_single_record(
+        evidence, evaluation,
+        lambda record: ip_route_support_detail(
+            record, subject, args, evaluation,
+            case_id=evidence.case_id, parser_versions=parser_versions,
+        ),
+        "No applicable IP route witness or complete closed-world absence proof.",
+    )
+
+
 def check_equals(
     subject: BgpPeerIdentity,
     args: EqualsArgs,
@@ -179,6 +204,10 @@ def single_record_support(
             )
     if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
         return route_support_detail(
+            record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
+        )
+    if isinstance(subject, IpRouteIdentity) and isinstance(args, ExistsArgs):
+        return ip_route_support_detail(
             record, subject, args, evaluation, case_id=case_id, parser_versions=parser_versions,
         )
     if isinstance(subject, VrrpInstanceIdentity) and isinstance(args, CompareArgs):

@@ -188,7 +188,7 @@ class SQLiteDomainStore:
                 if not write:
                     db.execute("PRAGMA query_only = ON")
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                yield DomainTransaction(db)
+                yield DomainTransaction(db, raw_for=self.raw_outputs)
         except IntegrityError as exc:
             raise ContractViolation(f"SQLite domain constraint failed: {exc}") from exc
 
@@ -196,8 +196,14 @@ class SQLiteDomainStore:
 class DomainTransaction:
     """Repositories bound to the connection owned by SQLiteDomainStore.transaction()."""
 
-    def __init__(self, db: Connection) -> None:
+    def __init__(
+        self,
+        db: Connection,
+        *,
+        raw_for: Callable[[str], RawOutputStore] | None = None,
+    ) -> None:
         self._db = db
+        self._raw_for = raw_for
 
     def _one(self, sql: str, *args: object) -> Row:
         row = self._db.execute(sql, args).fetchone()
@@ -499,6 +505,7 @@ class DomainTransaction:
         return span, True
 
     def append_observation(self, record: ObservationRecord) -> None:
+        self._require_archive_available(record)
         self._db.execute(
             "INSERT INTO observations VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             (record.case_id, record.observation_id, record.model_dump_json()),
@@ -511,6 +518,40 @@ class DomainTransaction:
         stored = ObservationRecord.model_validate_json(row["payload"])
         if stored.model_dump(mode="json") != record.model_dump(mode="json"):
             raise ContractViolation(f"conflicting observation ID: {record.observation_id}")
+
+    def _require_archive_available(self, record: ObservationRecord) -> None:
+        r"""拒绝"声明已归档、实际没有归档"的观测写入（SDO-P0.4 / 审计 R-07）。
+
+        `raw_archive_status="AVAILABLE"` 是一个**内容寻址声明**：它承诺
+        `raw_output_refs` 里的每个 `digest` 都能被 `RawOutputStore` 打开。该声明
+        原先没有任何入库期校验，于是任何能调用 `append_observation()` 的代码
+        都能写一条指向不存在摘要的记录，污染直到下游读盘才暴露。
+
+        本方法把"声明与事实"的核对提前到写入点，且**只做廉价核对**：存在性 +
+        大小 + 文件属性（由 `RawOutputStore.assert_archived()` 完成），**不重算
+        摘要**——重算会把整份回显在事务提交期再读一遍。摘要一致性属于消费期
+        责任，由 `RawOutputStore._verified()` 在真正读取时重算。
+
+        **这不是写入权限**：它只证明"这条记录指向的归档此刻确实存在"，不证明
+        "写这条记录的调用者有权写"。可信生产者身份仍由装配点与
+        `ReadPermissionPolicy` 决​定（审计 R-07：摘要/内容寻址/能力 ID 都不能
+        代替写权限）。
+
+        Note:
+            `_raw_for` 为 `None`（未绑定归档根的事务，常见于纯内存/单元测试装配）
+            时跳过核对：此时没有归档根可核对，不是"通过"，而是"不适用"。
+        """
+        if record.raw_archive_status != "AVAILABLE" or self._raw_for is None:
+            return
+        archive = self._raw_for(record.case_id)
+        for ref in record.raw_output_refs:
+            try:
+                archive.assert_archived(ref.digest, ref.captured_bytes)
+            except RawOutputError as exc:
+                raise ContractViolation(
+                    f"observation {record.observation_id} declares archived stream "
+                    f"{ref.stream!r} but archive is not available: {exc}"
+                ) from exc
 
     def evidence(
         self, case_id: str, *, include_invalid: bool = False

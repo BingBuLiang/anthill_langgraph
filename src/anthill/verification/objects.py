@@ -116,6 +116,28 @@ type RouteView = Annotated[Literal[
 ], BeforeValidator(_normalize_route_view)]
 r"""归一化后的 BGP 路由视图（表阶段）。"""
 
+#: IP 路由表种类：zebra 的 IP RIB（多协议汇聚最优路由）与 Linux 主路由表（FIB）。
+#:
+#: - `ip_rib`：`vtysh -d zebra -c "show ip route [<prefix>] json"` 可读；
+#: - `fib`：`ip -j route show table main` 可读（Linux 转发平面，无逐邻居概念）。
+#:
+#: 两者都是本机最终结果视图，`IpRouteIdentity` 不为它们引入 Peer 选择子。
+_IP_ROUTE_TABLES: tuple[str, ...] = ("ip_rib", "fib")
+
+
+def _normalize_ip_route_table(value: object) -> object:
+    r"""归一化 IP 路由表名（`ip-rib` → `ip_rib`）；未知字符串交给 `Literal` 拒绝。"""
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        if normalized in _IP_ROUTE_TABLES:
+            return normalized
+        return value.strip().lower()
+    return value
+
+
+type IpRouteTable = Annotated[Literal["ip_rib", "fib"], BeforeValidator(_normalize_ip_route_table)]
+r"""归一化后的 IP 路由表种类。"""
+
 
 class ObjectIdentity(StrictModel):
     r"""网络实体对象类型化身份的抽象基类。
@@ -349,6 +371,72 @@ class BgpRouteIdentity(ObjectIdentity):
         return json.dumps(parts, separators=(",", ":"))
 
 
+class IpRouteIdentity(ObjectIdentity):
+    r"""某条 IP 路由表条目的确定性身份（zebra IP RIB / Linux FIB）。
+
+    ```text
+    ["IP_ROUTE", device, vrf, afi_safi, table, prefix]
+    ```
+
+    与 `BgpRouteIdentity` 的三个关键区别：
+
+    1. **没有 `peer`**：IP RIB/FIB 是最优路径选择与转发平面安装的结果，不隶属于
+       某个 BGP 邻居。前缀是否在 RIB/FIB 里与"它从谁收到"无关；
+    2. **表选择子只有 `ip_rib` 与 `fib`**（`IpRouteTable`）：`ip_rib` 是 zebra 的
+       IP 路由表（多协议汇聚后的最优路由），`fib` 是 Linux 主路由表（实际转发平面）。
+       两者都是**本机最终结果**，不是逐邻居视图；
+    3. **身份键保持在六个段**：设备、VRF、地址族、表、前缀按序编码，与
+       BGP 的 7/8 段域不共用长度，避免两套路由身份互相串味。
+
+    **为什么不设"covering"这类相对位置**
+
+    可达性断言（如"主机 10.0.0.1 是否可达"）是**查询语义**问题（`COVERING_PREFIXES`），
+    不是**身份**维度：身份只确定"断言哪条前缀的路由表状态"。回答
+    "FIB 里是否有 10.0.0.1/32" 与 "FIB 里是否有某条覆盖路由" 由请求语义与
+    `IpRouteCapability.supported_semantics` 决定，身份本身保持精确前缀。
+    """
+
+    vrf: IdentityName
+    afi_safi: BgpFamily
+    table: IpRouteTable
+    prefix: RoutePrefix
+
+    @model_validator(mode="after")
+    def validate_family(self) -> "IpRouteIdentity":
+        r"""前缀地址族必须与 `afi_safi` 严格一致。"""
+        if self.afi_safi != f"ipv{self.prefix.version}":
+            raise ValueError("prefix address family does not match afi_safi")
+        return self
+
+    @property
+    def domain(self) -> str:
+        r"""生成与 L2 IP 路由覆盖域对齐的规范化 JSON 域标识。"""
+        return json.dumps(
+            ["IP_ROUTE", self.device, self.vrf, self.afi_safi, self.table, str(self.prefix)],
+            separators=(",", ":"),
+        )
+
+    def proof_domain(self, semantics: PrefixQuerySemantics) -> str:
+        r"""生成带查询语义的证明域（Coverage Domain）。
+
+        查询语义决定"空结果意味着什么"：`EXACT_PREFIX` 的"FIB 里没有这条前缀"
+        与 `FULL_TABLE` 的"表里没有这条前缀"是有区别的，因此语义进入证明域，
+        不同语义的空结果永远不能互相顶替。
+        """
+        return json.dumps(
+            [
+                "IP_ROUTE",
+                self.device,
+                self.vrf,
+                self.afi_safi,
+                self.table,
+                str(self.prefix),
+                semantics.value,
+            ],
+            separators=(",", ":"),
+        )
+
+
 def default_route_query_semantics(prefix: RoutePrefix) -> PrefixQuerySemantics:
     r"""按前缀性质确定 `EXISTS(BGP_ROUTE, ...)` 的概率语义（确定性规则）。
 
@@ -555,6 +643,7 @@ _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.DEVICE: DeviceIdentity,
     ObjectType.INTERFACE: InterfaceIdentity,
     ObjectType.BGP_ROUTE: BgpRouteIdentity,
+    ObjectType.IP_ROUTE: IpRouteIdentity,
     ObjectType.BGP_PEER: BgpPeerIdentity,
     ObjectType.ROUTE_MAP_ENTRY: RouteMapEntryIdentity,
     ObjectType.ROUTING_POLICY: RoutingPolicyIdentity,
@@ -577,6 +666,12 @@ _TARGET_SELECTOR_FIELDS: Mapping[ObjectType, Mapping[str, str]] = {
         "table": "table",
         # 只有逐 Peer 视图才有这个键；`loc_rib` 的身份里没有它，投影时跳过。
         "peer": "peer",
+        "prefix": "prefix",
+    },
+    ObjectType.IP_ROUTE: {
+        "vrf": "vrf",
+        "afi_safi": "afi_safi",
+        "table": "table",
         "prefix": "prefix",
     },
     ObjectType.BGP_PEER: {"vrf": "vrf", "afi_safi": "afi_safi", "peer": "peer"},

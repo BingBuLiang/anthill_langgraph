@@ -353,9 +353,10 @@ def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() 
     )
     # 注册表里也没有任何 NAT 读取：没有操作就无法被规划，更不可能被授权。
     # 这里逐个列出已安装操作（而不是只断言“不含 NAT”），避免新操作悄悄混进来。
-    # LLDP / VRRP 已注册（Part-3），但都没有 NAT 相关能力。
+    # LLDP / VRRP 已注册（Part-3）、IP RIB/FIB 已注册（Pilot-B），都没有 NAT 相关能力。
     assert containerlab_capabilities().operations == {
         "READ_BGP_ROUTE",
+        "READ_IP_ROUTE",
         "READ_BGP_PEER_STATUS",
         "READ_BGP_PEER",
         "READ_DEVICE_CONFIG",

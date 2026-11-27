@@ -403,11 +403,21 @@ class CriticalUnknownStateSummary(StrictModel):
       重开；历史决议保留在 `resolutions`）；
     - `RESOLVED`：至少一次验证决议（`resolutions`）直接引用了这条 CU 并返回
       终结 Finding；
+    - `BLOCKED`：本平台**在结构上无法验证**这条 CU（没有对应的确定性 Checker、
+      Checker 执行异常、需求规则缺失、语义不支持）。与 `OPEN` 的区别不是严重
+      程度，而是"能不能靠继续取证解决"：`OPEN` 能，`BLOCKED` 不能。理由在
+      `blocked_reason`（SDO-P0.2 / 审计 R-01）；
     - `SUPERSEDED`：预留——本阶段把“被改写成新形态”表达为 `questions` 演变
       + 状态回 `OPEN`，不销毁旧决议；整条 ref 的退役语义留给 P3 审计阶段。
 
     `questions` 是该 ref 跨轮出现过的全部问题形态（按时间序）；`question` 是
     当前形态。
+
+    **与 `CriticalUnknownDecisionView` 的一致性**：决策视图允许
+    `OPEN/BLOCKED/STALE/RESOLVED/SUPERSEDED`，本视图此前只允许
+    `OPEN/RESOLVED/SUPERSEDED`，导致"能力阻塞"在状态投影里无法表达、在决策
+    视图里却存在。本阶段只补齐 `BLOCKED`（有生产者）；`STALE` 仍留给失效传播
+    阶段实现，不预先声明。
     """
 
     ref: str
@@ -415,7 +425,8 @@ class CriticalUnknownStateSummary(StrictModel):
     questions: tuple[str, ...] = ()
     hypothesis_refs: tuple[str, ...] = ()
     observation_operation: str | None = None
-    status: Literal["OPEN", "RESOLVED", "SUPERSEDED"] = "OPEN"
+    status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED"] = "OPEN"
+    blocked_reason: str | None = None
     first_revision: int = 0
     last_revision: int = 0
     resolutions: tuple[CriticalUnknownResolution, ...] = ()

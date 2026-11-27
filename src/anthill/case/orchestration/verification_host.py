@@ -54,6 +54,24 @@ from anthill.verification.truth import assertion_truth
 
 type ReadAttemptKey = tuple[str, str | None, str | None]
 
+# 「能力缺口」原因码：表示**本次验证在结构上无法达成**，不是"还缺证据"。
+#
+# 它们在义务状态机里的含义只有一种：`BLOCKED`。把这类原因落成
+# `OPEN/EVIDENCE_REQUIRED` 会让协调层以为"再查一次就能解决"，于是用同一批
+# 查询反复重试同一个注定失败的义务（SDO-P0.2 / 审计 R-01）。
+#
+# 单选一处定义：`diagnosis.py` 从这里导入并扩展，避免两层对"什么算能力缺口"
+# 各有一套判据（那正是审计 R-02 指出的投影/闸门判据不一致的同类问题）。
+CAPABILITY_GAP_CODES = frozenset(
+    {
+        "CAPABILITY_UNAVAILABLE",
+        "CHECKER_UNAVAILABLE",
+        "CHECKER_EXECUTION_FAILED",
+        "REQUIREMENT_RULE_UNAVAILABLE",
+        "UNSUPPORTED_SEMANTICS",
+    }
+)
+
 
 _TRANSITIONS = {
     ObligationStatus.OPEN: {ObligationStatus.RUNNING, ObligationStatus.BLOCKED},
@@ -651,6 +669,10 @@ class VerificationHost:
         elif (
             current and finding.assertion_truth is TruthValue.UNKNOWN
             and admitted.evidence_plan.query_options
+            # 能力缺口（无 Checker / Checker 执行异常 / 需求规则缺失 / 语义不支持）
+            # 不是"再查一次就能解决"的缺口：落 OPEN 会让协调层拿同一批查询空转，
+            # 而且会把"能力缺失"重新混同为"证据不足"（SDO-P0.2 / 审计 R-01）。
+            and finding.reason_code not in CAPABILITY_GAP_CODES
         ):
             status, reason = ObligationStatus.OPEN, "EVIDENCE_REQUIRED"
         else:

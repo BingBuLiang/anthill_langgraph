@@ -48,6 +48,10 @@ from anthill.contracts.context_pack import (
 
 _CU_OPEN = "OPEN"
 _CU_RESOLVED = "RESOLVED"
+# 因**能力缺口**（无 Checker / Checker 执行异常 / 需求规则缺失 / 语义不支持）
+# 无法被验证的关键未知（SDO-P0.2 / 审计 R-01）。与 `OPEN` 的区别是"能不能靠
+# 继续取证解决"：`OPEN` 能，`BLOCKED` 不能。
+_CU_BLOCKED = "BLOCKED"
 
 # 升档/降档关键词集合（仅用于审计标注的方向分类，不做强弱打分）。
 _UPGRADE_ASSESSMENTS = frozenset({"STRENGTHENED", "SUPPORTED"})
@@ -137,6 +141,7 @@ class _CriticalUnknownTrack:
     hypothesis_refs: tuple[str, ...] = ()
     observation_operation: str | None = None
     status: str = _CU_OPEN
+    blocked_reason: str | None = None
     resolutions: list[CriticalUnknownResolution] = field(default_factory=list)
 
     @property
@@ -329,10 +334,15 @@ class EpistemicState:
                 track.hypothesis_refs = refs
                 track.observation_operation = operation
                 track.status = _CU_OPEN
+                # 形态变了，旧形态的阻塞理由不再适用（不得张冠李戴到新问题上）。
+                track.blocked_reason = None
                 continue
             # 同形态重申：若曾被直接回答过，视为“仍然关键”而重开，决议保留。
-            if track.status == _CU_RESOLVED:
+            # 曾被能力缺口阻塞的同样回到 `OPEN`：Agent 重新把问题提上台面，
+            # 宿主应当**重新尝试**（能力可能已补齐），而不是继承上一轮的阻塞结论。
+            if track.status in {_CU_RESOLVED, _CU_BLOCKED}:
                 track.status = _CU_OPEN
+            track.blocked_reason = None
 
     # ------------------------------------------------------------------ #
     # 写入：来自已提交验证决议（唯一判定入口）
@@ -344,6 +354,8 @@ class EpistemicState:
         """一条 Goal 返回终结 Finding 且引用了这些 CU → 判定 `RESOLVED`。
 
         只作用于**已声明**的关键未知；未声明的 ref 静默跳过。
+        `RESOLVED` 覆盖任何既有状态（含 `BLOCKED`）：已经拿到确定性回答的问题，
+        不能因为更早一轮的能力缺口而继续显示为阻塞。
         """
         resolved = tuple(sorted(set(finding_refs)))
         for ref in cu_refs:
@@ -351,6 +363,7 @@ class EpistemicState:
             if track is None:
                 continue
             track.status = _CU_RESOLVED
+            track.blocked_reason = None
             track.last_revision = revision
             track.resolutions.append(
                 CriticalUnknownResolution(
@@ -359,6 +372,37 @@ class EpistemicState:
                     finding_refs=resolved,
                 )
             )
+
+    def record_capability_block(
+        self, *, cu_refs: Iterable[str], reason: str, revision: int
+    ) -> None:
+        r"""把因**能力缺口**无法验证的关键未知标记为 `BLOCKED`（SDO-P0.2 / R-01）。
+
+        `OPEN` 与 `BLOCKED` 的区别不是"严重程度"，而是**能否通过继续取证解决**：
+
+        - `OPEN`：还缺证据，再查一次有机会解决；
+        - `BLOCKED`：本平台在结构上无法验证该命题（没有对应的确定性 Checker、
+          Checker 执行异常、需求规则缺失、语义不支持）。
+
+        混同两者的后果是双向的：对 Agent，"没有 Checker"读起来像"证据不足"，
+        于是反复发起注定失败的查询；对结案准入，"阻塞"读起来像"还在进行中"，
+        于是未决原因被悄悄抹平。
+
+        **三条边界**（与 `record_resolution` 对称）：
+
+        1. 只作用于**已声明**的 CU；未声明的 ref 静默跳过（不凭空造未知）。
+        2. **不降级已解决的决议**：`RESOLVED` 的 CU 保持 `RESOLVED`——已经拿到的
+           确定性回答，不因后续某次能力缺口而失效（那是失效传播的职责，不是这里）。
+        3. **只改状态与理由**：不删除 `questions` / `resolutions` 历史，不触碰
+           Ledger、Finding 或任何证据引用——这是纯内存的观察状态投影。
+        """
+        for ref in cu_refs:
+            track = self._critical_unknowns.get(ref)
+            if track is None or track.status == _CU_RESOLVED:
+                continue
+            track.status = _CU_BLOCKED
+            track.blocked_reason = reason
+            track.last_revision = revision
 
     # ------------------------------------------------------------------ #
     # 读取：持久状态投影（无模型自述）
@@ -412,6 +456,7 @@ class EpistemicState:
                 hypothesis_refs=track.hypothesis_refs,
                 observation_operation=track.observation_operation,
                 status=track.status,
+                blocked_reason=track.blocked_reason,
                 first_revision=track.first_revision,
                 last_revision=track.last_revision,
                 resolutions=tuple(track.resolutions),
@@ -426,12 +471,18 @@ class EpistemicState:
 
     @property
     def unresolved_critical_unknowns(self) -> tuple[str, ...]:
-        """当前仍处 `OPEN` 的关键未知 ref（供 L4 收口/审计消费）。"""
+        r"""当前**尚未获得确定性回答**的关键未知 ref（供 L4 收口/审计消费）。
+
+        判据是"非 `RESOLVED`"，不是"等于 `OPEN`"：`BLOCKED` 同样是未决。
+        若把 `BLOCKED` 排除在这份清单外，就等于让"能力缺口"在收口时**消失**，
+        结案准入会把一个结构上无法验证的问题当成"已经没什么未决的了"
+        ——这正是认识隔离要防的那种静默升级（SDO-P0.2 / R-01）。
+        """
         return tuple(
             sorted(
                 ref
                 for ref, track in self._critical_unknowns.items()
-                if track.status == _CU_OPEN
+                if track.status != _CU_RESOLVED
             )
         )
 

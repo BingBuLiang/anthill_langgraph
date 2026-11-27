@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,
@@ -117,11 +118,14 @@ def _case() -> CaseRecord:
 
 
 def _gateway(adapter, *, initiator: str | None):
+    registry = _registry()
     return GatekeepingReadGateway(
         adapter,
         case=_case(),
-        capabilities=_registry(),
+        capabilities=registry,
         observations=InMemoryObservationStore(),
+        # 测试显式声明“本用例允许全部已注册能力”；生产装配必须传任务契约白名单。
+        permissions=ReadPermissionPolicy(set(registry.operations)),
         initiator=initiator,
     )
 

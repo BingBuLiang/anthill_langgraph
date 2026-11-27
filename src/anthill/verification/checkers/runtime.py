@@ -9,7 +9,7 @@ from typing import Protocol
 
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import TruthValue
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.evidence.applicability import EvidenceApplicability, assess_joint_applicability
@@ -28,6 +28,7 @@ from anthill.verification.checkers.core import (
     EvidenceBundle,
     check_equals,
     check_exists,
+    check_ip_route_exists,
     check_single_record,
     single_record_support,
 )
@@ -44,6 +45,7 @@ from anthill.verification.checkers.policy import (
 from anthill.verification.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
+    IpRouteIdentity,
     ObjectIdentity,
     RoutingPolicyIdentity,
     default_route_query_semantics,
@@ -68,6 +70,21 @@ type Checker = Callable[
     ],
     CheckerOutcome,
 ]
+
+# SDO-P0.2（审计 R-01）：「没有 Checker」与「Checker 跑失败」是**可表达的认识状态**，
+# 不是终止条件。两者都落成 `assertion_truth=UNKNOWN` 的 Finding，用 `reason_code`
+# 区分，绝不与「证据不足」或「命题为假」混同。
+CHECKER_UNAVAILABLE = "CHECKER_UNAVAILABLE"
+CHECKER_EXECUTION_FAILED = "CHECKER_EXECUTION_FAILED"
+
+# 没有 Checker 执行过时 `checker_version` 的占位值。
+#
+# `VerificationFinding.checker_version` 是必填字段，语义是「**实际执行并产生该结果**
+# 的 Checker 版本」。此刻没有任何实现执行过，所以既不能填谓词规范里声明的版本
+# （那是"本应运行的版本"，属于虚构执行溯源），也不能留空。这里用一个明确的
+# 非版本哨兵，并配合 `checker_id=None`（`checker_implementation_version` 因此为
+# `None`，该 Finding 永远不会被判为「当前有效裁决」）。
+NO_CHECKER_VERSION = "no-checker-installed"
 
 
 class FindingStore(Protocol):
@@ -171,9 +188,11 @@ def _exists(
     parsers: frozenset[str],
     _profile: SemanticsProfile | None,
 ) -> CheckerOutcome:
-    if not isinstance(subject, BgpRouteIdentity) or not isinstance(args, ExistsArgs):
-        raise ContractViolation("EXISTS checker received an incompatible subject or args")
-    return check_exists(subject, args, evidence, evaluation, parser_versions=parsers)
+    if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
+        return check_exists(subject, args, evidence, evaluation, parser_versions=parsers)
+    if isinstance(subject, IpRouteIdentity) and isinstance(args, ExistsArgs):
+        return check_ip_route_exists(subject, args, evidence, evaluation, parser_versions=parsers)
+    raise ContractViolation("EXISTS checker received an incompatible subject or args")
 
 
 def _equals(
@@ -466,7 +485,7 @@ class VerificationRuntime:
         domain = getattr(subject, "domain", None)
         # BGP 路由的检索键使用带查询语义的证明域：证据按覆盖域入库
         # （subject_key = 覆盖域），检索与 `route_support` 的判定域必须一致。
-        if isinstance(subject, BgpRouteIdentity):
+        if isinstance(subject, (BgpRouteIdentity, IpRouteIdentity)):
             domain = subject.proof_domain(default_route_query_semantics(subject.prefix))
         historical = evaluation.target_time is not None or evaluation.target_time_end is not None
         if isinstance(subject, RoutingPolicyIdentity) and isinstance(args, PolicyEvaluatesToArgs):
@@ -501,10 +520,43 @@ class VerificationRuntime:
         requirements: EvidenceRequirementPlan,
         parser_version: str | None = None,
     ) -> VerificationFinding:
+        r"""对单个原子断言求值，返回一条**内容寻址**的 Finding。
+
+        本方法是认识隔离的关键收口之一：**四种出口必须可区分**，且只有一种会
+        产生确定性真值（SDO-P0.2 / 审计 R-01）：
+
+        | 情形 | 出口 |
+        | --- | --- |
+        | 正常判定 | `TRUE` / `FALSE`、`INCONSISTENT`，或**带证据缺口**的 `UNKNOWN` |
+        | Checker 未注入 | `UNKNOWN` + `reason_code="CHECKER_UNAVAILABLE"` |
+        | Checker 执行异常 | `UNKNOWN` + `reason_code="CHECKER_EXECUTION_FAILED"` |
+        | 证据/语义版本不适用 | `UNKNOWN` + 既有 profile 原因码（`prepare_evidence` 已分类） |
+
+        谓词未注册是**第五种**情形，但它不在这里表达：`resolver.validate_claim()`
+        在更早的位置抛 `InvalidClaim`，被计划准入落成 `INVALID_CLAIM` 拒绝，
+        根本不进入本方法（见 `verification_admission.admit_verification_plan`）。
+
+        为什么"没有 Checker"不能抛异常（审计 R-01 的核心结论）：抛出
+        `UnsupportedCapability` 会同时破坏两件事——(a) 整轮诊断被中断，Agent
+        丢失"已提出的假设"与"缺口在哪"；(b) 调用方无法区分"能力缺失"与
+        "证据不足"，只能都当作失败。设计文档（§verification_host）明确写
+        "`UNKNOWN`（证据不足、**Checker 缺注入**、白名单拒收）**不算**回答"，
+        即"无 Checker"本就该是一条 UNKNOWN，而不是异常。
+        """
         subject, spec, args = self.resolver.validate_claim(claim)
         checker = self._checkers.get(spec.checker_id)
         if checker is None:
-            raise UnsupportedCapability(spec.checker_id)
+            return self._undecided(
+                claim,
+                evaluation,
+                case_id=case_id,
+                claim_id=claim_id,
+                reason_code=CHECKER_UNAVAILABLE,
+                detail=(
+                    f"predicate {spec.name.value} dispatches to checker "
+                    f"{spec.checker_id!r}, which is not installed"
+                ),
+            )
         records, invalid = self.prepare_evidence(subject, args, evaluation, case_id=case_id)
         parsers = (
             self.parser_versions
@@ -528,9 +580,27 @@ class VerificationRuntime:
                 reason = "PROFILE_PIN_MISSING"
         bundle = EvidenceBundle(case_id, records)
         if reason is None:
-            outcome = checker(
-                subject, args, bundle, evaluation, parsers, profile
-            )
+            try:
+                outcome = checker(
+                    subject, args, bundle, evaluation, parsers, profile
+                )
+            except ContractViolation:
+                # Checker 自检失败（主题/参数不适配、返回值不成立）是**确定性层
+                # 不变量破裂**的缺陷信号，必须保持响亮：把它降级成 UNKNOWN 会让
+                # 真实的实现缺陷永远藏在"未决"背后。
+                raise
+            except Exception as exc:
+                # 其余执行期异常（载荷形状突变、适配器返回意外值等）是**运行条件**，
+                # 属于"这次验证没跑成"，落 UNKNOWN + 结构化原因，绝不落 FALSE，
+                # 也不中断整轮诊断。
+                return self._undecided(
+                    claim,
+                    evaluation,
+                    case_id=case_id,
+                    claim_id=claim_id,
+                    reason_code=CHECKER_EXECUTION_FAILED,
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
         else:
             outcome = CheckerOutcome(
                 TruthValue.UNKNOWN,
@@ -580,6 +650,52 @@ class VerificationRuntime:
         # 内容哈希漂移”的自相矛盾。这里的决定性字段 = claim + 上下文 + 真值 +
         # 正/负/排除证据引用 + 结构化缺口 + Checker 版本；人类可读的 `unresolved_reason`
         # 只作辅助说明，不改变这条 Finding 的身份。
+        return self._commit(finding, case_id)
+
+    def _undecided(
+        self,
+        claim: AtomicClaim,
+        evaluation: EvaluationContext,
+        *,
+        case_id: str,
+        claim_id: str,
+        reason_code: str,
+        detail: str,
+    ) -> VerificationFinding:
+        r"""产出一条"**没有 Checker 得出过结论**"的 UNKNOWN Finding 并提交。
+
+        三条严格的边界（SDO-P0.2 / 审计 R-01）：
+
+        1. **不虚构执行身份**：`checker_id=None`、`checker_version` 用非版本哨兵
+           `NO_CHECKER_VERSION`。谓词规范里声明的 `spec.checker_id` / `spec.checker_version`
+           是"本应运行的实现"，不是"实际运行的实现"，写进这两个字段就是伪造
+           执行溯源。缺的是哪个 Checker，写在 `unresolved_reason`（不参与身份）
+           与 `reason_code`（参与身份）里。
+        2. **不虚构证据关系**：`evidence_refs` / 正负支撑引用全为空。哪怕本次
+           已经读到了 eligible 记录，也没有任何 Checker 消费过它们；把它们挂进
+           `evidence_refs` 会凭空造出"这条证据支撑过该命题"的关系。
+        3. **不推定真值**：`predicate_truth` 与 `assertion_truth` 恒为 `UNKNOWN`，
+           与 claim 极性无关——反向断言同样不成立，不得借极性翻成 `FALSE`。
+
+        由此得到的推论：该 Finding 的 `checker_implementation_version` 为 `None`，
+        因此 `VerificationHost._is_current_evaluation()` 永远不会把它判成"当前
+        有效裁决"，DECISIVE 义务不会因为"缺 Checker"而被自动完成。
+        """
+        finding = VerificationFinding(
+            finding_id="pending",
+            claim_id=claim_id,
+            evaluation=evaluation,
+            predicate_truth=TruthValue.UNKNOWN,
+            assertion_truth=assertion_truth(TruthValue.UNKNOWN, claim.polarity),
+            unresolved_reason=f"{reason_code} - {detail}",
+            reason_code=reason_code,
+            checker_id=None,
+            checker_version=NO_CHECKER_VERSION,
+        )
+        return self._commit(finding, case_id)
+
+    def _commit(self, finding: VerificationFinding, case_id: str) -> VerificationFinding:
+        """按决定性内容算出身份并幂等提交（同一决定性内容只存一条）。"""
         decisive = _decisive_content(finding)
         payload = json.dumps(
             [case_id, decisive],
