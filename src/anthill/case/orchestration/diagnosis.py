@@ -28,6 +28,7 @@ from anthill.case.orchestration.decision_admission import (
 )
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
+    RawObservationAlreadyAvailable,
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
@@ -1482,7 +1483,7 @@ async def run_diagnosis(
             allow_model_raw_output and not proposal.refresh_reason
             and diagnosis_read_key(admitted.request, epochs) in raw_reads
         ):
-            raise ContractViolation("RAW_OBSERVATION_ALREADY_AVAILABLE")
+            raise RawObservationAlreadyAvailable(admitted.request)
         return admitted
 
     def prepare_cli_read(
@@ -1908,12 +1909,24 @@ async def run_diagnosis(
                 if reason.startswith("CASE_REVISION_CONFLICT"):
                     decision_conflict = True
                 if verdict is None:
-                    verdict = _AdmissionVerdict(reason=reason, feedback={
+                    feedback: dict[str, JsonValue] = {
                         "stage": "HOST_ADMISSION",
                         "code": reason.partition(":")[0],
                         "reason": reason,
                         "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
-                    })
+                    }
+                    if isinstance(exc, RawObservationAlreadyAvailable) and access is not None:
+                        cached = read_results.get(diagnosis_read_key(exc.request, epochs))
+                        if cached is not None and (
+                            hint := access.archived_stdout_hint(cached.observation_id)
+                        ) is not None:
+                            feedback["existing_archive"] = hint
+                            feedback["allowed_corrections"] = [
+                                "Use inspect_evidence search with existing_archive observation_ids "
+                                "and stream to locate the relevant text, or read with a line or "
+                                "byte_range. Supply refresh_reason only when a new sample is needed.",
+                            ]
+                    verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
             if verdict.rejected_fault_targets or verdict.constraints:
                 payload["rejected_hypothesis_refs"] = list(verdict.rejected_hypothesis_refs)

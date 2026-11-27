@@ -81,16 +81,37 @@ def archive(tmp_path):
 
     trace = DiagnosisTrace(case.case_id, store)
 
-    def access(*, case_record: CaseRecord | None = None, actor: str = "diagnosis"):
+    def access(
+        *, case_record: CaseRecord | None = None, actor: str = "diagnosis",
+        allow_text: bool = True, permits_raw=None,
+    ):
         active = case_record or case
         return EvidenceAccess(
-            store=store, case=lambda: active, actor=actor, allow_text=True,
+            store=store, case=lambda: active, actor=actor, allow_text=allow_text,
             trace=trace, budget=BudgetLedger(dict(ACCESS_LIMITS)),
             epochs=ContextEpochs(config_epoch="e1"), remaining_seconds=lambda: 60,
             persist_budget=lambda _: None,
+            permits_raw=permits_raw,
         )
 
     return record, access, store, case
+
+
+def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
+    record, access, store, _ = archive
+    observation = record("obs:hint", b"alpha beta gamma")
+    other = _case(OTHER_CASE_ID, {"CE"})
+    with store.transaction() as tx:
+        tx.create(other)
+    observation_id = observation.observation_id
+    session = access()
+    assert session.archived_stdout_hint(observation_id) == {
+        "observation_ids": [observation_id], "stream": "stdout", "captured_bytes": 16,
+    }
+    assert not session.receipts
+    assert access(allow_text=False).archived_stdout_hint(observation_id) is None
+    assert access(permits_raw=lambda _: False).archived_stdout_hint(observation_id) is None
+    assert access(case_record=other).archived_stdout_hint(observation_id) is None
 
 
 def perform(session, **params):

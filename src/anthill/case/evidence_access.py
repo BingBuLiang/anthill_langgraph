@@ -146,6 +146,22 @@ class EvidenceAccess:
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
         return row, ref
 
+    def archived_stdout_hint(self, observation_id: str) -> dict[str, JsonValue] | None:
+        """Describe a reusable stream through the same authorization as a window read."""
+        if not self.allow_text:
+            return None
+        try:
+            _, ref = self._raw_ref(observation_id, "stdout")
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
+            return None
+        if not ref.capture_complete or not ref.captured_bytes:
+            return None
+        return {
+            "observation_ids": [observation_id],
+            "stream": ref.stream,
+            "captured_bytes": ref.captured_bytes,
+        }
+
     def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
         span = self.visible_span(span_id)
         if span is None:

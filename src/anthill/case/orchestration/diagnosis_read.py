@@ -55,6 +55,14 @@ class AdmittedDiagnosisRead:
         ), result
 
 
+class RawObservationAlreadyAvailable(ContractViolation):
+    def __init__(self, request: ReadRequest) -> None:
+        super().__init__(
+            "RAW_OBSERVATION_ALREADY_AVAILABLE: use current observation or explain the resample"
+        )
+        self.request = request
+
+
 def admit_diagnosis_read(
     *,
     case: CaseRecord,
@@ -134,9 +142,7 @@ def admit_cli_read(
     request, _ = gateway.admit_cli_request(raw_request)
     key = diagnosis_read_key(request, context.target_epochs)
     if key in raw_reads and not proposal.refresh_reason:
-        raise ContractViolation(
-            "RAW_OBSERVATION_ALREADY_AVAILABLE: use current observation or explain the resample"
-        )
+        raise RawObservationAlreadyAvailable(request)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)

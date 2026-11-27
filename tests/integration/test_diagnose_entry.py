@@ -3660,9 +3660,13 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
 
             if rev in {0, 1, 2}:
                 if rev == 2:
-                    assert payload["admission_feedback"]["code"] == (
-                        "RAW_OBSERVATION_ALREADY_AVAILABLE"
-                    )
+                    feedback = payload["admission_feedback"]
+                    assert feedback["code"] == "RAW_OBSERVATION_ALREADY_AVAILABLE"
+                    assert feedback["existing_archive"] == {
+                        "observation_ids": [ctx.read_feedback.observation_id],
+                        "stream": "stdout",
+                        "captured_bytes": len(raw.encode()),
+                    }
                 return schema.model_validate(turn | {
                     "read_network": {
                         "device": "CE" if rev < 2 else "ISP",
