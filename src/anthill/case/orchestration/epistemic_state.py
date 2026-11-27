@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from anthill.contracts.context_pack import (
     CriticalUnknownResolution,
@@ -46,12 +46,14 @@ from anthill.contracts.context_pack import (
     HypothesisStateSummary,
 )
 
-_CU_OPEN = "OPEN"
-_CU_RESOLVED = "RESOLVED"
+_CriticalUnknownStatus = Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED"]
+
+_CU_OPEN: _CriticalUnknownStatus = "OPEN"
+_CU_RESOLVED: _CriticalUnknownStatus = "RESOLVED"
 # 因**能力缺口**（无 Checker / Checker 执行异常 / 需求规则缺失 / 语义不支持）
 # 无法被验证的关键未知（SDO-P0.2 / 审计 R-01）。与 `OPEN` 的区别是"能不能靠
 # 继续取证解决"：`OPEN` 能，`BLOCKED` 不能。
-_CU_BLOCKED = "BLOCKED"
+_CU_BLOCKED: _CriticalUnknownStatus = "BLOCKED"
 
 # 升档/降档关键词集合（仅用于审计标注的方向分类，不做强弱打分）。
 _UPGRADE_ASSESSMENTS = frozenset({"STRENGTHENED", "SUPPORTED"})
@@ -79,6 +81,8 @@ class HypothesisSnapshot:
     span_refs: tuple[str, ...] = ()
     knowledge_refs: tuple[str, ...] = ()
     interpretation_refs: tuple[str, ...] = ()
+    evidence_assessment: str | None = None
+    assessment_basis_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +161,7 @@ class _CriticalUnknownTrack:
     questions: list[str] = field(default_factory=list)
     hypothesis_refs: tuple[str, ...] = ()
     observation_operation: str | None = None
-    status: str = _CU_OPEN
+    status: _CriticalUnknownStatus = _CU_OPEN
     blocked_reason: str | None = None
     resolutions: list[CriticalUnknownResolution] = field(default_factory=list)
 
@@ -313,6 +317,16 @@ class EpistemicState:
                 tuple(hypothesis.get("interpretation_refs", ())) if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "interpretation_refs", ()))
             )
+            evidence_assessment = (
+                hypothesis.get("evidence_assessment")
+                if isinstance(hypothesis, dict)
+                else getattr(hypothesis, "evidence_assessment", None)
+            )
+            assessment_basis_refs = (
+                tuple(hypothesis.get("assessment_basis_refs", ()))
+                if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "assessment_basis_refs", ()))
+            )
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
@@ -332,6 +346,8 @@ class EpistemicState:
                 or previous.unresolved_preconditions != unresolved_preconditions
                 or previous.most_specific_localization != most_specific_localization
                 or previous.alternative_to != alternative_to
+                or previous.evidence_assessment != evidence_assessment
+                or previous.assessment_basis_refs != assessment_basis_refs
             )
             if track is None:
                 track = _HypothesisTrack(ref=ref, first_revision=revision)
@@ -355,6 +371,8 @@ class EpistemicState:
                     unresolved_preconditions=unresolved_preconditions,
                     most_specific_localization=most_specific_localization,
                     alternative_to=alternative_to,
+                    evidence_assessment=evidence_assessment,
+                    assessment_basis_refs=assessment_basis_refs,
                     revision=revision,
                 )
                 track.history.append(snapshot)
@@ -514,6 +532,8 @@ class EpistemicState:
                 })),
                 most_specific_localization=track.current.most_specific_localization,
                 alternative_to=track.current.alternative_to,
+                evidence_assessment=track.current.evidence_assessment,
+                assessment_basis_refs=track.current.assessment_basis_refs,
                 audits=tuple(
                     HypothesisAssessmentAudit(
                         revision=audit.revision,

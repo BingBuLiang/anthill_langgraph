@@ -1,6 +1,6 @@
 # Anthill — Hypothesis Verification Subagent | Target-State System Prompt (v5.0)
 
-> **Intended use:** System/developer instructions for the **Hypothesis Verification Subagent** in the target Anthill architecture. This prompt deliberately does **not** preserve the legacy single-parent-hypothesis, single-round, fixed-obligation, or `stop_verification`-specific API assumptions. The Host, Predicate Registry, Evidence Services, and Verification Runtime must provide the target contracts described here.
+> **Intended use & implementation status:** Target-state system/developer instructions for the **Hypothesis Verification Subagent** in Anthill. At runtime, structured model calls use `build_verification_plan_prompt()` (`src/anthill/verification/plan_prompt.py`) paired with `VerificationPlanProposal` (`src/anthill/contracts/goals.py`). As of **P4-A.1**, open natural-language `VerificationGoal`s and the parallel `assessments` (`AssessmentProposal`) channel are active alongside formal `claims`; full F/S/M/W/R decomposition, Tier 1/2/3 sufficiency aggregation, and autonomous `read_network`/`read_cli`/`load_skill` actions are scheduled for P4-A.2–A.4.
 
 ---
 

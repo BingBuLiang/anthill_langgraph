@@ -30,6 +30,7 @@ from anthill.contracts.errors import BudgetExceeded, ContractViolation, Permissi
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentRecord,
     ClaimProposal,
     GoalResolutionStatus,
     ObligationStatus,
@@ -147,6 +148,11 @@ class VerificationHost:
         discovery_reads: Mapping[str, EvidenceQueryOption] | None = None,
         parser_version: str | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        has_span: Callable[[str], bool] | None = None,
+        available_finding_ids: Callable[[], Collection[str]] | None = None,
+        available_interpretation_refs: Callable[[], Collection[str]] | None = None,
+        grounded_interpretation_refs: Callable[[], Collection[str]] | None = None,
+        available_knowledge_refs: Callable[[], Collection[str]] | None = None,
     ) -> None:
         self.case = case
         self.active_scope = active_scope
@@ -159,6 +165,7 @@ class VerificationHost:
         self.evaluation_for = evaluation_for
         self._obligations: dict[str, dict[str, VerificationObligation]] = {}
         self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
+        self._assessments: dict[str, dict[str, AssessmentRecord]] = {}
         self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
         self._attempted: dict[str, set[ReadAttemptKey]] = {}
@@ -171,6 +178,11 @@ class VerificationHost:
             raise ValueError("Host parser version must be approved by the runtime")
         self.parser_version = parser_version
         self.now = now
+        self._has_span = has_span
+        self._available_finding_ids = available_finding_ids
+        self._available_interpretation_refs = available_interpretation_refs
+        self._grounded_interpretation_refs = grounded_interpretation_refs
+        self._available_knowledge_refs = available_knowledge_refs
         self._usage: dict[str, dict[BudgetResource, int]] = {}
         self.reports: dict[str, VerificationReport] = {}
         self._finding_claims: dict[str, AtomicClaim] = {}
@@ -258,6 +270,43 @@ class VerificationHost:
             ),
         )
 
+    def set_assessment_context(
+        self,
+        *,
+        has_span: Callable[[str], bool] | None = None,
+        available_finding_ids: Callable[[], Collection[str]] | None = None,
+        available_interpretation_refs: Callable[[], Collection[str]] | None = None,
+        grounded_interpretation_refs: Callable[[], Collection[str]] | None = None,
+        available_knowledge_refs: Callable[[], Collection[str]] | None = None,
+    ) -> None:
+        """Bind Host-authoritative context callbacks for AssessmentProposal admission."""
+        if has_span is not None:
+            self._has_span = has_span
+        if available_finding_ids is not None:
+            self._available_finding_ids = available_finding_ids
+        if available_interpretation_refs is not None:
+            self._available_interpretation_refs = available_interpretation_refs
+        if grounded_interpretation_refs is not None:
+            self._grounded_interpretation_refs = grounded_interpretation_refs
+        if available_knowledge_refs is not None:
+            self._available_knowledge_refs = available_knowledge_refs
+
+    def assessments(self, assignment: VerificationAssignment) -> tuple[AssessmentRecord, ...]:
+        """Return Host-admitted assessments for the given assignment."""
+        records = self._assessments.get(assignment.assignment_ref, {})
+        return tuple(item.model_copy(deep=True) for item in records.values())
+
+    def _current_finding_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
+        ids = {
+            finding.finding_id
+            for finding_id, claim in self._finding_claims.items()
+            if (finding := self.runtime.committed_finding(finding_id)) is not None
+            and self.current_findings(assignment, ((claim, finding),))
+        }
+        if self._available_finding_ids is not None:
+            ids.update(self._available_finding_ids())
+        return frozenset(ids)
+
     def admit(
         self, assignment: VerificationAssignment, proposal: VerificationPlanProposal
     ) -> PlanAdmissionResult:
@@ -292,6 +341,23 @@ class VerificationHost:
                 assignment, claim_id, evaluation,
             ),
             lease_usage=self._usage[assignment.budget.lease_ref],
+            has_span=self._has_span,
+            available_finding_ids=self._current_finding_ids(assignment),
+            available_interpretation_refs=(
+                self._available_interpretation_refs()
+                if self._available_interpretation_refs is not None
+                else ()
+            ),
+            grounded_interpretation_refs=(
+                self._grounded_interpretation_refs()
+                if self._grounded_interpretation_refs is not None
+                else ()
+            ),
+            available_knowledge_refs=(
+                self._available_knowledge_refs()
+                if self._available_knowledge_refs is not None
+                else ()
+            ),
         )
         if result.plan_error is not None:
             return result
@@ -404,6 +470,10 @@ class VerificationHost:
                 rejected.append(AdmissionIssue(
                     "RETRY_NOT_ELIGIBLE", f"No retryable timeout for {ref}.",
                 ))
+        if result.accepted_assessments:
+            stored = self._assessments.setdefault(assignment.assignment_ref, {})
+            for rec in result.accepted_assessments:
+                stored.setdefault(rec.assessment_id, rec.model_copy(deep=True))
         return replace(result, accepted=tuple(accepted), rejected=tuple(rejected))
 
     def _transition(
@@ -960,9 +1030,12 @@ class VerificationHost:
         assignment = self._assignments.get(report.assignment_ref)
         if assignment is None:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
-        if (report.assignment_ref, report.goal_id, report.case_id) != (
-            assignment.assignment_ref, assignment.goal.goal_id, self.case.case_id,
-        ) or report.obligations != self.obligations(assignment):
+        if (
+            (report.assignment_ref, report.goal_id, report.case_id)
+            != (assignment.assignment_ref, assignment.goal.goal_id, self.case.case_id)
+            or report.obligations != self.obligations(assignment)
+            or report.accepted_assessments != self.assessments(assignment)
+        ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.status is GoalResolutionStatus.ANSWERED:
             findings = tuple(

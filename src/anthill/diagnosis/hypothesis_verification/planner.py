@@ -11,6 +11,7 @@ from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentRecord,
     VerificationAssignment,
     VerificationGoal,
     VerificationObligation,
@@ -34,6 +35,8 @@ class VerificationProgress:
     obligations: tuple[VerificationObligation, ...] = ()
     remaining_budget: dict[str, int] = field(default_factory=dict)
     requirements: tuple[dict[str, object], ...] = ()
+    admitted_assessments: tuple[AssessmentRecord, ...] = ()
+    rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
 
 
 class PlannerExhausted(Exception):

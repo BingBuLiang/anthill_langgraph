@@ -427,6 +427,8 @@ class HypothesisStateSummary(StrictModel):
     necessary_unknown_refs: tuple[str, ...] = ()
     most_specific_localization: str | None = None
     alternative_to: tuple[str, ...] = ()
+    evidence_assessment: str | None = None
+    assessment_basis_refs: tuple[str, ...] = ()
     audits: tuple[HypothesisAssessmentAudit, ...] = ()
     first_revision: int = 0
     last_revision: int = 0

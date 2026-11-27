@@ -1,0 +1,574 @@
+"""Unit tests for SDO-P4-A.1: Open Verification Goal and Dual-path Admission."""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from datetime import UTC, datetime, timedelta
+from typing import TypeVar
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.verification_admission import (
+    issue_verification_assignment,
+)
+from anthill.case.orchestration.verification_host import VerificationHost, goal_is_answered
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
+from anthill.contracts.context_pack import (
+    ContextEpochs,
+)
+from anthill.contracts.enums import (
+    BudgetResource,
+    CaseStatus,
+)
+from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.goals import (
+    AssessmentProposal,
+    GoalResolutionStatus,
+    VerificationGoal,
+    VerificationPlanProposal,
+    VerificationPurpose,
+)
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
+from anthill.diagnosis.hypothesis_verification.planner import (
+    FakeVerificationPlanner,
+    ModelVerificationPlanner,
+)
+from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.capabilities import containerlab_capabilities
+from anthill.verification.checkers.runtime import VerificationRuntime
+from anthill.verification.predicates import build_first_registry
+from anthill.verification.requirements import EvidenceRequirementResolver
+
+TModel = TypeVar("TModel", bound=BaseModel)
+NOW = datetime(2026, 11, 27, tzinfo=UTC)
+
+
+def _case_and_scope(case_id: str = "case:p4a1") -> tuple[CaseRecord, InvestigationScope]:
+    task = TaskContract(
+        question="Does CE-ISP MTU mismatch cause OSPF ExStart?",
+        goal=DiagnosisGoal(
+            symptoms=(
+                ReportedSymptom(
+                    symptom_id="sym-1",
+                    description="OSPF ExStart between CE and ISP",
+                    object_hints=("CE", "ISP"),
+                ),
+            )
+        ),
+        readable_devices=frozenset({"CE", "ISP"}),
+        allowed_operations=frozenset({"READ_BGP_ROUTE", "READ_CLI"}),
+    )
+    case = CaseRecord(
+        case_id=case_id,
+        status=CaseStatus.RUNNING,
+        task=task,
+    )
+    scope = InvestigationScope(
+        scope_id=f"scope:{case_id}",
+        case_id=case_id,
+        targets=(
+            InvestigationTarget(device="CE"),
+            InvestigationTarget(device="ISP"),
+        ),
+        protocol_domains=frozenset({"ospf", "bgp"}),
+        revision=0,
+    )
+    return case, scope
+
+
+def _open_goal(case_id: str = "case:p4a1", scope_id: str = "scope:case:p4a1") -> VerificationGoal:
+    return VerificationGoal(
+        goal_id="goal:open-1",
+        case_id=case_id,
+        diagnosis_revision=0,
+        question="Whether CE and ISP interface MTU mismatch causes OSPF ExStart?",
+        purpose=VerificationPurpose.CONFIRM_MECHANISM,
+        requested_scope_ref=scope_id,
+        evaluation_context_ref=f"eval:{case_id}",
+        hypothesis_refs=("h-mtu",),
+        critical_unknown_refs=(),
+        expected_decision_impact="Determine whether MTU mismatch holds on CE-ISP link.",
+    )
+
+
+def _host_env(
+    *,
+    case: CaseRecord,
+    scope: InvestigationScope,
+    goal: VerificationGoal,
+    requested_operations: tuple[str, ...] = (),
+    checker_ids: Collection[str] | None = None,
+    has_span=None,
+    available_knowledge_refs=None,
+    available_interpretation_refs=None,
+    grounded_interpretation_refs=None,
+) -> tuple[VerificationHost, object, BudgetLedger, ReadPermissionPolicy]:
+    caps = containerlab_capabilities()
+    predicates = build_first_registry()
+    resolver = EvidenceRequirementResolver(caps, predicates=predicates)
+    ledger = InMemoryEvidenceLedger()
+    from anthill.verification.checkers.runtime import MemoryFindingStore
+
+    store = MemoryFindingStore()
+    runtime = VerificationRuntime(
+        resolver=resolver,
+        ledger=ledger,
+        store=store,
+        parser_versions=frozenset({"containerlab-frr-v1"}),
+        **({"checkers": checker_ids} if checker_ids is not None else {}),
+    )
+    budget = BudgetLedger(
+        {
+            BudgetResource.VERIFY_STEP: 5,
+            BudgetResource.NETWORK_READ: 5,
+            BudgetResource.LLM_CALL: 5,
+            BudgetResource.EVIDENCE_ACCESS: 5,
+        }
+    )
+    perms = ReadPermissionPolicy(
+        set(case.task.allowed_operations), set(case.task.denied_operations)
+    )
+    assignment = issue_verification_assignment(
+        goal=goal,
+        case=case,
+        requested_scope=scope,
+        active_scope=scope,
+        granted_scope=scope,
+        requested_operations=requested_operations,
+        host_authorized_operations=case.task.allowed_operations,
+        installed_operations=caps.operations,
+        case_budget=budget,
+        quotas={BudgetResource.VERIFY_STEP: 3, BudgetResource.NETWORK_READ: 3},
+        assignment_ref="assign:1",
+        authorization_ref="auth:1",
+        budget_lease_ref="lease:1",
+        now=NOW,
+        deadline=NOW + timedelta(minutes=5),
+        wall_time_seconds=300,
+    )
+    host = VerificationHost(
+        case=case,
+        active_scope=scope,
+        diagnosis_revision=0,
+        assignments={assignment.assignment_ref: assignment},
+        budget=budget,
+        permissions=perms,
+        runtime=runtime,
+        evaluation_for=lambda _: EvaluationContext(
+            config_epoch="cfg:1", state_epoch="st:1", checker_model_version="bgp-route-v1"
+        ),
+        now=lambda: NOW + timedelta(seconds=1),
+        has_span=has_span,
+        available_knowledge_refs=available_knowledge_refs,
+        available_interpretation_refs=available_interpretation_refs,
+        grounded_interpretation_refs=grounded_interpretation_refs,
+    )
+    return host, assignment, budget, perms
+
+
+# --------------------------------------------------------------------------- #
+# A. Goal & Assignment
+# --------------------------------------------------------------------------- #
+
+
+def test_open_goal_without_cu_and_without_requested_operation() -> None:
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    assert goal.critical_unknown_refs == ()
+    assert goal.hypothesis_refs == ("h-mtu",)
+
+    call = VerificationCall(
+        goal={
+            "question": goal.question,
+            "purpose": "CONFIRM_MECHANISM",
+            "hypothesis_refs": ["h-mtu"],
+        },
+        requested_operation=None,
+        targets=[{"device": "CE"}],
+    )
+    assert call.requested_operation is None
+
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=goal, requested_operations=()
+    )
+    assert assignment.allowed_operations == frozenset()
+    assert assignment.granted_scope.devices == frozenset({"CE", "ISP"})
+    assert assignment.budget.quotas
+
+
+# --------------------------------------------------------------------------- #
+# B. Dual-path Contract & StrictModel Isolation
+# --------------------------------------------------------------------------- #
+
+
+def test_dual_path_plan_envelope_rules() -> None:
+    # assessments-only is valid
+    plan = VerificationPlanProposal.model_validate(
+        {
+            "goal_id": "goal:open-1",
+            "assessments": [
+                {
+                    "statement": "CE eth0 MTU is 1500.",
+                    "assessment": "SUPPORTED",
+                    "span_refs": ["span:1"],
+                    "explanation": "Observed mtu 1500 in span:1.",
+                }
+            ],
+        }
+    )
+    assert len(plan.assessments) == 1
+    assert plan.claims == []
+
+    # inspect_evidence cannot mix with assessments
+    with pytest.raises(ValidationError, match="Separate evidence access"):
+        VerificationPlanProposal.model_validate(
+            {
+                "goal_id": "goal:open-1",
+                "inspect_evidence": {"operation": "list_observations"},
+                "assessments": [
+                    {
+                        "statement": "CE eth0 MTU is 1500.",
+                        "assessment": "UNRESOLVED",
+                        "explanation": "Pending.",
+                    }
+                ],
+            }
+        )
+
+    # stopping_rationale cannot mix with assessments
+    with pytest.raises(ValidationError, match="Stopping proposal cannot include new work"):
+        VerificationPlanProposal.model_validate(
+            {
+                "goal_id": "goal:open-1",
+                "stopping_rationale": "Done.",
+                "assessments": [
+                    {
+                        "statement": "CE eth0 MTU is 1500.",
+                        "assessment": "UNRESOLVED",
+                        "explanation": "Pending.",
+                    }
+                ],
+            }
+        )
+
+
+def test_assessment_proposal_forbids_authority_fields() -> None:
+    for forbidden in (
+        {"authority": "runtime"},
+        {"producer_ref": "checker:x"},
+        {"case_id": "case:other"},
+        {"truth_value": "TRUE"},
+        {"overall_assessment": "SUPPORTED"},
+        {"conclude_eligible": True},
+    ):
+        with pytest.raises(ValidationError):
+            AssessmentProposal.model_validate(
+                {
+                    "statement": "CE eth0 MTU is 1500.",
+                    "assessment": "SUPPORTED",
+                    "span_refs": ["span:1"],
+                    "explanation": "Observed.",
+                    **forbidden,
+                }
+            )
+
+
+# --------------------------------------------------------------------------- #
+# C. Assessment References & Field Evidence Grounding
+# --------------------------------------------------------------------------- #
+
+
+def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(
+        case=case,
+        scope=scope,
+        goal=goal,
+        has_span=lambda ref: ref == "span:valid",
+        available_knowledge_refs=lambda: ("diagnostic.ospf:mtu@1#abc",),
+        available_interpretation_refs=lambda: ("interp:grounded", "interp:ungrounded"),
+        grounded_interpretation_refs=lambda: ("interp:grounded",),
+    )
+    host.begin(assignment)
+    try:
+        # 1. Skill-only SUPPORTED -> rejected (SKILL_ONLY_ASSESSMENT_REJECTED)
+        res = host.admit(
+            assignment,
+            VerificationPlanProposal.model_validate(
+                {
+                    "goal_id": goal.goal_id,
+                    "assessments": [
+                        {
+                            "statement": "OSPF ExStart is caused by MTU mismatch.",
+                            "assessment": "SUPPORTED",
+                            "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
+                            "explanation": "Skill says ExStart means MTU mismatch.",
+                        }
+                    ],
+                }
+            ),
+        )
+        assert not res.accepted_assessments
+        assert len(res.rejected_assessments) == 1
+        assert res.rejected_assessments[0].code == "SKILL_ONLY_ASSESSMENT_REJECTED"
+
+        # 2. Non-existent span -> rejected (INVALID_SPAN_REFERENCE)
+        res2 = host.admit(
+            assignment,
+            VerificationPlanProposal.model_validate(
+                {
+                    "goal_id": goal.goal_id,
+                    "assessments": [
+                        {
+                            "statement": "CE eth0 MTU is 1500.",
+                            "assessment": "SUPPORTED",
+                            "span_refs": ["span:forged"],
+                            "explanation": "Forged span.",
+                        }
+                    ],
+                }
+            ),
+        )
+        assert not res2.accepted_assessments
+        assert res2.rejected_assessments[0].code == "INVALID_SPAN_REFERENCE"
+
+        # 3. Valid span + valid knowledge -> accepted with Host-bound authority='agent'
+        res3 = host.admit(
+            assignment,
+            VerificationPlanProposal.model_validate(
+                {
+                    "goal_id": goal.goal_id,
+                    "assessments": [
+                        {
+                            "statement": "CE eth0 MTU is 1500.",
+                            "assessment": "SUPPORTED",
+                            "span_refs": ["span:valid"],
+                            "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
+                            "addresses_refs": ["h-mtu"],
+                            "explanation": "Observed mtu=1500 in committed span:valid.",
+                        }
+                    ],
+                }
+            ),
+        )
+        assert len(res3.accepted_assessments) == 1
+        rec = res3.accepted_assessments[0]
+        assert rec.authority == "agent"
+        assert rec.producer_ref == assignment.assignment_ref
+        assert rec.checker_id is None
+        assert rec.case_id == case.case_id
+        assert rec.goal_id == goal.goal_id
+    finally:
+        host.close(assignment)
+
+
+# --------------------------------------------------------------------------- #
+# D & E. Two Gaps Decoupling, Agent Loop, and Report Isolation
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_agent_handles_checker_unavailable_alongside_assessment() -> None:
+    case, scope = _case_and_scope()
+    scope = InvestigationScope(
+        scope_id=scope.scope_id,
+        case_id=case.case_id,
+        targets=(
+            InvestigationTarget(
+                device="CE", vrf="default", afi_safi="ipv4", table="loc_rib", prefix="10.10.10.0/24"
+            ),
+            InvestigationTarget(device="ISP"),
+        ),
+        protocol_domains=frozenset({"ospf", "bgp"}),
+        revision=0,
+    )
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(
+        case=case,
+        scope=scope,
+        goal=goal,
+        requested_operations=("READ_BGP_ROUTE",),
+        checker_ids=(),
+        has_span=lambda ref: ref == "span:ce-mtu",
+    )
+    hybrid_plan = VerificationPlanProposal.model_validate(
+        {
+            "goal_id": goal.goal_id,
+            "claims": [
+                {
+                    "role": "DECISIVE",
+                    "relevance": "Check BGP route.",
+                    "addresses_refs": ["h-mtu"],
+                    "claim": {
+                        "predicate": "EXISTS",
+                        "subject": {
+                            "object_type": "BGP_ROUTE",
+                            "identity": {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": "10.10.10.0/24",
+                            },
+                        },
+                        "scope": {"device": "CE"},
+                    },
+                }
+            ],
+            "assessments": [
+                {
+                    "statement": "CE eth0 MTU is 1500.",
+                    "assessment": "SUPPORTED",
+                    "span_refs": ["span:ce-mtu"],
+                    "addresses_refs": ["h-mtu"],
+                    "explanation": "Observed in span:ce-mtu.",
+                }
+            ],
+        }
+    )
+    agent = HypothesisVerificationAgent(
+        planner=FakeVerificationPlanner([hybrid_plan]),
+        host=host,
+        gateway=FakeReadGateway({}),
+        interpreter=ObservationInterpreter(containerlab_capabilities()),
+        retry_rejected_claims=True,
+    )
+    report = await agent.run(assignment)
+
+    assert "CHECKER_UNAVAILABLE" in report.reason_codes
+    assert len(report.accepted_assessments) == 1
+    assert report.open_assessment_status == "ADMITTED"
+    assert report.finding_refs == ()
+    assert report.current_finding_refs == ()
+    assert report.status is GoalResolutionStatus.UNRESOLVED
+    assert not goal_is_answered(host.required_claim_ids(assignment), ())
+
+
+@pytest.mark.asyncio
+async def test_receive_report_rejects_spoofed_assessments() -> None:
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=goal, has_span=lambda ref: ref == "span:1"
+    )
+    agent = HypothesisVerificationAgent(
+        planner=FakeVerificationPlanner(
+            [
+                VerificationPlanProposal.model_validate(
+                    {
+                        "goal_id": goal.goal_id,
+                        "assessments": [
+                            {
+                                "statement": "CE eth0 MTU is 1500.",
+                                "assessment": "SUPPORTED",
+                                "span_refs": ["span:1"],
+                                "explanation": "Observed.",
+                            }
+                        ],
+                    }
+                )
+            ]
+        ),
+        host=host,
+        gateway=FakeReadGateway({}),
+        interpreter=ObservationInterpreter(containerlab_capabilities()),
+    )
+    report = await agent.run(assignment)
+    spoofed = report.model_copy(update={"accepted_assessments": ()})
+    with pytest.raises(PermissionDenied, match="VERIFICATION_REPORT_MISMATCH"):
+        host.receive_report(spoofed)
+
+
+# --------------------------------------------------------------------------- #
+# F. Production Model Prompt & StructuredModel Integration
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_model_verification_planner_receives_open_assessment_prompt_and_schema() -> None:
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=goal, has_span=lambda ref: ref == "span:ce-mtu"
+    )
+    seen_instructions: list[str] = []
+    seen_schemas: list[type[BaseModel]] = []
+
+    class _CapturingModel(StructuredModel):
+        async def propose(
+            self,
+            role: str,
+            instructions: str,
+            payload: object,
+            schema: type[TModel],
+        ) -> TModel:
+            seen_instructions.append(instructions)
+            seen_schemas.append(schema)
+            return schema.model_validate(
+                {
+                    "goal_id": goal.goal_id,
+                    "assessments": [
+                        {
+                            "statement": "CE eth0 MTU is 1500.",
+                            "assessment": "SUPPORTED",
+                            "span_refs": ["span:ce-mtu"],
+                            "addresses_refs": ["h-mtu"],
+                            "explanation": "Grounded in span:ce-mtu.",
+                        }
+                    ],
+                }
+            )
+
+    from anthill.case.context import initial_case_context
+    from anthill.case.context_pack import build_context_pack
+    from anthill.network.context import initial_network_context
+
+    context = build_context_pack(
+        case=case,
+        scope=scope,
+        context=initial_case_context(case_id=case.case_id, scope=scope),
+        network_view=initial_network_context(case.case_id),
+        epochs=ContextEpochs(),
+        ledger=host.runtime.ledger,
+        findings=(),
+        capabilities=containerlab_capabilities(),
+        budget=BudgetLedger({BudgetResource.VERIFY_STEP: 3}),
+        budget_stage="VERIFICATION",
+    )
+    recorded = []
+    planner = ModelVerificationPlanner(
+        _CapturingModel(),
+        assignment,
+        host.runtime,
+        context,
+        record=lambda kind, prop: recorded.append((kind, prop)),
+    )
+    agent = HypothesisVerificationAgent(
+        planner=planner,
+        host=host,
+        gateway=FakeReadGateway({}),
+        interpreter=ObservationInterpreter(containerlab_capabilities()),
+    )
+    report = await agent.run(assignment)
+
+    assert seen_instructions
+    prompt_text = seen_instructions[0]
+    assert "assessments" in prompt_text
+    assert "Never force-fit" in prompt_text
+    assert "Domain knowledge" in prompt_text
+    assert "span_refs" in prompt_text
+    assert seen_schemas[0] is VerificationPlanProposal
+    assert "assessments" in VerificationPlanProposal.model_json_schema()["properties"]
+    assert report.open_assessment_status == "ADMITTED"
+    assert len(report.accepted_assessments) == 1
+    assert report.stop_reason == "ASSESSMENTS_RECORDED"

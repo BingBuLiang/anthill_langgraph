@@ -7,7 +7,7 @@ from ipaddress import ip_address
 from json import dumps, loads
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -98,6 +98,7 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentRecord,
     GoalResolutionStatus,
     VerificationGoal,
     VerificationGoalProposal,
@@ -566,14 +567,30 @@ def _review_turn(
 
 
 def _goal_reference_issue(
-    goal: VerificationGoal, turn: DiagnosisTurn, context: ContextPack, goal_ids: set[str]
+    goal: VerificationGoal,
+    turn: DiagnosisTurn,
+    context: ContextPack,
+    goal_ids: set[str],
+    *,
+    require_critical_unknown: bool = True,
 ) -> VerificationReferenceIssue | None:
-    if not goal.critical_unknown_refs:
+    if require_critical_unknown and not goal.critical_unknown_refs:
         return VerificationReferenceIssue(
             field="goal.critical_unknown_refs",
             code="MISSING_GOAL_REFERENCE",
             invalid_refs=(),
             reference_source="reference at least one new or committed critical_unknown",
+        )
+    if not require_critical_unknown and not (
+        goal.critical_unknown_refs or goal.hypothesis_refs
+    ):
+        return VerificationReferenceIssue(
+            field="goal.hypothesis_refs",
+            code="MISSING_GOAL_REFERENCE",
+            invalid_refs=(),
+            reference_source=(
+                "reference at least one new or committed hypothesis or critical_unknown"
+            ),
         )
     active_evidence = {
         item.evidence_id: item.subject_key
@@ -923,7 +940,13 @@ async def run_diagnosis(
         [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
     ],
     assemble: Callable[
-        [InvestigationScope, VerificationGoal, Sequence[InvestigationTarget], BudgetLedger, str],
+        [
+            InvestigationScope,
+            VerificationGoal,
+            Sequence[InvestigationTarget],
+            BudgetLedger,
+            str | None,
+        ],
         "_Assembly",
     ],
     persist_material: Callable[
@@ -987,6 +1010,7 @@ async def run_diagnosis(
     known_resolved: set[tuple[object, ...]] = set()
     # L4-P1 持久认识状态：假设/关键未知的跨轮生命周期（宿主侧确定性投影）。
     epistemic = EpistemicState(case_id=case.case_id)
+    admitted_assessments: dict[str, AssessmentRecord] = {}
     no_progress = 0
     installed_verification_operations = VERIFICATION_OPERATIONS & capabilities.operations
     verification_operations = (
@@ -1496,6 +1520,24 @@ async def run_diagnosis(
                     }
                     if not set(hyp.necessary_unknown_refs) <= associated:
                         raise ContractViolation(f"INVALID_NECESSARY_UNKNOWN_REFERENCE: {hyp.ref}")
+                    if hyp.evidence_assessment in {"SUPPORTED", "REFUTED", "PROVISIONAL"}:
+                        raise ContractViolation(
+                            f"UNAUTHORIZED_EVIDENCE_ASSESSMENT: {hyp.ref} cannot self-assert "
+                            f"overall {hyp.evidence_assessment} without Host sufficiency aggregation"
+                        )
+                    for basis_ref in hyp.assessment_basis_refs:
+                        rec = admitted_assessments.get(basis_ref)
+                        if rec is None or rec.case_id != case.case_id:
+                            raise ContractViolation(
+                                f"INVALID_ASSESSMENT_BASIS_REF: {basis_ref}"
+                            )
+                        if (
+                            rec.proposal.addresses_refs
+                            and hyp.ref not in rec.proposal.addresses_refs
+                        ):
+                            raise ContractViolation(
+                                f"ASSESSMENT_BASIS_HYPOTHESIS_MISMATCH: {basis_ref}"
+                            )
                 if turn.read_network is not None:
                     admitted_read = prepare_read(
                         turn.read_network, context, set(projected.hypothesis_refs), read_seconds(),
@@ -1555,7 +1597,11 @@ async def run_diagnosis(
                         if not proposal.investigation_value:
                             raise ContractViolation("CONTINUE_REQUIRES_DECISION_VALUE")
                         call = turn.verify_hypothesis
-                        if call and call.requested_operation not in verification_operations:
+                        if (
+                            call
+                            and call.requested_operation is not None
+                            and call.requested_operation not in verification_operations
+                        ):
                             raise ContractViolation("CONTINUE_CAPABILITY_UNAVAILABLE")
                         if call:
                             if any(
@@ -1571,7 +1617,13 @@ async def run_diagnosis(
                                 scope_id=context.investigation_scope.scope_id,
                                 goal_ids=goal_ids,
                             )
-                            issue = _goal_reference_issue(bound_goal, turn, context, goal_ids)
+                            issue = _goal_reference_issue(
+                                bound_goal,
+                                turn,
+                                context,
+                                goal_ids,
+                                require_critical_unknown=call.requested_operation is not None,
+                            )
                             if issue is not None:
                                 verdict = _AdmissionVerdict(
                                     reason=f"CONTINUE_INVALID_GOAL_REFERENCE: {issue.field}",
@@ -2186,23 +2238,37 @@ async def run_diagnosis(
             )
             trace.record("verification_report", report)
             record_progress(
-                capability_gaps=(call.requested_operation,) if stop == "UNSUPPORTED" else (),
+                capability_gaps=(
+                    (call.requested_operation,)
+                    if stop == "UNSUPPORTED" and call.requested_operation is not None
+                    else ()
+                ),
                 outcome=stop,
                 turn=turn,
             )
             return report
 
-        issue = _goal_reference_issue(goal, turn, context, goal_ids)
+        issue = _goal_reference_issue(
+            goal,
+            turn,
+            context,
+            goal_ids,
+            require_critical_unknown=call.requested_operation is not None,
+        )
         if issue is not None:
             return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
         addressed = tuple(
             item for item in context.epistemic_state.critical_unknowns
             if item.ref in goal.critical_unknown_refs
         )
-        mismatched = tuple(
-            item.ref
-            for item in addressed
-            if item.observation_operation not in {None, call.requested_operation}
+        mismatched = (
+            tuple(
+                item.ref
+                for item in addressed
+                if item.observation_operation not in {None, call.requested_operation}
+            )
+            if call.requested_operation is not None
+            else ()
         )
         if mismatched:
             return blocked(
@@ -2228,15 +2294,16 @@ async def run_diagnosis(
                 ),
             )
         try:
-            if call.requested_operation not in installed_verification_operations:
-                raise UnsupportedCapability(
-                    f"No end-to-end checker and read path for {call.requested_operation}"
-                )
-            if call.requested_operation not in verification_operations:
-                raise PermissionDenied(f"READ_NOT_AUTHORIZED: {call.requested_operation}")
-            route_issue = _route_input_issue(call, case, scope, ledger, epochs)
-            if route_issue is not None:
-                return blocked("INVALID_REFERENCE", route_issue.reference_source, route_issue)
+            if call.requested_operation is not None:
+                if call.requested_operation not in installed_verification_operations:
+                    raise UnsupportedCapability(
+                        f"No end-to-end checker and read path for {call.requested_operation}"
+                    )
+                if call.requested_operation not in verification_operations:
+                    raise PermissionDenied(f"READ_NOT_AUTHORIZED: {call.requested_operation}")
+                route_issue = _route_input_issue(call, case, scope, ledger, epochs)
+                if route_issue is not None:
+                    return blocked("INVALID_REFERENCE", route_issue.reference_source, route_issue)
             for target in call.targets:
                 if not case.task.can_read(target.device):
                     raise PermissionDenied(f"READ_NOT_AUTHORIZED: {target.device}")
@@ -2245,22 +2312,23 @@ async def run_diagnosis(
                         f"OUTSIDE_INVESTIGATION_SCOPE: {target.device}; use revise_scope "
                         "with a task-related rationale and the current scope revision"
                     )
-                required = _BGP_VERIFICATION_SELECTORS.get(call.requested_operation, ())
-                if missing := [field for field in required if not getattr(target, field)]:
-                    raise ContractViolation(
-                        f"INCOMPLETE_VERIFICATION_TARGET: {target.device} needs "
-                        f"{', '.join(missing)} for {call.requested_operation}"
-                    )
-                if call.requested_operation in (READ_BGP_ROUTE, READ_IP_ROUTE):
-                    try:
-                        _ROUTE_PREFIX.validate_python(target.prefix)
-                    except ValidationError as exc:
+                if call.requested_operation is not None:
+                    required = _BGP_VERIFICATION_SELECTORS.get(call.requested_operation, ())
+                    if missing := [field for field in required if not getattr(target, field)]:
                         raise ContractViolation(
-                            f"INVALID_VERIFICATION_TARGET: {target.device} prefix "
-                            f"{target.prefix!r} must be a CIDR with zero host bits. "
-                            "For a destination address use /32 (IPv4) or /128 (IPv6); "
-                            "for an exact route use the canonical network prefix."
-                        ) from exc
+                            f"INCOMPLETE_VERIFICATION_TARGET: {target.device} needs "
+                            f"{', '.join(missing)} for {call.requested_operation}"
+                        )
+                    if call.requested_operation in (READ_BGP_ROUTE, READ_IP_ROUTE):
+                        try:
+                            _ROUTE_PREFIX.validate_python(target.prefix)
+                        except ValidationError as exc:
+                            raise ContractViolation(
+                                f"INVALID_VERIFICATION_TARGET: {target.device} prefix "
+                                f"{target.prefix!r} must be a CIDR with zero host bits. "
+                                "For a destination address use /32 (IPv4) or /128 (IPv6); "
+                                "for an exact route use the canonical network prefix."
+                            ) from exc
                 if target.peer is not None:
                     try:
                         ip_address(target.peer)
@@ -2313,6 +2381,19 @@ async def run_diagnosis(
         verifier_access = local_access(
             assembly.assignment.assignment_ref,
             lambda: min(read_seconds(), assembly.host.remaining_seconds(assembly.assignment)),
+        )
+        assembly.host.set_assessment_context(
+            has_span=verifier_access.has_span if verifier_access else None,
+            available_finding_ids=lambda: tuple(
+                finding.finding_id for _, finding in current_pairs()
+            ),
+            available_interpretation_refs=lambda: epistemic.interpretation_refs,
+            grounded_interpretation_refs=lambda: tuple(
+                row["ref"] for row in epistemic.interpretations() if row["span_refs"]
+            ),
+            available_knowledge_refs=lambda: tuple(
+                {*skill_state._historical_slices, *skill_state._ref_aliases}
+            ),
         )
         planner = ModelVerificationPlanner(
             model,
@@ -2451,10 +2532,14 @@ async def run_diagnosis(
                     reason="; ".join(capability_reasons),
                     revision=goal.diagnosis_revision,
                 )
+            for rec in report.accepted_assessments:
+                admitted_assessments[rec.assessment_id] = rec
             record_progress(
                 resolved_goal=resolved_goal,
+                new_material=bool(report.accepted_assessments),
                 capability_gaps=tuple(
-                    f"{call.requested_operation}:{code}" for code in capability_reasons
+                    f"{call.requested_operation or 'OPEN_ASSESSMENT'}:{code}"
+                    for code in capability_reasons
                 ),
                 outcome=(
                     "INVALID_REFERENCE"
@@ -2633,26 +2718,30 @@ async def run_diagnosis(
             item.ref: [ref for ref in item.supported_findings if ref in terminal_refs]
             for item in _l5_input.hypotheses
         },
-        "open_critical_unknowns": [
-            item.model_dump(mode="json") for item in _l5_input.unresolved_critical_unknowns
-        ],
+        "open_critical_unknowns": cast(
+            list[JsonValue],
+            [item.model_dump(mode="json") for item in _l5_input.unresolved_critical_unknowns],
+        ),
         "blocking_unknown_refs": [ref for ref in blocking_refs],
         "follow_up": (
             approved_turn.proposal.follow_up if approved_turn and approved_turn.proposal else None
         ),
-        "candidate_interpretations": _interps_json,
-        "supporting_spans": _spans_json,
-        "used_knowledge": [
-            {
-                "skill_id": ks["skill_id"],
-                "skill_version": ks["skill_version"],
-                "section_id": ks["section_id"],
-                "content_digest": ks["content_digest"],
-                "applicability_status": ks["applicability_status"],
-            }
-            for ks in _knowledge_json
-        ],
-        "verified_claims": sorted(terminal_refs),
+        "candidate_interpretations": cast(list[JsonValue], _interps_json),
+        "supporting_spans": cast(list[JsonValue], _spans_json),
+        "used_knowledge": cast(
+            list[JsonValue],
+            [
+                {
+                    "skill_id": ks["skill_id"],
+                    "skill_version": ks["skill_version"],
+                    "section_id": ks["section_id"],
+                    "content_digest": ks["content_digest"],
+                    "applicability_status": ks["applicability_status"],
+                }
+                for ks in _knowledge_json
+            ],
+        ),
+        "verified_claims": cast(list[JsonValue], sorted(terminal_refs)),
         "competing_hypotheses": [
             [item.ref, other]
             for item in _l5_input.hypotheses

@@ -32,10 +32,24 @@ def build_verification_plan_prompt(
     return "\n".join(
         (
             "You receive a VerificationGoal and Host-authorized investigation context.",
-            "Propose the next batch of AtomicClaims worth checking for the assigned goal_id.",
-            "Use the registered predicates, object types, and argument schemas below.",
-            "Each entry is one (predicate, object type) pair: the same predicate on a "
-            "different object type has different evidence rules and may need a different "
+            "This Goal may be a formal registered proposition, an open natural-language "
+            "proposition without a registered Predicate, or a hybrid of both.",
+            "Use the formal claims channel ONLY for registered (predicate, object_type) pairs "
+            "listed below. Never force-fit an unmatched open proposition into an unrelated "
+            "registered predicate or fabricate a fake AtomicClaim.",
+            "Use the parallel assessments channel (AssessmentProposal) for open evidence "
+            "assessments when no registered Predicate or Checker covers the proposition, or "
+            "to record grounded local premise judgments alongside formal claims.",
+            "A missing Predicate or Checker does NOT mean existing field evidence is valueless.",
+            "Every local SUPPORTED or REFUTED assessment MUST cite real field materials in "
+            "span_refs, evidence_refs, finding_refs, or grounded interpretation_refs. "
+            "Domain knowledge (knowledge_refs / Skills) is NOT field evidence and cannot alone "
+            "support a field judgment.",
+            "A local premise judgment does NOT mean the overall causal Hypothesis is supported "
+            "or that the Goal is formally answered. Preserve explicit limitations, unknowns, "
+            "and competing explanations (RIVAL_EXPLANATION).",
+            "Each entry is one (predicate, object type) pair: the same predicate "
+            "on a different object type has different evidence rules and may need a different "
             "checker. Do not assume a predicate registered for one type works on another.",
             "Use complete object identities. If a peer, VRID, VRF, or other key is unknown, "
             "describe the discovery in discovery_intent.",
@@ -43,8 +57,9 @@ def build_verification_plan_prompt(
             "Use addresses_refs only for assigned hypothesis, critical unknown, or causal "
             "link refs. Omit it if none applies.",
             "DECISIVE describes expected diagnostic value and carries no verification status.",
-            "Return proposal JSON only. Omit Findings, evidence IDs, claim truth, "
-            "execution approvals, and raw CLI commands.",
+            "Return proposal JSON only. Never generate or overwrite authoritative TruthValue, "
+            "VerificationFinding, evidence IDs, overall_assessment, execution approvals, "
+            "or raw CLI commands.",
             "ObjectRef identity values are strings, including decimal identifiers; "
             "investigation target selectors retain their declared numeric types.",
             "Revise rejected claims using Host feedback and the current registry.",

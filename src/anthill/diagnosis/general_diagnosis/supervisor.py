@@ -115,6 +115,20 @@ class Hypothesis(StrictModel):
             "actually discriminates them."
         ),
     )
+    evidence_assessment: Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"] | None = (
+        Field(
+            default=None,
+            description=(
+                "Host-projected agent-side evidence assessment (parallel to formal "
+                "assessment). Cannot be asserted without Host-admitted basis records."
+            ),
+        )
+    )
+    assessment_basis_refs: tuple[ProposalText, ...] = Field(
+        default=(),
+        max_length=12,
+        description="Host-admitted assessment_id references supporting evidence_assessment.",
+    )
 
     @model_validator(mode="after")
     def unique_fault_targets(self) -> Self:

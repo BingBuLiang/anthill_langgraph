@@ -24,6 +24,8 @@ from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, Pred
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.goals import (
+    AssessmentProposal,
+    AssessmentRecord,
     ClaimProposal,
     LocalBudgetGrant,
     ResourceQuota,
@@ -174,6 +176,8 @@ class PlanAdmissionResult:
     rejected: tuple[AdmissionIssue, ...] = ()
     blocked: tuple[AdmissionIssue, ...] = ()
     deduplicated: tuple[DuplicateClaim, ...] = ()
+    accepted_assessments: tuple[AssessmentRecord, ...] = ()
+    rejected_assessments: tuple[AdmissionIssue, ...] = ()
     plan_error: AdmissionIssue | None = None
     discovery_intent: str | None = None
     stopping_rationale: str | None = None
@@ -189,6 +193,20 @@ def stable_claim_id(case_id: str, claim: AtomicClaim) -> str:
         allow_nan=False,
     )
     return "claim:" + sha256(payload.encode("utf-8")).hexdigest()
+
+
+def stable_assessment_id(
+    case_id: str, goal_id: str, assignment_ref: str, proposal: AssessmentProposal
+) -> str:
+    """Derive a deterministic Host-owned identity for an admitted AssessmentProposal."""
+    payload = json.dumps(
+        [case_id, goal_id, assignment_ref, proposal.model_dump(mode="json")],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return "assess:" + sha256(payload.encode("utf-8")).hexdigest()
 
 
 def admit_verification_plan(
@@ -217,6 +235,12 @@ def admit_verification_plan(
     dependency_issue: Callable[[int, str, ClaimProposal], AdmissionIssue | None] | None = None,
     can_reuse: Callable[[str, EvaluationContext], bool] | None = None,
     lease_usage: Mapping[BudgetResource, int] | None = None,
+    has_span: Callable[[str], bool] | None = None,
+    available_span_refs: Collection[str] | None = None,
+    available_finding_ids: Collection[str] | None = None,
+    available_interpretation_refs: Collection[str] | None = None,
+    grounded_interpretation_refs: Collection[str] | None = None,
+    available_knowledge_refs: Collection[str] | None = None,
 ) -> PlanAdmissionResult:
     """Process an Agent proposal using Host-owned assignment, context, and registries.
 
@@ -235,7 +259,7 @@ def admit_verification_plan(
         )
         if not isinstance(raw, Mapping):
             raise ValueError("plan must be a JSON object")
-        envelope, candidates = VerificationPlanProposal.parse_envelope(raw)
+        envelope, candidates, assessment_candidates = VerificationPlanProposal.parse_envelope(raw)
     except ValueError as exc:
         return PlanAdmissionResult(plan_error=AdmissionIssue("INVALID_PLAN", _error_reason(exc)))
 
@@ -446,15 +470,247 @@ def admit_verification_plan(
             pending_budget.append(admitted)
         seen[key] = admitted
 
+    accepted_assessments, rejected_assessments = _admit_assessments(
+        assessment_candidates,
+        assignment=assignment,
+        case=case,
+        diagnosis_revision=diagnosis_revision,
+        active_scope=active_scope,
+        now=now,
+        default_evidence=default_evidence,
+        has_span=has_span,
+        available_span_refs=available_span_refs,
+        available_finding_ids=available_finding_ids,
+        available_interpretation_refs=available_interpretation_refs,
+        grounded_interpretation_refs=grounded_interpretation_refs,
+        available_knowledge_refs=available_knowledge_refs,
+    )
+
     return PlanAdmissionResult(
         goal_id=envelope.goal_id,
         accepted=tuple(accepted),
         rejected=tuple(rejected),
         blocked=tuple(blocked),
         deduplicated=tuple(duplicates),
+        accepted_assessments=accepted_assessments,
+        rejected_assessments=rejected_assessments,
         discovery_intent=envelope.discovery_intent,
         stopping_rationale=envelope.stopping_rationale,
     )
+
+
+def _admit_assessments(
+    candidates: list[object],
+    *,
+    assignment: VerificationAssignment,
+    case: CaseRecord,
+    diagnosis_revision: int,
+    active_scope: InvestigationScope,
+    now: datetime,
+    default_evidence: tuple[EvidenceRecord, ...],
+    has_span: Callable[[str], bool] | None,
+    available_span_refs: Collection[str] | None,
+    available_finding_ids: Collection[str] | None,
+    available_interpretation_refs: Collection[str] | None,
+    grounded_interpretation_refs: Collection[str] | None,
+    available_knowledge_refs: Collection[str] | None,
+) -> tuple[tuple[AssessmentRecord, ...], tuple[AdmissionIssue, ...]]:
+    """Admit open AssessmentProposal items under Host authority and epistemic isolation."""
+    if not candidates:
+        return (), ()
+
+    goal = assignment.goal
+    allowed_refs = goal.plan_addressable_refs
+    case_evidence_ids = {
+        record.evidence_id for record in default_evidence if record.case_id == case.case_id
+    }
+    finding_ids = set(available_finding_ids or ())
+    interp_ids = set(available_interpretation_refs or ())
+    grounded_interps = set(grounded_interpretation_refs or ())
+    knowledge_ids = set(available_knowledge_refs or ())
+
+    def _span_valid(ref: str) -> bool:
+        if has_span is not None:
+            return has_span(ref)
+        if available_span_refs is not None:
+            return ref in available_span_refs
+        return False
+
+    accepted: list[AssessmentRecord] = []
+    rejected: list[AdmissionIssue] = []
+
+    for index, raw_candidate in enumerate(candidates):
+        try:
+            item = AssessmentProposal.model_validate(raw_candidate)
+        except (ValidationError, ValueError) as exc:
+            rejected.append(AdmissionIssue("INVALID_ASSESSMENT", _error_reason(exc), index))
+            continue
+
+        if item.goal_id is not None and item.goal_id != goal.goal_id:
+            rejected.append(
+                AdmissionIssue(
+                    "GOAL_MISMATCH",
+                    "Assessment goal_id does not match the assigned goal.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].goal_id",
+                        code="GOAL_MISMATCH",
+                        invalid_refs=(item.goal_id,),
+                        reference_source="assigned goal.goal_id",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_refs := tuple(sorted(set(item.addresses_refs) - allowed_refs)):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_GOAL_REFERENCE",
+                    "Use only assigned hypothesis, critical unknown, or causal link references.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].addresses_refs",
+                        code="INVALID_GOAL_REFERENCE",
+                        invalid_refs=invalid_refs,
+                        reference_source="allowed_addresses_refs in the Verifier input",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_spans := tuple(sorted(ref for ref in item.span_refs if not _span_valid(ref))):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_SPAN_REFERENCE",
+                    "Span references must be committed and accessible to this Verifier.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].span_refs",
+                        code="INVALID_SPAN_REFERENCE",
+                        invalid_refs=invalid_spans,
+                        reference_source="committed EvidenceSpans accessible to this assignment",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_ev := tuple(sorted(set(item.evidence_refs) - case_evidence_ids)):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_EVIDENCE_REFERENCE",
+                    "Evidence references must be active in the current Case.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].evidence_refs",
+                        code="INVALID_EVIDENCE_REFERENCE",
+                        invalid_refs=invalid_ev,
+                        reference_source="active EvidenceRecords in the current Case",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_findings := tuple(sorted(set(item.finding_refs) - finding_ids)):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_FINDING_REFERENCE",
+                    "Finding references must be current and applicable in the current Case.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].finding_refs",
+                        code="INVALID_FINDING_REFERENCE",
+                        invalid_refs=invalid_findings,
+                        reference_source="current applicable VerificationFindings in this Case",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_interps := tuple(sorted(set(item.interpretation_refs) - interp_ids)):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_INTERPRETATION_REFERENCE",
+                    "Interpretation references must exist in the current Case.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].interpretation_refs",
+                        code="INVALID_INTERPRETATION_REFERENCE",
+                        invalid_refs=invalid_interps,
+                        reference_source="committed CandidateInterpretations in this Case",
+                    ),
+                )
+            )
+            continue
+
+        if invalid_knowledge := tuple(sorted(set(item.knowledge_refs) - knowledge_ids)):
+            rejected.append(
+                AdmissionIssue(
+                    "INVALID_KNOWLEDGE_REFERENCE",
+                    "Knowledge references must be loaded in the current Case session.",
+                    index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"assessments[{index}].knowledge_refs",
+                        code="INVALID_KNOWLEDGE_REFERENCE",
+                        invalid_refs=invalid_knowledge,
+                        reference_source="loaded KnowledgeSlices in context",
+                    ),
+                )
+            )
+            continue
+
+        if item.assessment in {"SUPPORTED", "REFUTED"}:
+            has_field_basis = bool(
+                item.span_refs
+                or item.evidence_refs
+                or item.finding_refs
+                or any(ref in grounded_interps for ref in item.interpretation_refs)
+            )
+            if not has_field_basis:
+                code = (
+                    "SKILL_ONLY_ASSESSMENT_REJECTED"
+                    if item.knowledge_refs
+                    else "ASSESSMENT_REQUIRES_FIELD_EVIDENCE"
+                )
+                rejected.append(
+                    AdmissionIssue(
+                        code,
+                        "Local SUPPORTED or REFUTED assessment requires field evidence "
+                        "(span_refs, evidence_refs, finding_refs, or grounded "
+                        "interpretation_refs); "
+                        "domain knowledge alone cannot support a field judgment.",
+                        index,
+                        reference_issue=VerificationReferenceIssue(
+                            field=f"assessments[{index}]",
+                            code=code,
+                            invalid_refs=item.knowledge_refs,
+                            reference_source=(
+                                "field evidence (span_refs, evidence_refs, finding_refs)"
+                            ),
+                        ),
+                    )
+                )
+                continue
+
+        assessment_id = stable_assessment_id(
+            case.case_id, goal.goal_id, assignment.assignment_ref, item
+        )
+        accepted.append(
+            AssessmentRecord(
+                assessment_id=assessment_id,
+                case_id=case.case_id,
+                goal_id=goal.goal_id,
+                assignment_ref=assignment.assignment_ref,
+                producer_ref=assignment.assignment_ref,
+                authority="agent",
+                case_revision=diagnosis_revision,
+                scope_revision=active_scope.revision,
+                proposal=item,
+                checker_id=None,
+                admitted_at=now,
+            )
+        )
+
+    return tuple(accepted), tuple(rejected)
 
 
 def _error_reason(exc: Exception) -> str:

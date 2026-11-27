@@ -340,6 +340,17 @@ class VerificationObligation(StrictModel):
     transitions: tuple[ObligationTransition, ...]
 
 
+PremiseRole = Literal[
+    "FACTUAL",
+    "STRUCTURAL",
+    "MECHANISM_CONDITION",
+    "MECHANISM_WITNESS",
+    "RIVAL_EXPLANATION",
+]
+PremiseNecessity = Literal["NECESSARY", "SUFFICIENT_BRANCH", "AUXILIARY"]
+LocalAssessmentJudgment = Literal["SUPPORTED", "REFUTED", "UNRESOLVED"]
+
+
 class ClaimProposal(StrictModel):
     """Agent's assessment of a claim's relevance to its assigned goal."""
 
@@ -348,6 +359,64 @@ class ClaimProposal(StrictModel):
     relevance: ProposalText
     addresses_refs: tuple[ProposalText, ...] = ()
     requires_true: tuple[ProposalText, ...] = ()
+
+
+class AssessmentProposal(StrictModel):
+    """Agent-proposed local evidence assessment for an open or hybrid VerificationGoal.
+
+    Never constitutes a deterministic Checker verdict, VerificationFinding, or overall
+    Goal sufficiency result.
+    """
+
+    goal_id: ProposalText | None = None
+    statement: ProposalText
+    premise_role: PremiseRole = "FACTUAL"
+    necessity: PremiseNecessity = "NECESSARY"
+    alternative_group: ProposalText | None = None
+    assessment: LocalAssessmentJudgment
+    conclusion_scope: ProposalText | None = None
+    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
+    addresses_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    explanation: ProposalText
+    limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+
+    @model_validator(mode="after")
+    def unique_refs(self) -> Self:
+        for field, refs in (
+            ("span_refs", self.span_refs),
+            ("evidence_refs", self.evidence_refs),
+            ("finding_refs", self.finding_refs),
+            ("interpretation_refs", self.interpretation_refs),
+            ("knowledge_refs", self.knowledge_refs),
+            ("addresses_refs", self.addresses_refs),
+        ):
+            if len(set(refs)) != len(refs):
+                raise PydanticCustomError(
+                    "assessment_duplicate_ref",
+                    "Use unique refs in this field.",
+                    {"field": field},
+                )
+        return self
+
+
+class AssessmentRecord(StrictModel):
+    """Host-admitted local assessment record; authority remains 'agent'."""
+
+    assessment_id: Ref
+    case_id: Ref
+    goal_id: Ref
+    assignment_ref: Ref
+    producer_ref: Ref
+    authority: Literal["agent"] = "agent"
+    case_revision: int = Field(strict=True, ge=0)
+    scope_revision: int = Field(strict=True, ge=0)
+    proposal: AssessmentProposal
+    checker_id: None = None
+    admitted_at: AwareDatetime
 
 
 class VerificationReferenceIssue(StrictModel):
@@ -367,19 +436,22 @@ class _PlanEnvelope(StrictModel):
     stopping_rationale: ProposalText | None = None
     retry_obligation_refs: tuple[ProposalText, ...] = ()
 
-    def check_work(self, has_claims: bool) -> None:
+    def check_work(self, has_claims: bool, has_assessments: bool = False) -> None:
+        has_plan_work = has_claims or has_assessments
         if self.inspect_evidence is not None:
             if (
-                has_claims or self.discovery_intent or self.stopping_rationale
+                has_plan_work or self.discovery_intent or self.stopping_rationale
                 or self.retry_obligation_refs
             ):
                 raise ValueError("Separate evidence access from verification work")
             return
-        if not (has_claims or self.discovery_intent or self.stopping_rationale
+        if not (has_plan_work or self.discovery_intent or self.stopping_rationale
                 or self.retry_obligation_refs):
-            raise ValueError("Plan must propose claims, discovery, or stopping")
+            raise ValueError(
+                "Plan must propose claims, assessments, discovery, or stopping"
+            )
         if self.stopping_rationale and (
-            has_claims or self.discovery_intent or self.retry_obligation_refs
+            has_plan_work or self.discovery_intent or self.retry_obligation_refs
         ):
             raise ValueError("Stopping proposal cannot include new work")
 
@@ -388,22 +460,28 @@ class VerificationPlanProposal(_PlanEnvelope):
     """Agent's proposal for Host review."""
 
     claims: list[ClaimProposal] = Field(default_factory=list)
+    assessments: list[AssessmentProposal] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_plan(self) -> Self:
-        self.check_work(bool(self.claims))
+        self.check_work(bool(self.claims), bool(self.assessments))
         return self
 
     @staticmethod
-    def parse_envelope(raw: Mapping[str, object]) -> tuple[_PlanEnvelope, list[object]]:
+    def parse_envelope(
+        raw: Mapping[str, object],
+    ) -> tuple[_PlanEnvelope, list[object], list[object]]:
         """Validate the envelope independently of individual candidates."""
         fields = dict(raw)
         claims = fields.pop("claims", [])
+        assessments = fields.pop("assessments", [])
         if not isinstance(claims, list):
             raise ValueError("claims must be a JSON array")
+        if not isinstance(assessments, list):
+            raise ValueError("assessments must be a JSON array")
         envelope = _PlanEnvelope.model_validate(fields)
-        envelope.check_work(bool(claims))
-        return envelope, claims
+        envelope.check_work(bool(claims), bool(assessments))
+        return envelope, claims, assessments
 
 
 class VerificationReport(VerificationGoalResult):
@@ -421,3 +499,6 @@ class VerificationReport(VerificationGoalResult):
     read_statuses: tuple[Ref, ...] = ()
     read_coverages: tuple[Coverage | None, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
+    accepted_assessments: tuple[AssessmentRecord, ...] = ()
+    rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
+    open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"

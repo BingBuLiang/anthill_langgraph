@@ -17,7 +17,7 @@ from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificati
 
 class VerificationCall(StrictModel):
     goal: VerificationGoalProposal
-    requested_operation: str = Field(min_length=1, max_length=80)
+    requested_operation: str | None = Field(default=None, min_length=1, max_length=80)
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
 
 

@@ -84,8 +84,10 @@ class HypothesisVerificationAgent:
         annotated_events: set[tuple[str, str, str]] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
+        rejected_assessment_issues: list[VerificationReferenceIssue] = []
         rejected_batches: set[frozenset[str]] = set()
         stalled_plans: set[str] = set()
+        seen_assessment_ids: set[str] = set()
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
@@ -93,15 +95,33 @@ class HypothesisVerificationAgent:
         def evaluate(admission: PlanAdmissionResult, *, internal: bool = False) -> None:
             nonlocal latest_reference_issues
             if not internal:
-                latest_reference_issues = tuple(
+                claim_issues = tuple(
                     item.reference_issue
                     for item in admission.rejected
                     if item.reference_issue is not None
                 )
+                assess_issues = tuple(
+                    item.reference_issue
+                    if item.reference_issue is not None
+                    else VerificationReferenceIssue(
+                        field=(
+                            f"assessments[{item.index}]"
+                            if item.index is not None
+                            else "assessments"
+                        ),
+                        code=item.code,
+                        invalid_refs=(),
+                        reference_source=item.reason,
+                    )
+                    for item in admission.rejected_assessments
+                )
+                latest_reference_issues = claim_issues + assess_issues
                 reference_issues.extend(latest_reference_issues)
+                rejected_assessment_issues.extend(assess_issues)
             admission_codes.update(item.code for item in admission.blocked)
             gaps.update(
-                f"{item.code}: {item.reason}" for item in admission.rejected + admission.blocked
+                f"{item.code}: {item.reason}"
+                for item in admission.rejected + admission.blocked + admission.rejected_assessments
             )
             version = tuple(
                 sorted(item.evidence_id for item in ledger.active_for_case(goal.case_id))
@@ -199,6 +219,8 @@ class HypothesisVerificationAgent:
                 self._host.obligations(assignment),
                 self._host.remaining_budget(assignment),
                 self._host.planning_requirements(assignment),
+                self._host.assessments(assignment),
+                tuple(rejected_assessment_issues),
             )
 
         stalled_access = 0
@@ -271,6 +293,52 @@ class HypothesisVerificationAgent:
                     assignment, admission.accepted, discovery_intent
                 )
                 if request is None:
+                    new_assessments = {
+                        rec.assessment_id for rec in admission.accepted_assessments
+                    } - seen_assessment_ids
+                    seen_assessment_ids.update(new_assessments)
+                    if (
+                        new_assessments
+                        and not admission.rejected
+                        and not admission.rejected_assessments
+                    ):
+                        stalled_plans.clear()
+                        rejected_batches.clear()
+                        continue
+                    if (
+                        admission.accepted_assessments
+                        and not admission.accepted
+                        and not admission.rejected
+                        and not admission.rejected_assessments
+                        and not self._host.obligations(assignment)
+                    ):
+                        stop = "ASSESSMENTS_RECORDED"
+                        break
+                    if (
+                        self._retry_rejected_claims
+                        and admission.rejected_assessments
+                        and not admission.accepted
+                        and not admission.accepted_assessments
+                        and not admission.rejected
+                    ):
+                        stop = "ASSESSMENTS_REJECTED"
+                        assess_batch = frozenset(
+                            dumps(
+                                (
+                                    issue.code,
+                                    issue.reason,
+                                    proposal.assessments[issue.index].model_dump(mode="json"),
+                                ),
+                                sort_keys=True,
+                            )
+                            for issue in admission.rejected_assessments
+                            if issue.index is not None
+                        )
+                        if assess_batch in rejected_batches:
+                            gaps.add("Planner repeated the same rejected assessments.")
+                            break
+                        rejected_batches.add(assess_batch)
+                        continue
                     if (
                         self._retry_rejected_claims
                         and admission.rejected
@@ -390,13 +458,21 @@ class HypothesisVerificationAgent:
         contradictions = tuple(
             item.finding_id for item in current if item.assertion_truth is TruthValue.INCONSISTENT
         )
+        admitted_assessments = self._host.assessments(assignment)
+        open_assessment_status = (
+            "ADMITTED"
+            if admitted_assessments
+            else "REJECTED"
+            if rejected_assessment_issues
+            else "NONE"
+        )
         if stop == "GOAL_ANSWERED":
             status = GoalResolutionStatus.ANSWERED
         elif contradictions:
             status = GoalResolutionStatus.CONTRADICTORY
         elif any(item.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE} for item in current):
             status = GoalResolutionStatus.PARTIALLY_ANSWERED
-        elif gaps and not findings:
+        elif gaps and not findings and not admitted_assessments:
             status = GoalResolutionStatus.BLOCKED
         else:
             status = GoalResolutionStatus.UNRESOLVED
@@ -430,6 +506,9 @@ class HypothesisVerificationAgent:
             evidence_reason_codes=tuple(sorted({
                 code for item in current for code in item.evidence_reasons.values()
             })),
+            accepted_assessments=admitted_assessments,
+            rejected_assessments=tuple(rejected_assessment_issues),
+            open_assessment_status=open_assessment_status,
         )
 
 

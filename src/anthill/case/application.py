@@ -1133,7 +1133,9 @@ class VerificationCaseApplication:
             active_scope=scope,
             granted_scope=granted_scope,
             requested_operations=(
-                (requested_operation,) if requested_operation else case.task.allowed_operations
+                (requested_operation,)
+                if requested_operation is not None
+                else (() if live else case.task.allowed_operations)
             ),
             host_authorized_operations=case.task.allowed_operations,
             installed_operations=capabilities.operations,
