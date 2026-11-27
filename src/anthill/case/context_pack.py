@@ -53,6 +53,7 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, RelationOrigin
@@ -120,6 +121,7 @@ def build_context_pack(
     knowledge_slices: tuple[KnowledgeSlice, ...] = (),
     omitted_knowledge_slices: int = 0,
     skill_feedback: SkillLoadFeedback | None = None,
+    retained_spans: Sequence[EvidenceSpan] = (),
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -380,6 +382,14 @@ def build_context_pack(
         if row.case_id == case.case_id and task.can_read(row.device)
         and row.operation in allowed_operations
     ), limit))
+    deduped_spans: list[EvidenceSpan] = []
+    seen_span_ids: set[str] = set()
+    for span in retained_spans:
+        if span.span_id not in seen_span_ids:
+            seen_span_ids.add(span.span_id)
+            deduped_spans.append(span)
+    visible_retained_spans = tuple(deduped_spans[:limit])
+    omitted_retained_spans = len(deduped_spans) - len(visible_retained_spans)
     pack = ContextPack(
         case_id=case.case_id,
         diagnosis_goal=task.goal,
@@ -451,6 +461,8 @@ def build_context_pack(
         knowledge_slices=knowledge_slices,
         omitted_knowledge_slices=omitted_knowledge_slices,
         skill_feedback=skill_feedback,
+        retained_spans=visible_retained_spans,
+        omitted_retained_spans=omitted_retained_spans,
     )
     return pack.model_copy(deep=True)
 

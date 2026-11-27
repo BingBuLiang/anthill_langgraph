@@ -581,6 +581,7 @@ class ContextPack(StrictModel):
     path_result: PathResult | None = None
     prior_path_goals: tuple[PathGoal, ...] = ()
     retained_spans: tuple[EvidenceSpan, ...] = ()
+    omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}
     evidence_access_feedback: dict[str, JsonValue] | None = None
     skill_catalog: tuple[SkillCatalogEntry, ...] = ()

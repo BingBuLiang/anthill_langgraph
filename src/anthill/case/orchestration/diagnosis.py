@@ -649,6 +649,106 @@ def _goal_reference_issue(
     return None
 
 
+def _build_certainty_disclaimer(
+    *,
+    stop_code: str,
+    stop_reason: str,
+    unresolved_unknowns: Sequence[object],
+    trace_events: Sequence[Mapping[str, object]],
+    observations: Sequence[object],
+    competing_hypotheses: bool,
+    has_terminal_findings: bool,
+    archive_failed: bool,
+) -> str:
+    """Build an accurate certainty disclaimer from actual stop reasons and unresolved state."""
+    reason_codes: set[str] = {stop_code}
+    blocked_reasons: set[str] = set()
+    has_open_unknown = False
+    for item in unresolved_unknowns:
+        status = getattr(item, "status", None)
+        if status == "OPEN":
+            has_open_unknown = True
+        blocked_reason = getattr(item, "blocked_reason", None)
+        if isinstance(blocked_reason, str) and blocked_reason:
+            blocked_reasons.update(part.strip() for part in blocked_reason.split(";"))
+
+    for event in trace_events:
+        if event.get("kind") != "verification_report":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        report_stop = payload.get("stop_reason")
+        if isinstance(report_stop, str):
+            reason_codes.add(report_stop)
+        for code in payload.get("reason_codes", ()):
+            if isinstance(code, str):
+                reason_codes.add(code)
+
+    obs_failed = archive_failed or any(
+        getattr(obs, "raw_archive_status", None) == "FAILED"
+        or getattr(getattr(obs, "status", None), "value", getattr(obs, "status", None))
+        in {"FAILED", "TIMED_OUT"}
+        for obs in observations
+    )
+    obs_permission = any(
+        getattr(obs, "error_code", None) in {"PERMISSION_DENIED", "READ_NOT_AUTHORIZED"}
+        for obs in observations
+    )
+
+    all_codes = reason_codes | blocked_reasons
+    limitations: list[str] = []
+    if all_codes & {"UNSUPPORTED", "UNSUPPORTED_SEMANTICS", "PREDICATE_UNREGISTERED", "CAPABILITY_UNAVAILABLE"}:
+        limitations.append("predicate or verification capability unsupported")
+    if all_codes & {"CHECKER_UNAVAILABLE", "REQUIREMENT_RULE_UNAVAILABLE"}:
+        limitations.append("deterministic Checker unavailable")
+    if (
+        obs_permission
+        or bool(all_codes & {"PERMISSION_DENIED", "READ_NOT_AUTHORIZED", "ASSIGNMENT_REJECTED"})
+        or "READ_NOT_AUTHORIZED" in stop_reason
+        or "PERMISSION_DENIED" in stop_reason
+    ):
+        limitations.append("read or verification permission denied")
+    if all_codes & {
+        "INVESTIGATION_BUDGET_EXHAUSTED",
+        "LLM_CALL_BUDGET_EXHAUSTED",
+        "BUDGET_EXCEEDED",
+        "VERIFICATION_BUDGET_EXHAUSTED",
+        "SUPERVISOR_TURN_LIMIT",
+        "ROUND_LIMIT",
+        "DEADLINE_REACHED",
+        "DIAGNOSIS_READ_DEADLINE",
+        "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED",
+    }:
+        limitations.append("resource budget or turn/deadline limit exhausted")
+    if obs_failed or bool(
+        all_codes & {
+            "RAW_OUTPUT_ARCHIVE_FAILED",
+            "SUPERVISOR_MODEL_FAILED",
+            "PLANNER_MODEL_FAILED",
+            "CHECKER_EXECUTION_FAILED",
+        }
+    ):
+        limitations.append("read or verification execution failed")
+    if (
+        has_open_unknown
+        or bool(all_codes & {"NO_PROGRESS", "EVIDENCE_REQUIRED", "MISSING_EVIDENCE"})
+        or (stop_code == "ABSTAIN" and not has_terminal_findings and not limitations)
+    ):
+        limitations.append("insufficient field evidence or unresolved critical unknowns")
+    if competing_hypotheses:
+        limitations.append("multiple competing explanations remain unresolved")
+    if not limitations:
+        limitations.append(f"undetermined limitation ({stop_code})")
+
+    return (
+        "Diagnosis abstained due to: "
+        + "; ".join(limitations)
+        + ". Candidate interpretations and hypotheses grounded in raw EvidenceSpans "
+        "do not constitute deterministic Checker verdicts and do not grant repair authorization."
+    )
+
+
 def _route_input_issue(
     call: VerificationCall,
     case: CaseRecord,
@@ -1078,6 +1178,7 @@ async def run_diagnosis(
             knowledge_slices=knowledge_slices,
             omitted_knowledge_slices=omitted_knowledge_slices,
             skill_feedback=skill_state.take_feedback(),
+            retained_spans=access.spans() if access else (),
             discovery=(
                 discovery if discovery is not None and discovery.scope == scope
                 and discovery.context == case_context and discovery.network_view == network_context
@@ -1134,7 +1235,6 @@ async def run_diagnosis(
                         ),
                     }) if goal is None and scoping_result else None
                 ),
-                "retained_spans": access.spans() if access else (),
                 "evidence_access_options": (
                     {"available": True, "raw_text_authorized": allow_model_raw_output,
                      "remaining": access.remaining(),
@@ -2563,9 +2663,22 @@ async def run_diagnosis(
             "edges": len(_explanation_graph.edges),
             "source_observation_count": _explanation_graph.source_observation_count,
         },
-        "certainty_disclaimer": (
-            "Candidate interpretations and hypotheses grounded in raw EvidenceSpans "
-            "are unverified without a deterministic Checker and do not prove causal contribution."
+        "certainty_disclaimer": _build_certainty_disclaimer(
+            stop_code=stop.code,
+            stop_reason=stop.reason,
+            unresolved_unknowns=_l5_input.unresolved_critical_unknowns,
+            trace_events=trace.events,
+            observations=final_pack.observation_summary,
+            competing_hypotheses=bool(
+                [item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"][1:]
+                or [
+                    (item.ref, other)
+                    for item in _l5_input.hypotheses
+                    for other in item.alternative_to
+                ]
+            ),
+            has_terminal_findings=bool(terminal_refs),
+            archive_failed=archive_failed,
         ),
     }
     if _l5_input.unresolved_critical_unknowns and not partial["follow_up"]:
