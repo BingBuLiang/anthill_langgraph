@@ -319,6 +319,10 @@ def build_explanation_graph(
     critical_unknowns: Iterable[Mapping[str, Any]],
     findings: Iterable[Mapping[str, Any]],
     evidence: Iterable[Mapping[str, Any]],
+    spans: Iterable[Mapping[str, Any]] = (),
+    interpretations: Iterable[Mapping[str, Any]] = (),
+    knowledge_slices: Iterable[Mapping[str, Any]] = (),
+    knowledge_resolver: Any = None,
 ) -> ExplanationGraphSummary:
     r"""从既有权威来源生成 E–C–H 投影（不新开真值数据库）。
 
@@ -337,7 +341,60 @@ def build_explanation_graph(
     nodes: list[ExplanationNode] = []
     edges: list[ExplanationEdge] = []
     evidence_ids: set[str] = set()
+    span_ids: set[str] = set()
+    knowledge_ids: set[str] = set()
     observation_ids: set[str] = set()
+
+    for span in spans:
+        span = _as_mapping(span)
+        sid = str(span.get("span_id") or "")
+        if not sid:
+            continue
+        span_ids.add(sid)
+        observation_ids.add(str(span.get("observation_id") or ""))
+        nodes.append(
+            ExplanationNode(
+                kind="evidence_span",
+                id=sid,
+                label=(
+                    f"{span.get('observation_id', '')}:"
+                    f"{span.get('start_byte', 0)}-{span.get('end_byte', 0)}"
+                ),
+                status="RETAINED",
+                payload={
+                    "observation_id": str(span.get("observation_id") or ""),
+                    "stream": str(span.get("stream") or ""),
+                    "start_byte": int(span.get("start_byte") or 0),
+                    "end_byte": int(span.get("end_byte") or 0),
+                    "slice_digest": str(span.get("slice_digest") or ""),
+                },
+            )
+        )
+
+    for ks in knowledge_slices:
+        ks = _as_mapping(ks)
+        skill_id = str(ks.get("skill_id") or "")
+        section_id = str(ks.get("section_id") or "SKILL")
+        ver = str(ks.get("skill_version") or "")
+        digest = str(ks.get("content_digest") or "")
+        if not skill_id:
+            continue
+        kid = f"{skill_id}:{section_id}@{ver}#{digest[:12]}"
+        knowledge_ids.add(kid)
+        nodes.append(
+            ExplanationNode(
+                kind="knowledge_slice",
+                id=kid,
+                label=f"{skill_id}:{section_id}@{ver}",
+                status=str(ks.get("applicability_status") or ""),
+                payload={
+                    "skill_id": skill_id,
+                    "skill_version": ver,
+                    "section_id": section_id,
+                    "content_digest": digest,
+                },
+            )
+        )
 
     for record in evidence:
         record = _as_mapping(record)
@@ -472,6 +529,109 @@ def build_explanation_graph(
                         target=other,
                         authority="agent",
                         producer_ref=producer,
+                        produced_at_revision=revision,
+                    )
+                )
+        for kref in hypothesis.get("knowledge_refs") or ():
+            resolved_k = knowledge_resolver(kref) if callable(knowledge_resolver) else kref
+            if resolved_k in knowledge_ids:
+                edges.append(
+                    ExplanationEdge(
+                        kind=ExplanationEdgeKind.INFORMED_BY,
+                        source_kind="hypothesis",
+                        source=ref,
+                        target_kind="knowledge_slice",
+                        target=str(resolved_k),
+                        authority="agent",
+                        producer_ref=producer,
+                        produced_at_revision=revision,
+                    )
+                )
+
+    interp_list = [_as_mapping(item) for item in interpretations]
+    interp_ids = {str(item.get("ref") or "") for item in interp_list if item.get("ref")}
+    for interp in interp_list:
+        iref = str(interp.get("ref") or "")
+        if not iref:
+            continue
+        iproducer = _agent_producer(iref, interp.get("revision"), revision)
+        nodes.append(
+            ExplanationNode(
+                kind="candidate_interpretation",
+                id=iref,
+                label=str(interp.get("claim_text") or "")[:120],
+                status=str(interp.get("kind") or "DIRECT_READING"),
+                payload={
+                    "target_objects": list(interp.get("target_objects") or ()),
+                    "unresolved_preconditions": list(interp.get("unresolved_preconditions") or ()),
+                    "authority": "agent",
+                },
+            )
+        )
+        for sref in interp.get("span_refs") or ():
+            if sref in span_ids:
+                edges.append(
+                    ExplanationEdge(
+                        kind=ExplanationEdgeKind.DERIVED_FROM,
+                        source_kind="candidate_interpretation",
+                        source=iref,
+                        target_kind="evidence_span",
+                        target=str(sref),
+                        authority="agent",
+                        basis_refs=(str(sref),),
+                        producer_ref=iproducer,
+                        produced_at_revision=revision,
+                    )
+                )
+        for dep in interp.get("depends_on_interpretations") or ():
+            if dep != iref and dep in interp_ids:
+                edges.append(
+                    ExplanationEdge(
+                        kind=ExplanationEdgeKind.DERIVED_FROM,
+                        source_kind="candidate_interpretation",
+                        source=iref,
+                        target_kind="candidate_interpretation",
+                        target=str(dep),
+                        authority="agent",
+                        producer_ref=iproducer,
+                        produced_at_revision=revision,
+                    )
+                )
+        for kref in interp.get("knowledge_refs") or ():
+            resolved_k = knowledge_resolver(kref) if callable(knowledge_resolver) else kref
+            if resolved_k in knowledge_ids:
+                edges.append(
+                    ExplanationEdge(
+                        kind=ExplanationEdgeKind.INFORMED_BY,
+                        source_kind="candidate_interpretation",
+                        source=iref,
+                        target_kind="knowledge_slice",
+                        target=str(resolved_k),
+                        authority="agent",
+                        producer_ref=iproducer,
+                        produced_at_revision=revision,
+                    )
+                )
+        rel_kind = (
+            ExplanationEdgeKind.COUNTERINDICATES
+            if interp.get("relation_to_hypothesis") == "COUNTERINDICATES"
+            else ExplanationEdgeKind.INDICATES
+        )
+        for href in interp.get("hypothesis_refs") or ():
+            if href in all_hypothesis_refs:
+                edges.append(
+                    ExplanationEdge(
+                        kind=rel_kind,
+                        source_kind="candidate_interpretation",
+                        source=iref,
+                        target_kind="hypothesis",
+                        target=str(href),
+                        authority="agent",
+                        basis_refs=tuple(str(s) for s in (interp.get("span_refs") or ())),
+                        unresolved_conditions=tuple(
+                            str(u) for u in (interp.get("unresolved_preconditions") or ())
+                        ),
+                        producer_ref=iproducer,
                         produced_at_revision=revision,
                     )
                 )

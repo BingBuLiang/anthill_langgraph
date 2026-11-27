@@ -69,6 +69,7 @@ class ReadEvidenceAction(StrictModel):
     line: int | None = Field(default=None, ge=1)
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)
+    structure_mode: Literal["line", "config_block", "json_object"] | None = None
 
     @model_validator(mode="after")
     def check_read(self) -> Self:
@@ -89,6 +90,12 @@ class ReadEvidenceAction(StrictModel):
                 "evidence_read_context_requires_line",
                 "before/after context lines are only allowed with line, not byte_range.",
                 {"field": "before" if self.before else "after"},
+            )
+        if self.line is None and self.structure_mode in {"config_block", "json_object"}:
+            raise PydanticCustomError(
+                "evidence_structure_requires_line",
+                "structure_mode config_block/json_object requires line.",
+                {"field": "structure_mode"},
             )
         _validate_byte_range(self.byte_range)
         return self

@@ -11,6 +11,7 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import (
+    CandidateInterpretation,
     CliReadProposal,
     DiagnosisDecisionProposal,
     DiagnosisReadProposal,
@@ -38,6 +39,8 @@ class Hypothesis(StrictModel):
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
+    interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     fault_targets: tuple[ProposalText, ...] = Field(
         default=(),
         max_length=4,
@@ -173,6 +176,7 @@ class CriticalUnknown(StrictModel):
 
 class DiagnosisTurn(StrictModel):
     hypotheses: tuple[Hypothesis, ...] = Field(max_length=4)
+    candidate_interpretations: tuple[CandidateInterpretation, ...] = Field(default=(), max_length=8)
     critical_unknowns: tuple[CriticalUnknown, ...] = Field(max_length=6)
     verify_hypothesis: VerificationCall | None = None
     revise_scope: ScopeExpansionRequest | None = None
@@ -241,7 +245,9 @@ class DiagnosisTurn(StrictModel):
         elif self.proposal and (self.proposal.anchors or self.proposal.causal_adequacy):
             raise ValueError("formal fault anchors and causal adequacy belong to CONCLUDE")
         for field, items in (
-            ("hypotheses", self.hypotheses), ("critical_unknowns", self.critical_unknowns),
+            ("hypotheses", self.hypotheses),
+            ("candidate_interpretations", self.candidate_interpretations),
+            ("critical_unknowns", self.critical_unknowns),
         ):
             if len({item.ref for item in items}) != len(items):
                 raise PydanticCustomError(

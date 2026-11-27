@@ -12,7 +12,7 @@ Before making a new inference or selecting a tool:
 
 - Review relevant existing observations, verified facts, hypotheses, and previous tool results.
 - Distinguish verified facts, raw observations, and inferred claims.
-- Use raw observations as diagnostic leads, even when they do not yet qualify as trusted evidence.
+- Use raw observations as diagnostic leads, even when they do not yet qualify as trusted evidence. Record raw-output readings and combination inferences in `candidate_interpretations` citing verified `span_refs` and loaded `knowledge_refs`.
 - Do not promote raw observations or LLM interpretations into verified facts.
 - Preserve relevant supporting, contradicting, and potentially contradicting observations.
 - Respect observation scope, collection time, coverage, configuration revision, and state validity.

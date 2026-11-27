@@ -29,10 +29,25 @@ class ExplanationEdgeKind(StrEnum):
     REVISED_FROM = "REVISED_FROM"
     GROUNDED_IN = "GROUNDED_IN"
     DEPENDS_ON = "DEPENDS_ON"
+    DERIVED_FROM = "DERIVED_FROM"
+    INFORMED_BY = "INFORMED_BY"
+    INDICATES = "INDICATES"
+    COUNTERINDICATES = "COUNTERINDICATES"
+
+
+ExplanationEntityKind = Literal[
+    "hypothesis",
+    "finding",
+    "evidence",
+    "evidence_span",
+    "candidate_interpretation",
+    "knowledge_slice",
+    "critical_unknown",
+]
 
 
 class ExplanationNode(StrictModel):
-    kind: Literal["hypothesis", "finding", "evidence", "critical_unknown"]
+    kind: ExplanationEntityKind
     id: str = ""
     label: str = ""
     status: str | None = None
@@ -59,9 +74,9 @@ class ExplanationEdge(StrictModel):
     """
 
     kind: ExplanationEdgeKind
-    source_kind: Literal["hypothesis", "finding", "evidence", "critical_unknown"]
+    source_kind: ExplanationEntityKind
     source: str
-    target_kind: Literal["hypothesis", "finding", "evidence", "critical_unknown"]
+    target_kind: ExplanationEntityKind
     target: str
     authority: Literal["runtime", "agent"] = "agent"
     basis_refs: tuple[str, ...] = ()

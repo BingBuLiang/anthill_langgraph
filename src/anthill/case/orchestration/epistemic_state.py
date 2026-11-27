@@ -77,6 +77,23 @@ class HypothesisSnapshot:
     necessary_unknown_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
+    knowledge_refs: tuple[str, ...] = ()
+    interpretation_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateInterpretationSnapshot:
+    ref: str
+    kind: str
+    claim_text: str
+    target_objects: tuple[str, ...]
+    span_refs: tuple[str, ...]
+    depends_on_interpretations: tuple[str, ...]
+    knowledge_refs: tuple[str, ...]
+    hypothesis_refs: tuple[str, ...]
+    relation_to_hypothesis: str
+    unresolved_preconditions: tuple[str, ...]
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +173,29 @@ class EpistemicState:
         self.case_id = case_id
         self._hypotheses: dict[str, _HypothesisTrack] = {}
         self._critical_unknowns: dict[str, _CriticalUnknownTrack] = {}
+        self._interpretations: dict[str, CandidateInterpretationSnapshot] = {}
+
+    @property
+    def interpretation_refs(self) -> frozenset[str]:
+        return frozenset(self._interpretations)
+
+    def interpretations(self) -> tuple[dict[str, Any], ...]:
+        return tuple(
+            {
+                "ref": item.ref,
+                "kind": item.kind,
+                "claim_text": item.claim_text,
+                "target_objects": list(item.target_objects),
+                "span_refs": list(item.span_refs),
+                "depends_on_interpretations": list(item.depends_on_interpretations),
+                "knowledge_refs": list(item.knowledge_refs),
+                "hypothesis_refs": list(item.hypothesis_refs),
+                "relation_to_hypothesis": item.relation_to_hypothesis,
+                "unresolved_preconditions": list(item.unresolved_preconditions),
+                "revision": item.revision,
+            }
+            for item in self._interpretations.values()
+        )
 
     # ------------------------------------------------------------------ #
     # 写入：来自受理的 DiagnosisTurn（唯一声明入口）
@@ -172,9 +212,43 @@ class EpistemicState:
         if isinstance(turn, dict):
             hypotheses = turn.get("hypotheses", ())
             unknowns = turn.get("critical_unknowns", ())
+            interps = turn.get("candidate_interpretations", ())
         else:
             hypotheses = turn.hypotheses
             unknowns = turn.critical_unknowns
+            interps = getattr(turn, "candidate_interpretations", ())
+        for interp in interps:
+            if isinstance(interp, dict):
+                iref = interp["ref"]
+                snap = CandidateInterpretationSnapshot(
+                    ref=iref,
+                    kind=str(interp.get("kind") or "DIRECT_READING"),
+                    claim_text=str(interp.get("claim_text") or ""),
+                    target_objects=tuple(interp.get("target_objects", ())),
+                    span_refs=tuple(interp.get("span_refs", ())),
+                    depends_on_interpretations=tuple(interp.get("depends_on_interpretations", ())),
+                    knowledge_refs=tuple(interp.get("knowledge_refs", ())),
+                    hypothesis_refs=tuple(interp.get("hypothesis_refs", ())),
+                    relation_to_hypothesis=str(interp.get("relation_to_hypothesis") or "INDICATES"),
+                    unresolved_preconditions=tuple(interp.get("unresolved_preconditions", ())),
+                    revision=revision,
+                )
+            else:
+                iref = interp.ref
+                snap = CandidateInterpretationSnapshot(
+                    ref=iref,
+                    kind=interp.kind,
+                    claim_text=interp.claim_text,
+                    target_objects=tuple(interp.target_objects),
+                    span_refs=tuple(interp.span_refs),
+                    depends_on_interpretations=tuple(interp.depends_on_interpretations),
+                    knowledge_refs=tuple(interp.knowledge_refs),
+                    hypothesis_refs=tuple(interp.hypothesis_refs),
+                    relation_to_hypothesis=interp.relation_to_hypothesis,
+                    unresolved_preconditions=tuple(interp.unresolved_preconditions),
+                    revision=revision,
+                )
+            self._interpretations[iref] = snap
         for hypothesis in hypotheses:
             if isinstance(hypothesis, dict):
                 ref = hypothesis["ref"]
@@ -231,6 +305,14 @@ class EpistemicState:
                 tuple(hypothesis.get("span_refs", ())) if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "span_refs", ()))
             )
+            knowledge_refs = (
+                tuple(hypothesis.get("knowledge_refs", ())) if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "knowledge_refs", ()))
+            )
+            interpretation_refs = (
+                tuple(hypothesis.get("interpretation_refs", ())) if isinstance(hypothesis, dict)
+                else tuple(getattr(hypothesis, "interpretation_refs", ()))
+            )
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
@@ -241,6 +323,8 @@ class EpistemicState:
                 or previous.finding_refs != finding_refs
                 or previous.evidence_refs != evidence_refs
                 or previous.span_refs != span_refs
+                or previous.knowledge_refs != knowledge_refs
+                or previous.interpretation_refs != interpretation_refs
                 or previous.fault_targets != fault_targets
                 or previous.explanation_status != explanation_status
                 or previous.supported_findings != supported_findings
@@ -262,6 +346,8 @@ class EpistemicState:
                     finding_refs=finding_refs,
                     evidence_refs=evidence_refs,
                     span_refs=span_refs,
+                    knowledge_refs=knowledge_refs,
+                    interpretation_refs=interpretation_refs,
                     fault_targets=fault_targets,
                     explanation_status=explanation_status,
                     supported_findings=supported_findings,

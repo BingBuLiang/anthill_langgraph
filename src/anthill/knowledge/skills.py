@@ -362,6 +362,33 @@ class SkillSessionState:
     _reused_calls: int = 0
     _last_feedback: SkillLoadFeedback | None = None
     _hypothesis_refs_by_key: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    _historical_slices: dict[str, KnowledgeSlice] = field(default_factory=dict)
+    _ref_aliases: dict[str, str] = field(default_factory=dict)
+
+    @staticmethod
+    def canonical_ref(slice_obj: KnowledgeSlice) -> str:
+        return (
+            f"{slice_obj.skill_id}:{slice_obj.section_id}"
+            f"@{slice_obj.skill_version}#{slice_obj.content_digest[:12]}"
+        )
+
+    def resolve_knowledge_ref(self, ref: str) -> str | None:
+        if ref in self._historical_slices:
+            return ref
+        return self._ref_aliases.get(ref)
+
+    def historical_slices(self) -> tuple[KnowledgeSlice, ...]:
+        return tuple(self._historical_slices.values())
+
+    def bind_hypothesis_knowledge(self, hyp_ref: str, knowledge_refs: Collection[str]) -> None:
+        for raw_ref in knowledge_refs:
+            canonical = self.resolve_knowledge_ref(raw_ref)
+            if canonical is None:
+                continue
+            hist = self._historical_slices[canonical]
+            key = (hist.skill_id, hist.section_id)
+            if key in self._active_slices:
+                self._hypothesis_refs_by_key.setdefault(key, set()).add(hyp_ref)
 
     @property
     def metrics(self) -> dict[str, int]:
@@ -616,6 +643,11 @@ class SkillSessionState:
         )
         self._load_calls += 1
         self._active_slices[key] = new_slice
+        canonical = self.canonical_ref(new_slice)
+        self._historical_slices[canonical] = new_slice
+        self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
+        if section_id == "SKILL":
+            self._ref_aliases[skill_id] = canonical
         self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
         if key in self._lru_order:
             self._lru_order.remove(key)

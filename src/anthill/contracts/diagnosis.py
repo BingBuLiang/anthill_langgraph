@@ -81,6 +81,24 @@ class SkillLoadProposal(StrictModel):
         return self
 
 
+class CandidateInterpretation(StrictModel):
+    """Agent's evidence-grounded candidate interpretation of raw observations (SDO-P3).
+
+    Never constitutes a deterministic Fact, EvidenceRecord, or VerificationFinding.
+    """
+
+    ref: Text = Field(max_length=64)
+    kind: Literal["DIRECT_READING", "COMBINATION_INFERENCE"] = "DIRECT_READING"
+    claim_text: Text
+    target_objects: tuple[Text, ...] = Field(default=(), max_length=6)
+    span_refs: tuple[Text, ...] = Field(default=(), max_length=8)
+    depends_on_interpretations: tuple[Text, ...] = Field(default=(), max_length=6)
+    knowledge_refs: tuple[Text, ...] = Field(default=(), max_length=6)
+    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
+    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] = "INDICATES"
+    unresolved_preconditions: tuple[Text, ...] = Field(default=(), max_length=6)
+
+
 class DiagnosisDecisionProposal(StrictModel):
     """The actionable part of delta is carried by the enclosing DiagnosisTurn."""
 

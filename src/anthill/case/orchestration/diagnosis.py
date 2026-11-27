@@ -1315,11 +1315,61 @@ async def run_diagnosis(
             },
         )
         span_refs = {ref for item in turn.hypotheses for ref in item.span_refs}
+        span_refs.update(ref for item in turn.candidate_interpretations for ref in item.span_refs)
         if turn.verify_hypothesis:
             span_refs.update(turn.verify_hypothesis.goal.span_refs)
         if verdict is None and any(not access or not access.has_span(ref) for ref in span_refs):
             reason = "INVALID_SPAN_REFERENCE"
             verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        if verdict is None:
+            k_refs = {ref for item in turn.hypotheses for ref in item.knowledge_refs}
+            k_refs.update(
+                ref for item in turn.candidate_interpretations for ref in item.knowledge_refs
+            )
+            if any(skill_state.resolve_knowledge_ref(ref) is None for ref in k_refs):
+                reason = "INVALID_KNOWLEDGE_REFERENCE"
+                verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        if verdict is None and turn.candidate_interpretations:
+            declared_hyps = known_hypotheses | {item.ref for item in turn.hypotheses}
+            declared_interps = set(epistemic.interpretation_refs) | {
+                item.ref for item in turn.candidate_interpretations
+            }
+            for interp in turn.candidate_interpretations:
+                if any(href not in declared_hyps for href in interp.hypothesis_refs):
+                    reason = "UNKNOWN_INTERPRETATION_HYPOTHESIS_REF"
+                    verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+                    break
+                if any(dep not in declared_interps for dep in interp.depends_on_interpretations):
+                    reason = "INVALID_INTERPRETATION_REFERENCE"
+                    verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+                    break
+            if verdict is None:
+                # Reject cyclic candidate interpretation dependencies (DFS)
+                deps_map: dict[str, tuple[str, ...]] = {
+                    row["ref"]: tuple(row["depends_on_interpretations"])
+                    for row in epistemic.interpretations()
+                }
+                for interp in turn.candidate_interpretations:
+                    deps_map[interp.ref] = tuple(interp.depends_on_interpretations)
+                visiting: set[str] = set()
+                visited: set[str] = set()
+
+                def _has_cycle(node: str) -> bool:
+                    if node in visiting:
+                        return True
+                    if node in visited:
+                        return False
+                    visiting.add(node)
+                    for nxt in deps_map.get(node, ()):
+                        if _has_cycle(nxt):
+                            return True
+                    visiting.remove(node)
+                    visited.add(node)
+                    return False
+
+                if any(_has_cycle(node) for node in deps_map):
+                    reason = "CYCLIC_INTERPRETATION_DEPENDENCY"
+                    verdict = _AdmissionVerdict(reason=reason, feedback=reason)
         if verdict is None and turn.inspect_evidence is not None and access is None:
             reason = "EVIDENCE_ACCESS_UNAVAILABLE"
             verdict = _AdmissionVerdict(reason=reason, feedback=reason)
@@ -1560,6 +1610,9 @@ async def run_diagnosis(
             trace.append("diagnosis_turn_rejected", payload)
             return verdict.feedback
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
+        for hypothesis in turn.hypotheses:
+            if hypothesis.knowledge_refs:
+                skill_state.bind_hypothesis_knowledge(hypothesis.ref, hypothesis.knowledge_refs)
         approved_turn = turn
         pending_verification = (turn, revision) if turn.verify_hypothesis else None
         pending_access = turn.inspect_evidence
@@ -2399,7 +2452,19 @@ async def run_diagnosis(
     _l5_input = decision_input(
         final_pack, category=stop.decision, turn=approved_turn if formal_result else None,
     )
-    _hypotheses_json = [h.model_dump(mode="json") for h in _final_epistemic.hypotheses]
+    _hypotheses_json = [
+        {
+            **h.model_dump(mode="json"),
+            "knowledge_refs": list(
+                epistemic._hypotheses[h.ref].current.knowledge_refs
+                if h.ref in epistemic._hypotheses else ()
+            ),
+        }
+        for h in _final_epistemic.hypotheses
+    ]
+    _spans_json = [span.model_dump(mode="json") for span in (access.spans() if access else ())]
+    _interps_json = list(epistemic.interpretations())
+    _knowledge_json = [ks.model_dump(mode="json") for ks in skill_state.historical_slices()]
     _explanation_graph = build_explanation_graph(
         case_id=case.case_id,
         revision=scope.revision,
@@ -2423,6 +2488,10 @@ async def run_diagnosis(
         evidence=[
             record.model_dump(mode="json") for record in ledger.active_for_case(case.case_id)
         ],
+        spans=_spans_json,
+        interpretations=_interps_json,
+        knowledge_slices=_knowledge_json,
+        knowledge_resolver=skill_state.resolve_knowledge_ref,
     )
     _reasoning = build_reasoning_state(
         case_id=case.case_id,
@@ -2470,6 +2539,33 @@ async def run_diagnosis(
         "blocking_unknown_refs": [ref for ref in blocking_refs],
         "follow_up": (
             approved_turn.proposal.follow_up if approved_turn and approved_turn.proposal else None
+        ),
+        "candidate_interpretations": _interps_json,
+        "supporting_spans": _spans_json,
+        "used_knowledge": [
+            {
+                "skill_id": ks["skill_id"],
+                "skill_version": ks["skill_version"],
+                "section_id": ks["section_id"],
+                "content_digest": ks["content_digest"],
+                "applicability_status": ks["applicability_status"],
+            }
+            for ks in _knowledge_json
+        ],
+        "verified_claims": sorted(terminal_refs),
+        "competing_hypotheses": [
+            [item.ref, other]
+            for item in _l5_input.hypotheses
+            for other in item.alternative_to
+        ],
+        "explanation_graph_summary": {
+            "nodes": len(_explanation_graph.nodes),
+            "edges": len(_explanation_graph.edges),
+            "source_observation_count": _explanation_graph.source_observation_count,
+        },
+        "certainty_disclaimer": (
+            "Candidate interpretations and hypotheses grounded in raw EvidenceSpans "
+            "are unverified without a deterministic Checker and do not prove causal contribution."
         ),
     }
     if _l5_input.unresolved_critical_unknowns and not partial["follow_up"]:

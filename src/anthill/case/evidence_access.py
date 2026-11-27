@@ -1,9 +1,10 @@
 """Bounded, shared access to committed Case material for one Agent invocation."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -551,6 +552,7 @@ class EvidenceAccess:
             )
             return {}, 0, candidate
 
+        structure_meta: dict[str, JsonValue] = {}
         if span:
             window = read(byte_range=(span.start_byte, span.end_byte))
             if sha256(window.data).hexdigest() != span.slice_digest:
@@ -559,7 +561,122 @@ class EvidenceAccess:
             window = read(byte_range=inner.byte_range)
         else:
             assert isinstance(inner, ReadEvidenceAction)
-            window = read(line=inner.line, before=inner.before, after=inner.after)
+            if inner.structure_mode in {"config_block", "json_object"}:
+                assert inner.line is not None
+                window, fallback = self._structured_window(
+                    read=read, line=inner.line, before=inner.before, after=inner.after,
+                    mode=inner.structure_mode, capacity=capacity,
+                )
+                structure_meta = {
+                    "structure_mode": inner.structure_mode,
+                    "structure_fallback": fallback,
+                }
+            else:
+                window = read(line=inner.line, before=inner.before, after=inner.after)
         result, used = self._window(row, ref, window, capacity)
+        if structure_meta:
+            result.update(structure_meta)
         return {"windows": [result], "span_id": getattr(inner, "span_id", None),
                 "verified_bytes": ref.captured_bytes}, used, None
+
+    @staticmethod
+    def _structured_window(
+        *,
+        read: Callable[..., RawOutputWindow],
+        line: int,
+        before: int,
+        after: int,
+        mode: Literal["config_block", "json_object"],
+        capacity: int,
+    ) -> tuple[RawOutputWindow, bool]:
+        """Expand a bounded structural window while preserving exact raw archive coordinates."""
+        probe = read(line=line, before=max(before, 20), after=max(after, 40))
+        target_win = read(line=line, before=0, after=0)
+        rel_target = target_win.start_byte - probe.start_byte
+        raw = probe.data
+        if not (0 <= rel_target < len(raw)):
+            return read(line=line, before=before, after=after), True
+
+        if mode == "config_block":
+            lines = raw.splitlines(keepends=True)
+            offsets: list[tuple[int, int, bytes]] = []
+            pos = 0
+            for ln in lines:
+                offsets.append((pos, pos + len(ln), ln))
+                pos += len(ln)
+            target_idx = next(
+                (i for i, (s, e, _) in enumerate(offsets) if s <= rel_target < e), None
+            )
+            if target_idx is None:
+                return read(line=line, before=before, after=after), True
+
+            def _is_top_header(ln: bytes) -> bool:
+                stripped = ln.rstrip(b"\r\n")
+                return bool(stripped) and stripped != b"!" and not stripped[:1].isspace()
+
+            start_idx = target_idx
+            while start_idx > 0 and not _is_top_header(offsets[start_idx][2]):
+                if offsets[start_idx][2].strip() == b"!":
+                    break
+                start_idx -= 1
+            if not _is_top_header(offsets[start_idx][2]):
+                return read(line=line, before=before, after=after), True
+
+            end_idx = target_idx + 1
+            while end_idx < len(offsets):
+                ln = offsets[end_idx][2]
+                if ln.strip() == b"!" or _is_top_header(ln):
+                    break
+                end_idx += 1
+            s_byte = offsets[start_idx][0]
+            e_byte = offsets[end_idx - 1][1]
+            if 0 < e_byte - s_byte <= capacity:
+                return replace(
+                    probe,
+                    start_byte=probe.start_byte + s_byte,
+                    start_line=probe.start_line + start_idx,
+                    data=raw[s_byte:e_byte],
+                ), False
+            return read(line=line, before=before, after=after), True
+
+        # mode == "json_object"
+        open_pos = rel_target
+        while open_pos >= 0 and raw[open_pos : open_pos + 1] not in {b"{", b"["}:
+            open_pos -= 1
+        if open_pos < 0:
+            return read(line=line, before=before, after=after), True
+        open_ch = raw[open_pos : open_pos + 1]
+        close_ch = b"}" if open_ch == b"{" else b"]"
+        depth = 0
+        in_str = False
+        escaped = False
+        end_pos = None
+        for idx in range(open_pos, len(raw)):
+            ch = raw[idx : idx + 1]
+            if escaped:
+                escaped = False
+                continue
+            if ch == b"\\" and in_str:
+                escaped = True
+                continue
+            if ch == b'"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    end_pos = idx + 1
+                    break
+        if end_pos is not None and 0 < end_pos - open_pos <= capacity:
+            prefix_lines = raw[:open_pos].count(b"\n")
+            return replace(
+                probe,
+                start_byte=probe.start_byte + open_pos,
+                start_line=probe.start_line + prefix_lines,
+                data=raw[open_pos:end_pos],
+            ), False
+        return read(line=line, before=before, after=after), True
