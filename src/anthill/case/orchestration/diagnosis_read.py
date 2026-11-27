@@ -61,7 +61,7 @@ def admit_diagnosis_read(
     proposal: DiagnosisReadProposal,
     context: ContextPack,
     hypothesis_refs: Collection[str],
-    budget: BudgetLedger,
+    budget: BudgetLedger | None,
     gateway: GatekeepingReadGateway,
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
@@ -94,7 +94,7 @@ def admit_diagnosis_read(
         raise ContractViolation(
             "DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or explain the resample"
         )
-    if budget.available(BudgetResource.NETWORK_READ) == 0:
+    if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)
 
@@ -111,7 +111,7 @@ def admit_cli_read(
     proposal: CliReadProposal,
     context: ContextPack,
     hypothesis_refs: Collection[str],
-    budget: BudgetLedger,
+    budget: BudgetLedger | None,
     gateway: GatekeepingReadGateway,
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
@@ -137,6 +137,6 @@ def admit_cli_read(
         raise ContractViolation(
             "RAW_OBSERVATION_ALREADY_AVAILABLE: use current observation or explain the resample"
         )
-    if budget.available(BudgetResource.NETWORK_READ) == 0:
+    if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)

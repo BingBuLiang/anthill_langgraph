@@ -1,6 +1,6 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import ip_address
@@ -98,13 +98,17 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentProposal,
     AssessmentRecord,
     GoalResolutionStatus,
+    VerificationAssignment,
     VerificationGoal,
     VerificationGoalProposal,
+    VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
@@ -956,7 +960,10 @@ async def run_diagnosis(
 ) -> CaseRunResult:
     store = trace.store
     access_limits = ACCESS_LIMITS if store is not None else {}
-    budget = BudgetLedger({**access_limits, **quotas, BudgetResource.SCOPE_PIVOT: 2})
+    budget = BudgetLedger({
+        **access_limits, BudgetResource.LLM_CALL: max_rounds, **quotas,
+        BudgetResource.SCOPE_PIVOT: 2,
+    })
     budget_revision = 0
     current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = {}
     known_hypotheses: set[str] = set()
@@ -978,6 +985,7 @@ async def run_diagnosis(
         capabilities=capabilities,
         allowed_operations=frozenset(case.task.allowed_operations),
     )
+    case_skill_loads = 0
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = []
     delivered_scoping_id: str | None = None
@@ -996,6 +1004,7 @@ async def run_diagnosis(
     archive_failed = any(o.raw_archive_status == "FAILED" for o in committed_observations)
     uncommitted_read: ReadFeedback | None = None
     read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]] = {}
+    read_results: dict[tuple[str, str | None, str | None], ReadFeedback] = {}
     interpreter = ObservationInterpreter(capabilities)
     read_deadline = monotonic() + read_wall_time_seconds
     model_seconds = getattr(model, "remaining_seconds", lambda: None)
@@ -1051,15 +1060,25 @@ async def run_diagnosis(
 
     def local_access(
         actor: str, seconds: Callable[[], float], goal: PathGoal | None = None,
+        *, access_budget: BudgetLedger | None = None,
+        permits_observation: Callable[[ObservationRecord], bool] | None = None,
+        permits_raw: Callable[[ObservationRecord], bool] | None = None,
     ) -> EvidenceAccess | None:
         if store is None:
             return None
         return EvidenceAccess(
             store=store, case=lambda: case, actor=actor, allow_text=allow_model_raw_output,
-            budget=budget, trace=trace, epochs=epochs, remaining_seconds=seconds,
+            budget=budget if access_budget is None else access_budget,
+            trace=trace, epochs=epochs, remaining_seconds=seconds,
+            permits_observation=permits_observation,
+            permits_raw=permits_raw,
+            project_retained_text=permits_observation is not None,
             persist_budget=persist_budget,
-            relations=read_relation_projection,
-            path_query=lambda requested: query_path(requested, goal=goal, seconds=seconds()),
+            relations=read_relation_projection if permits_observation is None else None,
+            path_query=(
+                (lambda requested: query_path(requested, goal=goal, seconds=seconds()))
+                if permits_observation is None else None
+            ),
         )
 
     def current_pairs() -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
@@ -1869,7 +1888,11 @@ async def run_diagnosis(
             outcome=f"DIAGNOSIS_CLI_{read_feedback.status.value}", new_material=fresh_raw,
         )
 
-    async def commit_read(admitted: AdmittedDiagnosisRead, role: str, seconds: float) -> bool:
+    async def commit_read(
+        admitted: AdmittedDiagnosisRead, role: str, seconds: float, *,
+        assignment: VerificationAssignment | None = None,
+        host: VerificationHost | None = None,
+    ) -> bool:
         nonlocal case, network_context, read_feedback, uncommitted_read, archive_failed
         feedback, result = await admitted.execute(interpreter, remaining_seconds=seconds)
         uncommitted_read = feedback
@@ -1887,14 +1910,18 @@ async def run_diagnosis(
         relations = relations_from_observation_evidence(observation, result.records).relations
         registered = register_relations(network_context, relations)
         successor = case.advance(CaseStatus.RUNNING)
-        budget.commit(admitted.lease, {
-            BudgetResource.NETWORK_READ: (
-                feedback.adapter_calls if feedback.physical_reads is None
-                else feedback.physical_reads
-            ),
-        })
+        physical_reads = (
+            feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
+        )
+        if assignment is not None and host is not None:
+            if physical_reads == 0:
+                host.refund_read(assignment)
+        else:
+            budget.commit(admitted.lease, {BudgetResource.NETWORK_READ: physical_reads})
 
         def persist_read(tx: DomainTransaction) -> None:
+            if assignment is not None:
+                require_current_read_context(tx, ())
             tx.replace(successor, case.revision)
             persist_material(tx, case.case_id, admitted.observations, staged)
             tx.register_relations(
@@ -1902,7 +1929,9 @@ async def run_diagnosis(
             )
             persist_budget(tx)
 
-        trace.append("scoping_read" if role == SCOPING_ROLE else "diagnosis_read", {
+        event = ("verification_read" if assignment is not None else
+                 "scoping_read" if role == SCOPING_ROLE else "diagnosis_read")
+        trace.append(event, {
             **feedback.model_dump(mode="json"),
             "role": role,
             "delegation_id": admitted.request.task_ref,
@@ -1918,7 +1947,11 @@ async def run_diagnosis(
             "scope_revision": scope.revision,
             "task_revision": case.task.revision,
             "epochs": epochs.model_dump(mode="json"),
-            "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
+            "remaining_network_reads": (
+                host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
+                if host is not None and assignment is not None
+                else budget.available(BudgetResource.NETWORK_READ)
+            ),
         }, commit=persist_read)
         uncommitted_read = None
         committed_observations.append(observation)
@@ -1931,6 +1964,7 @@ async def run_diagnosis(
         if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
             read_evidence[diagnosis_read_key(admitted.request, epochs)] = feedback.evidence_refs
         raw_key = diagnosis_read_key(admitted.request, epochs)
+        read_results[raw_key] = feedback
         stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
         digest = (
             stdout.digest if stdout and stdout.capture_complete
@@ -2142,28 +2176,41 @@ async def run_diagnosis(
         approved, pending_skill_load = pending_skill_load, None
         if approved != proposal:
             raise ContractViolation("SKILL_LOAD_TURN_NOT_COMMITTED")
+        status = load_skill(proposal, skill_state, known_hypotheses, "diagnosis.general")
+        record_progress(outcome=f"SKILL_{status}", new_material=status == "LOADED")
+
+    def load_skill(
+        proposal: SkillLoadProposal, state: SkillSessionState, hypotheses: Collection[str],
+        actor: str,
+    ) -> str:
+        nonlocal case_skill_loads
         if proposal.skill_id is not None:
-            fb = skill_state.load(
+            fb = state.load(
                 proposal.skill_id,
                 proposal.section,
-                active_hypothesis_refs=sorted(known_hypotheses),
+                active_hypothesis_refs=sorted(hypotheses),
+                remaining_case_loads=skill_state.max_load_calls - case_skill_loads,
             )
+            if fb.status == "LOADED":
+                case_skill_loads += 1
             trace.append("skill_loaded", {
+                "actor": actor,
                 "skill_id": fb.skill_id,
                 "section_id": fb.section_id,
                 "status": fb.status,
                 "applicability_status": fb.applicability_status,
-                **skill_state.metrics,
+                **state.metrics,
             })
         else:
             assert proposal.query is not None
-            fb = skill_state.search(proposal.query)
+            fb = state.search(proposal.query)
             trace.append("skill_discovered", {
+                "actor": actor,
                 "query": proposal.query,
                 "matches": len(fb.matching_skills),
-                **skill_state.metrics,
+                **state.metrics,
             })
-        record_progress(outcome=f"SKILL_{fb.status}", new_material=fb.status == "LOADED")
+        return fb.status
 
     async def review_scope(request: ScopeExpansionRequest) -> str:
         nonlocal scope
@@ -2352,6 +2399,12 @@ async def run_diagnosis(
                             "reason_codes": ("REUSED_RESULT",),
                             "rounds": 0,
                             "observation_refs": (),
+                            "span_refs": (),
+                            "accepted_assessments": (),
+                            "current_assessment_refs": (),
+                            "conflicting_premise_refs": (),
+                            "rejected_assessments": (),
+                            "open_assessment_status": "NONE",
                             "read_statuses": (),
                             "read_coverages": (),
                             "reference_issues": (),
@@ -2362,7 +2415,10 @@ async def run_diagnosis(
                     trace.record("verification_report", reused)
                     record_progress(outcome="REUSED_RESULT", turn=turn)
                     return reused
-            if budget.available(BudgetResource.VERIFY_STEP) == 0:
+            if (
+                call.requested_operation is not None
+                and budget.available(BudgetResource.VERIFY_STEP) == 0
+            ):
                 return blocked("VERIFICATION_BUDGET_EXHAUSTED", "No verification steps remain")
             assembly = assemble(scope, goal, call.targets, budget, call.requested_operation)
         except UnsupportedCapability as exc:
@@ -2378,44 +2434,298 @@ async def run_diagnosis(
         )
         goal_ids.add(goal.goal_id)
         assignment_hosts.append(assembly.host)
+        host, assignment = assembly.host, assembly.assignment
+        verifier_role = "diagnosis.verifier"
+        verifier_actor = assignment.assignment_ref
+
+        def verifier_seconds() -> float:
+            return min(read_seconds(), host.remaining_seconds(assignment))
+
+        def permits_observation(row: ObservationRecord) -> bool:
+            return row.request is not None and host.permits_observation(assignment, row.request)
+
+        def permits_raw(row: ObservationRecord) -> bool:
+            # Structured adapters may capture a larger raw view before local normalization.
+            return assignment.granted_scope.contains_exact_target(
+                InvestigationTarget(device=row.device),
+            )
+
         verifier_access = local_access(
-            assembly.assignment.assignment_ref,
-            lambda: min(read_seconds(), assembly.host.remaining_seconds(assembly.assignment)),
+            verifier_actor, verifier_seconds,
+            access_budget=host.access_budget(assignment, ACCESS_LIMITS) if store else None,
+            permits_observation=permits_observation, permits_raw=permits_raw,
         )
-        assembly.host.set_assessment_context(
-            has_span=verifier_access.has_span if verifier_access else None,
+        # The registry and immutable documents are shared. Delivery history and active
+        # context belong to the current actor.
+        platform_by_device = getattr(probe_gw, "_device_platforms", {})
+        verifier_skills = SkillSessionState(
+            registry=skill_state.registry,
+            platforms=frozenset(
+                platform_by_device[device] for device in assignment.granted_scope.devices
+                if device in platform_by_device
+            ),
+            protocol_domains=frozenset(scope.protocol_domains),
+            capabilities=capabilities,
+            allowed_operations=assignment.observation_operations,
+        )
+        verifier_feedback: ReadFeedback | None = None
+
+        def visible_rows() -> tuple[ObservationRecord, ...]:
+            return tuple(row for row in committed_observations if permits_observation(row))
+
+        def visible_evidence() -> tuple[EvidenceRecord, ...]:
+            refresh_projection_evidence()
+            observations = {row.observation_id for row in visible_rows()}
+            return tuple(
+                row for row in ledger.active_for_case(case.case_id)
+                if row.observation_id in observations
+                and (row.version.config_epoch is None or epochs.config_epoch is None
+                     or row.version.config_epoch == epochs.config_epoch)
+                and (row.version.state_epoch is None or epochs.state_epoch is None
+                     or row.version.state_epoch == epochs.state_epoch)
+            )
+
+        def verifier_findings() -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
+            own = tuple(
+                (claim, finding) for finding in assembly.findings.all()
+                if (claim := host.claim_for_finding(finding.finding_id)) is not None
+            )
+            scoped = host.scoped_findings(assignment, current_pairs())
+            return (*scoped, *((claim, finding) for claim, finding in own
+                               if host.current_findings(assignment, ((claim, finding),))))
+
+        def finding_check(item: AssessmentProposal) -> bool:
+            if item.finding_claim is None or item.premise_role not in {"FACTUAL", "STRUCTURAL"}:
+                return False
+            expected = {"SUPPORTED": TruthValue.TRUE, "REFUTED": TruthValue.FALSE}
+            applicable = {
+                finding.finding_id for claim, finding in verifier_findings()
+                if claim == item.finding_claim
+                and (item.assessment == "UNRESOLVED"
+                     or expected.get(item.assessment) is finding.assertion_truth)
+            }
+            return set(item.finding_refs) <= applicable
+
+        def delivered_span(ref: str, *, substantive: bool = False) -> bool:
+            return verifier_access is not None and verifier_access.delivered_span(
+                ref, substantive=substantive,
+            )
+
+        def goal_interpretations() -> dict[str, dict]:
+            rows = tuple(
+                row for row in epistemic.interpretations()
+                if set(row["hypothesis_refs"]).intersection(goal.hypothesis_refs)
+                and all(
+                    verifier_access and verifier_access.has_span(ref) for ref in row["span_refs"]
+                )
+            )
+            allowed: dict[str, dict] = {}
+            while True:
+                before = len(allowed)
+                for row in rows:
+                    if all(dep in allowed for dep in row["depends_on_interpretations"]):
+                        allowed[row["ref"]] = row
+                if len(allowed) == before:
+                    return allowed
+
+        def grounded_interpretations() -> dict[str, set[str]]:
+            rows = goal_interpretations()
+            grounded: dict[str, set[str]] = {}
+            while True:
+                before = len(grounded)
+                for ref, row in rows.items():
+                    spans = row["span_refs"]
+                    dependencies = row["depends_on_interpretations"]
+                    if (
+                        ref not in grounded and (spans or dependencies)
+                        and not row["unresolved_preconditions"]
+                        and all(delivered_span(span, substantive=True) for span in spans)
+                        and all(dep in grounded for dep in dependencies)
+                    ):
+                        grounded[ref] = {*spans, *(span for dep in dependencies
+                                                   for span in grounded[dep])}
+                if len(grounded) == before:
+                    return grounded
+
+        host.set_assessment_context(
+            has_span=delivered_span,
+            span_basis=lambda ref: delivered_span(ref, substantive=True),
+            evidence_refs=lambda: tuple(row.evidence_id for row in visible_evidence()),
             available_finding_ids=lambda: tuple(
-                finding.finding_id for _, finding in current_pairs()
+                finding.finding_id for _, finding in verifier_findings()
             ),
-            available_interpretation_refs=lambda: epistemic.interpretation_refs,
-            grounded_interpretation_refs=lambda: tuple(
-                row["ref"] for row in epistemic.interpretations() if row["span_refs"]
-            ),
-            available_knowledge_refs=lambda: tuple(
-                {*skill_state._historical_slices, *skill_state._ref_aliases}
-            ),
+            finding_check=finding_check,
+            available_interpretation_refs=lambda: tuple(goal_interpretations()),
+            interpretation_span_refs=grounded_interpretations,
+            available_knowledge_refs=verifier_skills.knowledge_refs,
         )
+
+        def verifier_pack() -> ContextPack:
+            material = InMemoryEvidenceLedger()
+            records = visible_evidence()
+            for row in records:
+                material.append_once(row)
+            catalog, omitted_catalog = verifier_skills.catalog()
+            slices, omitted_slices = verifier_skills.slices()
+            result = build_context_pack(
+                case=case, scope=assignment.granted_scope, context=case_context,
+                network_view=network_context, ledger=material, capabilities=capabilities,
+                budget=budget, budget_stage="VERIFICATION", epochs=epochs,
+                findings=verifier_findings(), observations=visible_rows(),
+                read_feedback=verifier_feedback,
+                skill_catalog=catalog, omitted_skills=omitted_catalog,
+                knowledge_slices=slices, omitted_knowledge_slices=omitted_slices,
+                skill_feedback=verifier_skills.take_feedback(),
+                retained_spans=verifier_access.spans(limit=None) if verifier_access else (),
+                focus=ContextPackFocus(
+                    object_hints=tuple(sorted(assignment.granted_scope.devices)),
+                    evidence_detail_ids=tuple(
+                        ref for ref in (*goal.evidence_refs, *(
+                            verifier_feedback.evidence_refs if verifier_feedback else ()
+                        )) if material.get(ref) is not None
+                    ),
+                ),
+            )
+            return result.model_copy(update={
+                "evidence_access_options": (
+                    {"available": True, "raw_text_authorized": allow_model_raw_output,
+                     "remaining": verifier_access.remaining()} if verifier_access else {}
+                ),
+                "available_capabilities": tuple(
+                    item for item in result.available_capabilities
+                    if item.operation in assignment.observation_operations
+                ),
+                "remaining_budget": {
+                    BudgetResource(resource): amount
+                    for resource, amount in host.remaining_budget(assignment).items()
+                },
+            })
+
+        async def investigate(proposal: VerificationPlanProposal) -> ReadFeedback | None:
+            nonlocal verifier_feedback
+            if verifier_seconds() <= 0:
+                raise ContractViolation("VERIFICATION_INVESTIGATION_DEADLINE")
+            if proposal.load_skill is not None:
+                load_skill(
+                    proposal.load_skill, verifier_skills, goal.hypothesis_refs, verifier_actor,
+                )
+                return None
+            read = proposal.read_cli or proposal.read_network
+            assert read is not None
+            op = proposal.read_network.operation if proposal.read_network else READ_CLI
+            try:
+                if op not in assignment.observation_operations:
+                    raise PermissionDenied("OBSERVATION_OPERATION_NOT_AUTHORIZED")
+                if proposal.read_network is not None and op == READ_CLI:
+                    raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
+                observations = InMemoryObservationStore()
+                gateway = read_gateway(case, observations, verifier_role)
+                context = verifier_pack()
+                seconds = verifier_seconds()
+                if proposal.read_cli is not None:
+                    admitted = admit_cli_read(
+                        case=case, proposal=proposal.read_cli, context=context,
+                        hypothesis_refs=goal.hypothesis_refs, budget=None, gateway=gateway,
+                        observations=observations, remaining_seconds=seconds, raw_reads={},
+                        task_ref=assignment.assignment_ref,
+                    )
+                else:
+                    assert proposal.read_network is not None
+                    admitted = admit_diagnosis_read(
+                        case=case, proposal=proposal.read_network, context=context,
+                        hypothesis_refs=goal.hypothesis_refs, budget=None, gateway=gateway,
+                        observations=observations, remaining_seconds=seconds, read_evidence={},
+                        active_evidence_ids=active_evidence_ids(),
+                        task_ref=assignment.assignment_ref,
+                    )
+                if not host.permits_observation(assignment, admitted.request):
+                    raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+                key = diagnosis_read_key(admitted.request, epochs)
+                cached = read_results.get(key)
+                if (
+                    not read.refresh_reason and cached is not None
+                    and cached.status.value == "SUCCEEDED" and not cached.truncated
+                    and (
+                        (allow_model_raw_output and key in raw_reads)
+                        or cached.evidence_status is EvidenceReadStatus.ACQUIRED
+                        and key in read_evidence
+                    )
+                    and set(cached.evidence_refs) <= active_evidence_ids()
+                ):
+                    trace.append("verification_observation_reused", {
+                        "assignment_ref": assignment.assignment_ref,
+                        "goal_id": goal.goal_id,
+                        "observation_id": cached.observation_id,
+                        "premise_refs": list(proposal.investigation_refs),
+                        "purpose": read.purpose,
+                    })
+                    verifier_feedback = cached.model_copy(update={
+                        "adapter_calls": 0, "physical_reads": 0,
+                    })
+                    return verifier_feedback
+                if store is not None:
+                    with store.transaction(write=False) as tx:
+                        require_current_read_context(tx, ())
+                host.charge_read(assignment, admitted.request)
+            except (
+                BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
+            ) as exc:
+                trace.append("verification_read_rejected", {
+                    "assignment_ref": assignment.assignment_ref, "operation": op,
+                    "device": read.device, "reason": str(exc),
+                })
+                raise
+
+            trace.append("verification_read_admitted", {
+                "assignment_ref": assignment.assignment_ref, "goal_id": goal.goal_id,
+                "request": admitted.request.model_dump(mode="json"),
+                "premise_refs": list(proposal.investigation_refs), "purpose": read.purpose,
+            })
+            await commit_read(
+                admitted, verifier_role, verifier_seconds(), assignment=assignment, host=host,
+            )
+            assert read_feedback is not None
+            verifier_feedback = read_feedback
+            return verifier_feedback
+
+        def inspect_verifier(action: EvidenceAction) -> bool:
+            assert verifier_access is not None
+            progress = verifier_access.execute(action)
+            host.note_spans(assignment, verifier_access.used_spans)
+            return progress
+
+        def persist_formal_material(tx: DomainTransaction) -> None:
+            persist_material(tx, case.case_id, assembly.observations, ledger)
+
+        def publish_formal_observations() -> None:
+            known = {row.observation_id for row in committed_observations}
+            rows = tuple(row for row in assembly.observations.all_for_case(case.case_id)
+                         if row.observation_id not in known)
+            if rows:
+                trace.append("verification_formal_observation", {
+                    "assignment_ref": assignment.assignment_ref,
+                    "observation_refs": [row.observation_id for row in rows],
+                }, commit=persist_formal_material)
+                committed_observations.extend(rows)
+
         planner = ModelVerificationPlanner(
-            model,
-            assembly.assignment,
-            assembly.host.runtime,
-            context,
+            model, assignment, host.runtime, context,
             record=trace.record,
             evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
             evidence_delivered=verifier_access.delivered if verifier_access else lambda *_: None,
+            refresh_context=verifier_pack,
+            before_model_call=lambda: host.charge_model_call(assignment),
+            candidate_interpretations=lambda: tuple(goal_interpretations().values())[:12],
         )
         worker = HypothesisVerificationAgent(
-            planner=planner,
-            host=assembly.host,
-            gateway=assembly.gateway,
-            interpreter=ObservationInterpreter(capabilities),
-            max_rounds=max_rounds,
-            retry_rejected_claims=True,
-            inspect_evidence=verifier_access.execute if verifier_access else None,
+            planner=planner, host=host, gateway=assembly.gateway,
+            interpreter=interpreter, max_rounds=max_rounds, retry_rejected_claims=True,
+            inspect_evidence=inspect_verifier if verifier_access else None,
+            investigate=investigate, publish_observation=publish_formal_observations,
         )
 
         def persist_verification(tx: DomainTransaction) -> None:
-            persist_material(tx, case.case_id, assembly.observations, ledger)
+            persist_formal_material(tx)
             persist_budget(tx)
             tx.register_relations(
                 case.case_id, assembly.host.relations,
@@ -2443,7 +2753,10 @@ async def run_diagnosis(
                 "verification_report", report.model_dump(mode="json"), commit=persist_verification
             )
             rows = assembly.observations.all_for_case(case.case_id)
-            committed_observations.extend(rows)
+            committed_ids = {row.observation_id for row in committed_observations}
+            committed_observations.extend(
+                row for row in rows if row.observation_id not in committed_ids
+            )
             archive_failed |= any(row.raw_archive_status == "FAILED" for row in rows)
             network_context = register_relations(network_context, assembly.host.relations).view
             pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}

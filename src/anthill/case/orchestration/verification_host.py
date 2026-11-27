@@ -18,6 +18,7 @@ from anthill.case.orchestration.verification_admission import (
     _option_target,
     admit_verification_plan,
     claim_target_issue,
+    observation_target,
     policy_binding_discovery,
     read_option_key,
     stable_claim_id,
@@ -26,10 +27,16 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource, ObservationStatus, TruthValue
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
+from anthill.contracts.errors import (
+    BudgetExceeded,
+    ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
+)
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
     GoalResolutionStatus,
@@ -183,6 +190,12 @@ class VerificationHost:
         self._available_interpretation_refs = available_interpretation_refs
         self._grounded_interpretation_refs = grounded_interpretation_refs
         self._available_knowledge_refs = available_knowledge_refs
+        self._assessment_evidence_refs: Callable[[], Collection[str]] | None = None
+        self._assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None
+        self._interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None
+        self._assessment_span_basis: Callable[[str], bool] | None = None
+        self._access_budgets: dict[str, BudgetLedger] = {}
+        self._report_spans: dict[str, set[str]] = {}
         self._usage: dict[str, dict[BudgetResource, int]] = {}
         self.reports: dict[str, VerificationReport] = {}
         self._finding_claims: dict[str, AtomicClaim] = {}
@@ -230,6 +243,8 @@ class VerificationHost:
                                  "EXECUTION_INTERRUPTED")
         lease = assignment.budget.lease_ref
         usage = self._usage[lease]
+        if (local := self._access_budgets.pop(lease, None)) is not None:
+            usage.update(local.used)
         for request_id, pending in tuple(self._reads.items()):
             if pending[0] == assignment.assignment_ref:
                 del self._reads[request_id]
@@ -244,6 +259,77 @@ class VerificationHost:
             assignment.issued_at + timedelta(seconds=assignment.budget.wall_time_seconds),
         )
         return max(0.0, (deadline - self.now()).total_seconds())
+
+    def permits_observation(
+        self, assignment: VerificationAssignment, request: ReadRequest,
+    ) -> bool:
+        if (
+            request.case_id != self.case.case_id
+            or assignment.granted_scope.revision != self.active_scope.revision
+            or assignment.granted_scope.task_contract_revision != self.case.task.revision
+        ):
+            return False
+        if request.operation not in assignment.observation_operations:
+            return False
+        try:
+            self.permissions.check(self.case.task, request)
+        except (PermissionDenied, ContractViolation, UnsupportedCapability):
+            return False
+        target = observation_target(request)
+        return (
+            target is not None and assignment.granted_scope.contains_exact_target(target)
+            and self.active_scope.admits(target)
+        )
+
+    def admit_investigation(
+        self, assignment: VerificationAssignment, proposal: VerificationPlanProposal,
+    ) -> None:
+        self._check(assignment)
+        if proposal.goal_id != assignment.goal.goal_id:
+            raise PermissionDenied("GOAL_MISMATCH")
+        if assignment.granted_scope.revision != self.active_scope.revision:
+            raise PermissionDenied("STALE_ASSIGNMENT_SCOPE")
+        if proposal.read_network is not None or proposal.read_cli is not None:
+            refs = {row.premise_id for row in self.assessments(assignment)}
+            if not proposal.investigation_refs or set(proposal.investigation_refs) - refs:
+                raise ContractViolation("INVALID_INVESTIGATION_PREMISE_REF")
+
+    def charge_model_call(self, assignment: VerificationAssignment) -> None:
+        self._charge(assignment, BudgetResource.LLM_CALL)
+
+    def charge_read(self, assignment: VerificationAssignment, request: ReadRequest) -> None:
+        self._check(assignment)
+        if request.task_ref != assignment.assignment_ref or not self.permits_observation(
+            assignment, request,
+        ):
+            raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        self._charge(assignment, BudgetResource.NETWORK_READ)
+
+    def refund_read(self, assignment: VerificationAssignment) -> None:
+        self._usage[assignment.budget.lease_ref][BudgetResource.NETWORK_READ] -= 1
+
+    def access_budget(
+        self, assignment: VerificationAssignment, resources: Collection[BudgetResource],
+    ) -> BudgetLedger:
+        """Partition the already-reserved lease for synchronous EvidenceAccess."""
+        self._check(assignment)
+        lease = assignment.budget.lease_ref
+        if lease not in self._access_budgets:
+            self._access_budgets[lease] = BudgetLedger({
+                item.resource: item.limit for item in assignment.budget.quotas
+                if item.resource in resources
+            })
+        return self._access_budgets[lease]
+
+    def note_spans(self, assignment: VerificationAssignment, refs: Iterable[str]) -> None:
+        self._check(assignment)
+        self._report_spans.setdefault(assignment.assignment_ref, set()).update(refs)
+
+    def report_spans(self, assignment: VerificationAssignment) -> tuple[str, ...]:
+        refs = self._report_spans.get(assignment.assignment_ref, set()) | {
+            ref for row in self.assessments(assignment) for ref in row.grounding_span_refs
+        }
+        return tuple(sorted(refs))
 
     def _dependency_issue(
         self, assignment: VerificationAssignment, index: int, claim_id: str,
@@ -278,8 +364,16 @@ class VerificationHost:
         available_interpretation_refs: Callable[[], Collection[str]] | None = None,
         grounded_interpretation_refs: Callable[[], Collection[str]] | None = None,
         available_knowledge_refs: Callable[[], Collection[str]] | None = None,
+        evidence_refs: Callable[[], Collection[str]] | None = None,
+        finding_check: Callable[[AssessmentProposal], bool] | None = None,
+        span_basis: Callable[[str], bool] | None = None,
+        interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None,
     ) -> None:
         """Bind Host-authoritative context callbacks for AssessmentProposal admission."""
+        self._assessment_evidence_refs = evidence_refs
+        self._assessment_finding_check = finding_check
+        self._assessment_span_basis = span_basis
+        self._interpretation_span_refs = interpretation_span_refs
         if has_span is not None:
             self._has_span = has_span
         if available_finding_ids is not None:
@@ -295,6 +389,23 @@ class VerificationHost:
         """Return Host-admitted assessments for the given assignment."""
         records = self._assessments.get(assignment.assignment_ref, {})
         return tuple(item.model_copy(deep=True) for item in records.values())
+
+    def current_assessments(
+        self, assignment: VerificationAssignment,
+    ) -> tuple[AssessmentRecord, ...]:
+        return tuple({
+            row.premise_id: row for row in self.assessments(assignment)
+        }.values())
+
+    def conflicting_premises(self, assignment: VerificationAssignment) -> tuple[str, ...]:
+        """Report opposing local judgments alongside their full history."""
+        judgments: dict[str, set[str]] = {}
+        for row in self.assessments(assignment):
+            if row.premise_id is not None:
+                judgments.setdefault(row.premise_id, set()).add(row.proposal.assessment)
+        return tuple(sorted(
+            ref for ref, states in judgments.items() if {"SUPPORTED", "REFUTED"} <= states
+        ))
 
     def _current_finding_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
         ids = {
@@ -341,6 +452,15 @@ class VerificationHost:
                 assignment, claim_id, evaluation,
             ),
             lease_usage=self._usage[assignment.budget.lease_ref],
+            assessment_history=self.assessments(assignment),
+            assessment_evidence_refs=(
+                self._assessment_evidence_refs() if self._assessment_evidence_refs else None
+            ),
+            assessment_finding_check=self._assessment_finding_check,
+            assessment_span_basis=self._assessment_span_basis,
+            interpretation_span_refs=(
+                self._interpretation_span_refs() if self._interpretation_span_refs else None
+            ),
             has_span=self._has_span,
             available_finding_ids=self._current_finding_ids(assignment),
             available_interpretation_refs=(
@@ -696,6 +816,9 @@ class VerificationHost:
         lease = assignment.budget.lease_ref
         reserved = self.budget.reservations.get(lease, {}).get(resource, 0)
         quota = next((q.limit for q in assignment.budget.quotas if q.resource == resource), 0)
+        local = self._access_budgets.get(lease)
+        if local is not None and resource in local.limits:
+            return local.available(resource)
         return min(reserved, quota) - self._usage[lease].get(resource, 0)
 
     def _charge(self, assignment: VerificationAssignment, resource: BudgetResource) -> None:
@@ -957,6 +1080,16 @@ class VerificationHost:
             required, self.current_findings(assignment, candidates),
         )
 
+    def scoped_findings(
+        self, assignment: VerificationAssignment,
+        candidates: Iterable[tuple[AtomicClaim, VerificationFinding]],
+    ) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
+        """Attenuate externally validated findings to the current grant."""
+        return tuple(
+            (claim, finding) for claim, finding in candidates
+            if self._claim_target_issue(assignment, claim) is None
+        )
+
     def current_findings(
         self,
         assignment: VerificationAssignment,
@@ -1035,6 +1168,13 @@ class VerificationHost:
             != (assignment.assignment_ref, assignment.goal.goal_id, self.case.case_id)
             or report.obligations != self.obligations(assignment)
             or report.accepted_assessments != self.assessments(assignment)
+            or report.span_refs != self.report_spans(assignment)
+            or report.current_assessment_refs != tuple(
+                row.assessment_id for row in self.current_assessments(assignment)
+            )
+            or report.conflicting_premise_refs != self.conflicting_premises(assignment)
+            or any(ref not in self._finding_claims for ref in report.finding_refs)
+            or not set(report.current_finding_refs) <= set(report.finding_refs)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.status is GoalResolutionStatus.ANSWERED:

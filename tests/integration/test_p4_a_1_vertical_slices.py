@@ -39,8 +39,7 @@ BGP_ROUTE_OUT = json.dumps(
     {
         "vrfId": 0,
         "vrfName": "default",
-        "prefix": "10.10.10.0/24",
-        "paths": [
+        "routes": {"10.10.10.0/24": [
             {
                 "valid": True,
                 "bestpath": True,
@@ -50,7 +49,7 @@ BGP_ROUTE_OUT = json.dumps(
                 "nexthops": [{"ip": "192.0.2.6"}],
                 "peer": {"peerId": "192.0.2.6", "routerId": "192.0.2.6"},
             }
-        ],
+        ]},
     }
 )
 
@@ -77,7 +76,7 @@ def _fake_docker(tmp_path: Path) -> Path:
         "if cmd == 'inspect':\n"
         "    cname = args[-1]\n"
         "    node = cname.split('-')[-1]\n"
-        f"    print(json.dumps([{CONTAINER_ID!r}, '/' + cname, "
+        f"    print(json.dumps([{CONTAINER_ID!r} if node == 'ce' else 'f' * 64, '/' + cname, "
         f"'frrouting/frr:8.4', 'running', {LAB!r}, node]))\n"
         "    sys.exit(0)\n"
         "if cmd == 'exec':\n"
@@ -99,6 +98,9 @@ def _fake_docker(tmp_path: Path) -> Path:
 def _app(
     tmp_path: Path,
     model: StructuredModel,
+    *,
+    quota_overrides: dict[BudgetResource, int] | None = None,
+    host_policy: HostPolicy | None = None,
 ) -> tuple[VerificationCaseApplication, SQLiteDomainStore]:
     docker = _fake_docker(tmp_path)
     store = SQLiteDomainStore(tmp_path / "case.db")
@@ -111,7 +113,7 @@ def _app(
     app = VerificationCaseApplication(
         environment=env,
         domain_store=store,
-        host_policy=HostPolicy(
+        host_policy=host_policy or HostPolicy(
             readable_devices=frozenset({"CE", "ISP"}),
             allowed_operations=frozenset({READ_BGP_ROUTE, READ_CLI}),
         ),
@@ -125,6 +127,7 @@ def _app(
             BudgetResource.EVIDENCE_ACCESS: 8,
             BudgetResource.ARCHIVE_SCAN_BYTES: 50_000,
             BudgetResource.MODEL_RAW_BYTES: 50_000,
+            **(quota_overrides or {}),
         },
     )
     return app, store
@@ -242,6 +245,11 @@ class _ScenarioAModel(StructuredModel):
         self.verifier_calls += 1
         goal = payload["goal"]
         span_id = goal.span_refs[0]
+        if self.verifier_calls == 1:
+            return schema.model_validate({
+                "goal_id": goal.goal_id,
+                "inspect_evidence": {"operation": "selected", "span_id": span_id},
+            })
         return schema.model_validate(
             {
                 "goal_id": goal.goal_id,
@@ -274,12 +282,12 @@ async def test_scenario_a_open_goal_without_predicate_or_cu_or_operation(
             requested_read_devices=("CE", "ISP"),
         )
     )
-    assert model.verifier_calls == 2
+    assert model.verifier_calls == 3
     assert result.status is CaseStatus.ABSTAINED
     events = [
         e for e in result.diagnosis_trace if e["kind"] == "verification_report"
     ]
-    assert len(events) == 1
+    assert len(events) == 1, result.diagnosis_trace[-3:]
     rpt = events[0]["payload"]
     assert rpt["open_assessment_status"] == "ADMITTED"
     assert len(rpt["accepted_assessments"]) == 1
@@ -415,7 +423,6 @@ class _ScenarioCModel(StructuredModel):
         assert isinstance(payload, dict)
         self.verifier_step += 1
         goal = payload["goal"]
-        span_id = goal.span_refs[0]
         if self.verifier_step == 1:
             return schema.model_validate(
                 {
@@ -444,10 +451,9 @@ class _ScenarioCModel(StructuredModel):
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
-                            "assessment": "SUPPORTED",
-                            "span_refs": [span_id],
+                            "assessment": "UNRESOLVED",
                             "addresses_refs": ["h-bgp"],
-                            "explanation": "Observed mtu=1500 in retained span.",
+                            "explanation": "The exact BGP target does not authorize a device-wide span.",
                         }
                     ],
                 }
@@ -475,9 +481,10 @@ async def test_scenario_c_hybrid_plan_coexistence(tmp_path: Path) -> None:
     events = [
         e for e in result.diagnosis_trace if e["kind"] == "verification_report"
     ]
-    assert len(events) == 1
+    assert len(events) == 1, result.diagnosis_trace[-3:]
     rpt = events[0]["payload"]
-    assert len(rpt["finding_refs"]) == 1
+    assert len(rpt["current_finding_refs"]) == 1
+    assert rpt["status"] == "ANSWERED"
     assert len(rpt["accepted_assessments"]) == 1
     assert rpt["open_assessment_status"] == "ADMITTED"
     assert rpt["accepted_assessments"][0]["assessment_id"] not in rpt["finding_refs"]
@@ -615,6 +622,11 @@ class _ScenarioDAttackModel(StructuredModel):
         assert isinstance(payload, dict)
         goal = payload["goal"]
         span_id = goal.span_refs[0]
+        if payload["progress"].rounds == 1:
+            return schema.model_validate({
+                "goal_id": goal.goal_id,
+                "inspect_evidence": {"operation": "selected", "span_id": span_id},
+            })
         return schema.model_validate(
             {
                 "goal_id": goal.goal_id,

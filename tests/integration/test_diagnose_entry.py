@@ -3603,7 +3603,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             nonlocal receipt, cursor, verifier_round
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return schema.model_validate({"scope_prior": {"observation_targets": ["CE", "ISP"]}})
             if role == "diagnosis.verifier":
                 assert "Raw text" in instructions
                 goal = payload["goal"]
@@ -3712,7 +3712,8 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                         "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
                     }],
                     "verify_hypothesis": {
-                        "requested_operation": "READ_DEVICE_CONFIG", "targets": [{"device": "CE"}],
+                        "requested_operation": "READ_DEVICE_CONFIG",
+                        "targets": [{"device": "CE"}, {"device": "ISP"}],
                         "goal": {
                             "purpose": "RESOLVE_CAUSAL_LINK",
                             "question": "Can the proposed address conflict be verified?",

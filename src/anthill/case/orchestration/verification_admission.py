@@ -34,7 +34,7 @@ from anthill.contracts.goals import (
     VerificationPlanProposal,
     VerificationReferenceIssue,
 )
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG, READ_VRRP_STATUS
 from anthill.network.derivation import policy_binding_relation
@@ -78,6 +78,8 @@ def issue_verification_assignment(
     now: datetime,
     deadline: datetime,
     wall_time_seconds: int,
+    observation_operations: Collection[str] = (),
+    allow_decisive_claims: bool = True,
 ) -> VerificationAssignment:
     """Host chooses an attenuated scope and operations, then reserves local budget.
 
@@ -125,6 +127,11 @@ def issue_verification_assignment(
         goal=goal,
         granted_scope=granted_scope,
         allowed_operations=frozenset(requested_operations),
+        observation_operations=(
+            frozenset(observation_operations) & frozenset(installed_operations)
+            & frozenset(host_authorized_operations) & case.task.allowed_operations
+        ) - case.task.denied_operations,
+        allow_decisive_claims=allow_decisive_claims,
         authorization_ref=authorization_ref,
         budget=LocalBudgetGrant(
             lease_ref=budget_lease_ref,
@@ -209,6 +216,16 @@ def stable_assessment_id(
     return "assess:" + sha256(payload.encode("utf-8")).hexdigest()
 
 
+def stable_premise_id(assignment: VerificationAssignment, proposal: AssessmentProposal) -> str:
+    """Bind exact assertion identity independently of its changing evidence and judgment."""
+    identity = (
+        assignment.assignment_ref, assignment.goal.goal_id, proposal.statement,
+        proposal.conclusion_scope, proposal.premise_role, proposal.necessity,
+        proposal.alternative_group, proposal.tier, proposal.causal_scope, proposal.rival_relation,
+    )
+    return "premise:" + sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
 def admit_verification_plan(
     raw_plan: Mapping[str, object] | str | bytes | VerificationPlanProposal,
     *,
@@ -240,6 +257,11 @@ def admit_verification_plan(
     available_finding_ids: Collection[str] | None = None,
     available_interpretation_refs: Collection[str] | None = None,
     grounded_interpretation_refs: Collection[str] | None = None,
+    assessment_history: tuple[AssessmentRecord, ...] = (),
+    assessment_evidence_refs: Collection[str] | None = None,
+    assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None,
+    assessment_span_basis: Callable[[str], bool] | None = None,
+    interpretation_span_refs: Mapping[str, Collection[str]] | None = None,
     available_knowledge_refs: Collection[str] | None = None,
 ) -> PlanAdmissionResult:
     """Process an Agent proposal using Host-owned assignment, context, and registries.
@@ -297,7 +319,10 @@ def admit_verification_plan(
             proposal = ClaimProposal.model_validate(
                 {
                     "claim": claim,
-                    "role": proposal.role,
+                    "role": (
+                        "AUXILIARY" if proposal.role == "DECISIVE"
+                        and not assignment.allow_decisive_claims else proposal.role
+                    ),
                     "relevance": proposal.relevance,
                     "addresses_refs": proposal.addresses_refs,
                     "requires_true": proposal.requires_true,
@@ -472,6 +497,11 @@ def admit_verification_plan(
 
     accepted_assessments, rejected_assessments = _admit_assessments(
         assessment_candidates,
+        history=assessment_history,
+        evidence_refs=assessment_evidence_refs,
+        finding_check=assessment_finding_check,
+        span_basis=assessment_span_basis,
+        interpretation_span_refs=interpretation_span_refs,
         assignment=assignment,
         case=case,
         diagnosis_revision=diagnosis_revision,
@@ -502,6 +532,11 @@ def admit_verification_plan(
 def _admit_assessments(
     candidates: list[object],
     *,
+    history: tuple[AssessmentRecord, ...],
+    evidence_refs: Collection[str] | None,
+    finding_check: Callable[[AssessmentProposal], bool] | None,
+    span_basis: Callable[[str], bool] | None,
+    interpretation_span_refs: Mapping[str, Collection[str]] | None,
     assignment: VerificationAssignment,
     case: CaseRecord,
     diagnosis_revision: int,
@@ -521,12 +556,24 @@ def _admit_assessments(
 
     goal = assignment.goal
     allowed_refs = goal.plan_addressable_refs
-    case_evidence_ids = {
-        record.evidence_id for record in default_evidence if record.case_id == case.case_id
+    case_evidence = {
+        record.evidence_id: record for record in default_evidence
+        if record.case_id == case.case_id
     }
+    case_evidence_ids = set(case_evidence)
+    if evidence_refs is not None:
+        case_evidence_ids = case_evidence_ids & set(evidence_refs)
+    previous = {row.premise_id: row for row in history if row.premise_id is not None}
+    known_assessments = {row.assessment_id: row for row in history}
+    plan_class = next(
+        ((row.proposal.tier, row.proposal.causal_scope) for row in history
+         if row.proposal.tier is not None), None,
+    )
+    revision = max((row.plan_revision for row in history), default=0)
     finding_ids = set(available_finding_ids or ())
     interp_ids = set(available_interpretation_refs or ())
-    grounded_interps = set(grounded_interpretation_refs or ())
+    interpretation_spans = interpretation_span_refs or {}
+    grounded_interps = set(grounded_interpretation_refs or ()) | interpretation_spans.keys()
     knowledge_ids = set(available_knowledge_refs or ())
 
     def _span_valid(ref: str) -> bool:
@@ -560,6 +607,37 @@ def _admit_assessments(
                     ),
                 )
             )
+            continue
+
+        premise_id = stable_premise_id(assignment, item)
+        prior = previous.get(premise_id)
+        premise_class = (item.tier, item.causal_scope)
+        if plan_class is not None and premise_class != plan_class:
+            rejected.append(AdmissionIssue(
+                "ASSESSMENT_PLAN_CLASS_MISMATCH", "Preserve assigned plan tier and causal scope.",
+                index,
+            ))
+            continue
+        if (
+            set(item.requires_premise_refs) - previous.keys()
+            or premise_id in item.requires_premise_refs
+            or (prior is not None and set(prior.proposal.requires_premise_refs)
+                != set(item.requires_premise_refs))
+        ):
+            rejected.append(AdmissionIssue(
+                "INVALID_PREMISE_DEPENDENCY",
+                "Reference earlier premises in this assignment and preserve their dependencies.",
+                index,
+            ))
+            continue
+        if item.tier is not None and (
+            item.conclusion_scope is None
+            or (item.premise_role == "RIVAL_EXPLANATION" and item.rival_relation is None)
+        ):
+            rejected.append(AdmissionIssue(
+                "INCOMPLETE_PREMISE_SCOPE",
+                "Declare the premise scope and applicable rival relation.", index,
+            ))
             continue
 
         if invalid_refs := tuple(sorted(set(item.addresses_refs) - allowed_refs)):
@@ -658,9 +736,46 @@ def _admit_assessments(
             )
             continue
 
-        if item.assessment in {"SUPPORTED", "REFUTED"}:
+        if item.finding_refs and finding_check is not None and not finding_check(item):
+            rejected.append(AdmissionIssue(
+                "FINDING_PREMISE_MISMATCH",
+                "Bind current findings to the exact registered assertion and applicable judgment.",
+                index,
+            ))
+            continue
+
+        if item.rival_disposition == "REFUTED" and item.assessment != "REFUTED":
+            rejected.append(AdmissionIssue(
+                "RIVAL_DISPOSITION_MISMATCH", "A refuted rival needs a REFUTED local judgment.",
+                index,
+            ))
+            continue
+        if item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED":
+            if item.absence_domain is not None and not (
+                item.finding_refs or any(
+                    case_evidence[ref].coverage.can_prove_absence(item.absence_domain)
+                    for ref in item.evidence_refs
+                )
+            ):
+                rejected.append(AdmissionIssue(
+                    "ASSESSMENT_ABSENCE_NOT_COVERED",
+                    "An absence judgment requires an exact Finding or closed-domain evidence.",
+                    index,
+                ))
+                continue
+            direct_spans = bool(item.span_refs) if span_basis is None else any(
+                span_basis(ref) for ref in item.span_refs
+            )
+            if span_basis is not None and item.assessment == "REFUTED" and not (
+                item.coverage_explanation or item.finding_refs
+            ):
+                rejected.append(AdmissionIssue(
+                    "ASSESSMENT_COVERAGE_REQUIRED",
+                    "Explain the scope of the refuting observation.", index,
+                ))
+                continue
             has_field_basis = bool(
-                item.span_refs
+                direct_spans
                 or item.evidence_refs
                 or item.finding_refs
                 or any(ref in grounded_interps for ref in item.interpretation_refs)
@@ -694,21 +809,34 @@ def _admit_assessments(
         assessment_id = stable_assessment_id(
             case.case_id, goal.goal_id, assignment.assignment_ref, item
         )
-        accepted.append(
-            AssessmentRecord(
-                assessment_id=assessment_id,
-                case_id=case.case_id,
-                goal_id=goal.goal_id,
-                assignment_ref=assignment.assignment_ref,
-                producer_ref=assignment.assignment_ref,
-                authority="agent",
-                case_revision=diagnosis_revision,
-                scope_revision=active_scope.revision,
-                proposal=item,
-                checker_id=None,
-                admitted_at=now,
-            )
+        if assessment_id in known_assessments:
+            accepted.append(known_assessments[assessment_id])
+            continue
+        revision += 1
+        plan_class = premise_class if item.tier is not None else plan_class
+        record = AssessmentRecord(
+            assessment_id=assessment_id,
+            case_id=case.case_id,
+            goal_id=goal.goal_id,
+            assignment_ref=assignment.assignment_ref,
+            producer_ref=assignment.assignment_ref,
+            authority="agent",
+            case_revision=diagnosis_revision,
+            scope_revision=active_scope.revision,
+            proposal=item,
+            checker_id=None,
+            admitted_at=now,
+            premise_id=premise_id,
+            plan_revision=revision,
+            previous_assessment_ref=prior.assessment_id if prior else None,
+            grounding_span_refs=tuple(sorted({
+                *item.span_refs,
+                *(span for ref in item.interpretation_refs
+                  for span in interpretation_spans.get(ref, ())),
+            })),
         )
+        known_assessments[assessment_id] = previous[premise_id] = record
+        accepted.append(record)
 
     return tuple(accepted), tuple(rejected)
 
@@ -1054,8 +1182,14 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
         return target
     if option.claim_target is not None:
         return None
+    return _read_target(option.device, option.scope, option.args)
+
+
+def _read_target(
+    device: str, scope: ReadScope, args: Mapping[str, object],
+) -> InvestigationTarget | None:
     # `semantics` 是查询语义（怎么读），不参与目标身份比对，先摘出去。
-    selectors = {key: value for key, value in option.args.items() if key != "semantics"}
+    selectors = {key: value for key, value in args.items() if key != "semantics"}
     if not _OPTION_SELECTORS.issuperset(selectors):
         return None
     # 只接受标量；bool 是 int 的子类，必须单独排除，否则 True 会被当成 1。
@@ -1066,10 +1200,19 @@ def _option_target(option: EvidenceQueryOption) -> InvestigationTarget | None:
         return None
     try:
         return InvestigationTarget.model_validate(
-            option.scope.model_dump() | {"device": option.device} | selectors
+            scope.model_dump() | {"device": device} | selectors
         )
     except ValidationError:
         return None
+
+
+def observation_target(request: ReadRequest) -> InvestigationTarget | None:
+    """Map the actual query scope without borrowing selectors from a premise."""
+    if request.operation in {READ_CLI, READ_DEVICE_CONFIG, READ_VRRP_STATUS}:
+        return InvestigationTarget(device=request.device) if request.scope == ReadScope() else None
+    if request.args.get("semantics", "EXACT_PREFIX") != "EXACT_PREFIX":
+        return None
+    return _read_target(request.device, request.scope, request.args)
 
 
 def read_option_key(request: ReadRequest | EvidenceQueryOption) -> str:

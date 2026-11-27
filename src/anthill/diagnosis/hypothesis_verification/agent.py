@@ -1,18 +1,20 @@
 """Bounded Goal execution using Host authority and deterministic verification."""
 
 from asyncio import timeout
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from json import dumps
 
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.context_pack import ReadFeedback
 from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
     ObservationProcessingError,
     PermissionDenied,
+    UnsupportedCapability,
 )
 from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.evidence_access import EvidenceAction
@@ -20,6 +22,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     GoalResolutionStatus,
     VerificationAssignment,
+    VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -44,6 +47,10 @@ class HypothesisVerificationAgent:
         max_rounds: int = 24,
         retry_rejected_claims: bool = False,
         inspect_evidence: Callable[[EvidenceAction], bool] | None = None,
+        investigate: (
+            Callable[[VerificationPlanProposal], Awaitable[ReadFeedback | None]] | None
+        ) = None,
+        publish_observation: Callable[[], None] | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -53,6 +60,8 @@ class HypothesisVerificationAgent:
         self._interpreter = interpreter
         self._max_rounds = max_rounds
         self._inspect_evidence = inspect_evidence
+        self._investigate = investigate
+        self._publish_observation = publish_observation
         self._retry_rejected_claims = retry_rejected_claims
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
@@ -205,6 +214,8 @@ class HypothesisVerificationAgent:
 
         def progress() -> VerificationProgress:
             current = current_findings()
+            assessments = self._host.current_assessments(assignment)
+            projected = assessments[-48:]
             return VerificationProgress(
                 rounds,
                 tuple(item.model_copy(deep=True) for item in current),
@@ -219,8 +230,10 @@ class HypothesisVerificationAgent:
                 self._host.obligations(assignment),
                 self._host.remaining_budget(assignment),
                 self._host.planning_requirements(assignment),
-                self._host.assessments(assignment),
-                tuple(rejected_assessment_issues),
+                projected,
+                tuple(rejected_assessment_issues[-16:]),
+                self._host.conflicting_premises(assignment),
+                len(assessments) - len(projected),
             )
 
         stalled_access = 0
@@ -248,7 +261,30 @@ class HypothesisVerificationAgent:
                     stop = "INVALID_PLAN"
                     break
 
+                if any(action is not None for action in (
+                    proposal.read_network, proposal.read_cli, proposal.load_skill,
+                )):
+                    try:
+                        self._host.admit_investigation(assignment, proposal)
+                        if self._investigate is None:
+                            raise ContractViolation("INVESTIGATION_UNAVAILABLE")
+                        feedback = await self._investigate(proposal)
+                    except (
+                        BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
+                    ) as exc:
+                        gaps.add(str(exc))
+                        continue
+                    if feedback is not None:
+                        observations.append(feedback.observation_id)
+                        statuses.append(feedback.evidence_status.value)
+                        coverages.append(feedback.coverage)
+                        collected_ids.update(feedback.evidence_refs)
+                        if feedback.error_code:
+                            acquisition_gaps.add(feedback.error_code)
+                    continue
+
                 if proposal.inspect_evidence is not None:
+                    self._host.admit_investigation(assignment, proposal)
                     if proposal.goal_id != goal.goal_id or self._inspect_evidence is None:
                         stop = "EVIDENCE_ACCESS_UNAVAILABLE"
                         break
@@ -425,6 +461,8 @@ class HypothesisVerificationAgent:
                     stop = "RAW_OUTPUT_ARCHIVE_FAILED"
                     break
                 new_evidence = self._host.record_observation(observation, interpreted.records)
+                if self._publish_observation is not None:
+                    self._publish_observation()
                 if new_evidence:
                     rejected_batches.clear()
                     stalled_plans.clear()
@@ -499,7 +537,8 @@ class HypothesisVerificationAgent:
                 | _finding_gaps(current)
             )),
             contradiction_refs=contradictions,
-            observation_refs=tuple(observations),
+            observation_refs=tuple(dict.fromkeys(observations)),
+            span_refs=self._host.report_spans(assignment),
             read_statuses=tuple(statuses),
             read_coverages=tuple(coverages),
             reference_issues=tuple(reference_issues),
@@ -507,6 +546,10 @@ class HypothesisVerificationAgent:
                 code for item in current for code in item.evidence_reasons.values()
             })),
             accepted_assessments=admitted_assessments,
+            current_assessment_refs=tuple(
+                row.assessment_id for row in self._host.current_assessments(assignment)
+            ),
+            conflicting_premise_refs=self._host.conflicting_premises(assignment),
             rejected_assessments=tuple(rejected_assessment_issues),
             open_assessment_status=open_assessment_status,
         )

@@ -572,3 +572,34 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1
     assert report.stop_reason == "ASSESSMENTS_RECORDED"
+
+
+@pytest.mark.parametrize(
+    ("mode", "denial"),
+    [
+        ("empty", "OBSERVATION_OUTSIDE_ASSIGNMENT"),
+        ("expired", "ASSIGNMENT_INACTIVE"),
+        ("revoked", "ASSIGNMENT_REVOKED"),
+    ],
+)
+def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
+    from anthill.contracts.network import ReadRequest
+
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, budget, _ = _host_env(case=case, scope=scope, goal=goal)
+    host.begin(assignment)
+    if mode == "expired":
+        host.now = lambda: assignment.expires_at
+    elif mode == "revoked":
+        host.revise_scope(scope.model_copy(update={"revision": scope.revision + 1}))
+    try:
+        with pytest.raises(PermissionDenied, match=denial):
+            host.charge_read(assignment, ReadRequest(
+                case_id=case.case_id, request_id="r1", task_ref=assignment.assignment_ref,
+                device="CE", operation="READ_CLI", args={"command": "show ip ospf interface json"},
+            ))
+    finally:
+        host.close(assignment)
+    assert not budget.used.get(BudgetResource.NETWORK_READ, 0)
+    assert assignment.budget.lease_ref not in budget.reservations

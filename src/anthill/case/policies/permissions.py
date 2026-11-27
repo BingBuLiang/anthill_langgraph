@@ -1,6 +1,6 @@
 from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import READ_CLI, ReadRequest
 
 
 class ReadPermissionPolicy:
@@ -183,16 +183,25 @@ class ReadPermissionPolicy:
         if request.operation not in self._supported:
             raise UnsupportedCapability(request.operation)
 
-        if request.operation == "READ_DEVICE_CONFIG" and isinstance(request.args, dict):
-            section_val = request.args.get("section")
-            if section_val is not None:
-                if not isinstance(section_val, str):
-                    raise ContractViolation("config section must be a string")
-                if section_val in task.denied_config_sections:
-                    raise PermissionDenied(f"config section denied by task: {section_val}")
-                if section_val not in task.allowed_config_sections:
-                    raise PermissionDenied(f"config section not allowed by task: {section_val}")
-                if section_val in self._denied_sections:
-                    raise PermissionDenied(f"config section denied by policy: {section_val}")
-                if section_val not in self._allowed_sections:
-                    raise PermissionDenied(f"config section not allowed by policy: {section_val}")
+        section = None
+        structured_config = request.operation == "READ_DEVICE_CONFIG"
+        if structured_config:
+            section = request.args.get("section")
+        elif request.operation == READ_CLI and isinstance(
+            command := request.args.get("command"), str,
+        ):
+            tokens = command.split()
+            if len(tokens) == 3 and tokens[:2] == ["show", "running-config"]:
+                section = tokens[2].removesuffix("d")
+        if section is None:
+            return
+        if not isinstance(section, str):
+            raise ContractViolation("config section must be a string")
+        if section in task.denied_config_sections:
+            raise PermissionDenied(f"config section denied by task: {section}")
+        if structured_config and section not in task.allowed_config_sections:
+            raise PermissionDenied(f"config section not allowed by task: {section}")
+        if section in self._denied_sections:
+            raise PermissionDenied(f"config section denied by policy: {section}")
+        if structured_config and section not in self._allowed_sections:
+            raise PermissionDenied(f"config section not allowed by policy: {section}")

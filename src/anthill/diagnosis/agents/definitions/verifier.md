@@ -1,6 +1,6 @@
 # Anthill — Hypothesis Verification Subagent | Target-State System Prompt (v5.0)
 
-> **Intended use & implementation status:** Target-state system/developer instructions for the **Hypothesis Verification Subagent** in Anthill. At runtime, structured model calls use `build_verification_plan_prompt()` (`src/anthill/verification/plan_prompt.py`) paired with `VerificationPlanProposal` (`src/anthill/contracts/goals.py`). As of **P4-A.1**, open natural-language `VerificationGoal`s and the parallel `assessments` (`AssessmentProposal`) channel are active alongside formal `claims`; full F/S/M/W/R decomposition, Tier 1/2/3 sufficiency aggregation, and autonomous `read_network`/`read_cli`/`load_skill` actions are scheduled for P4-A.2–A.4.
+> **Runtime status.** Structured model calls use `build_verification_plan_prompt()` with `VerificationPlanProposal`. P4-A.2 supports parallel formal claims and local premise assessments, plus one authorized `read_network`, `read_cli`, `inspect_evidence`, or `load_skill` action per turn. The Host records premise and evidence identities for later sufficiency aggregation in P4-A.3.
 
 ---
 

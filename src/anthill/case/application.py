@@ -63,10 +63,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-from pydantic import JsonValue
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
@@ -86,7 +86,7 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
-from anthill.case.orchestration.diagnosis import run_diagnosis
+from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -119,7 +119,7 @@ from anthill.contracts.goals import (
     VerificationPurpose,
     VerificationReport,
 )
-from anthill.contracts.network import ReadScope
+from anthill.contracts.network import READ_CLI, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -1107,10 +1107,12 @@ class VerificationCaseApplication:
             checker_model_version=SEMANTIC_MODEL_VERSION,
         )
         budget = budget if budget is not None else BudgetLedger(dict(self._quotas))
+        resources = set(self._quotas)
+        if live:
+            resources.update(ACCESS_LIMITS, (BudgetResource.LLM_CALL,))
         local_quotas = {
-            resource: amount
-            for resource in self._quotas
-            if resource not in ACCESS_LIMITS and (amount := budget.available(resource)) > 0
+            resource: amount for resource in sorted(resources)
+            if (amount := budget.available(resource)) > 0
         }
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
@@ -1126,19 +1128,22 @@ class VerificationCaseApplication:
                 "决定目标对象在观测范围内是否存在；不直接构成配置级根因结论。"
             ),
         )
+        formal_operations = (
+            (requested_operation,) if requested_operation is not None else
+            (VERIFICATION_OPERATIONS & capabilities.operations & case.task.allowed_operations)
+            - case.task.denied_operations if live else case.task.allowed_operations
+        )
         assignment = issue_verification_assignment(
             goal=goal,
             case=case,
             requested_scope=scope,
             active_scope=scope,
             granted_scope=granted_scope,
-            requested_operations=(
-                (requested_operation,)
-                if requested_operation is not None
-                else (() if live else case.task.allowed_operations)
-            ),
+            requested_operations=formal_operations,
             host_authorized_operations=case.task.allowed_operations,
-            installed_operations=capabilities.operations,
+            installed_operations=capabilities.operations | {READ_CLI},
+            observation_operations=capabilities.operations | {READ_CLI} if live else (),
+            allow_decisive_claims=not live or requested_operation is not None,
             case_budget=budget,
             quotas=local_quotas,
             assignment_ref=assignment_ref,

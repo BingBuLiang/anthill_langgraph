@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from json import dumps
+from json import dumps, loads
 from typing import Literal
 from uuid import uuid4
 
@@ -15,7 +15,7 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource
+from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
@@ -72,6 +72,9 @@ class EvidenceAccess:
         persist_budget: Callable[[DomainTransaction], None],
         relations: Callable[[], RelationProjection] | None = None,
         path_query: Callable[[PathGoal | None], PathResult] | None = None,
+        permits_observation: Callable[[ObservationRecord], bool] | None = None,
+        permits_raw: Callable[[ObservationRecord], bool] | None = None,
+        project_retained_text: bool = False,
     ) -> None:
         self.store = store
         self.case = case
@@ -84,16 +87,22 @@ class EvidenceAccess:
         self.persist_budget = persist_budget
         self.relations = relations
         self.path_query = path_query
+        self.permits_observation = permits_observation
+        self.permits_raw = permits_raw
+        self.project_retained_text = project_retained_text
+        self._substantive_receipts: set[str] = set()
+        self._retained_deliveries: dict[str, bool] = {}
+        self.used_spans: set[str] = set()
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._feedback: dict[str, JsonValue] | None = None
 
-    def spans(self) -> tuple[EvidenceSpan, ...]:
+    def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
-            rows = tx.spans(case.case_id)
+            rows = tx.spans(case.case_id, limit=-1 if limit is None else limit)
         return tuple(span for span in rows if self.has_span(span.span_id))
 
     def has_span(self, span_id: str) -> bool:
@@ -113,10 +122,44 @@ class EvidenceAccess:
             span = tx.span(case.case_id, span_id)
         if span is None:
             raise ContractViolation("EVIDENCE_SPAN_NOT_COMMITTED")
-        _, ref = self.store.authorized_raw_ref(case, span.observation_id, span.stream)
+        _, ref = self._raw_ref(span.observation_id, span.stream)
         if ref.digest != span.blob_digest:
             raise ContractViolation("EVIDENCE_SPAN_SOURCE_CHANGED")
         return span
+
+    def _admits(self, row: ObservationRecord) -> bool:
+        return self.permits_observation is None or self.permits_observation(row)
+
+    def _raw_ref(
+        self, observation_id: str, stream: OutputStream,
+    ) -> tuple[ObservationRecord, RawOutputRef]:
+        row, ref = self.store.authorized_raw_ref(self.case(), observation_id, stream)
+        if not self._admits(row) or (self.permits_raw is not None and not self.permits_raw(row)):
+            raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        return row, ref
+
+    def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
+        span = self.visible_span(span_id)
+        if span is None:
+            return False
+        row, _ = self._raw_ref(span.observation_id, span.stream)
+        if self._epoch(row) == "HISTORICAL":
+            return False
+        if substantive and (
+            row.status is not ObservationStatus.SUCCEEDED or span.stream != "stdout"
+        ):
+            return False
+        if span_id in self._retained_deliveries:
+            if not substantive or self._retained_deliveries[span_id]:
+                return True
+        return any(
+            receipt.observation_id == span.observation_id and receipt.stream == span.stream
+            and receipt.blob_digest == span.blob_digest
+            and (receipt.start, receipt.end, receipt.slice_digest)
+            == (span.start_byte, span.end_byte, span.slice_digest)
+            and (not substantive or identity in self._substantive_receipts)
+            for identity, receipt in self.receipts.items()
+        )
 
     def _epoch(self, row: ObservationRecord) -> str:
         actual = row.payload
@@ -159,6 +202,8 @@ class EvidenceAccess:
                 "case_revision": self.case().revision,
             })
             self.receipts[identity] = receipt
+            if _substantive_text(text):
+                self._substantive_receipts.add(identity)
 
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
@@ -215,7 +260,7 @@ class EvidenceAccess:
         policy = ReadPermissionPolicy(set(case.task.allowed_operations))
         rows: list[JsonValue] = []
         for _, item in page[:12]:
-            if item.request is None:
+            if item.request is None or not self._admits(item):
                 continue
             try:
                 policy.check(case.task, item.request)
@@ -224,6 +269,15 @@ class EvidenceAccess:
             rows.append(item.model_dump(mode="json", exclude={"payload"}) | {
                 "epoch_match": self._epoch(item),
             })
+        if self.permits_observation is not None:
+            with self.store.transaction(write=False) as tx:
+                evidence = tuple(
+                    item for item in evidence
+                    if (origin := tx.observation(case.case_id, item.observation_id)) is not None
+                    and self._admits(origin)
+                )
+            # The assignment planner projects current applicable Findings separately.
+            findings = ()
         return {
             "observations": rows,
             "span_refs": [span.span_id for span in self.spans()],
@@ -243,7 +297,7 @@ class EvidenceAccess:
                 raise ContractViolation("NORMALIZED_EVIDENCE_NOT_FOUND")
             origin = tx.observation(case.case_id, row.observation_id)
             active = not tx.invalidations(case.case_id, row.evidence_id)
-        if origin is None or origin.request is None:
+        if origin is None or origin.request is None or not self._admits(origin):
             raise ContractViolation("NORMALIZED_EVIDENCE_SOURCE_UNAVAILABLE")
         ReadPermissionPolicy(set(case.task.allowed_operations)).check(case.task, origin.request)
         data = row.model_dump(mode="json", exclude={"fact"})
@@ -324,6 +378,8 @@ class EvidenceAccess:
                     if not capacity or (span and capacity < span.end_byte - span.start_byte):
                         raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
                     quota[BudgetResource.MODEL_RAW_BYTES] = capacity
+                elif self.project_retained_text and capacity:
+                    quota[BudgetResource.MODEL_RAW_BYTES] = capacity
             candidate = None
             path = None
             details: dict[str, JsonValue]
@@ -354,6 +410,7 @@ class EvidenceAccess:
             finally:
                 self.budget.commit(call, spent)
 
+            substantive = details.pop("_retained_substantive", False)
             event: dict[str, JsonValue] = {
                 "operation": op, "status": "OK", "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
@@ -389,6 +446,8 @@ class EvidenceAccess:
                 self.persist_budget(tx)
 
             self.trace.append("evidence_access", event, commit=commit)
+            if candidate is not None:
+                self._retained_deliveries[candidate.span_id] = substantive is True
         except (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
             # Only fixed/typed reason codes leave the Host. Never echo output or search terms.
             reason = str(exc)
@@ -412,6 +471,8 @@ class EvidenceAccess:
         self._feedback = {
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
+        if op in {"retain", "selected"} and isinstance(event["span_id"], str):
+            self.used_spans.add(event["span_id"])
         progress = self._progress(op, key, offset, index, details)
         return progress
 
@@ -465,7 +526,6 @@ class EvidenceAccess:
     ) -> tuple[
         tuple[tuple[ObservationRecord, RawOutputRef], ...], EvidenceSpan | None, Receipt | None,
     ]:
-        case = self.case()
         inner = action.root
         targets: tuple[tuple[str, OutputStream], ...]
         span = None
@@ -482,7 +542,7 @@ class EvidenceAccess:
             assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction))
             targets = tuple((oid, inner.stream) for oid in inner.observation_ids)
         sources = tuple(
-            self.store.authorized_raw_ref(case, oid, stream) for oid, stream in targets
+            self._raw_ref(oid, stream) for oid, stream in targets
         )
         return sources, span, receipt
 
@@ -538,7 +598,7 @@ class EvidenceAccess:
             data = original.data[start-receipt.start:end-receipt.start]
             # A selected subrange must align to actual UTF-8 text boundaries.
             try:
-                data.decode("utf-8")
+                selected_text = data.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise ContractViolation("EVIDENCE_RETAIN_TEXT_BOUNDARY") from exc
             digest = sha256(data).hexdigest()
@@ -550,7 +610,15 @@ class EvidenceAccess:
                 start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
                 retained_by=self.actor, receipt_id=inner.receipt_id,
             )
-            return {}, 0, candidate
+            details: dict[str, JsonValue] = {
+                "_retained_substantive": _substantive_text(selected_text),
+            }
+            if self.project_retained_text:
+                if len(data) <= capacity:
+                    details["retained_text"] = selected_text
+                    return details, len(data), candidate
+                details["retained_text_omitted"] = True
+            return details, 0, candidate
 
         structure_meta: dict[str, JsonValue] = {}
         if span:
@@ -680,3 +748,21 @@ class EvidenceAccess:
                 data=raw[open_pos:end_pos],
             ), False
         return read(line=line, before=before, after=after), True
+
+
+def _substantive_text(text: str) -> bool:
+    try:
+        pending = [loads(text)]
+    except RecursionError:
+        return False
+    except ValueError:
+        return any(not char.isspace() and char not in '[]{},:"' for char in text)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif value not in ("", None):
+            return True
+    return False

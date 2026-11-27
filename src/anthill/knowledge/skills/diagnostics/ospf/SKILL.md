@@ -1,6 +1,6 @@
 ---
 skill_id: diagnostic.ospf
-version: 1.0.0
+version: 1.1.0
 kind: diagnostic
 summary: Vendor-agnostic OSPF adjacency, LSDB, and route-installation diagnostic guide.
 applicability:

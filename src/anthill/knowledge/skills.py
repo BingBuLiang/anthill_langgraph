@@ -377,6 +377,10 @@ class SkillSessionState:
             return ref
         return self._ref_aliases.get(ref)
 
+    def knowledge_refs(self) -> frozenset[str]:
+        """References obtained in this actor's session, including evicted slices."""
+        return frozenset(self._historical_slices)
+
     def historical_slices(self) -> tuple[KnowledgeSlice, ...]:
         return tuple(self._historical_slices.values())
 
@@ -496,6 +500,7 @@ class SkillSessionState:
         section: str | None = None,
         *,
         active_hypothesis_refs: Collection[str] = (),
+        remaining_case_loads: int | None = None,
     ) -> SkillLoadFeedback:
         if not _SAFE_SKILL_ID.fullmatch(skill_id):
             fb = SkillLoadFeedback(
@@ -575,7 +580,9 @@ class SkillSessionState:
             self._last_feedback = fb
             return fb
 
-        if self._load_calls >= self.max_load_calls:
+        if self._load_calls >= self.max_load_calls or (
+            remaining_case_loads is not None and remaining_case_loads <= 0
+        ):
             fb = SkillLoadFeedback(
                 status="BUDGET_EXHAUSTED",
                 skill_id=skill_id,

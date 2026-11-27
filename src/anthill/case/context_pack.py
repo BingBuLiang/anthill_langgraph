@@ -380,7 +380,7 @@ def build_context_pack(
         )
         for row in reversed(committed_observations)
         if row.case_id == case.case_id and task.can_read(row.device)
-        and row.operation in allowed_operations
+        and row.operation in task.allowed_operations - task.denied_operations
     ), limit))
     deduped_spans: list[EvidenceSpan] = []
     seen_span_ids: set[str] = set()
