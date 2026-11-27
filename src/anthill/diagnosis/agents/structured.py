@@ -1,11 +1,80 @@
 """Structured proposal boundary shared by the three diagnosis roles."""
 
-from typing import Protocol
+from asyncio import timeout
+from hashlib import sha256
+from time import monotonic
+from typing import Any, Protocol
 
 from pydantic import BaseModel
+
+from anthill.case.budget import BudgetLedger
+from anthill.contracts.enums import BudgetResource
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+CASE_MODEL_CALL_LIMIT = 28
+CASE_MODEL_SECONDS = 480
 
 
 class StructuredModel(Protocol):
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T: ...
+
+
+class MeteredStructuredModel:
+    """Bind model dispatch to the Case budget, deadline and visible deployment identity."""
+
+    def __init__(
+        self, model: StructuredModel, budget: BudgetLedger, deadline: float, lab_name: str | None,
+    ) -> None:
+        self._model = model
+        self._budget = budget
+        self._deadline = deadline
+        self._deployment_label = None if lab_name is None else f"clab:{lab_name}"
+        self._native_budget = getattr(model, "bind_case_budget", None)
+        if self._native_budget is not None:
+            self._native_budget(budget, deadline)
+
+    def _model_payload(self, value: Any, field: str | None = None) -> Any:
+        if isinstance(value, dict):
+            return {key: self._model_payload(item, key) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._model_payload(item, field) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._model_payload(item, field) for item in value)
+        if (
+            self._deployment_label is not None and isinstance(value, str)
+            and field in {"config_epoch", "state_epoch", "resolution_refs", "source_ref"}
+            and (value.startswith(self._deployment_label + ":")
+                 or value == f"inventory:{self._deployment_label}")
+        ):
+            return f"deployment-ref:{sha256(value.encode()).hexdigest()[:24]}"
+        return value
+
+    def remaining_calls(self) -> int:
+        local = self._budget.available(BudgetResource.LLM_CALL)
+        backend = getattr(self._model, "remaining_calls", lambda: None)()
+        return local if backend is None else min(local, backend)
+
+    def remaining_seconds(self) -> float:
+        local = max(0.0, self._deadline - monotonic())
+        backend = getattr(self._model, "remaining_seconds", lambda: None)()
+        return local if backend is None else min(local, backend)
+
+    async def propose[T: BaseModel](
+        self, role: str, instructions: str, payload: object, schema: type[T],
+    ) -> T:
+        seconds = self.remaining_seconds()
+        if seconds <= 0:
+            raise ModelCallFailed("LLM_CASE_DEADLINE")
+        if self._native_budget is None and role != "diagnosis.verifier":
+            key = f"llm:{self._budget.used.get(BudgetResource.LLM_CALL, 0) + 1}"
+            quota = {BudgetResource.LLM_CALL: 1}
+            self._budget.reserve(key, quota)
+            self._budget.commit(key, quota)
+        try:
+            async with timeout(seconds):
+                projected = self._model_payload(payload)
+                return await self._model.propose(role, instructions, projected, schema)
+        except TimeoutError as exc:
+            raise ModelCallFailed("LLM_CASE_DEADLINE") from exc

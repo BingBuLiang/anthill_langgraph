@@ -248,7 +248,8 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
         assert all(tx.span(result.case_id, span) for span in report["span_refs"])
         _, case_budget = tx.budget(result.case_id, "VERIFICATION")
         assert case_budget.used["NETWORK_READ"] == 2
-        assert case_budget.used["LLM_CALL"] == 12
+        # One interpretation, two GDA calls and twelve Verifier calls.
+        assert case_budget.used["LLM_CALL"] == 15
         assert case_budget.used["MODEL_RAW_BYTES"] == 316
         assert case_budget.used["EVIDENCE_ACCESS"] == 4
         assert not case_budget.reservations

@@ -58,12 +58,13 @@ Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目
 
 from __future__ import annotations
 
-from asyncio import to_thread
+from asyncio import timeout, to_thread
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -90,6 +91,7 @@ from anthill.case.interpretation import (
 from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.assessment_aggregation import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -125,7 +127,12 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import READ_CLI, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.agents.structured import (
+    CASE_MODEL_CALL_LIMIT,
+    CASE_MODEL_SECONDS,
+    MeteredStructuredModel,
+    StructuredModel,
+)
 from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
@@ -158,6 +165,7 @@ from anthill.network.environment import ContainerlabSession, LabEnvironment
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
+    READ_BGP_PEER_STATUS,
     SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
 )
@@ -239,11 +247,12 @@ class VerificationCaseApplication:
             记录缺口（缺症状则拒绝任务），不会伪造结论。
         quotas: 单个委派的局部预算配额。
         wall_time_seconds: 单个委派的墙钟时限。
-        max_rounds: Agent 的最大规划轮数。
+        max_rounds: Verifier 的最大规划轮数。
         discovery_reads: 初始化阶段一轮受控发现允许的只读次数；0 表示只规划不执行。
         discovery_scope: 发现读取使用的查询作用域；默认取当前实验模板的作用域，
             为空时准入会给出 `MISSING_QUERY_SCOPE`，不会去猜设备默认值。
         domain_store: SQLite 仓储。提供时保存初始化与每次发现执行的领域状态。
+        initial_scoping: 模型诊断前的自主调查上限。None 表示跳过该轮调查。
     """
 
     def __init__(
@@ -263,6 +272,7 @@ class VerificationCaseApplication:
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         semantics_directory: Path | None = None,
         probe_capabilities: bool = False,
+        initial_scoping: InitialScopingLimits | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -283,6 +293,7 @@ class VerificationCaseApplication:
         self._model_factory = model_factory
         self._allow_model_raw_output = allow_model_raw_output
         self._probe_capabilities = probe_capabilities
+        self._initial_scoping = initial_scoping
         directory = (
             semantics_directory if semantics_directory is not None
             else Path(__file__).resolve().parents[3] / "config/semantics"
@@ -321,6 +332,9 @@ class VerificationCaseApplication:
         """
         # 1. 确定性解释先跑：它是纯函数，不依赖实验连接，也允许症状为空。
         draft = draft_interpretation(command.question)
+        started = monotonic()
+        case_budget = None
+        deadline = started + min(self._wall_time_seconds, CASE_MODEL_SECONDS)
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = containerlab_capabilities()
@@ -329,6 +343,17 @@ class VerificationCaseApplication:
         trace = DiagnosisTrace(command.case_id, self._domain_store)
         model = self._model_factory(trace) if self._model_factory is not None else None
         if model is not None:
+            case_budget = BudgetLedger({
+                **(ACCESS_LIMITS if self._domain_store is not None else {}),
+                BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT,
+                **self._quotas,
+                BudgetResource.SCOPE_PIVOT: 2,
+            })
+            model = MeteredStructuredModel(
+                model, case_budget, deadline,
+                session.topology.lab_name
+                if self._probe_capabilities or self._initial_scoping is not None else None,
+            )
             trace.append("diagnosis_started", {"scenario_id": command.scenario_id})
 
         # 4-5. Host 按确定性用户约束核定授权，Scoping Agent 补齐调查线索。
@@ -370,6 +395,8 @@ class VerificationCaseApplication:
                 network_gaps=relation_derivation.gaps,
                 model=model,
                 trace=trace,
+                case_budget=case_budget,
+                deadline=deadline,
             )
 
         # 9. 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）不得执行设备级验证：没有可定位
@@ -572,6 +599,17 @@ class VerificationCaseApplication:
                 known_devices=tuple(sorted(session.topology.devices)),
                 readable_devices=tuple(sorted(policy.readable_devices)),
                 allowed_operations=tuple(sorted(policy.allowed_operations)),
+                device_platforms={
+                    device: platform
+                    for device, platform in session.adapter().device_platforms.items()
+                    if device in policy.readable_devices
+                },
+                device_capabilities={
+                    device: {op: status for op, status in ops.items()
+                             if op in policy.allowed_operations - policy.denied_operations}
+                    for device, ops in session.topology.device_capabilities.items()
+                    if device in policy.readable_devices
+                },
                 preliminary_task=(
                     self._contract(
                         command=command, interpretation=draft.require_goal(), policy=policy,
@@ -702,17 +740,28 @@ class VerificationCaseApplication:
         network_gaps: Sequence[DerivationGap],
         model: StructuredModel | None,
         trace: DiagnosisTrace,
+        case_budget: BudgetLedger | None,
+        deadline: float,
     ) -> CaseRunResult:
         r"""正式入口先提交初始化和发现结果，再按装配选择是否运行 Supervisor。
 
-        预算只覆盖本轮发现（`NETWORK_READ = discovery_reads`），用完即止，不侵占
-        L3 的委派配额；有未决需求时做一轮「规划 -> 准入 -> 只读 -> 证据 -> 关系 ->
-        需求评估」，只有评估为 `SUFFICIENT` 的需求才被回答。
+        确定性发现保留本地读取上限。模型路径将前置采集和后续调查计入同一个 Case 预算。
 
         状态固定为 `CREATED`：没有 `DiagnosisDecisionProposal`，就不伪造 L5 结论。
         """
         ledger = InMemoryEvidenceLedger()
-        budget = BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
+        budget = (
+            case_budget if case_budget is not None
+            else BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
+        )
+        if model is not None and self._probe_capabilities:
+            session = await self._probe_live_capabilities(case, session, budget, deadline, trace)
+        inventory = attested_inventory(
+            lab_name=session.topology.lab_name,
+            devices=session.topology.devices,
+            config_epoch=epochs.config_epoch,
+            device_capabilities=session.topology.device_capabilities,
+        )
         if self._domain_store is not None:
             await to_thread(
                 self._persist_initial,
@@ -739,7 +788,7 @@ class VerificationCaseApplication:
             capabilities=capabilities,
             ledger=ledger,
             budget=budget,
-            trace=trace,
+            deadline=deadline if model is not None else None,
         )
         if discovery is not None:
             case_context = discovery.context
@@ -751,8 +800,11 @@ class VerificationCaseApplication:
                 case=case, scope=scope, case_context=case_context,
                 network_context=network_context, capabilities=capabilities,
                 epochs=epochs, ledger=ledger, model=model, trace=trace, discovery=discovery,
-                quotas=self._quotas, max_rounds=self._max_rounds,
-                read_wall_time_seconds=self._wall_time_seconds,
+                budget=budget, read_deadline=deadline,
+                read_wall_time_seconds=self._wall_time_seconds, max_rounds=self._max_rounds,
+                inventory=inventory,
+                capability_probe_issues=session.capability_probe_issues,
+                initial_scoping=self._initial_scoping,
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,
@@ -981,6 +1033,56 @@ class VerificationCaseApplication:
             for event in ledger.invalidations(evidence.evidence_id):
                 tx.append_invalidation(case_id, event)
 
+    async def _probe_live_capabilities(
+        self, case: CaseRecord, session: ContainerlabSession, budget: BudgetLedger,
+        deadline: float, trace: DiagnosisTrace,
+    ) -> ContainerlabSession:
+        if READ_BGP_PEER_STATUS not in case.task.allowed_operations - case.task.denied_operations:
+            return session
+
+        dispatched: list[str] = []
+
+        def charge(device: str) -> None:
+            key = f"capability-probe:{device}"
+            cost = {BudgetResource.NETWORK_READ: 1}
+            budget.reserve(key, cost)
+            budget.commit(key, cost)
+            dispatched.append(device)
+            trace.append("capability_probe_dispatched", {
+                "device": device, "operation": READ_BGP_PEER_STATUS, "physical_reads": 1,
+            })
+
+        eligible = sorted(
+            (device for device in session.topology.devices if case.task.can_read(device)),
+            key=lambda device: (device not in case.task.scope_seeds, device),
+        )
+        probe_deadline = min(deadline, monotonic() + 20)
+        for device in eligible:
+            seconds = probe_deadline - monotonic()
+            if (seconds <= 0 or len(dispatched) >= 2
+                or budget.available(BudgetResource.NETWORK_READ) <= 2):
+                break
+            try:
+                async with timeout(seconds):
+                    session = await session.probe_device_capabilities(
+                        devices=(device,), on_dispatch=charge,
+                    )
+            except TimeoutError:
+                session = replace(session, capability_probe_issues={
+                    **session.capability_probe_issues, device: "PROBE_TIMEOUT",
+                })
+
+        trace.append("capability_probe", {
+            "probed_devices": list(dispatched),
+            "physical_reads": len(dispatched),
+            "device_capabilities": {
+                device: dict(ops) for device, ops in session.topology.device_capabilities.items()
+                if case.task.can_read(device)
+            },
+            "issues": dict(session.capability_probe_issues),
+        })
+        return session
+
     async def _discover(
         self,
         *,
@@ -994,7 +1096,7 @@ class VerificationCaseApplication:
         budget: BudgetLedger,
         resumed_round: int | None = None,
         recovered_attempts: Sequence[DiscoveryAttempt] = (),
-        trace: DiagnosisTrace | None = None,
+        deadline: float | None = None,
     ) -> DiscoveryPass | None:
         r"""有未决需求时做一轮受控发现；没有未决需求时返回 `None`。
 
@@ -1011,8 +1113,7 @@ class VerificationCaseApplication:
 
         **预算与材料**
 
-        - 预算只覆盖本轮：`NETWORK_READ = discovery_reads`，用完即止，不侵占 L3 的
-          委派配额；
+        - `discovery_reads` 限制本轮读取，模型路径同时受 Case 全局预算和时限约束；
         - 初始化提供本轮账本，观测证据按身份幂等追加；轮次结束后由结果投影
           读取相关证据的摘要；
         - 设备目录来自运行时发现的节点清单，用于把需求里的对象线索解析成设备身份，
@@ -1020,25 +1121,6 @@ class VerificationCaseApplication:
         """
         if not case_context.open_needs:
             return None
-        if (
-            self._probe_capabilities
-            and self._discovery_reads > 0
-            and not session.topology.device_capabilities
-        ):
-            probed_devices = sorted(
-                d for d in session.topology.devices if case.task.can_read(d)
-            )
-            session = await session.probe_device_capabilities(devices=probed_devices)
-            if trace is not None:
-                probe_payload: dict[str, JsonValue] = {
-                    "probed_devices": list(probed_devices),
-                    "device_capabilities": {
-                        dev: dict(ops)
-                        for dev, ops in session.topology.device_capabilities.items()
-                    },
-                    "probe_commands": len(probed_devices),
-                }
-                trace.append("capability_probe", probe_payload)
         permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations)
         )
@@ -1062,6 +1144,9 @@ class VerificationCaseApplication:
                     state_epoch=None if snapshot is None else snapshot.state_epoch,
                 ),
             )
+        max_reads = self._discovery_reads
+        if deadline is not None:
+            max_reads = min(max_reads, max(0, budget.available(BudgetResource.NETWORK_READ) - 2))
         return await run_context_discovery(
             case=case,
             scope=scope,
@@ -1078,7 +1163,8 @@ class VerificationCaseApplication:
                 observations=InMemoryObservationStore(),
                 permissions=permissions,
             ),
-            max_reads=self._discovery_reads,
+            max_reads=max_reads,
+            deadline=deadline,
             inventory=inventory,
             query_scope=self._discovery_scope,
             request_id_prefix=f"discovery:{case.case_id}",
@@ -1185,7 +1271,9 @@ class VerificationCaseApplication:
             resources.update(ACCESS_LIMITS, (BudgetResource.LLM_CALL,))
         local_quotas = {
             resource: amount for resource in sorted(resources)
-            if (amount := budget.available(resource)) > 0
+            if (amount := budget.available(resource) - int(
+                live and resource is BudgetResource.LLM_CALL
+            )) > 0
         }
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")

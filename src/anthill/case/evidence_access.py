@@ -75,6 +75,7 @@ class EvidenceAccess:
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         project_retained_text: bool = False,
+        availability: Callable[[BudgetResource], int] | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -90,6 +91,7 @@ class EvidenceAccess:
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
         self.project_retained_text = project_retained_text
+        self.available = availability or budget.available
         self._substantive_receipts: set[str] = set()
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
@@ -193,7 +195,7 @@ class EvidenceAccess:
         return "UNKNOWN"
 
     def remaining(self) -> dict[str, JsonValue]:
-        return {key.value: self.budget.available(key) for key in ACCESS_LIMITS}
+        return {key.value: self.available(key) for key in ACCESS_LIMITS}
 
     @property
     def rejection_code(self) -> str | None:
@@ -382,7 +384,7 @@ class EvidenceAccess:
                 if saved is None or saved[0] != key:
                     raise ContractViolation("EVIDENCE_CURSOR_MISMATCH")
                 _, index, offset, digests = saved
-            if self.budget.available(BudgetResource.EVIDENCE_ACCESS) < 1:
+            if self.available(BudgetResource.EVIDENCE_ACCESS) < 1:
                 raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
             spent = {BudgetResource.EVIDENCE_ACCESS: 1}
             quota = dict(spent)
@@ -395,12 +397,12 @@ class EvidenceAccess:
                 current_digests = tuple(item.digest for _, item in sources)
                 if digests and current_digests != digests:
                     raise ContractViolation("EVIDENCE_CURSOR_SOURCE_CHANGED")
-                if ref.captured_bytes > self.budget.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+                if ref.captured_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
                     raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
                 if ref.captured_bytes:
                     quota[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
                 capacity = min(
-                    MAX_WINDOW_BYTES, self.budget.available(BudgetResource.MODEL_RAW_BYTES),
+                    MAX_WINDOW_BYTES, self.available(BudgetResource.MODEL_RAW_BYTES),
                 )
                 if op != "retain":
                     if not capacity or (span and capacity < span.end_byte - span.start_byte):

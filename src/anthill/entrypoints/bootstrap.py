@@ -8,6 +8,7 @@ from dotenv import dotenv_values
 
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.goals import VerificationPlanProposal
 from anthill.diagnosis.scoping import ScopingAgent
@@ -24,6 +25,7 @@ def build_application(
     live_agents: bool = False,
     model: str | None = None,
     recovery_only: bool = False,
+    initial_scoping: bool = True,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -64,4 +66,5 @@ def build_application(
         allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT") == "1",
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
         probe_capabilities=live_agents,
+        initial_scoping=InitialScopingLimits() if live_agents and initial_scoping else None,
     )

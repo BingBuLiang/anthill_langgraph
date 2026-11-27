@@ -3122,7 +3122,8 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                         feedback.evidence_refs
                     )
                     _, budget = tx.budget(case_id, "VERIFICATION")
-                    assert budget.used == {BudgetResource.NETWORK_READ: 1}
+                    assert budget.used[BudgetResource.NETWORK_READ] == 1
+                    assert budget.used[BudgetResource.LLM_CALL] == 2
                 slices = [
                     item for item in context.evidence_summary if item.observation_id == source
                 ]
@@ -3437,14 +3438,15 @@ async def test_p0a_direct_read_guards_and_feedback(
     if mode in {"out-of-focus-excluded", "duplicate", "invalidated-resample"} | failures:
         expected = {"invalidated-resample": 2, "repeat-failure": 3}.get(mode, 1)
         assert len(observations) == len(reads) == expected
-        assert budget.used == {BudgetResource.NETWORK_READ: expected}
+        assert budget.used[BudgetResource.NETWORK_READ] == expected
         assert all(row.device == device for row in observations)
         if mode in failures:
             assert not evidence
         else:
             assert evidence and all(row.initiator == "diagnosis.general" for row in evidence)
     else:
-        assert not observations and not reads and not evidence and not budget.used
+        assert not observations and not reads and not evidence
+        assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
     if mode not in failures and reason:
         (rejected,) = [
             event["payload"] for event in result.diagnosis_trace
@@ -3549,7 +3551,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         case = tx.get(case_id)
         (observation,) = tx.observations(case_id)
         _, budget = tx.budget(case_id, "VERIFICATION")
-        assert budget.used == {BudgetResource.NETWORK_READ: 1}
+        assert budget.used[BudgetResource.NETWORK_READ] == 1
         assert not tx.findings(case_id) and not tx.evidence(case_id)
     assert observation.exit_code == 0 and observation.normalization_status == normalization
     if mode == "archive-failure":

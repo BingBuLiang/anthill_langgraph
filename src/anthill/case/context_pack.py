@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import islice
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
@@ -360,12 +359,19 @@ def build_context_pack(
     committed_observations = observations or (
         discovery.observations if isinstance(discovery, DiscoveryPass) else ()
     )
-    summaries = tuple(islice((
+    visible_observations = tuple(
+        row
+        for row in reversed(committed_observations)
+        if row.case_id == case.case_id and task.can_read(row.device)
+        and row.operation in task.allowed_operations - task.denied_operations
+    )
+    summaries = tuple(
         ObservationSummary(
             observation_id=row.observation_id,
             device=row.device,
             operation=row.operation,
             status=row.status,
+            collected_at=row.collected_at,
             error_code=row.error_code,
             raw_archive_status=row.raw_archive_status,
             raw_archive_error=row.raw_archive_error,
@@ -378,10 +384,8 @@ def build_context_pack(
                 state_epoch=row.payload.get("state_epoch"),
             ),
         )
-        for row in reversed(committed_observations)
-        if row.case_id == case.case_id and task.can_read(row.device)
-        and row.operation in task.allowed_operations - task.denied_operations
-    ), limit))
+        for row in visible_observations[:limit]
+    )
     deduped_spans: list[EvidenceSpan] = []
     seen_span_ids: set[str] = set()
     for span in retained_spans:
@@ -456,6 +460,7 @@ def build_context_pack(
         discovery_feedback=feedback,
         read_feedback=read_feedback,
         observation_summary=summaries,
+        omitted_observations=max(0, len(visible_observations) - limit),
         skill_catalog=skill_catalog,
         omitted_skills=omitted_skills,
         knowledge_slices=knowledge_slices,

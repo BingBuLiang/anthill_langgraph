@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.diagnosis import DiagnosisReadProposal
+from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.evidence import VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import ProposalText
@@ -18,6 +18,7 @@ from anthill.contracts.relations import RelationPremise as RelationPremise
 
 
 class ScopingGoal(StrictModel):
+    mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
     path_goal: PathGoal | None = None
     objective: ProposalText = Field(max_length=600)
     known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
@@ -66,24 +67,28 @@ class ScopingFindings(StrictModel):
 
     @model_validator(mode="after")
     def require_answer_or_unknown(self) -> Self:
-        if self.answered and (self.unresolved or not self.relation_refs):
-            raise ValueError(
-                "an answered goal needs committed relations and no unresolved questions"
-            )
-        if not (self.relation_refs or self.unresolved):
-            raise ValueError("report committed structural relations or retain unresolved questions")
+        supported = (
+            self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
+        )
+        if self.answered and (not supported or self.unresolved):
+            raise ValueError("an answered goal needs sources and no unresolved questions")
+        if not (supported or self.unresolved):
+            raise ValueError("report applicable sources or retain unresolved questions")
         return self
 
 
 class ScopingTurn(StrictModel):
     read_network: DiagnosisReadProposal | None = None
+    read_cli: CliReadProposal | None = None
+    load_skill: SkillLoadProposal | None = None
     inspect_evidence: EvidenceAction | None = None
     return_result: ScopingFindings | None = None
 
     @model_validator(mode="after")
     def exactly_one_action(self) -> Self:
         if sum(action is not None for action in (
-            self.read_network, self.inspect_evidence, self.return_result,
+            self.read_network, self.read_cli, self.load_skill,
+            self.inspect_evidence, self.return_result,
         )) != 1:
             raise ValueError("Scoping requires exactly one investigation action")
         return self

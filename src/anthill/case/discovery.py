@@ -41,6 +41,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from time import monotonic
 from typing import Protocol, Self
 
 from pydantic import Field, model_validator
@@ -103,7 +104,7 @@ from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import NetworkContextView, register_relations
 from anthill.network.derivation import DerivationGap, relations_from_observation_evidence
-from anthill.network.gateway import ReadGateway
+from anthill.network.gateway import GatekeepingReadGateway, ReadGateway
 
 
 class DiscoveryExecution(StrictModel):
@@ -461,6 +462,7 @@ async def execute_discovery(
     *,
     gateway: ReadGateway,
     budget: BudgetLedger,
+    timeout_seconds: float | None = None,
 ) -> DiscoveryExecution:
     r"""执行一次已准入的只读查询，并按尝试提交预算。
 
@@ -486,7 +488,11 @@ async def execute_discovery(
         )
 
     try:
-        observation = await gateway.read(request)
+        observation = (
+            await gateway.read(request)
+            if timeout_seconds is None or not isinstance(gateway, GatekeepingReadGateway)
+            else await gateway.read(request, timeout_seconds=timeout_seconds)
+        )
     except Exception:
         # 网关没有记录任何观测就失败：这不是一次网络尝试，释放预留而不是收费。
         budget.release(key)
@@ -711,6 +717,7 @@ async def run_context_discovery(
     budget: BudgetLedger,
     gateway: ReadGateway,
     max_reads: int,
+    deadline: float | None = None,
     inventory: AttestedInventory | None = None,
     query_scope: ReadScope | None = None,
     need_ids: Sequence[str] = (),
@@ -865,7 +872,9 @@ async def run_context_discovery(
             if candidate_key in attempted_this_round:
                 shared_attempt = True
                 continue
-            if len(executions) >= max_reads:
+            if len(executions) >= max_reads or (
+                deadline is not None and monotonic() >= deadline
+            ):
                 deferred.append(need.need_id)
                 break
             admission = admit_discovery(
@@ -910,7 +919,10 @@ async def run_context_discovery(
             if committed is not None:
                 # This caller has a stale round snapshot. Recover the authoritative Case.
                 raise ContractViolation(f"DISCOVERY_ALREADY_COMMITTED: {committed.observation_ref}")
-        execution = await execute_discovery(decision, gateway=gateway, budget=working_budget)
+        execution = await execute_discovery(
+            decision, gateway=gateway, budget=working_budget,
+            timeout_seconds=None if deadline is None else max(0, deadline - monotonic()),
+        )
         working_ledger = ledger if persistence is None else ledger.fork()
         commit = commit_discovery(
             execution,

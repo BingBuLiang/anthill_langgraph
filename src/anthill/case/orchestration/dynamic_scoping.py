@@ -2,7 +2,9 @@
 
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
 from json import dumps
+from math import isfinite
 
 from pydantic import JsonValue
 
@@ -10,7 +12,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
-from anthill.contracts.diagnosis import DiagnosisReadProposal
+from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
@@ -22,6 +24,7 @@ from anthill.contracts.scoping import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 
 SCOPING_ROLE = "diagnosis.scoping"
@@ -32,9 +35,25 @@ SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 
 
+@dataclass(frozen=True, slots=True)
+class InitialScopingLimits:
+    max_reads: int = MAX_READS
+    max_turns: int = 6
+    max_accesses: int = 8
+    max_raw_bytes: int = 8192
+    seconds: float = SCOPING_SECONDS
+    max_no_progress: int = MAX_NO_PROGRESS
+
+    def __post_init__(self) -> None:
+        if min(self.max_reads, self.max_turns, self.max_accesses, self.max_raw_bytes) < 0:
+            raise ValueError("Initial Scoping limits must be nonnegative")
+        if not isfinite(self.seconds) or self.seconds <= 0 or self.max_no_progress < 1:
+            raise ValueError("Initial Scoping needs positive time and no-progress limits")
+
+
 def scoping_goal_key(goal: ScopingGoal) -> str:
     data = goal.model_dump(mode="json", exclude={
-        "observation_refs", "span_refs", "relation_refs", "evidence_refs",
+        "mode", "observation_refs", "span_refs", "relation_refs", "evidence_refs",
     })
     if goal.path_goal is not None:
         data = {"path_goal": data["path_goal"]}
@@ -112,7 +131,7 @@ def validate_scoping_findings(
         raise ContractViolation("SCOPING_EVIDENCE_NOT_CURRENT_IN_CONTEXT")
     if not set(findings.observation_refs) <= observed:
         raise ContractViolation("SCOPING_INVALID_OBSERVATION_REF")
-    if any(access is None or not access.has_span(ref) for ref in span_refs):
+    if any(access is None or not access.delivered_span(ref) for ref in span_refs):
         raise ContractViolation("SCOPING_INVALID_SPAN_REF")
 
 
@@ -122,29 +141,35 @@ async def investigate_structure(
     delegation_id: str,
     goal: ScopingGoal,
     pack: Callable[[], ContextPack],
-    read: Callable[[DiagnosisReadProposal], Awaitable[tuple[bool, str | None]]],
+    read: Callable[[DiagnosisReadProposal | CliReadProposal], Awaitable[tuple[bool, str | None]]],
+    load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     budget: BudgetLedger,
     active_evidence_ids: Callable[[], frozenset[str]],
     remaining_calls: Callable[[], int | None],
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
+    limits: InitialScopingLimits | None = None,
 ) -> tuple[ScopingFindings | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
     devices = {name.upper() for name in goal.boundary_devices}
     no_progress = accesses = calls = 0
     feedback: str | None = None
-    blocked_resources: set[str] = set()
     observed = set(goal.observation_refs)
     retrieved: set[str] = set()
     prior_candidates: set[str] = set()
-    max_rounds = agent.max_investigation_turns
+    max_rounds = limits.max_turns if limits else agent.max_investigation_turns
+    max_reads = limits.max_reads if limits else MAX_READS
+    max_accesses = limits.max_accesses if limits else MAX_ACCESSES
+    max_no_progress = limits.max_no_progress if limits else MAX_NO_PROGRESS
+    reserved_calls = 3 if limits else 1
+    reserved_reads = 2 if limits else 0
     for _ in range(max_rounds):
         if seconds() <= 0:
             return None, "SCOPING_DEADLINE", calls
         remaining = remaining_calls()
-        if remaining is not None and remaining <= 1:
+        if remaining is not None and remaining <= reserved_calls:
             return None, "DIAGNOSIS_MODEL_CALL_RESERVED", calls
 
         context = pack()
@@ -152,11 +177,11 @@ async def investigate_structure(
         if prepared is not None:
             context = context.model_copy(update={"evidence_access_feedback": prepared})
         reads_left = min(
-            budget.available(BudgetResource.NETWORK_READ),
-            MAX_READS - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads),
+            max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
+            max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads),
         )
         accesses_left = min(
-            budget.available(BudgetResource.EVIDENCE_ACCESS), MAX_ACCESSES - accesses,
+            budget.available(BudgetResource.EVIDENCE_ACCESS), max_accesses - accesses,
         )
         calls += 1
         audit("scoping_input", {
@@ -178,13 +203,15 @@ async def investigate_structure(
             async with timeout(max(0, seconds())):
                 turn = await agent.investigate_turn({
                     "delegation_id": delegation_id,
+                    "mode": goal.mode,
                     "scoping_goal": goal.model_dump(mode="json", exclude_defaults=True),
                     "authorized_boundary_devices": sorted(devices),
                     "context_pack": context.model_dump(mode="json", exclude_defaults=True),
                     "remaining_network_reads": reads_left,
                     "remaining_evidence_accesses": accesses_left,
                     "remaining_model_turns": min(
-                        max_rounds - calls, remaining - 2 if remaining is not None else max_rounds,
+                        max_rounds - calls,
+                        remaining - reserved_calls - 1 if remaining is not None else max_rounds,
                     ),
                     "remaining_seconds": max(0, seconds()),
                     "admission_feedback": feedback,
@@ -201,11 +228,19 @@ async def investigate_structure(
             feedback = "SCOPING_INVALID_MODEL_OUTPUT"
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
             no_progress += 1
-            if no_progress >= MAX_NO_PROGRESS:
+            if no_progress >= max_no_progress:
                 return None, feedback, calls
             continue
         if access:
             access.delivered(prepared, f"{delegation_id}:{calls}")
+        if context.knowledge_slices:
+            audit("scoping_knowledge_delivered", {
+                "invocation": f"{delegation_id}:{calls}",
+                "knowledge_refs": [
+                    SkillSessionState.canonical_ref(item)
+                    for item in context.knowledge_slices
+                ],
+            })
         observed.update(row.observation_id for row in context.observation_summary)
         if prepared:
             expanded = prepared.get("relation_group")
@@ -233,6 +268,10 @@ async def investigate_structure(
         if turn.return_result:
             action = "RETURN_RESULT"
             try:
+                if limits is None and turn.return_result.answered and (
+                    not turn.return_result.relation_refs or turn.return_result.unresolved
+                ):
+                    raise ContractViolation("SCOPING_ANSWER_REQUIRES_COMMITTED_RELATIONS")
                 validate_scoping_findings(
                     turn.return_result, context, access, observed, retrieved, active_evidence_ids(),
                     prior_candidates,
@@ -246,22 +285,23 @@ async def investigate_structure(
             action = "INSPECT_EVIDENCE"
             if access is None:
                 feedback = "EVIDENCE_ACCESS_UNAVAILABLE"
-                blocked_resources.add(action)
             elif accesses_left <= 0:
                 feedback = "SCOPING_EVIDENCE_ACCESS_LIMIT"
-                blocked_resources.add(action)
             else:
                 accesses += 1
                 progress = access.execute(turn.inspect_evidence)
+                feedback = access.rejection_code
+        elif turn.load_skill:
+            action = "LOAD_SKILL"
+            progress, feedback = load_skill(turn.load_skill)
         else:
-            action = "READ_NETWORK"
-            proposal = turn.read_network
+            action = "READ_CLI" if turn.read_cli else "READ_NETWORK"
+            proposal = turn.read_cli or turn.read_network
             assert proposal is not None
             if proposal.device.upper() not in devices:
                 feedback = "SCOPING_READ_OUTSIDE_BOUNDARY"
             elif reads_left <= 0:
                 feedback = "SCOPING_NETWORK_READ_LIMIT"
-                blocked_resources.add(action)
             else:
                 progress, feedback = await read(proposal)
                 if feedback == "RAW_OUTPUT_ARCHIVE_FAILED":
@@ -271,10 +311,8 @@ async def investigate_structure(
             "reason": feedback, "progress": progress,
         })
         no_progress = 0 if progress else no_progress + 1
-        if no_progress >= MAX_NO_PROGRESS:
+        if no_progress >= max_no_progress:
             return None, feedback or "SCOPING_NO_PROGRESS", calls
-        if blocked_resources == {"READ_NETWORK", "INSPECT_EVIDENCE"}:
-            return None, "SCOPING_INVESTIGATION_BUDGET", calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 
@@ -297,6 +335,8 @@ def build_scoping_result(
     budget_used: dict[str, int],
     allow_raw: bool,
     local_access_available: bool,
+    successful_observation: bool = False,
+    read_limitations: tuple[str, ...] = (),
 ) -> ScopingResult:
     relations = tuple({
         row.relation_id: row for row in (*selected_relations, *new_relations)
@@ -319,16 +359,19 @@ def build_scoping_result(
           if ref in active_evidence_ids),
         *new_evidence,
     )))[:32]
-    answered = findings is not None and findings.answered and bool(selected_relations)
+    initial = goal.mode == "INITIAL_SCOPE"
+    answered = findings is not None and findings.answered and bool(
+        selected_relations or (initial and (successful_observation or evidence or spans))
+    )
     unresolved = (
-        () if answered else findings.unresolved if findings and findings.unresolved
+        findings.unresolved if findings and findings.unresolved else () if answered
         else goal.structural_unknowns
     )
     return ScopingResult(
         delegation_id=delegation_id, goal=goal,
         outcome=(
             "ANSWERED" if answered
-            else "PARTIAL" if visible_relations or evidence or spans
+            else "PARTIAL" if visible_relations or evidence or spans or successful_observation
             else "BLOCKED"
         ),
         stop_reason=stop_reason, case_revision=case_revision,
@@ -346,6 +389,7 @@ def build_scoping_result(
         unresolved=unresolved,
         limitations=tuple(dict.fromkeys((
             *(findings.limitations if findings else ()),
+            *read_limitations,
             *(("MODEL_RAW_OUTPUT_NOT_AUTHORIZED",) if not allow_raw else ()),
             *(("EVIDENCE_ACCESS_UNAVAILABLE",) if not local_access_available else ()),
             *(("LLDP_REPORTS_LOCAL_ADJACENCY_ONLY",)

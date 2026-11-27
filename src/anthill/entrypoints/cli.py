@@ -73,6 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--live-agents", action="store_true",
         help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
     )
+    diagnose.add_argument(
+        "--no-initial-scoping", action="store_true",
+        help="Skip the bounded pre-diagnosis model investigation in live agent mode",
+    )
     diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
     diagnose.add_argument(
         "--request-device",
@@ -241,7 +245,7 @@ async def _diagnose(args: argparse.Namespace) -> int:
     agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
     app = build_application(
         plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
-        live_agents=args.live_agents, model=args.model,
+        live_agents=args.live_agents, model=args.model, initial_scoping=not args.no_initial_scoping,
     )
     outcome = await app.start(command)
     print(outcome.model_dump_json(indent=2))

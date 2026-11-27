@@ -1,5 +1,6 @@
 """交给诊断调用方的有界、可序列化上下文视图。"""
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -517,6 +518,7 @@ class ObservationSummary(StrictModel):
     device: str
     operation: str
     status: ObservationStatus
+    collected_at: datetime | None = None
     error_code: str | None = None
     raw_archive_status: ArchiveStatus | None = None
     raw_archive_error: str | None = None
@@ -532,6 +534,12 @@ class ContextPack(StrictModel):
 
     case_id: str
     diagnosis_goal: DiagnosisGoal
+    question: str = ""
+    inventory_devices: tuple[str, ...] = ()
+    omitted_inventory_devices: int = 0
+    device_platforms: dict[str, str] = {}
+    device_capabilities: dict[str, dict[str, str]] = {}
+    capability_probe_issues: dict[str, str] = {}
     task_constraints: PackTaskConstraints
     investigation_scope: PackScope
     target_epochs: ContextEpochs
@@ -581,6 +589,7 @@ class ContextPack(StrictModel):
     discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
     observation_summary: tuple[ObservationSummary, ...] = ()
+    omitted_observations: int = 0
     scoping_result: ScopingResult | None = None
     path_result: PathResult | None = None
     prior_path_goals: tuple[PathGoal, ...] = ()

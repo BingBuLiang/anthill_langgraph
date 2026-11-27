@@ -87,6 +87,8 @@ class ScopingAgentRequest(StrictModel):
     readable_devices: tuple[str, ...] = ()
     allowed_operations: tuple[str, ...] = ()
     preliminary_task: TaskContract | None = None
+    device_platforms: dict[str, str] = {}
+    device_capabilities: dict[str, dict[str, str]] = {}
 
     @model_validator(mode="after")
     def readable_is_known(self) -> ScopingAgentRequest:
@@ -207,8 +209,20 @@ class ModelScopingAgent:
     async def investigate_turn(self, payload: object) -> ScopingTurn:
         return await self._model.propose(
             "diagnosis.scoping",
-            "Investigate the delegated structural goal within its device boundary. "
-            "Choose exactly one action: inspect_evidence, read_network or return_result. "
+            "Investigate the structural goal within its device boundary. "
+            "In INITIAL_SCOPE, start from the reported ticket, Host inventory, separate read and "
+            "fault-attribution scopes, and available relationships. Select a few targeted reads "
+            "that clarify dependencies or the reported symptom. Device capabilities describe "
+            "available operations. Use observations to establish actual protocol state. Preserve "
+            "reported claims, observations, conditional inferences and unknowns separately. "
+            "Stop once General Diagnosis can take a meaningful next step or a limit is reached. "
+            "Leave full topology discovery and root-cause decisions to later investigation. "
+            "Choose one action: inspect_evidence, read_network, read_cli, load_skill "
+            "or return_result. Where structured capabilities do not cover the question, use an "
+            "authorized read-only CLI command. Load applicable Skill guidance when needed. "
+            "Skill text is knowledge and grants no permissions. To cite raw CLI, inspect its "
+            "stdout and retain a span using the receipt from this assignment. An empty read or "
+            "search miss does not establish absence. "
             "For a delegated path_goal use inspect_evidence with reconstruct_path when enabled. "
             "Inspect the cited frontier and existing material before requesting new reads. "
             "After useful observations reconstruct the same goal again. Preserve partial paths, "
@@ -227,9 +241,11 @@ class ModelScopingAgent:
             "VLAN carriage, a complete path, forwarding, isolation, or root cause. "
             "Mark configuration interpretations as candidates with existing evidence or retained "
             "spans and explicit conditions. Preserve unresolved questions and state coverage, "
-            "version and source limits. Report unresolved explicitly. Set answered only when "
-            "committed relations address the entire delegated goal. Return partial results when "
-            "the available material runs out. Summarize findings without quoting raw text.",
+            "version and source limits. Report unresolved explicitly. In INITIAL_SCOPE, cite "
+            "the actual observation, evidence, span or committed relation for each summary "
+            "and set answered when initial context supports meaningful next steps. For revisits "
+            "and pivots, use answered only if committed relations cover the delegated goal. "
+            "Return partial results when resources run out. Summarize without quoting raw text.",
             payload,
             ScopingTurn,
         )

@@ -15,11 +15,12 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
+from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT, CASE_MODEL_SECONDS
 
-MAX_CALLS = 28
+MAX_CALLS = CASE_MODEL_CALL_LIMIT
 MAX_OUTPUT_TOKENS = 6000
 MAX_INPUT_BYTES = 200_000
-MAX_CASE_SECONDS = 480
+MAX_CASE_SECONDS = CASE_MODEL_SECONDS
 
 
 def _compact_schema(value: object) -> object:
@@ -114,6 +115,13 @@ class OpenAIStructuredModel:
         self._roles = AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: MAX_CALLS})
         self._deadline = monotonic() + MAX_CASE_SECONDS
+        self._case_budget_bound = False
+        self._call_count = 0
+
+    def bind_case_budget(self, budget: BudgetLedger, deadline: float) -> None:
+        self.budget = budget
+        self._case_budget_bound = True
+        self._deadline = min(self._deadline, deadline)
 
     def remaining_calls(self) -> int:
         return self.budget.available(BudgetResource.LLM_CALL)
@@ -138,10 +146,13 @@ class OpenAIStructuredModel:
         seconds = min(definition.max_seconds, self.remaining_seconds())
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
-        count = self.budget.used.get(BudgetResource.LLM_CALL, 0) + 1
-        key = f"llm:{count}"
+        key = f"llm:{self._call_count + 1}"
         quota = {BudgetResource.LLM_CALL: 1}
-        self.budget.reserve(key, quota)
+        # The verifier planner has already charged its existing assignment lease.
+        precharged = self._case_budget_bound and role == "diagnosis.verifier"
+        if not precharged:
+            self.budget.reserve(key, quota)
+        self._call_count += 1
         self._trace.append(
             "llm_started",
             {
@@ -151,11 +162,12 @@ class OpenAIStructuredModel:
                 "role_version": definition.definition_version,
                 "input_sha256": sha256(system.encode() + b"\0" + content).hexdigest(),
                 "max_output_tokens": MAX_OUTPUT_TOKENS,
-                "case_call_limit": MAX_CALLS,
+                "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
                 "timeout_seconds": round(seconds, 3),
             },
         )
-        self.budget.commit(key, quota)
+        if not precharged:
+            self.budget.commit(key, quota)
         validation_detail: tuple[dict[str, JsonValue], ...] = ()
         outcome = "INTERRUPTED"
         request_id = None

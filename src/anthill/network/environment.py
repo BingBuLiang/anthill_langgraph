@@ -31,8 +31,8 @@ r"""已部署 Containerlab 实验的接入配置与网关装配。
 from __future__ import annotations
 
 import os
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -50,6 +50,7 @@ from anthill.network.containerlab import (
     DockerExecTransport,
     LabConfigurationError,
     LabSnapshot,
+    is_frr_image,
     validate_docker_endpoint,
     validate_lab_name,
 )
@@ -222,6 +223,7 @@ class ContainerlabSession:
     snapshot: LabSnapshot | None = None
     raw_outputs: RawOutputStore | None = None
     raw_only_operations: frozenset[str] = frozenset()
+    capability_probe_issues: Mapping[str, str] = field(default_factory=dict)
 
     def adapter(self) -> ContainerlabReadGateway:
         r"""构造只读网关适配器。"""
@@ -231,22 +233,21 @@ class ContainerlabSession:
         )
 
     async def probe_device_capabilities(
-        self, *, devices: Collection[str] | None = None
+        self, *, devices: Collection[str] | None = None,
+        on_dispatch: Callable[[str], None] | None = None,
     ) -> ContainerlabSession:
         """Non-intrusive read-only precheck of FRR BGP daemon availability per node.
 
         Only probes devices in ``devices`` (when provided) so Case authorization
         boundaries are respected. Only marks probe operations as UNSUPPORTED when the
         container explicitly reports that bgpd/vtysh is absent or not running;
-        timeouts or unprobed errors stay UNKNOWN. ``READ_IP_ROUTE`` is probed in the
-        same pass because the same FRR container hosts the routing stack whose
-        zebra RIB and kernel forwarding table the operation reads.
+        timeouts or unprobed errors stay UNKNOWN. The BGP summary does not attest
+        zebra or kernel route capabilities.
         """
         probe_ops = (
             "READ_BGP_PEER_STATUS",
             "READ_BGP_PEER",
             "READ_BGP_ROUTE",
-            "READ_IP_ROUTE",
         )
         allowed = (
             {d.strip().upper() for d in devices}
@@ -256,14 +257,26 @@ class ContainerlabSession:
         caps: dict[str, dict[str, str]] = {
             dev: dict(ops) for dev, ops in self.topology.device_capabilities.items()
         }
+        issues = dict(self.capability_probe_issues)
         for device in sorted(self.topology.devices):
-            if device not in allowed:
+            if device not in allowed or all(
+                caps.get(device, {}).get(op) in {"SUPPORTED", "UNSUPPORTED"}
+                for op in probe_ops
+            ):
                 continue
             try:
                 inspect_capture = await self.transport.inspect(self.topology.name_for(device))
                 if inspect_capture.status != "SUCCESS":
+                    issues[device] = f"INSPECT_{inspect_capture.status}"
                     continue
                 node = self.topology.parse_inspect(device, inspect_capture.stdout)
+                if node.state != "running" or not is_frr_image(node.image):
+                    issues[device] = (
+                        "DEVICE_NOT_RUNNING" if node.state != "running" else "UNSUPPORTED_PLATFORM"
+                    )
+                    continue
+                if on_dispatch is not None:
+                    on_dispatch(device)
                 capture = await self.transport.exec_read_only(
                     node.container_id,
                     (
@@ -274,7 +287,8 @@ class ContainerlabSession:
                         "show bgp vrf default ipv4 unicast summary json",
                     ),
                 )
-            except Exception:
+            except (OSError, LabConfigurationError) as exc:
+                issues[device] = type(exc).__name__
                 continue
             text = (
                 (capture.stdout + b"\n" + capture.stderr)
@@ -283,12 +297,16 @@ class ContainerlabSession:
             )
             if capture.status == "SUCCESS" and capture.exit_code == 0:
                 caps.setdefault(device, {}).update({op: "SUPPORTED" for op in probe_ops})
+                issues.pop(device, None)
             elif (
                 "failed to connect to any daemons" in text
                 or "bgpd is not running" in text
                 or "executable file not found" in text
             ):
                 caps.setdefault(device, {}).update({op: "UNSUPPORTED" for op in probe_ops})
+                issues[device] = "FRR_BGP_PROBE_UNSUPPORTED"
+            else:
+                issues[device] = f"PROBE_{capture.status}_EXIT_{capture.exit_code}"
         return replace(
             self,
             topology=ContainerlabTopology(
@@ -296,6 +314,7 @@ class ContainerlabSession:
                 self.topology.devices,
                 device_capabilities=caps,
             ),
+            capability_probe_issues=issues,
         )
 
     def gateway(
