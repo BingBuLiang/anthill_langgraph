@@ -282,7 +282,7 @@ async def test_scenario_a_open_goal_without_predicate_or_cu_or_operation(
             requested_read_devices=("CE", "ISP"),
         )
     )
-    assert model.verifier_calls == 3
+    assert model.verifier_calls == 5
     assert result.status is CaseStatus.ABSTAINED
     events = [
         e for e in result.diagnosis_trace if e["kind"] == "verification_report"

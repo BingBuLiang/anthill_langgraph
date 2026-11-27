@@ -13,6 +13,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
     GoalAssessment,
+    InvestigationProgress,
     VerificationAssignment,
     VerificationGoal,
     VerificationObligation,
@@ -41,6 +42,9 @@ class VerificationProgress:
     conflicting_premise_refs: tuple[str, ...] = ()
     omitted_assessments: int = 0
     agent_assessment: GoalAssessment | None = None
+    investigation: InvestigationProgress | None = None
+    formal_answered: bool = False
+    remaining_seconds: float | None = None
 
 
 class PlannerExhausted(Exception):
@@ -85,6 +89,7 @@ class ModelVerificationPlanner:
         refresh_context: Callable[[], ContextPack] | None = None,
         before_model_call: Callable[[], None] = lambda: None,
         candidate_interpretations: Callable[[], tuple[dict[str, JsonValue], ...]] = lambda: (),
+        remaining_case_resources: Callable[[], dict[str, int]] = dict,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -98,6 +103,7 @@ class ModelVerificationPlanner:
         self._refresh_context = refresh_context
         self._before_model_call = before_model_call
         self._candidate_interpretations = candidate_interpretations
+        self._remaining_case_resources = remaining_case_resources
         self._record = record
         self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
@@ -120,6 +126,7 @@ class ModelVerificationPlanner:
             ],
             "context": self._context.model_dump(mode="json", exclude_defaults=True),
             "progress": progress,
+            "remaining_case_resources": self._remaining_case_resources(),
             "candidate_interpretations": self._candidate_interpretations(),
             "verification_capabilities": self._capabilities(),
         }

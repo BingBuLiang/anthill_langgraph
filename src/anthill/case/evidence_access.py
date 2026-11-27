@@ -195,6 +195,12 @@ class EvidenceAccess:
     def remaining(self) -> dict[str, JsonValue]:
         return {key.value: self.budget.available(key) for key in ACCESS_LIMITS}
 
+    @property
+    def rejection_code(self) -> str | None:
+        feedback = self._feedback or {}
+        code = feedback.get("code")
+        return code if feedback.get("status") == "REJECTED" and isinstance(code, str) else None
+
     def take_feedback(self) -> dict[str, JsonValue] | None:
         feedback, self._feedback = self._feedback, None
         return feedback

@@ -12,6 +12,7 @@ from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     aggregate_assessment,
 )
+from anthill.case.orchestration.assessment_stop import finish_assessment
 from anthill.case.orchestration.verification_admission import (
     AdmissionIssue,
     AdmittedClaim,
@@ -256,11 +257,14 @@ class VerificationHost:
         for request_id, pending in tuple(self._reads.items()):
             if pending[0] == assignment.assignment_ref:
                 del self._reads[request_id]
-        self.budget.commit(lease, usage)
+        if lease in self.budget.reservations or any(usage.values()):
+            self.budget.commit(lease, usage)
         del self._usage[lease]
 
     def remaining_seconds(self, assignment: VerificationAssignment) -> float:
         self._check(assignment)
+        if assignment.budget.lease_ref not in self.budget.reservations:
+            raise PermissionDenied("ASSIGNMENT_LEASE_UNAVAILABLE")
         deadline = min(
             assignment.expires_at,
             assignment.budget.deadline_at,
@@ -297,10 +301,22 @@ class VerificationHost:
             raise PermissionDenied("GOAL_MISMATCH")
         if assignment.granted_scope.revision != self.active_scope.revision:
             raise PermissionDenied("STALE_ASSIGNMENT_SCOPE")
+        if assignment.budget.lease_ref not in self.budget.reservations:
+            raise PermissionDenied("ASSIGNMENT_LEASE_UNAVAILABLE")
         if proposal.read_network is not None or proposal.read_cli is not None:
             refs = {row.premise_id for row in self.assessments(assignment)}
             if not proposal.investigation_refs or set(proposal.investigation_refs) - refs:
                 raise ContractViolation("INVALID_INVESTIGATION_PREMISE_REF")
+            assessment = self.aggregate(assignment)
+            if assessment is None or "ASSESSMENT_CONTEXT_CHANGED" in assessment.reason_codes:
+                raise ContractViolation("INVESTIGATION_ASSESSMENT_NOT_CURRENT")
+            current_refs = set(assessment.investigation_premise_refs)
+            if proposal.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}:
+                current_refs.update(assessment.relevant_premise_refs)
+            if set(proposal.investigation_refs) - current_refs:
+                raise ContractViolation("INVESTIGATION_PREMISE_NOT_CURRENT_GAP")
+            if assignment.goal.assessment_tier is not None and not proposal.expected_outcomes:
+                raise ContractViolation("INVESTIGATION_EXPECTED_OUTCOMES_REQUIRED")
 
     def charge_model_call(self, assignment: VerificationAssignment) -> None:
         self._charge(assignment, BudgetResource.LLM_CALL)
@@ -311,7 +327,18 @@ class VerificationHost:
             assignment, request,
         ):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
-        self._charge(assignment, BudgetResource.NETWORK_READ)
+        resource = BudgetResource.NETWORK_READ
+        if self._remaining(assignment, resource) <= 0:
+            case_remaining = (
+                self.budget.limits.get(resource, 0) - self.budget.used.get(resource, 0)
+                - self._usage[assignment.budget.lease_ref].get(resource, 0)
+            )
+            reason = (
+                "NETWORK_READ_CASE_EXHAUSTED" if case_remaining <= 0
+                else "NETWORK_READ_ASSIGNMENT_EXHAUSTED"
+            )
+            raise BudgetExceeded(reason)
+        self._charge(assignment, resource)
 
     def refund_read(self, assignment: VerificationAssignment) -> None:
         self._usage[assignment.budget.lease_ref][BudgetResource.NETWORK_READ] -= 1
@@ -848,6 +875,13 @@ class VerificationHost:
             })
         return tuple(result)
 
+    def resource_usage(self, assignment: VerificationAssignment) -> dict[str, int]:
+        lease = assignment.budget.lease_ref
+        usage = self.budget.completed.get(lease, self._usage.get(lease, {})).copy()
+        if local := self._access_budgets.get(lease):
+            usage.update(local.used)
+        return {name.value: amount for name, amount in usage.items()}
+
     def remaining_budget(self, assignment: VerificationAssignment) -> dict[str, int]:
         return {quota.resource.value: self._remaining(assignment, quota.resource)
                 for quota in assignment.budget.quotas}
@@ -1229,8 +1263,19 @@ class VerificationHost:
                 raise PermissionDenied("UNGROUNDED_GOAL_ANSWER")
         if replay:
             return report.model_copy(deep=True)
+        aggregate = self.aggregate(assignment)
+        investigation = report.investigation
+        if investigation is not None and aggregate is not None:
+            investigation = investigation.model_copy(update={
+                "gap_refs": aggregate.investigation_premise_refs,
+                "gap_codes": aggregate.reason_codes,
+                "assessment_stop": finish_assessment(
+                    aggregate, investigation.assessment_stop, report.stop_reason,
+                ),
+                "resource_usage": self.resource_usage(assignment),
+            })
         result = report.model_copy(
-            update={"agent_assessment": self.aggregate(assignment)}, deep=True,
+            update={"agent_assessment": aggregate, "investigation": investigation}, deep=True,
         )
         self.reports[report.assignment_ref] = result.model_copy(deep=True)
         return result

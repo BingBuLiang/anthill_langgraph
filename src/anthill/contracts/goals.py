@@ -496,6 +496,11 @@ class VerificationReferenceIssue(StrictModel):
     reference_source: Ref
 
 
+class InvestigationOutcome(StrictModel):
+    observation: ProposalText
+    impact: ProposalText
+
+
 class _PlanEnvelope(StrictModel):
     goal_id: ProposalText
     discovery_intent: ProposalText | None = None
@@ -504,6 +509,9 @@ class _PlanEnvelope(StrictModel):
     read_cli: CliReadProposal | None = None
     load_skill: SkillLoadProposal | None = None
     investigation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    sampling_intent: Literal["TIME_SERIES", "STATE_CHANGE", "CONFLICT"] | None = None
+    material_gap: ProposalText | None = None
+    expected_outcomes: tuple[InvestigationOutcome, ...] = Field(default=(), max_length=4)
     stopping_rationale: ProposalText | None = None
     retry_obligation_refs: tuple[ProposalText, ...] = ()
 
@@ -511,8 +519,21 @@ class _PlanEnvelope(StrictModel):
         has_plan_work = has_claims or has_assessments
         actions = (self.inspect_evidence, self.read_network, self.read_cli, self.load_skill)
         action_count = sum(action is not None for action in actions)
-        if self.investigation_refs and self.read_network is None and self.read_cli is None:
-            raise ValueError("Investigation refs accompany a device read")
+        if (
+            self.investigation_refs or self.material_gap or self.expected_outcomes
+            or self.sampling_intent
+        ) and self.read_network is None and self.read_cli is None:
+            raise ValueError("Investigation details accompany a device read")
+        read = self.read_cli or self.read_network
+        if self.sampling_intent and (read is None or not read.refresh_reason):
+            raise ValueError("A sampling intent requires a refresh reason")
+        if self.material_gap or self.expected_outcomes:
+            if (
+                not self.material_gap or len(self.expected_outcomes) < 2
+                or len({item.observation.strip() for item in self.expected_outcomes}) < 2
+                or len({item.impact.strip() for item in self.expected_outcomes}) < 2
+            ):
+                raise ValueError("Describe the material gap and at least two distinct outcomes")
         if action_count:
             if (
                 action_count != 1 or has_plan_work or self.discovery_intent
@@ -589,6 +610,8 @@ class GoalAssessment(StrictModel):
     supported_required_refs: tuple[Ref, ...] = ()
     refuted_required_refs: tuple[Ref, ...] = ()
     unresolved_required_refs: tuple[Ref, ...] = ()
+    relevant_premise_refs: tuple[Ref, ...] = ()
+    investigation_premise_refs: tuple[Ref, ...] = ()
     branch_states: dict[str, LocalAssessmentJudgment] = Field(default_factory=dict)
     selected_branch: Ref | None = None
     witness_refs: tuple[Ref, ...] = ()
@@ -600,6 +623,38 @@ class GoalAssessment(StrictModel):
     formal_status: Literal["UNKNOWN"] = "UNKNOWN"
     reason_codes: tuple[Ref, ...] = ()
     limitations: tuple[Ref, ...] = ()
+
+
+class AssessmentStop(StrictModel):
+    kind: Literal["SUFFICIENT", "REFUTATION", "EPISTEMIC", "RESOURCE"]
+    reason_code: Ref
+
+
+class InvestigationFeedback(StrictModel):
+    action: Ref
+    reason: Ref
+    premise_refs: tuple[Ref, ...] = ()
+
+
+class InvestigationProgress(StrictModel):
+    gap_refs: tuple[Ref, ...] = ()
+    gap_codes: tuple[Ref, ...] = ()
+    assessment_stop: AssessmentStop | None = None
+    recent_changes: tuple[Ref, ...] = ()
+    acquisition_directions: tuple[InvestigationFeedback, ...] = ()
+    feedback: tuple[InvestigationFeedback, ...] = ()
+    completed_cycles: int = 0
+    material_progress_cycles: int = 0
+    consecutive_no_progress: int = 0
+    repeated_actions: int = 0
+    unavailable_actions: int = 0
+    observation_reuses: int = 0
+    physical_reads: int = 0
+    unknown_physical_reads: int = 0
+    skill_loads: int = 0
+    skill_reuses: int = 0
+    control_seconds: float = 0.0
+    resource_usage: dict[str, int] = Field(default_factory=dict)
 
 
 class VerificationReport(VerificationGoalResult):
@@ -624,3 +679,5 @@ class VerificationReport(VerificationGoalResult):
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
     open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"
     agent_assessment: GoalAssessment | None = None
+    formal_stop_reason: Ref | None = None
+    investigation: InvestigationProgress | None = None

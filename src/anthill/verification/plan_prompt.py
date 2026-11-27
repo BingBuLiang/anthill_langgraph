@@ -43,8 +43,14 @@ def build_verification_plan_prompt(
             "A missing Predicate or Checker does NOT prevent autonomous field investigation. "
             "Prefer existing current observations and evidence. Use read_network for the "
             "listed structured operations and read_cli for permitted platform show commands. "
-            "Select one action per turn. Use investigation_refs from progress.admitted_assessments "
-            "and explain the evidence needed for the selected premises in the read purpose. "
+            "Select one action per turn. Choose investigation_refs from "
+            "progress.investigation.gap_refs. Explain the read purpose, the material_gap in "
+            "available material, and expected_outcomes with at least two distinct observations "
+            "and their corresponding decision impacts. Prioritize evidence that could change "
+            "a necessary premise, blocking conflict, material rival, or required witness. "
+            "Reuse exact current observations for a new premise or material window. "
+            "A fresh repeat needs a refresh_reason and sampling_intent (TIME_SERIES, STATE_CHANGE "
+            "or CONFLICT). Describe the concrete temporal comparison or outstanding conflict. "
             "Use load_skill for applicable catalog sections, and inspect_evidence for bounded "
             "windows, selection, and retention. Use only your own delivered receipts.",
             "Use the assigned assessment_tier and causal_scope for the plan and the assigned "
@@ -82,7 +88,14 @@ def build_verification_plan_prompt(
             "The Host computes progress.agent_assessment from the applicable admitted material. "
             "Use its reason_codes, premise states, excluded assessments, witnesses and rivals "
             "to target evidence, investigate conflicts, or request a separate scoped goal. "
-            "Formal verification and aggregate assessment have independent status and authority.",
+            "Formal verification and aggregate assessment have independent status and authority. "
+            "When progress.investigation.assessment_stop is present, continue any remaining "
+            "formal requirements through claims and authorized verification reads. "
+            "Use feedback and consecutive_no_progress to avoid repeating failed actions. "
+            "A stopping_rationale should identify the unresolved gap and the observed limit "
+            "or state that no further effective action was identified. "
+            "EXCLUSIVITY_NOT_ESTABLISHED and INDEPENDENT_REPAIR_VERIFICATION_REQUIRED mark "
+            "unsupported assurance strength. A narrower statement needs a new linked Goal.",
             "Each entry is one (predicate, object type) pair: the same predicate "
             "on a different object type has different evidence rules and may need a different "
             "checker. Do not assume a predicate registered for one type works on another.",

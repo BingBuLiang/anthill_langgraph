@@ -978,6 +978,9 @@ async def run_diagnosis(
     goal_ids: set[str] = set()
     assignment_hosts: list[VerificationHost] = []
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = {}
+    completed_open_goals: dict[tuple[object, ...], tuple[
+        VerificationReport, frozenset[str], tuple[str, ...], dict[BudgetResource, int],
+    ]] = {}
     approved_turn: DiagnosisTurn | None = None
     pending_verification: tuple[DiagnosisTurn, int] | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
@@ -2432,6 +2435,30 @@ async def run_diagnosis(
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
             key = _goal_key(call, context)
+            if (
+                call.requested_operation is None
+                and (previous_open := completed_open_goals.get(key)) is not None
+            ):
+                previous_report, evidence_ids, observation_ids, resource_remaining = previous_open
+                prior_host, prior_assignment = completed_assessments[previous_report.goal_id]
+                if (
+                    evidence_ids == active_evidence_ids()
+                    and observation_ids == tuple(
+                        row.observation_id for row in committed_observations
+                    )
+                    and all(budget.available(resource) <= amount
+                            for resource, amount in resource_remaining.items())
+                    and prior_host.aggregate(prior_assignment) == previous_report.agent_assessment
+                ):
+                    # Return feedback at its admitted identity. No new goal or
+                    # assignment is registered and nothing is promoted to an answer.
+                    trace.append("verification_assessment_feedback_reused", {
+                        "requested_goal_id": goal.goal_id,
+                        "source_goal_id": previous_report.goal_id,
+                        "assignment_ref": previous_report.assignment_ref,
+                    })
+                    record_progress(outcome="REUSED_ASSESSMENT_FEEDBACK", turn=turn)
+                    return previous_report.model_copy(deep=True)
             if previous := answered_goals.get(key):
                 report, evidence_ids = previous
                 visible = {item.finding.finding_id for item in context.finding_summary}
@@ -2454,6 +2481,7 @@ async def run_diagnosis(
                             "rejected_assessments": (),
                             "open_assessment_status": "NONE",
                             "agent_assessment": None,
+                            "investigation": None,
                             "read_statuses": (),
                             "read_coverages": (),
                             "reference_issues": (),
@@ -2526,6 +2554,8 @@ async def run_diagnosis(
             allowed_operations=assignment.observation_operations,
         )
         verifier_feedback: ReadFeedback | None = None
+        refreshed_queries: set[tuple[str, str | None, str | None]] = set()
+        attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
         def visible_rows() -> tuple[ObservationRecord, ...]:
             return tuple(row for row in committed_observations if permits_observation(row))
@@ -2771,15 +2801,14 @@ async def run_diagnosis(
                 },
             })
 
-        async def investigate(proposal: VerificationPlanProposal) -> ReadFeedback | None:
+        async def investigate(proposal: VerificationPlanProposal) -> ReadFeedback | str:
             nonlocal verifier_feedback
             if verifier_seconds() <= 0:
                 raise ContractViolation("VERIFICATION_INVESTIGATION_DEADLINE")
             if proposal.load_skill is not None:
-                load_skill(
+                return load_skill(
                     proposal.load_skill, verifier_skills, goal.hypothesis_refs, verifier_actor,
                 )
-                return None
             read = proposal.read_cli or proposal.read_network
             assert read is not None
             op = proposal.read_network.operation if proposal.read_network else READ_CLI
@@ -2811,32 +2840,65 @@ async def run_diagnosis(
                 if not host.permits_observation(assignment, admitted.request):
                     raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
                 key = diagnosis_read_key(admitted.request, epochs)
+                if store is not None:
+                    with store.transaction(write=False) as tx:
+                        require_current_read_context(tx, ())
                 cached = read_results.get(key)
-                if (
-                    not read.refresh_reason and cached is not None
+                source = next(
+                    (row for row in reversed(committed_observations)
+                     if cached and row.observation_id == cached.observation_id),
+                    None,
+                )
+                now = host.now()
+                fresh = (
+                    source is not None and permits_observation(source)
+                    and now - timedelta(seconds=read_wall_time_seconds)
+                    <= source.collected_at <= now
+                    and all(expected is None or source.payload.get(name) == expected
+                            for name, expected in epochs.model_dump().items())
+                )
+                complete = (
+                    cached is not None and source is not None and fresh
                     and cached.status.value == "SUCCEEDED" and not cached.truncated
                     and (
-                        (allow_model_raw_output and key in raw_reads)
+                        allow_model_raw_output and permits_raw(source) and key in raw_reads
                         or cached.evidence_status is EvidenceReadStatus.ACQUIRED
                         and key in read_evidence
                     )
                     and set(cached.evidence_refs) <= active_evidence_ids()
-                ):
-                    trace.append("verification_observation_reused", {
-                        "assignment_ref": assignment.assignment_ref,
-                        "goal_id": goal.goal_id,
-                        "observation_id": cached.observation_id,
-                        "premise_refs": list(proposal.investigation_refs),
-                        "purpose": read.purpose,
-                    })
-                    verifier_feedback = cached.model_copy(update={
-                        "adapter_calls": 0, "physical_reads": 0,
-                    })
-                    return verifier_feedback
-                if store is not None:
-                    with store.transaction(write=False) as tx:
-                        require_current_read_context(tx, ())
+                )
+                if complete and cached is not None:
+                    if not read.refresh_reason:
+                        trace.append("verification_observation_reused", {
+                            "assignment_ref": assignment.assignment_ref,
+                            "goal_id": goal.goal_id,
+                            "observation_id": cached.observation_id,
+                            "premise_refs": list(proposal.investigation_refs),
+                            "purpose": read.purpose,
+                        })
+                        verifier_feedback = cached.model_copy(update={
+                            "adapter_calls": 0, "physical_reads": 0, "reused": True,
+                        })
+                        return verifier_feedback
+                    current = host.aggregate(assignment)
+                    conflict = current is not None and bool(
+                        set(proposal.investigation_refs) & set(current.blocking_conflict_refs)
+                    )
+                    if not (
+                        proposal.sampling_intent in {"TIME_SERIES", "STATE_CHANGE"}
+                        or proposal.sampling_intent == "CONFLICT" and conflict
+                    ):
+                        raise ContractViolation(
+                            "REFRESH_REQUIRES_TEMPORAL_PLAN_OR_CURRENT_CONFLICT",
+                        )
+                    if key in refreshed_queries:
+                        raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
+                elif key in attempted_queries and (source is None or fresh):
+                    raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
                 host.charge_read(assignment, admitted.request)
+                attempted_queries.add(key)
+                if complete and read.refresh_reason:
+                    refreshed_queries.add(key)
             except (
                 BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
             ) as exc:
@@ -2850,6 +2912,10 @@ async def run_diagnosis(
                 "assignment_ref": assignment.assignment_ref, "goal_id": goal.goal_id,
                 "request": admitted.request.model_dump(mode="json"),
                 "premise_refs": list(proposal.investigation_refs), "purpose": read.purpose,
+                "sampling_intent": proposal.sampling_intent,
+                "material_gap": proposal.material_gap,
+                "expected_outcomes": [row.model_dump(mode="json")
+                                      for row in proposal.expected_outcomes],
             })
             await commit_read(
                 admitted, verifier_role, verifier_seconds(), assignment=assignment, host=host,
@@ -2858,11 +2924,14 @@ async def run_diagnosis(
             verifier_feedback = read_feedback
             return verifier_feedback
 
-        def inspect_verifier(action: EvidenceAction) -> bool:
+        def inspect_verifier(action: EvidenceAction) -> bool | str:
             assert verifier_access is not None
+            prior_spans = verifier_access.used_spans.copy()
             progress = verifier_access.execute(action)
             host.note_spans(assignment, verifier_access.used_spans)
-            return progress
+            return verifier_access.rejection_code or (
+                progress or verifier_access.used_spans != prior_spans
+            )
 
         def persist_formal_material(tx: DomainTransaction) -> None:
             persist_material(tx, case.case_id, assembly.observations, ledger)
@@ -2878,6 +2947,13 @@ async def run_diagnosis(
                 }, commit=persist_formal_material)
                 committed_observations.extend(rows)
 
+        def remaining_case_resources() -> dict[str, int]:
+            local = host.remaining_budget(assignment)
+            return {
+                resource.value: budget.available(resource) + local.get(resource.value, 0)
+                for resource in budget.limits
+            }
+
         planner = ModelVerificationPlanner(
             model, assignment, host.runtime, context,
             record=trace.record,
@@ -2886,12 +2962,44 @@ async def run_diagnosis(
             refresh_context=verifier_pack,
             before_model_call=lambda: host.charge_model_call(assignment),
             candidate_interpretations=lambda: tuple(goal_interpretations().values())[:12],
+            remaining_case_resources=remaining_case_resources,
         )
+        # Material identity is used for progress accounting only. Admission
+        # and A.3 applicability continue to use their original authority IDs.
+        material_keys: dict[tuple[str, str], str] = {}
+
+        def material_identity(ref: str, origin: str) -> str:
+            key = (ref, origin)
+            if key not in material_keys:
+                material_keys[key] = progress_material_key(ref, origin)
+            return material_keys[key]
+
+        def progress_material_key(ref: str, origin: str) -> str:
+            if evidence := ledger.get(ref):
+                return dumps((
+                    evidence.subject_key, evidence.fact, evidence.coverage.model_dump(mode="json"),
+                    evidence.capability, evidence.parser_version, evidence.semantic_model_version,
+                    evidence.source_config_digest, evidence.version.config_epoch,
+                    evidence.version.state_epoch, evidence.version.version_scope,
+                ), sort_keys=True)
+            span = verifier_access.visible_span(ref) if verifier_access and ref != origin else None
+            source = next((row for row in reversed(committed_observations)
+                           if row.observation_id == origin), None)
+            if span is None or source is None or source.request is None:
+                return ref
+            request = diagnosis_read_key(source.request, ContextEpochs(
+                config_epoch=source.payload.get("config_epoch"),
+                state_epoch=source.payload.get("state_epoch"),
+            ))
+            return repr((request, span.stream, span.start_byte, span.end_byte, span.slice_digest))
+
         worker = HypothesisVerificationAgent(
             planner=planner, host=host, gateway=assembly.gateway,
             interpreter=interpreter, max_rounds=max_rounds, retry_rejected_claims=True,
             inspect_evidence=inspect_verifier if verifier_access else None,
             investigate=investigate, publish_observation=publish_formal_observations,
+            formal_requested=call.requested_operation is not None,
+            material_identity=material_identity,
         )
 
         def persist_verification(tx: DomainTransaction) -> None:
@@ -3017,9 +3125,19 @@ async def run_diagnosis(
                 )
             if report.agent_assessment is not None:
                 completed_assessments[goal.goal_id] = (host, assignment)
+                outcome = report.investigation.assessment_stop if report.investigation else None
+                if call.requested_operation is None and outcome and outcome.kind != "RESOURCE":
+                    completed_open_goals[key] = (
+                        report, active_evidence_ids(),
+                        tuple(row.observation_id for row in committed_observations),
+                        {resource: budget.available(resource) for resource in budget.limits},
+                    )
             record_progress(
                 resolved_goal=resolved_goal,
-                new_material=bool(report.accepted_assessments),
+                new_material=(
+                    report.investigation is not None
+                    and report.investigation.material_progress_cycles > 0
+                ),
                 capability_gaps=tuple(
                     f"{call.requested_operation or 'OPEN_ASSESSMENT'}:{code}"
                     for code in capability_reasons

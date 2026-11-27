@@ -88,6 +88,28 @@ def fact(statement, **fields):
     }
 
 
+def discriminative_read(payload, statement, *, action=None, key="read_cli", witness=False):
+    premise_id = ref(payload, statement)
+    assert premise_id in payload["progress"].investigation.gap_refs
+    return {
+        key: action if action is not None else cli(),
+        "investigation_refs": [premise_id],
+        "material_gap": "Current retained material does not cover the assigned premise.",
+        "expected_outcomes": [
+            {
+                "observation": "Target DBD MTU rejection is recorded" if witness
+                else "Exact target value in the requested view matches the premise",
+                "impact": "Supports this scoped premise",
+            },
+            {
+                "observation": "Target DBD is accepted under the MTU check" if witness
+                else "Exact target value in the requested view differs",
+                "impact": "Challenges this scoped premise if coverage matches",
+            },
+        ],
+    }
+
+
 def fact_steps(statement, judgment):
     def assess(payload, _):
         assert '"mtu": 1500' in payload["evidence_access_feedback"]["retained_text"]
@@ -109,7 +131,7 @@ def fact_steps(statement, judgment):
 
     return [
         {"assessments": [fact(statement)]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, statement)]},
+        lambda p, _: discriminative_read(p, statement),
         lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
         lambda p, _: {"inspect_evidence": retain(p)},
         assess,
@@ -260,9 +282,9 @@ def causal_steps(scope):
             ]
         }
 
-    return [
+    steps = [
         {"assessments": [item(CE_MTU)]},
-        lambda p, _: {"read_cli": cli(), "investigation_refs": [ref(p, CE_MTU)]},
+        lambda p, _: discriminative_read(p, CE_MTU),
         lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
         lambda p, _: {"inspect_evidence": retain(p)},
         premises,
@@ -277,12 +299,12 @@ def causal_steps(scope):
                 )
             ]
         },
-        lambda p, _: {"read_cli": cli("ISP"), "investigation_refs": [ref(p, WITNESS)]},
+        lambda p, _: discriminative_read(p, WITNESS, action=cli("ISP"), witness=True),
         lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "ISP"))},
         lambda p, _: {"inspect_evidence": retain(p)},
         witness,
-        {"stopping_rationale": "Return the Host's assessment at the exact requested strength."},
     ]
+    return steps
 
 
 @pytest.mark.asyncio
@@ -336,6 +358,10 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
     assert not result.partial_diagnosis["verified_claims"]
     assert strong["agent_assessment"]["status"] == "PROVISIONAL"
     assert "EXCLUSIVITY_NOT_ESTABLISHED" in strong["agent_assessment"]["reason_codes"]
+    assert strong["investigation"]["assessment_stop"] == {
+        "kind": "EPISTEMIC", "reason_code": "EXCLUSIVITY_NOT_ESTABLISHED",
+    }
+    assert weak["investigation"]["assessment_stop"]["kind"] == "SUFFICIENT"
     aggregate = weak["agent_assessment"]
     assert aggregate["status"] == "SUPPORTED"
     assert aggregate["parent_goal_ref"] == strong["goal_id"]
@@ -444,16 +470,15 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
     model = Mixed(
         [
             {"assessments": [premise()]},
-            lambda p, _: {
-                "read_network": {
+            lambda p, _: discriminative_read(
+                p, statement, key="read_network", action={
                     "device": "CE",
                     "operation": "READ_BGP_ROUTE",
                     "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
                     "args": {"prefix": ROUTE["prefix"]},
                     "purpose": "Observe the exact route",
                 },
-                "investigation_refs": [ref(p, statement)],
-            },
+            ),
             {"claims": [{"claim": atom, "role": "AUXILIARY", "relevance": statement}]},
             adjudicate,
             {"stopping_rationale": "Preserve the scoped conflict and the independent Finding."},

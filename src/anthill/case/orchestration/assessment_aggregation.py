@@ -562,6 +562,39 @@ def aggregate_assessment(
             row.assessment_id for ref in rivals_for(selected) - blocked_rivals
             for row in applicable[ref]
         )
+    # Only live branches contribute acquisition targets. Their local state can
+    # still be displayed for audit after a different branch becomes sufficient.
+    viable_branches = (
+        {selected} if complete else
+        {branch for branch, state in branch_states.items() if state != "REFUTED"}
+    )
+    live_members = {
+        ref for branch in viable_branches if branch is not None for ref in branches[branch]
+    }
+    live_rivals = rivals_for(None) | {
+        ref for branch in viable_branches for ref in rivals_for(branch)
+    }
+    if possible:
+        live_rivals = {
+            ref for ref in live_rivals
+            if plan[ref].proposal.rival_relation == "DEFEATER"
+        }
+    relevant = closure(logical_requirements(required | live_members) | live_rivals) | blocking
+    live_witnesses = {
+        row.premise_id for ref in observed_witnesses if (row := seen.get(ref)) is not None
+    }
+    investigation_refs = {
+        ref for ref in relevant if (
+            ref in blocking or ref in live_rivals and ref in blocked_rivals
+            or ref not in rivals and states[ref] == "UNRESOLVED"
+            or ref not in rivals and plan[ref].proposal.premise_role == "MECHANISM_WITNESS"
+            and not possible and ref not in live_witnesses and states[ref] != "REFUTED"
+        )
+    }
+    branch_refutations = {
+        ref for branch, state in branch_states.items() if state == "REFUTED"
+        for ref in branches[branch] if states[ref] == "REFUTED"
+    } if not complete else set()
     return GoalAssessment(
         case_id=goal.case_id, goal_id=goal.goal_id, assignment_ref=assignment.assignment_ref,
         parent_goal_ref=goal.parent_goal_ref, diagnosis_revision=goal.diagnosis_revision,
@@ -584,6 +617,8 @@ def aggregate_assessment(
                                            if states[ref] == "REFUTED")),
         unresolved_required_refs=tuple(sorted(ref for ref in required_result
                                               if states[ref] == "UNRESOLVED")),
+        relevant_premise_refs=tuple(sorted(relevant | branch_refutations)),
+        investigation_premise_refs=tuple(sorted(investigation_refs)),
         branch_states=branch_states, selected_branch=selected,
         witness_refs=tuple(sorted(selected_witnesses if complete else observed_witnesses)),
         rival_status=rival_status,

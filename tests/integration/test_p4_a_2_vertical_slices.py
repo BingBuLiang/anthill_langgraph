@@ -469,7 +469,8 @@ async def test_local_conflict_preserves_both_samples_and_pending_branch(tmp_path
         lambda p, _: {"inspect_evidence": retain(p)},
         lambda p, m: adjudicate(p, m, state="SUPPORTED"),
         lambda p, _: {
-            "read_cli": {**cli(), "refresh_reason": "Check disagreement across samples."},
+            "read_cli": {**cli(), "refresh_reason": "Compare consecutive CE interface samples."},
+            "sampling_intent": "TIME_SERIES",
             "investigation_refs": [ref(p, CE_MTU)],
         },
         lambda p, _: {"inspect_evidence": inspect(seen_observation(p, "CE"))},
@@ -512,7 +513,10 @@ async def test_observation_lease_exhaustion_still_allows_cache_reuse(tmp_path):
         action = cli()
         if refresh:
             action["refresh_reason"] = "Request another independently sampled value."
-        return {"read_cli": action, "investigation_refs": [ref(payload, CE_MTU)]}
+        result = {"read_cli": action, "investigation_refs": [ref(payload, CE_MTU)]}
+        if refresh:
+            result["sampling_intent"] = "TIME_SERIES"
+        return result
 
     model = Investigation([
         {"assessments": [premise(CE_MTU)]},
@@ -527,7 +531,7 @@ async def test_observation_lease_exhaustion_still_allows_cache_reuse(tmp_path):
     assert len(event_rows(result, "verification_read")) == 1
     assert len(event_rows(result, "verification_observation_reused")) == 1
     [denial] = event_rows(result, "verification_read_rejected")
-    assert denial["reason"] == "NETWORK_READ"
+    assert denial["reason"] == "NETWORK_READ_CASE_EXHAUSTED"
     assert report["status"] == "UNRESOLVED"
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")

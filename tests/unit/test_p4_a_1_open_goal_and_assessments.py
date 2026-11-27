@@ -571,7 +571,9 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert "assessments" in VerificationPlanProposal.model_json_schema()["properties"]
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1
-    assert report.stop_reason == "ASSESSMENTS_RECORDED"
+    assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"
+    assert report.investigation is not None
+    assert report.investigation.consecutive_no_progress == 3
 
 
 @pytest.mark.parametrize(

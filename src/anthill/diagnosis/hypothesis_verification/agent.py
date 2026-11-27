@@ -3,7 +3,9 @@
 from asyncio import timeout
 from collections.abc import Awaitable, Callable
 from json import dumps
+from time import perf_counter
 
+from anthill.case.orchestration.assessment_stop import assessment_stop, finish_assessment
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
@@ -20,13 +22,19 @@ from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentStop,
+    GoalAssessment,
     GoalResolutionStatus,
+    ObligationStatus,
     VerificationAssignment,
+    VerificationObligation,
     VerificationPlanProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
+from anthill.contracts.network import ReadRequest
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
 from anthill.diagnosis.hypothesis_verification.planner import (
     PlannerExhausted,
     VerificationPlanner,
@@ -46,14 +54,25 @@ class HypothesisVerificationAgent:
         interpreter: ObservationInterpreter,
         max_rounds: int = 24,
         retry_rejected_claims: bool = False,
-        inspect_evidence: Callable[[EvidenceAction], bool] | None = None,
+        inspect_evidence: Callable[[EvidenceAction], bool | str] | None = None,
         investigate: (
-            Callable[[VerificationPlanProposal], Awaitable[ReadFeedback | None]] | None
+            Callable[[VerificationPlanProposal], Awaitable[ReadFeedback | str | None]] | None
         ) = None,
         publish_observation: Callable[[], None] | None = None,
+        formal_requested: bool = False,
+        no_progress_limit: int = 3,
+        investigation_chain_limit: int = 8,
+        material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
+
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
+        if min(no_progress_limit, investigation_chain_limit) < 1:
+            raise ValueError("investigation limits must be positive")
+        self._formal_requested = formal_requested
+        self._no_progress_limit = no_progress_limit
+        self._chain_limit = investigation_chain_limit
+        self._material_identity = material_identity
         self._planner = planner
         self._host = host
         self._gateway = gateway
@@ -71,6 +90,111 @@ class HypothesisVerificationAgent:
         finally:
             self._host.close(assignment)
         return self._host.receive_report(report)
+
+    async def _investigation_action(
+        self, assignment: VerificationAssignment, proposal: VerificationPlanProposal,
+        *, open_stopped: bool,
+    ) -> tuple[ReadFeedback | str | None, str | None, bool, bool]:
+        try:
+            self._host.admit_investigation(assignment, proposal)
+            if open_stopped and (proposal.read_cli or proposal.read_network):
+                raise ContractViolation("OPEN_ACQUISITION_STOPPED_USE_FORMAL_REQUIREMENTS")
+            if proposal.inspect_evidence is not None:
+                if self._inspect_evidence is None:
+                    raise ContractViolation("EVIDENCE_ACCESS_UNAVAILABLE")
+                result = self._inspect_evidence(proposal.inspect_evidence)
+                if isinstance(result, str):
+                    resource = result.endswith("_EXHAUSTED") or result in {
+                        "MODEL_RAW_OUTPUT_NOT_AUTHORIZED", "OBSERVATION_OUTSIDE_ASSIGNMENT",
+                    }
+                    return None, result, False, resource
+                return None, None, not result, False
+            if self._investigate is None:
+                raise ContractViolation("INVESTIGATION_UNAVAILABLE")
+            async with timeout(self._host.remaining_seconds(assignment)):
+                return await self._investigate(proposal), None, False, False
+        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+            return None, str(exc), False, isinstance(exc, (BudgetExceeded, PermissionDenied))
+
+    def _legacy_no_read(
+        self, admission: PlanAdmissionResult, proposal: VerificationPlanProposal,
+        reason: str | None, obligations: tuple[VerificationObligation, ...], gaps: set[str],
+        rejected_batches: set[frozenset[str]], stalled_plans: set[str],
+    ) -> tuple[str, bool]:
+        if (
+            self._retry_rejected_claims
+            and admission.rejected_assessments
+            and not admission.accepted
+            and not admission.accepted_assessments
+            and not admission.rejected
+        ):
+            stop = "ASSESSMENTS_REJECTED"
+            assess_batch = frozenset(
+                dumps(
+                    (
+                        issue.code,
+                        issue.reason,
+                        proposal.assessments[issue.index].model_dump(mode="json"),
+                    ),
+                    sort_keys=True,
+                )
+                for issue in admission.rejected_assessments
+                if issue.index is not None
+            )
+            if assess_batch in rejected_batches:
+                gaps.add("Planner repeated the same rejected assessments.")
+                return stop, False
+            rejected_batches.add(assess_batch)
+            return stop, True
+        if (
+            self._retry_rejected_claims
+            and admission.rejected
+            and not admission.accepted
+        ):
+            stop = "CLAIMS_REJECTED"
+            # Rewording relevance does not change the claim or its dependencies.
+            batch = frozenset(
+                dumps(
+                    (
+                        issue.code,
+                        issue.reason,
+                        item.claim.model_dump(mode="json"),
+                        sorted(item.addresses_refs),
+                        sorted(item.requires_true),
+                    ),
+                    sort_keys=True,
+                )
+                for issue in admission.rejected
+                if issue.index is not None
+                for item in (proposal.claims[issue.index],)
+            )
+            if batch in rejected_batches:
+                gaps.add("Planner repeated the same rejected claims.")
+                return stop, False
+            rejected_batches.add(batch)
+            return stop, True
+        stop = reason or "NO_ELIGIBLE_NEXT_READ"
+        if self._retry_rejected_claims and obligations:
+            gaps.add(stop)
+            signature = dumps(
+                [
+                    stop,
+                    proposal.model_dump(
+                        mode="json", exclude={"claims": {"__all__": {"relevance"}}},
+                    ),
+                    [(item.obligation_id, item.status, item.reason_code)
+                     for item in obligations],
+                ],
+                sort_keys=True,
+            )
+            if signature in stalled_plans:
+                gaps.add("Planner repeated a plan with no executable next read.")
+                return stop, False
+            stalled_plans.add(signature)
+            return stop, True
+        if admission.discovery_intent is not None:
+            gaps.add(stop)
+        return stop, False
 
     async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
         goal = assignment.goal
@@ -95,13 +219,23 @@ class HypothesisVerificationAgent:
         rejected_assessment_issues: list[VerificationReferenceIssue] = []
         rejected_batches: set[frozenset[str]] = set()
         stalled_plans: set[str] = set()
-        seen_assessment_ids: set[str] = set()
+        tracker = InvestigationProgressTracker(
+            self._no_progress_limit, self._chain_limit, self._material_identity,
+        )
+        assessment: GoalAssessment | None = None
+        assessed = False
+        aggregate_seconds = 0.0
+        open_stop: AssessmentStop | None = None
+        formal_answered = False
+        formal_stalls = 0
+        formal_boundary: str | None = None
+        stalled_access = 0
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
 
         def evaluate(admission: PlanAdmissionResult, *, internal: bool = False) -> None:
-            nonlocal latest_reference_issues
+            nonlocal latest_reference_issues, formal_boundary
             if not internal:
                 claim_issues = tuple(
                     item.reference_issue
@@ -142,7 +276,14 @@ class HypothesisVerificationAgent:
                 if finding is None or not self._host.current_findings(
                     assignment, ((item.proposal.claim, finding),)
                 ):
-                    finding = self._host.verify(assignment, item)
+                    try:
+                        finding = self._host.verify(assignment, item)
+                    except BudgetExceeded as exc:
+                        if assessment is None and not admission.accepted_assessments:
+                            raise
+                        formal_boundary = f"FORMAL_{exc}_EXHAUSTED"
+                        gaps.add(formal_boundary)
+                        break
                     evaluations[key] = finding
                 findings[finding.finding_id] = finding
                 latest[finding.claim_id] = (item.proposal.claim, finding)
@@ -208,10 +349,88 @@ class HypothesisVerificationAgent:
                     # 保持内存态一致即可，不让取证原因注解放大为一次失败。
                     pass
 
+        async def acquire_formal_read(request: ReadRequest) -> tuple[bool, str | None]:
+            async with timeout(self._host.remaining_seconds(assignment)):
+                observation = await self._gateway.read(request)
+            observations.append(observation.observation_id)
+            tracker.reads += int(observation.query_dispatched is True)
+            tracker.unknown_reads += int(
+                observation.query_dispatched is None and observation.executor is not None
+            )
+            served = self._host.read_claims(assignment, request)
+            try:
+                interpreted = self._interpreter.interpret_result(request, observation)
+            except ObservationProcessingError as exc:
+                acquisition_gaps.add(str(exc))
+                self._host.finish_read(
+                    assignment, request, observation, interpretation_failed=True,
+                )
+                annotate_acquisition_failure(
+                    None,
+                    f"INTERPRETATION_ERROR: {exc}",
+                    served,
+                )
+                statuses.append("ERROR")
+                coverages.append(None)
+                return False, None
+            self._host.finish_read(assignment, request, observation)
+            if issue := observation.raw_archive_error or observation.normalization_error:
+                acquisition_gaps.add(issue)
+                annotate_acquisition_failure(None, issue, served)
+            elif (observation.status is not ObservationStatus.SUCCEEDED
+                  and not observation.has_partial_normalization):
+                failure = observation.error_code or observation.status.value
+                acquisition_gaps.add(f"READ_FAILED: {failure}")
+                annotate_acquisition_failure(observation.status, failure, served)
+            statuses.append(interpreted.status.value)
+            coverages.append(interpreted.coverage)
+            if observation.raw_archive_status == "FAILED":
+                return False, "RAW_OUTPUT_ARCHIVE_FAILED"
+            new_evidence = self._host.record_observation(observation, interpreted.records)
+            if self._publish_observation is not None:
+                self._publish_observation()
+            if new_evidence:
+                tracker.reopen_for_material()
+                rejected_batches.clear()
+                stalled_plans.clear()
+            collected_ids.update(record.evidence_id for record in interpreted.records)
+
+            return new_evidence, None
+
         def current_findings() -> tuple[VerificationFinding, ...]:
             return self._host.current_findings(assignment, tuple(latest.values()))
 
-        def progress() -> VerificationProgress:
+        def checkpoint(*, adjudicated: bool = False) -> None:
+            nonlocal assessment, aggregate_seconds, open_stop, assessed
+            started = perf_counter()
+            assessment = self._host.aggregate(assignment)
+            aggregate_seconds += perf_counter() - started
+            if assessment is not None:
+                assessed = True
+                tracker.checkpoint(assessment, self._host.assessments(assignment),
+                                   adjudicated=adjudicated)
+            open_stop = assessment_stop(assessment) or tracker.stop
+
+        def formal_pending() -> bool:
+            if formal_stalls >= self._no_progress_limit or formal_boundary:
+                return False
+            obligations = self._host.obligations(assignment)
+            return any(
+                item.status in {
+                    ObligationStatus.OPEN, ObligationStatus.RUNNING, ObligationStatus.INVALIDATED,
+                } for item in obligations
+            ) or (self._formal_requested and not obligations and not formal_answered)
+
+        def termination() -> str | None:
+            if assessment is None:
+                return "GOAL_ANSWERED" if formal_answered else None
+            if open_stop is None or formal_pending():
+                return None
+            if formal_answered:
+                return "GOAL_ANSWERED"
+            return open_stop.reason_code
+
+        def progress(seconds: float) -> VerificationProgress:
             current = current_findings()
             assessments = self._host.current_assessments(assignment)
             projected = assessments[-48:]
@@ -233,16 +452,28 @@ class HypothesisVerificationAgent:
                 tuple(rejected_assessment_issues[-16:]),
                 self._host.conflicting_premises(assignment),
                 len(assessments) - len(projected),
-                self._host.aggregate(assignment),
+                assessment.model_copy(deep=True) if assessment else None,
+                tracker.snapshot(assessment, {}, seconds=aggregate_seconds) if assessment else None,
+                formal_answered,
+                seconds,
             )
 
-        stalled_access = 0
         try:
-            for rounds in range(1, self._max_rounds + 1):
+            checkpoint()
+            while rounds < self._max_rounds:
+                seconds = self._host.remaining_seconds(assignment)
+                if seconds <= 0:
+                    stop = "DEADLINE_REACHED"
+                    break
+                if end := termination():
+                    stop = end
+                    break
+                rounds += 1
+                open_was_stopped = open_stop is not None
                 try:
-                    async with timeout(self._host.remaining_seconds(assignment)):
+                    async with timeout(seconds):
                         proposal = await self._planner.propose_next(
-                            goal.model_copy(deep=True), progress()
+                            goal.model_copy(deep=True), progress(seconds)
                         )
                 except PlannerExhausted:
                     rounds -= 1
@@ -261,38 +492,52 @@ class HypothesisVerificationAgent:
                     stop = "INVALID_PLAN"
                     break
 
-                if any(action is not None for action in (
-                    proposal.read_network, proposal.read_cli, proposal.load_skill,
-                )):
-                    try:
-                        self._host.admit_investigation(assignment, proposal)
-                        if self._investigate is None:
-                            raise ContractViolation("INVESTIGATION_UNAVAILABLE")
-                        feedback = await self._investigate(proposal)
-                    except (
-                        BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
-                    ) as exc:
-                        gaps.add(str(exc))
-                        continue
-                    if feedback is not None:
+                action = (
+                    proposal.read_network or proposal.read_cli or proposal.load_skill
+                    or proposal.inspect_evidence
+                )
+                if action is not None:
+                    feedback, issue, repeated, resource = await self._investigation_action(
+                        assignment, proposal, open_stopped=open_stop is not None,
+                    )
+                    if issue:
+                        gaps.add(issue)
+                    if isinstance(feedback, ReadFeedback):
                         observations.append(feedback.observation_id)
                         statuses.append(feedback.evidence_status.value)
                         coverages.append(feedback.coverage)
                         collected_ids.update(feedback.evidence_refs)
+                        tracker.reads += feedback.physical_reads or 0
+                        tracker.unknown_reads += int(feedback.physical_reads is None)
+                        tracker.reuses += int(feedback.reused)
                         if feedback.error_code:
                             acquisition_gaps.add(feedback.error_code)
-                    continue
-
-                if proposal.inspect_evidence is not None:
-                    self._host.admit_investigation(assignment, proposal)
-                    if proposal.goal_id != goal.goal_id or self._inspect_evidence is None:
-                        stop = "EVIDENCE_ACCESS_UNAVAILABLE"
-                        break
-                    new_material = self._inspect_evidence(proposal.inspect_evidence)
-                    stalled_access = 0 if new_material else stalled_access + 1
-                    if stalled_access >= 3:
-                        stop = "EVIDENCE_ACCESS_NO_PROGRESS"
-                        break
+                        if feedback.status is not ObservationStatus.SUCCEEDED:
+                            issue = feedback.error_code or feedback.status.value
+                            resource = feedback.status is ObservationStatus.PERMISSION_DENIED
+                    elif isinstance(feedback, str):
+                        tracker.skill_loads += int(feedback == "LOADED")
+                        tracker.skill_reuses += int(feedback == "REUSED")
+                        repeated = feedback == "REUSED"
+                        if feedback not in {"LOADED", "REUSED", "CATALOG_SEARCHED"}:
+                            issue = feedback
+                            resource = feedback == "BUDGET_EXHAUSTED"
+                    if assessment is not None:
+                        key = type(action).__name__ + ":" + action.model_dump_json(exclude={
+                            "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
+                        })
+                        tracker.action(proposal, key, issue, repeated=repeated, resource=resource)
+                        if open_stop is not None and (repeated or issue):
+                            formal_stalls += 1
+                        checkpoint()
+                    elif proposal.inspect_evidence is not None:
+                        stalled_access = stalled_access + 1 if (repeated or issue) else 0
+                        if issue == "EVIDENCE_ACCESS_UNAVAILABLE" or stalled_access >= 3:
+                            stop = (
+                                issue if issue == "EVIDENCE_ACCESS_UNAVAILABLE"
+                                else "EVIDENCE_ACCESS_NO_PROGRESS"
+                            )
+                            break
                     continue
 
                 admission = self._host.admit(assignment, proposal)
@@ -301,14 +546,27 @@ class HypothesisVerificationAgent:
                     stop = admission.plan_error.code
                     break
                 gaps.clear()
+                if admission.accepted:
+                    formal_boundary = None
+                elif admission.blocked and not self._host.obligations(assignment):
+                    formal_boundary = admission.blocked[0].code
                 evaluate(admission)
-                if self._host.goal_answered(assignment, current_findings()):
-                    stop = "GOAL_ANSWERED"
+                formal_answered = self._host.goal_answered(assignment, current_findings())
+                checkpoint(adjudicated=bool(proposal.assessments))
+                if end := termination():
+                    stop = end
                     break
                 if admission.stopping_rationale is not None:
                     gaps.add(admission.stopping_rationale)
-                    stop = "PLANNER_STOP_SUGGESTED"
-                    break
+                    if assessment is None:
+                        stop = "PLANNER_STOP_SUGGESTED"
+                        break
+                    if open_stop is None:
+                        tracker.stop = tracker.boundary_stop("PLANNER_NO_EFFECTIVE_INVESTIGATION")
+                        open_stop = tracker.stop
+                    if not formal_pending():
+                        stop = "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
+                        break
 
                 # The planner may omit previously admitted responsibilities from a revision.
                 # Recompute their executable plans through the same authority boundary.
@@ -321,153 +579,56 @@ class HypothesisVerificationAgent:
                         break
                     evaluate(refreshed, internal=True)
                     admission = refreshed if refreshed.accepted else admission
-                    if self._host.goal_answered(assignment, current_findings()):
-                        stop = "GOAL_ANSWERED"
+                    formal_answered = self._host.goal_answered(assignment, current_findings())
+                    checkpoint()
+                    if end := termination():
+                        stop = end
                         break
 
-                request, reason = self._host.next_authorized_read(
-                    assignment, admission.accepted, discovery_intent
-                )
-                if request is None:
-                    new_assessments = {
-                        rec.assessment_id for rec in admission.accepted_assessments
-                    } - seen_assessment_ids
-                    seen_assessment_ids.update(new_assessments)
-                    if (
-                        new_assessments
-                        and not admission.rejected
-                        and not admission.rejected_assessments
-                    ):
-                        stalled_plans.clear()
-                        rejected_batches.clear()
-                        continue
-                    if (
-                        admission.accepted_assessments
-                        and not admission.accepted
-                        and not admission.rejected
-                        and not admission.rejected_assessments
-                        and not self._host.obligations(assignment)
-                    ):
-                        stop = "ASSESSMENTS_RECORDED"
-                        break
-                    if (
-                        self._retry_rejected_claims
-                        and admission.rejected_assessments
-                        and not admission.accepted
-                        and not admission.accepted_assessments
-                        and not admission.rejected
-                    ):
-                        stop = "ASSESSMENTS_REJECTED"
-                        assess_batch = frozenset(
-                            dumps(
-                                (
-                                    issue.code,
-                                    issue.reason,
-                                    proposal.assessments[issue.index].model_dump(mode="json"),
-                                ),
-                                sort_keys=True,
-                            )
-                            for issue in admission.rejected_assessments
-                            if issue.index is not None
-                        )
-                        if assess_batch in rejected_batches:
-                            gaps.add("Planner repeated the same rejected assessments.")
-                            break
-                        rejected_batches.add(assess_batch)
-                        continue
-                    if (
-                        self._retry_rejected_claims
-                        and admission.rejected
-                        and not admission.accepted
-                    ):
-                        stop = "CLAIMS_REJECTED"
-                        # Rewording relevance does not change the claim or its dependencies.
-                        batch = frozenset(
-                            dumps(
-                                (
-                                    issue.code,
-                                    issue.reason,
-                                    item.claim.model_dump(mode="json"),
-                                    sorted(item.addresses_refs),
-                                    sorted(item.requires_true),
-                                ),
-                                sort_keys=True,
-                            )
-                            for issue in admission.rejected
-                            if issue.index is not None
-                            for item in (proposal.claims[issue.index],)
-                        )
-                        if batch in rejected_batches:
-                            gaps.add("Planner repeated the same rejected claims.")
-                            break
-                        rejected_batches.add(batch)
-                        continue
-                    stop = reason or "NO_ELIGIBLE_NEXT_READ"
-                    obligations = self._host.obligations(assignment)
-                    if self._retry_rejected_claims and obligations:
-                        gaps.add(stop)
-                        signature = dumps(
-                            [
-                                stop,
-                                proposal.model_dump(
-                                    mode="json", exclude={"claims": {"__all__": {"relevance"}}},
-                                ),
-                                [(item.obligation_id, item.status, item.reason_code)
-                                 for item in obligations],
-                            ],
-                            sort_keys=True,
-                        )
-                        if signature in stalled_plans:
-                            gaps.add("Planner repeated a plan with no executable next read.")
-                            break
-                        stalled_plans.add(signature)
-                        continue
-                    if admission.discovery_intent is not None:
-                        gaps.add(stop)
-                    break
-
-                async with timeout(self._host.remaining_seconds(assignment)):
-                    observation = await self._gateway.read(request)
-                observations.append(observation.observation_id)
-                served = self._host.read_claims(assignment, request)
                 try:
-                    interpreted = self._interpreter.interpret_result(request, observation)
-                except ObservationProcessingError as exc:
-                    acquisition_gaps.add(str(exc))
-                    self._host.finish_read(
-                        assignment, request, observation, interpretation_failed=True,
+                    request, reason = self._host.next_authorized_read(
+                        assignment, admission.accepted, discovery_intent,
                     )
-                    annotate_acquisition_failure(
-                        None,
-                        f"INTERPRETATION_ERROR: {exc}",
-                        served,
+                except BudgetExceeded as exc:
+                    if assessment is None:
+                        raise
+                    formal_boundary = f"FORMAL_{exc}_EXHAUSTED"
+                    request, reason = None, formal_boundary
+                if request is None:
+                    if assessment is not None:
+                        if not proposal.assessments and not formal_answered:
+                            tracker.action(proposal, "plan", reason, repeated=True)
+                        elif not proposal.assessments and not open_stop:
+                            tracker.action(proposal, "plan", repeated=True)
+                        if open_stop is not None or tracker.stop is not None:
+                            formal_stalls += 1
+                        checkpoint()
+                        if end := termination():
+                            stop = end
+                            break
+                        if admission.stopping_rationale is not None:
+                            if not open_was_stopped and formal_pending():
+                                continue
+                            formal_boundary = reason
+                            stop = "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
+                            break
+                        if reason and not formal_answered and proposal.claims:
+                            gaps.add(reason)
+                        continue
+                    stop, retry = self._legacy_no_read(
+                        admission, proposal, reason, self._host.obligations(assignment),
+                        gaps, rejected_batches, stalled_plans,
                     )
-                    statuses.append("ERROR")
-                    coverages.append(None)
-                    new_evidence = False
-                    continue
-                self._host.finish_read(assignment, request, observation)
-                if issue := observation.raw_archive_error or observation.normalization_error:
-                    acquisition_gaps.add(issue)
-                    annotate_acquisition_failure(None, issue, served)
-                elif (observation.status is not ObservationStatus.SUCCEEDED
-                      and not observation.has_partial_normalization):
-                    failure = observation.error_code or observation.status.value
-                    acquisition_gaps.add(f"READ_FAILED: {failure}")
-                    annotate_acquisition_failure(observation.status, failure, served)
-                statuses.append(interpreted.status.value)
-                coverages.append(interpreted.coverage)
-                if observation.raw_archive_status == "FAILED":
-                    stop = "RAW_OUTPUT_ARCHIVE_FAILED"
+                    if retry:
+                        continue
                     break
-                new_evidence = self._host.record_observation(observation, interpreted.records)
-                if self._publish_observation is not None:
-                    self._publish_observation()
-                if new_evidence:
-                    rejected_batches.clear()
-                    stalled_plans.clear()
-                collected_ids.update(record.evidence_id for record in interpreted.records)
 
+                new_evidence, error = await acquire_formal_read(request)
+                formal_stalls = 0
+                if error:
+                    stop = error
+                    break
+                checkpoint()
                 if new_evidence and admission.accepted:
                     # Readmission refreshes authority and requirements against the new evidence.
                     refreshed = self._host.refresh(assignment)
@@ -476,8 +637,10 @@ class HypothesisVerificationAgent:
                         stop = refreshed.plan_error.code
                         break
                     evaluate(refreshed, internal=True)
-                    if self._host.goal_answered(assignment, current_findings()):
-                        stop = "GOAL_ANSWERED"
+                    formal_answered = self._host.goal_answered(assignment, current_findings())
+                    checkpoint()
+                    if end := termination():
+                        stop = end
                         break
         except PermissionDenied as exc:
             stop = str(exc)
@@ -488,9 +651,25 @@ class HypothesisVerificationAgent:
         except TimeoutError:
             stop = "DEADLINE_REACHED"
 
-        if stop != "GOAL_ANSWERED":
-            self._host.stop_unfinished(assignment, stop)
+        checkpoint()
         current = current_findings()
+        if stop != "GOAL_ANSWERED" or assessment is not None:
+            self._host.stop_unfinished(assignment, formal_boundary or stop)
+        # Preserve a real simultaneous budget/deadline stop and an already answered
+        # formal lane. receive_report independently rechecks formal discharge.
+        answered = False
+        if formal_answered:
+            try:
+                answered = self._host.goal_answered(assignment, current)
+            except PermissionDenied:
+                pass
+        investigation = None
+        if assessed and assessment is not None:
+            investigation = tracker.snapshot(
+                assessment, self._host.resource_usage(assignment), seconds=aggregate_seconds,
+            ).model_copy(update={
+                "assessment_stop": finish_assessment(assessment, open_stop, stop),
+            })
         if len(current) != len(latest):
             gaps.add("FINDING_CONTEXT_CHANGED")
         contradictions = tuple(
@@ -504,7 +683,7 @@ class HypothesisVerificationAgent:
             if rejected_assessment_issues
             else "NONE"
         )
-        if stop == "GOAL_ANSWERED":
+        if answered:
             status = GoalResolutionStatus.ANSWERED
         elif contradictions:
             status = GoalResolutionStatus.CONTRADICTORY
@@ -531,7 +710,7 @@ class HypothesisVerificationAgent:
             evidence_refs=tuple(
                 sorted({ref for item in findings.values() for ref in item.evidence_refs})
             ),
-            unresolved_unknown_refs=(() if stop == "GOAL_ANSWERED" else goal.critical_unknown_refs),
+            unresolved_unknown_refs=(() if answered else goal.critical_unknown_refs),
             unresolved_conditions=tuple(sorted(
                 gaps | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
                 | _finding_gaps(current)
@@ -552,6 +731,14 @@ class HypothesisVerificationAgent:
             conflicting_premise_refs=self._host.conflicting_premises(assignment),
             rejected_assessments=tuple(rejected_assessment_issues),
             open_assessment_status=open_assessment_status,
+            investigation=investigation,
+            formal_stop_reason=(
+                "GOAL_ANSWERED" if answered else formal_boundary
+                or ("FORMAL_NO_PROGRESS" if formal_stalls >= self._no_progress_limit else None)
+                or ("NO_FORMAL_OBLIGATION_PROPOSED" if assessment is not None
+                    and not self._formal_requested and not self._host.obligations(assignment)
+                    and not admission_codes else stop)
+            ),
         )
 
 

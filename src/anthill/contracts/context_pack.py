@@ -508,6 +508,7 @@ class ReadFeedback(StrictModel):
     adapter_calls: int = Field(ge=0, le=1)
     physical_reads: int | None = Field(default=None, ge=0, le=1)
     omitted_evidence_refs: int = Field(default=0, ge=0)
+    reused: bool = False
 
 
 class ObservationSummary(StrictModel):
