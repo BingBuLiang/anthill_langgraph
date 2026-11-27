@@ -1107,6 +1107,7 @@ async def run_diagnosis(
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
+        observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
     ) -> EvidenceAccess | None:
         if store is None:
             return None
@@ -1117,7 +1118,7 @@ async def run_diagnosis(
             permits_observation=permits_observation,
             permits_raw=permits_raw,
             project_retained_text=permits_observation is not None,
-            availability=availability,
+            availability=availability, observation_is_fresh=observation_is_fresh,
             persist_budget=persist_budget,
             relations=read_relation_projection if permits_observation is None else None,
             path_query=(
@@ -2722,10 +2723,15 @@ async def run_diagnosis(
                 InvestigationTarget(device=row.device),
             )
 
+        def observation_is_fresh(row: ObservationRecord, now: datetime | None = None) -> bool:
+            now = host.now() if now is None else now
+            return now - timedelta(seconds=read_wall_time_seconds) <= row.collected_at <= now
+
         verifier_access = local_access(
             verifier_actor, verifier_seconds,
             access_budget=host.access_budget(assignment, ACCESS_LIMITS) if store else None,
             permits_observation=permits_observation, permits_raw=permits_raw,
+            observation_is_fresh=observation_is_fresh,
         )
         # The registry and immutable documents are shared. Delivery history and active
         # context belong to the current actor.
@@ -2852,7 +2858,6 @@ async def run_diagnosis(
 
             # Current assessment uses the Case's configured read horizon, anchored
             # to physical collection. Finishing the subtask does not renew that clock.
-            fresh_since = now - timedelta(seconds=read_wall_time_seconds)
             observations = {row.observation_id: row for row in visible_rows()}
             issues: dict[str, str] = {}
             times: dict[str, datetime] = {}
@@ -2860,7 +2865,7 @@ async def run_diagnosis(
             versions: dict[str, tuple[str | None, str | None]] = {}
 
             def usable(ref: str, source: ObservationRecord) -> bool:
-                if not fresh_since <= source.collected_at <= now:
+                if not observation_is_fresh(source, now):
                     issues[ref] = "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
                     return False
                 if any(
@@ -3063,8 +3068,7 @@ async def run_diagnosis(
                 now = host.now()
                 fresh = (
                     source is not None and permits_observation(source)
-                    and now - timedelta(seconds=read_wall_time_seconds)
-                    <= source.collected_at <= now
+                    and observation_is_fresh(source, now)
                     and all(expected is None or source.payload.get(name) == expected
                             for name, expected in epochs.model_dump().items())
                 )
@@ -3165,13 +3169,41 @@ async def run_diagnosis(
                 for resource in budget.limits
             }
 
+        def check_verifier_dispatch() -> None:
+            host.authorize_turn(assignment)
+            check_verifier_context()
+            if verifier_seconds() <= 0:
+                raise TimeoutError
+
+        def authorize_verifier_model_call() -> None:
+            check_verifier_dispatch()
+            if host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0) <= 0:
+                raise BudgetExceeded(BudgetResource.LLM_CALL.value)
+
+        def charge_verifier_model_call() -> None:
+            authorize_verifier_model_call()
+            host.charge_model_call(assignment)
+
+        discard_feedback = verifier_access.discard_feedback if verifier_access else lambda: None
         planner = ModelVerificationPlanner(
             model, assignment, host.runtime, context,
             record=trace.append,
             evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
             evidence_delivered=note_verifier_delivery,
+            evidence_prepare=(
+                verifier_access.prepare_delivery if verifier_access
+                else lambda feedback, *_: feedback
+            ),
+            evidence_dispatch=(
+                verifier_access.dispatch_redelivery if verifier_access else lambda _: None
+            ),
+            evidence_cleanup=discard_feedback,
             refresh_context=verifier_pack,
-            before_model_call=lambda: host.charge_model_call(assignment),
+            authorize_model_call=authorize_verifier_model_call,
+            check_dispatch=check_verifier_dispatch,
+            before_model_call=charge_verifier_model_call,
+            remaining_assignment_resources=lambda: host.remaining_budget(assignment),
+            remaining_seconds=verifier_seconds,
             candidate_interpretations=lambda: tuple(goal_interpretations().values())[:12],
             remaining_case_resources=remaining_case_resources,
         )
@@ -3230,6 +3262,7 @@ async def run_diagnosis(
             assessments_admitted=note_assessments_admitted,
             record_action=trace.append,
             check_action_context=check_verifier_context,
+            close_evidence=discard_feedback,
         )
 
         def persist_verification(

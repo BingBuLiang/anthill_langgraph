@@ -45,6 +45,7 @@ ACCESS_LIMITS = {
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
 _TEXT_OPERATIONS = {"search", "read", "retain", "selected"}
+_ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +77,7 @@ class EvidenceAccess:
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         project_retained_text: bool = False,
         availability: Callable[[BudgetResource], int] | None = None,
+        observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -92,6 +94,7 @@ class EvidenceAccess:
         self.permits_raw = permits_raw
         self.project_retained_text = project_retained_text
         self.available = availability or budget.available
+        self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
@@ -100,6 +103,9 @@ class EvidenceAccess:
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._feedback: dict[str, JsonValue] | None = None
+        self._feedback_origin: tuple[str, EvidenceAction, str, int] | None = None
+        self._feedback_raw_ref: RawOutputRef | None = None
+        self._prepared_redelivery: tuple[str, dict[str, JsonValue], int] | None = None
 
     def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
         case = self.case()
@@ -188,7 +194,9 @@ class EvidenceAccess:
     def _epoch(self, row: ObservationRecord) -> str:
         actual = row.payload
         pairs = [(actual.get(key), value) for key, value in self.epochs.model_dump().items()]
-        if any(old is not None and new is not None and old != new for old, new in pairs):
+        if (
+            self.observation_is_fresh is not None and not self.observation_is_fresh(row)
+        ) or any(old is not None and new is not None and old != new for old, new in pairs):
             return "HISTORICAL"
         if pairs and all(old is not None and old == new for old, new in pairs):
             return "MATCH"
@@ -207,6 +215,181 @@ class EvidenceAccess:
         feedback, self._feedback = self._feedback, None
         return feedback
 
+    def discard_feedback(self) -> None:
+        self._pending.clear()
+        self._feedback = None
+        self._feedback_origin = None
+        self._feedback_raw_ref = None
+        self._prepared_redelivery = None
+
+    def prepare_delivery(
+        self, feedback: dict[str, JsonValue], invocation: str, redelivery: bool,
+    ) -> dict[str, JsonValue]:
+        """Refresh an acquired projection without executing its EvidenceAction again."""
+        if feedback.get("status") != "OK":
+            prepared = {**feedback, "remaining": self.remaining()}
+            if redelivery:
+                self._prepared_redelivery = invocation, prepared, 0
+            return prepared
+        quota: dict[BudgetResource, int] = {}
+        spent: dict[BudgetResource, int] = {}
+        size = 0
+        try:
+            origin = self._feedback_origin
+            if origin is None or origin[0] != self.case().case_id:
+                raise PermissionDenied("EVIDENCE_FEEDBACK_CASE_CHANGED")
+            _, action, key, offset = origin
+            inner = action.root
+            if inner.operation in _TEXT_OPERATIONS:
+                result, size = self._prepare_raw_delivery(
+                    action, feedback, invocation, quota, spent, redelivery=redelivery,
+                )
+            elif not redelivery:
+                result = dict(feedback)
+            elif isinstance(inner, GetEvidenceAction):
+                result = self._normalized(inner.evidence_id)
+            elif inner.operation == "list_observations":
+                result = self._inventory(action, key, offset)
+            elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
+                result = self._relation(action, key, offset)
+            else:
+                raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
+        except _ACCESS_ERRORS as exc:
+            self._pending.clear()
+            result, size = {"status": "REJECTED", "code": _access_code(exc)}, 0
+        finally:
+            if quota:
+                self.budget.commit(invocation + ":scan", spent)
+        prepared: dict[str, JsonValue] = {
+            "operation": feedback.get("operation"), "status": "OK", **result,
+            "remaining": self.remaining(),
+        }
+        if redelivery:
+            self._prepared_redelivery = invocation, prepared, size
+            if spent or prepared["status"] == "REJECTED":
+                self.trace.append("evidence_feedback_revalidated", {
+                    "actor": self.actor, "invocation": invocation,
+                    "operation": prepared["operation"], "status": prepared["status"],
+                    "code": prepared.get("code"),
+                    "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
+                }, commit=self.persist_budget)
+        return prepared
+
+    def dispatch_redelivery(self, invocation: str) -> None:
+        if self._prepared_redelivery is None:
+            return
+        prepared_id, feedback, size = self._prepared_redelivery
+        if prepared_id != invocation:
+            raise ContractViolation("EVIDENCE_FEEDBACK_INVOCATION_MISMATCH")
+        self._prepared_redelivery = None
+        if size:
+            quota = {BudgetResource.MODEL_RAW_BYTES: size}
+            self.budget.reserve(invocation + ":raw", quota)
+            self.budget.commit(invocation + ":raw", quota)
+        self.trace.append("evidence_feedback_redelivery", {
+            "actor": self.actor, "invocation": invocation, "operation": feedback["operation"],
+            "status": feedback["status"], "code": feedback.get("code"), "raw_bytes": size,
+            "receipt_ids": list(self._pending), "remaining": self.remaining(),
+        }, commit=self.persist_budget)
+
+    def _prepare_raw_delivery(
+        self, action: EvidenceAction, feedback: dict[str, JsonValue], invocation: str,
+        quota: dict[BudgetResource, int], spent: dict[BudgetResource, int], *, redelivery: bool,
+    ) -> tuple[dict[str, JsonValue], int]:
+        if not self.allow_text:
+            raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+        sources, span, _ = self._sources(action)
+        original = self._feedback_raw_ref
+        source = next((pair for pair in sources if pair[1] == original
+                       and pair[0].observation_id == self._feedback_observation_id(feedback)), None)
+        if source is None:
+            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+        row, ref = source
+        result = dict(feedback)
+        epoch = self._epoch(row)
+        ranges: list[tuple[int, int, str, str | None]] = []
+        windows = feedback.get("windows", [])
+        assert isinstance(windows, list)
+        rebuilt: list[JsonValue] = []
+        for window in windows:
+            assert isinstance(window, dict)
+            text, start, end = window["text"], window["start_byte"], window["end_byte"]
+            identity = window.get("receipt_id")
+            assert isinstance(text, str) and type(start) is int and type(end) is int
+            if (
+                window.get("observation_id") != row.observation_id
+                or window.get("stream") != ref.stream
+            ):
+                raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+            if isinstance(action.root, SelectedEvidenceAction) and span is not None and (
+                (span.start_byte, span.end_byte) != (start, end)
+                or sha256(text.encode()).hexdigest() != span.slice_digest
+            ):
+                raise ContractViolation("EVIDENCE_FEEDBACK_SPAN_CHANGED")
+            if identity is not None:
+                pending = self._pending.get(str(identity))
+                if (
+                    pending is None or pending.observation_id != row.observation_id
+                    or pending.stream != ref.stream or pending.blob_digest != ref.digest
+                    or (pending.start, pending.end) != (start, end)
+                    or sha256(text.encode()).hexdigest() != pending.slice_digest
+                ):
+                    raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
+            ranges.append((start, end, text, None))
+            rebuilt.append({**window, "epoch_match": epoch})
+        if "windows" in feedback:
+            result["windows"] = rebuilt
+        retained = feedback.get("span")
+        if isinstance(retained, dict):
+            span_id = retained.get("span_id")
+            assert isinstance(span_id, str)
+            span = self._span(span_id)
+            if span.model_dump(mode="json") != retained:
+                raise ContractViolation("EVIDENCE_FEEDBACK_SPAN_CHANGED")
+        if span is not None:
+            if isinstance(text := feedback.get("retained_text"), str):
+                ranges.append((span.start_byte, span.end_byte, text, span.slice_digest))
+            result["epoch_match"] = epoch
+        if not redelivery:
+            return result, 0
+        size = sum(len(text.encode()) for _, _, text, _ in ranges)
+        if size > self.available(BudgetResource.MODEL_RAW_BYTES):
+            raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
+        # RawOutputStore verifies the entire blob, including on an empty search result.
+        scans = ranges or [(0, 0, "", None)]
+        scan_bytes = ref.captured_bytes * len(scans)
+        if scan_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+            raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
+        self.budget.reserve(invocation + ":scan", {BudgetResource.ARCHIVE_SCAN_BYTES: scan_bytes})
+        quota[BudgetResource.ARCHIVE_SCAN_BYTES] = scan_bytes
+
+        def account(count: int) -> None:
+            resource = BudgetResource.ARCHIVE_SCAN_BYTES
+            spent[resource] = spent.get(resource, 0) + count
+
+        for start, end, text, digest in scans:
+            window = self.store.read_raw_output(
+                self.case(), row.observation_id, ref.stream,
+                byte_range=(start, end), account=account,
+            )
+            if (
+                window.ref != ref or window.data.decode("utf-8", errors="replace") != text
+                or (digest is not None and sha256(window.data).hexdigest() != digest)
+            ):
+                raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
+        return result, size
+
+    @staticmethod
+    def _feedback_observation_id(feedback: dict[str, JsonValue]) -> JsonValue:
+        if "observation_id" in feedback:
+            return feedback["observation_id"]
+        if isinstance(span := feedback.get("span"), dict):
+            return span["observation_id"]
+        windows = feedback.get("windows")
+        if isinstance(windows, list) and windows and isinstance(windows[0], dict):
+            return windows[0]["observation_id"]
+        return None
+
     def delivered(self, feedback: object, invocation: str) -> None:
         """Acknowledge only windows in an actual, successful StructuredModel invocation."""
         if not isinstance(feedback, dict):
@@ -224,6 +407,10 @@ class EvidenceAccess:
             text = window.get("text")
             if (
                 not isinstance(text, str)
+                or window.get("observation_id") != receipt.observation_id
+                or window.get("stream") != receipt.stream
+                or (window.get("start_byte"), window.get("end_byte"))
+                != (receipt.start, receipt.end)
                 or sha256(text.encode()).hexdigest() != receipt.slice_digest
             ):
                 continue
@@ -287,7 +474,9 @@ class EvidenceAccess:
             page = tx.observation_page(case.case_id, offset, filters)
             evidence = tx.evidence(case.case_id)[:12]
             findings = tx.findings(case.case_id)[-12:]
-        policy = ReadPermissionPolicy(set(case.task.allowed_operations))
+        policy = ReadPermissionPolicy(
+            set(case.task.allowed_operations), set(case.task.denied_operations),
+        )
         rows: list[JsonValue] = []
         for _, item in page[:12]:
             if item.request is None or not self._admits(item):
@@ -329,7 +518,9 @@ class EvidenceAccess:
             active = not tx.invalidations(case.case_id, row.evidence_id)
         if origin is None or origin.request is None or not self._admits(origin):
             raise ContractViolation("NORMALIZED_EVIDENCE_SOURCE_UNAVAILABLE")
-        ReadPermissionPolicy(set(case.task.allowed_operations)).check(case.task, origin.request)
+        ReadPermissionPolicy(
+            set(case.task.allowed_operations), set(case.task.denied_operations),
+        ).check(case.task, origin.request)
         data = row.model_dump(mode="json", exclude={"fact"})
         # Bound the existing normalized fact projection separately from raw text.
         fact = row.fact
@@ -371,7 +562,7 @@ class EvidenceAccess:
         spent: dict[BudgetResource, int] = {}
         call = uuid4().hex
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
-        self._pending.clear()
+        self.discard_feedback()
         try:
             if self.seconds() <= 0:
                 raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
@@ -478,14 +669,9 @@ class EvidenceAccess:
             self.trace.append("evidence_access", event, commit=commit)
             if candidate is not None:
                 self._retained_deliveries[candidate.span_id] = substantive is True
-        except (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
-            # Only fixed/typed reason codes leave the Host. Never echo output or search terms.
-            reason = str(exc)
-            code = reason if reason.isascii() and reason.replace("_", "").isalnum() else (
-                "EVIDENCE_ACCESS_DENIED" if isinstance(exc, PermissionDenied)
-                else "EVIDENCE_ACCESS_BUDGET" if isinstance(exc, BudgetExceeded)
-                else "EVIDENCE_ACCESS_REJECTED"
-            )
+        except _ACCESS_ERRORS as exc:
+            self.discard_feedback()
+            code = _access_code(exc)
             self._feedback = {
                 "operation": op, "status": "REJECTED", "code": code,
                 "remaining": self.remaining(),
@@ -498,6 +684,8 @@ class EvidenceAccess:
             }, commit=self.persist_budget)
             return False
 
+        self._feedback_origin = self.case().case_id, action, key, offset
+        self._feedback_raw_ref = sources[index][1] if sources else None
         self._feedback = {
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
@@ -659,11 +847,16 @@ class EvidenceAccess:
             window = read(byte_range=inner.byte_range)
         else:
             assert isinstance(inner, ReadEvidenceAction)
-            if inner.structure_mode in {"config_block", "json_object"}:
+            if (mode := inner.structure_mode) == "config_block" or mode == "json_object":
                 assert inner.line is not None
+                probe, target, plain = self.store.read_raw_line_windows(
+                    self.case(), row.observation_id, ref.stream, line=inner.line,
+                    contexts=((max(inner.before, 20), max(inner.after, 40)),
+                              (0, 0), (inner.before, inner.after)),
+                    account=account,
+                )
                 window, fallback = self._structured_window(
-                    read=read, line=inner.line, before=inner.before, after=inner.after,
-                    mode=inner.structure_mode, capacity=capacity,
+                    probe, target, plain, mode=mode, capacity=capacity,
                 )
                 structure_meta = {
                     "structure_mode": inner.structure_mode,
@@ -679,21 +872,19 @@ class EvidenceAccess:
 
     @staticmethod
     def _structured_window(
+        probe: RawOutputWindow,
+        target: RawOutputWindow,
+        plain: RawOutputWindow,
         *,
-        read: Callable[..., RawOutputWindow],
-        line: int,
-        before: int,
-        after: int,
         mode: Literal["config_block", "json_object"],
         capacity: int,
     ) -> tuple[RawOutputWindow, bool]:
         """Expand a bounded structural window while preserving exact raw archive coordinates."""
-        probe = read(line=line, before=max(before, 20), after=max(after, 40))
-        target_win = read(line=line, before=0, after=0)
-        rel_target = target_win.start_byte - probe.start_byte
+        rel_target = target.start_byte - probe.start_byte
+        assert probe.start_line is not None
         raw = probe.data
         if not (0 <= rel_target < len(raw)):
-            return read(line=line, before=before, after=after), True
+            return plain, True
 
         if mode == "config_block":
             lines = raw.splitlines(keepends=True)
@@ -706,7 +897,7 @@ class EvidenceAccess:
                 (i for i, (s, e, _) in enumerate(offsets) if s <= rel_target < e), None
             )
             if target_idx is None:
-                return read(line=line, before=before, after=after), True
+                return plain, True
 
             def _is_top_header(ln: bytes) -> bool:
                 stripped = ln.rstrip(b"\r\n")
@@ -718,7 +909,7 @@ class EvidenceAccess:
                     break
                 start_idx -= 1
             if not _is_top_header(offsets[start_idx][2]):
-                return read(line=line, before=before, after=after), True
+                return plain, True
 
             end_idx = target_idx + 1
             while end_idx < len(offsets):
@@ -735,14 +926,14 @@ class EvidenceAccess:
                     start_line=probe.start_line + start_idx,
                     data=raw[s_byte:e_byte],
                 ), False
-            return read(line=line, before=before, after=after), True
+            return plain, True
 
         # mode == "json_object"
         open_pos = rel_target
         while open_pos >= 0 and raw[open_pos : open_pos + 1] not in {b"{", b"["}:
             open_pos -= 1
         if open_pos < 0:
-            return read(line=line, before=before, after=after), True
+            return plain, True
         open_ch = raw[open_pos : open_pos + 1]
         close_ch = b"}" if open_ch == b"{" else b"]"
         depth = 0
@@ -777,7 +968,7 @@ class EvidenceAccess:
                 start_line=probe.start_line + prefix_lines,
                 data=raw[open_pos:end_pos],
             ), False
-        return read(line=line, before=before, after=after), True
+        return plain, True
 
 
 def _substantive_text(text: str) -> bool:
@@ -796,3 +987,15 @@ def _substantive_text(text: str) -> bool:
         elif value not in ("", None):
             return True
     return False
+
+
+def _access_code(exc: Exception) -> str:
+    # Only fixed/typed reason codes leave the Host. Never echo output or search terms.
+    reason = str(exc)
+    if reason.isascii() and reason.replace("_", "").isalnum() and len(reason) <= 96:
+        return reason
+    if isinstance(exc, PermissionDenied):
+        return "EVIDENCE_ACCESS_DENIED"
+    if isinstance(exc, BudgetExceeded):
+        return "EVIDENCE_ACCESS_BUDGET"
+    return "EVIDENCE_ACCESS_REJECTED"

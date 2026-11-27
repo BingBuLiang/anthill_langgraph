@@ -1,6 +1,9 @@
 """Structured proposal boundary shared by the three diagnosis roles."""
 
 from asyncio import timeout
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha256
 from time import monotonic
 from typing import Any, Protocol
@@ -13,6 +16,30 @@ from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
 CASE_MODEL_CALL_LIMIT = 28
 CASE_MODEL_SECONDS = 480
+
+
+@dataclass
+class VerificationModelCall:
+    """Host-owned correlation and synchronous preparation at the dispatch boundary."""
+
+    call_id: str
+    case_id: str
+    goal_id: str
+    assignment_ref: str
+    round: int
+    attempt: int
+    prepare: Callable[[], object]
+    instructions: Callable[[], str]
+    on_dispatch: Callable[[], None]
+    correction_bytes: int
+    project: Callable[[object], object] = lambda value: value
+    precharged: bool = False
+    dispatched: bool = False
+
+
+verification_model_call: ContextVar[VerificationModelCall | None] = ContextVar(
+    "verification_model_call", default=None,
+)
 
 
 class StructuredModel(Protocol):
@@ -56,6 +83,10 @@ class MeteredStructuredModel:
         backend = getattr(self._model, "remaining_calls", lambda: None)()
         return local if backend is None else min(local, backend)
 
+    @property
+    def manages_verification_dispatch(self) -> bool:
+        return getattr(self._model, "manages_verification_dispatch", False)
+
     def remaining_seconds(self) -> float:
         local = max(0.0, self._deadline - monotonic())
         backend = getattr(self._model, "remaining_seconds", lambda: None)()
@@ -74,6 +105,9 @@ class MeteredStructuredModel:
             self._budget.commit(key, quota)
         try:
             async with timeout(seconds):
+                if role == "diagnosis.verifier" and (call := verification_model_call.get()):
+                    if self.manages_verification_dispatch:
+                        call.project = self._model_payload
                 projected = self._model_payload(payload)
                 return await self._model.propose(role, instructions, projected, schema)
         except TimeoutError as exc:

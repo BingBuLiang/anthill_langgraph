@@ -1,10 +1,13 @@
 """One bounded JSON-mode Chat Completions request per model proposal."""
 
+from __future__ import annotations
+
 import json
-import re
 from asyncio import timeout
 from hashlib import sha256
+from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, JsonValue, ValidationError
@@ -13,9 +16,20 @@ from pydantic_core import to_json
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
+from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT, CASE_MODEL_SECONDS
+from anthill.diagnosis.agents.structured import (
+    CASE_MODEL_CALL_LIMIT,
+    CASE_MODEL_SECONDS,
+    verification_model_call,
+)
+from anthill.diagnosis.agents.validation import invalid_output, schema_issue
+from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
+from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
+
+if TYPE_CHECKING:
+    from openai.types.completion_usage import CompletionUsage
 
 MAX_CALLS = CASE_MODEL_CALL_LIMIT
 MAX_OUTPUT_TOKENS = 6000
@@ -38,75 +52,21 @@ def _compact_schema(value: object) -> object:
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ModelCallFailed("INVALID_MODEL_OUTPUT: $:duplicate_json_key")
+        raise invalid_output((schema_issue(
+            "duplicate_json_key", "$", "Provide each JSON object key exactly once.",
+        ),))
     return obj
 
 
-def _validation_detail(exc: ValidationError) -> tuple[dict[str, JsonValue], ...]:
-    details: list[dict[str, JsonValue]] = []
-    for issue in exc.errors(include_input=False, include_url=False)[:8]:
-        error_type = issue["type"]
-        context = issue.get("ctx") or {}
-        loc = issue["loc"][:-1] if error_type == "extra_forbidden" else issue["loc"]
-        path = ""
-        for item in loc:
-            if isinstance(item, int):
-                path += f"[{item}]"
-            else:
-                name = item if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,48}", item) else "<field>"
-                path = f"{path}.{name}" if path else name
-        if error_type.startswith(("diagnosis_", "evidence_")) and "field" in context:
-            field = context["field"]
-            path = f"{path}.{field}" if path else field
-        if error_type == "extra_forbidden":
-            extra_key = issue["loc"][-1] if issue["loc"] else None
-            if isinstance(extra_key, str) and re.fullmatch(
-                r"[A-Za-z_][A-Za-z0-9_]{0,48}", extra_key
-            ):
-                path = f"{path}.<extra:{extra_key}>" if path else f"<extra:{extra_key}>"
-            else:
-                path = f"{path}.<extra>" if path else "<extra>"
-        message = {
-            "missing": "Supply this required field.",
-            "literal_error": "Use an allowed value from the output schema.",
-            "value_error": "This object violates a validation constraint in the output schema.",
-        }.get(error_type, "Use the type and constraints declared in the output schema.")
-        constraint = error_type
-        if error_type == "literal_error" and isinstance(expected := context.get("expected"), str):
-            message = f"Use one of the allowed values: {expected}."
-        elif error_type == "extra_forbidden":
-            extra_key = issue["loc"][-1] if issue["loc"] else None
-            if isinstance(extra_key, str):
-                message = (
-                    f"Unexpected field '{extra_key}' is not in the output schema; "
-                    "remove it and use only declared fields."
-                )
-        elif error_type == "value_error":
-            raw_msg = issue.get("msg", "")
-            if isinstance(raw_msg, str) and raw_msg.strip():
-                message = raw_msg.removeprefix("Value error, ").strip()
-        if error_type.startswith(("diagnosis_", "evidence_")):
-            message = issue["msg"]  # Static templates from the diagnosis contracts.
-        elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:
-            upper = error_type.endswith("_long")
-            bound = "max_length" if upper else "min_length"
-            if isinstance(limit := context.get(bound), int):
-                unit = "characters" if error_type.startswith("string_") else "items"
-                direction = "at most" if upper else "at least"
-                constraint = f"{bound}={limit}"
-                message = f"Supply {direction} {limit} {unit}."
-        details.append({
-            "stage": "MODEL_SCHEMA_VALIDATION",
-            "error_type": error_type,
-            "field_path": path[:160] or "$",
-            "constraint": constraint,
-            "message": message[:240],
-            "retryable": True,
-        })
-    return tuple(details)
+def _invalid_json_constant(_: str) -> None:
+    raise invalid_output((schema_issue(
+        "json_invalid", "$", "Use valid JSON values without Infinity or NaN.",
+    ),))
 
 
 class OpenAIStructuredModel:
+    manages_verification_dispatch = True
+
     def __init__(
         self,
         trace: DiagnosisTrace,
@@ -114,11 +74,16 @@ class OpenAIStructuredModel:
         api_key: str | None,
         base_url: str | None,
         model: str | None,
+        local_debug_dir: Path | None = None,
     ) -> None:
         self._trace = trace
         self._api_key = api_key
         self._base_url = base_url
         self._model = model
+        self._debug = (
+            LocalModelDebugArchive(local_debug_dir, trace.case_id, api_key)
+            if local_debug_dir is not None else None
+        )
         self._roles = AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: MAX_CALLS})
         self._deadline = monotonic() + MAX_CASE_SECONDS
@@ -140,48 +105,40 @@ class OpenAIStructuredModel:
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T:
         try:
-            from openai import APIError, AsyncOpenAI
+            from openai import (
+                APIConnectionError,
+                APIError,
+                APIStatusError,
+                AsyncOpenAI,
+                OpenAIError,
+            )
         except ImportError as exc:
             raise AgentBackendUnavailable("Install the 'agents' extra for live diagnosis") from exc
 
         definition = self._roles.blueprint(role, model=self._model)
-        content = to_json(payload)
-        schema_json = json.dumps(_compact_schema(schema.model_json_schema()), separators=(",", ":"))
-        system = instructions + "\nOutput JSON Schema:\n" + schema_json
-        if len(content) + len(system.encode()) > MAX_INPUT_BYTES:
-            raise ModelCallFailed("LLM_INPUT_LIMIT")
+        call = verification_model_call.get() if role == "diagnosis.verifier" else None
         seconds = min(definition.max_seconds, self.remaining_seconds())
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
-        key = f"llm:{self._call_count + 1}"
-        quota = {BudgetResource.LLM_CALL: 1}
-        # The verifier planner has already charged its existing assignment lease.
-        precharged = self._case_budget_bound and role == "diagnosis.verifier"
-        if not precharged:
-            self.budget.reserve(key, quota)
-        self._call_count += 1
-        self._trace.append(
-            "llm_started",
-            {
-                "call_id": key,
-                "role": role,
-                "model": definition.model,
-                "role_version": definition.definition_version,
-                "input_sha256": sha256(system.encode() + b"\0" + content).hexdigest(),
-                "max_output_tokens": MAX_OUTPUT_TOKENS,
-                "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
-                "timeout_seconds": round(seconds, 3),
-            },
-        )
-        if not precharged:
-            self.budget.commit(key, quota)
-        validation_detail: tuple[dict[str, JsonValue], ...] = ()
+        key = call.call_id if call else f"llm:{self._call_count + 1}"
+        binding: dict[str, JsonValue] = {"call_id": key}
+        if call:
+            binding.update(
+                case_id=call.case_id, goal_id=call.goal_id,
+                assignment_ref=call.assignment_ref, round=call.round, attempt=call.attempt,
+            )
+        failure: ModelCallFailed | None = None
         outcome = "INTERRUPTED"
         request_id = None
         response_id = None
         usage = None
         finish_reason = None
+        action_kind = None
+        dispatched = False
         started = monotonic()
+        raw = None
+        system = schema_json = ""
+        content = b""
         try:
             async with (
                 timeout(seconds),
@@ -189,6 +146,51 @@ class OpenAIStructuredModel:
                     api_key=self._api_key, base_url=self._base_url, max_retries=0
                 ) as client,
             ):
+                if call is not None:
+                    payload = call.project(call.prepare())
+                    instructions = call.instructions()
+                content = to_json(payload)
+                wire_schema = _compact_schema(schema.model_json_schema())
+                schema_json = json.dumps(wire_schema, separators=(",", ":"))
+                system = instructions + "\nOutput JSON Schema:\n" + schema_json
+                system_bytes = system.encode()
+                if len(content) + len(system_bytes) > MAX_INPUT_BYTES:
+                    raise ModelCallFailed("LLM_INPUT_LIMIT")
+                if self.remaining_seconds() <= 0:
+                    raise ModelCallFailed("LLM_CASE_DEADLINE")
+                quota = {BudgetResource.LLM_CALL: 1}
+                precharged = self._case_budget_bound and call is not None and call.precharged
+                if not precharged:
+                    self.budget.reserve(key, quota)
+                    self.budget.commit(key, quota)
+                if call:
+                    call.on_dispatch()
+                feedback = (
+                    payload.get("evidence_access_feedback") if isinstance(payload, dict) else None
+                )
+                sizes: dict[str, JsonValue] = {
+                    "system": len(system_bytes), "instructions": len(instructions.encode()),
+                    "schema": len(schema_json.encode()), "payload": len(content),
+                    "correction": call.correction_bytes if call else 0,
+                    "evidence_feedback": len(to_json(feedback)) if feedback is not None else 0,
+                }
+                self._trace.append("llm_started", {
+                    **binding, "role": role, "model": definition.model,
+                    "role_version": definition.definition_version,
+                    "input_sha256": sha256(system_bytes + b"\0" + content).hexdigest(),
+                    "prompt_sha256": sha256(system_bytes).hexdigest(),
+                    "schema_sha256": sha256(schema_json.encode()).hexdigest(),
+                    "payload_sha256": sha256(content).hexdigest(),
+                    "input_component_bytes": sizes,
+                    "precharged": precharged,
+                    "max_output_tokens": MAX_OUTPUT_TOKENS,
+                    "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
+                    "timeout_seconds": round(seconds, 3),
+                })
+                self._call_count += 1
+                dispatched = True
+                if call:
+                    call.dispatched = True
                 completion = await client.chat.completions.create(
                     model=definition.model,
                     messages=[
@@ -204,41 +206,116 @@ class OpenAIStructuredModel:
                         else None
                     ),
                 )
-            request_id = completion._request_id
-            response_id = completion.id
+            request_id = _provider_id_digest(completion._request_id)
+            response_id = _provider_id_digest(completion.id)
             if completion.usage is not None:
-                usage = completion.usage.model_dump(mode="json")
+                usage = _usage_tokens(completion.usage)
             choice = completion.choices[0] if completion.choices else None
             finish_reason = choice.finish_reason if choice is not None else None
-            if choice is None or finish_reason != "stop" or not choice.message.content:
-                raise ModelCallFailed("INCOMPLETE_MODEL_RESPONSE")
-            result = schema.model_validate_json(choice.message.content)
+            raw = choice.message.content if choice is not None else None
+            if finish_reason != "stop" or not raw:
+                raise ModelCallFailed(
+                    "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
+                    retryable=finish_reason in {None, "stop"},
+                )
+            result = schema.model_validate_json(raw)
             if role == "diagnosis.verifier":
-                json.loads(choice.message.content, object_pairs_hook=_unique_json_object)
+                try:
+                    json.loads(
+                        raw, object_pairs_hook=_unique_json_object,
+                        parse_constant=_invalid_json_constant,
+                    )
+                except (json.JSONDecodeError, RecursionError):
+                    raise invalid_output((schema_issue(
+                        "json_invalid", "$", "Return one valid JSON object.",
+                    ),)) from None
+            if isinstance(result, VerificationTurnProposal):
+                action_kind = result.action.kind
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:
-            validation_detail = _validation_detail(exc)
-            errors = ", ".join(
-                f"{item['field_path']}:{item['error_type']}" for item in validation_detail
+            if not dispatched:
+                raise
+            failure = invalid_output(_validation_detail(exc, json.loads(schema_json)))
+            raise failure from None
+        except ModelCallFailed as exc:
+            failure = exc
+            raise
+        except (OpenAIError, TimeoutError) as exc:
+            status = exc.status_code if isinstance(exc, APIStatusError) else None
+            retryable = dispatched and (
+                isinstance(exc, (APIConnectionError, TimeoutError))
+                or status in {408, 429, 500, 502, 503, 504}
+            ) and self.remaining_seconds() > 0
+            if isinstance(exc, TimeoutError) and not retryable:
+                code = "LLM_CASE_DEADLINE"
+            elif status == 401 or not isinstance(exc, (APIError, TimeoutError)):
+                code = "MODEL_AUTHENTICATION_FAILED"
+            elif status == 403:
+                code = "MODEL_PERMISSION_DENIED"
+            else:
+                code = type(exc).__name__
+            failure = ModelCallFailed(
+                code, code=code, retryable=retryable,
+                stage="MODEL_TRANSPORT" if retryable else "MODEL_DISPATCH",
             )
-            outcome = f"INVALID_MODEL_OUTPUT: {errors}"
-            raise ModelCallFailed(outcome, detail=validation_detail) from exc
-        except (APIError, TimeoutError, ModelCallFailed) as exc:
-            outcome = str(exc) if isinstance(exc, ModelCallFailed) else type(exc).__name__
-            raise ModelCallFailed(outcome) from exc
+            raise failure from None
+        except Exception:
+            if not dispatched:
+                raise
+            failure = ModelCallFailed("MODEL_CLIENT_ERROR", code="MODEL_CLIENT_ERROR")
+            raise failure from None
         finally:
-            self._trace.append(
-                "llm_finished",
-                {
-                    "call_id": key,
-                    "outcome": outcome,
-                    "request_id": request_id,
-                    "response_id": response_id,
-                    "finish_reason": finish_reason,
+            if dispatched:
+                debug: dict[str, JsonValue] = {}
+                if (
+                    self._debug is not None and role == "diagnosis.verifier"
+                    and failure is not None and raw is not None
+                ):
+                    debug = {"local_debug": self._debug.write_failure(
+                        binding, system, content, schema_json, raw, failure.detail,
+                    )}
+                self._trace.append("llm_finished", {
+                    **binding,
+                    "outcome": str(failure) if failure is not None else outcome,
+                    "stage": failure.stage if failure is not None else None,
+                    "code": failure.code if failure is not None else None,
+                    "retryable": failure.retryable if failure is not None else False,
+                    "request_id_sha256": request_id,
+                    "response_id_sha256": response_id,
+                    "action_kind": action_kind,
+                    "finish_reason": finish_reason if finish_reason in {
+                        "stop", "length", "content_filter", "tool_calls", "function_call",
+                    } else None,
                     "usage": usage,
                     "elapsed_seconds": round(monotonic() - started, 3),
                     "remaining_calls": self.remaining_calls(),
-                    **({"detail": list(validation_detail)} if validation_detail else {}),
-                },
-            )
+                    **({"detail": list(failure.detail)} if failure and failure.detail else {}),
+                    **debug,
+                })
+
+
+def _provider_id_digest(value: str | None) -> str | None:
+    return sha256(value.encode()).hexdigest() if value is not None else None
+
+
+
+def _usage_tokens(usage: CompletionUsage) -> dict[str, JsonValue]:
+    counters: dict[str, JsonValue] = {}
+    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if type(value := getattr(usage, name, None)) is int:
+            counters[name] = value
+    for group, names in (
+        ("prompt_tokens_details", ("cached_tokens", "audio_tokens")),
+        ("completion_tokens_details", (
+            "accepted_prediction_tokens", "audio_tokens", "reasoning_tokens",
+            "rejected_prediction_tokens",
+        )),
+    ):
+        details = getattr(usage, group, None)
+        reported: dict[str, JsonValue] = {
+            name: value for name in names if type(value := getattr(details, name, None)) is int
+        }
+        if reported:
+            counters[group] = reported
+    return counters

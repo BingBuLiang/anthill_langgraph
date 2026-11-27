@@ -1,22 +1,4 @@
-r"""P2：Verifier 结构化输出失败的**有界纠正重试**。
-
-缺陷来源：`ModelVerificationPlanner.propose_next` 此前把模型的单次结构化输出
-（`propose`）直接透传；一旦 Schema 校验失败（`ModelCallFailed` / `ValidationError`）
-就立刻失败，Agent 随即以 `PLANNER_MODEL_FAILED` 整轮中止——没有任何重试。
-
-本文件钉住修复后的行为契约：
-
-- 默认“首次尝试 + 1 次纠正”（`structured_retries=1`，可配置为其它值）；
-- 纠正把**前一次失败文本**追加进指令，让第二次调用成为真正不同的模型输入
-  （去重由此顺带成立：同一失败事件不重复纠正）；
-- 失败可纠正（Schema 校验 / 不完整响应 / 瞬时模型调用）才重试；
-  `LLM_INPUT_LIMIT` / `LLM_CASE_DEADLINE` 等终局性失败不重试；
-- 重试**不重置预算**（每次尝试照常消耗一次 LLM 调用）**不扩权**（复用同一
-  payload，`allowed_operations` / `exact_targets` 原样）、**不伪造**（计划只由
-  模型产出并通过 Schema，纠正只提供提示、不代填任何字段）；
-- 只有成功且 Schema 通过的计划会被 `record`；纠正次数用尽后的失败原样上抛，
-  Agent 仍以 `PLANNER_MODEL_FAILED` 收尾（见 `agent._run` 的终止语义）。
-"""
+"""Verifier correction uses structured issues and preserves Host execution boundaries."""
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
@@ -29,10 +11,15 @@ from anthill.case.context_pack import ContextPack
 from anthill.case.orchestration.verification_admission import issue_verification_assignment
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus
-from anthill.contracts.goals import VerificationGoal, VerificationTurnProposal
+from anthill.contracts.goals import (
+    VerificationAssignment,
+    VerificationGoal,
+    VerificationTurnProposal,
+)
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
@@ -73,7 +60,7 @@ def proposal_dict() -> dict:
     }}
 
 
-def harness() -> tuple[object, VerificationRuntime, object]:
+def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]:
     """构造 `ModelVerificationPlanner` 所需的 assignment 与 runtime（最小自立环境）。"""
     case = CaseRecord(
         case_id="case",
@@ -138,14 +125,20 @@ def harness() -> tuple[object, VerificationRuntime, object]:
     return assignment, runtime, context
 
 
-def build_planner(model, assignment, runtime, context, *, structured_retries=1) -> ModelVerificationPlanner:
+class RecordingPlanner(ModelVerificationPlanner):
+    events: list[tuple[str, dict[str, JsonValue]]]
+
+
+def build_planner(
+    model, assignment, runtime, context, *, structured_retries=1, **kwargs,
+) -> RecordingPlanner:
     recorded: list[tuple[str, dict[str, JsonValue]]] = []
-    planner = ModelVerificationPlanner(
+    planner = RecordingPlanner(
         model, assignment, runtime, context,
         record=lambda event, value: recorded.append((event, value)),
-        structured_retries=structured_retries,
+        structured_retries=structured_retries, **kwargs,
     )
-    planner._recorded = recorded  # type: ignore[attr-defined]
+    planner.events = recorded
     return planner
 
 
@@ -176,7 +169,9 @@ class SuccessOnSecondAttempt:
     async def propose(self, role: str, instructions: str, payload: object, schema) -> BaseModel:
         self.calls.append((instructions, payload))
         if len(self.calls) == 1:
-            raise ModelCallFailed("INVALID_MODEL_OUTPUT: claims.0.args.selection:missing")
+            raise invalid_output((schema_issue(
+                "missing", "action.EVALUATE.claims[0].claim", "Supply the claim.",
+            ),))
         return schema.model_validate(proposal_dict())
 
 
@@ -193,28 +188,30 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
     first_instructions, second_instructions = model.calls[0][0], model.calls[1][0]
     assert "CORRECTIONS REQUIRED FROM A PRIOR PROPOSAL" not in first_instructions
     assert "CORRECTIONS REQUIRED FROM A PRIOR PROPOSAL" in second_instructions
-    assert "INVALID_MODEL_OUTPUT: claims.0.args.selection:missing" in second_instructions
-    # 只有成功的计划才被 record（一次）；失败尝试不入账。
-    assert len(planner._recorded) == 1  # type: ignore[attr-defined]
-    assert planner._recorded[0][0] == "verification_plan"  # type: ignore[attr-defined]
+    assert "action.EVALUATE.claims[0].claim (missing): Supply the claim." in second_instructions
+    (failure_event, failure), (plan_event, plan) = planner.events
+    assert failure_event == "verification_model_failure"
+    assert failure["decision"] == "CORRECT_SCHEMA"
+    assert plan_event == "verification_plan"
+    assert plan["attempt"] == 2 and plan["call_id"] != failure["call_id"]
 
 
-async def test_retry_reuses_the_exact_payload_without_widening_permissions() -> None:
+async def test_retry_rebuilds_payload_without_widening_permissions() -> None:
     assignment, runtime, context = harness()
     model = SuccessOnSecondAttempt()
     planner = build_planner(model, assignment, runtime, context)
 
     await _propose_once(planner)
 
-    # 重试必须复用同一 payload 对象：不重置预算、不扩权、不改变目标集合。
     assert len(model.calls) == 2
     first_payload, second_payload = model.calls[0][1], model.calls[1][1]
-    assert first_payload is second_payload
+    assert first_payload == second_payload
+    assert isinstance(first_payload, dict)
     assert first_payload["allowed_operations"] == [READ_BGP_ROUTE]
     assert first_payload["exact_targets"] == [
         {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
     ]
-    assert second_payload is first_payload
+    assert second_payload is not first_payload
 
 
 async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
@@ -225,7 +222,7 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
 
         async def propose(self, role, instructions, payload, schema):
             self.calls += 1
-            raise ModelCallFailed(f"INVALID_MODEL_OUTPUT: attempt {self.calls}:boom")
+            raise invalid_output((schema_issue("missing", "action.request", "Supply request."),))
 
     assignment, runtime, context = harness()
     model = AlwaysFails()
@@ -236,7 +233,9 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
 
     # 默认“首次 + 1 次纠正”= 恰 2 次调用；不再无界。
     assert model.calls == 2
-    assert not planner._recorded  # type: ignore[attr-defined]
+    assert [row["decision"] for _, row in planner.events] == [
+        "CORRECT_SCHEMA", "REPEATED_SCHEMA_ERROR",
+    ]
 
 
 async def test_disabled_retries_fail_immmediately() -> None:
@@ -313,7 +312,7 @@ async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
 
         async def propose(self, role, instructions, payload, schema):
             self.calls += 1
-            raise ModelCallFailed("INVALID_MODEL_OUTPUT: claims.0.role:value")
+            raise invalid_output((schema_issue("missing", "action.role", "Supply role."),))
 
     model = StableFailure()
     planner = build_planner(model, assignment, runtime, context, structured_retries=3)
@@ -329,3 +328,82 @@ def test_negative_retries_are_rejected() -> None:
     assignment, runtime, context = harness()
     with pytest.raises(ValueError, match="structured_retries"):
         build_planner(Mock(), assignment, runtime, context, structured_retries=-1)
+
+
+@pytest.mark.parametrize(("responses", "decisions"), [
+    (
+        [
+            {"action": {"kind": "STOP"}},
+            {"action": {"kind": "STOP", "reason": ""}},
+            {"action": {"kind": "STOP", "reason": "Legal stop."}},
+        ],
+        ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],
+    ),
+    (
+        [
+            {"action": {"kind": "READ_NETWORK", "request": {}}},
+            {"action": {"kind": "READ_NETWORK", "request": {"purpose": "Observation"}}},
+            {"action": {"kind": "READ_NETWORK", "request": {"operation": "ABC"}}},
+            {"action": {"kind": "STOP", "reason": "Beyond hard bound."}},
+        ],
+        ["CORRECT_SCHEMA", "CORRECT_SCHEMA", "ATTEMPT_LIMIT"],
+    ),
+    (
+        [
+            {"action": {"kind": "private_value_one"}},
+            {"action": {"kind": "private_value_two"}},
+        ],
+        ["CORRECT_SCHEMA", "REPEATED_SCHEMA_ERROR"],
+    ),
+    (
+        [
+            {"action": {"kind": "READ_NETWORK", "request": {
+                "device": "CE", "operation": READ_BGP_ROUTE, "purpose": "Investigate.",
+            }, "sampling_intent": "STATE_CHANGE"}},
+            {"action": {"kind": "READ_NETWORK", "request": {
+                "device": "CE", "operation": READ_BGP_ROUTE, "purpose": "Investigate.",
+            }, "material_gap": "Explain evidence gap."}},
+            {"action": {"kind": "STOP", "reason": "Legal stop."}},
+        ],
+        ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],
+    ),
+])
+async def test_validator_identity_drives_real_planner_stop(responses, decisions):
+    calls = []
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            calls.append(instructions)
+            return schema.model_validate(responses[len(calls) - 1])
+
+    planner = build_planner(Model(), *harness(), structured_retries=2)
+    if decisions[-1] == "CORRECT_SCHEMA":
+        assert (await _propose_once(planner)).action.kind == "STOP"
+        assert len(calls) == 3
+    else:
+        with pytest.raises(ModelCallFailed, match="INVALID_MODEL_OUTPUT"):
+            await _propose_once(planner)
+        assert len(calls) == len(decisions)
+    failures = [row for kind, row in planner.events if kind == "verification_model_failure"]
+    assert [row["decision"] for row in failures] == decisions
+    assert (failures[0]["signature"] == failures[1]["signature"]) is (
+        decisions[-1] == "REPEATED_SCHEMA_ERROR"
+    )
+    assert "private_value" not in str(failures) + str(calls)
+
+
+async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
+    first = schema_issue("missing", "action.request.device", "Supply the device.")
+    second = schema_issue("missing", "action.request.operation", "Supply the operation.")
+    replies = iter([(first, second), (second, first, second)])
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            raise invalid_output(next(replies))
+
+    planner = build_planner(Model(), *harness(), structured_retries=2)
+    with pytest.raises(ModelCallFailed):
+        await _propose_once(planner)
+    rows = [row for _, row in planner.events]
+    assert rows[0]["signature"] == rows[1]["signature"]
+    assert rows[1]["decision"] == "REPEATED_SCHEMA_ERROR"

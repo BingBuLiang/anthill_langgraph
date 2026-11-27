@@ -213,11 +213,27 @@ class RawOutputStore:
         account: Callable[[int], None] | None = None,
     ) -> RawOutputWindow:
         """Return a window of LF-delimited lines with 1-based line numbers."""
-        if any(type(value) is not int for value in (line, before, after)) or not (
-            line >= 1 and 0 <= before <= 100 and 0 <= after <= 100
+        return self.read_line_windows(
+            digest, size, line, ((before, after),), account=account,
+        )[0]
+
+    def read_line_windows(
+        self, digest: str, size: int, line: int, contexts: tuple[tuple[int, int], ...],
+        *, account: Callable[[int], None] | None = None,
+    ) -> tuple[RawOutputWindow, ...]:
+        """Project several contexts around one line from a single verified archive scan."""
+        if type(line) is not int or line < 1 or any(
+            type(before) is not int or type(after) is not int
+            or not (0 <= before <= 100 and 0 <= after <= 100)
+            for before, after in contexts
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_LINE")
         data = self._verified(digest, size, account)
+        return tuple(self._line_window(data, line, before, after) for before, after in contexts)
+
+    @staticmethod
+    def _line_window(data: bytes, line: int, before: int, after: int) -> RawOutputWindow:
+        size = len(data)
         first = max(1, line - before)
         start = center = 0
         for current in range(1, line):

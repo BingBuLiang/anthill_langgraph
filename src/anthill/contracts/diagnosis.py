@@ -3,6 +3,7 @@
 from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, StringConstraints, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import DiagnosisDecision
@@ -77,7 +78,9 @@ class SkillLoadProposal(StrictModel):
     @model_validator(mode="after")
     def _require_target(self) -> "SkillLoadProposal":
         if self.skill_id is None and self.query is None:
-            raise ValueError("SkillLoadProposal requires skill_id or query")
+            raise PydanticCustomError(
+                "diagnosis_skill_target_required", "SkillLoadProposal requires skill_id or query",
+            )
         return self
 
 

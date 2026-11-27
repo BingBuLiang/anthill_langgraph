@@ -435,17 +435,29 @@ class AssessmentProposal(StrictModel):
     @model_validator(mode="after")
     def unique_refs(self) -> Self:
         if (self.tier == 3) != (self.causal_scope is not None):
-            raise ValueError("Tier 3 requires an explicit causal assertion scope")
+            raise PydanticCustomError(
+                "verification_assessment_causal_scope",
+                "Tier 3 requires an explicit causal assertion scope", {"field": "causal_scope"},
+            )
         if (self.necessity == "SUFFICIENT_BRANCH") != (self.alternative_group is not None):
-            raise ValueError("Only branch premises belong to an alternative_group")
+            raise PydanticCustomError(
+                "verification_assessment_alternative_group",
+                "Only branch premises belong to an alternative_group", {"field": "alternative_group"},
+            )
         if self.premise_role != "RIVAL_EXPLANATION" and (
             self.rival_relation is not None or self.rival_disposition is not None
         ):
-            raise ValueError("Rival metadata requires a RIVAL_EXPLANATION premise")
+            raise PydanticCustomError(
+                "verification_assessment_rival_role",
+                "Rival metadata requires a RIVAL_EXPLANATION premise", {"field": "role"},
+            )
         if self.premise_role != "MECHANISM_WITNESS" and (
             self.witness_kind is not None or self.relative_contribution is not None
         ):
-            raise ValueError("Witness metadata requires a MECHANISM_WITNESS premise")
+            raise PydanticCustomError(
+                "verification_assessment_witness_role",
+                "Witness metadata requires a MECHANISM_WITNESS premise", {"field": "role"},
+            )
         for field, refs in (
             ("requires_premise_refs", self.requires_premise_refs),
             ("span_refs", self.span_refs),
@@ -510,14 +522,21 @@ class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)
     @model_validator(mode="after")
     def validate_investigation(self) -> Self:
         if self.sampling_intent and not self.request.refresh_reason:
-            raise ValueError("A sampling intent requires a refresh reason")
+            raise PydanticCustomError(
+                "verification_sampling_requires_refresh",
+                "A sampling intent requires a refresh reason", {"field": "request.refresh_reason"},
+            )
         if self.material_gap or self.expected_outcomes:
             if (
                 not self.material_gap or len(self.expected_outcomes) < 2
                 or len({item.observation.strip() for item in self.expected_outcomes}) < 2
                 or len({item.impact.strip() for item in self.expected_outcomes}) < 2
             ):
-                raise ValueError("Describe the material gap and at least two distinct outcomes")
+                raise PydanticCustomError(
+                    "verification_investigation_distinct_outcomes",
+                    "Describe the material gap and at least two distinct outcomes",
+                    {"field": "expected_outcomes"},
+                )
         return self
 
 
@@ -547,7 +566,10 @@ class EvaluateAction(StrictModel):
     @model_validator(mode="after")
     def require_work(self) -> Self:
         if not (self.claims or self.assessments):
-            raise ValueError("EVALUATE requires at least one claim or assessment")
+            raise PydanticCustomError(
+                "verification_evaluate_requires_work",
+                "EVALUATE requires at least one claim or assessment",
+            )
         return self
 
 

@@ -79,6 +79,7 @@ class HypothesisVerificationAgent:
         assessments_admitted: Callable[[], None] = lambda: None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
+        close_evidence: Callable[[], None] = lambda: None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -91,6 +92,7 @@ class HypothesisVerificationAgent:
         self._assessments_admitted = assessments_admitted
         self._record_action = record_action
         self._check_action_context = check_action_context
+        self._close_evidence = close_evidence
         self._planner = planner
         self._host = host
         self._gateway = gateway
@@ -106,6 +108,7 @@ class HypothesisVerificationAgent:
         try:
             report = await self._run(assignment)
         finally:
+            self._close_evidence()
             self._host.close(assignment)
         return self._host.receive_report(report)
 
@@ -567,11 +570,7 @@ class HypothesisVerificationAgent:
                     stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
                     break
                 except ModelCallFailed as exc:
-                    # 结构化输出失败已在 `ModelVerificationPlanner.propose_next` 内做过
-                    # **有界纠正重试**（默认首次 + 2 次纠正，可配置；不重置预算、不扩权、
-                    # 去重）。走到这里意味着纠正次数用尽或失败不可纠正：如实记入 gaps
-                    # 并以 PLANNER_MODEL_FAILED 停止，不再把单次瞬态失败当作整轮终止。
-                    gaps.add(str(exc))
+                    gaps.add(exc.code)
                     stop = "PLANNER_MODEL_FAILED"
                     break
                 except ValueError as exc:

@@ -51,10 +51,15 @@ def build_application(
     if live_agents and state_db is None:
         raise ValueError("live diagnosis requires --state-db for the audit trace")
 
+    debug_dir = None
+    if live_agents and state_db is not None and config.get("ANTHILL_LOCAL_MODEL_DEBUG") == "1":
+        db_path = Path(state_db)
+        debug_dir = db_path.with_name(f"{db_path.name}.model_debug")
+
     def model_factory(trace: DiagnosisTrace) -> OpenAIStructuredModel:
         return OpenAIStructuredModel(
             trace, api_key=config.get("OPENAI_API_KEY"), base_url=config.get("OPENAI_BASE_URL"),
-            model=model,
+            model=model, local_debug_dir=debug_dir,
         )
 
     return VerificationCaseApplication(

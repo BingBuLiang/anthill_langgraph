@@ -190,3 +190,45 @@ def test_action_schema_rejects_agent_authority_fields():
                 "operation": "read", "observation_ids": ["obs:1"], "stream": "stdout",
                 "byte_range": [0, 1], key: "fake",
             })
+
+
+def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archive):
+    record, open_access, store, case = archive
+    source = record("obs:historical-replay", b"valid historical bytes")
+    session = open_access(actor="assignment:one")
+    other = open_access(actor="assignment:two")
+    feedback = read(session, source.observation_id, 0, 22)
+    first = session.prepare_delivery(feedback, "llm:failed", False)
+    assert first["windows"][0]["epoch_match"] == "HISTORICAL"
+    receipt = first["windows"][0]["receipt_id"]
+    assert receipt not in session.receipts
+    used = session.budget.used[BudgetResource.EVIDENCE_ACCESS]
+    session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = used
+
+    redelivery = session.prepare_delivery(feedback, "llm:success", True)
+    session.dispatch_redelivery("llm:success")
+    assert redelivery["windows"] == first["windows"]
+    assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == used
+    session.delivered(redelivery, "llm:success")
+    session.delivered(redelivery, "llm:success")
+    session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = ACCESS_LIMITS[
+        BudgetResource.EVIDENCE_ACCESS
+    ]
+    retained = perform(session, operation="retain", receipt_id=receipt)
+    span = retained["span"]["span_id"]
+    assert not session.delivered_span(span)
+
+    other_input = read(other, source.observation_id, 0, 22)
+    other_receipt = other_input["windows"][0]["receipt_id"]
+    other.delivered(other_input, "llm:other")
+    assert perform(other, operation="retain", receipt_id=receipt)["code"] == (
+        "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    )
+    read(session, source.observation_id, 0, 5)
+    session.discard_feedback()
+    assert not session._pending and receipt in session.receipts and other_receipt in other.receipts
+    events = [event["payload"] for event in session.trace.events
+              if event["kind"] == "evidence_window_delivered"]
+    assert [row["invocation"] for row in events] == ["llm:success", "llm:other"]
+    with store.transaction(write=False) as tx:
+        assert tx.span(case.case_id, span) is not None

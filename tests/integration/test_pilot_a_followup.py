@@ -130,7 +130,7 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
                 "receipt_id": "rcpt:1",
             },
         })
-    foreign_details = _validation_detail(exc_foreign.value)
+    foreign_details = _validation_detail(exc_foreign.value, schema)
     assert foreign_details[0]["error_type"] == "extra_forbidden"
     assert "receipt_id" in str(foreign_details[0]["field_path"])
 
