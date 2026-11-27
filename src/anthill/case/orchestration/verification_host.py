@@ -8,6 +8,10 @@ from typing import Protocol
 from uuid import uuid4
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.assessment_aggregation import (
+    AssessmentContext,
+    aggregate_assessment,
+)
 from anthill.case.orchestration.verification_admission import (
     AdmissionIssue,
     AdmittedClaim,
@@ -39,6 +43,7 @@ from anthill.contracts.goals import (
     AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
+    GoalAssessment,
     GoalResolutionStatus,
     ObligationStatus,
     ObligationTransition,
@@ -193,7 +198,11 @@ class VerificationHost:
         self._assessment_evidence_refs: Callable[[], Collection[str]] | None = None
         self._assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None
         self._interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None
+        self._interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None
         self._assessment_span_basis: Callable[[str], bool] | None = None
+        self._assessment_context: Callable[
+            [tuple[AssessmentRecord, ...], datetime], AssessmentContext
+        ] | None = None
         self._access_budgets: dict[str, BudgetLedger] = {}
         self._report_spans: dict[str, set[str]] = {}
         self._usage: dict[str, dict[BudgetResource, int]] = {}
@@ -209,8 +218,7 @@ class VerificationHost:
         report = await agent.run(assignment.model_copy(deep=True))
         if report.assignment_ref != assignment_ref:
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
-        self.receive_report(report)
-        return report
+        return self.receive_report(report)
 
     def _check(self, assignment: VerificationAssignment) -> None:
         authoritative = self._assignments.get(assignment.assignment_ref)
@@ -368,12 +376,18 @@ class VerificationHost:
         finding_check: Callable[[AssessmentProposal], bool] | None = None,
         span_basis: Callable[[str], bool] | None = None,
         interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None,
+        interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None,
+        aggregation_context: Callable[
+            [tuple[AssessmentRecord, ...], datetime], AssessmentContext
+        ] | None = None,
     ) -> None:
         """Bind Host-authoritative context callbacks for AssessmentProposal admission."""
         self._assessment_evidence_refs = evidence_refs
         self._assessment_finding_check = finding_check
         self._assessment_span_basis = span_basis
         self._interpretation_span_refs = interpretation_span_refs
+        self._interpretation_basis_digests = interpretation_basis_digests
+        self._assessment_context = aggregation_context
         if has_span is not None:
             self._has_span = has_span
         if available_finding_ids is not None:
@@ -396,6 +410,28 @@ class VerificationHost:
         return tuple({
             row.premise_id: row for row in self.assessments(assignment)
         }.values())
+
+    def aggregate(self, assignment: VerificationAssignment) -> GoalAssessment | None:
+        if self._assignments.get(assignment.assignment_ref) != assignment:
+            raise PermissionDenied("ASSIGNMENT_MISMATCH")
+        records = self.assessments(assignment)
+        if (
+            not records
+            and assignment.goal.assessment_tier is None
+            and assignment.allow_decisive_claims
+        ):
+            return None
+        context = (
+            self._assessment_context(records, self.now())
+            if self._assessment_context else AssessmentContext(self.active_scope.revision, False)
+        )
+        if (
+            assignment.assignment_ref in self.revoked
+            or assignment.granted_scope.revision != self.active_scope.revision
+            or assignment.granted_scope.task_contract_revision != self.case.task.revision
+        ):
+            context = replace(context, assignment_applicable=False)
+        return aggregate_assessment(assignment, records, context)
 
     def conflicting_premises(self, assignment: VerificationAssignment) -> tuple[str, ...]:
         """Report opposing local judgments alongside their full history."""
@@ -460,6 +496,10 @@ class VerificationHost:
             assessment_span_basis=self._assessment_span_basis,
             interpretation_span_refs=(
                 self._interpretation_span_refs() if self._interpretation_span_refs else None
+            ),
+            interpretation_basis_digests=(
+                self._interpretation_basis_digests()
+                if self._interpretation_basis_digests else None
             ),
             has_span=self._has_span,
             available_finding_ids=self._current_finding_ids(assignment),
@@ -1159,10 +1199,12 @@ class VerificationHost:
             and finding.reason_code == resolution.reason_code
         )
 
-    def receive_report(self, report: VerificationReport) -> None:
+    def receive_report(self, report: VerificationReport) -> VerificationReport:
         assignment = self._assignments.get(report.assignment_ref)
         if assignment is None:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
+        previous = self.reports.get(report.assignment_ref)
+        replay = previous == report
         if (
             (report.assignment_ref, report.goal_id, report.case_id)
             != (assignment.assignment_ref, assignment.goal.goal_id, self.case.case_id)
@@ -1175,6 +1217,7 @@ class VerificationHost:
             or report.conflicting_premise_refs != self.conflicting_premises(assignment)
             or any(ref not in self._finding_claims for ref in report.finding_refs)
             or not set(report.current_finding_refs) <= set(report.finding_refs)
+            or (report.agent_assessment is not None and not replay)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.status is GoalResolutionStatus.ANSWERED:
@@ -1184,4 +1227,10 @@ class VerificationHost:
             )
             if not self.goal_answered(assignment, findings):
                 raise PermissionDenied("UNGROUNDED_GOAL_ANSWER")
-        self.reports[report.assignment_ref] = report.model_copy(deep=True)
+        if replay:
+            return report.model_copy(deep=True)
+        result = report.model_copy(
+            update={"agent_assessment": self.aggregate(assignment)}, deep=True,
+        )
+        self.reports[report.assignment_ref] = result.model_copy(deep=True)
+        return result

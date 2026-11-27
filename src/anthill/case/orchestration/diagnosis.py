@@ -3,6 +3,8 @@
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
 from sqlite3 import Error as SQLiteError
@@ -17,6 +19,7 @@ from anthill.case.context_pack import aggregate_hypothesis_lineage, build_contex
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.orchestration.assessment_aggregation import AssessmentContext
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
     evidence_version,
@@ -100,6 +103,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentProposal,
     AssessmentRecord,
+    GoalAssessment,
     GoalResolutionStatus,
     VerificationAssignment,
     VerificationGoal,
@@ -901,6 +905,10 @@ def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...
         tuple(sorted(goal.evidence_refs)),
         tuple(sorted(goal.span_refs)),
         goal.parent_goal_ref,
+        goal.assessment_tier,
+        goal.assessment_scope,
+        goal.causal_scope,
+        goal.assessment_conjuncts,
         # A peer selector alone does not express which property the verifier should check.
         goal.question,
     )
@@ -1019,7 +1027,9 @@ async def run_diagnosis(
     known_resolved: set[tuple[object, ...]] = set()
     # L4-P1 持久认识状态：假设/关键未知的跨轮生命周期（宿主侧确定性投影）。
     epistemic = EpistemicState(case_id=case.case_id)
-    admitted_assessments: dict[str, AssessmentRecord] = {}
+    hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = {}
+    hypothesis_goals: dict[str, list[str]] = {}
+    completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = {}
     no_progress = 0
     installed_verification_operations = VERIFICATION_OPERATIONS & capabilities.operations
     verification_operations = (
@@ -1170,13 +1180,46 @@ async def run_diagnosis(
 
     access = local_access(f"diagnosis.general:{uuid4().hex}", read_seconds)
 
+    def current_epistemic() -> EpistemicStateSummary:
+        state = epistemic.summary()
+        projections: dict[str, GoalAssessment] = {}
+        for hypothesis in state.hypotheses:
+            goals = hypothesis_goals.get(hypothesis.ref, [])
+            if len(goals) != 1 or goals[0] not in completed_assessments:
+                continue
+            host, assignment = completed_assessments[goals[0]]
+            goal = assignment.goal
+            if (
+                goal.hypothesis_refs != (hypothesis.ref,)
+                or goal.parent_goal_ref is not None
+                or goal.question != hypothesis.mechanism
+                or goal.assessment_scope is None
+                or goal.assessment_scope != hypothesis.most_specific_localization
+                or not hypothesis.fault_targets
+                or assignment.granted_scope.devices != set(hypothesis.fault_targets)
+                or not set(hypothesis.necessary_unknown_refs) <= set(goal.critical_unknown_refs)
+            ):
+                continue
+            if result := host.aggregate(assignment):
+                if "ASSESSMENT_CONTEXT_CHANGED" not in result.reason_codes:
+                    projections[hypothesis.ref] = result
+        return state.model_copy(update={
+            "hypotheses": tuple(
+                row.model_copy(update={
+                    "evidence_assessment": projections[row.ref].status,
+                    "assessment_basis_refs": projections[row.ref].basis_assessment_refs,
+                }) if row.ref in projections else row
+                for row in state.hypotheses
+            ),
+        })
+
     def pack(
         goal: ScopingGoal | None = None, *, relation_refs: tuple[str, ...] = (),
     ) -> ContextPack:
         refresh_projection_evidence()
         pairs = current_pairs()
         active_ids = active_evidence_ids()
-        state = epistemic.summary()
+        state = current_epistemic()
         declared_evidence = tuple(
             ref for row in state.hypotheses for ref in row.evidence_refs if ref in active_ids
         )
@@ -1531,31 +1574,36 @@ async def run_diagnosis(
         admitted_read = None
         if verdict is None:
             try:
-                projected.record_turn(turn, revision=revision)
+                projected.record_turn(turn.model_copy(update={
+                    "hypotheses": tuple(hyp.model_copy(update={
+                        "evidence_assessment": None, "assessment_basis_refs": (),
+                    }) for hyp in turn.hypotheses),
+                }), revision=revision)
                 state = projected.summary()
+                visible_hypotheses = {}
+                if any(hyp.evidence_assessment is not None or hyp.assessment_basis_refs
+                       for hyp in turn.hypotheses):
+                    visible_hypotheses = {row.ref: row for row in current_epistemic().hypotheses}
                 for hyp in turn.hypotheses:
                     associated = {
                         row.ref for row in state.critical_unknowns if hyp.ref in row.hypothesis_refs
                     }
                     if not set(hyp.necessary_unknown_refs) <= associated:
                         raise ContractViolation(f"INVALID_NECESSARY_UNKNOWN_REFERENCE: {hyp.ref}")
-                    if hyp.evidence_assessment in {"SUPPORTED", "REFUTED", "PROVISIONAL"}:
-                        raise ContractViolation(
-                            f"UNAUTHORIZED_EVIDENCE_ASSESSMENT: {hyp.ref} cannot self-assert "
-                            f"overall {hyp.evidence_assessment} without Host sufficiency aggregation"
-                        )
-                    for basis_ref in hyp.assessment_basis_refs:
-                        rec = admitted_assessments.get(basis_ref)
-                        if rec is None or rec.case_id != case.case_id:
-                            raise ContractViolation(
-                                f"INVALID_ASSESSMENT_BASIS_REF: {basis_ref}"
-                            )
-                        if (
-                            rec.proposal.addresses_refs
-                            and hyp.ref not in rec.proposal.addresses_refs
+                    if hyp.evidence_assessment is not None or hyp.assessment_basis_refs:
+                        prior = visible_hypotheses.get(hyp.ref)
+                        if prior is None or (
+                            hyp.evidence_assessment, hyp.assessment_basis_refs, hyp.mechanism,
+                            hyp.fault_targets, hyp.most_specific_localization,
+                            tuple(sorted(hyp.necessary_unknown_refs)),
+                        ) != (
+                            prior.evidence_assessment, prior.assessment_basis_refs, prior.mechanism,
+                            prior.fault_targets, prior.most_specific_localization,
+                            prior.necessary_unknown_refs,
                         ):
                             raise ContractViolation(
-                                f"ASSESSMENT_BASIS_HYPOTHESIS_MISMATCH: {basis_ref}"
+                                f"UNAUTHORIZED_EVIDENCE_ASSESSMENT: {hyp.ref} "
+                                "may only echo its current Host projection"
                             )
                 if turn.read_network is not None:
                     admitted_read = prepare_read(
@@ -2405,6 +2453,7 @@ async def run_diagnosis(
                             "conflicting_premise_refs": (),
                             "rejected_assessments": (),
                             "open_assessment_status": "NONE",
+                            "agent_assessment": None,
                             "read_statuses": (),
                             "read_coverages": (),
                             "reference_issues": (),
@@ -2412,6 +2461,8 @@ async def run_diagnosis(
                         }
                     )
                     goal_ids.add(goal.goal_id)
+                    for ref in goal.hypothesis_refs:
+                        hypothesis_goals.setdefault(ref, []).append(goal.goal_id)
                     trace.record("verification_report", reused)
                     record_progress(outcome="REUSED_RESULT", turn=turn)
                     return reused
@@ -2435,6 +2486,12 @@ async def run_diagnosis(
         goal_ids.add(goal.goal_id)
         assignment_hosts.append(assembly.host)
         host, assignment = assembly.host, assembly.assignment
+        hypothesis_bindings[assignment.assignment_ref] = tuple(
+            (row.ref, row.last_revision) for row in context.epistemic_state.hypotheses
+            if row.ref in goal.hypothesis_refs
+        )
+        for ref in goal.hypothesis_refs:
+            hypothesis_goals.setdefault(ref, []).append(goal.goal_id)
         verifier_role = "diagnosis.verifier"
         verifier_actor = assignment.assignment_ref
 
@@ -2547,6 +2604,117 @@ async def run_diagnosis(
                 if len(grounded) == before:
                     return grounded
 
+        def interpretation_basis_digests() -> dict[str, str]:
+            digests: dict[str, str] = {}
+            for ref, row in goal_interpretations().items():
+                parents = {parent: digests[parent] for parent in row["depends_on_interpretations"]}
+                manifest = dumps((row, parents), sort_keys=True, separators=(",", ":"))
+                digests[ref] = sha256(manifest.encode()).hexdigest()
+            return digests
+
+        def aggregation_context(
+            records: tuple[AssessmentRecord, ...], now: datetime,
+        ) -> AssessmentContext:
+            refresh_projection_evidence()
+            bound = hypothesis_bindings[assignment.assignment_ref]
+            current_hypotheses = {
+                row.ref: row.last_revision for row in epistemic.summary().hypotheses
+            }
+            applicable = (
+                case.case_id == goal.case_id
+                and case.task.revision == assignment.granted_scope.task_contract_revision
+                and scope.revision == assignment.granted_scope.revision
+                and all(current_hypotheses.get(ref) == revision for ref, revision in bound)
+            )
+            if applicable and store is not None:
+                with store.transaction(write=False) as tx:
+                    applicable = tx.get(case.case_id).task == case.task
+            if not applicable or not records:
+                return AssessmentContext(scope.revision, applicable)
+
+            # Current assessment uses the Case's configured read horizon, anchored
+            # to physical collection. Finishing the subtask does not renew that clock.
+            fresh_since = now - timedelta(seconds=read_wall_time_seconds)
+            observations = {row.observation_id: row for row in visible_rows()}
+            issues: dict[str, str] = {}
+            times: dict[str, datetime] = {}
+            devices: dict[str, str] = {}
+            versions: dict[str, tuple[str | None, str | None]] = {}
+
+            def usable(ref: str, source: ObservationRecord) -> bool:
+                if not fresh_since <= source.collected_at <= now:
+                    issues[ref] = "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
+                    return False
+                if any(
+                    expected is not None and source.payload.get(key) != expected
+                    for key, expected in epochs.model_dump().items()
+                ):
+                    issues[ref] = "OBSERVATION_EPOCH_NOT_CURRENT"
+                    return False
+                times[source.observation_id] = source.collected_at
+                devices[source.observation_id] = source.device
+                config_epoch = source.payload.get("config_epoch")
+                state_epoch = source.payload.get("state_epoch")
+                versions[source.observation_id] = (
+                    config_epoch if isinstance(config_epoch, str) else None,
+                    state_epoch if isinstance(state_epoch, str) else None,
+                )
+                return True
+
+            spans = {}
+            if verifier_access:
+                span_refs = {ref for record in records for ref in record.grounding_span_refs}
+                for ref in sorted(span_refs):
+                    source = verifier_access.assessment_span_source(ref)
+                    if source is not None and usable(ref, source):
+                        spans[ref] = source.observation_id
+
+            pairs = verifier_findings()
+            evidence = {}
+            absence_domains = {}
+            evidence_refs = {
+                *(ref for record in records for ref in record.proposal.evidence_refs),
+                *(ref for _, finding in pairs for ref in finding.evidence_refs),
+            }
+            for row in visible_evidence():
+                if row.evidence_id not in evidence_refs:
+                    continue
+                source = observations[row.observation_id]
+                if row.version.observed_at != source.collected_at or any(
+                    expected is not None and actual != expected for expected, actual in (
+                        (epochs.config_epoch, row.version.config_epoch),
+                        (epochs.state_epoch, row.version.state_epoch),
+                    )
+                ):
+                    issues[row.evidence_id] = "EVIDENCE_VERSION_NOT_CURRENT"
+                    continue
+                if usable(row.evidence_id, source):
+                    evidence[row.evidence_id] = source.observation_id
+                    if row.coverage.can_prove_absence(row.coverage.domain):
+                        absence_domains[row.evidence_id] = row.coverage.domain
+
+            interpretations = grounded_interpretations()
+            return AssessmentContext(
+                scope_revision=scope.revision,
+                assignment_applicable=True,
+                spans=spans,
+                evidence=evidence,
+                interpretations={
+                    ref: tuple(sorted(closure)) for ref, closure in interpretations.items()
+                    if closure <= spans.keys()
+                },
+                interpretation_basis_digests=interpretation_basis_digests(),
+                findings=tuple(
+                    (claim, finding) for claim, finding in pairs
+                    if set(finding.evidence_refs) <= evidence.keys()
+                ),
+                absence_domains=absence_domains,
+                observation_times=times,
+                observation_devices=devices,
+                observation_epochs=versions,
+                material_issues=issues,
+            )
+
         host.set_assessment_context(
             has_span=delivered_span,
             span_basis=lambda ref: delivered_span(ref, substantive=True),
@@ -2557,7 +2725,9 @@ async def run_diagnosis(
             finding_check=finding_check,
             available_interpretation_refs=lambda: tuple(goal_interpretations()),
             interpretation_span_refs=grounded_interpretations,
+            interpretation_basis_digests=interpretation_basis_digests,
             available_knowledge_refs=verifier_skills.knowledge_refs,
+            aggregation_context=aggregation_context,
         )
 
         def verifier_pack() -> ContextPack:
@@ -2845,8 +3015,8 @@ async def run_diagnosis(
                     reason="; ".join(capability_reasons),
                     revision=goal.diagnosis_revision,
                 )
-            for rec in report.accepted_assessments:
-                admitted_assessments[rec.assessment_id] = rec
+            if report.agent_assessment is not None:
+                completed_assessments[goal.goal_id] = (host, assignment)
             record_progress(
                 resolved_goal=resolved_goal,
                 new_material=bool(report.accepted_assessments),
@@ -2946,7 +3116,7 @@ async def run_diagnosis(
         tx.replace(case.advance(status), expected_revision=case.revision)
 
     final_pack = pack()
-    _final_epistemic = epistemic.summary()
+    _final_epistemic = current_epistemic()
     _l5_input = decision_input(
         final_pack, category=stop.decision, turn=approved_turn if formal_result else None,
     )

@@ -143,14 +143,17 @@ class EvidenceAccess:
         if span is None:
             return False
         row, _ = self._raw_ref(span.observation_id, span.stream)
-        if self._epoch(row) == "HISTORICAL":
-            return False
+        return self._epoch(row) != "HISTORICAL" and self._delivered(span, row, substantive)
+
+    def _delivered(
+        self, span: EvidenceSpan, row: ObservationRecord, substantive: bool,
+    ) -> bool:
         if substantive and (
             row.status is not ObservationStatus.SUCCEEDED or span.stream != "stdout"
         ):
             return False
-        if span_id in self._retained_deliveries:
-            if not substantive or self._retained_deliveries[span_id]:
+        if span.span_id in self._retained_deliveries:
+            if not substantive or self._retained_deliveries[span.span_id]:
                 return True
         return any(
             receipt.observation_id == span.observation_id and receipt.stream == span.stream
@@ -160,6 +163,25 @@ class EvidenceAccess:
             and (not substantive or identity in self._substantive_receipts)
             for identity, receipt in self.receipts.items()
         )
+
+    def assessment_span_source(self, span_id: str) -> ObservationRecord | None:
+        """Recheck the committed slice and its original source for current consumption."""
+        try:
+            if not self.allow_text:
+                return None
+            span = self._span(span_id)
+            row, _ = self._raw_ref(span.observation_id, span.stream)
+            if not self._delivered(span, row, substantive=True):
+                return None
+            window = self.store.read_raw_output(
+                self.case(), span.observation_id, span.stream,
+                byte_range=(span.start_byte, span.end_byte),
+            )
+            if sha256(window.data).hexdigest() == span.slice_digest:
+                return row
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
+            return None
+        return None
 
     def _epoch(self, row: ObservationRecord) -> str:
         actual = row.payload

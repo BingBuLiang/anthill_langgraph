@@ -1,11 +1,12 @@
 """Run Verifier investigation through Application, the real Gateway, and SQLite."""
 
 from collections import Counter
+from typing import Any, cast
 
 import pytest
 from test_p4_a_1_vertical_slices import _app
 
-from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 OSPF_COMMAND = "show ip ospf interface json"
@@ -106,8 +107,11 @@ class Investigation:
         return {**turn, "abstain": "Record the scoped investigation and its remaining gaps."}
 
 
-def event_rows(result, kind):
-    return [event["payload"] for event in result.diagnosis_trace if event["kind"] == kind]
+def event_rows(result: CaseRunResult, kind: str) -> list[dict[str, Any]]:
+    return [
+        cast(dict[str, Any], event["payload"])
+        for event in result.diagnosis_trace if event["kind"] == kind
+    ]
 
 
 async def run(tmp_path, model, *, configure_docker=None, **app_options):
@@ -218,6 +222,12 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
     assert len(report["span_refs"]) == len(report["observation_refs"]) == 2
     assert report["finding_refs"] == report["evidence_refs"] == []
     assert report["status"] == "UNRESOLVED"
+    aggregate = report["agent_assessment"]
+    assert aggregate["status"] == "PROVISIONAL"
+    assert aggregate["formal_status"] == "UNKNOWN"
+    assert "ACTUAL_MECHANISM_WITNESS_REQUIRED" in aggregate["reason_codes"]
+    assert len(aggregate["basis_assessment_refs"]) == 2
+    assert len(aggregate["unresolved_required_refs"]) == 1
     history = report["accepted_assessments"]
     assert Counter(row["proposal"]["assessment"] for row in history) == {
         "SUPPORTED": 2, "UNRESOLVED": 10,
@@ -299,6 +309,9 @@ async def test_open_goal_structured_read_checker_and_assessment_coexist(tmp_path
     assert report["current_finding_refs"] == report["finding_refs"]
     assert len(report["finding_refs"]) == 1
     assert report["status"] == "PARTIALLY_ANSWERED"
+    assert report["agent_assessment"]["status"] == "PROVISIONAL"
+    assert report["agent_assessment"]["formal_basis"] == {report["finding_refs"][0]: "TRUE"}
+    assert report["agent_assessment"]["formal_status"] == "UNKNOWN"
     assert report["obligations"][0]["role"] == "AUXILIARY"
     assert len(report["accepted_assessments"]) == 3
     assert [issue["code"] for issue in report["rejected_assessments"]] == [
@@ -482,6 +495,10 @@ async def test_local_conflict_preserves_both_samples_and_pending_branch(tmp_path
     negatives = [row for row in history if row["proposal"]["assessment"] == "REFUTED"]
     assert len(positives) == len(negatives) == 1
     assert report["conflicting_premise_refs"] == [positives[0]["premise_id"]]
+    aggregate = report["agent_assessment"]
+    assert aggregate["status"] == "UNDETERMINED"
+    assert aggregate["blocking_conflict_refs"] == report["conflicting_premise_refs"]
+    assert set(aggregate["observation_times"]) == set(report["observation_refs"])
     assert negatives[0]["premise_id"] == positives[0]["premise_id"]
     assert negatives[0]["grounding_span_refs"] != positives[0]["grounding_span_refs"]
     assert negatives[0]["previous_assessment_ref"] == positives[0]["assessment_id"]

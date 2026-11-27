@@ -97,6 +97,7 @@ class _AssessmentGoal(StrictModel):
     assessment_tier: AssessmentTier | None = None
     assessment_scope: Ref | None = None
     causal_scope: CausalScope | None = None
+    assessment_conjuncts: tuple[Ref, ...] = Field(default=(), max_length=8)
 
     @model_validator(mode="after")
     def validate_assessment_scope(self) -> Self:
@@ -104,6 +105,13 @@ class _AssessmentGoal(StrictModel):
             raise ValueError("Declare the target assessment tier and scope together")
         if (self.assessment_tier == 3) != (self.causal_scope is not None):
             raise ValueError("A Tier 3 goal requires an explicit causal assertion scope")
+        if self.assessment_conjuncts and (
+            self.assessment_tier not in {1, 2}
+            or len(set(self.assessment_conjuncts)) != len(self.assessment_conjuncts)
+            or len(self.assessment_conjuncts) < 2
+            or any(" AND " in clause for clause in self.assessment_conjuncts)
+        ):
+            raise ValueError("Assessment conjuncts must be distinct Tier 1 or Tier 2 clauses")
         return self
 
 
@@ -171,6 +179,7 @@ class VerificationGoalProposal(_AssessmentGoal):
             assessment_tier=self.assessment_tier,
             assessment_scope=self.assessment_scope,
             causal_scope=self.causal_scope,
+            assessment_conjuncts=self.assessment_conjuncts,
         )
 
 
@@ -474,6 +483,7 @@ class AssessmentRecord(StrictModel):
     plan_revision: int = Field(default=0, ge=0)
     previous_assessment_ref: Ref | None = None
     grounding_span_refs: tuple[Ref, ...] = ()
+    interpretation_basis_digests: dict[str, str] = Field(default_factory=dict)
 
 
 class VerificationReferenceIssue(StrictModel):
@@ -570,6 +580,10 @@ class GoalAssessment(StrictModel):
     plan_revision: int
     plan_assessment_refs: tuple[Ref, ...] = ()
     applicable_assessment_refs: tuple[Ref, ...] = ()
+    basis_assessment_refs: tuple[Ref, ...] = ()
+    observation_times: dict[str, AwareDatetime] = Field(default_factory=dict)
+    observation_epochs: dict[str, tuple[str | None, str | None]] = Field(default_factory=dict)
+    material_observation_refs: dict[str, str] = Field(default_factory=dict)
     excluded_assessments: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     premise_states: dict[str, LocalAssessmentJudgment] = Field(default_factory=dict)
     supported_required_refs: tuple[Ref, ...] = ()
@@ -581,7 +595,9 @@ class GoalAssessment(StrictModel):
     rival_status: dict[str, str] = Field(default_factory=dict)
     current_conflict_refs: tuple[Ref, ...] = ()
     blocking_conflict_refs: tuple[Ref, ...] = ()
+    conflict_reasons: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     formal_basis: dict[str, str] = Field(default_factory=dict)
+    formal_status: Literal["UNKNOWN"] = "UNKNOWN"
     reason_codes: tuple[Ref, ...] = ()
     limitations: tuple[Ref, ...] = ()
 

@@ -12,6 +12,7 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
+    GoalAssessment,
     VerificationAssignment,
     VerificationGoal,
     VerificationObligation,
@@ -39,6 +40,7 @@ class VerificationProgress:
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
     conflicting_premise_refs: tuple[str, ...] = ()
     omitted_assessments: int = 0
+    agent_assessment: GoalAssessment | None = None
 
 
 class PlannerExhausted(Exception):

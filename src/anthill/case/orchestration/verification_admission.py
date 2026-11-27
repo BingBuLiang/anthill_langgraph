@@ -17,6 +17,7 @@ from typing import Literal
 from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.assessment_aggregation import goal_classification_issue
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -262,6 +263,7 @@ def admit_verification_plan(
     assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None,
     assessment_span_basis: Callable[[str], bool] | None = None,
     interpretation_span_refs: Mapping[str, Collection[str]] | None = None,
+    interpretation_basis_digests: Mapping[str, str] | None = None,
     available_knowledge_refs: Collection[str] | None = None,
 ) -> PlanAdmissionResult:
     """Process an Agent proposal using Host-owned assignment, context, and registries.
@@ -502,6 +504,7 @@ def admit_verification_plan(
         finding_check=assessment_finding_check,
         span_basis=assessment_span_basis,
         interpretation_span_refs=interpretation_span_refs,
+        interpretation_basis_digests=interpretation_basis_digests or {},
         assignment=assignment,
         case=case,
         diagnosis_revision=diagnosis_revision,
@@ -537,6 +540,7 @@ def _admit_assessments(
     finding_check: Callable[[AssessmentProposal], bool] | None,
     span_basis: Callable[[str], bool] | None,
     interpretation_span_refs: Mapping[str, Collection[str]] | None,
+    interpretation_basis_digests: Mapping[str, str],
     assignment: VerificationAssignment,
     case: CaseRecord,
     diagnosis_revision: int,
@@ -612,9 +616,41 @@ def _admit_assessments(
         premise_id = stable_premise_id(assignment, item)
         prior = previous.get(premise_id)
         premise_class = (item.tier, item.causal_scope)
-        if plan_class is not None and premise_class != plan_class:
+        declared_class = (goal.assessment_tier, goal.causal_scope)
+        if (
+            plan_class is not None and premise_class != plan_class
+            or goal.assessment_tier is not None and premise_class != declared_class
+        ):
             rejected.append(AdmissionIssue(
                 "ASSESSMENT_PLAN_CLASS_MISMATCH", "Preserve assigned plan tier and causal scope.",
+                index,
+            ))
+            continue
+        if item.tier is not None:
+            classified = goal.model_copy(update={
+                "assessment_tier": item.tier, "causal_scope": item.causal_scope,
+            })
+            if issue := goal_classification_issue(classified):
+                rejected.append(AdmissionIssue(
+                    issue, "Preserve the causal strength of the original goal.", index,
+                ))
+                continue
+        if goal.assessment_scope is not None and item.conclusion_scope != goal.assessment_scope:
+            rejected.append(AdmissionIssue(
+                "PREMISE_SCOPE_MISMATCH", "Bind the premise to the assigned assessment scope.",
+                index,
+            ))
+            continue
+        if any(
+            row.proposal.statement == item.statement
+            and row.proposal.conclusion_scope == item.conclusion_scope
+            and row.premise_id != premise_id
+            for row in previous.values()
+        ) or (prior is not None and prior.proposal.finding_claim is not None
+              and prior.proposal.finding_claim != item.finding_claim):
+            rejected.append(AdmissionIssue(
+                "PREMISE_IDENTITY_CHANGED",
+                "Preserve the premise role, necessity, branch, rival relation and formal binding.",
                 index,
             ))
             continue
@@ -623,6 +659,11 @@ def _admit_assessments(
             or premise_id in item.requires_premise_refs
             or (prior is not None and set(prior.proposal.requires_premise_refs)
                 != set(item.requires_premise_refs))
+            or any(
+                previous[ref].proposal.alternative_group not in {None, item.alternative_group}
+                or previous[ref].proposal.conclusion_scope != item.conclusion_scope
+                for ref in item.requires_premise_refs
+            )
         ):
             rejected.append(AdmissionIssue(
                 "INVALID_PREMISE_DEPENDENCY",
@@ -834,6 +875,10 @@ def _admit_assessments(
                 *(span for ref in item.interpretation_refs
                   for span in interpretation_spans.get(ref, ())),
             })),
+            interpretation_basis_digests={
+                ref: interpretation_basis_digests[ref] for ref in item.interpretation_refs
+                if ref in interpretation_basis_digests
+            },
         )
         known_assessments[assessment_id] = previous[premise_id] = record
         accepted.append(record)

@@ -20,7 +20,7 @@ from anthill.contracts.diagnosis import (
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.goals import ProposalText, VerificationReport
+from anthill.contracts.goals import EvidenceAssessment, ProposalText, VerificationReport
 from anthill.contracts.scopes import ScopeExpansionRequest
 from anthill.contracts.scoping import ScopingGoal
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -115,19 +115,18 @@ class Hypothesis(StrictModel):
             "actually discriminates them."
         ),
     )
-    evidence_assessment: Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"] | None = (
+    evidence_assessment: EvidenceAssessment | None = (
         Field(
             default=None,
             description=(
                 "Host-projected agent-side evidence assessment (parallel to formal "
-                "assessment). Cannot be asserted without Host-admitted basis records."
+                "assessment). Omit this field or echo the current Host projection verbatim."
             ),
         )
     )
     assessment_basis_refs: tuple[ProposalText, ...] = Field(
         default=(),
-        max_length=12,
-        description="Host-admitted assessment_id references supporting evidence_assessment.",
+        description="Read-only basis of the current Host projection. Omit on ordinary updates.",
     )
 
     @model_validator(mode="after")

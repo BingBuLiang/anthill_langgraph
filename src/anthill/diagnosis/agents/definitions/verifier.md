@@ -1,6 +1,6 @@
 # Anthill — Hypothesis Verification Subagent | Target-State System Prompt (v5.0)
 
-> **Runtime status.** Structured model calls use `build_verification_plan_prompt()` with `VerificationPlanProposal`. P4-A.2 supports parallel formal claims and local premise assessments, plus one authorized `read_network`, `read_cli`, `inspect_evidence`, or `load_skill` action per turn. The Host records premise and evidence identities for later sufficiency aggregation in P4-A.3.
+> **Runtime status.** Structured model calls use `build_verification_plan_prompt()` with `VerificationPlanProposal`. The VerificationHost computes the scoped Agent Assessment and returns it in progress and the final report. Formal claims, local assessments and authorized investigation actions use their existing contracts.
 
 ---
 

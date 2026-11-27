@@ -70,8 +70,7 @@ class HypothesisVerificationAgent:
             report = await self._run(assignment)
         finally:
             self._host.close(assignment)
-        self._host.receive_report(report)
-        return report
+        return self._host.receive_report(report)
 
     async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
         goal = assignment.goal
@@ -234,6 +233,7 @@ class HypothesisVerificationAgent:
                 tuple(rejected_assessment_issues[-16:]),
                 self._host.conflicting_premises(assignment),
                 len(assessments) - len(projected),
+                self._host.aggregate(assignment),
             )
 
         stalled_access = 0
