@@ -65,6 +65,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from typing import Protocol
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -152,6 +153,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     containerlab_capabilities,
 )
+from anthill.network.containerlab import LabSnapshot
 from anthill.network.context import (
     NetworkContextView,
     initial_network_context,
@@ -162,7 +164,7 @@ from anthill.network.derivation import (
     RelationDerivation,
     relations_from_reported_context,
 )
-from anthill.network.environment import ContainerlabSession, LabEnvironment
+from anthill.network.environment import ContainerlabSession
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
@@ -234,6 +236,50 @@ class _Assembly:
     observations: InMemoryObservationStore
 
 
+class DiagnosisTopology(Protocol):
+    @property
+    def lab_name(self) -> str: ...
+
+    @property
+    def devices(self) -> frozenset[str]: ...
+
+    @property
+    def device_capabilities(self) -> Mapping[str, Mapping[str, str]]: ...
+
+
+class DiagnosisAdapter(Protocol):
+    @property
+    def device_platforms(self) -> Mapping[str, str]: ...
+
+
+class DiagnosisSession(Protocol):
+    @property
+    def topology(self) -> DiagnosisTopology: ...
+
+    @property
+    def snapshot(self) -> LabSnapshot | None: ...
+
+    @property
+    def capability_probe_issues(self) -> Mapping[str, str]: ...
+
+    @property
+    def inventory_source_ref(self) -> str | None: ...
+
+    def adapter(self) -> DiagnosisAdapter: ...
+
+    def with_raw_outputs(self, raw_outputs: RawOutputStore) -> DiagnosisSession: ...
+
+    def gateway(
+        self, *, case: CaseRecord, capabilities: CapabilityRegistry,
+        observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
+        initiator: str | None = "host",
+    ) -> GatekeepingReadGateway: ...
+
+
+class DiagnosisEnvironment(Protocol):
+    async def connect(self) -> DiagnosisSession: ...
+
+
 class VerificationCaseApplication:
     r"""装配初始化、模型驱动诊断或开发用预置计划验证。
 
@@ -259,13 +305,14 @@ class VerificationCaseApplication:
     def __init__(
         self,
         *,
-        environment: LabEnvironment,
+        environment: DiagnosisEnvironment,
         plans: Sequence[VerificationTurnProposal] = (),
         host_policy: HostPolicy | None = None,
         scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
         max_rounds: int = 20,
+        capabilities: CapabilityRegistry | None = None,
         discovery_reads: int = 2,
         discovery_scope: ReadScope | None = LAB_QUERY_SCOPE,
         domain_store: SQLiteDomainStore | None = None,
@@ -280,6 +327,7 @@ class VerificationCaseApplication:
         if discovery_reads < 0:
             raise ContractViolation("discovery_reads must be non-negative")
         self._environment = environment
+        self._capabilities = containerlab_capabilities() if capabilities is None else capabilities
         self._plans = [plan.model_copy(deep=True) for plan in plans]
         self._host_policy = host_policy
         self._scoping_agent = scoping_agent
@@ -338,8 +386,8 @@ class VerificationCaseApplication:
         deadline = started + min(self._wall_time_seconds, CASE_MODEL_SECONDS)
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
-        capabilities = containerlab_capabilities()
-        session = replace(await self._environment.connect(), raw_outputs=raw_outputs)
+        capabilities = self._capabilities
+        session = (await self._environment.connect()).with_raw_outputs(raw_outputs)
 
         trace = DiagnosisTrace(command.case_id, self._domain_store)
         model = self._model_factory(trace) if self._model_factory is not None else None
@@ -432,7 +480,7 @@ class VerificationCaseApplication:
         def make_host(
             tx: DomainTransaction, case: CaseRecord, ledger: InMemoryEvidenceLedger,
         ) -> VerificationHost:
-            capabilities = containerlab_capabilities()
+            capabilities = self._capabilities
             predicates = build_first_registry()
             findings = MemoryFindingStore()
             for finding in tx.findings(case_id):
@@ -488,16 +536,14 @@ class VerificationCaseApplication:
             raise ContractViolation(f"DISCOVERY_BINDING_UNAVAILABLE: {case_id}")
         if binding.query_scope != self._discovery_scope:
             raise ContractViolation(f"DISCOVERY_QUERY_SCOPE_CHANGED: {case_id}")
-        session = replace(
-            await self._environment.connect(), raw_outputs=store.raw_outputs(case_id),
-        )
+        session = (await self._environment.connect()).with_raw_outputs(store.raw_outputs(case_id))
         if (
             session.snapshot is None
             or binding.lab_name != session.topology.lab_name
             or binding.config_epoch != session.snapshot.config_epoch
         ):
             raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
-        capabilities = containerlab_capabilities()
+        capabilities = self._capabilities
         host_policy = self._host_policy or default_lab_host_policy(
             deployed_devices=session.topology.devices,
             registered_operations=capabilities.operations,
@@ -539,7 +585,7 @@ class VerificationCaseApplication:
         command: StartDiagnosisCommand,
         draft: TaskInterpretationDraft,
         *,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         model: StructuredModel | None = None,
         trace: DiagnosisTrace | None = None,
@@ -682,7 +728,7 @@ class VerificationCaseApplication:
         *,
         task: TaskContract,
         command: StartDiagnosisCommand,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         prior: ScopePrior | None,
     ) -> tuple[InvestigationScope, CaseRecord]:
         r"""由 $g,\eta,\pi$ 建立初始范围，并生成 Case 外壳。
@@ -704,7 +750,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         scope: InvestigationScope,
         task: TaskContract,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
     ) -> tuple[CaseContext, NetworkContextView, RelationDerivation]:
         r"""播种 Case Context 与局部网络关系视图。
 
@@ -732,7 +778,7 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         case_context: CaseContext,
         network_context: NetworkContextView,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         task: TaskContract,
         notes: Sequence[str],
@@ -755,11 +801,15 @@ class VerificationCaseApplication:
             case_budget if case_budget is not None
             else BudgetLedger({BudgetResource.NETWORK_READ: self._discovery_reads})
         )
-        if model is not None and self._probe_capabilities:
+        if (
+            model is not None and self._probe_capabilities
+            and isinstance(session, ContainerlabSession)
+        ):
             session = await self._probe_live_capabilities(case, session, budget, deadline, trace)
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
+            source_ref=session.inventory_source_ref,
             config_epoch=epochs.config_epoch,
             device_capabilities=session.topology.device_capabilities,
         )
@@ -858,7 +908,7 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         case_context: CaseContext,
         network_context: NetworkContextView,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         task: TaskContract,
         context: Mapping[str, str],
@@ -1089,7 +1139,7 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         case_context: CaseContext,
         network_context: NetworkContextView,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         ledger: InMemoryEvidenceLedger,
         budget: BudgetLedger,
@@ -1127,6 +1177,7 @@ class VerificationCaseApplication:
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
+            source_ref=session.inventory_source_ref,
             config_epoch=None if snapshot is None else snapshot.config_epoch,
             device_capabilities=session.topology.device_capabilities,
         )
@@ -1175,7 +1226,7 @@ class VerificationCaseApplication:
     def _resolve_policy(
         self,
         *,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         constraints: UserTaskConstraints,
         command: StartDiagnosisCommand,
@@ -1227,7 +1278,7 @@ class VerificationCaseApplication:
         *,
         case: CaseRecord,
         scope: InvestigationScope,
-        session: ContainerlabSession,
+        session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         goal: VerificationGoal | None = None,
         targets: Sequence[InvestigationTarget] = (),
@@ -1350,7 +1401,7 @@ class VerificationCaseApplication:
         )
 
     @staticmethod
-    def _context(session: ContainerlabSession, devices: list[str]) -> dict[str, str]:
+    def _context(session: DiagnosisSession, devices: list[str]) -> dict[str, str]:
         r"""收集只用于展示的接入上下文（不参与判定）。"""
         context = {
             "lab": session.topology.lab_name,

@@ -1,175 +1,213 @@
-"""Question-bound API session with immutable files, replay and shared query budgets."""
-from contextlib import closing
+"""Adapt CTBench Q1 static HTTP captures to the Case read gateway."""
 import json
-from pathlib import Path
-import sqlite3
+import re
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from uuid import uuid4
 
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.contracts.case import CaseRecord
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.observations import ArchiveStatus, ObservationRecord, RawOutputRef
 from anthill.ctbench.client import CTBenchClient
-from anthill.network_gateway.models import canonical, digest, now, record_ref, strict_json
-from anthill.network_gateway.output_files import OUTPUT_SCHEMA, OutputFiles, OutputReader
-from anthill.network_gateway.planner import Rejected, valid_request_id
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+from anthill.network.containerlab import LabSnapshot
+from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+
+PLATFORM = "huawei-vrp-ctbench"
+SCOPED_CONFIG = "display current-configuration interface Vlanif120"
+Q1_DEVICES = frozenset({"CORE_SW_01", "CORE_SW_02"})
+Q1_COMMANDS = (
+    "display vrrp verbose", "display ip interface brief", "display interface brief",
+    "display vlan", "display ospf peer", "display ospf lsdb", SCOPED_CONFIG,
+)
+_CONFIG_LINE = re.compile(
+    r"^[ \t]+(?:ip address [0-9. /]+|vrrp vrid [0-9]+ "
+    r"(?:virtual-ip [0-9.]+|priority [0-9]+|preempt-mode(?: timer delay [0-9]+)?))\s*$"
+)
 
 
+class CTBenchReadPolicy(CommandSafetyPolicy):
+    """Allow only reviewed Q1 replay commands through the case's CLI gate."""
+
+    def admit(self, *, platform: str | None, command: str) -> CliAdmissionDecision:
+        normalized = next(
+            (item for item in Q1_COMMANDS if command.casefold() == item.casefold()), None,
+        )
+        if platform != PLATFORM or normalized is None:
+            return CliAdmissionDecision(
+                False, platform, "ctbench-q1-v1", command,
+                reason_code="COMMAND_FAMILY_DENIED",
+                reason="Choose a command from the CTBench Q1 replay command list.",
+            )
+        return CliAdmissionDecision(
+            True, platform, "ctbench-q1-v1", command, normalized_command=normalized,
+            output_format="text", command_family="ctbench_static_replay",
+        )
+
+
+def _config_projection(text: str) -> str | None:
+    """Release only relevant addressing and VRRP fields from the public interface scope."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == "interface Vlanif120"), None)
+    if start is None:
+        return None
+    selected = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.startswith((" ", "\t")):
+            break
+        if _CONFIG_LINE.fullmatch(line):
+            selected.append(line.rstrip())
+    return "\n".join(selected) + "\n"
+
+
+@dataclass(frozen=True, slots=True)
+class CTBenchTopology:
+    lab_name: str
+    devices: frozenset[str]
+    device_capabilities: dict[str, dict[str, str]]
+
+
+@dataclass(frozen=True, slots=True)
 class CTBenchSession:
-    def __init__(self, client: CTBenchClient, question_number: int, directory: str | Path, *,
-                 max_queries: int = 30, denied_devices=()):
-        if type(question_number) is not int or question_number < 1 or type(max_queries) is not int or max_queries < 0:
-            raise ValueError("Invalid CTBench question or query budget")
-        self.client, self.question_number, self.max_queries = client, question_number, max_queries
-        self.denied_devices = frozenset(denied_devices)
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / "ctbench.sqlite3"
-        self.files = OutputFiles(directory / "outputs")
-        identity = canonical({"endpoint": client.endpoint, "question_number": question_number,
-                              "max_queries": max_queries, "denied_devices": sorted(self.denied_devices)})
-        with closing(self._connect()) as conn, conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS session (identity BLOB NOT NULL, run_id TEXT NOT NULL, devices BLOB)")
-            prior = conn.execute("SELECT identity, run_id FROM session").fetchone()
-            if prior and prior[0] != identity:
-                raise ValueError("CTBench archive belongs to a different question, server or policy")
-            if not prior:
-                self.run_id = uuid4().hex
-                conn.execute("INSERT INTO session VALUES (?, ?, NULL)", (identity, self.run_id))
-                conn.execute("CREATE TABLE query (request_id TEXT PRIMARY KEY, identity BLOB NOT NULL, result BLOB)")
-                conn.execute("CREATE TABLE api_audit (id INTEGER PRIMARY KEY, path TEXT, metadata BLOB NOT NULL)")
-                for sql in OUTPUT_SCHEMA:
-                    conn.execute(sql)
-            else:
-                self.run_id = prior[1]
-        self.devices: tuple[str, ...] = ()
+    client: CTBenchClient
+    topology: CTBenchTopology
+    api_devices: dict[str, str]
+    snapshot: LabSnapshot
+    raw_outputs: RawOutputStore | None = None
+    capability_probe_issues: dict[str, str] = field(default_factory=dict)
 
-    def _connect(self):
-        return sqlite3.connect(self.path, timeout=30)
+    @property
+    def identity(self) -> str:
+        return "ctbench-static-replay:q1"
 
-    async def _call(self, path, payload=None):
-        reply = await self.client.request(path, payload)
-        self.files.save(reply.body)  # Persist the complete HTTP body BEFORE JSON decoding.
-        receipt = {"http_status": reply.status, "response_ref": record_ref("CTBenchHTTP", digest(reply.body), reply.body),
-                   "received_at": now(), "capture_truncated": reply.truncated, "error": reply.error}
-        with closing(self._connect()) as conn, conn:
-            conn.execute("INSERT INTO api_audit(path, metadata) VALUES (?, ?)", (path, canonical(receipt)))
-        if reply.error or reply.truncated:
-            return receipt, {}, reply.error or "RESPONSE_TOO_LARGE"
-        try:
-            body = strict_json(reply.body)
-            if type(body) is not dict:
-                raise ValueError("Expected API object")
-            return receipt, body, None
-        except (ValueError, RecursionError):
-            return receipt, {}, "INVALID_RESPONSE"
+    @property
+    def inventory_source_ref(self) -> str:
+        return "inventory:" + self.snapshot.config_epoch
 
-    async def connect(self) -> dict:
-        receipt, body, error = await self._call("/ip/health")
-        if error or receipt["http_status"] != 200 or body.get("status") != "ok":
-            raise ValueError("CTBench health check failed: " + (error or str(receipt["http_status"])))
-        receipt, body, error = await self._call("/ip/api/agent/get_devices_list", {"question_id": self.question_number})
-        devices = body.get("devices")
-        if (error or receipt["http_status"] != 200 or body.get("status") != "success"
-                or str(body.get("question_id")) != str(self.question_number) or not isinstance(devices, list)
-                or not devices or not all(isinstance(item, str) and item and item.strip() == item for item in devices)
-                or len(set(devices)) != len(devices) or body.get("device_count") != len(devices)):
-            raise ValueError("CTBench question has no valid inventory; check the server data root and question ID")
-        saved = canonical(sorted(devices))
-        with closing(self._connect()) as conn, conn:
-            prior = conn.execute("SELECT devices FROM session").fetchone()[0]
-            if prior is not None and prior != saved:
-                raise ValueError("CTBench topology changed; start a new run")
-            conn.execute("UPDATE session SET devices = ?", (saved,))
-        self.devices = tuple(sorted(devices))
-        return self.inventory()
+    @property
+    def device_platforms(self) -> dict[str, str]:
+        return {key: PLATFORM for key in Q1_DEVICES & self.topology.devices}
 
-    def inventory(self):
-        return {"status": "SUCCESS" if self.devices else "NOT_CONNECTED", "question_number": self.question_number,
-                "devices": [item for item in self.devices if item not in self.denied_devices],
-                "source": "CTBENCH_STATIC_REPLAY", "command_discovery": "UNAVAILABLE"}
+    def with_raw_outputs(self, raw_outputs: RawOutputStore) -> "CTBenchSession":
+        return replace(self, raw_outputs=raw_outputs)
 
-    async def execute(self, device: str, command: str, *, request_id: str | None = None) -> dict:
-        if not self.devices:
-            return {"status": "NOT_CONNECTED"}
-        if device not in self.devices or device in self.denied_devices:
-            return {"status": "AUTHORIZATION_DENIED"}
-        if (type(command) is not str or not command.strip() or len(command) > 1000
-                or any(ord(c) < 32 for c in command)):
-            return {"status": "INVALID_ARGUMENTS"}
-        command = command.strip()
-        identity = canonical({"question_number": self.question_number, "device_name": device, "command": command})
-        if request_id is None:
-            request_id = "ctbench:" + digest(canonical([self.run_id, json.loads(identity)]))[7:]
-        if not valid_request_id(request_id):
-            return {"status": "INVALID_ARGUMENTS"}
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            prior = conn.execute("SELECT identity, result FROM query WHERE request_id = ?", (request_id,)).fetchone()
-            if prior:
-                if prior[0] != identity:
-                    return {"status": "REQUEST_CONFLICT", "request_id": request_id}
-                return self.lookup(request_id)
-            if conn.execute("SELECT count(*) FROM query").fetchone()[0] >= self.max_queries:
-                return {"status": "QUERY_BUDGET_EXHAUSTED"}
-            conn.execute("INSERT INTO query VALUES (?, ?, NULL)", (request_id, identity))
-        # Cancellation leaves a durable in-flight receipt. Never blindly dispatch it again.
-        receipt, body, error = await self._call("/ip/api/agent/execute", json.loads(identity))
-        status = error or {
-            403: "AUTHORIZATION_DENIED", 404: "NOT_FOUND", 400: "INVALID_ARGUMENTS",
-            422: "CAPTURE_MISSING" if body.get("reason") == "Simulated business logic error (File missing)" else "CLI_ERROR",
-        }.get(receipt["http_status"], "HTTP_ERROR")
-        valid = (body.get("device_name") == device and body.get("command_executed") == command
-                 and type(body.get("result")) is str and type(body.get("vendor")) is str)
-        if not error and receipt["http_status"] == 200:
-            status = "SUCCESS" if valid and body.get("status") == "success" else "INVALID_RESPONSE"
-        try:
-            stdout = body.get("result", "").encode("utf-8") if type(body.get("result")) is str else b""
-        except UnicodeError:
-            stdout, status = b"", "INVALID_RESPONSE"
-        self.files.save(stdout)
-        self.files.save(b"")
-        output_ref = record_ref("RawPayload", f"{request_id}:stdout", stdout)
-        observation = {"request_id": request_id, "scope": {"device": device, "question_number": str(self.question_number)},
-                       "command": command, "output_ref": output_ref, "status": status, "run_id": self.run_id}
-        observation_ref = record_ref("CTBenchObservation", "ctbench-observation:" + digest(canonical(observation))[7:], canonical(observation))
-        result = {"status": status, "request_id": request_id, "device": device, "command": command,
-                  "vendor": body.get("vendor") if valid else None, "observation_ref": observation_ref,
-                  "source": "CTBENCH_STATIC_REPLAY", "fact_status": "UNKNOWN", **receipt,
-                  "output": {"request_id": request_id, "observation_ref": observation_ref, "scope": observation["scope"],
-                             "capture_truncated": receipt["capture_truncated"], "tool_status": status,
-                             "streams": {"stdout": {"ref": output_ref, "size_bytes": len(stdout)},
-                                         "stderr": {"ref": record_ref("RawPayload", f"{request_id}:stderr", b""), "size_bytes": 0}},
-                             "read_limit_bytes": 4096, "retain_limit_bytes": 2048}}
-        with closing(self._connect()) as conn, conn:
-            conn.execute("UPDATE query SET result = ? WHERE request_id = ?", (canonical(result), request_id))
-        return result
+    def adapter(self) -> "CTBenchSession":
+        return self
 
-    def lookup(self, request_id):
-        with closing(self._connect()) as conn:
-            row = conn.execute("SELECT result FROM query WHERE request_id = ?", (request_id,)).fetchone()
-        if row is None:
-            return {"status": "REQUEST_NOT_REGISTERED", "request_id": request_id}
-        if row[0] is None:
-            return {"status": "RECONCILE_REQUIRED", "request_id": request_id}
-        result = json.loads(row[0])
-        try:
-            self.files.verify(result["response_ref"]["digest"])
-            for stream in result["output"]["streams"].values():
-                self.files.verify(stream["ref"]["digest"])
-        except (ValueError, OSError):
-            return {"status": "SOURCE_INVALID", "request_id": request_id}
-        return result
+    def gateway(
+        self, *, case: CaseRecord, capabilities: CapabilityRegistry,
+        observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
+        initiator: str | None = "host",
+    ) -> GatekeepingReadGateway:
+        return GatekeepingReadGateway(
+            self, case=case, capabilities=capabilities, observations=observations,
+            permissions=permissions, initiator=initiator, cli_policy=CTBenchReadPolicy(),
+        )
 
-    def output(self, request_id, operation="describe", **arguments):
-        saved = self.lookup(request_id)
-        manifest = saved.get("output")
-        if not manifest:
-            return {"status": saved["status"]}
-        if operation == "describe":
-            return {"status": "SUCCESS", **manifest}
-        if operation == "retain" and saved["status"] != "SUCCESS":
-            return {"status": "UNSUCCESSFUL_QUERY_IS_NOT_EVIDENCE"}
-        reader = OutputReader(self, request_id, manifest)
-        if operation not in {"read", "search", "retain", "selected"}:
-            return {"status": "INVALID_ARGUMENTS"}
-        try:
-            return getattr(reader, operation)(**arguments)
-        except (Rejected, ValueError, OSError) as exc:
-            return {"status": exc.code if isinstance(exc, Rejected) else "SOURCE_INVALID"}
+    async def read(self, request: ReadRequest) -> ObservationRecord:
+        command = request.args.get("command")
+        if request.operation != READ_CLI or request.device not in self.device_platforms or (
+            not isinstance(command, str) or command not in Q1_COMMANDS
+        ):
+            raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
+        api_device = self.api_devices[request.device]
+        source_command = "display current-configuration" if command == SCOPED_CONFIG else command
+        reply = await self.client.request("/ip/api/agent/execute", {
+            "question_number": 1, "device_name": api_device, "command": source_command,
+        })
+        payload = {
+            **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
+            "platform": PLATFORM, "executed_command": command, "source_command": source_command,
+            "http_status": reply.status,
+        }
+        error = reply.error or ("OUTPUT_TRUNCATED" if reply.truncated else None)
+        text: str | None = None
+        if error is None:
+            try:
+                body = json.loads(reply.body)
+            except (ValueError, RecursionError):
+                body = None
+            if isinstance(body, dict) and body.get("device_name") == api_device and (
+                body.get("command_executed") == source_command
+            ) and isinstance(body.get("result"), str):
+                if reply.status == 200 and body.get("status") == "success":
+                    text = body["result"]
+                elif reply.status == 422:
+                    error = (
+                        "CTBENCH_CAPTURE_MISSING" if body.get("reason") else "CTBENCH_CLI_ERROR"
+                    )
+            if text is None and error is None:
+                error = "PERMISSION_DENIED" if reply.status == 403 else "CTBENCH_INVALID_RESPONSE"
+
+        archive_status: ArchiveStatus = "UNAVAILABLE"
+        archive_error = None
+        refs = ()
+        if self.raw_outputs is not None and not reply.error:
+            try:
+                payload["http_body_sha256"] = self.raw_outputs.put(reply.body)
+                if text is not None and command == SCOPED_CONFIG:
+                    text = _config_projection(text)
+                    payload["projection"] = "Vlanif120 addressing and reviewed VRRP lines"
+                    if text is None:
+                        error = "CTBENCH_INTERFACE_SECTION_MISSING"
+                if text is not None:
+                    data = text.encode()
+                    refs = (RawOutputRef(
+                        stream="stdout", digest=self.raw_outputs.put(data),
+                        captured_bytes=len(data), capture_complete=True,
+                    ),)
+                    archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
+            except RawOutputError as exc:
+                archive_status, archive_error = "FAILED", str(exc)
+        status = {
+            None: ObservationStatus.SUCCEEDED,
+            "TIMEOUT": ObservationStatus.TIMED_OUT,
+            "PERMISSION_DENIED": ObservationStatus.PERMISSION_DENIED,
+        }.get(error, ObservationStatus.FAILED)
+        return ObservationRecord(
+            observation_id=f"obs:{uuid4()}", request_id=request.request_id, case_id=request.case_id,
+            device=request.device, operation=request.operation, status=status, request=request,
+            payload=payload, error_code=error, collected_at=datetime.now(UTC),
+            truncated=reply.truncated, query_dispatched=True, raw_output_refs=refs,
+            raw_archive_status=archive_status, raw_archive_error=archive_error,
+            normalization_status="UNSUPPORTED", normalization_error="RAW_CLI_UNPARSED",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CTBenchEnvironment:
+    client: CTBenchClient
+
+    async def connect(self) -> CTBenchSession:
+        health = await self.client.request("/ip/health")
+        listing = await self.client.request("/ip/api/agent/get_devices_list", {"question_id": 1})
+        if any(
+            reply.status != 200 or reply.truncated or reply.error for reply in (health, listing)
+        ):
+            raise ValueError("CTBench Q1 replay endpoint is unavailable")
+        inventory = json.loads(listing.body)
+        devices = inventory.get("devices")
+        if (
+            json.loads(health.body) != {"status": "ok"}
+            or inventory.get("status") != "success" or str(inventory.get("question_id")) != "1"
+            or not isinstance(devices, list) or inventory.get("device_count") != len(devices)
+            or not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+", name)
+                       for name in devices)
+        ):
+            raise ValueError("Invalid CTBench Q1 inventory")
+        names = {name.upper(): name for name in devices}
+        if len(names) != len(devices) or not Q1_DEVICES <= names.keys():
+            raise ValueError("CTBench Q1 inventory has missing or ambiguous devices")
+        source = f"ctbench-static:q1:{uuid4()}"
+        return CTBenchSession(
+            self.client, CTBenchTopology(
+                "ctbench-q1", frozenset(names),
+                {name: {READ_CLI: "SUPPORTED"} for name in Q1_DEVICES},
+            ), names, LabSnapshot(source, source),
+        )

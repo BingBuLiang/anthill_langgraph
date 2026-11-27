@@ -12,8 +12,10 @@ from test_p4_a_2_vertical_slices import event_rows, run
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.resolution import HostPolicy
 from anthill.contracts.enums import BudgetResource
+from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import READ_BGP_PEER
+from anthill.verification.predicates import build_first_registry
 
 PEER = "192.0.2.6"
 TARGET = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": PEER}
@@ -245,6 +247,8 @@ async def test_actual_verifier_wire_schema_and_execution(
             allowed_operations=frozenset({READ_BGP_PEER}),
         ),
     )
+    role = AgentRoleRegistry.from_package().get("diagnosis.verifier")
+    predicates = build_first_registry()
     starts = model_rows(model_trace, "llm_started")
     verifier_starts = [row for row in starts if row["role"] == "diagnosis.verifier"]
     attempts = len(verifier_starts)
@@ -262,6 +266,34 @@ async def test_actual_verifier_wire_schema_and_execution(
     for attempt, (start, messages) in enumerate(requests, 1):
         system, user = (message["content"] for message in messages)
         instructions, wire_schema = system.split("\nOutput JSON Schema:\n")
+        stable, _, _ = instructions.partition("\nCORRECTIONS REQUIRED FROM A PRIOR PROPOSAL:")
+        assert stable == role.instructions.rstrip()
+        assert start["role_version"] == role.definition_version
+        for obsolete in ("stopping_rationale", "discovery_intent", "retry_obligation_refs"):
+            assert obsolete not in system
+
+        payload = json.loads(user)
+        assert TARGET in payload["exact_targets"]
+        assert payload["allowed_operations"] == [READ_BGP_PEER]
+        assert payload["allow_decisive_claims"] is True
+        assert "context" in payload and "progress" in payload
+        capabilities = payload["verification_capabilities"]
+        assert [(cap["predicate"], cap["object_type"]) for cap in capabilities] == [
+            (spec.name.value, spec.subject_type.value) for spec in predicates.specifications
+        ]
+        for cap, spec in zip(capabilities, predicates.specifications, strict=True):
+            assert cap["args"] == spec.args_model.model_json_schema()
+            assert cap["identity"] == predicates.identity_schema(spec.subject_type)
+            assert cap["proof_scope"] == spec.proof_scope
+            assert set(cap["authorized_operations"]) == (
+                set(cap["platform_read_operations"]) & set(payload["allowed_operations"])
+            )
+        [peer] = [
+            cap for cap in capabilities
+            if (cap["predicate"], cap["object_type"]) == ("EQUALS", "BGP_PEER")
+        ]
+        assert peer["checker_installed"]
+        assert peer["authorized_operations"] == [READ_BGP_PEER]
         assert start["attempt"] == attempt
         assert start["assignment_ref"] == report["assignment_ref"]
         assert start["goal_id"] == report["goal_id"]

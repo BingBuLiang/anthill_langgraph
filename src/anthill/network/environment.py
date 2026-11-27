@@ -225,6 +225,13 @@ class ContainerlabSession:
     raw_only_operations: frozenset[str] = frozenset()
     capability_probe_issues: Mapping[str, str] = field(default_factory=dict)
 
+    @property
+    def inventory_source_ref(self) -> None:
+        return None
+
+    def with_raw_outputs(self, raw_outputs: RawOutputStore) -> ContainerlabSession:
+        return replace(self, raw_outputs=raw_outputs)
+
     def adapter(self) -> ContainerlabReadGateway:
         r"""构造只读网关适配器。"""
         return ContainerlabReadGateway(
