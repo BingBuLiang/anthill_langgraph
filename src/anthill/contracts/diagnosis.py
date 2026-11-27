@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, StringConstraints
+from pydantic import Field, JsonValue, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import DiagnosisDecision
@@ -64,6 +64,21 @@ class CliReadProposal(StrictModel):
     purpose: Text
     refresh_reason: Text | None = None
     hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
+
+
+class SkillLoadProposal(StrictModel):
+    """Model-facing Skill discovery or loading proposal (Stage K1-K3)."""
+
+    skill_id: Text | None = None
+    section: Text | None = None
+    query: Text | None = None
+    purpose: Text | None = None
+
+    @model_validator(mode="after")
+    def _require_target(self) -> "SkillLoadProposal":
+        if self.skill_id is None and self.query is None:
+            raise ValueError("SkillLoadProposal requires skill_id or query")
+        return self
 
 
 class DiagnosisDecisionProposal(StrictModel):

@@ -293,6 +293,57 @@ class PackProtocolKnowledge(StrictModel):
     source: str = ""
 
 
+class SkillCatalogEntry(StrictModel):
+    """Stage K1 bounded Skill catalog entry (metadata only, no body)."""
+
+    skill_id: str
+    version: str
+    kind: Literal["vendor", "diagnostic"]
+    summary: str
+    topics: tuple[str, ...] = ()
+    references: tuple[str, ...] = ()
+    applicability_status: str
+    related_capabilities: tuple[str, ...] = ()
+    loaded_sections: tuple[str, ...] = ()
+
+
+class KnowledgeSlice(StrictModel):
+    """Stage K2/K3 bounded Skill instruction or reference slice.
+
+    Strictly isolated from ObservationRecord, EvidenceSpan, EvidenceRecord, and Finding.
+    """
+
+    skill_id: str
+    skill_version: str
+    section_id: str
+    source_ref: str
+    content_digest: str
+    applicability_status: str
+    version_verified: bool = False
+    content: str
+    truncated: bool = False
+    referenced_by_hypotheses: tuple[str, ...] = ()
+
+
+class SkillLoadFeedback(StrictModel):
+    """Feedback from the latest Host-reviewed Skill discovery/loading action."""
+
+    status: Literal[
+        "LOADED",
+        "REUSED",
+        "NOT_FOUND",
+        "SECTION_NOT_FOUND",
+        "PLATFORM_INAPPLICABLE",
+        "BUDGET_EXHAUSTED",
+        "CATALOG_SEARCHED",
+    ]
+    skill_id: str | None = None
+    section_id: str | None = None
+    applicability_status: str | None = None
+    message: str
+    matching_skills: tuple[SkillCatalogEntry, ...] = ()
+
+
 class PackCapabilityTransparency(StrictModel):
     r"""L1 能力透明投影：四个互相独立的面（P0-3）。
 
@@ -532,5 +583,10 @@ class ContextPack(StrictModel):
     retained_spans: tuple[EvidenceSpan, ...] = ()
     evidence_access_options: dict[str, JsonValue] = {}
     evidence_access_feedback: dict[str, JsonValue] | None = None
+    skill_catalog: tuple[SkillCatalogEntry, ...] = ()
+    omitted_skills: int = 0
+    knowledge_slices: tuple[KnowledgeSlice, ...] = ()
+    omitted_knowledge_slices: int = 0
+    skill_feedback: SkillLoadFeedback | None = None
     omitted_evidence: int = 0
     omitted_findings: int = 0

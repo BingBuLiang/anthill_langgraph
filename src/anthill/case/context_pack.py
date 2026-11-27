@@ -35,6 +35,7 @@ from anthill.contracts.context_pack import (
     EvidenceSummary,
     FindingSummary,
     HypothesisLineage,
+    KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
     PackContextNeeds,
@@ -46,6 +47,8 @@ from anthill.contracts.context_pack import (
     PackTaskConstraints,
     ReadFeedback,
     RelationSummary,
+    SkillCatalogEntry,
+    SkillLoadFeedback,
 )
 from anthill.contracts.enums import ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
@@ -112,6 +115,11 @@ def build_context_pack(
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
     relation_projection: RelationProjection | None = None,
+    skill_catalog: tuple[SkillCatalogEntry, ...] = (),
+    omitted_skills: int = 0,
+    knowledge_slices: tuple[KnowledgeSlice, ...] = (),
+    omitted_knowledge_slices: int = 0,
+    skill_feedback: SkillLoadFeedback | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -438,6 +446,11 @@ def build_context_pack(
         discovery_feedback=feedback,
         read_feedback=read_feedback,
         observation_summary=summaries,
+        skill_catalog=skill_catalog,
+        omitted_skills=omitted_skills,
+        knowledge_slices=knowledge_slices,
+        omitted_knowledge_slices=omitted_knowledge_slices,
+        skill_feedback=skill_feedback,
     )
     return pack.model_copy(deep=True)
 

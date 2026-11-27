@@ -159,6 +159,7 @@ async def test_read_cli_executes_without_capability_and_never_produces_evidence(
     assert exec_call[-3:] == ["vtysh", "-c", "show ip ospf neighbor json"]
 
     # Interpreter must NEVER produce EvidenceRecords for READ_CLI, even if payload is forged
+    assert obs.request is not None
     interpreter = ObservationInterpreter(containerlab_capabilities())
     result = interpreter.interpret_result(obs.request, obs)
     assert result.status is EvidenceReadStatus.UNSUPPORTED
@@ -211,11 +212,15 @@ async def test_read_cli_executes_without_capability_and_never_produces_evidence(
     feedback = access.take_feedback()
     assert feedback is not None
     access.delivered(feedback, "diagnosis:0")
+    windows = feedback["windows"]
+    assert isinstance(windows, list) and isinstance(windows[0], dict)
+    receipt_id = windows[0]["receipt_id"]
+    assert isinstance(receipt_id, str)
     assert access.execute(
         EvidenceAction(
             RetainEvidenceAction(
                 operation="retain",
-                receipt_id=feedback["windows"][0]["receipt_id"],
+                receipt_id=receipt_id,
                 byte_range=(0, len(ospf_out.encode())),
             )
         )
@@ -354,6 +359,7 @@ async def test_read_cli_timeout_and_empty_output_semantics(tmp_path: Path) -> No
     )
     assert empty_obs.status is ObservationStatus.SUCCEEDED
     assert empty_obs.normalization_status == "UNSUPPORTED"
+    assert empty_obs.request is not None
     result = ObservationInterpreter(containerlab_capabilities()).interpret_result(
         empty_obs.request, empty_obs
     )

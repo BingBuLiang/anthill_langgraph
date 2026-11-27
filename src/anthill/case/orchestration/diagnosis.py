@@ -71,7 +71,12 @@ from anthill.contracts.context_pack import (
     HypothesisLineage,
     ReadFeedback,
 )
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, DiagnosisResult
+from anthill.contracts.diagnosis import (
+    CliReadProposal,
+    DiagnosisReadProposal,
+    DiagnosisResult,
+    SkillLoadProposal,
+)
 from anthill.contracts.enums import (
     AssertionPolarity,
     BudgetResource,
@@ -125,6 +130,7 @@ from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, SkillSessionState
 from anthill.network.capabilities import (
     READ_BGP_PEER,
     READ_BGP_ROUTE,
@@ -823,6 +829,7 @@ async def run_diagnosis(
     persist_material: Callable[
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
+    skill_registry: SkillRegistry | None = None,
 ) -> CaseRunResult:
     store = trace.store
     access_limits = ACCESS_LIMITS if store is not None else {}
@@ -837,7 +844,17 @@ async def run_diagnosis(
     pending_verification: tuple[DiagnosisTurn, int] | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
+    pending_skill_load: SkillLoadProposal | None = None
     read_feedback: ReadFeedback | None = None
+    probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
+    device_platforms = frozenset(getattr(probe_gw, "_device_platforms", {}).values())
+    skill_state = SkillSessionState(
+        registry=skill_registry or DEFAULT_SKILL_REGISTRY,
+        platforms=device_platforms,
+        protocol_domains=frozenset(scope.protocol_domains),
+        capabilities=capabilities,
+        allowed_operations=frozenset(case.task.allowed_operations),
+    )
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = []
     delivered_scoping_id: str | None = None
@@ -1038,6 +1055,10 @@ async def run_diagnosis(
             *goal.boundary_devices,
         ))) if goal else ()
         projection = structural_projection(pairs)
+        skill_state.protocol_domains = frozenset(scope.protocol_domains)
+        skill_state.update_active_hypotheses(known_hypotheses)
+        skill_catalog, omitted_skills = skill_state.catalog()
+        knowledge_slices, omitted_knowledge_slices = skill_state.slices()
         result = build_context_pack(
             case=case,
             scope=scope,
@@ -1052,6 +1073,11 @@ async def run_diagnosis(
             read_feedback=read_feedback,
             observations=committed_observations,
             relation_projection=projection,
+            skill_catalog=skill_catalog,
+            omitted_skills=omitted_skills,
+            knowledge_slices=knowledge_slices,
+            omitted_knowledge_slices=omitted_knowledge_slices,
+            skill_feedback=skill_state.take_feedback(),
             discovery=(
                 discovery if discovery is not None and discovery.scope == scope
                 and discovery.context == case_context and discovery.network_view == network_context
@@ -1226,7 +1252,7 @@ async def run_diagnosis(
         turn: DiagnosisTurn, revision: int, required_stop: str | None
     ) -> JsonValue | None:
         nonlocal approved_turn, pending_verification, case, epistemic, formal_result
-        nonlocal decision_conflict, pending_read, pending_cli_read, pending_access, pending_scoping
+        nonlocal decision_conflict, pending_read, pending_cli_read, pending_skill_load, pending_access, pending_scoping
         nonlocal delivered_scoping_id
         if scoping_result is not None and scoping_result.delegation_id != delivered_scoping_id:
             trace.append("scoping_diagnosis_context", {
@@ -1537,6 +1563,7 @@ async def run_diagnosis(
         approved_turn = turn
         pending_verification = (turn, revision) if turn.verify_hypothesis else None
         pending_access = turn.inspect_evidence
+        pending_skill_load = turn.load_skill
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
         epistemic = projected
         return None
@@ -1904,6 +1931,34 @@ async def run_diagnosis(
         if access is None or approved != action:
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
         record_progress(outcome="EVIDENCE_ACCESS", new_material=access.execute(action))
+
+    def execute_load_skill(proposal: SkillLoadProposal) -> None:
+        nonlocal pending_skill_load
+        approved, pending_skill_load = pending_skill_load, None
+        if approved != proposal:
+            raise ContractViolation("SKILL_LOAD_TURN_NOT_COMMITTED")
+        if proposal.skill_id is not None:
+            fb = skill_state.load(
+                proposal.skill_id,
+                proposal.section,
+                active_hypothesis_refs=sorted(known_hypotheses),
+            )
+            trace.append("skill_loaded", {
+                "skill_id": fb.skill_id,
+                "section_id": fb.section_id,
+                "status": fb.status,
+                "applicability_status": fb.applicability_status,
+                **skill_state.metrics,
+            })
+        else:
+            assert proposal.query is not None
+            fb = skill_state.search(proposal.query)
+            trace.append("skill_discovered", {
+                "query": proposal.query,
+                "matches": len(fb.matching_skills),
+                **skill_state.metrics,
+            })
+        record_progress(outcome=f"SKILL_{fb.status}", new_material=fb.status == "LOADED")
 
     async def review_scope(request: ScopeExpansionRequest) -> str:
         nonlocal scope
@@ -2303,6 +2358,7 @@ async def run_diagnosis(
             revise_scope=review_scope,
             read_network=execute_read,
             read_cli=execute_cli_read,
+            load_skill=execute_load_skill,
             inspect_evidence=inspect_evidence,
             delegate_scoping=delegate_scoping,
             evidence_input=access.take_feedback if access else lambda: None,

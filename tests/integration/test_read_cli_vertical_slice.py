@@ -50,7 +50,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
         self,
         role: str,
         instructions: str,
-        payload: dict,
+        payload: object,
         schema: type[TModel],
     ) -> TModel:
         if role == "diagnosis.scoping":
@@ -67,6 +67,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
                 },
             })
         assert role == "diagnosis.general"
+        assert isinstance(payload, dict)
         self.calls.append(payload)
         self.general_step += 1
         pack = payload["context_pack"]

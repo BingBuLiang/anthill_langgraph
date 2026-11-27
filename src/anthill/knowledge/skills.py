@@ -1,0 +1,635 @@
+r"""Declarative Skill Registry, secure loader, and bounded session knowledge manager (SDO-P2).
+
+Design invariants:
+- Knowledge Extension is orthogonal to Semantic Extension (`CapabilityRegistry`).
+- Skills are declarative data only: they never grant CLI permissions, execute scripts,
+  register Capabilities/Predicates/Parsers, or alter Evidence/Finding/Claim truth.
+- Progressive disclosure:
+  - Stage K0: Global `SkillRegistry` metadata index (no body in model context).
+  - Stage K1: Bounded `SkillCatalogEntry` list + `search()` catalog browse.
+  - Stage K2: On-demand `SKILL.md` loading (`section=None`).
+  - Stage K3: On-demand `references/<section>.md` loading (`section=<name>`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from anthill.contracts.base import StrictModel
+from anthill.contracts.context_pack import (
+    KnowledgeSlice,
+    SkillCatalogEntry,
+    SkillLoadFeedback,
+)
+from anthill.network.capabilities import CapabilityRegistry
+
+MAX_SKILL_FILE_BYTES = 64_000
+DEFAULT_MAX_CATALOG_ENTRIES = 6
+DEFAULT_MAX_SLICE_CHARS = 2400
+DEFAULT_MAX_SKILL_CHARS = 4000
+DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS = 6000
+DEFAULT_MAX_LOAD_CALLS = 12
+
+_SAFE_SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SAFE_SECTION_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SKILL_ROOT = Path(__file__).resolve().parent / "skills"
+
+
+class SkillLoadError(ValueError):
+    """Raised when a declarative Skill resource fails validation or security checks."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {message}")
+
+
+class SkillApplicability(StrictModel):
+    vendor: str | None = None
+    os_family: str | None = None
+    os_versions: tuple[str, ...] = ()
+    protocols: tuple[str, ...] = ()
+
+
+class SkillMetadata(StrictModel):
+    skill_id: str
+    version: str
+    kind: Literal["vendor", "diagnostic"]
+    summary: str
+    applicability: SkillApplicability = SkillApplicability()
+    topics: tuple[str, ...] = ()
+    related_capabilities: tuple[str, ...] = ()
+    references: tuple[str, ...] = ()
+    source_ref: str
+    content_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedSkillDocument:
+    metadata: SkillMetadata
+    body: str
+    reference_bodies: Mapping[str, tuple[str, str, str]]  # ref -> (source_ref, digest, body)
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parse_frontmatter(raw_text: str, source_ref: str) -> tuple[dict[str, object], str]:
+    """Parse strict, safe YAML-subset frontmatter without arbitrary object deserialization."""
+    lines = raw_text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"{source_ref} missing opening '---'")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"{source_ref} missing closing '---'")
+
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    data: dict[str, object] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+        if line.startswith(" "):
+            raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"unexpected indent in {source_ref}")
+        if ":" not in line:
+            raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"invalid line {line!r}")
+        key, _, rest = line.partition(":")
+        key = key.strip()
+        val = rest.strip()
+        if val and val != "[]":
+            data[key] = _unquote(val)
+            i += 1
+            continue
+        if val == "[]":
+            data[key] = []
+            i += 1
+            continue
+
+        # Nested list or 1-level dict
+        i += 1
+        items: list[str] = []
+        mapping: dict[str, object] = {}
+        mode: Literal["list", "dict", "unknown"] = "unknown"
+        while i < len(fm_lines):
+            sub = fm_lines[i]
+            if not sub.strip() or sub.lstrip().startswith("#"):
+                i += 1
+                continue
+            if not sub.startswith("  "):
+                break
+            stripped = sub.strip()
+            if stripped.startswith("- "):
+                if mode == "dict":
+                    raise SkillLoadError("SKILL_INVALID_FRONTMATTER", "mixed dict/list")
+                mode = "list"
+                items.append(_unquote(stripped[2:].strip()))
+                i += 1
+            elif ":" in stripped:
+                if mode == "list":
+                    raise SkillLoadError("SKILL_INVALID_FRONTMATTER", "mixed list/dict")
+                mode = "dict"
+                sk, _, sv = stripped.partition(":")
+                sk = sk.strip()
+                sv = sv.strip()
+                if sv == "[]":
+                    mapping[sk] = []
+                    i += 1
+                elif sv:
+                    mapping[sk] = _unquote(sv)
+                    i += 1
+                else:
+                    # 2-level nested list inside dict (e.g. applicability.os_versions)
+                    i += 1
+                    sub_items: list[str] = []
+                    while i < len(fm_lines):
+                        sub2 = fm_lines[i]
+                        if not sub2.strip():
+                            i += 1
+                            continue
+                        if not sub2.startswith("    "):
+                            break
+                        s2 = sub2.strip()
+                        if not s2.startswith("- "):
+                            raise SkillLoadError(
+                                "SKILL_INVALID_FRONTMATTER", f"expected list item: {s2!r}"
+                            )
+                        sub_items.append(_unquote(s2[2:].strip()))
+                        i += 1
+                    mapping[sk] = sub_items
+            else:
+                raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"invalid nested line {sub!r}")
+        data[key] = mapping if mode == "dict" else items
+    return data, body
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def _read_confined_markdown(path: Path, root: Path) -> str:
+    """Safely read a markdown file strictly confined within `root`."""
+    if path.is_symlink():
+        raise SkillLoadError("SKILL_SYMLINK_FORBIDDEN", f"symlink not allowed: {path}")
+    resolved_root = root.resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(resolved_root):
+        raise SkillLoadError("SKILL_PATH_TRAVERSAL", f"path escapes skill root: {path}")
+    if resolved.suffix.lower() != ".md":
+        raise SkillLoadError("SKILL_UNSUPPORTED_FILETYPE", f"expected .md file: {path}")
+    if not resolved.is_file():
+        raise SkillLoadError("SKILL_NOT_FOUND", f"missing skill file: {path}")
+    size = resolved.stat().st_size
+    if size > MAX_SKILL_FILE_BYTES:
+        raise SkillLoadError(
+            "SKILL_FILE_TOO_LARGE",
+            f"{path.name} ({size} bytes) exceeds limit {MAX_SKILL_FILE_BYTES}",
+        )
+    return resolved.read_text(encoding="utf-8")
+
+
+class SkillRegistry:
+    """Immutable Stage-K0 index and lazy/validated Stage-K2/K3 Skill store."""
+
+    def __init__(self, documents: Mapping[str, LoadedSkillDocument]) -> None:
+        self._documents = dict(documents)
+
+    @classmethod
+    def from_directory(cls, root: Path) -> SkillRegistry:
+        if not root.exists():
+            return cls({})
+        resolved_root = root.resolve()
+        documents: dict[str, LoadedSkillDocument] = {}
+        seen_paths: set[Path] = set()
+        for skill_file in sorted(root.rglob("SKILL.md")):
+            raw = _read_confined_markdown(skill_file, resolved_root)
+            resolved_skill = skill_file.resolve()
+            if resolved_skill in seen_paths:
+                raise SkillLoadError("SKILL_CIRCULAR_REFERENCE", f"duplicate path {resolved_skill}")
+            seen_paths.add(resolved_skill)
+
+            rel_ref = resolved_skill.relative_to(resolved_root).as_posix()
+            fm, body = _parse_frontmatter(raw, rel_ref)
+            skill_id = str(fm.get("skill_id", "")).strip()
+            version = str(fm.get("version", "")).strip()
+            kind = str(fm.get("kind", "")).strip()
+            summary = str(fm.get("summary", "")).strip()
+            if not _SAFE_SKILL_ID.fullmatch(skill_id):
+                raise SkillLoadError("SKILL_INVALID_FRONTMATTER", f"invalid skill_id {skill_id!r}")
+            if not version or not summary or kind not in {"vendor", "diagnostic"}:
+                raise SkillLoadError(
+                    "SKILL_INVALID_FRONTMATTER",
+                    f"{rel_ref} requires valid version, summary, and kind",
+                )
+            if skill_id in documents:
+                raise SkillLoadError("SKILL_DUPLICATE_ID", f"duplicate skill_id {skill_id!r}")
+
+            app_raw = fm.get("applicability") or {}
+            if not isinstance(app_raw, dict):
+                raise SkillLoadError("SKILL_INVALID_FRONTMATTER", "applicability must be a mapping")
+            applicability = SkillApplicability(
+                vendor=str(app_raw["vendor"]).strip() if app_raw.get("vendor") else None,
+                os_family=str(app_raw["os_family"]).strip() if app_raw.get("os_family") else None,
+                os_versions=tuple(str(v) for v in app_raw.get("os_versions", [])),
+                protocols=tuple(str(p).lower() for p in app_raw.get("protocols", [])),
+            )
+            topics = tuple(str(t).lower() for t in (fm.get("topics") or []))
+            related_caps = tuple(str(c) for c in (fm.get("related_capabilities") or []))
+            refs = tuple(str(r) for r in (fm.get("references") or []))
+
+            ref_bodies: dict[str, tuple[str, str, str]] = {}
+            skill_dir = resolved_skill.parent
+            for ref in refs:
+                if not _SAFE_SECTION_ID.fullmatch(ref):
+                    raise SkillLoadError("SKILL_UNDECLARED_REFERENCE", f"invalid reference {ref!r}")
+                ref_path = skill_dir / "references" / f"{ref}.md"
+                if ref_path.resolve() == resolved_skill:
+                    raise SkillLoadError("SKILL_CIRCULAR_REFERENCE", f"circular ref {ref!r}")
+                ref_raw = _read_confined_markdown(ref_path, resolved_root)
+                ref_rel = ref_path.resolve().relative_to(resolved_root).as_posix()
+                _, ref_body = _parse_frontmatter(ref_raw, ref_rel)
+                ref_bodies[ref] = (ref_rel, _sha256_hex(ref_body), ref_body)
+
+            meta = SkillMetadata(
+                skill_id=skill_id,
+                version=version,
+                kind=kind,  # type: ignore[arg-type]
+                summary=summary,
+                applicability=applicability,
+                topics=topics,
+                related_capabilities=related_caps,
+                references=refs,
+                source_ref=rel_ref,
+                content_digest=_sha256_hex(body),
+            )
+            documents[skill_id] = LoadedSkillDocument(
+                metadata=meta,
+                body=body,
+                reference_bodies=ref_bodies,
+            )
+        return cls(documents)
+
+    def all_metadata(self) -> tuple[SkillMetadata, ...]:
+        return tuple(self._documents[k].metadata for k in sorted(self._documents))
+
+    def get(self, skill_id: str) -> LoadedSkillDocument | None:
+        return self._documents.get(skill_id)
+
+
+def evaluate_applicability(
+    meta: SkillMetadata,
+    *,
+    platforms: Collection[str],
+    platform_versions: Mapping[str, str | None],
+    protocol_domains: Collection[str],
+) -> tuple[str, bool]:
+    """Evaluate platform & version applicability without assuming unknown versions match."""
+    norm_platforms = {p.lower() for p in platforms if p}
+    norm_protocols = {p.lower() for p in protocol_domains if p}
+
+    if meta.kind == "diagnostic":
+        if meta.applicability.protocols and norm_protocols:
+            if not (set(meta.applicability.protocols) & norm_protocols):
+                return ("PROTOCOL_UNSCOPED", False)
+        return ("PLATFORM_AGNOSTIC", True)
+
+    target_os = (meta.applicability.os_family or "").lower()
+    if not target_os:
+        return ("PLATFORM_UNBOUND", False)
+    if norm_platforms and target_os not in norm_platforms:
+        return ("PLATFORM_MISMATCH", False)
+    if not norm_platforms:
+        return ("PLATFORM_UNKNOWN", False)
+
+    known_version = platform_versions.get(target_os)
+    if known_version is None:
+        return ("PLATFORM_MATCH_VERSION_UNKNOWN", False)
+    if not meta.applicability.os_versions:
+        return ("PLATFORM_MATCH_VERSION_UNBOUND", False)
+    if known_version in meta.applicability.os_versions:
+        return ("PLATFORM_MATCH_VERSION_MATCH", True)
+    return ("PLATFORM_MATCH_VERSION_MISMATCH", False)
+
+
+def resolve_related_capabilities(
+    meta: SkillMetadata,
+    *,
+    capabilities: CapabilityRegistry | None,
+    allowed_operations: Collection[str],
+) -> tuple[str, ...]:
+    """Resolve `related_capabilities` against actual Registry and TaskContract."""
+    if capabilities is None:
+        return ()
+    registered = set(capabilities.operations)
+    allowed = set(allowed_operations)
+    return tuple(op for op in meta.related_capabilities if op in registered and op in allowed)
+
+
+@dataclass
+class SkillSessionState:
+    """Case-scoped bounded knowledge manager (Stage K1-K3, cache, deduplication, eviction)."""
+
+    registry: SkillRegistry
+    platforms: frozenset[str] = frozenset()
+    platform_versions: dict[str, str | None] = field(default_factory=dict)
+    protocol_domains: frozenset[str] = frozenset()
+    capabilities: CapabilityRegistry | None = None
+    allowed_operations: frozenset[str] = frozenset()
+    max_catalog_entries: int = DEFAULT_MAX_CATALOG_ENTRIES
+    max_slice_chars: int = DEFAULT_MAX_SLICE_CHARS
+    max_skill_chars: int = DEFAULT_MAX_SKILL_CHARS
+    max_total_chars: int = DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS
+    max_load_calls: int = DEFAULT_MAX_LOAD_CALLS
+
+    _active_slices: dict[tuple[str, str], KnowledgeSlice] = field(default_factory=dict)
+    _lru_order: list[tuple[str, str]] = field(default_factory=list)
+    _omitted_slices: int = 0
+    _load_calls: int = 0
+    _discovery_calls: int = 0
+    _reused_calls: int = 0
+    _last_feedback: SkillLoadFeedback | None = None
+    _hypothesis_refs_by_key: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+
+    @property
+    def metrics(self) -> dict[str, int]:
+        return {
+            "skill_discovery_calls": self._discovery_calls,
+            "skill_load_calls": self._load_calls,
+            "skill_reused_calls": self._reused_calls,
+            "active_knowledge_slices": len(self._active_slices),
+            "active_knowledge_chars": sum(len(s.content) for s in self._active_slices.values()),
+            "omitted_knowledge_slices": self._omitted_slices,
+        }
+
+    def _catalog_entry(self, meta: SkillMetadata) -> SkillCatalogEntry:
+        app_status, _ = evaluate_applicability(
+            meta,
+            platforms=self.platforms,
+            platform_versions=self.platform_versions,
+            protocol_domains=self.protocol_domains,
+        )
+        loaded_sections = tuple(
+            sec for (sid, sec) in self._active_slices if sid == meta.skill_id
+        )
+        return SkillCatalogEntry(
+            skill_id=meta.skill_id,
+            version=meta.version,
+            kind=meta.kind,
+            summary=meta.summary,
+            topics=meta.topics,
+            references=meta.references,
+            applicability_status=app_status,
+            related_capabilities=resolve_related_capabilities(
+                meta, capabilities=self.capabilities, allowed_operations=self.allowed_operations
+            ),
+            loaded_sections=loaded_sections,
+        )
+
+    def _relevance_score(self, meta: SkillMetadata) -> tuple[int, str]:
+        app_status, _ = evaluate_applicability(
+            meta,
+            platforms=self.platforms,
+            platform_versions=self.platform_versions,
+            protocol_domains=self.protocol_domains,
+        )
+        score = 0
+        if app_status == "PLATFORM_MISMATCH":
+            score -= 10
+        elif app_status.startswith("PLATFORM_MATCH"):
+            score += 5
+        elif app_status == "PLATFORM_AGNOSTIC":
+            score += 3
+        if set(meta.topics) & self.protocol_domains:
+            score += 4
+        return (-score, meta.skill_id)
+
+    def catalog(self) -> tuple[tuple[SkillCatalogEntry, ...], int]:
+        metas = sorted(self.registry.all_metadata(), key=self._relevance_score)
+        relevant = [
+            self._catalog_entry(m)
+            for m in metas
+            if self._relevance_score(m)[0] < 10
+        ]
+        visible = tuple(relevant[: self.max_catalog_entries])
+        omitted = max(0, len(metas) - len(visible))
+        return visible, omitted
+
+    def slices(self) -> tuple[tuple[KnowledgeSlice, ...], int]:
+        ordered = []
+        for key in self._lru_order:
+            s = self._active_slices.get(key)
+            if s is not None:
+                refs = tuple(sorted(self._hypothesis_refs_by_key.get(key, set())))
+                ordered.append(s.model_copy(update={"referenced_by_hypotheses": refs}))
+        return tuple(ordered), self._omitted_slices
+
+    def take_feedback(self) -> SkillLoadFeedback | None:
+        return self._last_feedback
+
+    def update_active_hypotheses(self, active_refs: Collection[str]) -> None:
+        """Retain shared slices as long as any active hypothesis still references them."""
+        active_set = set(active_refs)
+        for key in list(self._hypothesis_refs_by_key):
+            self._hypothesis_refs_by_key[key] &= active_set
+
+    def search(self, query: str) -> SkillLoadFeedback:
+        self._discovery_calls += 1
+        q = query.strip().lower()
+        matches: list[SkillCatalogEntry] = []
+        for meta in self.registry.all_metadata():
+            haystack = " ".join(
+                (meta.skill_id, meta.summary, *meta.topics, *meta.references)
+            ).lower()
+            if q in haystack:
+                matches.append(self._catalog_entry(meta))
+        fb = SkillLoadFeedback(
+            status="CATALOG_SEARCHED",
+            message=f"Found {len(matches)} skill(s) matching {query!r}.",
+            matching_skills=tuple(matches[: self.max_catalog_entries]),
+        )
+        self._last_feedback = fb
+        return fb
+
+    def load(
+        self,
+        skill_id: str,
+        section: str | None = None,
+        *,
+        active_hypothesis_refs: Collection[str] = (),
+    ) -> SkillLoadFeedback:
+        if not _SAFE_SKILL_ID.fullmatch(skill_id):
+            fb = SkillLoadFeedback(
+                status="NOT_FOUND",
+                skill_id=skill_id,
+                section_id=section,
+                message=f"Invalid or unknown skill_id {skill_id!r}.",
+            )
+            self._last_feedback = fb
+            return fb
+
+        doc = self.registry.get(skill_id)
+        if doc is None:
+            fb = SkillLoadFeedback(
+                status="NOT_FOUND",
+                skill_id=skill_id,
+                section_id=section,
+                message=f"Skill {skill_id!r} is not registered.",
+            )
+            self._last_feedback = fb
+            return fb
+
+        app_status, version_verified = evaluate_applicability(
+            doc.metadata,
+            platforms=self.platforms,
+            platform_versions=self.platform_versions,
+            protocol_domains=self.protocol_domains,
+        )
+        if app_status == "PLATFORM_MISMATCH":
+            fb = SkillLoadFeedback(
+                status="PLATFORM_INAPPLICABLE",
+                skill_id=skill_id,
+                section_id=section,
+                applicability_status=app_status,
+                message=f"Skill {skill_id!r} does not apply to target device platform(s).",
+            )
+            self._last_feedback = fb
+            return fb
+
+        section_id = section if section is not None else "SKILL"
+        if section is not None:
+            if not _SAFE_SECTION_ID.fullmatch(section) or section not in doc.reference_bodies:
+                fb = SkillLoadFeedback(
+                    status="SECTION_NOT_FOUND",
+                    skill_id=skill_id,
+                    section_id=section,
+                    applicability_status=app_status,
+                    message=f"Section {section!r} is not declared in skill {skill_id!r}.",
+                )
+                self._last_feedback = fb
+                return fb
+            source_ref, digest, body = doc.reference_bodies[section]
+        else:
+            source_ref = doc.metadata.source_ref
+            digest = doc.metadata.content_digest
+            body = doc.body
+
+        key = (skill_id, section_id)
+        existing = self._active_slices.get(key)
+        if (
+            existing is not None
+            and existing.skill_version == doc.metadata.version
+            and existing.content_digest == digest
+        ):
+            self._reused_calls += 1
+            self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
+            if key in self._lru_order:
+                self._lru_order.remove(key)
+            self._lru_order.append(key)
+            fb = SkillLoadFeedback(
+                status="REUSED",
+                skill_id=skill_id,
+                section_id=section_id,
+                applicability_status=app_status,
+                message=f"Reused active knowledge slice {skill_id}:{section_id}.",
+            )
+            self._last_feedback = fb
+            return fb
+
+        if self._load_calls >= self.max_load_calls:
+            fb = SkillLoadFeedback(
+                status="BUDGET_EXHAUSTED",
+                skill_id=skill_id,
+                section_id=section_id,
+                applicability_status=app_status,
+                message="Skill load call budget exhausted for this Case.",
+            )
+            self._last_feedback = fb
+            return fb
+
+        # Enforce per-slice and per-skill projection bounds
+        skill_used = sum(
+            len(s.content)
+            for (sid, _), s in self._active_slices.items()
+            if sid == skill_id and (sid, _) != key
+        )
+        allowed_chars = min(self.max_slice_chars, max(0, self.max_skill_chars - skill_used))
+        if allowed_chars == 0:
+            fb = SkillLoadFeedback(
+                status="BUDGET_EXHAUSTED",
+                skill_id=skill_id,
+                section_id=section_id,
+                applicability_status=app_status,
+                message=f"Per-skill projection budget exhausted for {skill_id!r}.",
+            )
+            self._last_feedback = fb
+            return fb
+
+        truncated = len(body) > allowed_chars
+        projected_text = body[:allowed_chars]
+
+        # Evict unreferenced LRU slices if total knowledge budget would be exceeded
+        while (
+            sum(len(s.content) for k, s in self._active_slices.items() if k != key)
+            + len(projected_text)
+            > self.max_total_chars
+        ):
+            evict_key = next(
+                (
+                    k
+                    for k in self._lru_order
+                    if k != key and not self._hypothesis_refs_by_key.get(k)
+                ),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next((k for k in self._lru_order if k != key), None)
+            if evict_key is None:
+                break
+            self._active_slices.pop(evict_key, None)
+            self._lru_order.remove(evict_key)
+            self._omitted_slices += 1
+
+        new_slice = KnowledgeSlice(
+            skill_id=skill_id,
+            skill_version=doc.metadata.version,
+            section_id=section_id,
+            source_ref=source_ref,
+            content_digest=digest,
+            applicability_status=app_status,
+            version_verified=version_verified,
+            content=projected_text,
+            truncated=truncated,
+            referenced_by_hypotheses=tuple(sorted(active_hypothesis_refs)),
+        )
+        self._load_calls += 1
+        self._active_slices[key] = new_slice
+        self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
+        if key in self._lru_order:
+            self._lru_order.remove(key)
+        self._lru_order.append(key)
+
+        fb = SkillLoadFeedback(
+            status="LOADED",
+            skill_id=skill_id,
+            section_id=section_id,
+            applicability_status=app_status,
+            message=f"Loaded {skill_id}:{section_id} ({app_status}).",
+        )
+        self._last_feedback = fb
+        return fb
+
+
+DEFAULT_SKILL_REGISTRY = SkillRegistry.from_directory(_SKILL_ROOT)
