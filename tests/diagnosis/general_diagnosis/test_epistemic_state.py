@@ -26,12 +26,15 @@ Host 当时有全部数据知道该未知已被直接回答，却没有一条**�
 
 from types import SimpleNamespace
 
+import pytest
+
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.context_pack import (
     ContextPack,
     ContextPackFocus,
     EpistemicStateSummary,
 )
+from anthill.contracts.errors import ContractViolation
 
 _RTR = "rtr-1"
 _POL = "POL-1"
@@ -181,18 +184,17 @@ def test_resolution_ignores_undeclared_unknowns() -> None:
     assert state.unresolved_critical_unknowns == ()
 
 
-def test_redeclaration_after_resolution_reopens_but_keeps_decision() -> None:
+def test_redeclaration_after_resolution_preserves_decision() -> None:
     state = EpistemicState(case_id="case:p1")
     unknown = _unknown()
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(unknown,)), revision=1)
     state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
-    # 同一形态重申（Agent 仍认为关键）→ 重开，但不抹掉历史决议。
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(unknown,)), revision=3)
     (entry,) = state.summary().critical_unknowns
-    assert entry.status == "OPEN"
+    assert entry.status == "RESOLVED"
     assert len(entry.resolutions) == 1
     assert entry.resolutions[0].revision == 2
-    assert state.unresolved_critical_unknowns == (_CU,)
+    assert state.unresolved_critical_unknowns == ()
 
 
 def test_reformulation_keeps_question_history_and_reopens() -> None:
@@ -202,8 +204,9 @@ def test_reformulation_keeps_question_history_and_reopens() -> None:
     )
     state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     new_form = _unknown(
-        question=f"does {_POL} also drop the longer-prefix variant?"
+        question=f"does the inbound policy {_POL} drop the exact advertised {_PREFIX}?"
     )
+    new_form.revision_reason = "Clarify the direction and exact-match scope"
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(new_form,)), revision=4)
     (entry,) = state.summary().critical_unknowns
     # 演变历史完整；新形态未被同样直接回答过 → 回 OPEN；旧决议仍在。
@@ -213,24 +216,72 @@ def test_reformulation_keeps_question_history_and_reopens() -> None:
     assert len(entry.resolutions) == 1
 
 
-def test_reformulation_right_after_resolution_is_not_resolved() -> None:
-    """改写成新形态后，旧决议不能冒充新形态已被回答。"""
+def test_new_question_does_not_overwrite_existing_identity() -> None:
     state = EpistemicState(case_id="case:p1")
     state.record_turn(
         _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
     )
     state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
+    before = state.summary().critical_unknowns[0]
+    with pytest.raises(ContractViolation, match="QUESTION_REVISION_REQUIRED"):
+        state.record_turn(
+            _turn(hypotheses=(), unknowns=(_unknown(question="What is the peer state?"),)),
+            revision=3,
+        )
     state.record_turn(
-        _turn(
-            hypotheses=(_hypothesis(),),
-            unknowns=(_unknown(question="different question now"),),
-        ),
-        revision=3,
+        _turn(hypotheses=(), unknowns=(_unknown("q-peer", question="What is the peer state?"),)),
+        revision=4,
     )
-    (entry,) = state.summary().critical_unknowns
-    assert entry.status == "OPEN"
-    # 决议仍记录着它当时回答的问题形态，不留歧义。
-    assert entry.resolutions[0].question == _unknown().question
+    after = {row.ref: row for row in state.summary().critical_unknowns}
+    assert after[_CU] == before
+    assert after["q-peer"].question_id != before.question_id
+
+
+def test_question_drop_is_replayable_and_does_not_discharge_formal_obligation() -> None:
+    state = EpistemicState(case_id="case:p1")
+    first = {"hypotheses": [], "critical_unknowns": [{
+        "ref": _CU, "question": _unknown().question, "hypothesis_refs": [_H1],
+    }]}
+    dropped = {"hypotheses": [], "question_dispositions": [{
+        "question_ref": _CU, "outcome": "DROPPED", "reason": "Another direction is more useful",
+    }]}
+    state.record_turn(first, revision=1)
+    before = state.summary().critical_unknowns[0]
+    state.record_turn(dropped, revision=2)
+    current = state.summary().critical_unknowns[0]
+    assert current.question_id == before.question_id
+    assert current.disposition == "DROPPED"
+    assert current.status == "OPEN"
+    assert state.unresolved_critical_unknowns == (_CU,)
+
+    restored = EpistemicState(case_id="case:p1")
+    restored.record_turn(first, revision=1)
+    restored.record_turn(dropped, revision=2)
+    assert restored.summary() == state.summary()
+
+    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=3)
+    state.refresh_resolutions(frozenset())
+    stale = state.summary().critical_unknowns[0]
+    assert stale.status == "STALE"
+    assert stale.disposition == "DROPPED"
+
+
+def test_ordinary_answer_reopens_when_its_basis_becomes_unavailable() -> None:
+    state = EpistemicState(case_id="case:p1")
+    state.record_turn(_turn(hypotheses=(), unknowns=(_unknown(),)), revision=1)
+    state.record_question_dispositions([{
+        "question_ref": _CU, "outcome": "ANSWERED", "answer": "The route exists.",
+        "reason": "The current route query found it.", "basis_refs": ["ev:route"],
+    }], revision=2)
+    state.refresh_question_answers(lambda ref: ref == "ev:route")
+    answer = state.summary().critical_unknowns[0]
+    assert (answer.disposition, answer.status) == ("ANSWERED", "OPEN")
+    assert answer.answer_basis_refs == ("ev:route",)
+    state.refresh_question_answers(lambda _: False)
+    reopened = state.summary().critical_unknowns[0]
+    assert (reopened.disposition, reopened.status) == ("OPEN", "OPEN")
+    assert reopened.question_id == answer.question_id
+    assert reopened.answer is None and not reopened.answer_basis_refs
 
 
 # --------------------------------------------------------------------------- #
@@ -376,8 +427,7 @@ def test_capability_block_skips_undeclared_refs_and_keeps_history() -> None:
     assert unknown.blocked_reason == "UNSUPPORTED_SEMANTICS"
 
 
-def test_redeclaring_a_blocked_unknown_reopens_it_for_retry() -> None:
-    """同形态重申 → 回到 `OPEN` 并清除阻塞理由（能力可能已补齐，应重新尝试）。"""
+def test_redeclaring_a_blocked_unknown_preserves_the_limitation() -> None:
     state = EpistemicState(case_id="case:p1")
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
     state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
@@ -385,8 +435,8 @@ def test_redeclaring_a_blocked_unknown_reopens_it_for_retry() -> None:
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=3)
 
     (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "OPEN"
-    assert unknown.blocked_reason is None
+    assert unknown.status == "BLOCKED"
+    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"
 
 
 def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
@@ -394,11 +444,13 @@ def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
     state = EpistemicState(case_id="case:p1")
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
     state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
+    refinement = _unknown(question=f"does the attached policy {_POL} drop {_PREFIX}?")
+    refinement.revision_reason = "Specify the attachment"
 
     state.record_turn(
         _turn(
             hypotheses=(_hypothesis(),),
-            unknowns=(_unknown(question="is the peer session established instead?"),),
+            unknowns=(refinement,),
         ),
         revision=3,
     )
@@ -406,7 +458,7 @@ def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
     (unknown,) = state.summary().critical_unknowns
     assert unknown.status == "OPEN"
     assert unknown.blocked_reason is None
-    assert unknown.questions[-1] == "is the peer session established instead?"
+    assert unknown.questions[-1] == refinement.question
 
 
 def test_blocked_status_survives_serialization_round_trip() -> None:

@@ -24,7 +24,7 @@ from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.context_pack import ContextEpochs, QuestionInvestigationResult
 from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.findings import VerificationFinding
@@ -66,6 +66,7 @@ def recover_epistemic_projection(
     history: dict[str, tuple[EpistemicCommit, VerificationReport | None]] = {}
     knowledge: dict[tuple[str, str], KnowledgeProjection] = {}
     general_delivered: set[str] = set()
+    general_receipts: dict[str, dict[str, JsonValue]] = {}
     limitations: list[str] = []
     history_valid = True
 
@@ -84,10 +85,28 @@ def recover_epistemic_projection(
                             for row in cast(list[JsonValue], payload.get("hypotheses", []))
                             if isinstance(row, dict)
                         ],
-                    }, revision=revision)
+                    }, revision=revision, legacy_questions="question_schema_version" not in payload)
                 else:
                     history_valid = False
                     limitations.append(f"LEGACY_TURN_REVISION_UNAVAILABLE:{index}")
+            if kind == "diagnosis_question_disposition":
+                state.record_question_dispositions(
+                    cast(list[dict[str, Any]], payload["question_dispositions"]),
+                    cast(int, payload["diagnosis_revision"]),
+                )
+            if kind == "evidence_window_delivered" and (
+                payload.get("substantive") is True
+                and str(payload.get("actor", "")).startswith("diagnosis.general:")
+                and isinstance(receipt_id := payload.get("receipt_id"), str)
+            ):
+                general_receipts[f"receipt:{receipt_id}"] = payload
+            if kind in {
+                "diagnosis_read", "diagnosis_turn_rejected", "evidence_access",
+                "diagnosis_verification_feedback",
+            } and (
+                result := payload.get("question_result")
+            ) is not None:
+                state.record_question_result(QuestionInvestigationResult.model_validate(result))
             if kind == "skill_loaded" and payload.get("knowledge_projection"):
                 item = KnowledgeProjection.model_validate(payload["knowledge_projection"])
                 if not isinstance(actor := payload.get("actor"), str) or not item.integrity_ok():
@@ -450,10 +469,42 @@ def recover_epistemic_projection(
         })
     material_seconds = perf_counter() - material_started - aggregate_seconds
     graph_started = perf_counter()
-    state.refresh_resolutions(frozenset(
+    terminal_findings = frozenset(
         ref for ref, (_, row) in current_findings.items()
         if row.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
-    ))
+    )
+    state.refresh_resolutions(terminal_findings)
+
+    def question_basis_current(ref: str) -> bool:
+        if ref in terminal_findings:
+            return True
+        receipt = general_receipts.get(ref)
+        span = all_spans.get(ref)
+        if receipt is None and span is None:
+            return evidence_issue(ref, freshness_seconds) is None
+        if not allow_raw:
+            return False
+        material = receipt if receipt is not None else span.model_dump(mode="json")
+        origin = material["observation_id"]
+        if not isinstance(origin, str) or observation_issue(origin, freshness_seconds):
+            return False
+        source = observations[origin]
+        if source.status.value != "SUCCEEDED" or material["stream"] != "stdout":
+            return False
+        blob = next((row for row in source.raw_output_refs if row.stream == "stdout"), None)
+        start, end = material["start_byte"], material["end_byte"]
+        if blob is None or blob.digest != material["blob_digest"] or (
+            type(start) is not int or type(end) is not int
+        ):
+            return False
+        try:
+            return sha256(archive.read_range(
+                blob.digest, blob.captured_bytes, start, end,
+            ).data).hexdigest() == material["slice_digest"]
+        except RawOutputError:
+            return False
+
+    state.refresh_question_answers(question_basis_current)
     summary = state.summary()
     hypothesis_rows = []
     for row in summary.hypotheses:

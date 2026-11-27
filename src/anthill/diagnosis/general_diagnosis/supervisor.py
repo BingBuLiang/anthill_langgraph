@@ -184,13 +184,32 @@ class CriticalUnknown(StrictModel):
     ref: ProposalText = Field(max_length=64)
     question: ProposalText = Field(max_length=600)
     hypothesis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
+    investigation_value: ProposalText | None = Field(default=None, max_length=400)
+    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    revision_reason: ProposalText | None = Field(default=None, max_length=400)
     observation_operation: ProposalText | None = Field(default=None, max_length=80)
+
+
+class QuestionDisposition(StrictModel):
+    question_ref: ProposalText | None = Field(default=None, max_length=64)
+    outcome: Literal["ANSWERED", "OPEN", "NOT_APPLICABLE", "NO_CHANGE", "DROPPED"]
+    reason: ProposalText = Field(max_length=600)
+    answer: ProposalText | None = Field(default=None, max_length=600)
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+
+    @model_validator(mode="after")
+    def answered_has_basis(self) -> Self:
+        if self.outcome == "ANSWERED" and (not self.answer or not self.basis_refs):
+            raise ValueError("ANSWERED requires an answer and material basis_refs")
+        return self
 
 
 class DiagnosisTurn(StrictModel):
     hypotheses: tuple[Hypothesis, ...] = Field(max_length=4)
     candidate_interpretations: tuple[CandidateInterpretation, ...] = Field(default=(), max_length=8)
-    critical_unknowns: tuple[CriticalUnknown, ...] = Field(max_length=6)
+    critical_unknowns: tuple[CriticalUnknown, ...] = Field(default=(), max_length=6)
+    question_dispositions: tuple[QuestionDisposition, ...] = Field(default=(), max_length=6)
+    investigate_question: ProposalText | None = Field(default=None, max_length=64)
     verify_hypothesis: VerificationCall | None = None
     revise_scope: ScopeExpansionRequest | None = None
     read_network: DiagnosisReadProposal | None = None
@@ -401,7 +420,12 @@ class GeneralDiagnosisAgent:
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,
-                        "context_pack": pack.model_dump(mode="json", exclude_defaults=True),
+                        "context_pack": pack.model_dump(
+                            mode="json", exclude_defaults=True,
+                            exclude={"epistemic_state": {"critical_unknowns": {
+                                "__all__": {"questions", "resolutions"},
+                            }}},
+                        ),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
@@ -411,7 +435,9 @@ class GeneralDiagnosisAgent:
                             for item in pack.available_capabilities
                             if item.operation in verification_operations
                         ),
-                        "previous_turn": previous,
+                        "previous_turn": previous.model_dump(
+                            mode="json", exclude={"critical_unknowns", "question_dispositions"},
+                        ) if previous else None,
                         "unavailable_hypothesis_findings": unavailable,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,

@@ -1,42 +1,15 @@
-r"""L4-P1 假设与关键未知的**持久认识状态**（宿主侧确定性累加）。
+"""Host-owned hypothesis and question state projected from committed diagnosis events.
 
-当前主循环里假设/未知的跨轮状态只存在于两处短命对象：
-
-- `known_hypotheses`：只是一组 ref，不含任何档位/依据；
-- `approved_turn`：只是“上一轮”的完整 `DiagnosisTurn`，再往前全部沉没在
-  `DiagnosisTrace` 事件里，`ContextPack` 不消费、Agent 看不到历史。
-
-本模块补上缺失的 **Case 级认识状态**，但它**不是新的并行状态库**，而是对
-两个既有权威来源的确定性投影：
-
-- 经 `_review_turn` 受理的 `DiagnosisTurn`（假设/关键未知的唯一声明入口）；
-- 已提交的 `VerificationReport`（关键未知“是否已被直接回答”的唯一判定入口）。
-
-因此生命周期完全由宿主导、与模型自述无关：模型不能把自己的 `assessment`
-当作“已解决”，必须等到一条引用该 CU 的 Goal 返回终结 Finding 才算
-`RESOLVED`。这正是 INV-12 的对称方向在状态上的落地：**验证成功才能改判
-关键未知已解决**。
-
-状态转换（确定性，全部在宿主内完成）：
-
-- 假设 `HypothesisTrack`：首次出现建轨；之后每次受理都 upsert 快照，档位/
-  依据/归因有变化时向 `revisions` 追加；历史永不被覆盖。
-- 关键未知 `CriticalUnknownTrack`（每条 ref 一条轨，永不丢）：
-  - 首次出现 → `OPEN`，记录起始问题；
-  - 验证决议（`record_resolution`）直接引用该 ref → `RESOLVED`，保存决议
-    （`(revision, 当时的问题, finding_refs)`）；
-  - `RESOLVED` 之后若仍以相同问题被声明为关键 → 回到 `OPEN`（重开），但
-    **保留**历史决议（不抹掉“它曾经被直接回答过”）；
-  - 问题/绑定前提被改写成新形态（同 ref 不同 question/refs/op）→ 新形态
-    状态回 `OPEN`（新问题未被同样直接回答过），`questions` 记录该演变，
-    旧决议仍在 `resolutions` 里按 revision 可查。
+Ordinary answers and drops are independent from formal verification resolutions.
+Replay preserves accepted question identity, revisions, results, and dispositions.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import TypeAdapter
 
@@ -46,6 +19,8 @@ from anthill.contracts.context_pack import (
     EpistemicStateSummary,
     HypothesisAssessmentAudit,
     HypothesisStateSummary,
+    QuestionActionLink,
+    QuestionInvestigationResult,
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.goals import VerificationAssignment
@@ -168,11 +143,19 @@ class _HypothesisTrack:
 @dataclass(slots=True)
 class _CriticalUnknownTrack:
     ref: str
+    question_id: str
     first_revision: int
     last_revision: int
     questions: list[str] = field(default_factory=list)
     hypothesis_refs: tuple[str, ...] = ()
     observation_operation: str | None = None
+    investigation_value: str | None = None
+    target_objects: tuple[str, ...] = ()
+    disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
+    disposition_reason: str | None = None
+    answer: str | None = None
+    answer_basis_refs: tuple[str, ...] = ()
+    latest_investigation: QuestionInvestigationResult | None = None
     status: _CriticalUnknownStatus = _CU_OPEN
     blocked_reason: str | None = None
     resolutions: list[CriticalUnknownResolution] = field(default_factory=list)
@@ -235,7 +218,7 @@ class EpistemicState:
     # 写入：来自受理的 DiagnosisTurn（唯一声明入口）
     # ------------------------------------------------------------------ #
 
-    def record_turn(self, turn: Any, *, revision: int) -> None:
+    def record_turn(self, turn: Any, *, revision: int, legacy_questions: bool = False) -> None:
         """受理一轮 `DiagnosisTurn`：upsert 假设快照与关键未知生命周期。
 
         `turn` 只用到 `.hypotheses`（ref/assessment/rationale/finding_refs/
@@ -247,10 +230,13 @@ class EpistemicState:
             hypotheses = turn.get("hypotheses", ())
             unknowns = turn.get("critical_unknowns", ())
             interps = turn.get("candidate_interpretations", ())
+            dispositions = turn.get("question_dispositions", ())
         else:
             hypotheses = turn.hypotheses
             unknowns = turn.critical_unknowns
             interps = getattr(turn, "candidate_interpretations", ())
+            dispositions = getattr(turn, "question_dispositions", ())
+        self._record_questions(unknowns, dispositions, revision, legacy=legacy_questions)
         declared = {}
         for interp in interps:
             if isinstance(interp, dict):
@@ -449,52 +435,129 @@ class EpistemicState:
                         ),
                     )
                 )
+    def _record_questions(
+        self, unknowns: Iterable[Any], dispositions: Iterable[Any], revision: int,
+        *, legacy: bool,
+    ) -> None:
+        pending: dict[str, _CriticalUnknownTrack] = {}
         for unknown in unknowns:
             if isinstance(unknown, dict):
                 ref = unknown["ref"]
                 question = unknown["question"]
                 refs = tuple(unknown.get("hypothesis_refs", ()))
                 operation = unknown.get("observation_operation")
+                value = unknown.get("investigation_value")
+                objects = tuple(unknown.get("target_objects", ()))
+                reason = unknown.get("revision_reason")
             else:
                 ref = unknown.ref
                 question = unknown.question
                 refs = tuple(unknown.hypothesis_refs)
                 operation = unknown.observation_operation
+                value = getattr(unknown, "investigation_value", None)
+                objects = tuple(getattr(unknown, "target_objects", ()))
+                reason = getattr(unknown, "revision_reason", None)
             track = self._critical_unknowns.get(ref)
             if track is None:
-                self._critical_unknowns[ref] = _CriticalUnknownTrack(
+                if reason:
+                    raise ContractViolation(f"QUESTION_REVISION_UNKNOWN_REF: {ref}")
+                pending[ref] = _CriticalUnknownTrack(
                     ref=ref,
+                    question_id=f"question:{uuid5(NAMESPACE_URL, f'{self.case_id}/{ref}').hex}",
                     first_revision=revision,
                     last_revision=revision,
                     questions=[question],
                     hypothesis_refs=refs,
                     observation_operation=operation,
+                    investigation_value=value,
+                    target_objects=objects,
                 )
                 continue
             reformulated = (
                 track.question != question
-                or track.hypothesis_refs != refs
-                or track.observation_operation != operation
+                or set(track.hypothesis_refs) != set(refs)
+                or ((legacy or operation is not None) and track.observation_operation != operation)
             )
-            track.last_revision = revision
+            if not legacy:
+                if objects and set(objects) != set(track.target_objects):
+                    raise ContractViolation(f"QUESTION_TARGET_CHANGED: {ref}; use a new ref")
+                if reformulated and not reason:
+                    raise ContractViolation(
+                        f"QUESTION_REVISION_REQUIRED: {ref}; use a new ref for a different question, "
+                        "or supply revision_reason for a refinement of the same question"
+                    )
             if reformulated:
-                # 新形态未被同样直接回答过：历史保留在 questions/resolutions。
-                track.questions.append(question)
-                track.hypothesis_refs = refs
-                track.observation_operation = operation
-                track.status = _CU_OPEN
-                # 形态变了，旧形态的阻塞理由不再适用（不得张冠李戴到新问题上）。
-                track.blocked_reason = None
-                continue
-            # 同形态重申：若曾被直接回答过，视为“仍然关键”而重开，决议保留。
-            # 曾被能力缺口阻塞的同样回到 `OPEN`：Agent 重新把问题提上台面，
-            # 宿主应当**重新尝试**（能力可能已补齐），而不是继承上一轮的阻塞结论。
-            if track.status in {_CU_RESOLVED, _CU_BLOCKED}:
-                track.status = _CU_OPEN
-            track.blocked_reason = None
+                pending[ref] = replace(
+                    track, questions=[*track.questions, question], hypothesis_refs=refs,
+                    investigation_value=value or track.investigation_value,
+                    observation_operation=operation if legacy or operation else track.observation_operation,
+                    last_revision=revision, status=_CU_OPEN, blocked_reason=None,
+                    disposition="OPEN", disposition_reason=None,
+                    answer=None, answer_basis_refs=(),
+                    latest_investigation=None,
+                )
+            elif legacy:
+                pending[ref] = replace(
+                    track, last_revision=revision,
+                    status=_CU_OPEN if track.status in {_CU_RESOLVED, _CU_BLOCKED} else track.status,
+                    blocked_reason=None,
+                )
+            elif value:
+                pending[ref] = replace(
+                    track, investigation_value=value or track.investigation_value,
+                )
+        seen: set[str] = set()
+        for item in dispositions:
+            data = item if isinstance(item, dict) else item.model_dump()
+            ref = data["question_ref"]
+            track = pending.get(ref) or self._critical_unknowns.get(ref)
+            if track is None or ref in seen:
+                raise ContractViolation(f"INVALID_QUESTION_DISPOSITION_REF: {ref}")
+            seen.add(ref)
+            if data["outcome"] in {"ANSWERED", "OPEN", "DROPPED"}:
+                pending[ref] = replace(
+                    track, disposition=data["outcome"], disposition_reason=data["reason"],
+                    answer=data.get("answer") if data["outcome"] == "ANSWERED" else None,
+                    answer_basis_refs=tuple(data.get("basis_refs", ()))
+                    if data["outcome"] == "ANSWERED" else (),
+                    last_revision=revision,
+                )
+        self._critical_unknowns.update(pending)
+
+    def record_question_dispositions(
+        self, dispositions: Iterable[dict[str, Any]], revision: int,
+    ) -> None:
+        """Apply Host-reviewed ordinary judgments without modifying formal status."""
+        self._record_questions((), dispositions, revision, legacy=False)
+
+    def refresh_question_answers(self, current: Callable[[str], bool]) -> None:
+        for track in self._critical_unknowns.values():
+            if track.disposition == "ANSWERED" and not (
+                track.answer_basis_refs and all(current(ref) for ref in track.answer_basis_refs)
+            ):
+                track.disposition = "OPEN"
+                track.disposition_reason = "ANSWER_BASIS_NO_LONGER_APPLICABLE"
+                track.answer = None
+                track.answer_basis_refs = ()
+
+    def link_question(
+        self, ref: str, revision: int, action: str,
+    ) -> QuestionActionLink:
+        track = self._critical_unknowns.get(ref)
+        if track is None or track.disposition == "DROPPED":
+            raise ContractViolation(f"INVALID_INVESTIGATION_QUESTION_REF: {ref}")
+        return QuestionActionLink(
+            action_ref=f"diagnosis:{self.case_id}:{revision}", question_id=track.question_id,
+            question_ref=ref, revision=revision, action=action,
+        )
+
+    def record_question_result(self, result: QuestionInvestigationResult) -> None:
+        track = self._critical_unknowns.get(result.link.question_ref)
+        if track is not None and track.question_id == result.link.question_id:
+            track.latest_investigation = result
 
     # ------------------------------------------------------------------ #
-    # 写入：来自已提交验证决议（唯一判定入口）
+    # Formal transitions from committed verification
     # ------------------------------------------------------------------ #
 
     def record_resolution(
@@ -610,10 +673,18 @@ class EpistemicState:
         unknowns = tuple(
             CriticalUnknownStateSummary(
                 ref=track.ref,
+                question_id=track.question_id,
                 questions=tuple(track.questions),
                 question=track.question,
                 hypothesis_refs=track.hypothesis_refs,
                 observation_operation=track.observation_operation,
+                investigation_value=track.investigation_value,
+                target_objects=track.target_objects,
+                disposition=track.disposition,
+                disposition_reason=track.disposition_reason,
+                answer=track.answer,
+                answer_basis_refs=track.answer_basis_refs,
+                latest_investigation=track.latest_investigation,
                 status=track.status,
                 blocked_reason=track.blocked_reason,
                 first_revision=track.first_revision,

@@ -114,6 +114,23 @@ def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
     assert access(case_record=other).archived_stdout_hint(observation_id) is None
 
 
+def test_ordinary_raw_basis_requires_actual_delivery_to_the_same_actor(archive) -> None:
+    record, access, _, _ = archive
+    observation = record("obs:ordinary-basis", b"physical interface is up")
+    session = access()
+    response = perform(
+        session, operation="read", observation_ids=[observation.observation_id],
+        stream="stdout", line=1,
+    )
+    receipt_id = response["windows"][0]["receipt_id"]
+    assert not session.delivered_answer_receipts(observation.observation_id)
+    session.delivered(response, "diagnosis:1")
+    canonical = (f"receipt:{receipt_id}",)
+    assert session.delivered_answer_receipts(observation.observation_id) == canonical
+    assert session.delivered_answer_receipts(receipt_id) == canonical
+    assert not access(actor="another-agent").delivered_answer_receipts(receipt_id)
+
+
 def perform(session, **params):
     session.execute(EvidenceAction.model_validate(params))
     feedback = session.take_feedback()

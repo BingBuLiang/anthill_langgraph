@@ -63,6 +63,12 @@ class RawObservationAlreadyAvailable(ContractViolation):
         self.request = request
 
 
+class DiagnosisReadAlreadyObserved(ContractViolation):
+    def __init__(self, evidence_refs: tuple[str, ...]) -> None:
+        super().__init__("DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or explain the resample")
+        self.evidence_refs = evidence_refs
+
+
 def admit_diagnosis_read(
     *,
     case: CaseRecord,
@@ -99,9 +105,7 @@ def admit_diagnosis_read(
     key = diagnosis_read_key(request, context.target_epochs)
     refs = read_evidence.get(key)
     if refs is not None and not proposal.refresh_reason and set(refs) <= active_evidence_ids:
-        raise ContractViolation(
-            "DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or explain the resample"
-        )
+        raise DiagnosisReadAlreadyObserved(refs)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)

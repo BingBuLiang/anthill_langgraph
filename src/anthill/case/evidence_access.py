@@ -14,7 +14,11 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.context_pack import (
+    ContextEpochs,
+    QuestionActionLink,
+    QuestionInvestigationResult,
+)
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.errors import (
     BudgetExceeded,
@@ -206,6 +210,30 @@ class EvidenceAccess:
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return None
         return None
+
+    def delivered_answer_receipts(self, ref: str) -> tuple[str, ...]:
+        """Resolve a reference to actual, substantive windows delivered to this actor."""
+        if not self.allow_text:
+            return ()
+        allowed = []
+        for identity, receipt in reversed(self.receipts.items()):
+            canonical = f"receipt:{identity}"
+            if ref not in {identity, canonical, receipt.observation_id} or (
+                identity not in self._substantive_receipts or receipt.stream != "stdout"
+            ):
+                continue
+            try:
+                row, blob = self._raw_ref(receipt.observation_id, receipt.stream)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                continue
+            if (
+                row.status is ObservationStatus.SUCCEEDED and self._epoch(row) != "HISTORICAL"
+                and blob.digest == receipt.blob_digest
+            ):
+                allowed.append(canonical)
+                if len(allowed) == 8:
+                    break
+        return tuple(allowed)
 
     def _epoch(self, row: ObservationRecord) -> str:
         actual = row.payload
@@ -430,12 +458,13 @@ class EvidenceAccess:
                 or sha256(text.encode()).hexdigest() != receipt.slice_digest
             ):
                 continue
+            substantive = _substantive_text(text)
             self.trace.append("evidence_window_delivered", {
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
-                "case_revision": self.case().revision,
+                "case_revision": self.case().revision, "substantive": substantive,
             })
             self.receipts[identity] = receipt
-            if _substantive_text(text):
+            if substantive:
                 self._substantive_receipts.add(identity)
 
     def _cursor(
@@ -571,7 +600,22 @@ class EvidenceAccess:
         cursor = self._cursor(key, 0, next_offset) if more else None
         return {"relation_group": detail.model_dump(mode="json"), "next_cursor": cursor}
 
-    def execute(self, action: EvidenceAction) -> bool:
+    def source_observation_refs(self, action: EvidenceAction) -> tuple[str, ...]:
+        """Find a continuation's sources without executing or disclosing material."""
+        inner = action.root
+        if isinstance(inner, RetainEvidenceAction):
+            receipt = self.receipts.get(inner.receipt_id)
+            return (receipt.observation_id,) if receipt is not None else ()
+        if isinstance(inner, SelectedEvidenceAction):
+            span = self.visible_span(inner.span_id)
+            return (span.observation_id,) if span is not None else ()
+        return tuple(getattr(inner, "observation_ids", ()))
+
+    def execute(
+        self, action: EvidenceAction, *,
+        question: QuestionActionLink | None = None,
+        record_question_result: Callable[[QuestionInvestigationResult], None] | None = None,
+    ) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
         op = inner.operation
@@ -674,15 +718,45 @@ class EvidenceAccess:
                     query_sha256=sha256(inner.query.encode()).hexdigest(),
                 )
 
+            question_result = None
+            if question is not None:
+                normalized = details.get("normalized_evidence")
+                question_result = QuestionInvestigationResult(
+                    link=question, outcome="EXECUTED", status="OK",
+                    observation_refs=((sources[index][0].observation_id,) if sources else ())
+                    or ((str(normalized["observation_id"]),) if isinstance(normalized, dict) else ()),
+                    evidence_refs=(inner.evidence_id,) if isinstance(inner, GetEvidenceAction) else (),
+                    span_refs=(span.span_id,) if span else (),
+                    requires_disposition=(
+                        isinstance(normalized, dict) and details.get("active") is True
+                        and details.get("epoch_match") != "HISTORICAL"
+                    ) or (
+                        op in {"read", "selected"} and any(
+                            isinstance(window, dict) and isinstance(window.get("text"), str)
+                            and _substantive_text(window["text"])
+                            for window in (details.get("windows") or [])
+                        )
+                    ),
+                )
+                event["question_result"] = question_result.model_dump(mode="json")
+
             def commit(tx: DomainTransaction) -> None:
+                nonlocal question_result
                 if candidate is not None:
                     saved, created = tx.retain_span(self.case().case_id, candidate)
                     details.update(span=saved.model_dump(mode="json"), created=created)
                     event.update(span_id=saved.span_id, receipt_id=candidate.receipt_id,
                                  created=created)
+                    if question_result is not None:
+                        question_result = question_result.model_copy(
+                            update={"span_refs": (saved.span_id,)},
+                        )
+                        event["question_result"] = question_result.model_dump(mode="json")
                 self.persist_budget(tx)
 
             self.trace.append("evidence_access", event, commit=commit)
+            if question_result is not None and record_question_result is not None:
+                record_question_result(question_result)
             if candidate is not None:
                 self._retained_deliveries[candidate.span_id] = substantive is True
         except _ACCESS_ERRORS as exc:
@@ -692,12 +766,20 @@ class EvidenceAccess:
                 "operation": op, "status": "REJECTED", "code": code,
                 "remaining": self.remaining(),
             }
-            self.trace.append("evidence_access", {
+            event = {
                 **self._feedback, "actor": self.actor, "action_id": call,
                 "usage": {
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
                 },
-            }, commit=self.persist_budget)
+            }
+            if question is not None:
+                question_result = QuestionInvestigationResult(
+                    link=question, outcome="REJECTED", status="REJECTED", error_code=code,
+                )
+                event["question_result"] = question_result.model_dump(mode="json")
+            self.trace.append("evidence_access", event, commit=self.persist_budget)
+            if question is not None and record_question_result is not None:
+                record_question_result(question_result)
             return False
 
         self._feedback_origin = self.case().case_id, action, key, offset

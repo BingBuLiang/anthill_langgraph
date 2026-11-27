@@ -22,7 +22,9 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    CriticalUnknown, DiagnosisTurn, Hypothesis, QuestionDisposition,
+)
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
 
@@ -90,8 +92,15 @@ class _ScriptedDiagnosisModel(StructuredModel):
         elif step == 2:
             obs_id = pack["read_feedback"]["observation_id"]
             turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
+                hypotheses=(Hypothesis(
+                    ref="h_ospf_init", mechanism="The adjacency may be stuck before Full.",
+                    rationale="Use the captured neighbor details to distinguish adjacency states.",
+                ),),
+                critical_unknowns=(CriticalUnknown(
+                    ref="q-adjacency", question="What adjacency state does CE report?",
+                    hypothesis_refs=("h_ospf_init",),
+                ),),
+                investigate_question="q-adjacency",
                 inspect_evidence=EvidenceAction(
                     ReadEvidenceAction(
                         operation="read",
@@ -103,9 +112,14 @@ class _ScriptedDiagnosisModel(StructuredModel):
             )
         elif step == 3:
             ev_fb = pack.get("evidence_access_feedback") or {}
+            assert pack["question_result"]["link"]["question_ref"] == "q-adjacency"
+            assert pack["question_result"]["requires_disposition"]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
+                question_dispositions=(QuestionDisposition(
+                    outcome="OPEN", reason="Retain the specific neighbor output before citing it.",
+                ),),
                 inspect_evidence=EvidenceAction(
                     RetainEvidenceAction(
                         operation="retain",
@@ -118,6 +132,12 @@ class _ScriptedDiagnosisModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
+                investigate_question="q-adjacency",
+                question_dispositions=(QuestionDisposition(
+                    outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
+                    reason="The retained neighbor output identifies its adjacency state.",
+                    basis_refs=(spans[0]["span_id"],),
+                ),),
                 read_cli=CliReadProposal(
                     device="CE",
                     command="show ip ospf interface json",
@@ -239,6 +259,15 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     # Raw CLI NEVER creates deterministic Evidence or Findings
     assert evidence == ()
     assert len(spans) == 1
+    linked_accesses = [e["payload"]["question_result"] for e in result.diagnosis_trace
+                       if e["kind"] == "evidence_access" and "question_result" in e["payload"]]
+    first, retained = linked_accesses
+    assert first["link"]["question_id"] == retained["link"]["question_id"]
+    assert first["observation_refs"] == retained["observation_refs"]
+    assert retained["span_refs"] == [spans[0].span_id]
+    question = result.context_pack.epistemic_state.critical_unknowns[0]
+    assert question.disposition == "ANSWERED"
+    assert question.status == "OPEN"
     assert result.diagnosis_result is None
     assert result.partial_diagnosis is not None
     assert result.partial_diagnosis["candidate_hypotheses"] == ["h_ospf_init"]
