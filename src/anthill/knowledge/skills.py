@@ -614,6 +614,20 @@ class SkillSessionState:
         truncated = len(body) > allowed_chars
         projected_text = body[:allowed_chars]
 
+        canonical = f"{skill_id}:{section_id}@{doc.metadata.version}#{digest[:12]}"
+        previous = self._historical_slices.get(canonical)
+        if previous is not None and (
+            previous.content_digest != digest or previous.content != projected_text
+        ):
+            fb = SkillLoadFeedback(
+                status="IDENTITY_CONFLICT",
+                skill_id=skill_id,
+                section_id=section_id,
+                message="Knowledge label already identifies a different historical projection.",
+            )
+            self._last_feedback = fb
+            return fb
+
         # Evict unreferenced LRU slices if total knowledge budget would be exceeded
         while (
             sum(len(s.content) for k, s in self._active_slices.items() if k != key)
@@ -651,7 +665,7 @@ class SkillSessionState:
         self._load_calls += 1
         self._active_slices[key] = new_slice
         canonical = self.canonical_ref(new_slice)
-        self._historical_slices[canonical] = new_slice
+        self._historical_slices.setdefault(canonical, new_slice)
         self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
         if section_id == "SKILL":
             self._ref_aliases[skill_id] = canonical

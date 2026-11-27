@@ -336,6 +336,7 @@ class SkillLoadFeedback(StrictModel):
         "PLATFORM_INAPPLICABLE",
         "BUDGET_EXHAUSTED",
         "CATALOG_SEARCHED",
+        "IDENTITY_CONFLICT",
     ]
     skill_id: str | None = None
     section_id: str | None = None
@@ -478,7 +479,7 @@ class CriticalUnknownStateSummary(StrictModel):
     questions: tuple[str, ...] = ()
     hypothesis_refs: tuple[str, ...] = ()
     observation_operation: str | None = None
-    status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED"] = "OPEN"
+    status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"] = "OPEN"
     blocked_reason: str | None = None
     first_revision: int = 0
     last_revision: int = 0

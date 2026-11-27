@@ -597,7 +597,7 @@ class GoalAssessment(StrictModel):
     causal_scope: CausalScope | None = None
     status: EvidenceAssessment
     authority: Literal["agent"] = "agent"
-    rule_version: Literal["SEA-A3.1"] = "SEA-A3.1"
+    rule_version: Ref = "SEA-A3.1"
     plan_revision: int
     plan_assessment_refs: tuple[Ref, ...] = ()
     applicable_assessment_refs: tuple[Ref, ...] = ()

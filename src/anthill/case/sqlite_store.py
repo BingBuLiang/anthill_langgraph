@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -487,6 +487,9 @@ class DomainTransaction:
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
         existing = self.span(case_id, span.span_id)
         if existing is not None:
+            provenance = {"retained_by", "receipt_id"}
+            if existing.model_dump(exclude=provenance) != span.model_dump(exclude=provenance):
+                raise ContractViolation(f"conflicting span ID: {span.span_id}")
             return existing, False
         rows = self._db.execute(
             "SELECT payload FROM evidence_spans WHERE case_id = ? AND observation_id = ?",
@@ -647,9 +650,15 @@ class DomainTransaction:
         self, case_id: str, sequence: int, event: dict[str, JsonValue]
     ) -> None:
         self._db.execute(
-            "INSERT INTO diagnosis_events VALUES (?, ?, ?)",
+            "INSERT INTO diagnosis_events VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             (case_id, sequence, dumps(event, sort_keys=True)),
         )
+        row = self._one(
+            "SELECT payload FROM diagnosis_events WHERE case_id = ? AND sequence = ?",
+            case_id, sequence,
+        )
+        if row["payload"] != dumps(event, sort_keys=True):
+            raise ContractViolation(f"conflicting diagnosis event: {case_id}:{sequence}")
 
     def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
         rows = self._db.execute(
@@ -736,6 +745,31 @@ class DomainTransaction:
             (payload, case_id, stage, expected_revision),
         )
         _check_cas(result.rowcount, "BUDGET", identity)
+
+    def extend_verification_budget(
+        self, case_id: str, limits: Mapping[BudgetResource, int], *, expected_revision: int,
+    ) -> None:
+        """Apply a trusted operator's cumulative limit increase to a settled Case."""
+        revision, current = self.budget(case_id, "VERIFICATION")
+        _check_cas(int(revision == expected_revision), "BUDGET", f"{case_id}/VERIFICATION")
+        if self.get(case_id).status is not CaseStatus.ABSTAINED or current.reservations:
+            raise ContractViolation("BUDGET_EXTENSION_REQUIRES_SETTLED_CASE")
+        if not limits or any(value <= current.limits.get(key, 0) for key, value in limits.items()):
+            raise ContractViolation("BUDGET_EXTENSION_REQUIRES_INCREASE")
+        updated = replace(current, limits=current.limits | dict(limits))
+        self._db.execute(
+            """UPDATE budget_ledgers SET revision = revision + 1, payload = ?
+               WHERE case_id = ? AND stage = 'VERIFICATION' AND revision = ?""",
+            (_budget_payload(updated), case_id, expected_revision),
+        )
+        self.append_diagnosis_event(case_id, len(self.diagnosis_events(case_id)) + 1, {
+            "kind": "verification_budget_extended",
+            "recorded_at": datetime.now(UTC).isoformat(),
+            "payload": {
+                "previous_revision": revision,
+                "limits": {resource.value: amount for resource, amount in limits.items()},
+            },
+        })
 
     def create_discovery_binding(self, case_id: str, binding: DiscoveryBinding) -> None:
         self._db.execute(

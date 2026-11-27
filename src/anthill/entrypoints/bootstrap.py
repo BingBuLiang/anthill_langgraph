@@ -23,6 +23,7 @@ def build_application(
     state_db: str | Path | None = None,
     live_agents: bool = False,
     model: str | None = None,
+    recovery_only: bool = False,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -40,7 +41,9 @@ def build_application(
             或 endpoint / 实验名非法。
     """
     environment = LabEnvironment.from_env(dotenv_path=dotenv_path)
-    config = {**dotenv_values(dotenv_path), **environ} if live_agents else {}
+    config = (
+        {**dotenv_values(dotenv_path), **environ} if live_agents or recovery_only else {}
+    )
     if live_agents and not config.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is required for live diagnosis")
     if live_agents and state_db is None:

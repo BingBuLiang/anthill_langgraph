@@ -25,7 +25,7 @@ class VerificationCall(StrictModel):
 class VerificationWork:
     assignment: VerificationAssignment
     worker: HypothesisVerificationAgent
-    commit: Callable[[VerificationReport | None], None]
+    commit: Callable[[VerificationReport | None, str | None], None]
 
 
 class VerifyHypothesisTool:
@@ -38,9 +38,10 @@ class VerifyHypothesisTool:
         work = self._authorize(call)
         if isinstance(work, VerificationReport):
             return work
-        report = None
         try:
             report = await work.worker.run(work.assignment)
-            return report
-        finally:
-            work.commit(report)
+        except BaseException as error:
+            work.commit(None, type(error).__name__)
+            raise
+        work.commit(report, None)
+        return report

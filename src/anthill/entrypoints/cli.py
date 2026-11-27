@@ -37,6 +37,7 @@ from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.errors import DomainError
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.entrypoints.bootstrap import build_application
@@ -137,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     recovery.add_argument(
         "--execute", action="store_true", help="Continue open needs against the original lab"
     )
+    recovery.add_argument(
+        "--project-diagnosis", action="store_true",
+        help="Recompute current diagnosis locally from committed materials",
+    )
+    resume.add_argument("--config-epoch", help="Current Host-attested configuration epoch")
+    resume.add_argument("--state-epoch", help="Current Host-attested state epoch")
     return parser
 
 
@@ -244,6 +251,17 @@ async def _diagnose(args: argparse.Namespace) -> int:
 async def _resume(args: argparse.Namespace) -> int:
     if not args.state_db.is_file():
         raise ValueError(f"state database does not exist: {args.state_db}")
+    if args.project_diagnosis:
+        app = build_application(
+            dotenv_path=args.dotenv, state_db=args.state_db, recovery_only=True,
+        )
+        snapshot = await app.recover_diagnosis(
+            args.case_id, current_epochs=ContextEpochs(
+                config_epoch=args.config_epoch, state_epoch=args.state_epoch,
+            ),
+        )
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return 0
     if args.diagnosis:
         store = SQLiteDomainStore(args.state_db)
         snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)

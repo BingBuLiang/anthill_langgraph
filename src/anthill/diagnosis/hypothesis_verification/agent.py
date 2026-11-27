@@ -63,6 +63,7 @@ class HypothesisVerificationAgent:
         no_progress_limit: int = 3,
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
+        assessments_admitted: Callable[[], None] = lambda: None,
 
     ) -> None:
         if max_rounds < 1:
@@ -73,6 +74,7 @@ class HypothesisVerificationAgent:
         self._no_progress_limit = no_progress_limit
         self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
+        self._assessments_admitted = assessments_admitted
         self._planner = planner
         self._host = host
         self._gateway = gateway
@@ -541,6 +543,7 @@ class HypothesisVerificationAgent:
                     continue
 
                 admission = self._host.admit(assignment, proposal)
+                self._assessments_admitted()
                 if admission.plan_error is not None:
                     gaps.add(admission.plan_error.reason)
                     stop = admission.plan_error.code

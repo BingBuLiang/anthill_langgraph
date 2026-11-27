@@ -41,8 +41,13 @@ ExplanationEntityKind = Literal[
     "evidence",
     "evidence_span",
     "candidate_interpretation",
+    "candidate_interpretation_revision",
     "knowledge_slice",
     "critical_unknown",
+    "observation",
+    "atomic_claim",
+    "assessment_record",
+    "goal_assessment",
 ]
 
 
@@ -83,6 +88,7 @@ class ExplanationEdge(StrictModel):
     unresolved_conditions: tuple[str, ...] = ()
     producer_ref: str | None = None
     produced_at_revision: int | None = None
+    applicability: Literal["CURRENT", "HISTORICAL", "UNCHECKED"] = "UNCHECKED"
 
 
 class ExplanationGraphSummary(StrictModel):

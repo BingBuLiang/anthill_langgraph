@@ -2,14 +2,14 @@
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -18,6 +18,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import aggregate_hypothesis_lineage, build_context_pack
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
+from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.orchestration.assessment_aggregation import AssessmentContext
 from anthill.case.orchestration.decision_admission import (
@@ -38,7 +39,11 @@ from anthill.case.orchestration.dynamic_scoping import (
     scoping_goal_key,
     validate_scoping_goal,
 )
-from anthill.case.orchestration.epistemic_state import EpistemicState, HypothesisSnapshot
+from anthill.case.orchestration.epistemic_state import (
+    EpistemicState,
+    HypothesisSnapshot,
+    hypothesis_goal_matches,
+)
 from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
     build_explanation_graph,
@@ -1032,6 +1037,9 @@ async def run_diagnosis(
     epistemic = EpistemicState(case_id=case.case_id)
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = {}
     hypothesis_goals: dict[str, list[str]] = {}
+    completed_reports: dict[str, VerificationReport] = {}
+    epistemic_commits: list[EpistemicCommit] = []
+    historical_findings: dict[str, VerificationFinding] = {}
     completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = {}
     no_progress = 0
     installed_verification_operations = VERIFICATION_OPERATIONS & capabilities.operations
@@ -1191,17 +1199,7 @@ async def run_diagnosis(
             if len(goals) != 1 or goals[0] not in completed_assessments:
                 continue
             host, assignment = completed_assessments[goals[0]]
-            goal = assignment.goal
-            if (
-                goal.hypothesis_refs != (hypothesis.ref,)
-                or goal.parent_goal_ref is not None
-                or goal.question != hypothesis.mechanism
-                or goal.assessment_scope is None
-                or goal.assessment_scope != hypothesis.most_specific_localization
-                or not hypothesis.fault_targets
-                or assignment.granted_scope.devices != set(hypothesis.fault_targets)
-                or not set(hypothesis.necessary_unknown_refs) <= set(goal.critical_unknown_refs)
-            ):
+            if not hypothesis_goal_matches(hypothesis, assignment):
                 continue
             if result := host.aggregate(assignment):
                 if "ASSESSMENT_CONTEXT_CHANGED" not in result.reason_codes:
@@ -1562,6 +1560,16 @@ async def run_diagnosis(
         if verdict is None and turn.inspect_evidence is not None and access is None:
             reason = "EVIDENCE_ACCESS_UNAVAILABLE"
             verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        if verdict is None:
+            turn = turn.model_copy(update={
+                field: tuple(item.model_copy(update={
+                    "knowledge_refs": tuple(
+                        skill_state.resolve_knowledge_ref(ref) or ref
+                        for ref in item.knowledge_refs
+                    ),
+                }) for item in getattr(turn, field))
+                for field in ("hypotheses", "candidate_interpretations")
+            })
         payload = turn.model_dump(mode="json", exclude={"inspect_evidence"})
         if turn.inspect_evidence:
             payload["inspect_evidence"] = {"operation": turn.inspect_evidence.operation}
@@ -1716,7 +1724,8 @@ async def run_diagnosis(
                                                 {item.ref for item in turn.critical_unknowns}
                                                 | {
                                                     item.ref
-                                                    for item in context.epistemic_state.critical_unknowns
+                                                    for item in
+                                                    context.epistemic_state.critical_unknowns
                                                 }
                                             ),
                                         },
@@ -2250,6 +2259,14 @@ async def run_diagnosis(
                 "section_id": fb.section_id,
                 "status": fb.status,
                 "applicability_status": fb.applicability_status,
+                "knowledge_projection": (
+                    KnowledgeProjection.capture(item).model_dump(mode="json")
+                    if fb.status == "LOADED" and (item := next(
+                        (item for item in reversed(state.historical_slices())
+                         if (item.skill_id, item.section_id) == (fb.skill_id, fb.section_id)),
+                        None,
+                    )) else None
+                ),
                 **state.metrics,
             })
         else:
@@ -2602,6 +2619,7 @@ async def run_diagnosis(
             rows = tuple(
                 row for row in epistemic.interpretations()
                 if set(row["hypothesis_refs"]).intersection(goal.hypothesis_refs)
+                and epistemic.interpretation_is_current(row["ref"], row["revision"])
                 and all(
                     verifier_access and verifier_access.has_span(ref) for ref in row["span_refs"]
                 )
@@ -2760,13 +2778,26 @@ async def run_diagnosis(
             aggregation_context=aggregation_context,
         )
 
+        projected_knowledge: tuple[str, ...] = ()
+        knowledge_deliveries: list[tuple[str, ...]] = []
+
+        def note_verifier_delivery(feedback: object, invocation: str) -> None:
+            if verifier_access is not None:
+                verifier_access.delivered(feedback, invocation)
+            if projected_knowledge and (
+                not knowledge_deliveries or knowledge_deliveries[-1] != projected_knowledge
+            ):
+                knowledge_deliveries.append(projected_knowledge)
+
         def verifier_pack() -> ContextPack:
+            nonlocal projected_knowledge
             material = InMemoryEvidenceLedger()
             records = visible_evidence()
             for row in records:
                 material.append_once(row)
             catalog, omitted_catalog = verifier_skills.catalog()
             slices, omitted_slices = verifier_skills.slices()
+            projected_knowledge = tuple(verifier_skills.canonical_ref(item) for item in slices)
             result = build_context_pack(
                 case=case, scope=assignment.granted_scope, context=case_context,
                 network_view=network_context, ledger=material, capabilities=capabilities,
@@ -2958,7 +2989,7 @@ async def run_diagnosis(
             model, assignment, host.runtime, context,
             record=trace.record,
             evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
-            evidence_delivered=verifier_access.delivered if verifier_access else lambda *_: None,
+            evidence_delivered=note_verifier_delivery,
             refresh_context=verifier_pack,
             before_model_call=lambda: host.charge_model_call(assignment),
             candidate_interpretations=lambda: tuple(goal_interpretations().values())[:12],
@@ -2993,6 +3024,22 @@ async def run_diagnosis(
             ))
             return repr((request, span.stream, span.start_byte, span.end_byte, span.slice_digest))
 
+        last_plan_records: tuple[AssessmentRecord, ...] = ()
+
+        def note_assessments_admitted() -> None:
+            nonlocal last_plan_records
+            records = host.assessments(assignment)
+            if records == last_plan_records:
+                return
+            checkpoint = capture_checkpoint(records, "CHECKPOINT")
+            trace.append(
+                "verification_assessment_committed",
+                {"assignment_ref": assignment.assignment_ref, "goal_id": goal.goal_id},
+                commit=lambda tx: persist_verification(tx, checkpoint, None),
+                authority=checkpoint.model_dump(mode="json", exclude={"knowledge"}),
+            )
+            last_plan_records = records
+
         worker = HypothesisVerificationAgent(
             planner=planner, host=host, gateway=assembly.gateway,
             interpreter=interpreter, max_rounds=max_rounds, retry_rejected_claims=True,
@@ -3000,9 +3047,12 @@ async def run_diagnosis(
             investigate=investigate, publish_observation=publish_formal_observations,
             formal_requested=call.requested_operation is not None,
             material_identity=material_identity,
+            assessments_admitted=note_assessments_admitted,
         )
 
-        def persist_verification(tx: DomainTransaction) -> None:
+        def persist_verification(
+            tx: DomainTransaction, checkpoint: EpistemicCommit, report: VerificationReport | None,
+        ) -> None:
             persist_formal_material(tx)
             persist_budget(tx)
             tx.register_relations(
@@ -3011,24 +3061,69 @@ async def run_diagnosis(
             )
             for finding in assembly.findings.all():
                 tx.append_finding(case.case_id, finding)
+            checkpoint.validate_commit(tx, report)
 
-        def commit(report: VerificationReport | None) -> None:
+        def capture_checkpoint(
+            records: tuple[AssessmentRecord, ...], termination: Literal[
+                "REPORTED", "INTERRUPTED", "CHECKPOINT",
+            ],
+        ) -> EpistemicCommit:
+            now = host.now()
+            return EpistemicCommit(
+                assignment=assignment, task=case.task,
+                hypothesis_revisions=dict(hypothesis_bindings[assignment.assignment_ref]),
+                interpretation_revisions={
+                    row["ref"]: row["revision"] for row in epistemic.interpretations()
+                },
+                epochs=epochs, freshness_seconds=read_wall_time_seconds,
+                context=replace(aggregation_context(records, now), findings=()), records=records,
+                finding_claims={
+                    finding.finding_id: claim for finding in assembly.findings.all()
+                    if (claim := host.claim_for_finding(finding.finding_id)) is not None
+                },
+                knowledge=tuple(
+                    KnowledgeProjection.capture(item)
+                    for item in verifier_skills.historical_slices()
+                ),
+                knowledge_deliveries=tuple(knowledge_deliveries),
+                visible_observation_refs=tuple(row.observation_id for row in visible_rows()),
+                available_resources={key.value: budget.available(key) for key in budget.limits},
+                committed_at=now, termination=termination,
+            )
+
+        def commit(report: VerificationReport | None, interruption: str | None) -> None:
             nonlocal network_context, archive_failed
+            checkpoint = capture_checkpoint(
+                host.assessments(assignment), "REPORTED" if report else "INTERRUPTED",
+            )
+
+            def persist_checkpoint(tx: DomainTransaction) -> None:
+                persist_verification(tx, checkpoint, report)
+
+            omitted = {"knowledge", "records"} if report else {"knowledge"}
+            authority = checkpoint.model_dump(mode="json", exclude=omitted)
             if report is None:
                 trace.append(
                     "verification_interrupted",
                     {
                         "assignment_ref": assembly.assignment.assignment_ref,
+                        "reason_code": interruption,
                         "obligations": [
                             item.model_dump(mode="json")
                             for item in assembly.host.obligations(assembly.assignment)
                         ],
                     },
-                    commit=persist_verification,
+                    commit=persist_checkpoint, authority=authority,
                 )
                 return
             trace.append(
-                "verification_report", report.model_dump(mode="json"), commit=persist_verification
+                "verification_report", report.model_dump(mode="json"),
+                commit=persist_checkpoint, authority=authority,
+            )
+            completed_reports[goal.goal_id] = report
+            epistemic_commits.append(checkpoint)
+            historical_findings.update(
+                (finding.finding_id, finding) for finding in assembly.findings.all()
             )
             rows = assembly.observations.all_for_case(case.case_id)
             committed_ids = {row.observation_id for row in committed_observations}
@@ -3099,13 +3194,16 @@ async def run_diagnosis(
             if resolved_goal is not None and goal.critical_unknown_refs:
                 # L4-P1：一条 Goal 被决定性回答 → 该 Goal 引用的关键未知判为
                 # RESOLVED，并记录支撑 Finding（随后若被重新声明则回到 OPEN）。
+                resolution_refs = tuple(
+                    finding.finding_id for _, finding in current_pairs()
+                    if finding.finding_id in report.finding_refs
+                )
+                trace.append("verification_cu_transition", {
+                    "assignment_ref": report.assignment_ref,
+                    "status": "RESOLVED", "finding_refs": list(resolution_refs),
+                })
                 epistemic.record_resolution(
-                    cu_refs=goal.critical_unknown_refs,
-                    finding_refs=(
-                        finding.finding_id
-                        for _, finding in current_pairs()
-                        if finding.finding_id in report.finding_refs
-                    ),
+                    cu_refs=goal.critical_unknown_refs, finding_refs=resolution_refs,
                     revision=goal.diagnosis_revision,
                 )
             capability_reasons = tuple(
@@ -3118,9 +3216,14 @@ async def run_diagnosis(
                 # 再查可能解决"，而能力缺口在结构上无法通过继续取证解决。
                 # 落 `BLOCKED` 并保留原因，让报告与结案准入看到真实未决理由
                 # （`BLOCKED` 仍算未决，不放宽结案）。
+                capability_reason = "; ".join(capability_reasons)
+                trace.append("verification_cu_transition", {
+                    "assignment_ref": report.assignment_ref,
+                    "status": "BLOCKED", "reason": capability_reason,
+                })
                 epistemic.record_capability_block(
                     cu_refs=goal.critical_unknown_refs,
-                    reason="; ".join(capability_reasons),
+                    reason=capability_reason,
                     revision=goal.diagnosis_revision,
                 )
             if report.agent_assessment is not None:
@@ -3168,7 +3271,21 @@ async def run_diagnosis(
         admission_state.update(payload)
         trace.append("diagnosis_correction", payload)
 
+    general_knowledge: tuple[str, ...] = ()
+
+    def note_general_delivery(feedback: object, invocation: str) -> None:
+        if access is not None:
+            access.delivered(feedback, invocation)
+        if general_knowledge:
+            trace.append("diagnosis_knowledge_delivered", {
+                "invocation": invocation, "knowledge_refs": list(general_knowledge),
+            })
+
     def model_input(context: ContextPack) -> JsonValue:
+        nonlocal general_knowledge
+        general_knowledge = tuple(
+            skill_state.canonical_ref(item) for item in context.knowledge_slices
+        )
         if context.path_result is not None:
             path = context.path_result
             trace.append("diagnosis_path_context", {
@@ -3201,7 +3318,7 @@ async def run_diagnosis(
             inspect_evidence=inspect_evidence,
             delegate_scoping=delegate_scoping,
             evidence_input=access.take_feedback if access else lambda: None,
-            evidence_delivered=access.delivered if access else lambda *_: None,
+            evidence_delivered=note_general_delivery,
             review_turn=review_turn,
             required_stop=required_stop,
             verification_operations=verification_operations,
@@ -3248,9 +3365,37 @@ async def run_diagnosis(
         }
         for h in _final_epistemic.hypotheses
     ]
-    _spans_json = [span.model_dump(mode="json") for span in (access.spans() if access else ())]
-    _interps_json = list(epistemic.interpretations())
-    _knowledge_json = [ks.model_dump(mode="json") for ks in skill_state.historical_slices()]
+    open_assessments = [
+        {
+            "assessment": assessment.model_dump(mode="json"),
+            "hypothesis_refs": list(source_assignment.goal.hypothesis_refs),
+            "historical_status": (
+                report.agent_assessment.status if report.agent_assessment else None
+            ),
+            "historical_stop": (
+                report.investigation.assessment_stop.model_dump(mode="json")
+                if report.investigation and report.investigation.assessment_stop else None
+            ),
+        }
+        for goal_ref, (assessment_host, source_assignment) in completed_assessments.items()
+        if (assessment := assessment_host.aggregate(source_assignment)) is not None
+        and (report := completed_reports.get(goal_ref)) is not None
+    ]
+    _spans_json = [span.model_dump(mode="json") for span in (access.spans(limit=None) if access else ())]
+    _interps_json = [
+        row for row in epistemic.interpretations()
+        if epistemic.interpretation_is_current(row["ref"], row["revision"])
+    ]
+    projected_knowledge = {
+        skill_state.canonical_ref(item): item for item in skill_state.historical_slices()
+    }
+    for checkpoint in epistemic_commits:
+        for item in checkpoint.knowledge:
+            projected_knowledge.setdefault(item.ref, item.slice)
+    _knowledge_json = [item.model_dump(mode="json") for item in projected_knowledge.values()]
+    finding_claims = {ref: claim for checkpoint in epistemic_commits
+                      for ref, claim in checkpoint.finding_claims.items()}
+    final_finding_refs = {row.finding.finding_id for row in final_pack.finding_summary}
     _explanation_graph = build_explanation_graph(
         case_id=case.case_id,
         revision=scope.revision,
@@ -3260,6 +3405,7 @@ async def run_diagnosis(
         findings=[
             {
                 "finding_id": item.finding.finding_id,
+                "claim_id": item.finding.claim_id,
                 "assertion_truth": item.finding.assertion_truth.value,
                 "evidence_refs": list(item.finding.evidence_refs),
                 # 判据所需的三项**必须**一起传：少了它们，投影只能退回"只看真值"，
@@ -3270,14 +3416,30 @@ async def run_diagnosis(
                 "checker_version": item.finding.checker_version,
             }
             for item in final_pack.finding_summary
+        ] + [
+            {**finding.model_dump(mode="json"), "epoch_match": "MISMATCH"}
+            for ref, finding in historical_findings.items() if ref not in final_finding_refs
         ],
         evidence=[
-            record.model_dump(mode="json") for record in ledger.active_for_case(case.case_id)
+            record.model_dump(mode="json") for record in ledger.all_for_case(case.case_id)
         ],
         spans=_spans_json,
         interpretations=_interps_json,
         knowledge_slices=_knowledge_json,
-        knowledge_resolver=skill_state.resolve_knowledge_ref,
+        knowledge_resolver=lambda ref: ref if ref in projected_knowledge
+        else skill_state.resolve_knowledge_ref(ref),
+        observations=[row.model_dump(mode="json") for row in committed_observations],
+        assessment_records=(row for entry in epistemic_commits for row in entry.records),
+        open_assessments=open_assessments,
+        interpretation_history=epistemic.interpretation_history.values(),
+        current_interpretations=frozenset(
+            (row["ref"], row["revision"]) for row in _interps_json
+        ),
+        assessment_interpretation_revisions={
+            row.assessment_id: entry.interpretation_revisions
+            for entry in epistemic_commits for row in entry.records
+        },
+        finding_claims=finding_claims,
     )
     _reasoning = build_reasoning_state(
         case_id=case.case_id,
@@ -3343,6 +3505,15 @@ async def run_diagnosis(
             ],
         ),
         "verified_claims": cast(list[JsonValue], sorted(terminal_refs)),
+        "verified_claim_details": [
+            {
+                "claim": claim.model_dump(mode="json"),
+                **finding.model_dump(mode="json"),
+                "applicability": "CURRENT",
+            }
+            for claim, finding in current_pairs() if finding.finding_id in terminal_refs
+        ],
+        "open_assessments": cast(list[JsonValue], open_assessments),
         "competing_hypotheses": [
             [item.ref, other]
             for item in _l5_input.hypotheses

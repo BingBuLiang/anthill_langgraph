@@ -24,18 +24,25 @@ r"""L4-P3：E–C–H 投影 / 解释审计 / L5 输入准备（宿主侧、确�
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+from anthill.case.orchestration.epistemic_state import (
+    CandidateInterpretationSnapshot,
+    interpretation_json,
+)
+from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.explanation import (
     CriticalUnknownDecisionView,
     DecisionReadyCheck,
     DiagnosisDecisionInput,
     ExplanationEdge,
     ExplanationEdgeKind,
+    ExplanationEntityKind,
     ExplanationGraphSummary,
     ExplanationNode,
     HypothesisDecisionView,
 )
+from anthill.contracts.goals import AssessmentRecord
 from anthill.diagnosis.general_diagnosis.models import (
     Activity,
     Claim,
@@ -323,6 +330,13 @@ def build_explanation_graph(
     interpretations: Iterable[Mapping[str, Any]] = (),
     knowledge_slices: Iterable[Mapping[str, Any]] = (),
     knowledge_resolver: Any = None,
+    observations: Iterable[Mapping[str, Any]] = (),
+    assessment_records: Iterable[AssessmentRecord] = (),
+    open_assessments: Iterable[Mapping[str, Any]] = (),
+    interpretation_history: Iterable[CandidateInterpretationSnapshot] = (),
+    assessment_interpretation_revisions: Mapping[str, Mapping[str, int]] | None = None,
+    finding_claims: Mapping[str, AtomicClaim] | None = None,
+    current_interpretations: frozenset[tuple[str, int]] = frozenset(),
 ) -> ExplanationGraphSummary:
     r"""从既有权威来源生成 E–C–H 投影（不新开真值数据库）。
 
@@ -344,13 +358,21 @@ def build_explanation_graph(
     span_ids: set[str] = set()
     knowledge_ids: set[str] = set()
     observation_ids: set[str] = set()
+    observation_rows = {row["observation_id"]: row for row in observations}
+    evidence_origins: dict[str, str] = {}
+    span_origins: dict[str, str] = {}
+    span_rows = {str(row.get("span_id")): row for row in spans}
+    hypotheses = tuple(hypotheses)
+    interpretation_history = tuple(interpretation_history)
+    projected_assessments = {row["assessment"]["goal_id"]: row for row in open_assessments}
 
-    for span in spans:
+    for span in span_rows.values():
         span = _as_mapping(span)
         sid = str(span.get("span_id") or "")
         if not sid:
             continue
         span_ids.add(sid)
+        span_origins[sid] = str(span.get("observation_id") or "")
         observation_ids.add(str(span.get("observation_id") or ""))
         nodes.append(
             ExplanationNode(
@@ -402,6 +424,7 @@ def build_explanation_graph(
         if not eid:
             continue
         evidence_ids.add(eid)
+        evidence_origins[eid] = str(record.get("observation_id") or "")
         observation_ids.add(str(record.get("observation_id") or ""))
         nodes.append(
             ExplanationNode(
@@ -413,11 +436,15 @@ def build_explanation_graph(
         )
 
     decisive_ids: set[str] = set()
+    finding_ids: set[str] = set()
+    formal_claim_refs: set[str] = set()
+    formal_claim_by_finding: dict[str, str] = {}
     for finding in findings:
         finding = _as_mapping(finding)
         fid = str(finding.get("finding_id") or "")
         if not fid:
             continue
+        finding_ids.add(fid)
         decisive = finding_is_decisive(
             assertion_truth=finding.get("assertion_truth") or finding.get("predicate_truth"),
             epoch_match=finding.get("epoch_match", "MATCH"),
@@ -458,8 +485,24 @@ def build_explanation_graph(
                         # 溯源：这条接地边由哪个 Checker 版本产出（Host 赋值）。
                         producer_ref=_checker_ref(finding),
                         produced_at_revision=revision,
+                        applicability="CURRENT" if decisive else "HISTORICAL",
                     )
                 )
+        if finding_claims and (claim := finding_claims.get(fid)) is not None:
+            claim_id = str(finding["claim_id"])
+            formal_claim_by_finding[fid] = claim_id
+            if claim_id not in formal_claim_refs:
+                formal_claim_refs.add(claim_id)
+                nodes.append(ExplanationNode(
+                    kind="atomic_claim", id=claim_id, label=claim.predicate.value,
+                    payload=claim.model_dump(mode="json"),
+                ))
+            edges.append(ExplanationEdge(
+                kind=ExplanationEdgeKind.DERIVED_FROM, source_kind="finding", source=fid,
+                target_kind="atomic_claim", target=claim_id, authority="runtime",
+                producer_ref=_checker_ref(finding),
+                applicability="CURRENT" if decisive else "HISTORICAL",
+            ))
 
     all_hypothesis_refs = {
         str(item.get("ref"))
@@ -667,12 +710,155 @@ def build_explanation_graph(
                     )
                 )
 
+    for ref in sorted(observation_ids & observation_rows.keys()):
+        nodes.append(ExplanationNode(
+            kind="observation", id=ref, label=str(observation_rows[ref].get("device") or ref),
+        ))
+    for source_kind, origins in (("evidence_span", span_origins), ("evidence", evidence_origins)):
+        for ref, origin in origins.items():
+            if origin in observation_rows:
+                edges.append(ExplanationEdge(
+                    kind=ExplanationEdgeKind.DERIVED_FROM,
+                    source_kind=cast(ExplanationEntityKind, source_kind),
+                    source=ref,
+                    target_kind="observation", target=origin, authority="runtime",
+                ))
+
+    def candidate_edge(
+        source_kind: ExplanationEntityKind, source: str,
+        target_kind: ExplanationEntityKind, target: str, *,
+        producer: str, produced: int, current: bool,
+        kind: ExplanationEdgeKind = ExplanationEdgeKind.DERIVED_FROM,
+    ) -> None:
+        edges.append(ExplanationEdge(
+            kind=kind, source_kind=source_kind, source=source,
+            target_kind=target_kind, target=target, authority="agent",
+            producer_ref=producer, produced_at_revision=produced,
+            applicability="CURRENT" if current else "HISTORICAL",
+        ))
+
+    versioned = {(row.ref, row.revision): f"{len(row.ref)}:{row.ref}@{row.revision}"
+                 for row in interpretation_history}
+    for hypothesis in hypotheses:
+        ref = str(hypothesis["ref"])
+        for finding in (*hypothesis.get("supported_findings", ()),
+                        *hypothesis.get("conflicting_findings", ())):
+            if claim_id := formal_claim_by_finding.get(finding):
+                candidate_edge(
+                    "hypothesis", ref, "atomic_claim", claim_id,
+                    producer=_agent_producer(ref, hypothesis.get("last_revision"), revision),
+                    produced=revision, current=finding in decisive_ids,
+                    kind=ExplanationEdgeKind.INDICATES,
+                )
+    previous_versions: dict[str, str] = {}
+    for row in interpretation_history:
+        source = versioned[row.ref, row.revision]
+        current = (row.ref, row.revision) in current_interpretations
+        nodes.append(ExplanationNode(
+            kind="candidate_interpretation_revision", id=source, label=row.claim_text[:120],
+            payload={**interpretation_json(row), "authority": "agent",
+                     "applicability": "CURRENT" if current else "HISTORICAL"},
+        ))
+        producer = _agent_producer(row.ref, row.revision, revision)
+        if previous := previous_versions.get(row.ref):
+            candidate_edge(
+                "candidate_interpretation_revision", source,
+                "candidate_interpretation_revision",
+                previous, producer=producer, produced=row.revision, current=False,
+                kind=ExplanationEdgeKind.REVISED_FROM,
+            )
+        previous_versions[row.ref] = source
+        for identity in row.dependency_revisions:
+            if identity in versioned:
+                candidate_edge(
+                    "candidate_interpretation_revision", source,
+                "candidate_interpretation_revision",
+                    versioned[identity], producer=producer, produced=row.revision, current=current,
+                )
+        for ref in row.span_refs:
+            if ref in span_ids:
+                candidate_edge(
+                    "candidate_interpretation_revision", source, "evidence_span", ref,
+                    producer=producer, produced=row.revision, current=current,
+                )
+        for ref in row.knowledge_refs:
+            if ref in knowledge_ids:
+                candidate_edge(
+                    "candidate_interpretation_revision", source, "knowledge_slice", ref,
+                    producer=producer, produced=row.revision, current=current,
+                    kind=ExplanationEdgeKind.INFORMED_BY,
+                )
+
+    for goal_ref, row in projected_assessments.items():
+        assessment = row["assessment"]
+        nodes.append(ExplanationNode(
+            kind="goal_assessment", id=goal_ref, label=assessment["statement"],
+            status=assessment["status"], payload=dict(row),
+        ))
+        for ref in row.get("hypothesis_refs", ()):
+            if ref in all_hypothesis_refs:
+                candidate_edge(
+                    "goal_assessment", goal_ref, "hypothesis", ref,
+                    producer=assessment["assignment_ref"],
+                    produced=assessment["diagnosis_revision"],
+                    current=bool(row.get("binding_current", True)) and (
+                        assessment["status"] in {"SUPPORTED", "REFUTED", "PROVISIONAL"}
+                    ),
+                    kind=ExplanationEdgeKind.INDICATES,
+                )
+    for record in assessment_records:
+        ref = record.assessment_id
+        goal_row = projected_assessments.get(record.goal_id)
+        basis = goal_row["assessment"]["basis_assessment_refs"] if goal_row else ()
+        current = ref in basis
+        nodes.append(ExplanationNode(
+            kind="assessment_record", id=ref, label=record.proposal.statement,
+            status=record.proposal.assessment,
+            payload={"authority": "agent", "applicability": "CURRENT" if current else "HISTORICAL"},
+        ))
+        if goal_row:
+            candidate_edge(
+                "goal_assessment", record.goal_id, "assessment_record", ref,
+                producer=record.producer_ref, produced=record.case_revision, current=current,
+            )
+        versions = (assessment_interpretation_revisions or {}).get(ref, {})
+        for kind, refs in (
+            ("evidence_span", record.grounding_span_refs),
+            ("evidence", record.proposal.evidence_refs),
+            ("finding", record.proposal.finding_refs),
+            ("knowledge_slice", record.proposal.knowledge_refs),
+            ("candidate_interpretation_revision", tuple(
+                versioned[item, versions[item]]
+                for item in record.proposal.interpretation_refs
+                if item in versions and (item, versions[item]) in versioned
+            )),
+        ):
+            valid = {
+                "evidence_span": span_ids, "evidence": evidence_ids, "finding": finding_ids,
+                "knowledge_slice": knowledge_ids,
+                "candidate_interpretation_revision": set(versioned.values()),
+            }[kind]
+            for target in refs:
+                if target in valid:
+                    candidate_edge(
+                        "assessment_record", ref, cast(ExplanationEntityKind, kind), target,
+                        producer=record.producer_ref, produced=record.case_revision,
+                        current=current,
+                        kind=(ExplanationEdgeKind.INFORMED_BY if kind == "knowledge_slice"
+                              else ExplanationEdgeKind.DERIVED_FROM),
+                    )
+
+    unique_edges = {
+        (edge.kind, edge.source_kind, edge.source, edge.target_kind, edge.target,
+         edge.authority, edge.applicability): edge
+        for edge in edges
+    }
     return ExplanationGraphSummary(
         case_id=case_id,
         revision=revision,
         evidence_version=evidence_version,
         nodes=tuple(nodes),
-        edges=tuple(edges),
+        edges=tuple(unique_edges.values()),
         source_observation_count=len(observation_ids - {""}),
         note=(
             "E–C–H logical projection over the approved turn set; ground-truth is not "

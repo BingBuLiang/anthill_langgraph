@@ -29,12 +29,15 @@ class DiagnosisTrace:
         *,
         commit: Callable[[DomainTransaction], None] | None = None,
         completion: CaseRecord | None = None,
+        authority: dict[str, JsonValue] | None = None,
     ) -> None:
         entry: dict[str, JsonValue] = {
             "kind": kind,
             "recorded_at": datetime.now(UTC).isoformat(),
             "payload": payload,
         }
+        if authority is not None:
+            entry["epistemic_commit"] = authority
         if self.store is not None:
             with self.store.transaction() as tx:
                 if kind == "diagnosis_started":
@@ -54,7 +57,13 @@ class DiagnosisTrace:
         self.events.append(entry)
 
 
-def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str, JsonValue]:
+def recover_diagnosis_trace(
+    store: SQLiteDomainStore, case_id: str, *,
+    project: Callable[
+        [DomainTransaction, CaseRecord, tuple[dict[str, JsonValue], ...]],
+        dict[str, JsonValue],
+    ] | None = None,
+) -> dict[str, JsonValue]:
     """Recover committed materials and pending leases in one SQLite read snapshot."""
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(case_id)
@@ -117,7 +126,51 @@ def recover_diagnosis_trace(store: SQLiteDomainStore, case_id: str) -> dict[str,
             rendered = render_diagnosis_stop(
                 case.status, reason, partial if isinstance(partial, dict) else {},
             )
+        projection = project(tx, case, events) if case is not None and project else None
+        current_partial = None
+        if case is not None and case.status is CaseStatus.ABSTAINED and projection is not None:
+            verified = projection["verified_claims"]
+            current_partial = {}
+            if isinstance(partial, dict):
+                for key in (
+                    "decision_stop_code", "follow_up",
+                    "blocking_unknown_refs", "competing_hypotheses",
+                ):
+                    current_partial[key] = partial.get(key)
+            current_partial.update(
+                open_assessments=projection["open_assessments"],
+                verified_claims=list(verified) if isinstance(verified, dict) else [],
+                verified_claim_details=(
+                    list(verified.values()) if isinstance(verified, dict) else []
+                ),
+                current_findings={
+                    ref: item["assertion_truth"] for ref, item in verified.items()
+                    if isinstance(item, dict)
+                } if isinstance(verified, dict) else {},
+                candidate_interpretations=projection["candidate_interpretations"],
+                supporting_spans=projection["supporting_spans"],
+                candidate_localizations=projection["candidate_localizations"],
+                open_critical_unknowns=projection["open_critical_unknowns"],
+            )
+            if isinstance(reason, str):
+                rendered = render_diagnosis_stop(case.status, reason, current_partial)
+        current_fields: dict[str, JsonValue] = {}
+        if projection is not None:
+            current_fields = {
+                "current_epistemic": projection,
+                "current_partial_diagnosis": current_partial,
+            }
+            if result is not None:
+                current_fields["historical_rendered_answer"] = rendered
+                rendered = None
+                verified = projection["verified_claims"]
+                if isinstance(verified, dict):
+                    invalid_result_refs.extend(sorted(
+                        ref for ref in result.finding_refs
+                        if ref not in verified and ref not in invalid_result_refs
+                    ))
         return {
+            **current_fields,
             "case_id": case_id,
             "case": case.model_dump(mode="json") if case else None,
             "checkpoint_status": (

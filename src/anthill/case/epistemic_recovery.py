@@ -1,0 +1,559 @@
+"""Read-only applicability and projection of a committed diagnosis."""
+
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from time import perf_counter
+from typing import Any, cast
+
+from pydantic import JsonValue, ValidationError
+
+from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
+from anthill.case.orchestration.assessment_aggregation import aggregate_assessment
+from anthill.case.orchestration.decision_admission import evidence_version
+from anthill.case.orchestration.epistemic_state import (
+    EpistemicState,
+    hypothesis_goal_matches,
+    interpretation_json,
+)
+from anthill.case.orchestration.explanation_graph import build_explanation_graph
+from anthill.case.orchestration.verification_admission import read_option_key
+from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.case.policies.resolution import HostPolicy
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.case import CaseRecord
+from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import TruthValue
+from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.goals import AssessmentRecord, VerificationReport
+from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.network.raw_outputs import RawOutputError
+
+
+def _observed_material(source: ObservationRecord) -> tuple[object, ...]:
+    """Identify a comparable sample without counting a reissued request as progress."""
+    return (
+        read_option_key(source.request) if source.request else None,
+        source.payload.get("config_epoch"), source.payload.get("state_epoch"),
+        source.status, source.truncated,
+        tuple((ref.stream, ref.digest) for ref in source.raw_output_refs),
+    )
+
+
+def recover_epistemic_projection(
+    tx: DomainTransaction,
+    store: SQLiteDomainStore,
+    case: CaseRecord,
+    events: tuple[dict[str, JsonValue], ...],
+    *,
+    epochs: ContextEpochs | None,
+    host_policy: HostPolicy | None,
+    allow_raw: bool,
+    freshness_seconds: int,
+    make_host: Callable[[DomainTransaction, CaseRecord, InMemoryEvidenceLedger], VerificationHost],
+) -> dict[str, Any]:
+    started = perf_counter()
+    now = datetime.now(UTC)
+    case_id = case.case_id
+    epochs_known = bool(epochs and epochs.config_epoch and epochs.state_epoch)
+    scope = tx.scope(case_id)
+    state = EpistemicState(case_id=case_id)
+    assessments: dict[str, AssessmentRecord] = {}
+    history: dict[str, tuple[EpistemicCommit, VerificationReport | None]] = {}
+    knowledge: dict[tuple[str, str], KnowledgeProjection] = {}
+    general_delivered: set[str] = set()
+    limitations: list[str] = []
+    history_valid = True
+
+    for index, event in enumerate(events, 1):
+        kind, payload = event.get("kind"), event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        try:
+            if kind == "diagnosis_turn":
+                revision = payload.get("diagnosis_revision")
+                if type(revision) is int:
+                    state.record_turn({
+                        **payload,
+                        "hypotheses": [
+                            {**row, "evidence_assessment": None, "assessment_basis_refs": ()}
+                            for row in cast(list[JsonValue], payload.get("hypotheses", []))
+                            if isinstance(row, dict)
+                        ],
+                    }, revision=revision)
+                else:
+                    history_valid = False
+                    limitations.append(f"LEGACY_TURN_REVISION_UNAVAILABLE:{index}")
+            if kind == "skill_loaded" and payload.get("knowledge_projection"):
+                item = KnowledgeProjection.model_validate(payload["knowledge_projection"])
+                if not isinstance(actor := payload.get("actor"), str) or not item.integrity_ok():
+                    raise ContractViolation(f"KNOWLEDGE_HISTORY_INVALID:{item.ref}")
+                prior = knowledge.setdefault((actor, item.ref), item)
+                if (prior.projection_digest, prior.slice.content_digest) != (
+                    item.projection_digest, item.slice.content_digest,
+                ):
+                    raise ContractViolation(f"KNOWLEDGE_HISTORY_CONFLICT:{item.ref}")
+            if kind == "diagnosis_knowledge_delivered":
+                delivered_refs = payload.get("knowledge_refs")
+                if isinstance(delivered_refs, list):
+                    general_delivered.update(ref for ref in delivered_refs if isinstance(ref, str))
+            if kind == "verification_cu_transition":
+                ref = payload.get("assignment_ref")
+                if isinstance(ref, str) and ref in history:
+                    prior, formal_report = history[ref]
+                    goal = prior.assignment.goal
+                    refs = payload.get("finding_refs")
+                    if (
+                        payload.get("status") == "RESOLVED" and formal_report is not None
+                        and formal_report.status == "ANSWERED" and isinstance(refs, list)
+                        and refs and all(
+                            isinstance(item, str) and item in formal_report.finding_refs
+                            for item in refs
+                        )
+                    ):
+                        state.record_resolution(
+                            cu_refs=goal.critical_unknown_refs,
+                            finding_refs=cast(list[str], refs), revision=goal.diagnosis_revision,
+                        )
+                    elif (
+                        payload.get("status") == "BLOCKED"
+                        and isinstance(reason := payload.get("reason"), str)
+                    ):
+                        state.record_capability_block(
+                            cu_refs=goal.critical_unknown_refs,
+                            reason=reason, revision=goal.diagnosis_revision,
+                        )
+            raw_commit = event.get("epistemic_commit")
+            if raw_commit is None:
+                if kind == "verification_report" and not payload.get("reused_goal_ref"):
+                    limitations.append(f"LEGACY_REPORT_REQUIRES_REASSESSMENT:{index}")
+                continue
+            if not isinstance(raw_commit, dict):
+                raise ContractViolation("EPISTEMIC_INVALID_COMMIT")
+            checkpoint = EpistemicCommit.model_validate(raw_commit)
+            report = (
+                VerificationReport.model_validate(payload) if kind == "verification_report"
+                else None
+            )
+            if report is not None and "records" not in raw_commit:
+                checkpoint = checkpoint.model_copy(update={"records": report.accepted_assessments})
+            assignment = checkpoint.assignment
+            if assignment.goal.case_id != case_id:
+                raise ContractViolation("EPISTEMIC_CROSS_CASE_REFERENCE")
+            if report is not None and (
+                (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
+                != (case_id, assignment.goal.goal_id, assignment.assignment_ref, checkpoint.records)
+            ):
+                raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
+            prior_commit = history.get(assignment.assignment_ref)
+            if prior_commit is not None and prior_commit != (checkpoint, report):
+                previous, _ = prior_commit
+                if (
+                    previous.termination != "CHECKPOINT" or previous.assignment != assignment
+                    or previous.task != checkpoint.task
+                    or not set(row.assessment_id for row in previous.records)
+                    <= {row.assessment_id for row in checkpoint.records}
+                ):
+                    raise ContractViolation(
+                        f"EPISTEMIC_ASSIGNMENT_COLLISION:{assignment.assignment_ref}"
+                    )
+            history[assignment.assignment_ref] = (checkpoint, report)
+            for row in checkpoint.records:
+                if (row.case_id, row.goal_id, row.assignment_ref, row.producer_ref) != (
+                    case_id, assignment.goal.goal_id, assignment.assignment_ref,
+                    assignment.assignment_ref,
+                ) or assessments.setdefault(row.assessment_id, row) != row:
+                    raise ContractViolation(f"EPISTEMIC_ASSESSMENT_COLLISION:{row.assessment_id}")
+        except (ValidationError, ContractViolation, KeyError, TypeError, ValueError) as exc:
+            history_valid = False
+            limitations.append(f"EPISTEMIC_HISTORY_INVALID:{index}:{type(exc).__name__}")
+
+    historical = tx.evidence(case_id, include_invalid=True)
+    active = {row.evidence_id for row in tx.evidence(case_id)}
+    observations = {row.observation_id: row for row in tx.observations(case_id)}
+    findings = {row.finding_id: row for row in tx.findings(case_id)}
+    archive = store.raw_outputs(case_id)
+    ledger = InMemoryEvidenceLedger()
+    for row in historical:
+        ledger.append_once(row)
+    for invalidation in tx.case_invalidations(case_id):
+        ledger.record_invalidation(invalidation)
+    host = make_host(tx, case, ledger)
+    authority_seconds = perf_counter() - started
+    material_started = perf_counter()
+    archive_issues: dict[str, str | None] = {}
+
+    def observation_issue(ref: str, horizon: int) -> str | None:
+        source = observations.get(ref)
+        if source is None or source.case_id != case_id:
+            return "OBSERVATION_NOT_COMMITTED"
+        if source.request is None or not source.matches_request(source.request):
+            return "OBSERVATION_REQUEST_UNAVAILABLE"
+        if host_policy is not None and (
+            source.device not in host_policy.readable_devices
+            or source.request.operation not in host_policy.allowed_operations
+        ):
+            return "OBSERVATION_PERMISSION_REVOKED"
+        try:
+            host.permissions.check(case.task, source.request)
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
+            return "OBSERVATION_PERMISSION_REVOKED"
+        if epochs is None or not epochs_known:
+            return "CURRENT_EPOCH_UNCONFIRMED"
+        if any(source.payload.get(key) != value for key, value in epochs.model_dump().items()):
+            return "OBSERVATION_EPOCH_NOT_CURRENT"
+        if not now - timedelta(seconds=horizon) <= source.collected_at <= now:
+            return "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
+        if ref not in archive_issues:
+            issue = None
+            if source.raw_archive_status != "AVAILABLE" or not source.raw_output_refs:
+                issue = "OBSERVATION_ARCHIVE_UNAVAILABLE"
+            else:
+                try:
+                    for blob in source.raw_output_refs:
+                        archive.read_range(blob.digest, blob.captured_bytes, 0, 0)
+                except RawOutputError as exc:
+                    issue = str(exc)
+            archive_issues[ref] = issue
+        return archive_issues[ref]
+
+    evidence = {row.evidence_id: row for row in historical}
+
+    def evidence_issue(ref: str, horizon: int) -> str | None:
+        row = evidence.get(ref)
+        if row is None or ref not in active:
+            return "EVIDENCE_NOT_CURRENT"
+        if row.parser_version not in host.runtime.parser_versions:
+            return "EVIDENCE_PARSER_VERSION_NOT_CURRENT"
+        source = observations.get(row.observation_id)
+        return observation_issue(row.observation_id, horizon) or (
+            "EVIDENCE_VERSION_NOT_CURRENT" if source is None or epochs is None
+            or row.version.observed_at != source.collected_at
+            or (row.version.config_epoch, row.version.state_epoch)
+            != (epochs.config_epoch, epochs.state_epoch) else None
+        )
+
+    current_findings: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
+    for checkpoint, report in history.values():
+        assignment = checkpoint.assignment
+        if (
+            not history_valid or epochs is None or checkpoint.task != case.task
+            or assignment.granted_scope.revision != scope.revision
+            or report is None
+        ):
+            continue
+        horizon = min(freshness_seconds, checkpoint.freshness_seconds)
+        candidates = {}
+        for ref in report.current_finding_refs:
+            claim, finding = checkpoint.finding_claims.get(ref), findings.get(ref)
+            if claim is None or finding is None or not finding.evidence_refs or any(
+                evidence_issue(item, horizon) for item in finding.evidence_refs
+            ):
+                continue
+            try:
+                if host.current_findings(assignment, ((claim, finding),)):
+                    candidates[finding.claim_id] = (claim, finding)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability, ValueError):
+                continue
+        obligations = {row.claim_id: row for row in report.obligations}
+        claim_by_obligation = {row.obligation_id: row.claim_id for row in report.obligations}
+        while True:
+            unresolved = {
+                claim_id for claim_id in candidates
+                if claim_id in obligations and any(
+                    (dependency := claim_by_obligation.get(ref)) not in candidates
+                    or candidates[dependency][1].assertion_truth != TruthValue.TRUE
+                    for ref in obligations[claim_id].requires_true
+                )
+            }
+            if not unresolved:
+                break
+            for ref in unresolved:
+                del candidates[ref]
+        current_findings.update((finding.finding_id, (claim, finding))
+                                for claim, finding in candidates.values())
+
+    hypothesis_revisions = {row.ref: row.last_revision for row in state.summary().hypotheses}
+    goals_by_hypothesis: dict[str, list[str]] = {}
+    for checkpoint, _ in history.values():
+        for ref in checkpoint.assignment.goal.hypothesis_refs:
+            goals_by_hypothesis.setdefault(ref, []).append(checkpoint.assignment.goal.goal_id)
+    projections = {}
+    current_assignments = {}
+    all_spans = {span.span_id: span for span in tx.spans(case_id, limit=-1)}
+    current_spans: set[str] = set()
+    current_interpretations: set[tuple[str, int]] = set()
+    projected: list[dict[str, Any]] = []
+    aggregate_seconds = 0.0
+    try:
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        available = {key.value: budget.available(key) for key in budget.limits}
+    except KeyError:
+        available = {}
+    for checkpoint, report in history.values():
+        historical_result = report.agent_assessment if report is not None else None
+        if historical_result is None and not checkpoint.records:
+            continue
+        assignment = checkpoint.assignment
+        context = checkpoint.context
+        horizon = min(freshness_seconds, checkpoint.freshness_seconds)
+        same_binding = (
+            history_valid and context.assignment_applicable and checkpoint.task == case.task
+            and assignment.granted_scope.revision == scope.revision
+            and set(checkpoint.hypothesis_revisions) == set(assignment.goal.hypothesis_refs)
+            and all(hypothesis_revisions.get(ref) == revision
+                    for ref, revision in checkpoint.hypothesis_revisions.items())
+        )
+        issues = dict(context.material_issues)
+        spans = {}
+        for ref, origin in context.spans.items():
+            span = all_spans.get(ref)
+            source_issue = observation_issue(origin, horizon)
+            if not allow_raw:
+                issues[ref] = "RAW_ACCESS_REVOKED"
+            elif source_issue:
+                issues[ref] = source_issue
+            elif span is None or span.observation_id != origin:
+                issues[ref] = "SPAN_HISTORY_UNAVAILABLE"
+            else:
+                try:
+                    blob = next((
+                        item for item in observations[origin].raw_output_refs
+                        if item.stream == span.stream and item.digest == span.blob_digest
+                    ), None)
+                    if blob is None:
+                        raise RawOutputError("SPAN_ARCHIVE_REFERENCE_MISMATCH")
+                    window = archive.read_range(
+                        blob.digest, blob.captured_bytes, span.start_byte, span.end_byte,
+                    )
+                    if sha256(window.data).hexdigest() != span.slice_digest:
+                        raise RawOutputError("SPAN_DIGEST_MISMATCH")
+                    spans[ref] = origin
+                except RawOutputError as exc:
+                    issues[ref] = str(exc)
+
+        scoped_evidence = {}
+        for ref, origin in context.evidence.items():
+            issue = evidence_issue(ref, horizon)
+            if issue is None and evidence[ref].observation_id == origin:
+                scoped_evidence[ref] = origin
+            else:
+                issues[ref] = issue or "EVIDENCE_OBSERVATION_CHANGED"
+
+        interpretations = {
+            ref: refs for ref, refs in context.interpretations.items()
+            if set(refs) <= spans.keys() and ref in checkpoint.interpretation_revisions
+            and state.interpretation_is_current(ref, checkpoint.interpretation_revisions[ref])
+        }
+        delivered = {ref for delivery in checkpoint.knowledge_deliveries for ref in delivery}
+        verified_knowledge = {
+            ref for ref in delivered if (assignment.assignment_ref, ref) in knowledge
+        }
+        for ref in tuple(interpretations):
+            revision = checkpoint.interpretation_revisions[ref]
+            pending = [(ref, revision)]
+            seen = set()
+            while pending:
+                identity = pending.pop()
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                row = state.interpretation_history[identity]
+                if any(("diagnosis.general", k) not in knowledge or k not in general_delivered
+                       for k in row.knowledge_refs):
+                    del interpretations[ref]
+                    break
+                pending.extend(row.dependency_revisions)
+
+        scoped_findings = (
+            host.scoped_findings(assignment, current_findings.values()) if same_binding else ()
+        )
+        for _, finding in scoped_findings:
+            for ref in finding.evidence_refs:
+                if evidence_issue(ref, horizon) is None:
+                    scoped_evidence[ref] = evidence[ref].observation_id
+        origins = set(spans.values()) | set(scoped_evidence.values())
+        basis_issues = {
+            row.assessment_id: tuple(f"KNOWLEDGE_PROJECTION_UNAVAILABLE:{ref}"
+                                     for ref in row.proposal.knowledge_refs
+                                     if ref not in verified_knowledge)
+            for row in checkpoint.records
+        }
+        rebuilt = replace(
+            context, scope_revision=scope.revision,
+            assignment_applicable=same_binding and context.assignment_applicable,
+            spans=spans, evidence=scoped_evidence, interpretations=interpretations,
+            findings=tuple((claim, finding) for claim, finding in scoped_findings
+                           if set(finding.evidence_refs) <= scoped_evidence.keys()),
+            observation_times={ref: observations[ref].collected_at for ref in origins},
+            observation_devices={ref: observations[ref].device for ref in origins},
+            observation_epochs={ref: (epochs.config_epoch, epochs.state_epoch) for ref in origins}
+            if epochs else {},
+            material_issues=issues, assessment_issues=basis_issues,
+        )
+        before = perf_counter()
+        result = aggregate_assessment(assignment, checkpoint.records, rebuilt)
+        aggregate_seconds += perf_counter() - before
+        current_spans.update(spans)
+        if same_binding:
+            current_interpretations.update(
+                (ref, checkpoint.interpretation_revisions[ref]) for ref in interpretations
+            )
+            current_assignments[result.goal_id] = assignment
+            projections[result.goal_id] = result
+        stop = report.investigation.assessment_stop if report and report.investigation else None
+        reasons: list[str] = []
+        if stop is not None and historical_result is not None:
+            if stop.kind in {"SUFFICIENT", "REFUTATION"}:
+                if result.status != historical_result.status:
+                    reasons.append("STOP_BASIS_NO_LONGER_SUFFICIENT")
+            elif stop.kind == "RESOURCE":
+                if any(available.get(key, 0) > previous
+                       for key, previous in checkpoint.available_resources.items()):
+                    reasons.append("CASE_RESOURCES_INCREASED")
+            else:
+                baseline = {
+                    _observed_material(source) for origin, source in observations.items()
+                    if origin in checkpoint.visible_observation_refs
+                    or source.collected_at <= checkpoint.committed_at
+                }
+                new_material = any(
+                    source.request is not None and source.collected_at > checkpoint.committed_at
+                    and host.permits_observation(assignment, source.request)
+                    and _observed_material(source) not in baseline
+                    and observation_issue(origin, horizon) is None
+                    for origin, source in observations.items()
+                )
+                if (
+                    result.current_conflict_refs != historical_result.current_conflict_refs
+                    or result.status in {"SUPPORTED", "REFUTED"} or new_material
+                ):
+                    reasons.append("ASSESSMENT_MATERIAL_CHANGED")
+        projected.append({
+            "assessment": result.model_dump(mode="json"),
+            "historical_status": historical_result.status if historical_result else None,
+            "historical_rule_version": (
+                historical_result.rule_version if historical_result else None
+            ),
+            "assignment_termination": report.stop_reason if report else checkpoint.termination,
+            "hypothesis_refs": list(assignment.goal.hypothesis_refs),
+            "binding_current": same_binding,
+            "historical_stop": stop.model_dump(mode="json") if stop else None,
+            "reopen_reasons": reasons,
+            "feedback_reusable": bool(stop and not reasons and same_binding
+                                      and epochs_known and epochs == checkpoint.epochs
+                                      and result == historical_result),
+        })
+    material_seconds = perf_counter() - material_started - aggregate_seconds
+    graph_started = perf_counter()
+    state.refresh_resolutions(frozenset(
+        ref for ref, (_, row) in current_findings.items()
+        if row.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
+    ))
+    summary = state.summary()
+    hypothesis_rows = []
+    for row in summary.hypotheses:
+        data = row.model_dump(mode="json")
+        decisive = {*row.finding_refs, *row.supported_findings, *row.conflicting_findings}
+        if row.assessment not in {"PROPOSED", "RETAINED"} and (
+            not decisive or not decisive <= current_findings.keys()
+        ):
+            data.update(historical_assessment=row.assessment, assessment="RETAINED",
+                        explanation_status=None)
+        if len(goals := goals_by_hypothesis.get(row.ref, ())) == 1:
+            assignment = current_assignments.get(goals[0])
+            if assignment and hypothesis_goal_matches(row, assignment):
+                assessment = projections[goals[0]]
+                data.update(evidence_assessment=assessment.status,
+                            assessment_basis_refs=list(assessment.basis_assessment_refs))
+        hypothesis_rows.append(data)
+    graph = build_explanation_graph(
+        case_id=case_id, revision=scope.revision,
+        evidence_version=evidence_version(
+            epochs or ContextEpochs(),
+            (row for ref, row in evidence.items()
+             if evidence_issue(ref, freshness_seconds) is None),
+            current_findings,
+        ),
+        hypotheses=hypothesis_rows,
+        critical_unknowns=[row.model_dump(mode="json") for row in summary.critical_unknowns],
+        findings=[
+            {**finding.model_dump(mode="json"),
+             "epoch_match": "MATCH" if ref in current_findings else "MISMATCH",
+             "applicability": "CURRENT" if ref in current_findings else "HISTORICAL"}
+            for ref, finding in findings.items()
+        ],
+        evidence=[row.model_dump(mode="json") for row in historical],
+        spans=[row.model_dump(mode="json") for row in all_spans.values()],
+        interpretations=[
+            row for row in state.interpretations()
+            if (row["ref"], row["revision"]) in current_interpretations
+        ],
+        knowledge_slices=[
+            item.slice.model_dump(mode="json")
+            for item in {item.ref: item for item in knowledge.values()}.values()
+        ],
+        observations=[row.model_dump(mode="json") for row in observations.values()],
+        assessment_records=assessments.values(),
+        open_assessments=projected,
+        interpretation_history=state.interpretation_history.values(),
+        current_interpretations=frozenset(current_interpretations),
+        assessment_interpretation_revisions={
+            row.assessment_id: checkpoint.interpretation_revisions
+            for checkpoint, _ in history.values() for row in checkpoint.records
+        },
+        finding_claims={
+            ref: claim for checkpoint, _ in history.values()
+            for ref, claim in checkpoint.finding_claims.items() if ref in findings
+        },
+    )
+    verified = {
+        ref: {"claim": claim.model_dump(mode="json"), **finding.model_dump(mode="json"),
+              "applicability": "CURRENT"}
+        for ref, (claim, finding) in current_findings.items()
+        if finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
+    }
+    return {
+        "epistemic_state": {**summary.model_dump(mode="json"), "hypotheses": hypothesis_rows},
+        "candidate_localizations": {
+            row["ref"]: row["most_specific_localization"] for row in hypothesis_rows
+            if row["most_specific_localization"] and row["explanation_status"] != "CONTRADICTED"
+        },
+        "open_critical_unknowns": [
+            row.model_dump(mode="json") for row in summary.critical_unknowns
+            if row.status in {"OPEN", "BLOCKED", "STALE"}
+        ],
+        "interpretation_history": [
+            interpretation_json(row) for row in state.interpretation_history.values()
+        ],
+        "supporting_spans": [
+            all_spans[ref].model_dump(mode="json") for ref in sorted(current_spans)
+        ],
+        "candidate_interpretations": [
+            row for row in state.interpretations()
+            if (row["ref"], row["revision"]) in current_interpretations
+        ],
+        "open_assessments": projected,
+        "verified_claims": verified,
+        "finding_applicability": {
+            ref: "CURRENT" if ref in current_findings else "HISTORICAL" for ref in findings
+        },
+        "history_limitations": limitations,
+        "explanation_graph": graph.model_dump(mode="json"),
+        "metrics": {
+            "history_seconds": authority_seconds, "material_recheck_seconds": material_seconds,
+            "aggregate_seconds": aggregate_seconds, "graph_seconds": perf_counter() - graph_started,
+            "recovery_seconds": perf_counter() - started, "reaggregations": len(projected),
+            "affected_assessments": sum(
+                len(row["assessment"]["excluded_assessments"]) for row in projected
+            ),
+            "current_spans": len(current_spans), "current_findings": len(current_findings),
+            "reopened_goals": sum(bool(row["reopen_reasons"]) for row in projected),
+            "reusable_feedback": sum(row["feedback_reusable"] for row in projected),
+            "device_reads": 0, "llm_calls": 0,
+        },
+    }

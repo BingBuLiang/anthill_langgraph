@@ -1,0 +1,123 @@
+"""Versioned Host payloads committed alongside diagnosis events."""
+
+from datetime import datetime
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import Field
+
+from anthill.case.orchestration.assessment_aggregation import AssessmentContext
+from anthill.case.sqlite_store import DomainTransaction
+from anthill.contracts.base import StrictModel
+from anthill.contracts.case import TaskContract
+from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.goals import AssessmentRecord, VerificationAssignment, VerificationReport
+from anthill.knowledge.skills import SkillSessionState
+
+_EPISTEMIC_EVENT_KINDS = {"verification_assessment_committed", "verification_report",
+                          "verification_interrupted"}
+
+
+class KnowledgeProjection(StrictModel):
+    ref: str
+    slice: KnowledgeSlice
+    projection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def capture(cls, item: KnowledgeSlice) -> "KnowledgeProjection":
+        return cls(
+            ref=SkillSessionState.canonical_ref(item), slice=item,
+            projection_digest=sha256(item.content.encode()).hexdigest(),
+        )
+
+    def integrity_ok(self) -> bool:
+        digest = self.slice.content_digest
+        return (
+            len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+            and self == self.capture(self.slice)
+        )
+
+
+class EpistemicCommit(StrictModel):
+    schema_version: Literal[1] = 1
+    assignment: VerificationAssignment
+    task: TaskContract
+    hypothesis_revisions: dict[str, int]
+    interpretation_revisions: dict[str, int]
+    epochs: ContextEpochs
+    freshness_seconds: int = Field(gt=0)
+    context: AssessmentContext
+    records: tuple[AssessmentRecord, ...] = ()
+    finding_claims: dict[str, AtomicClaim]
+    knowledge: tuple[KnowledgeProjection, ...] = ()
+    knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
+    visible_observation_refs: tuple[str, ...] = ()
+    available_resources: dict[str, int]
+    committed_at: datetime
+    termination: Literal["REPORTED", "INTERRUPTED", "CHECKPOINT"]
+
+    def validate_commit(
+        self, tx: DomainTransaction, report: VerificationReport | None,
+    ) -> None:
+        assignment = self.assignment
+        case_id = assignment.goal.case_id
+        if tx.get(case_id).task != self.task:
+            raise ContractViolation("EPISTEMIC_TASK_CHANGED")
+        if report is not None and (
+            (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
+            != (case_id, assignment.goal.goal_id, assignment.assignment_ref, self.records)
+        ):
+            raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
+        record_ids = {row.assessment_id for row in self.records}
+        if len(record_ids) != len(self.records):
+            raise ContractViolation("EPISTEMIC_DUPLICATE_ASSESSMENT")
+        for event in tx.diagnosis_events(case_id):
+            if event.get("kind") not in _EPISTEMIC_EVENT_KINDS:
+                continue
+            raw = event.get("epistemic_commit")
+            payload = event.get("payload")
+            if not isinstance(raw, dict) or not isinstance(payload, dict):
+                continue
+            prior_rows = payload.get("accepted_assessments", raw.get("records", []))
+            if not isinstance(prior_rows, list):
+                continue
+            current = {row.assessment_id: row for row in self.records}
+            for item in prior_rows:
+                if isinstance(item, dict) and isinstance(ref := item.get("assessment_id"), str):
+                    if ref in current and AssessmentRecord.model_validate(item) != current[ref]:
+                        raise ContractViolation(f"EPISTEMIC_ASSESSMENT_COLLISION:{ref}")
+        findings = {row.finding_id for row in tx.findings(case_id)}
+        evidence = {row.evidence_id for row in tx.evidence(case_id, include_invalid=True)}
+        claimed_findings = set(self.finding_claims)
+        if report is not None:
+            claimed_findings.update(report.finding_refs)
+        if not claimed_findings <= findings:
+            raise ContractViolation("EPISTEMIC_FINDING_NOT_COMMITTED")
+        observation_refs = {
+            *self.visible_observation_refs, *self.context.spans.values(),
+            *self.context.evidence.values(),
+        }
+        if any(tx.observation(case_id, ref) is None for ref in observation_refs):
+            raise ContractViolation("EPISTEMIC_OBSERVATION_NOT_COMMITTED")
+        for row in self.records:
+            if (
+                (row.case_id, row.goal_id, row.assignment_ref, row.producer_ref)
+                != (case_id, assignment.goal.goal_id, assignment.assignment_ref,
+                    assignment.assignment_ref)
+                or row.previous_assessment_ref is not None
+                and row.previous_assessment_ref not in record_ids
+                or not set(row.proposal.evidence_refs) <= evidence
+                or not set(row.proposal.finding_refs) <= findings
+                or any(tx.span(case_id, ref) is None for ref in (
+                    *row.proposal.span_refs, *row.grounding_span_refs,
+                ))
+            ):
+                raise ContractViolation(f"EPISTEMIC_UNCOMMITTED_BASIS: {row.assessment_id}")
+        result = report.agent_assessment if report is not None else None
+        if result is not None and (
+            set(result.basis_assessment_refs + result.applicable_assessment_refs
+                + result.plan_assessment_refs) - record_ids
+        ):
+            raise ContractViolation("EPISTEMIC_AGGREGATION_BASIS_NOT_COMMITTED")

@@ -71,12 +71,14 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_progress import DiscoveryAttempt
 from anthill.case.discovery_recovery import DiscoveryRecovery, recover_discovery
 from anthill.case.discovery_state import DiscoveryBinding
+from anthill.case.epistemic_history import EpistemicCommit
+from anthill.case.epistemic_recovery import recover_epistemic_projection
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.interpretation import (
     TaskInterpretation,
@@ -86,6 +88,7 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
+from anthill.case.orchestration.assessment_aggregation import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
@@ -389,6 +392,54 @@ class VerificationCaseApplication:
             context=context,
             epochs=epochs,
         )
+
+    async def recover_diagnosis(
+        self, case_id: str, *, current_epochs: ContextEpochs | None = None,
+    ) -> dict[str, JsonValue]:
+        """Open the Case locally. Epochs come from the calling Host's current snapshot."""
+        store = self._domain_store
+        if store is None:
+            raise ContractViolation("diagnosis recovery requires a SQLite domain store")
+
+        def make_host(
+            tx: DomainTransaction, case: CaseRecord, ledger: InMemoryEvidenceLedger,
+        ) -> VerificationHost:
+            capabilities = containerlab_capabilities()
+            predicates = build_first_registry()
+            findings = MemoryFindingStore()
+            for finding in tx.findings(case_id):
+                findings.put_if_absent(finding)
+            runtime = VerificationRuntime(
+                resolver=EvidenceRequirementResolver(capabilities, predicates=predicates),
+                ledger=ledger, store=findings, profiles=self._semantics_profiles,
+                parser_versions=frozenset({
+                    PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION,
+                }),
+            )
+            base = EvaluationContext(
+                **(current_epochs or ContextEpochs()).model_dump(),
+                checker_model_version=SEMANTIC_MODEL_VERSION,
+            )
+            return VerificationHost(
+                case=case, active_scope=tx.scope(case_id), diagnosis_revision=0,
+                assignments={}, budget=BudgetLedger({}),
+                permissions=ReadPermissionPolicy(
+                    set(case.task.allowed_operations) & (capabilities.operations | {READ_CLI}),
+                    set(case.task.denied_operations),
+                ),
+                runtime=runtime, evaluation_for=_evaluation_for(base, predicates),
+            )
+
+        def project(
+            tx: DomainTransaction, case: CaseRecord, events: tuple[dict[str, JsonValue], ...],
+        ) -> dict[str, JsonValue]:
+            return recover_epistemic_projection(
+                tx, store, case, events, epochs=current_epochs, host_policy=self._host_policy,
+                allow_raw=self._allow_model_raw_output, freshness_seconds=self._wall_time_seconds,
+                make_host=make_host,
+            )
+
+        return await to_thread(recover_diagnosis_trace, store, case_id, project=project)
 
     async def resume_discovery(self, case_id: str) -> DiscoveryRecovery:
         """Replan open needs after reconciling the stored discovery state."""
@@ -813,7 +864,8 @@ class VerificationCaseApplication:
 
         if self._domain_store is not None:
             await to_thread(
-                self._persist_verification, self._domain_store, case, assembly, committed, report
+                self._persist_verification, self._domain_store, case, assembly, committed, report,
+                epochs, self._wall_time_seconds,
             )
 
         return CaseRunResult(
@@ -870,6 +922,8 @@ class VerificationCaseApplication:
         assembly: _Assembly,
         findings: Mapping[str, VerificationFinding],
         report: VerificationReport,
+        epochs: ContextEpochs,
+        freshness_seconds: int,
     ) -> None:
         with store.transaction() as tx:
             VerificationCaseApplication._persist_material(
@@ -884,10 +938,29 @@ class VerificationCaseApplication:
             )
             for finding in findings.values():
                 tx.append_finding(case.case_id, finding)
+            now = datetime.now(UTC)
+            checkpoint = EpistemicCommit(
+                assignment=assembly.assignment, task=case.task, hypothesis_revisions={},
+                interpretation_revisions={}, epochs=epochs, freshness_seconds=freshness_seconds,
+                context=AssessmentContext(assembly.assignment.granted_scope.revision, False),
+                records=report.accepted_assessments, finding_claims={
+                    ref: claim for ref in findings
+                    if (claim := assembly.host.claim_for_finding(ref)) is not None
+                },
+                available_resources={
+                    key.value: assembly.host.budget.available(key)
+                    for key in assembly.host.budget.limits
+                },
+                committed_at=now, termination="REPORTED",
+            )
+            checkpoint.validate_commit(tx, report)
             tx.append_diagnosis_event(case.case_id, len(tx.diagnosis_events(case.case_id)) + 1, {
                 "kind": "verification_report",
-                "recorded_at": datetime.now(UTC).isoformat(),
+                "recorded_at": now.isoformat(),
                 "payload": report.model_dump(mode="json"),
+                "epistemic_commit": checkpoint.model_dump(
+                    mode="json", exclude={"records", "knowledge"},
+                ),
             })
             tx.replace(
                 case.advance(CaseStatus.ABSTAINED),

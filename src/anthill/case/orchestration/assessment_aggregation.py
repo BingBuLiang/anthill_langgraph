@@ -65,6 +65,7 @@ class AssessmentContext:
     observation_epochs: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
     # Only references with an authoritative exclusion cause need an entry here.
     material_issues: Mapping[str, str] = field(default_factory=dict)
+    assessment_issues: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def goal_classification_issue(goal: VerificationGoal) -> str | None:
@@ -269,7 +270,7 @@ def aggregate_assessment(
 
         for candidate in history[ref]:
             source_ids, material_issues = _material(candidate, context, findings)
-            issues = list(material_issues)
+            issues = [*material_issues, *context.assessment_issues.get(candidate.assessment_id, ())]
             if not context.assignment_applicable:
                 issues.append("ASSESSMENT_CONTEXT_CHANGED")
             if ref not in scoped:

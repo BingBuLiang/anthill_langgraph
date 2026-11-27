@@ -35,8 +35,10 @@ r"""L4-P1 假设与关键未知的**持久认识状态**（宿主侧确定性累
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
+
+from pydantic import TypeAdapter
 
 from anthill.contracts.context_pack import (
     CriticalUnknownResolution,
@@ -45,8 +47,10 @@ from anthill.contracts.context_pack import (
     HypothesisAssessmentAudit,
     HypothesisStateSummary,
 )
+from anthill.contracts.errors import ContractViolation
+from anthill.contracts.goals import VerificationAssignment
 
-_CriticalUnknownStatus = Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED"]
+_CriticalUnknownStatus = Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"]
 
 _CU_OPEN: _CriticalUnknownStatus = "OPEN"
 _CU_RESOLVED: _CriticalUnknownStatus = "RESOLVED"
@@ -98,6 +102,14 @@ class CandidateInterpretationSnapshot:
     relation_to_hypothesis: str
     unresolved_preconditions: tuple[str, ...]
     revision: int
+    dependency_revisions: tuple[tuple[str, int], ...] = ()
+
+
+_INTERPRETATION = TypeAdapter(CandidateInterpretationSnapshot)
+
+
+def interpretation_json(snapshot: CandidateInterpretationSnapshot) -> dict[str, Any]:
+    return _INTERPRETATION.dump_python(snapshot, mode="json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,10 +190,28 @@ class EpistemicState:
         self._hypotheses: dict[str, _HypothesisTrack] = {}
         self._critical_unknowns: dict[str, _CriticalUnknownTrack] = {}
         self._interpretations: dict[str, CandidateInterpretationSnapshot] = {}
+        self.interpretation_history: dict[tuple[str, int], CandidateInterpretationSnapshot] = {}
 
     @property
     def interpretation_refs(self) -> frozenset[str]:
         return frozenset(self._interpretations)
+
+    def interpretation_is_current(self, ref: str, revision: int) -> bool:
+        pending = [(ref, revision)]
+        visited = set()
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            row = self._interpretations.get(identity[0])
+            if (
+                row is None or row.revision != identity[1]
+                or len(row.dependency_revisions) != len(row.depends_on_interpretations)
+            ):
+                return False
+            pending.extend(row.dependency_revisions)
+        return True
 
     def interpretations(self) -> tuple[dict[str, Any], ...]:
         return tuple(
@@ -221,6 +251,7 @@ class EpistemicState:
             hypotheses = turn.hypotheses
             unknowns = turn.critical_unknowns
             interps = getattr(turn, "candidate_interpretations", ())
+        declared = {}
         for interp in interps:
             if isinstance(interp, dict):
                 iref = interp["ref"]
@@ -252,7 +283,21 @@ class EpistemicState:
                     unresolved_preconditions=tuple(interp.unresolved_preconditions),
                     revision=revision,
                 )
-            self._interpretations[iref] = snap
+            if iref in declared and declared[iref] != snap:
+                raise ContractViolation(f"Conflicting declarations of interpretation: {iref}")
+            declared[iref] = snap
+        available = self._interpretations | declared
+        for ref, snapshot in declared.items():
+            snapshot = replace(snapshot, dependency_revisions=tuple(
+                (parent, available[parent].revision)
+                for parent in snapshot.depends_on_interpretations if parent in available
+            ))
+            identity = (ref, revision)
+            prior = self.interpretation_history.get(identity)
+            if prior is not None and prior != snapshot:
+                raise ContractViolation(f"Conflicting interpretation revision: {identity}")
+            self.interpretation_history[identity] = snapshot
+            self._interpretations[ref] = snapshot
         for hypothesis in hypotheses:
             if isinstance(hypothesis, dict):
                 ref = hypothesis["ref"]
@@ -512,6 +557,14 @@ class EpistemicState:
     # 读取：持久状态投影（无模型自述）
     # ------------------------------------------------------------------ #
 
+    def refresh_resolutions(self, current_finding_refs: frozenset[str]) -> None:
+        """Keep resolution history and reopen a current unsupported resolution."""
+        for track in self._critical_unknowns.values():
+            if track.status == _CU_RESOLVED and track.resolutions:
+                refs = track.resolutions[-1].finding_refs
+                if not refs or not set(refs) <= current_finding_refs:
+                    track.status = "STALE"
+
     def summary(self) -> EpistemicStateSummary:
         hypotheses = tuple(
             HypothesisStateSummary(
@@ -595,3 +648,20 @@ class EpistemicState:
     @property
     def hypothesis_refs(self) -> tuple[str, ...]:
         return tuple(sorted(self._hypotheses))
+
+
+def hypothesis_goal_matches(
+    hypothesis: HypothesisStateSummary, assignment: VerificationAssignment,
+) -> bool:
+    """Allow a direct assessment to project only onto an exactly scoped hypothesis."""
+    goal = assignment.goal
+    return (
+        goal.hypothesis_refs == (hypothesis.ref,)
+        and goal.parent_goal_ref is None
+        and goal.question == hypothesis.mechanism
+        and goal.assessment_scope is not None
+        and goal.assessment_scope == hypothesis.most_specific_localization
+        and bool(hypothesis.fault_targets)
+        and assignment.granted_scope.devices == set(hypothesis.fault_targets)
+        and set(hypothesis.necessary_unknown_refs) <= set(goal.critical_unknown_refs)
+    )
