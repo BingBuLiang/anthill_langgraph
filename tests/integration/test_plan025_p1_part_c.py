@@ -132,8 +132,6 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
 
                 rev = payload["diagnosis_revision"]
                 ctx = ContextPack.model_validate(payload["context_pack"])
-                d = payload["decision_input"]
-                base = {k: d[k] for k in ("case_revision", "scope_revision", "evidence_version")}
                 hyp = {
                     "ref": "H1",
                     "mechanism": "CE inbound FROM-ISP seq 5 denies 10.10.10.0/24.",
@@ -150,15 +148,15 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
                             "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer, "table": "adj_rib_in_pre_policy", "prefix": PREFIX}],
                             "question": "Does CE receive 10.10.10.0/24 pre-policy?",
                             "purpose": "DISCOVER_DEPENDENCY",
-                            "hypothesis_refs": ["H1"],
-                            "critical_unknown_refs": ["Q-R"],
+                            "hypothesis_ref": "H1",
+                            "investigate_question": "Q-R",
                         },
                     })
                 if rev == 1:
                     fake_docker.configure(scenario(present=True) | {"exec": {"stdout": raw}})
                     r_finding = ctx.finding_summary[0].finding.finding_id
                     return validate_scripted_turn(schema, payload, {
-                        "hypotheses": [{**hyp, "finding_refs": [r_finding]}],
+                        "hypotheses": [{**hyp, "supports": [{"meaning": "Pre-policy route received.", "basis_ids": [r_finding]}]}],
                         "critical_unknowns": [{"ref": "Q-P", "question": "What is the effective action of FROM-ISP on 10.10.10.0/24?", "hypothesis_refs": ["H1"]}],
                         "action": {
                             "kind": "VERIFY_FORMAL",
@@ -166,9 +164,8 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
                             "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer, "stage": "bgp_import", "prefix": PREFIX}],
                             "question": "What is the effective action of FROM-ISP on 10.10.10.0/24?",
                             "purpose": "DISCOVER_DEPENDENCY",
-                            "hypothesis_refs": ["H1"],
-                            "critical_unknown_refs": ["Q-P"],
-                            "route_input_finding_ref": r_finding,
+                            "hypothesis_ref": "H1",
+                            "investigate_question": "Q-P",
                         },
                     })
                 if payload.get("admission_feedback"):
@@ -183,9 +180,7 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         **hyp,
-                        "finding_refs": all_findings,
-                        "explanation_status": "ADEQUATE",
-                        "most_specific_localization": "CE inbound FROM-ISP seq 5",
+                        "supports": [{"meaning": "Pre-policy route denied by bound seq 5.", "basis_ids": all_findings}],
                     }],
                     "question_dispositions": [
                         {
@@ -199,7 +194,6 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
                         if q.disposition == "OPEN"
                     ],
                     "action": {
-                        **base,
                         "kind": "CONCLUDE",
                         "selected_hypotheses": ["H1"],
                         "explained_symptoms": [s.symptom_id for s in ctx.diagnosis_goal.symptoms],
@@ -226,7 +220,7 @@ async def test_policy_evaluation_without_expected_action_and_inverse_assertion_s
         ))
 
     eval_outcome = await run_case(tag="eval-ok", mode="evaluate")
-    assert eval_outcome.status is CaseStatus.COMPLETED
+    assert eval_outcome.status is CaseStatus.COMPLETED, eval_outcome.rendered_answer
     assert eval_outcome.diagnosis_result is not None
 
     false_outcome = await run_case(tag="false-assert", mode="false-assertion")

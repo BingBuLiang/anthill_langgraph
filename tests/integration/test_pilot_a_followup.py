@@ -315,13 +315,11 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                     },
                 })
             if rev == 1:
-                ev_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
                         "rationale": "Updated with Evidence, still omitting assessment.",
-                        "evidence_refs": [ev_id],
                     }],
                     "critical_unknowns": [],
                     "action": {
@@ -332,8 +330,9 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                             "table": "loc_rib", "prefix": "10.10.10.10/32",
                         }],
                         "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["CU1"],
+                        "purpose": "RESOLVE_CAUSAL_LINK",
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "CU1",
                     },
                 })
             fs = payload["context_pack"].get("finding_summary", [])
@@ -343,9 +342,8 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                 "hypotheses": [{
                     "ref": "H1",
                     "mechanism": "Route missing on CE.",
-                    "assessment": "SUPPORTED",
                     "rationale": "Finding confirms route absence.",
-                    "finding_refs": [fid],
+                    "supports": [{"meaning": "Route absence confirmed.", "basis_ids": [fid]}],
                 }],
                 "critical_unknowns": [],
                 "action": {"kind": "ABSTAIN", "reason": "Route absence confirmed."},

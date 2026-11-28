@@ -11,6 +11,7 @@ from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import (
     AlternativeJudgment,
@@ -27,29 +28,24 @@ from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import (
-    AssessmentTier,
-    CausalScope,
     EvidenceAssessment,
     ProposalText,
-    VerificationGoalProposal,
     VerificationPurpose,
     VerificationReport,
-    _validate_goal_fields,
-    validate_assessment_scope_fields,
 )
 from anthill.contracts.scopes import (
     CandidateDomainProposal,
     InvestigationTarget,
     ScopeExpansionRequest,
 )
-from anthill.contracts.scoping import ScopingGoal
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
-class HypothesisUpdate(StrictModel):
+class Hypothesis(StrictModel):
+    """Host state for an accepted hypothesis revision."""
     ref: ProposalText = Field(max_length=64)
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
@@ -76,7 +72,7 @@ class HypothesisUpdate(StrictModel):
             "an evidence source, propagation node, or dependency in finding_refs or prose."
         ),
     )
-    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CHALLENGED"] | None = (
+    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = (
         None
     )
     # Retain legacy caller compatibility. The model-facing contract uses finding_refs.
@@ -139,15 +135,37 @@ class HypothesisUpdate(StrictModel):
         return self
 
 
-class Hypothesis(HypothesisUpdate):
-    """Host state for an accepted hypothesis revision."""
-
     mechanism: ProposalText = Field(max_length=600)
     rationale: ProposalText = Field(max_length=800)
-    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = None
     assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = None
     evidence_assessment: EvidenceAssessment | None = None
     assessment_basis_refs: tuple[ProposalText, ...] = ()
+
+
+class HypothesisBasis(StrictModel):
+    meaning: ProposalText = Field(max_length=600)
+    basis_ids: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+
+
+class HypothesisUpdate(StrictModel):
+    ref: ProposalText = Field(max_length=64)
+    mechanism: ProposalText | None = Field(default=None, max_length=600)
+    rationale: ProposalText | None = Field(default=None, max_length=800)
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
+    fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    supports: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
+    conflicts: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
+    unknowns: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    rivals: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+
+    @model_validator(mode="after")
+    def unique_fault_targets(self) -> Self:
+        if len(set(self.fault_targets)) != len(self.fault_targets):
+            raise PydanticCustomError(
+                "diagnosis_unique_fault_targets", "fault_targets must be unique",
+                {"field": "fault_targets"},
+            )
+        return self
 
 
 class HypothesisAdmissionIssue(StrictModel):
@@ -216,9 +234,16 @@ class LoadSkillDiagnosisAction(StrictModel):
     request: SkillLoadProposal
 
 
+class ScopingProposal(StrictModel):
+    objective: ProposalText = Field(max_length=600)
+    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
+    structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
+
+
 class DelegateScopingAction(StrictModel):
     kind: Literal["DELEGATE_SCOPING"] = "DELEGATE_SCOPING"
-    goal: ScopingGoal
+    goal: ScopingProposal
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
 
 
@@ -268,61 +293,9 @@ class VerifyOpenAction(StrictModel):
     question: ProposalText
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
     purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
-    hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    critical_unknown_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    expected_decision_impact: ProposalText = "Determine whether the targeted proposition holds."
-    parent_goal_ref: ProposalText | None = None
-    assessment_tier: AssessmentTier | None = None
-    assessment_scope: ProposalText | None = None
-    causal_scope: CausalScope | None = None
-    assessment_conjuncts: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
+    unknown_text: ProposalText | None = Field(default=None, max_length=600)
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
-
-    @model_validator(mode="after")
-    def validate_open_goal(self) -> Self:
-        validate_assessment_scope_fields(
-            assessment_tier=self.assessment_tier,
-            assessment_scope=self.assessment_scope,
-            causal_scope=self.causal_scope,
-            assessment_conjuncts=self.assessment_conjuncts,
-        )
-        _validate_goal_fields(
-            purpose=self.purpose,
-            hypothesis_refs=self.hypothesis_refs,
-            critical_unknown_refs=self.critical_unknown_refs,
-            object_refs=self.object_refs,
-            evidence_refs=self.evidence_refs,
-            span_refs=self.span_refs,
-            finding_refs=self.finding_refs,
-            parent_goal_ref=self.parent_goal_ref,
-        )
-        return self
-
-    def to_verification_call(self) -> VerificationCall:
-        return VerificationCall(
-            goal=VerificationGoalProposal(
-                question=self.question,
-                purpose=self.purpose,
-                hypothesis_refs=self.hypothesis_refs,
-                critical_unknown_refs=self.critical_unknown_refs,
-                object_refs=self.object_refs,
-                span_refs=self.span_refs,
-                evidence_refs=self.evidence_refs,
-                finding_refs=self.finding_refs,
-                expected_decision_impact=self.expected_decision_impact,
-                parent_goal_ref=self.parent_goal_ref,
-                assessment_tier=self.assessment_tier,
-                assessment_scope=self.assessment_scope,
-                causal_scope=self.causal_scope,
-                assessment_conjuncts=self.assessment_conjuncts,
-            ),
-            requested_operation=None,
-            targets=self.targets,
-        )
 
 
 class VerifyFormalAction(StrictModel):
@@ -333,60 +306,15 @@ class VerifyFormalAction(StrictModel):
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
     question: ProposalText
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
-    hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    critical_unknown_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
-    object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    route_input_finding_ref: ProposalText | None = None
-    route_input_evidence_ref: ProposalText | None = None
-    expected_decision_impact: ProposalText = "Formally verify the specified predicate and targets."
-    parent_goal_ref: ProposalText | None = None
+    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
+    unknown_text: ProposalText | None = Field(default=None, max_length=600)
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
-
-    @model_validator(mode="after")
-    def validate_formal_goal(self) -> Self:
-        _validate_goal_fields(
-            purpose=self.purpose,
-            hypothesis_refs=self.hypothesis_refs,
-            critical_unknown_refs=self.critical_unknown_refs,
-            object_refs=self.object_refs,
-            evidence_refs=self.evidence_refs,
-            span_refs=self.span_refs,
-            finding_refs=self.finding_refs,
-            parent_goal_ref=self.parent_goal_ref,
-        )
-        return self
-
-    def to_verification_call(self) -> VerificationCall:
-        return VerificationCall(
-            goal=VerificationGoalProposal(
-                question=self.question,
-                purpose=self.purpose,
-                hypothesis_refs=self.hypothesis_refs,
-                critical_unknown_refs=self.critical_unknown_refs,
-                object_refs=self.object_refs,
-                span_refs=self.span_refs,
-                evidence_refs=self.evidence_refs,
-                finding_refs=self.finding_refs,
-                expected_decision_impact=self.expected_decision_impact,
-                parent_goal_ref=self.parent_goal_ref,
-                route_input_finding_ref=self.route_input_finding_ref,
-                route_input_evidence_ref=self.route_input_evidence_ref,
-            ),
-            requested_operation=self.requested_operation,
-            targets=self.targets,
-        )
 
 
 class ConcludeAction(StrictModel):
     """Submit a formal grounded RCA conclusion for Host C1-C5 admission."""
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
-    case_revision: int = Field(ge=0)
-    scope_revision: int = Field(ge=0)
-    evidence_version: ProposalText
     selected_hypotheses: tuple[ProposalText, ...] = Field(min_length=1)
     anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
     causal_adequacy: DecisionBasis
@@ -394,12 +322,14 @@ class ConcludeAction(StrictModel):
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
 
-    def to_decision_proposal(self) -> DiagnosisDecisionProposal:
+    def to_decision_proposal(
+        self, *, case_revision: int, scope_revision: int, evidence_version: str,
+    ) -> DiagnosisDecisionProposal:
         return DiagnosisDecisionProposal(
             decision=DiagnosisDecision.CONCLUDE,
-            case_revision=self.case_revision,
-            scope_revision=self.scope_revision,
-            evidence_version=self.evidence_version,
+            case_revision=case_revision,
+            scope_revision=scope_revision,
+            evidence_version=evidence_version,
             selected_hypotheses=self.selected_hypotheses,
             anchors=self.anchors,
             causal_adequacy=self.causal_adequacy,
@@ -474,14 +404,6 @@ class _DiagnosisTurnBase(StrictModel):
 
     @property
     def verify_call(self) -> VerificationCall | None:
-        if isinstance(self.action, (VerifyOpenAction, VerifyFormalAction)):
-            return self.action.to_verification_call()
-        return None
-
-    @property
-    def decision_proposal(self) -> DiagnosisDecisionProposal | None:
-        if isinstance(self.action, ConcludeAction):
-            return self.action.to_decision_proposal()
         return None
 
     @model_validator(mode="after")
@@ -497,7 +419,7 @@ class _DiagnosisTurnBase(StrictModel):
                     {"field": field},
                 )
         for index, hypothesis in enumerate(getattr(self, "hypotheses", ())):
-            if len(set(hypothesis.finding_refs)) != len(hypothesis.finding_refs):
+            if isinstance(hypothesis, Hypothesis) and len(set(hypothesis.finding_refs)) != len(hypothesis.finding_refs):
                 raise PydanticCustomError(
                     "diagnosis_duplicate_finding_ref", "Use unique Finding refs.",
                     {"field": f"hypotheses[{index}].finding_refs"},
@@ -509,6 +431,12 @@ class DiagnosisTurn(_DiagnosisTurnBase):
     """Host-resolved diagnosis turn after binding hypothesis updates."""
 
     hypotheses: tuple[Hypothesis, ...] = Field(default=(), max_length=4)
+    decision_proposal: DiagnosisDecisionProposal | None = None
+    bound_verification_call: VerificationCall | None = None
+
+    @property
+    def verify_call(self) -> VerificationCall | None:
+        return self.bound_verification_call
 
 
 class DiagnosisProposal(_DiagnosisTurnBase):
@@ -517,7 +445,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
     hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4)
 
 
-VerifyHypothesis = Callable[[VerificationCall], Awaitable[VerificationReport]]
+VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ReviseScopeAction], Awaitable[str]]
 ReviewTurn = Callable[[DiagnosisProposal, int, str | None], JsonValue | None]
 
@@ -552,7 +480,7 @@ class GeneralDiagnosisAgent:
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         load_skill: Callable[[SkillLoadProposal], None] | None = None,
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
-        delegate_scoping: Callable[[ScopingGoal], Awaitable[None]] | None = None,
+        delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         carry_evidence: Callable[
@@ -647,9 +575,13 @@ class GeneralDiagnosisAgent:
             visible_findings = {item.finding.finding_id for item in pack.finding_summary}
             unavailable = (
                 {
-                    hypothesis.ref: sorted(set(hypothesis.finding_refs) - visible_findings)
+                    hypothesis.ref: sorted(
+                        {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
+                         for ref in item.basis_ids} - visible_findings
+                    )
                     for hypothesis in previous.hypotheses
-                    if set(hypothesis.finding_refs) - visible_findings
+                    if {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
+                        for ref in item.basis_ids} - visible_findings
                 }
                 if previous
                 else {}
@@ -758,7 +690,7 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
             if isinstance(action, (VerifyOpenAction, VerifyFormalAction)):
-                feedback = await verify_hypothesis(action.to_verification_call())
+                feedback = await verify_hypothesis(action)
             elif isinstance(action, ReviseScopeAction):
                 feedback = await revise_scope(action)
             elif isinstance(action, ReadNetworkDiagnosisAction):

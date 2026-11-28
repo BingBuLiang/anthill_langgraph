@@ -1,9 +1,9 @@
 """Structured contracts for a bounded structural investigation."""
 
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, RootModel, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
@@ -90,24 +90,36 @@ class ScopingFindings(StrictModel):
         return self
 
 
-class ScopingTurn(StrictModel):
-    read_network: DiagnosisReadProposal | None = None
-    read_cli: CliReadProposal | None = None
-    load_skill: SkillLoadProposal | None = None
-    inspect_evidence: EvidenceAction | None = None
-    return_result: ScopingFindings | None = None
+class ScopingReadNetwork(DiagnosisReadProposal):
+    kind: Literal["READ_NETWORK"]
 
-    @model_validator(mode="after")
-    def exactly_one_action(self) -> Self:
-        if sum(action is not None for action in (
-            self.read_network, self.read_cli, self.load_skill,
-            self.inspect_evidence, self.return_result,
-        )) != 1:
-            raise PydanticCustomError(
-                "scoping_exactly_one_action",
-                "Scoping requires exactly one action (read_network, read_cli, load_skill, inspect_evidence, or return_result).",
-            )
-        return self
+
+class ScopingReadCli(CliReadProposal):
+    kind: Literal["READ_CLI"]
+
+
+class ScopingLoadSkill(SkillLoadProposal):
+    kind: Literal["LOAD_SKILL"]
+
+
+class ScopingInspectEvidence(StrictModel):
+    kind: Literal["INSPECT_EVIDENCE"]
+    request: EvidenceAction
+
+
+class ScopingReturnResult(ScopingFindings):
+    kind: Literal["RETURN_RESULT"]
+
+
+ScopingAction = Annotated[
+    ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill
+    | ScopingInspectEvidence | ScopingReturnResult,
+    Field(discriminator="kind"),
+]
+
+
+class ScopingTurn(RootModel[ScopingAction]):
+    """Exactly one kind-discriminated action per investigation turn."""
 
 
 class ScopingResult(StrictModel):

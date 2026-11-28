@@ -148,8 +148,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill() -> None:
             },
         ],
         "action": {
-            "kind": "CONCLUDE", "case_revision": 1, "scope_revision": 0,
-            "evidence_version": "sha256:0", "selected_hypotheses": ["H1"],
+            "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
             "explained_symptoms": ["S1"],
             "causal_adequacy": {"finding_refs": ["vf-1"], "rationale": "Session Active."},
             "anchors": [{
@@ -160,6 +159,11 @@ def test_closure_skips_historical_ordinary_questions_without_backfill() -> None:
             "alternatives": [{"hypothesis_ref": "H2", "disposition": "REFUTED", "finding_refs": ["vf-1"], "rationale": "Contradicted by vf-1."}],
         },
     })
+    resolved_turn = resolved_turn.model_copy(update={
+        "decision_proposal": resolved_turn.action.to_decision_proposal(
+            case_revision=1, scope_revision=0, evidence_version="sha256:0",
+        ),
+    })
     ready = build_decision_input(
         case_id=case.case_id, scope_revision=0, evidence_version="sha256:0",
         hypotheses=[row.model_dump(mode="json") for row in projected.hypotheses],
@@ -168,6 +172,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill() -> None:
         decision_category="CONCLUDE", selected_refs=frozenset({"H1"}),
         grounded_anchor_refs=frozenset({"H1"}),
     )
+    assert projected.hypotheses[0].explanation_status == "ADEQUATE"
     assert ready.conclude_eligible is True
     result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
     assert result.proposal.selected_hypotheses == ("H1",)
@@ -210,8 +215,7 @@ def test_open_question_on_selected_and_necessary_superseded_cannot_bypass() -> N
             "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer 192.0.2.6",
         }],
         "action": {
-            "kind": "CONCLUDE", "case_revision": 1, "scope_revision": 0,
-            "evidence_version": "sha256:0", "selected_hypotheses": ["H1"],
+            "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
             "explained_symptoms": ["S1"],
             "causal_adequacy": {"finding_refs": ["vf-1"], "rationale": "Session Active."},
             "anchors": [{
@@ -220,6 +224,11 @@ def test_open_question_on_selected_and_necessary_superseded_cannot_bypass() -> N
                 "finding_refs": ["vf-1"], "contribution": "Peer Active.",
             }],
         },
+    })
+    resolved_turn = resolved_turn.model_copy(update={
+        "decision_proposal": resolved_turn.action.to_decision_proposal(
+            case_revision=1, scope_revision=0, evidence_version="sha256:0",
+        ),
     })
     ready = build_decision_input(
         case_id=case.case_id, scope_revision=0, evidence_version="sha256:0",
@@ -328,7 +337,7 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                     "hypotheses": [{
                         "ref": "H1", "mechanism": "Peer session down.",
                         "rationale": "Check formally.", "fault_targets": ["CE"],
-                        "necessary_unknown_refs": ["Q-peer"],
+                        "unknowns": ["Is CE BGP peer 192.0.2.6 in Established state?"],
                     }],
                     "action": {
                         "kind": "VERIFY_FORMAL",
@@ -336,8 +345,8 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                         "targets": [selector],
                         "question": "Formally verify whether CE peer 192.0.2.6 is Established.",
                         "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["Q-peer"],
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "Q-peer",
                     },
                 })
             # Reached after VERIFY_FORMAL: Q-peer must now be RESOLVED despite reworded question!
@@ -357,7 +366,7 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
         question=f"Destination {PREFIX} is unreachable from CE.",
         requested_read_devices={"CE"},
     ))
-    assert outcome.status is CaseStatus.ABSTAINED
+    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
 
 
 @pytest.mark.asyncio
@@ -433,5 +442,5 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
         question=f"Destination {PREFIX} is unreachable from CE.",
         requested_read_devices={"CE"},
     ))
-    assert outcome.status is CaseStatus.ABSTAINED
+    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
     assert len(seen_candidates) == 1

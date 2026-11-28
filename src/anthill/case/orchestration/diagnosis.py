@@ -43,6 +43,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_SECONDS,
     InitialScopingLimits,
     build_scoping_result,
+    derive_path_goal,
     investigate_structure,
     scoping_goal_key,
     validate_scoping_goal,
@@ -160,6 +161,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
+    ScopingProposal,
     VerifyFormalAction,
     VerifyOpenAction,
 )
@@ -238,7 +240,10 @@ def _bind_hypothesis_updates(
     delivered_findings: Collection[str] | None = None,
 ) -> DiagnosisTurn:
     """Apply only explicit candidate edits, and retire inherited stale references."""
-    visible_findings = {row.finding.finding_id for row in context.finding_summary}
+    visible_findings = {
+        row.finding.finding_id for row in context.finding_summary
+        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
+    }
     terminal = {
         row.finding.finding_id for row in context.finding_summary
         if row.finding.assertion_truth in TERMINAL_TRUTHS
@@ -248,66 +253,87 @@ def _bind_hypothesis_updates(
         if row.active and row.epoch_match is not EpochMatch.MISMATCH
     }
     visible_spans = {row.span_id for row in context.retained_spans}
-    decisive = decisive_finding_ids(context.finding_summary)
-    support_devices = {
-        row.finding.finding_id: row.claim.scope.device
-        for row in context.finding_summary
-        if row.finding.finding_id in decisive
-        and row.claim.scope.device in context.task_constraints.readable_devices
+    available_basis = {
+        row.finding.finding_id for row in context.finding_summary
+        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
         and (delivered_findings is None or row.finding.finding_id in delivered_findings)
     }
     hypotheses = []
     for update in proposal.hypotheses:
-        data = update.model_dump(exclude_unset=True)
         prior = previous.get(update.ref)
-        if prior is not None:
-            for field in type(update).model_fields:
-                if field not in data:
-                    data[field] = getattr(prior, field)
-            for field, available in (
-                ("finding_refs", visible_findings), ("supported_findings", visible_findings),
-                ("conflicting_findings", visible_findings), ("evidence_refs", visible_evidence),
-                ("span_refs", visible_spans),
+        data = {
+            field: getattr(prior, field)
+            for field in Hypothesis.model_fields
+            if prior is not None and hasattr(prior, field)
+        }
+        for field in ("ref", "mechanism", "rationale", "investigation_priority", "fault_targets"):
+            if field in update.model_fields_set:
+                data[field] = getattr(update, field)
+        if prior is not None and (
+            " ".join(data.get("mechanism", "").split()) != " ".join(prior.mechanism.split())
+            or set(data.get("fault_targets", ())) != set(prior.fault_targets)
+        ):
+            # Evidence belongs to the old hypothesis meaning, not just its stable ref.
+            # Explicit supports/conflicts below may bind current evidence again.
+            for field in (
+                "finding_refs", "supported_findings", "conflicting_findings",
+                "evidence_refs", "span_refs", "knowledge_refs", "interpretation_refs",
             ):
-                if field not in update.model_fields_set:
-                    data[field] = tuple(ref for ref in data[field] if ref in available)
-            if not data["conflicting_findings"] and "explanation_status" not in update.model_fields_set:
-                if data["explanation_status"] == "CONTRADICTED":
-                    data["explanation_status"] = "INCOMPLETE"
-        if "supported_findings" not in update.model_fields_set:
-            conflicts = set(data.get("conflicting_findings", ()))
-            if "finding_refs" in update.model_fields_set:
-                devices = set(data.get("fault_targets", ()))
-                data["supported_findings"] = tuple(
-                    ref for ref in data["finding_refs"]
-                    if ref not in conflicts and support_devices.get(ref) in devices
+                data[field] = ()
+        for field, available in (
+            ("finding_refs", visible_findings), ("supported_findings", visible_findings),
+            ("conflicting_findings", visible_findings), ("evidence_refs", visible_evidence),
+            ("span_refs", visible_spans),
+        ):
+            data[field] = tuple(ref for ref in data.get(field, ()) if ref in available)
+        for field, target in (("supports", "supported_findings"), ("conflicts", "conflicting_findings")):
+            items = getattr(update, field)
+            refs = tuple(dict.fromkeys(ref for item in items for ref in item.basis_ids))
+            invalid = set(refs) - available_basis
+            if invalid:
+                raise ContractViolation(
+                    f"INVALID_HYPOTHESIS_BASIS: {update.ref}; unavailable Finding IDs: "
+                    + ", ".join(sorted(invalid))
                 )
-            elif prior is not None:
-                revised = any(
-                    data[field] != getattr(prior, field)
-                    for field in ("mechanism", "fault_targets", "most_specific_localization")
-                )
-                data["supported_findings"] = () if revised else tuple(
-                    ref for ref in data["supported_findings"]
-                    if ref in decisive and ref in data["finding_refs"] and ref not in conflicts
-                )
+            if refs:
+                data[target] = tuple(dict.fromkeys((*data.get(target, ()), *refs)))
+                data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *refs)))
+        conflict_prefix = "Unbound conflict: "
+        prior_conditions = data.get("unresolved_preconditions", ())
+        conflict_conditions = tuple(
+            value for value in prior_conditions if value.startswith(conflict_prefix)
+        )
+        if "conflicts" in update.model_fields_set:
+            grounded_meanings = {item.meaning for item in update.conflicts if item.basis_ids}
+            conflict_conditions = tuple(
+                value for value in conflict_conditions
+                if value[len(conflict_prefix):] not in grounded_meanings
+            ) + tuple(
+                conflict_prefix + item.meaning for item in update.conflicts if not item.basis_ids
+            )
+        other_conditions = (
+            update.unknowns if "unknowns" in update.model_fields_set
+            else tuple(value for value in prior_conditions if not value.startswith(conflict_prefix))
+        )
+        data["unresolved_preconditions"] = tuple(dict.fromkeys((*other_conditions, *conflict_conditions)))
+        if "rivals" in update.model_fields_set:
+            data["alternative_to"] = update.rivals
         if not data.get("mechanism") or not data.get("rationale"):
             raise ContractViolation(
                 f"HYPOTHESIS_DESCRIPTION_REQUIRED: {update.ref}; "
                 "a new hypothesis needs a mechanism and rationale"
             )
-        if data.get("explanation_status") == "CHALLENGED":
-            data["explanation_status"] = (
-                "CONTRADICTED" if set(data.get("conflicting_findings", ())) & terminal
-                else "INCOMPLETE"
-            )
-        assessment = "PROPOSED"
-        if prior is not None and (
-            prior.assessment != "PROPOSED"
-            or any(value != getattr(prior, field) for field, value in data.items())
-        ):
-            assessment = "RETAINED"
-        data["assessment"] = assessment
+        linked_open = any(
+            update.ref in item.hypothesis_refs and item.status == "OPEN"
+            for item in context.epistemic_state.critical_unknowns
+        ) or any(update.ref in item.hypothesis_refs for item in proposal.critical_unknowns)
+        data["explanation_status"] = (
+            "CONTRADICTED" if set(data.get("conflicting_findings", ())) & terminal
+            else "INCOMPLETE" if data.get("unresolved_preconditions") or data.get("necessary_unknown_refs") or linked_open
+            else "ADEQUATE" if data.get("supported_findings")
+            else "INCOMPLETE"
+        )
+        data["assessment"] = "RETAINED" if prior is not None else "PROPOSED"
         hypotheses.append(Hypothesis.model_validate(data))
     return DiagnosisTurn.model_construct(
         hypotheses=tuple(hypotheses),
@@ -872,6 +898,41 @@ def _route_input_issue(
                 "Use the observed peer verbatim as the policy input peer for the import stage.",
             )
     return None
+
+
+def _bind_delivered_route_input(
+    call: VerificationCall,
+    candidate_refs: tuple[str, ...],
+    delivered_refs: set[str],
+    case: CaseRecord,
+    scope: InvestigationScope,
+    ledger: InMemoryEvidenceLedger,
+    epochs: ContextEpochs,
+) -> VerificationCall:
+    """Bind only a uniquely applicable route already delivered to the proposer."""
+    if (
+        call.requested_operation != READ_DEVICE_CONFIG
+        or not call.targets
+        or any(target.prefix is None or target.stage not in {"bgp_import", "bgp_export"}
+               for target in call.targets)
+        or call.goal.route_input_evidence_ref is not None
+        or call.goal.route_input_finding_ref is not None
+    ):
+        return call
+    matches = []
+    for ref in dict.fromkeys(candidate_refs):
+        if ref not in delivered_refs:
+            continue
+        candidate = call.model_copy(update={"goal": call.goal.model_copy(
+            update={"route_input_evidence_ref": ref},
+        )})
+        if _route_input_issue(candidate, case, scope, ledger, epochs) is None:
+            matches.append(ref)
+    if len(matches) != 1:
+        return call
+    return call.model_copy(update={"goal": call.goal.model_copy(
+        update={"route_input_evidence_ref": matches[0]},
+    )})
 
 
 def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...]:
@@ -1807,6 +1868,28 @@ async def run_diagnosis(
         nonlocal question_action, latest_question_result
         nonlocal decision_conflict, pending_read, pending_cli_read, pending_skill_load, pending_access, pending_scoping
         context = pack()
+        if isinstance(turn.action, (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
+            if model_snapshot is None:
+                raise RuntimeError("Missing model input snapshot")
+            current = decision_input(context)
+            authoritative_revision = case.revision
+            if store is not None:
+                with store.transaction(write=False) as tx:
+                    authoritative_revision = tx.get(case.case_id).revision
+            for field, proposed, actual in (
+                ("CASE_REVISION", model_snapshot[0], authoritative_revision),
+                ("SCOPE_REVISION", model_snapshot[1], scope.revision),
+                ("EVIDENCE_VERSION", model_snapshot[2], current.evidence_version),
+            ):
+                if proposed != actual:
+                    if field == "CASE_REVISION":
+                        decision_conflict = True
+                    reason = f"DECISION_{field}_MISMATCH"
+                    trace.append("diagnosis_turn_rejected", {
+                        "diagnosis_revision": revision, "next_action": turn.next_action.value,
+                        "reason": reason,
+                    })
+                    return {"stage": "HOST_ADMISSION", "code": reason, "reason": reason}
         try:
             pending_dispositions = accept_question_dispositions(turn, revision, context)
         except ContractViolation as exc:
@@ -1832,10 +1915,63 @@ async def run_diagnosis(
             turn = _bind_hypothesis_updates(
                 turn, previous_snapshots, context, delivered_question_basis,
             )
+            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
+                action = turn.action
+                assert model_context is not None
+                proposal_context = model_context
+                known = {row.ref for row in proposal_context.epistemic_state.hypotheses} | {
+                    row.ref for row in turn.hypotheses
+                }
+                if action.hypothesis_ref and action.hypothesis_ref not in known:
+                    raise ContractViolation("UNKNOWN_VERIFICATION_HYPOTHESIS")
+                unknowns = {
+                    row.ref: row for row in proposal_context.epistemic_state.critical_unknowns
+                    if row.status == "OPEN" and row.disposition != "DROPPED"
+                }
+                unknowns.update({row.ref: row for row in turn.critical_unknowns})
+                if action.investigate_question:
+                    unknowns = {ref: row for ref, row in unknowns.items()
+                                if ref == action.investigate_question}
+                    if not unknowns:
+                        raise ContractViolation("UNKNOWN_VERIFICATION_QUESTION")
+                if action.unknown_text:
+                    unknowns = {ref: row for ref, row in unknowns.items()
+                                if row.question == action.unknown_text}
+                    if not unknowns:
+                        raise ContractViolation("UNKNOWN_VERIFICATION_UNKNOWN_TEXT")
+                hypotheses = ((action.hypothesis_ref,) if action.hypothesis_ref else
+                              tuple(sorted(known)))
+                evidence = tuple(row.evidence_id for row in proposal_context.evidence_summary
+                                 if row.active and row.epoch_match is EpochMatch.MATCH)
+                call = VerificationCall(
+                    goal=VerificationGoalProposal(
+                        question=action.question, purpose=action.purpose,
+                        hypothesis_refs=hypotheses,
+                        critical_unknown_refs=tuple(unknowns),
+                        evidence_refs=evidence,
+                        finding_refs=tuple(row.finding.finding_id for row in proposal_context.finding_summary),
+                        span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
+                    ),
+                    requested_operation=(action.requested_operation
+                                         if isinstance(action, VerifyFormalAction) else None),
+                    targets=action.targets,
+                )
+                call = _bind_delivered_route_input(
+                    call, evidence, delivered_question_basis, case, scope, ledger, epochs,
+                )
+                turn = turn.model_copy(update={"bound_verification_call": call})
+            if isinstance(turn.action, ConcludeAction):
+                assert model_snapshot is not None
+                turn = turn.model_copy(update={"decision_proposal": turn.action.to_decision_proposal(
+                    case_revision=model_snapshot[0], scope_revision=model_snapshot[1],
+                    evidence_version=model_snapshot[2],
+                )})
         except (ContractViolation, ValidationError) as exc:
             reason = (
                 str(exc) if isinstance(exc, ContractViolation)
-                else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
+                else ("INVALID_ACTION_CONTEXT: unable to bind the requested action"
+                      if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction))
+                      else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references")
             )
             feedback = {"stage": "HOST_ADMISSION", "code": reason.partition(":")[0],
                         "field_path": "hypotheses", "reason": reason}
@@ -2027,9 +2163,11 @@ async def run_diagnosis(
                         action.request, context, set(projected.hypothesis_refs), read_seconds(),
                     )
                 if isinstance(action, DelegateScopingAction):
-                    goal = action.goal
-                    if goal.mode == "INITIAL_SCOPE":
-                        raise ContractViolation("INITIAL_SCOPE_HOST_ONLY")
+                    goal = ScopingGoal(
+                        **action.goal.model_dump(), expected_result=action.goal.objective,
+                        hypothesis_refs=tuple(sorted(projected.hypothesis_refs))[:4],
+                    )
+                    goal = goal.model_copy(update={"path_goal": derive_path_goal(goal)})
                     scoped_refs = structural_projection(current_pairs()).groups
                     visible_observations = {
                         row.observation_id for row in committed_observations
@@ -2139,7 +2277,7 @@ async def run_diagnosis(
                         pending_cli_read = (action.request, admitted_read)
                     if isinstance(action, DelegateScopingAction):
                         pending_scoping = (
-                            action.goal, successor.revision, f"diagnosis:{revision}",
+                            goal, successor.revision, f"diagnosis:{revision}",
                         )
                 else:
                     trace.append("diagnosis_turn", payload, commit=persist_budget)
@@ -2543,11 +2681,15 @@ async def run_diagnosis(
             raw_reads.pop(raw_key, None)
         return fresh_raw and allow_model_raw_output and bool(stdout and stdout.captured_bytes)
 
-    async def delegate_scoping(goal: ScopingGoal) -> None:
+    async def delegate_scoping(proposal: ScopingProposal) -> None:
         nonlocal pending_scoping
         pending, pending_scoping = pending_scoping, None
-        if pending is None or pending[:2] != (goal, case.revision):
+        if pending is None or pending[1] != case.revision or any(
+            getattr(pending[0], field) != getattr(proposal, field)
+            for field in ("objective", "known_objects", "structural_unknowns", "boundary_devices")
+        ):
             raise ContractViolation("SCOPING_TURN_NOT_COMMITTED")
+        goal = pending[0]
         link = question_action
         await run_scoping_pass(goal, parent_action_id=pending[2])
         if link is not None and link.action == "DELEGATE_SCOPING" and scoping_result is not None:
@@ -4098,8 +4240,13 @@ async def run_diagnosis(
         access.dispatch_carried_windows(invocation, windows)
         return windows
 
+    model_snapshot: tuple[int, int, str] | None = None
+    model_context: ContextPack | None = None
+
     def model_input(context: ContextPack) -> JsonValue:
         nonlocal general_knowledge, general_scoping, general_questions, general_question_result, general_basis
+        nonlocal model_snapshot, model_context
+        model_context = context
         general_scoping = context.scoping_result
         general_question_result = context.question_result
         general_basis = {
@@ -4138,6 +4285,9 @@ async def run_diagnosis(
                 ],
             })
         decision = decision_input(context).model_dump(mode="json")
+        model_snapshot = (case.revision, context.investigation_scope.revision, str(decision["evidence_version"]))
+        for field in ("case_revision", "scope_revision", "evidence_version"):
+            decision.pop(field, None)
         questions = context.epistemic_state.critical_unknowns
         latest = context.question_result
         decision["investigation_focus"] = {
@@ -4217,8 +4367,12 @@ async def run_diagnosis(
 
     verifier_tool = VerifyHypothesisTool(authorize)
 
-    async def execute_verification(call: VerificationCall) -> VerificationReport:
+    async def execute_verification(action: VerifyOpenAction | VerifyFormalAction) -> VerificationReport:
         nonlocal question_report
+        if pending_verification is None or pending_verification[0].action != action:
+            raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
+        call = pending_verification[0].verify_call
+        assert call is not None
         link = question_action
         report = await verifier_tool(call)
         question_report = None

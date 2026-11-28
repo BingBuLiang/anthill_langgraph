@@ -137,7 +137,7 @@ class ListRelationsAction(StrictModel):
 
 class ReconstructPathAction(StrictModel):
     operation: Literal["reconstruct_path"] = "reconstruct_path"
-    path_goal: PathGoal
+    path_goal: PathGoal | None = None
 
 
 EvidenceActionUnion = Annotated[

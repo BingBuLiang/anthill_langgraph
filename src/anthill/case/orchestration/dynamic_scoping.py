@@ -13,8 +13,9 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.enums import BudgetResource
+from anthill.contracts.enums import BudgetResource, ObjectType
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
+from anthill.contracts.paths import PathGoal, PathKind
 from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
 from anthill.contracts.scoping import (
     RelationApplicability,
@@ -49,6 +50,29 @@ class InitialScopingLimits:
             raise ValueError("Initial Scoping limits must be nonnegative")
         if not isfinite(self.seconds) or self.seconds <= 0 or self.max_no_progress < 1:
             raise ValueError("Initial Scoping needs positive time and no-progress limits")
+
+
+def derive_path_goal(goal: ScopingGoal) -> PathGoal | None:
+    """Derive only unambiguous, explicitly identified structural endpoints."""
+    objects = goal.known_objects
+    if len(objects) != 2 or objects[0] == objects[1]:
+        return None
+    start, target = objects
+    if start.object_type == target.object_type == ObjectType.DEVICE:
+        return PathGoal(kind=PathKind.TOPOLOGICAL, start=start, target=target)
+    if start.object_type == ObjectType.BGP_PEER and target.object_type == ObjectType.PREFIX_LIST:
+        name = target.identity.get("name")
+        device = target.identity.get("device")
+        if not name or not device or device.upper() != start.identity.get("device", "").upper():
+            return None
+        stage = target.identity.get("stage")
+        if stage not in (None, "bgp_import", "bgp_export"):
+            return None
+        return PathGoal(
+            kind=PathKind.CONFIGURATION_DEPENDENCY, start=start,
+            target_prefix_list=name, policy_stage=stage,
+        )
+    return None
 
 
 def scoping_goal_key(goal: ScopingGoal) -> str:
@@ -265,39 +289,38 @@ async def investigate_structure(
                     )
         progress = False
         feedback = None
-        if turn.return_result:
-            action = "RETURN_RESULT"
+        action = turn.root.kind
+        if action == "RETURN_RESULT":
+            findings = ScopingFindings.model_validate(turn.root.model_dump(exclude={"kind"}))
             try:
-                if limits is None and turn.return_result.answered and (
-                    not turn.return_result.relation_refs or turn.return_result.unresolved
+                if limits is None and findings.answered and (
+                    not findings.relation_refs or findings.unresolved
                 ):
                     raise ContractViolation("SCOPING_ANSWER_REQUIRES_COMMITTED_RELATIONS")
                 validate_scoping_findings(
-                    turn.return_result, context, access, observed, retrieved, active_evidence_ids(),
+                    findings, context, access, observed, retrieved, active_evidence_ids(),
                     prior_candidates,
                 )
             except ContractViolation as exc:
                 feedback = str(exc)
             else:
                 audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
-                return turn.return_result, "RETURN_RESULT", calls
-        elif turn.inspect_evidence:
-            action = "INSPECT_EVIDENCE"
+                return findings, "RETURN_RESULT", calls
+        elif action == "INSPECT_EVIDENCE":
             if access is None:
                 feedback = "EVIDENCE_ACCESS_UNAVAILABLE"
             elif accesses_left <= 0:
                 feedback = "SCOPING_EVIDENCE_ACCESS_LIMIT"
             else:
                 accesses += 1
-                progress = access.execute(turn.inspect_evidence)
+                progress = access.execute(turn.root.request)
                 feedback = access.rejection_code
-        elif turn.load_skill:
-            action = "LOAD_SKILL"
-            progress, feedback = load_skill(turn.load_skill)
+        elif action == "LOAD_SKILL":
+            proposal = SkillLoadProposal.model_validate(turn.root.model_dump(exclude={"kind"}))
+            progress, feedback = load_skill(proposal)
         else:
-            action = "READ_CLI" if turn.read_cli else "READ_NETWORK"
-            proposal = turn.read_cli or turn.read_network
-            assert proposal is not None
+            proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
+            proposal = proposal_type.model_validate(turn.root.model_dump(exclude={"kind"}))
             if proposal.device.upper() not in devices:
                 feedback = "SCOPING_READ_OUTSIDE_BOUNDARY"
             elif reads_left <= 0:

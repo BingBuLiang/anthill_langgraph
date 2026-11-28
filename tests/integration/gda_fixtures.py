@@ -1,5 +1,6 @@
 """Encode scripted diagnosis scenarios using the current model-facing contract."""
 
+from anthill.contracts.scoping import ScopingTurn
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
 
@@ -37,4 +38,8 @@ def diagnosis_response(payload, data):
 def validate_scripted_turn(schema, payload, data):
     if schema is DiagnosisProposal:
         data = diagnosis_response(payload, data)
+    elif schema is ScopingTurn and "kind" not in data and len(data) == 1:
+        name, fields = next(iter(data.items()))
+        data = ({"kind": name.upper(), "request": fields} if name == "inspect_evidence"
+                else {"kind": name.upper(), **fields})
     return schema.model_validate(data)

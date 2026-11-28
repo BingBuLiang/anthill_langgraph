@@ -7,6 +7,7 @@ from inspect import isawaitable
 from json import dumps
 
 import pytest
+from pydantic import ValidationError
 from gda_fixtures import validate_scripted_turn
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
@@ -19,6 +20,7 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.scoping import ScopingTurn
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 from anthill.network.containerlab import ContainerlabTopology
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER_STATUS
@@ -28,6 +30,26 @@ BGP_CLI = "show bgp vrf default ipv4 unicast summary json"
 RAW = '{"neighbors":{"10.0.0.2":[{"nbrState":"Init/DROther","ifaceName":"eth0"}]}}'
 SECRET = "fixture-ground-truth-do-not-project"
 QUESTION = "Destination 203.0.113.78 is unreachable from CE."
+
+
+@pytest.mark.parametrize("kind", ["VERIFY_OPEN", "VERIFY_FORMAL"])
+def test_verify_proposal_exposes_only_semantic_fields(kind):
+    action = {"kind": kind, "question": "Does the peer work?", "targets": [{"device": "CE"}]}
+    if kind == "VERIFY_FORMAL":
+        action["requested_operation"] = "READ_BGP_PEER"
+    assert DiagnosisProposal.model_validate({"action": action}).action.kind == kind
+    with pytest.raises(ValidationError):
+        DiagnosisProposal.model_validate({"action": action | {"critical_unknown_refs": ["U1"]}})
+
+
+def test_scoping_proposal_rejects_internal_fields():
+    action = {"kind": "DELEGATE_SCOPING", "goal": {
+        "objective": "Locate peer", "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
+        "structural_unknowns": ["Which peer?"], "boundary_devices": ["CE"],
+    }}
+    DiagnosisProposal.model_validate({"action": action})
+    with pytest.raises(ValidationError):
+        DiagnosisProposal.model_validate({"action": action | {"goal": action["goal"] | {"evidence_refs": ["e1"]}}})
 BGP_READ = {
     "device": "CE",
     "operation": READ_BGP_PEER_STATUS,
@@ -73,7 +95,7 @@ class Model:
             proposal = next(self.scoping)
         else:
             assert role == "diagnosis.general"
-            assert "Find plausible fault mechanisms" in instructions
+            assert "General Diagnosis Agent" in instructions
             if self.first_gda is None:
                 self.first_gda = payload
             proposal = next(self.general)
@@ -175,7 +197,7 @@ def save_capture(path, model, result):
 
 
 def test_turn_actions_are_exclusive():
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(ValueError):
         ScopingTurn.model_validate(
             {
                 "read_network": BGP_READ,
@@ -560,18 +582,16 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
             "action": {
                 "kind": "DELEGATE_SCOPING",
                 "goal": {
-                    "mode": "SCOPE_PIVOT",
                     "objective": "Identify the upstream side of the dependency.",
                     "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
                     "structural_unknowns": ["Where does the dependency terminate?"],
-                    "expected_result": "Current upstream context.",
                     "boundary_devices": ["ISP"],
                 },
             }
         }
 
     def stop(payload):
-        assert payload["context_pack"]["scoping_result"]["goal"]["mode"] == "SCOPE_PIVOT"
+        assert payload["context_pack"]["scoping_result"]["goal"]["objective"] == "Identify the upstream side of the dependency."
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Upstream dependencies remain unverified."}}
 
     partial = {"return_result": {"summary": "No runtime result.", "unresolved": ["State"]}}
@@ -580,7 +600,7 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
     with store.transaction(write=False) as tx:
         committed = tx.scoping_results(result.case_id)
         assert [row.goal.mode for row in committed] == (
-            ["INITIAL_SCOPE"] if device == "ORIGIN" else ["INITIAL_SCOPE", "SCOPE_PIVOT"]
+            ["INITIAL_SCOPE"] if device == "ORIGIN" else ["INITIAL_SCOPE", "SCOPE_REVISIT"]
         )
         assert tx.scope(result.case_id).fault_search_targets == {"CE"}
 

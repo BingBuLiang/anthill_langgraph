@@ -88,7 +88,7 @@ class Investigation:
         dispatch = {
             "kind": "VERIFY_OPEN",
             "question": self.question, "purpose": "CONFIRM_MECHANISM",
-            "hypothesis_refs": ["h1"],
+            "hypothesis_ref": "h1",
             "targets": self.targets,
         }
         pack = payload["context_pack"]
@@ -158,7 +158,7 @@ async def test_direct_report_answers_only_its_original_question_without_raw_rede
                     {"ref": "different", "question": "Is another interface down?",
                      "hypothesis_refs": ["h1"]},
                 ]
-                turn["action"]["critical_unknown_refs"] = ["original"]
+                turn["action"]["investigate_question"] = "original"
                 return turn
             [answer] = payload["decision_input"]["investigation_focus"][
                 "applicable_direct_report_answers"

@@ -40,16 +40,7 @@ class ScopedInvestigation(Investigation):
 
     def general(self, payload):
         turn = super().general(payload)
-        if turn["action"]["kind"] == "VERIFY_OPEN":
-            turn["action"].update(
-                assessment_tier=self.tier,
-                assessment_scope=self.assessment_scope,
-                causal_scope=self.causal_scope,
-                assessment_conjuncts=self.assessment_conjuncts,
-            )
-            for hypothesis in turn["hypotheses"]:
-                hypothesis["most_specific_localization"] = self.assessment_scope
-        elif self.echo and self.gda_calls == 2:
+        if self.echo and self.gda_calls == 2:
             [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
             assert hypothesis["evidence_assessment"] == "SUPPORTED"
             assert isinstance(self.gda_report, VerificationReport)
@@ -61,7 +52,6 @@ class ScopedInvestigation(Investigation):
                     for key in (
                         "ref",
                         "mechanism",
-                        "most_specific_localization",
                         "fault_targets",
                         "rationale",
                     )
@@ -329,11 +319,7 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
                     "action": {
                         "kind": "VERIFY_OPEN",
                         "question": ACTUAL,
-                        "hypothesis_refs": ["h1"],
-                        "assessment_tier": 3,
-                        "assessment_scope": CAUSAL_SCOPE,
-                        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
-                        "parent_goal_ref": strong_report.goal_id,
+                        "hypothesis_ref": "h1",
                         "targets": self.targets,
                     },
                 }
@@ -539,7 +525,8 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                             "ref": "h1",
                             "mechanism": CE_MTU,
                             "rationale": "Try citing an Assessment as a formal Finding.",
-                            "finding_refs": [basis],
+                            "supports": [{"meaning": "Try an Assessment as a formal Finding.",
+                                          "basis_ids": [basis]}],
                             "fault_targets": ["CE"],
                         }
                     ]
@@ -550,14 +537,10 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                             "mechanism": CE_MTU,
                             "rationale": "Claim that the open assessment covers the finding basis.",
                             "fault_targets": ["CE"],
-                            "explanation_status": "ADEQUATE",
                         }
                     ]
                     turn["action"] = {
                         "kind": "CONCLUDE",
-                        "case_revision": inputs["case_revision"],
-                        "scope_revision": inputs["scope_revision"],
-                        "evidence_version": inputs["evidence_version"],
                         "selected_hypotheses": ["h1"],
                         "explained_symptoms": ["sym-1"],
                         "causal_adequacy": {

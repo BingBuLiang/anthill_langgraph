@@ -674,7 +674,19 @@ class EpistemicState:
                 evidence_refs=track.current.evidence_refs,
                 span_refs=track.current.span_refs,
                 fault_targets=track.current.fault_targets,
-                explanation_status=track.current.explanation_status,
+                explanation_status=(
+                    "INCOMPLETE"
+                    if track.current.explanation_status == "ADEQUATE" and any(
+                        unknown.status == _CU_OPEN
+                        and track.ref in unknown.hypothesis_refs
+                        and (
+                            unknown.disposition == "OPEN"
+                            or any(unknown.ref in snapshot.necessary_unknown_refs for snapshot in track.history)
+                        )
+                        for unknown in self._critical_unknowns.values()
+                    )
+                    else track.current.explanation_status
+                ),
                 supported_findings=track.current.supported_findings,
                 conflicting_findings=track.current.conflicting_findings,
                 unresolved_preconditions=track.current.unresolved_preconditions,

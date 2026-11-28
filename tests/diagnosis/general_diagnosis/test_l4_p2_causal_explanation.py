@@ -33,6 +33,10 @@ DENY，属于支持竞争假设 H3 的证据）。“为什么弱化”全部沉
 
 from types import SimpleNamespace
 
+import pytest
+
+from anthill.contracts.errors import ContractViolation
+
 from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates, _review_turn
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.case import DiagnosisGoal, TaskContract
@@ -313,7 +317,8 @@ def test_current_delivered_findings_are_bound_once_to_the_hypothesis() -> None:
         "hypotheses": [{
             "ref": "H", "mechanism": "A local policy drops the route.",
             "rationale": "Evaluate the local policy.", "fault_targets": [_RTR],
-            "finding_refs": cited, "conflicting_findings": ["f:opposes"],
+            "supports": [{"meaning": "Local policy supports the hypothesis", "basis_ids": ["f:good"]}],
+            "conflicts": [{"meaning": "Opposing evidence", "basis_ids": ["f:opposes"]}],
         }],
     })
     turn = _bind_hypothesis_updates(proposal, {}, pack, set(cited) - {"f:hidden"})
@@ -326,7 +331,116 @@ def test_current_delivered_findings_are_bound_once_to_the_hypothesis() -> None:
         "action": {"kind": "READ_NETWORK", "request": read},
         "hypotheses": [{"ref": "H", "mechanism": "No input arrived on the local device."}],
     })
-    assert not _bind_hypothesis_updates(revised, snapshots, pack).hypotheses[0].supported_findings
+    changed = _bind_hypothesis_updates(revised, snapshots, pack).hypotheses[0]
+    assert changed.supported_findings == ()
+    assert changed.conflicting_findings == ()
+    assert changed.finding_refs == ()
+    assert changed.explanation_status == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("edit", [
+    {"mechanism": "Different mechanism"},
+    {"fault_targets": ["other"]},
+    {"fault_targets": []},
+])
+def test_changed_hypothesis_requires_explicit_new_basis(edit) -> None:
+    pack = _pack(_summary("f:good", "f:opposes"))
+    state = EpistemicState(case_id=_CASE)
+    state.record_turn(_turn(_hypothesis(
+        "H", finding_refs=("f:good", "f:opposes"), supported_findings=("f:good",),
+        conflicting_findings=("f:opposes",),
+    ).model_copy(update={"mechanism": "Original mechanism", "fault_targets": (_RTR,)})), revision=0)
+    snapshots = {"H": state._hypotheses["H"].current}
+    payload = {"action": {"kind": "ABSTAIN", "reason": "Review"},
+               "hypotheses": [{"ref": "H", **edit}]}
+    changed = _bind_hypothesis_updates(DiagnosisProposal.model_validate(payload), snapshots, pack).hypotheses[0]
+    assert changed.finding_refs == changed.supported_findings == changed.conflicting_findings == ()
+    assert changed.explanation_status == "INCOMPLETE"
+    payload["hypotheses"][0]["supports"] = [{"meaning": "Reassessed", "basis_ids": ["f:good"]}]
+    rebound = _bind_hypothesis_updates(DiagnosisProposal.model_validate(payload), snapshots, pack, {"f:good"}).hypotheses[0]
+    assert rebound.supported_findings == rebound.finding_refs == ("f:good",)
+    assert rebound.explanation_status == "ADEQUATE"
+
+
+def test_unchanged_hypothesis_retains_support_when_basis_omitted() -> None:
+    pack = _pack(_summary("f:good"))
+    state = EpistemicState(case_id=_CASE)
+    state.record_turn(_turn(_hypothesis(
+        "H", finding_refs=("f:good",), supported_findings=("f:good",),
+    ).model_copy(update={"mechanism": "Original mechanism", "fault_targets": (_RTR, "other")})), revision=0)
+    snapshots = {"H": state._hypotheses["H"].current}
+    for edit in ({}, {"mechanism": " Original  mechanism ", "fault_targets": ["other", _RTR]},
+                 {"supports": [{"meaning": "No new basis"}]}):
+        proposal = DiagnosisProposal.model_validate({
+            "action": {"kind": "ABSTAIN", "reason": "Review"},
+            "hypotheses": [{"ref": "H", **edit}],
+        })
+        result = _bind_hypothesis_updates(proposal, snapshots, pack).hypotheses[0]
+        assert result.supported_findings == ("f:good",)
+        assert result.explanation_status == "ADEQUATE"
+
+
+def test_unbound_conflict_survives_later_unknown_update_without_inventing_finding() -> None:
+    pack = _pack(_summary("f:good"))
+    proposal = DiagnosisProposal.model_validate({
+        "action": {"kind": "ABSTAIN", "reason": "Review"},
+        "hypotheses": [{"ref": "H", "mechanism": "Mechanism", "rationale": "Reason",
+                        "supports": [{"meaning": "Support", "basis_ids": ["f:good"]}],
+                        "conflicts": [{"meaning": "Counter-indication"}]}],
+    })
+    state = EpistemicState(case_id=_CASE)
+    turn = _bind_hypothesis_updates(proposal, {}, pack)
+    hypothesis = turn.hypotheses[0]
+    assert hypothesis.explanation_status == "INCOMPLETE"
+    assert hypothesis.conflicting_findings == ()
+    assert hypothesis.unresolved_preconditions == ("Unbound conflict: Counter-indication",)
+    state.record_turn(turn, revision=0)
+    updated = DiagnosisProposal.model_validate({
+        "action": {"kind": "ABSTAIN", "reason": "Review"},
+        "hypotheses": [{"ref": "H", "unknowns": []}],
+    })
+    result = _bind_hypothesis_updates(updated, {"H": state._hypotheses["H"].current}, pack)
+    assert result.hypotheses[0].unresolved_preconditions == hypothesis.unresolved_preconditions
+    assert result.hypotheses[0].explanation_status == "INCOMPLETE"
+
+
+def test_committed_open_unknown_constrains_hypothesis_without_redeclaration() -> None:
+    from anthill.contracts.context_pack import CriticalUnknownStateSummary, EpistemicStateSummary
+
+    pack = _pack(_summary("f:good"))
+    pack = pack.model_copy(update={"epistemic_state": EpistemicStateSummary(critical_unknowns=(
+        CriticalUnknownStateSummary(ref="U", question="Is it true?", hypothesis_refs=("H",),
+                                    disposition="ANSWERED", status="OPEN"),
+    ))})
+    proposal = DiagnosisProposal.model_validate({
+        "action": {"kind": "ABSTAIN", "reason": "Review"},
+        "hypotheses": [{"ref": "H", "mechanism": "Mechanism", "rationale": "Reason",
+                        "supports": [{"meaning": "Support", "basis_ids": ["f:good"]}]}],
+    })
+    hypothesis = _bind_hypothesis_updates(proposal, {}, pack).hypotheses[0]
+    assert hypothesis.explanation_status == "INCOMPLETE"
+    assert hypothesis.supported_findings == ("f:good",)
+    assert hypothesis.necessary_unknown_refs == ()
+
+
+def test_basis_must_be_current_and_delivered_and_omission_adds_no_support() -> None:
+    good, stale, hidden = _summary("f:good", "f:stale", "f:hidden")
+    stale = stale.model_copy(update={"epoch_match": EpochMatch.MISMATCH})
+    pack = _pack((good, stale, hidden))
+    payload = {
+        "action": {"kind": "ABSTAIN", "reason": "Insufficient evidence."},
+        "hypotheses": [{"ref": "H", "mechanism": "A mechanism", "rationale": "A rationale",
+                        "supports": [{"meaning": "Support"}]}],
+    }
+    proposal = DiagnosisProposal.model_validate(payload)
+    assert _bind_hypothesis_updates(proposal, {}, pack, {"f:good"}).hypotheses[0].supported_findings == ()
+    for ref in ("f:stale", "f:hidden", "f:missing"):
+        payload["hypotheses"][0]["supports"][0]["basis_ids"] = [ref]
+        with pytest.raises(ContractViolation, match="INVALID_HYPOTHESIS_BASIS"):
+            _bind_hypothesis_updates(DiagnosisProposal.model_validate(payload), {}, pack, {"f:good", "f:stale"})
+    properties = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
+    assert {"finding_refs", "supported_findings", "explanation_status", "assessment"}.isdisjoint(properties)
+    assert {"supports", "conflicts", "fault_targets"} <= properties.keys()
 
 
 # --------------------------------------------------------------------------- #

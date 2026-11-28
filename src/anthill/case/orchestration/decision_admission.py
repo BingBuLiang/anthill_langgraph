@@ -283,7 +283,16 @@ def admit_conclusion(
     supports = {ref for row in chosen for ref in row.supported_findings}
     _require(
         all(
-            row.explanation_status == "ADEQUATE" and not row.unresolved_preconditions
+            not row.unresolved_preconditions
+            and (
+                row.explanation_status == "ADEQUATE"
+                or (
+                    row.explanation_status == "INCOMPLETE"
+                    and row.supported_findings
+                    and any(row.ref in item.hypothesis_refs for item in projected.critical_unknowns)
+                )
+                or (row.explanation_status == "CONTRADICTED" and row.conflicting_findings)
+            )
             for row in chosen
         )
         and not proposal.blocking_unknown_refs,
@@ -371,7 +380,8 @@ def admit_conclusion(
     unassessed = {
         ref: row
         for ref, row in unknowns.items()
-        if row.disposition == "OPEN" and selected.intersection(row.hypothesis_refs)
+        if (row.disposition == "OPEN" or (row.status == "OPEN" and ref in required_refs))
+        and selected.intersection(row.hypothesis_refs)
     }
     if unassessed:
         details = "; ".join(

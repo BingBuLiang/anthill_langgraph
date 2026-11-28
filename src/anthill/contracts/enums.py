@@ -516,6 +516,9 @@ class ObjectType(StrEnum):
     ROUTING_POLICY = "ROUTING_POLICY"
     """路由策略整体对象；区别于其中的单个 ROUTE_MAP_ENTRY。"""
 
+    PREFIX_LIST = "PREFIX_LIST"
+    """设备上具名的前缀列表。"""
+
     VRRP_INSTANCE = "VRRP_INSTANCE"
     """VRRP 实例对象（身份键由接口和 VRID 确定，不同于 BGP_ROUTE）。"""
 

@@ -611,9 +611,12 @@ def test_malformed_received_routes_view_cannot_prove_absence() -> None:
     ("ambiguous", "ROUTE_INPUT_UNRESOLVED"),
     ("wrong_vrf", "ROUTE_INPUT_TARGET_MISMATCH"),
     ("wrong_device", "ROUTE_INPUT_SCOPE_MISMATCH"),
+    ("undelivered", None),
+    ("duplicate", None),
+    ("one_delivered", None),
 ])
 def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -> None:
-    from anthill.case.orchestration.diagnosis import _route_input_issue
+    from anthill.case.orchestration.diagnosis import _bind_delivered_route_input, _route_input_issue
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.scopes import InvestigationScope
@@ -672,3 +675,22 @@ def test_policy_target_requires_a_unique_current_observed_nlri(variant, error) -
         call, case, scope, ledger, ContextEpochs(config_epoch="C1", state_epoch="S1"),
     )
     assert (issue.code if issue else None) == error
+
+    # Host receives candidates from the proposal snapshot and may only use delivered IDs.
+    if variant in {"duplicate", "one_delivered"}:
+        ledger.append_once(ledger.get("ev:route").model_copy(update={
+            "evidence_id": "ev:second", "observation_id": "obs:second",
+        }))
+    candidates = ("ev:route", "ev:second")
+    delivered = set(candidates) if variant != "undelivered" else set()
+    if variant == "one_delivered":
+        delivered.remove("ev:second")
+    unbound = call.model_copy(update={"goal": call.goal.model_copy(update={
+        "route_input_evidence_ref": None,
+    })})
+    bound = _bind_delivered_route_input(
+        unbound, candidates, delivered, case, scope, ledger,
+        ContextEpochs(config_epoch="C1", state_epoch="S1"),
+    )
+    expected = "ev:route" if variant in {"actual", "one_delivered"} else None
+    assert bound.goal.route_input_evidence_ref == expected

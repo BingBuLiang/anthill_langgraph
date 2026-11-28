@@ -209,7 +209,7 @@ async def test_actual_verifier_wire_schema_and_execution(
                         "requested_operation": READ_BGP_PEER,
                         "targets": [TARGET],
                         "question": backend.question, "purpose": "DISCOVER_DEPENDENCY",
-                        "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U-state"],
+                        "hypothesis_ref": "H1", "investigate_question": "U-state",
                     },
                 })
             else:

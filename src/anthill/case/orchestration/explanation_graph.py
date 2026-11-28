@@ -1039,7 +1039,10 @@ def build_decision_input(
         and all(not candidate.unresolved_preconditions for candidate in candidates)
         and not required_by_selected.intersection(unresolved_or_superseded)
         and not any(
-            item.disposition == "OPEN" and bool(selected.intersection(item.hypothesis_refs))
+            (item.disposition == "OPEN" or (
+                item.status == "OPEN" and item.ref in required_by_selected
+            ))
+            and bool(selected.intersection(item.hypothesis_refs))
             for item in unresolved
         )
     )

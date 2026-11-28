@@ -169,8 +169,7 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
             "most_specific_localization": "IMPORT-UPLINK seq 5",
         }], "critical_unknowns": [],
         "action": {
-            "kind": "CONCLUDE", "case_revision": 0, "scope_revision": 0,
-            "evidence_version": "test", "selected_hypotheses": ["H"],
+            "kind": "CONCLUDE", "selected_hypotheses": ["H"],
             "causal_adequacy": {"finding_refs": refs, "rationale": "Check the input and verdict."},
             "explained_symptoms": ["symptom-1"],
             "anchors": [{
@@ -230,6 +229,9 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
             }]
             turn = DiagnosisTurn.model_validate(payload)
 
+    turn = turn.model_copy(update={"decision_proposal": turn.action.to_decision_proposal(
+        case_revision=case.revision, scope_revision=scope.revision, evidence_version="test",
+    )})
     if rejection is None:
         result = admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records)
         assert result.configuration_sources["H"] == entry.source_span

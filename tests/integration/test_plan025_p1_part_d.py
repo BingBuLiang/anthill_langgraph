@@ -144,8 +144,6 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
                 assert "audits" not in raw_ep["hypotheses"][0]
                 assert "revisions" not in raw_ep["hypotheses"][0]
                 saw_pruned_audits = True
-            d = payload["decision_input"]
-            base = {k: d[k] for k in ("case_revision", "scope_revision", "evidence_version")}
             hyp = {
                 "ref": "H1",
                 "mechanism": "CE inbound FROM-ISP seq 5 denies 10.10.10.0/24.",
@@ -162,15 +160,15 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
                         "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer, "table": "adj_rib_in_pre_policy", "prefix": PREFIX}],
                         "question": "Does CE receive 10.10.10.0/24 pre-policy?",
                         "purpose": "DISCOVER_DEPENDENCY",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["Q-R"],
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "Q-R",
                     },
                 })
             if rev == 1:
                 fake_docker.configure(scenario(present=True) | {"exec": {"stdout": raw}})
                 r_finding = ctx.finding_summary[0].finding.finding_id
                 return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{**hyp, "finding_refs": [r_finding]}],
+                    "hypotheses": [{**hyp, "supports": [{"meaning": "Pre-policy route received.", "basis_ids": [r_finding]}]}],
                     "critical_unknowns": [{"ref": "Q-P", "question": "What is FROM-ISP action on 10.10.10.0/24?", "hypothesis_refs": ["H1"]}],
                     "action": {
                         "kind": "VERIFY_FORMAL",
@@ -178,9 +176,8 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
                         "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer, "stage": "bgp_import", "prefix": PREFIX}],
                         "question": "What is FROM-ISP action on 10.10.10.0/24?",
                         "purpose": "DISCOVER_DEPENDENCY",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["Q-P"],
-                        "route_input_finding_ref": r_finding,
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "Q-P",
                     },
                 })
             fb = payload.get("admission_feedback") or {}
@@ -211,9 +208,8 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
                         "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer, "stage": "bgp_import", "prefix": PREFIX}],
                         "question": "Confirm FROM-ISP binding and action on CE peer 192.0.2.6.",
                         "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["Q-B"],
-                        "route_input_finding_ref": r_finding,
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "Q-B",
                     },
                 })
             conclude_attempts += 1
@@ -225,9 +221,7 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
             return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     **hyp,
-                    "finding_refs": all_findings,
-                    "explanation_status": "ADEQUATE",
-                    "most_specific_localization": "CE inbound FROM-ISP seq 5",
+                    "supports": [{"meaning": "Pre-policy route denied by bound seq 5.", "basis_ids": all_findings}],
                 }],
                 "question_dispositions": [
                     {
@@ -239,7 +233,6 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
                     if q.disposition == "OPEN"
                 ],
                 "action": {
-                    **base,
                     "kind": "CONCLUDE",
                     "selected_hypotheses": ["H1"],
                     "explained_symptoms": [s.symptom_id for s in ctx.diagnosis_goal.symptoms],
@@ -264,7 +257,7 @@ async def test_repeated_conclude_rejection_recovers_to_verify_formal_and_complet
         question=f"Destination {PREFIX} is unreachable from CE.",
         requested_read_devices={"CE"},
     ))
-    assert outcome.status is CaseStatus.COMPLETED
+    assert outcome.status is CaseStatus.COMPLETED, outcome.rendered_answer
     assert conclude_attempts == 3
     assert saw_conclude_blocked
     assert saw_pruned_audits
@@ -326,7 +319,6 @@ async def test_third_identical_conclude_failure_and_security_errors_stay_termina
                         },
                     }],
                 }})
-            d = payload["decision_input"]
             ctx = ContextPack.model_validate(payload["context_pack"])
             step += 1
             if step == 1:
@@ -352,8 +344,8 @@ async def test_third_identical_conclude_failure_and_security_errors_stay_termina
                         "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6", "table": "adj_rib_in_pre_policy", "prefix": PREFIX}],
                         "question": "Does CE receive 10.10.10.0/24 pre-policy?",
                         "purpose": "DISCOVER_DEPENDENCY",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["Q-R"],
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "Q-R",
                     },
                 })
             conclude_repeats += 1
@@ -363,8 +355,8 @@ async def test_third_identical_conclude_failure_and_security_errors_stay_termina
             return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     "ref": "H1", "mechanism": "Route denied.", "rationale": "Bad anchor test.",
-                    "fault_targets": ["CE"], "finding_refs": [f_ref],
-                    "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer",
+                    "fault_targets": ["CE"],
+                    "supports": [{"meaning": "Route denied.", "basis_ids": [f_ref]}],
                 }],
                 "question_dispositions": [
                     {
@@ -375,7 +367,6 @@ async def test_third_identical_conclude_failure_and_security_errors_stay_termina
                     if q.disposition == "OPEN"
                 ],
                 "action": {
-                    **{k: d[k] for k in ("case_revision", "scope_revision", "evidence_version")},
                     "kind": "CONCLUDE",
                     "selected_hypotheses": ["H1"],
                     "explained_symptoms": [s.symptom_id for s in ctx.diagnosis_goal.symptoms],
@@ -401,7 +392,7 @@ async def test_third_identical_conclude_failure_and_security_errors_stay_termina
         question=f"Destination {PREFIX} is unreachable from CE.",
         requested_read_devices={"CE"},
     ))
-    assert outcome.status is CaseStatus.ABSTAINED
+    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
     assert conclude_repeats == 3
     assert outcome.diagnosis_trace[-1]["payload"]["stop_code"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
     assert not any("isp" in " ".join(args) for args in fake_docker.calls())
