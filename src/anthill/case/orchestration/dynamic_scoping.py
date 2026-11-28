@@ -400,8 +400,25 @@ def build_scoping_result(
         *new_evidence,
     )))[:32]
     initial = goal.mode == "INITIAL_SCOPE"
+    def related_to_anchor(row: NetworkRelation) -> bool:
+        if row.origin not in (RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED):
+            return False
+        if findings is None or row.relation_id not in findings.relation_refs:
+            return False
+        for anchor in goal.known_objects:
+            for endpoint in (row.source_object, row.target_object):
+                if anchor == endpoint:
+                    return True
+                if anchor.object_type == ObjectType.DEVICE and (
+                    anchor.identity.get("device", "").upper()
+                    == endpoint.identity.get("device", "").upper()
+                ) and anchor.identity.get("device"):
+                    return True
+        return False
+
     answered = findings is not None and findings.answered and bool(
-        selected_relations or (initial and (successful_observation or evidence or spans))
+        any(related_to_anchor(row) for row in selected_relations)
+        or (initial and (successful_observation or evidence or spans))
     )
     unresolved = (
         findings.unresolved if findings and findings.unresolved else () if answered

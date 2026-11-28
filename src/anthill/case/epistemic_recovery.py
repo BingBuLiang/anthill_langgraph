@@ -108,7 +108,7 @@ def recover_epistemic_projection(
                 "diagnosis_verification_feedback", "diagnosis_scoping_feedback",
             } and (
                 result := payload.get("question_result")
-            ) is not None:
+            ) is not None and kind != "diagnosis_turn_rejected":
                 state.record_question_result(QuestionInvestigationResult.model_validate(result))
             if kind == "skill_loaded" and payload.get("knowledge_projection"):
                 item = KnowledgeProjection.model_validate(payload["knowledge_projection"])

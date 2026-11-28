@@ -705,11 +705,21 @@ def _admit_assessments(
                 index,
             ))
             continue
+        pending = list(item.requires_premise_refs)
+        visited: set[str] = set()
+        cyclic = False
+        while pending:
+            ref = pending.pop()
+            if ref == premise_id:
+                cyclic = True
+                break
+            if ref in visited or ref not in previous:
+                continue
+            visited.add(ref)
+            pending.extend(previous[ref].proposal.requires_premise_refs)
         if (
             set(item.requires_premise_refs) - previous.keys()
-            or premise_id in item.requires_premise_refs
-            or (prior is not None and set(prior.proposal.requires_premise_refs)
-                != set(item.requires_premise_refs))
+            or cyclic
             or any(
                 previous[ref].proposal.alternative_group not in {None, item.alternative_group}
                 or previous[ref].proposal.conclusion_scope != item.conclusion_scope
@@ -718,7 +728,7 @@ def _admit_assessments(
         ):
             rejected.append(AdmissionIssue(
                 "INVALID_PREMISE_DEPENDENCY",
-                "Reference earlier premises in this assignment and preserve their dependencies.",
+                "Reference existing compatible premises in this assignment without cycles.",
                 index,
             ))
             continue
@@ -958,9 +968,14 @@ def _admit_assessments(
             case.case_id, goal.goal_id, assignment.assignment_ref, item,
             direct_goal_answer=direct,
         )
-        if assessment_id in known_assessments:
-            accepted.append(known_assessments[assessment_id])
+        if prior is not None and prior.proposal == item and prior.direct_goal_answer == direct:
+            accepted.append(prior)
             continue
+        if assessment_id in known_assessments:
+            # Revisiting an older proposal is a new revision, not a replay of history.
+            assessment_id = "assess:" + sha256(
+                f"{assessment_id}:{prior.assessment_id if prior else revision}".encode()
+            ).hexdigest()
         revision += 1
         plan_class = premise_class if item.tier is not None else plan_class
         record = AssessmentRecord(

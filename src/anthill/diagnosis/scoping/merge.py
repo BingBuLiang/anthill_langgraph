@@ -6,8 +6,7 @@ r"""把 Scoping Agent 的补齐结果并入确定性解释。
 - 症状类型：规则优先，Agent 只能补 `UNCLASSIFIED`；按 `symptom_id` 应用，
   引用不存在的 ID 会被拒绝并记入 notes；
 - 禁止读取 / 排除归因 / 禁止操作：取并集，Agent 无法撤销；
-- “只查哪些设备”：两侧都非空时取交集；交集为空说明 Agent 与用户冲突，
-  此时保留确定性结果而不放宽；
+- “只查哪些设备”：两侧都非空时取交集；交集为空时要求澄清；
 - 输出规格：确定性规则已经抽出时不覆盖；
 - 报告上下文：按 (kind, statement) 去重。
 
@@ -24,6 +23,7 @@ from anthill.case.interpretation import (
     accept_symptom_type,
 )
 from anthill.contracts.case import DiagnosisGoal, ReportedContextItem, ReportedSymptom
+from anthill.contracts.errors import TaskInterpretationError
 from anthill.diagnosis.scoping.agent import ScopingAgentProposal
 from anthill.diagnosis.scoping.gaps import InterpretationGap
 
@@ -165,18 +165,23 @@ def _merge_constraints(
         if not requested:
             requested = proposal.requested_devices
         else:
-            narrowed = requested & proposal.requested_devices
-            if narrowed:
-                requested = narrowed
-            else:
-                notes.append(
-                    "scoping agent proposed a disjoint 'only investigate' set; "
-                    "kept the user's original narrowing"
+            narrowed = {d.upper() for d in requested} & {
+                d.upper() for d in proposal.requested_devices
+            }
+            if not narrowed:
+                raise TaskInterpretationError(
+                    "CONSTRAINT_CONFLICT: disjoint investigation restrictions require clarification"
                 )
+            requested = frozenset(narrowed)
 
+    denied = draft.denied_read_devices | proposal.denied_read_devices
+    if {d.upper() for d in requested} & {d.upper() for d in denied}:
+        raise TaskInterpretationError(
+            "CONSTRAINT_CONFLICT: requested and denied devices require clarification"
+        )
     return UserTaskConstraints(
         requested_devices=requested,
-        denied_read_devices=draft.denied_read_devices | proposal.denied_read_devices,
+        denied_read_devices=denied,
         excluded_fault_targets=(
             draft.excluded_fault_targets | proposal.excluded_fault_targets
         ),

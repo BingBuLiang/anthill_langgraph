@@ -2188,7 +2188,6 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {
                     "scope_prior": {"observation_targets": ["CE"]},
-                    "requested_constraints": {"requested_devices": ["ISP"]},
                 })
             if role == "diagnosis.verifier":
                 caps = {item["predicate"]: item for item in payload["verification_capabilities"]}
@@ -3270,9 +3269,11 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
     ("out-of-focus-excluded", None),
     ("duplicate", "DIAGNOSIS_READ_ALREADY_OBSERVED"),
     ("question-ack", None),
+    ("question-invalid-hypothesis", "EXCLUDED_FAULT_TARGET"),
     ("unknown-question", "INVALID_INVESTIGATION_QUESTION_REF"),
     ("invalidated-resample", None),
     ("commit-failure", None),
+    ("admission-commit-failure", None),
     ("no-hypothesis-conclude", "UNKNOWN_SELECTED_HYPOTHESIS"),
     ("unreachable", "CONNECTION_FAILED"),
     ("timeout", "COMMAND_TIMEOUT"),
@@ -3326,6 +3327,16 @@ async def test_p0a_direct_read_guards_and_feedback(
 
         monkeypatch.setattr(DomainTransaction, "append_evidence", fail)
 
+    if mode == "admission-commit-failure":
+        original_event = DomainTransaction.append_diagnosis_event
+
+        def fail_admission(tx, case_id, sequence, event):
+            if event.get("kind") == "diagnosis_turn":
+                raise RuntimeError("injected admission journal failure")
+            original_event(tx, case_id, sequence, event)
+
+        monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_admission)
+
     read = {
         "device": device, "operation": "READ_BGP_ROUTE",
         "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
@@ -3365,7 +3376,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                         "action": {"kind": "READ_NETWORK", "request": read, "investigate_question": "q-unknown"},
                     })
                 investigate_q = None
-                if mode in {"duplicate", "question-ack"}:
+                if mode in {"duplicate", "question-ack", "question-invalid-hypothesis"}:
                     turn.update(
                         hypotheses=[{"ref": "H1", "mechanism": "The target route is absent.",
                                      "rationale": "The symptom warrants a local RIB check."}],
@@ -3421,10 +3432,10 @@ async def test_p0a_direct_read_guards_and_feedback(
                     action_payload["investigate_question"] = investigate_q
                 return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
 
-            if mode in {"duplicate", "invalidated-resample"} and rev == 1:
+            if mode in {"duplicate", "invalidated-resample", "question-invalid-hypothesis"} and rev == 1:
                 assert context.read_feedback is not None
                 action_payload = {"kind": "READ_NETWORK", "request": read}
-                if mode == "duplicate":
+                if mode in {"duplicate", "question-invalid-hypothesis"}:
                     investigation = context.question_result
                     assert investigation.link.question_ref == "q-route"
                     assert investigation.observation_refs == (context.read_feedback.observation_id,)
@@ -3436,6 +3447,9 @@ async def test_p0a_direct_read_guards_and_feedback(
                         "reason": "The completed exact lookup found the selected route.",
                         "basis_refs": list(investigation.evidence_refs),
                     }]
+                if mode == "question-invalid-hypothesis":
+                    turn["hypotheses"] = [{"ref": "H2", "mechanism": "Excluded device failed.",
+                                           "rationale": "Candidate cause.", "fault_targets": ["ISP"]}]
                 if mode == "invalidated-resample":
                     assert context.epistemic_state.hypotheses[0].ref == "H1"
                     for ref in context.read_feedback.evidence_refs:
@@ -3482,15 +3496,19 @@ async def test_p0a_direct_read_guards_and_feedback(
                     assert payload["admission_feedback"]["code"] == (
                         "DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE"
                     )
+            if mode == "question-invalid-hypothesis":
+                assert payload["admission_feedback"]["code"] == "EXCLUDED_FAULT_TARGET"
+                assert [row.ref for row in context.epistemic_state.hypotheses] == ["H1"]
+                assert context.epistemic_state.critical_unknowns[0].disposition == "OPEN"
             if mode in {"duplicate", "question-ack"}:
                 existing = payload["admission_feedback"]["existing_evidence"]
                 assert existing[0]["observation_id"] == context.read_feedback.observation_id
                 assert context.question_result.outcome == "REJECTED"
                 assert not context.question_result.observation_refs
                 question = context.epistemic_state.critical_unknowns[0]
-                assert question.disposition == "ANSWERED"
+                assert question.disposition == "OPEN"
                 assert question.status == "OPEN"
-                assert question.answer_basis_refs == context.read_feedback.evidence_refs
+                assert not question.answer_basis_refs
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."}})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
@@ -3502,13 +3520,15 @@ async def test_p0a_direct_read_guards_and_feedback(
     quotas = dict(DEFAULT_QUOTAS)
     if mode == "no-network-budget":
         quotas[BudgetResource.NETWORK_READ] = 0
-    result = await VerificationCaseApplication(
+    app = VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
         discovery_reads=0, quotas=quotas, host_policy=policy,
-    ).start(StartDiagnosisCommand(
+    )
+    result = await app.start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0a-guards",
         question=f"Destination {PREFIX} is unreachable from CE.",
-        excluded_fault_targets={device} if mode == "out-of-focus-excluded" else set(),
+        excluded_fault_targets=({device} if mode == "out-of-focus-excluded" else
+                                {"ISP"} if mode == "question-invalid-hypothesis" else set()),
     ))
     reads = [call for call in fake_docker.calls() if "vtysh" in call]
     with store.transaction(write=False) as tx:
@@ -3523,6 +3543,15 @@ async def test_p0a_direct_read_guards_and_feedback(
             assert committed.status is CaseStatus.ABSTAINED
             assert committed.diagnosis_result is None
     assert "diagnosis.verifier" not in roles
+    if mode == "admission-commit-failure":
+        assert result.status is CaseStatus.FAILED
+        assert not reads and not observations and not evidence
+        assert not budget.reservations
+        assert all(BudgetResource.NETWORK_READ not in amounts for amounts in budget.planned.values())
+        assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
+        assert budget.used[BudgetResource.LLM_CALL] == 1
+        assert not any(e["kind"] == "diagnosis_turn" for e in result.diagnosis_trace)
+        return
     if mode == "commit-failure":
         assert result.status is CaseStatus.FAILED
         assert len(reads) == 1 and len(budget.reservations) == 1
@@ -3536,7 +3565,7 @@ async def test_p0a_direct_read_guards_and_feedback(
         return
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     failures = {"unreachable", "parser", "timeout", "repeat-failure"}
-    if mode in {"out-of-focus-excluded", "duplicate", "question-ack", "invalidated-resample"} | failures:
+    if mode in {"out-of-focus-excluded", "duplicate", "question-ack", "question-invalid-hypothesis", "invalidated-resample"} | failures:
         expected = {"invalidated-resample": 2}.get(mode, 1)
         assert len(observations) == len(reads) == expected
         assert budget.used[BudgetResource.NETWORK_READ] == expected
@@ -3562,10 +3591,20 @@ async def test_p0a_direct_read_guards_and_feedback(
             if event["kind"] == "diagnosis_turn_rejected"
         ]
         assert str(rejected["reason"]).startswith(reason)
+    if mode in {"duplicate", "question-invalid-hypothesis"}:
+        recovered = await app.recover_diagnosis(case_id)
+        current = recovered["current_epistemic"]["epistemic_state"]
+        assert [row["ref"] for row in current["hypotheses"]] == ["H1"]
+        assert current["critical_unknowns"][0]["disposition"] == "OPEN"
+        assert not current["critical_unknowns"][0]["answer_basis_refs"]
+        assert any(event["kind"] == "diagnosis_turn_rejected" for event in recovered["events"])
     if mode == "question-ack":
         events = list(result.diagnosis_trace)
-        disposition = next(i for i, e in enumerate(events)
-                           if e["kind"] == "diagnosis_question_disposition")
+        assert not any(e["kind"] == "diagnosis_question_disposition" for e in events)
+        accepted = [e["payload"] for e in events if e["kind"] == "diagnosis_turn"
+                    and e["payload"].get("question_dispositions")]
+        assert len(accepted) == 1
+        assert accepted[0]["question_dispositions"][0]["outcome"] == "NO_CHANGE"
         rejections = [
             (i, e["payload"]["admission_issue"]["code"])
             for i, e in enumerate(events) if e["kind"] == "diagnosis_turn_rejected"
@@ -3574,7 +3613,7 @@ async def test_p0a_direct_read_guards_and_feedback(
             "QUESTION_RESULT_DISPOSITION_REQUIRED", "INVALID_QUESTION_ANSWER_BASIS",
             "DIAGNOSIS_READ_ALREADY_OBSERVED",
         ]
-        assert rejections[1][0] < disposition < rejections[2][0]
+        assert rejections[1][0] < rejections[2][0]
 
 
 @pytest.mark.parametrize("mode", ["unsupported", "parser-crash", "archive-failure", "ephemeral"])

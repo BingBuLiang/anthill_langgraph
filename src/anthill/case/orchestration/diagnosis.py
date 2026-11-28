@@ -164,6 +164,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
     VerifyFormalAction,
     VerifyOpenAction,
+    hypothesis_basis_sets,
+    invalid_hypothesis_basis,
 )
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
@@ -301,24 +303,14 @@ def _bind_hypothesis_updates(
     delivered_findings: Collection[str] | None = None,
 ) -> DiagnosisTurn:
     """Apply only explicit candidate edits, and retire inherited stale references."""
-    visible_findings = {
-        row.finding.finding_id for row in context.finding_summary
-        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-    }
+    visible_findings, available_basis, visible_evidence = hypothesis_basis_sets(
+        context, delivered_findings,
+    )
     terminal = {
         row.finding.finding_id for row in context.finding_summary
         if row.finding.assertion_truth in TERMINAL_TRUTHS
     }
-    visible_evidence = {
-        row.evidence_id for row in context.evidence_summary
-        if row.active and row.epoch_match is not EpochMatch.MISMATCH
-    }
     visible_spans = {row.span_id for row in context.retained_spans}
-    available_basis = {
-        row.finding.finding_id for row in context.finding_summary
-        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-        and (delivered_findings is None or row.finding.finding_id in delivered_findings)
-    }
     hypotheses = []
     for update in proposal.hypotheses:
         prior = previous.get(update.ref)
@@ -350,9 +342,9 @@ def _bind_hypothesis_updates(
         for field, target in (("supports", "supported_findings"), ("conflicts", "conflicting_findings")):
             items = getattr(update, field)
             refs = tuple(dict.fromkeys(ref for item in items for ref in item.basis_ids))
-            invalid = (set(refs) - available_basis - visible_evidence) | (
-                set(refs) & (visible_findings - available_basis)
-            ) | (set(refs) & available_basis & visible_evidence)
+            invalid = invalid_hypothesis_basis(
+                refs, visible_findings, available_basis, visible_evidence,
+            )
             if invalid:
                 raise ContractViolation(
                     f"INVALID_HYPOTHESIS_BASIS: {update.ref}.{field}.basis_ids contains "
@@ -1778,8 +1770,7 @@ async def run_diagnosis(
 
     def accept_question_dispositions(
         turn: DiagnosisTurn, revision: int, context: ContextPack,
-    ) -> list[dict[str, JsonValue]]:
-        nonlocal epistemic
+    ) -> tuple[list[dict[str, JsonValue]], list[str]]:
         result = context.question_result
         result_ref = result.link.action_ref if result is not None else None
         result_received = result_ref in delivered_question_results
@@ -1936,17 +1927,7 @@ async def run_diagnosis(
                 "question_dispositions to answer with evidence, state the remaining gap, "
                 "explain inapplicability or no change, or drop the question with a reason"
             )
-        if not dispositions:
-            return pending_dispositions
-        projected = deepcopy(epistemic)
-        projected.record_question_dispositions(dispositions, revision)
-        trace.append("diagnosis_question_disposition", {
-            "diagnosis_revision": revision, "result_refs": relevant_results,
-            "question_dispositions": dispositions,
-        })
-        epistemic = projected
-        acknowledged_question_results.update(relevant_results)
-        return pending_dispositions
+        return [*dispositions, *pending_dispositions], relevant_results
 
     def review_turn(
         turn: DiagnosisProposal, revision: int, required_stop: str | None
@@ -1954,6 +1935,7 @@ async def run_diagnosis(
         nonlocal approved_turn, pending_verification, case, epistemic, formal_result
         nonlocal question_action, latest_question_result
         nonlocal decision_conflict, pending_read, pending_cli_read, pending_skill_load, pending_access, pending_scoping
+        nonlocal budget_revision
         context = pack()
         if isinstance(turn.action, (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
             if model_snapshot is None:
@@ -1978,7 +1960,9 @@ async def run_diagnosis(
                     })
                     return {"stage": "HOST_ADMISSION", "code": reason, "reason": reason}
         try:
-            pending_dispositions = accept_question_dispositions(turn, revision, context)
+            pending_dispositions, disposition_result_refs = accept_question_dispositions(
+                turn, revision, context,
+            )
         except ContractViolation as exc:
             reason = str(exc)
             feedback = {
@@ -2349,11 +2333,18 @@ async def run_diagnosis(
                             read_request_id=admitted_read.request.request_id,
                             read_role="diagnosis.general",
                         )
-                        if store is None:
-                            budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                     if isinstance(action, DelegateScopingAction):
                         payload["case_revision"] = successor.revision
-                    trace.append("diagnosis_turn", payload, commit=commit_turn)
+                    budget_before_commit = deepcopy(budget)
+                    previous_budget_revision = budget_revision
+                    try:
+                        if admitted_read is not None and store is None:
+                            budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                        trace.append("diagnosis_turn", payload, commit=commit_turn)
+                    except Exception:
+                        budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
+                        budget_revision = previous_budget_revision
+                        raise
                     case = successor
                     if admitted_read is not None and isinstance(action, ReadNetworkDiagnosisAction):
                         pending_read = (action.request, admitted_read)
@@ -2545,8 +2536,9 @@ async def run_diagnosis(
                 row.question_id == rejected_result.link.question_id
                 for row in context.epistemic_state.critical_unknowns
             ):
-                record_question_result(rejected_result)
+                latest_question_result = rejected_result
             return verdict.feedback
+        acknowledged_question_results.update(disposition_result_refs)
         known_hypotheses.update(hypothesis.ref for hypothesis in turn.hypotheses)
         for hypothesis in turn.hypotheses:
             if hypothesis.knowledge_refs:
@@ -4493,6 +4485,7 @@ async def run_diagnosis(
             required_stop=required_stop,
             verification_operations=verification_operations,
             committed_hypothesis_refs=lambda: sorted(known_hypotheses),
+            delivered_hypothesis_findings=lambda: delivered_question_basis,
             record_correction=record_correction,
             decision_input=model_input,
         )

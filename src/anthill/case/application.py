@@ -140,6 +140,7 @@ from anthill.diagnosis.hypothesis_verification import (
     HypothesisVerificationAgent,
 )
 from anthill.diagnosis.scoping import (
+    InterpretationGap,
     ScopingAgent,
     ScopingAgentRequest,
     detect_gaps,
@@ -600,10 +601,10 @@ class VerificationCaseApplication:
         Agent 需要知道“现在能读哪些设备”才能给出有意义的候选。
         访问策略以确定性解析的用户约束和 Host 策略为准。
 
-        **没有 Agent 时只有缺症状是阻塞的**
+        **未解析的用户限制必须澄清**
 
-        没有注入 `ScopingAgent` 时，除“缺症状”以外的缺口都不是拒绝理由：它们写入
-        notes 后继续，让结果如实说明哪些信息是规则推不出来的。
+        检测到未解析的限制时，候选和原文引用不足以证明每条限制均已正确处理，
+        因此必须阻断并要求澄清。其他非阻塞缺口可写入 notes 后继续。
 
         Returns:
             `(核定后的策略, 完整解释, 备注, Scope 先验)`；`ScopePrior` 在操作者
@@ -670,14 +671,38 @@ class VerificationCaseApplication:
             if proposal is not None and model is not None and trace is not None:
                 trace.record("scoping_proposal", proposal)
 
+        has_constraint_candidate = (
+            proposal is not None
+            and proposal.requested_constraints is not None
+            and any(proposal.requested_constraints.model_dump().values())
+        )
+        # 原文引用只证明片段存在，不能证明候选覆盖了每条未解析的限制。
+        if InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps:
+            raise ContractViolation(
+                "CONSTRAINT_UNRESOLVED: clarify the user restriction before proceeding"
+            )
+
         if proposal is not None:
-            interpretation = merge_interpretation(
-                draft, proposal.model_copy(update={"requested_constraints": None}), gaps=gaps
+            if has_constraint_candidate:
+                quotes = proposal.constraint_source_quotes
+                if not quotes or any(not q.strip() or q not in command.question for q in quotes):
+                    raise ContractViolation(
+                        "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction "
+                        "before proceeding"
+                    )
+            interpretation = merge_interpretation(draft, proposal, gaps=gaps)
+            policy = self._resolve_policy(
+                session=session, capabilities=capabilities,
+                constraints=interpretation.constraints_with_exclusions(command.excluded_fault_targets),
+                command=command,
             )
             scope_prior = combine_scope_priors(operator_prior, proposal.scope_prior)
             notes = list(interpretation.notes)
-            if proposal.requested_constraints is not None:
-                notes.append("Scoping Agent access-constraint proposal has no policy authority.")
+            if has_constraint_candidate:
+                notes.append(
+                    "Scoping constraint candidate source: "
+                    + " | ".join(proposal.constraint_source_quotes)
+                )
         elif gaps:
             for gap in gaps:
                 if gap.blocking:

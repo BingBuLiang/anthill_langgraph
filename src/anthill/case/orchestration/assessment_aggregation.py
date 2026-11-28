@@ -284,8 +284,23 @@ def aggregate_assessment(
     origins: dict[str, set[str]] = {}
     grounded = set()
     dependencies: dict[str, tuple[str, ...]] = {}
-    # Admission permits dependencies only on an earlier premise and fixes them for its lifetime.
-    for ref in sorted(plan, key=lambda ref: (history[ref][0].plan_revision, ref)):
+    # Evaluate dependencies before their dependents, including dependencies added later.
+    ordered: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    def visit(ref: str) -> None:
+        if ref in visited or ref in visiting:
+            return
+        visiting.add(ref)
+        for dep in plan[ref].proposal.requires_premise_refs:
+            if dep in plan:
+                visit(dep)
+        visiting.remove(ref)
+        visited.add(ref)
+        ordered.append(ref)
+    for ref in plan:
+        visit(ref)
+    for ref in ordered:
         row = plan[ref]
         item = row.proposal
         deps = item.requires_premise_refs
@@ -299,9 +314,17 @@ def aggregate_assessment(
         if invalid_dependencies:
             reasons.add("INVALID_PREMISE_DEPENDENCY")
 
+        dependency_epoch = 0
+        for before, after in zip(history[ref], history[ref][1:], strict=False):
+            if set(before.proposal.requires_premise_refs) != set(
+                after.proposal.requires_premise_refs
+            ):
+                dependency_epoch = after.plan_revision
         for candidate in history[ref]:
             source_ids, material_issues = _material(candidate, context, findings)
             issues = [*material_issues, *context.assessment_issues.get(candidate.assessment_id, ())]
+            if candidate.plan_revision < dependency_epoch:
+                issues.append("PREMISE_DEPENDENCIES_CHANGED")
             if not context.assignment_applicable:
                 issues.append("ASSESSMENT_CONTEXT_CHANGED")
             if ref not in scoped:

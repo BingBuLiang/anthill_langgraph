@@ -1,7 +1,7 @@
 """Bounded diagnosis supervisor. Its tools return Host-reviewed data."""
 
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from json import dumps
 from typing import Annotated, Literal, Self
@@ -12,7 +12,7 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextPack
+from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import (
     AlternativeJudgment,
     CandidateInterpretation,
@@ -465,6 +465,51 @@ class DiagnosisStop:
     decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
 
 
+def hypothesis_basis_sets(
+    context: ContextPack, delivered_findings: Collection[str] | None,
+) -> tuple[set[str], set[str], set[str]]:
+    visible_findings = {
+        row.finding.finding_id for row in context.finding_summary
+        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
+    }
+    available_findings = {
+        ref for ref in visible_findings
+        if delivered_findings is None or ref in delivered_findings
+    }
+    visible_evidence = {
+        row.evidence_id for row in context.evidence_summary
+        if row.active and row.epoch_match is not EpochMatch.MISMATCH
+    }
+    return visible_findings, available_findings, visible_evidence
+
+
+def invalid_hypothesis_basis(
+    refs: Collection[str], visible_findings: set[str],
+    available_findings: set[str], visible_evidence: set[str],
+) -> set[str]:
+    refs = set(refs)
+    return ((refs - available_findings - visible_evidence)
+            | (refs & (visible_findings - available_findings))
+            | (refs & available_findings & visible_evidence))
+
+
+def unavailable_hypothesis_basis(
+    proposal: DiagnosisProposal, context: ContextPack,
+    delivered_findings: Collection[str] | None,
+) -> dict[str, list[str]]:
+    if not proposal.hypotheses:
+        return {}
+    sets = hypothesis_basis_sets(context, delivered_findings)
+    result = {}
+    for hypothesis in proposal.hypotheses:
+        refs = {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
+                for ref in item.basis_ids}
+        invalid = invalid_hypothesis_basis(refs, *sets)
+        if invalid:
+            result[hypothesis.ref] = sorted(invalid)
+    return result
+
+
 MAX_CONSECUTIVE_REJECTIONS = 6
 
 
@@ -495,6 +540,7 @@ class GeneralDiagnosisAgent:
             [dict[str, JsonValue] | None, str], list[dict[str, JsonValue]]
         ] = lambda *_: [],
         committed_hypothesis_refs: Callable[[], list[str]] = list,
+        delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
@@ -583,19 +629,9 @@ class GeneralDiagnosisAgent:
 
         for revision in range(self._max_turns):
             pack = context_pack()
-            visible_findings = {item.finding.finding_id for item in pack.finding_summary}
             unavailable = (
-                {
-                    hypothesis.ref: sorted(
-                        {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
-                         for ref in item.basis_ids} - visible_findings
-                    )
-                    for hypothesis in previous.hypotheses
-                    if {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
-                        for ref in item.basis_ids} - visible_findings
-                }
-                if previous
-                else {}
+                unavailable_hypothesis_basis(previous, pack, delivered_hypothesis_findings())
+                if previous else {}
             )
             stop_code = required_stop()
             if stop_code is None and revision == self._max_turns - 1:

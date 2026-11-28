@@ -102,6 +102,47 @@ def test_scoping_rejects_missing_unknown_legacy_and_combined_actions(payload):
         ScopingTurn.model_validate(payload)
 
 
+def test_unrelated_relation_cannot_answer_a_structural_goal():
+    from anthill.case.orchestration.dynamic_scoping import build_scoping_result
+    from anthill.contracts.claims import ObjectRef
+    from anthill.contracts.enums import ObjectType
+    from anthill.contracts.relations import (
+        NetworkRelation,
+        NetworkRelationKind,
+        NetworkRelationType,
+        RelationOrigin,
+    )
+    from anthill.contracts.scoping import ScopingFindings
+
+    def link(device):
+        return NetworkRelation(
+            relation_id="rel:1", case_id="case:1", kind=NetworkRelationKind.PHYSICAL,
+            relation_type=NetworkRelationType.PHYSICAL_LINK,
+            source_object=ObjectRef(
+                object_type=ObjectType.INTERFACE, identity={"device": device, "name": "eth1"},
+            ),
+            target_object=ObjectRef(
+                object_type=ObjectType.INTERFACE, identity={"device": "ISP", "name": "eth1"},
+            ),
+            origin=RelationOrigin.OBSERVATION_DERIVED, source_refs=("obs:1",),
+        )
+
+    findings = ScopingFindings(
+        summary="A link was observed", answered=True, unresolved=(), relation_refs=("rel:1",),
+    )
+
+    def result(relation):
+        return build_scoping_result(
+            delegation_id="d", goal=ScopingGoal.model_validate(goal()), findings=findings,
+            stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
+            network_revision=1, new_relations=(), selected_relations=(relation,),
+            observation_operations={}, active_evidence_ids=frozenset(), new_evidence=(),
+            new_spans=(), budget_used={}, allow_raw=True, local_access_available=True,
+        )
+    assert result(link("OTHER")).outcome != "ANSWERED"
+    assert result(link("CE")).outcome == "ANSWERED"
+
+
 def test_ref_order_and_source_ids_do_not_create_a_new_goal():
     first = ScopingGoal.model_validate(goal() | {"boundary_devices": ["CE", "ISP"]})
     second = ScopingGoal.model_validate(goal() | {
