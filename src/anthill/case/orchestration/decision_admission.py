@@ -168,9 +168,12 @@ def _policy_input_witness(
     if matched_evaluation:
         detail = (
             "The matched rule and its peer binding are verified. "
-            f"A current Finding for actual input in {view} is missing or inapplicable."
+            f"A current Finding for actual input in {view} is missing or inapplicable. "
+            "Use VERIFY_FORMAL for a factual question asking whether the exact prefix is "
+            f"present in {view} on the applicable device and peer; set Tier 1 if classifying it."
             if confirmed_binding else
-            "The matched rule is verified. Its applicable peer-policy binding is missing."
+            "The matched rule is verified. Its applicable peer-policy binding is missing. "
+            "Use VERIFY_FORMAL to verify the peer-policy binding as a factual question."
         )
     raise ContractViolation(f"C1_POLICY_INPUT_UNVERIFIED: {anchor.evidence_ref}. {detail}")
 

@@ -21,6 +21,85 @@ from anthill.infrastructure.agent_backends.structured_openai import (
 from anthill.network.capabilities import READ_BGP_PEER
 from anthill.verification.predicates import build_first_registry
 
+@pytest.mark.parametrize("path", ["analysis", "admission"])
+async def test_evaluate_rejection_circuit_preserves_results_and_budget(tmp_path, path):
+    from test_p4_a_2_vertical_slices import CE_MTU, Investigation, event_rows, premise, run
+
+    analysis = {
+        "assessment_tier": 3, "assessment_scope": "Current CE–ISP eth0 OSPF adjacency",
+        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION", "rationale": "Investigate cause.",
+    }
+    initial = {"goal_analysis": analysis, "action": {
+        "kind": "EVALUATE", "assessments": [premise(CE_MTU)],
+    }}
+    rejected = {"action": {"kind": "EVALUATE", "assessments": [premise(
+        "Unsupported claim", assessment="SUPPORTED", span_refs=["missing-span"],
+    )]}}
+    if path == "analysis":
+        rejected["goal_analysis"] = {**analysis, "rationale": "Changed analysis."}
+    model = Investigation([initial, rejected, rejected, rejected], targets=[{"device": "CE"}])
+    result, report, store = await run(tmp_path, model)
+    assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
+    assert len(model.actor_inputs) == 4
+    assert report["accepted_assessments"]
+    outcomes = event_rows(result, "verification_action_result")
+    assert [row["outcome"] for row in outcomes[-3:]] == ["REJECTED"] * 3
+    expected = "GOAL_ANALYSIS_ALREADY_LOCKED" if path == "analysis" else "INVALID_SPAN_REFERENCE"
+    assert expected in str(report["unresolved_conditions"])
+    assert report["investigation"]["resource_usage"]["LLM_CALL"] == 4
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.LLM_CALL] >= 4
+
+
+async def test_evaluate_rejections_reset_after_new_evidence(tmp_path):
+    from test_p4_a_2_vertical_slices import CE_MTU, ROUTE, Investigation, event_rows, premise, ref, run
+
+    analysis = {
+        "assessment_tier": 3, "assessment_scope": "Current CE–ISP eth0 OSPF adjacency",
+        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION", "rationale": "Investigate cause.",
+    }
+    initial = {"goal_analysis": analysis, "action": {
+        "kind": "EVALUATE", "assessments": [premise(CE_MTU)],
+    }}
+    rejected = {"goal_analysis": {**analysis, "rationale": "Changed analysis."},
+                "action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}}
+    def read(payload, _):
+        return {"action": {"kind": "READ_NETWORK", "request": {
+            "device": "CE", "operation": "READ_BGP_ROUTE",
+            "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
+            "args": {"prefix": ROUTE["prefix"]}, "purpose": "Observe the exact route",
+        }, "investigation_refs": [ref(payload, CE_MTU)]}}
+    model = Investigation([initial, rejected, rejected, read, rejected, rejected, rejected],
+                          targets=[ROUTE])
+    result, report, _ = await run(tmp_path, model)
+    assert len(model.actor_inputs) == 7, (report, event_rows(result, "verification_action_result"))
+    assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
+    assert len(event_rows(result, "verification_read")) == 1
+    assert report["observation_refs"] and report["accepted_assessments"]
+
+
+async def test_rejected_read_does_not_reset_evaluate_rejections(tmp_path):
+    from test_p4_a_2_vertical_slices import CE_MTU, Investigation, cli, premise, run
+
+    analysis = {
+        "assessment_tier": 3, "assessment_scope": "Current CE–ISP eth0 OSPF adjacency",
+        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION", "rationale": "Investigate cause.",
+    }
+    initial = {"goal_analysis": analysis, "action": {
+        "kind": "EVALUATE", "assessments": [premise(CE_MTU)],
+    }}
+    rejected = {"goal_analysis": {**analysis, "rationale": "Changed analysis."},
+                "action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}}
+    read = {"action": {"kind": "READ_CLI", "request": cli()}}
+    model = Investigation([initial, rejected, rejected, read, rejected], targets=[{"device": "CE"}])
+    _, report, _ = await run(tmp_path, model)
+    assert len(model.actor_inputs) == 5
+    assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
+    assert "INVALID_INVESTIGATION_PREMISE_REF" in report["unresolved_conditions"]
+    assert not report["observation_refs"]
+
+
 PEER = "192.0.2.6"
 TARGET = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": PEER}
 READ = {

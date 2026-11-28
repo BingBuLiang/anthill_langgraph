@@ -73,8 +73,11 @@ class SQLiteDomainStore:
     Keep transaction blocks short and perform external calls outside them.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path).resolve()
+        self.read_only = read_only
+        if read_only:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             _enable_wal(db)
@@ -180,7 +183,9 @@ class SQLiteDomainStore:
         return candidates - referenced
 
     def _connect(self) -> Connection:
-        db = connect(self.path, isolation_level=None, timeout=_BUSY_TIMEOUT_SECONDS)
+        location = self.path.as_uri() + "?mode=ro" if self.read_only else self.path
+        db = connect(location, uri=self.read_only, isolation_level=None,
+                     timeout=_BUSY_TIMEOUT_SECONDS)
         try:
             db.row_factory = Row
             db.execute("PRAGMA foreign_keys = ON")

@@ -242,6 +242,7 @@ class HypothesisVerificationAgent:
         coverages: list[Coverage | None] = []
         collected_ids: set[str] = set()
         gaps: set[str] = set()
+        evaluation_rejection_gaps: set[str] = set()
         admission_codes: set[str] = set()
         acquisition_gaps: set[str] = set()
         # P2-3+ 失败事件幂等键：(finding_id, status, error_code)。
@@ -265,6 +266,7 @@ class HypothesisVerificationAgent:
         formal_stalls = 0
         formal_boundary: str | None = None
         stalled_access = 0
+        rejected_evaluations = 0
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
@@ -560,12 +562,23 @@ class HypothesisVerificationAgent:
                 "span_refs": set(self._host.report_spans(assignment)),
             }
 
+        def material_progress() -> tuple[frozenset[str], frozenset[tuple[str, str]], int]:
+            return (
+                frozenset(item.evidence_id for item in ledger.active_for_case(goal.case_id))
+                | frozenset(collected_ids),
+                frozenset((item.claim_id, item.assertion_truth.value) for item in current_findings()),
+                tracker.snapshot(assessment, {}).material_progress_cycles if assessment else 0,
+            )
+
         try:
             checkpoint()
             while rounds < self._max_rounds:
                 seconds = self._host.remaining_seconds(assignment)
                 if seconds <= 0:
                     stop = "DEADLINE_REACHED"
+                    break
+                if rejected_evaluations >= 3:
+                    stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
                     break
                 if end := termination():
                     stop = end
@@ -596,6 +609,8 @@ class HypothesisVerificationAgent:
                 outcome = "INTERRUPTED"
                 acquisition_status = None
                 action_codes: set[str] = set()
+                material_before = material_progress()
+                prior_gaps = set(gaps)
                 prior_refs = action_refs() if self._record_action is not None else {}
                 prior_obligations = (
                     {item.obligation_id: item for item in model_progress.obligations}
@@ -689,7 +704,7 @@ class HypothesisVerificationAgent:
                         )
                         evaluate(admission)
                         formal_answered = self._host.goal_answered(assignment, current_findings())
-                        adjudicated = bool(action.assessments)
+                        adjudicated = bool(admission.accepted_assessments)
                         checkpoint(adjudicated=adjudicated)
                         if end := termination():
                             stop = end
@@ -754,10 +769,11 @@ class HypothesisVerificationAgent:
                         if isinstance(action, RetryObligationAction):
                             outcome = "REJECTED"
                         if assessment is not None:
-                            if not adjudicated and not formal_answered:
-                                tracker.action(action, action.kind, reason, repeated=True)
-                            elif not adjudicated and not open_stop:
-                                tracker.action(action, action.kind, repeated=True)
+                            if outcome != "REJECTED" or not isinstance(action, EvaluateAction):
+                                if not adjudicated and not formal_answered:
+                                    tracker.action(action, action.kind, reason, repeated=True)
+                                elif not adjudicated and not open_stop:
+                                    tracker.action(action, action.kind, repeated=True)
                             if open_stop is not None or tracker.stop is not None:
                                 formal_stalls += 1
                             checkpoint()
@@ -818,6 +834,19 @@ class HypothesisVerificationAgent:
                     action_codes.add("DEADLINE_REACHED")
                     raise
                 finally:
+                    material_after = material_progress()
+                    advanced = bool(
+                        material_after[0] - material_before[0]
+                        or material_after[1] - material_before[1]
+                        or material_after[2] > material_before[2]
+                    )
+                    if advanced:
+                        rejected_evaluations = 0
+                    if isinstance(action, EvaluateAction) and outcome == "REJECTED":
+                        if not advanced:
+                            rejected_evaluations += 1
+                        evaluation_rejection_gaps.update(gaps - prior_gaps)
+                        evaluation_rejection_gaps.update(action_codes)
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes
@@ -920,7 +949,9 @@ class HypothesisVerificationAgent:
             ),
             unresolved_unknown_refs=(() if answered else goal.critical_unknown_refs),
             unresolved_conditions=tuple(sorted(
-                gaps | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
+                gaps | (evaluation_rejection_gaps if stop == "EVALUATE_REJECTIONS_NO_PROGRESS"
+                        else set())
+                | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
                 | _finding_gaps(current)
             )),
             contradiction_refs=contradictions,

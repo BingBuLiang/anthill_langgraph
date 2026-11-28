@@ -25,6 +25,7 @@ from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     depends_on_hypothesis_revision,
     direct_assessment_scope,
+    goal_classification_issue,
 )
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
@@ -2073,6 +2074,14 @@ async def run_diagnosis(
                                          if isinstance(action, VerifyFormalAction) else None),
                     targets=action.targets,
                 )
+                if isinstance(action, VerifyFormalAction) and call.goal.assessment_tier is not None:
+                    if issue := goal_classification_issue(call.goal):
+                        raise ContractViolation(
+                            f"{issue}: For VERIFY_FORMAL, ask a factual question matching the "
+                            "requested operation and use Tier 1 or 2 as appropriate; for a causal "
+                            "question use Tier 3 with a matching causal_scope. Keep purpose and "
+                            "assessment_conjuncts consistent with the question."
+                        )
                 call = _bind_delivered_route_input(
                     call, evidence, delivered_question_basis, case, scope, ledger, epochs,
                 )
@@ -2091,7 +2100,8 @@ async def run_diagnosis(
                       else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references")
             )
             feedback = {"stage": "HOST_ADMISSION", "code": reason.partition(":")[0],
-                        "field_path": "hypotheses", "reason": reason}
+                        "field_path": ("action.question" if reason.startswith("TARGET_")
+                                       else "hypotheses"), "reason": reason}
             trace.append("diagnosis_turn_rejected", {
                 "diagnosis_revision": revision, "next_action": turn.next_action.value,
                 "reason": reason, "admission_issue": feedback,

@@ -33,6 +33,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
+from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -131,6 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Actually invoke the wired Case application (otherwise preview only)",
     )
+    diagnose.add_argument(
+        "--graph-dir", type=Path,
+        help="Output directory for terminal graphs (default: state DB directory)",
+    )
     resume = commands.add_parser("resume", help="Recover a persisted Case")
     resume.add_argument("--case-id", required=True)
     resume.add_argument("--state-db", type=Path, required=True)
@@ -146,6 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--project-diagnosis", action="store_true",
         help="Recompute current diagnosis locally from committed materials",
     )
+    recovery.add_argument(
+        "--export-graphs", action="store_true",
+        help="Render both graphs from the historical terminal checkpoint, locally",
+    )
+    resume.add_argument("--graph-dir", type=Path, help="Output directory for --export-graphs")
     resume.add_argument("--config-epoch", help="Current Host-attested configuration epoch")
     resume.add_argument("--state-epoch", help="Current Host-attested state epoch")
     return parser
@@ -248,13 +258,33 @@ async def _diagnose(args: argparse.Namespace) -> int:
         live_agents=args.live_agents, model=args.model, initial_scoping=not args.no_initial_scoping,
     )
     outcome = await app.start(command)
+    if args.state_db and any(
+        event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}
+        for event in outcome.diagnosis_trace
+    ):
+        await asyncio.to_thread(_export_graphs, args, outcome.case_id)
     print(outcome.model_dump_json(indent=2))
     return 0
+
+
+def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
+    directory = args.graph_dir or args.state_db.parent
+    try:
+        errors = export_graphs(args.state_db, case_id, directory)
+    except OSError as exc:
+        print(f"anthill: graph export: {exc}", file=sys.stderr)
+        return False
+    for name, error in errors.items():
+        print(f"anthill: {name} export: {error}", file=sys.stderr)
+    return not errors
 
 
 async def _resume(args: argparse.Namespace) -> int:
     if not args.state_db.is_file():
         raise ValueError(f"state database does not exist: {args.state_db}")
+    if args.export_graphs:
+        success = await asyncio.to_thread(_export_graphs, args, args.case_id)
+        return 0 if success else 2
     if args.project_diagnosis:
         app = build_application(
             dotenv_path=args.dotenv, state_db=args.state_db, recovery_only=True,

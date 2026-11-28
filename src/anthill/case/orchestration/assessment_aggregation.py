@@ -16,6 +16,7 @@ from anthill.contracts.goals import (
     LocalAssessmentJudgment,
     VerificationAssignment,
     VerificationGoal,
+    VerificationGoalProposal,
     VerificationPurpose,
 )
 
@@ -69,7 +70,7 @@ class AssessmentContext:
     assessment_issues: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def goal_classification_issue(goal: VerificationGoal) -> str | None:
+def goal_classification_issue(goal: VerificationGoal | VerificationGoalProposal) -> str | None:
     tier = goal.assessment_tier
     if tier is None:
         return "TARGET_CLASSIFICATION_REQUIRED"
