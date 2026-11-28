@@ -892,7 +892,6 @@ def build_decision_input(
     selected_refs: frozenset[str] = frozenset(),
     grounded_anchor_refs: frozenset[str] = frozenset(),
     handled_conflicts: frozenset[str] = frozenset(),
-    nonblocking_unknown_refs: frozenset[str] = frozenset(),
 ) -> DiagnosisDecisionInput:
     views = tuple(
         HypothesisDecisionView(
@@ -914,6 +913,7 @@ def build_decision_input(
         CriticalUnknownDecisionView(
             ref=str(u.get("ref") or ""),
             question=str(u.get("question") or ""),
+            disposition=str(u.get("disposition") or "OPEN"),  # type: ignore[arg-type]
             status=u.get("status") or "OPEN",
             hypothesis_refs=tuple(u.get("hypothesis_refs") or ()),
             resolution_count=len(u.get("resolutions") or ()),
@@ -1022,13 +1022,26 @@ def build_decision_input(
         )
     )
 
+    selected = {candidate.ref for candidate in candidates}
+    required_by_selected = {
+        req for candidate in candidates for req in candidate.necessary_unknown_refs
+    }
+    unresolved_or_superseded = {
+        str(u.get("ref") or "")
+        for u in critical_unknowns
+        if isinstance(u, Mapping) and (u.get("status") or "OPEN") != "RESOLVED"
+    }
     host_ready = (
         bool(candidates)
         and c2_passed is True
         and c3_passed is True
         and c4_passed is True
         and all(not candidate.unresolved_preconditions for candidate in candidates)
-        and all(item.ref in nonblocking_unknown_refs for item in unresolved)
+        and not required_by_selected.intersection(unresolved_or_superseded)
+        and not any(
+            item.disposition == "OPEN" and bool(selected.intersection(item.hypothesis_refs))
+            for item in unresolved
+        )
     )
     return DiagnosisDecisionInput(
         case_id=case_id,

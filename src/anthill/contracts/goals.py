@@ -92,6 +92,35 @@ def _validate_goal_fields(
         )
 
 
+def validate_assessment_scope_fields(
+    *,
+    assessment_tier: AssessmentTier | None,
+    assessment_scope: str | None,
+    causal_scope: CausalScope | None,
+    assessment_conjuncts: tuple[str, ...],
+) -> None:
+    if (assessment_tier is None) != (assessment_scope is None):
+        raise PydanticCustomError(
+            "verification_assessment_class_incomplete",
+            "Set assessment_tier and assessment_scope together, or omit both for a formal goal.",
+        )
+    if (assessment_tier == 3) != (causal_scope is not None):
+        raise PydanticCustomError(
+            "verification_causal_scope_mismatch",
+            "Use causal_scope only with assessment_tier 3 and set both for a causal assessment.",
+        )
+    if assessment_conjuncts and (
+        assessment_tier not in {1, 2}
+        or len(set(assessment_conjuncts)) != len(assessment_conjuncts)
+        or len(assessment_conjuncts) < 2
+        or any(" AND " in clause for clause in assessment_conjuncts)
+    ):
+        raise PydanticCustomError(
+            "verification_assessment_conjuncts",
+            "Use distinct Tier 1 or 2 clauses, or omit assessment_conjuncts.",
+        )
+
+
 class _AssessmentGoal(StrictModel):
     assessment_tier: AssessmentTier | None = None
     assessment_scope: Ref | None = None
@@ -100,17 +129,12 @@ class _AssessmentGoal(StrictModel):
 
     @model_validator(mode="after")
     def validate_assessment_scope(self) -> Self:
-        if (self.assessment_tier is None) != (self.assessment_scope is None):
-            raise ValueError("Declare the target assessment tier and scope together")
-        if (self.assessment_tier == 3) != (self.causal_scope is not None):
-            raise ValueError("A Tier 3 goal requires an explicit causal assertion scope")
-        if self.assessment_conjuncts and (
-            self.assessment_tier not in {1, 2}
-            or len(set(self.assessment_conjuncts)) != len(self.assessment_conjuncts)
-            or len(self.assessment_conjuncts) < 2
-            or any(" AND " in clause for clause in self.assessment_conjuncts)
-        ):
-            raise ValueError("Assessment conjuncts must be distinct Tier 1 or Tier 2 clauses")
+        validate_assessment_scope_fields(
+            assessment_tier=self.assessment_tier,
+            assessment_scope=self.assessment_scope,
+            causal_scope=self.causal_scope,
+            assessment_conjuncts=self.assessment_conjuncts,
+        )
         return self
 
 
@@ -132,6 +156,7 @@ class VerificationGoalProposal(_AssessmentGoal):
     parent_goal_ref: Ref | None = None
     # A missing route source retains the legacy modeled (what-if) evaluation.
     route_input_evidence_ref: Ref | None = None
+    route_input_finding_ref: Ref | None = None
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoalProposal":
@@ -175,6 +200,7 @@ class VerificationGoalProposal(_AssessmentGoal):
             expected_decision_impact=self.expected_decision_impact,
             parent_goal_ref=self.parent_goal_ref,
             route_input_evidence_ref=self.route_input_evidence_ref,
+            route_input_finding_ref=self.route_input_finding_ref,
             assessment_tier=self.assessment_tier,
             assessment_scope=self.assessment_scope,
             causal_scope=self.causal_scope,
@@ -205,6 +231,7 @@ class VerificationGoal(_AssessmentGoal):
     parent_goal_ref: Ref | None = None
     # A missing route source retains the legacy modeled (what-if) evaluation.
     route_input_evidence_ref: Ref | None = None
+    route_input_finding_ref: Ref | None = None
 
     @property
     def plan_addressable_refs(self) -> frozenset[str]:

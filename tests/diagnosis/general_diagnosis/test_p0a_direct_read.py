@@ -17,15 +17,19 @@ READ = {
 
 
 def test_action_schema_separates_read_and_lifecycle() -> None:
-    turn = DiagnosisTurn.model_validate(EMPTY | {"read_network": READ})
+    turn = DiagnosisTurn.model_validate(EMPTY | {"action": {"kind": "READ_NETWORK", "request": READ}})
     assert turn.next_action is NextAction.READ_NETWORK
-    with pytest.raises(ValidationError, match="exactly one investigation action"):
+    with pytest.raises(ValidationError):
         DiagnosisTurn.model_validate(EMPTY)
-    with pytest.raises(ValidationError, match="exactly one investigation action"):
-        DiagnosisTurn.model_validate(EMPTY | {"read_network": READ, "abstain": "Stop."})
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        DiagnosisTurn.model_validate(EMPTY | {
+            "action": {"kind": "READ_NETWORK", "request": READ, "reason": "Stop."}
+        })
     for field in ("case_id", "request_id", "initiator", "observation_id", "config_epoch"):
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-            DiagnosisTurn.model_validate(EMPTY | {"read_network": READ | {field: "forged"}})
+            DiagnosisTurn.model_validate(EMPTY | {
+                "action": {"kind": "READ_NETWORK", "request": READ | {field: "forged"}}
+            })
 
 
 def test_read_deduplication_is_query_and_version_bound() -> None:

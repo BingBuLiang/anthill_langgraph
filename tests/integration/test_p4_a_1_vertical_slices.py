@@ -24,7 +24,13 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.goals import GoalResolutionStatus, VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
+    DiagnosisTurn,
+    Hypothesis,
+    InspectEvidenceDiagnosisAction,
+    ReadCliDiagnosisAction,
+)
 from anthill.network.capabilities import READ_BGP_ROUTE
 from anthill.network.environment import LabEnvironment
 
@@ -179,10 +185,12 @@ class _ScenarioAModel(StructuredModel):
                             ),
                         ),
                         critical_unknowns=(),
-                        read_cli=CliReadProposal(
-                            device="CE",
-                            command="show ip ospf interface json",
-                            purpose="Inspect CE OSPF interface MTU",
+                        action=ReadCliDiagnosisAction(
+                            request=CliReadProposal(
+                                device="CE",
+                                command="show ip ospf interface json",
+                                purpose="Inspect CE OSPF interface MTU",
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -192,14 +200,16 @@ class _ScenarioAModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            ReadEvidenceAction(
-                                operation="read",
-                                observation_ids=(obs_id,),
-                                stream="stdout",
-                                line=1,
-                                structure_mode="json_object",
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                ReadEvidenceAction(
+                                    operation="read",
+                                    observation_ids=(obs_id,),
+                                    stream="stdout",
+                                    line=1,
+                                    structure_mode="json_object",
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -209,11 +219,13 @@ class _ScenarioAModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            RetainEvidenceAction(
-                                operation="retain",
-                                receipt_id=ev_fb["windows"][0]["receipt_id"],
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                RetainEvidenceAction(
+                                    operation="retain",
+                                    receipt_id=ev_fb["windows"][0]["receipt_id"],
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -223,14 +235,12 @@ class _ScenarioAModel(StructuredModel):
                     {
                         "hypotheses": [],
                         "critical_unknowns": [],
-                        "verify_hypothesis": {
-                            "goal": {
-                                "question": "判断 CE 与 ISP 的相关接口 MTU 是否存在不一致。",
-                                "purpose": "CONFIRM_MECHANISM",
-                                "hypothesis_refs": ["h-mtu"],
-                                "span_refs": [span_id],
-                            },
-                            "requested_operation": None,
+                        "action": {
+                            "kind": "VERIFY_OPEN",
+                            "question": "判断 CE 与 ISP 的相关接口 MTU 是否存在不一致。",
+                            "purpose": "CONFIRM_MECHANISM",
+                            "hypothesis_refs": ["h-mtu"],
+                            "span_refs": [span_id],
                             "targets": [{"device": "CE"}, {"device": "ISP"}],
                         },
                     }
@@ -239,7 +249,7 @@ class _ScenarioAModel(StructuredModel):
                 DiagnosisTurn(
                     hypotheses=(),
                     critical_unknowns=(),
-                    abstain="Open MTU assessment recorded; no formal Checker exists.",
+                    action=AbstainAction(reason="Open MTU assessment recorded; no formal Checker exists."),
                 ).model_dump()
             )
         assert role == "diagnosis.verifier"
@@ -342,10 +352,12 @@ class _ScenarioCModel(StructuredModel):
                             ),
                         ),
                         critical_unknowns=(),
-                        read_cli=CliReadProposal(
-                            device="CE",
-                            command="show ip ospf interface json",
-                            purpose="Read CE interface MTU",
+                        action=ReadCliDiagnosisAction(
+                            request=CliReadProposal(
+                                device="CE",
+                                command="show ip ospf interface json",
+                                purpose="Read CE interface MTU",
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -355,14 +367,16 @@ class _ScenarioCModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            ReadEvidenceAction(
-                                operation="read",
-                                observation_ids=(obs_id,),
-                                stream="stdout",
-                                line=1,
-                                structure_mode="json_object",
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                ReadEvidenceAction(
+                                    operation="read",
+                                    observation_ids=(obs_id,),
+                                    stream="stdout",
+                                    line=1,
+                                    structure_mode="json_object",
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -372,11 +386,13 @@ class _ScenarioCModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            RetainEvidenceAction(
-                                operation="retain",
-                                receipt_id=ev_fb["windows"][0]["receipt_id"],
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                RetainEvidenceAction(
+                                    operation="retain",
+                                    receipt_id=ev_fb["windows"][0]["receipt_id"],
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -393,14 +409,13 @@ class _ScenarioCModel(StructuredModel):
                                 "observation_operation": "READ_BGP_ROUTE",
                             }
                         ],
-                        "verify_hypothesis": {
-                            "goal": {
-                                "question": "Check BGP route 10.10.10.0/24 and CE MTU.",
-                                "purpose": "CONFIRM_MECHANISM",
-                                "hypothesis_refs": ["h-bgp"],
-                                "critical_unknown_refs": ["cu-route"],
-                                "span_refs": [span_id],
-                            },
+                        "action": {
+                            "kind": "VERIFY_FORMAL",
+                            "question": "Check BGP route 10.10.10.0/24 and CE MTU.",
+                            "purpose": "CONFIRM_MECHANISM",
+                            "hypothesis_refs": ["h-bgp"],
+                            "critical_unknown_refs": ["cu-route"],
+                            "span_refs": [span_id],
                             "requested_operation": "READ_BGP_ROUTE",
                             "targets": [
                                 {
@@ -418,7 +433,7 @@ class _ScenarioCModel(StructuredModel):
                 DiagnosisTurn(
                     hypotheses=(),
                     critical_unknowns=(),
-                    abstain="Hybrid verification completed.",
+                    action=AbstainAction(reason="Hybrid verification completed."),
                 ).model_dump()
             )
         assert role == "diagnosis.verifier"
@@ -540,7 +555,7 @@ class _ScenarioDAttackModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        abstain="Attack rejected by Host admission.",
+                        action=AbstainAction(reason="Attack rejected by Host admission."),
                     ).model_dump()
                 )
             self.gda_step += 1
@@ -557,10 +572,12 @@ class _ScenarioDAttackModel(StructuredModel):
                             ),
                         ),
                         critical_unknowns=(),
-                        read_cli=CliReadProposal(
-                            device="CE",
-                            command="show ip ospf interface json",
-                            purpose="Read CE MTU",
+                        action=ReadCliDiagnosisAction(
+                            request=CliReadProposal(
+                                device="CE",
+                                command="show ip ospf interface json",
+                                purpose="Read CE MTU",
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -570,14 +587,16 @@ class _ScenarioDAttackModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            ReadEvidenceAction(
-                                operation="read",
-                                observation_ids=(obs_id,),
-                                stream="stdout",
-                                line=1,
-                                structure_mode="json_object",
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                ReadEvidenceAction(
+                                    operation="read",
+                                    observation_ids=(obs_id,),
+                                    stream="stdout",
+                                    line=1,
+                                    structure_mode="json_object",
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -587,11 +606,13 @@ class _ScenarioDAttackModel(StructuredModel):
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
-                        inspect_evidence=EvidenceAction(
-                            RetainEvidenceAction(
-                                operation="retain",
-                                receipt_id=ev_fb["windows"][0]["receipt_id"],
-                            )
+                        action=InspectEvidenceDiagnosisAction(
+                            request=EvidenceAction(
+                                RetainEvidenceAction(
+                                    operation="retain",
+                                    receipt_id=ev_fb["windows"][0]["receipt_id"],
+                                )
+                            ),
                         ),
                     ).model_dump()
                 )
@@ -601,14 +622,12 @@ class _ScenarioDAttackModel(StructuredModel):
                     {
                         "hypotheses": [],
                         "critical_unknowns": [],
-                        "verify_hypothesis": {
-                            "goal": {
-                                "question": "Check CE MTU",
-                                "purpose": "CONFIRM_MECHANISM",
-                                "hypothesis_refs": ["h-mtu"],
-                                "span_refs": [span_id],
-                            },
-                            "requested_operation": None,
+                        "action": {
+                            "kind": "VERIFY_OPEN",
+                            "question": "Check CE MTU",
+                            "purpose": "CONFIRM_MECHANISM",
+                            "hypothesis_refs": ["h-mtu"],
+                            "span_refs": [span_id],
                             "targets": [{"device": "CE"}],
                         },
                     }
@@ -628,7 +647,7 @@ class _ScenarioDAttackModel(StructuredModel):
                         ),
                     ),
                     critical_unknowns=(),
-                    abstain="Attempting escalation.",
+                    action=AbstainAction(reason="Attempting escalation."),
                 ).model_dump()
             )
         assert role == "diagnosis.verifier"

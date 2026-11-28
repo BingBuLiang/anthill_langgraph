@@ -4,6 +4,7 @@ from ipaddress import IPv4Network, IPv6Network
 from typing import Annotated
 
 from pydantic import BeforeValidator, IPvAnyNetwork
+from pydantic_core import PydanticCustomError
 
 
 def _require_cidr(value: object) -> object:
@@ -27,7 +28,7 @@ def _require_cidr(value: object) -> object:
         通过预检的字符串或网络对象。
 
     Raises:
-        ValueError: 当字符串未包含显式 CIDR 斜杠或长度非合法十进制时。
+        PydanticCustomError: 当字符串未包含显式 CIDR 斜杠或长度非合法十进制时。
     """
     if isinstance(value, (IPv4Network, IPv6Network)):
         return value
@@ -35,7 +36,10 @@ def _require_cidr(value: object) -> object:
         _, separator, length = value.partition("/")
         if separator and length.isascii() and length.isdecimal():
             return value
-    raise ValueError("prefix must be a CIDR string")
+    raise PydanticCustomError(
+        "addressing_invalid_cidr",
+        "Supply a CIDR prefix string with '/' and prefix length (e.g. '10.10.10.0/24').",
+    )
 
 
 type RoutePrefix = Annotated[IPvAnyNetwork, BeforeValidator(_require_cidr)]

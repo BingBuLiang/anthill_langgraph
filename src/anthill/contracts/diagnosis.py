@@ -115,7 +115,6 @@ class DiagnosisDecisionProposal(StrictModel):
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
-    nonblocking_unknowns: dict[Text, DecisionBasis] = {}
     blocking_unknown_refs: tuple[Text, ...] = ()
     investigation_value: Text | None = None
     follow_up: Text | None = None

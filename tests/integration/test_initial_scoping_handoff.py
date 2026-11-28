@@ -41,7 +41,7 @@ EMPTY_TURN = {"hypotheses": [], "critical_unknowns": []}
 class Model:
     def __init__(self, scoping, general=None, *, interpret_domains=()):
         self.scoping = iter(scoping)
-        self.general = iter(general or [EMPTY_TURN | {"abstain": "More investigation is needed."}])
+        self.general = iter(general or [EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}])
         self.interpret_domains = interpret_domains
         self.roles = []
         self.first_gda = None
@@ -201,11 +201,11 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
 
     def first_gda(payload):
         assert any("exec" in call and call[-1] == BGP_CLI for call in fake_docker.calls())
-        return EMPTY_TURN | {"read_network": BGP_READ}
+        return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
     def reused(payload):
         assert "DIAGNOSIS_READ_ALREADY_OBSERVED" in dumps(payload["admission_feedback"])
-        return EMPTY_TURN | {"abstain": "The existing sample already covers the peer inventory."}
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The existing sample already covers the peer inventory."}}
 
     model = Model([{"read_network": BGP_READ}, finish], [first_gda, reused])
     app, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
@@ -541,11 +541,8 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
         scope = context["investigation_scope"]
         assert scope["observation_targets"] == ["CE"]
         return EMPTY_TURN | {
-            "revise_scope": {
-                "request_id": "pivot:1",
-                "case_id": context["case_id"],
-                "goal_id": "inspect-path",
-                "current_scope_ref": scope["scope_id"],
+            "action": {
+                "kind": "REVISE_SCOPE",
                 "base_revision": scope["revision"],
                 "proposed_targets": [{"device": device}],
                 "rationale": "Compare the upstream device.",
@@ -556,23 +553,26 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
         scope = payload["context_pack"]["investigation_scope"]
         if device == "ORIGIN":
             assert scope["observation_targets"] == ["CE"]
-            return EMPTY_TURN | {"abstain": "Upstream access was denied."}
+            return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Upstream access was denied."}}
         assert scope["observation_targets"] == ["CE", "ISP"]
         assert scope["fault_search_targets"] == ["CE"]
         return EMPTY_TURN | {
-            "delegate_scoping": {
-                "mode": "SCOPE_PIVOT",
-                "objective": "Identify the upstream side of the dependency.",
-                "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
-                "structural_unknowns": ["Where does the dependency terminate?"],
-                "expected_result": "Current upstream context.",
-                "boundary_devices": ["ISP"],
+            "action": {
+                "kind": "DELEGATE_SCOPING",
+                "goal": {
+                    "mode": "SCOPE_PIVOT",
+                    "objective": "Identify the upstream side of the dependency.",
+                    "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
+                    "structural_unknowns": ["Where does the dependency terminate?"],
+                    "expected_result": "Current upstream context.",
+                    "boundary_devices": ["ISP"],
+                },
             }
         }
 
     def stop(payload):
         assert payload["context_pack"]["scoping_result"]["goal"]["mode"] == "SCOPE_PIVOT"
-        return EMPTY_TURN | {"abstain": "Upstream dependencies remain unverified."}
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Upstream dependencies remain unverified."}}
 
     partial = {"return_result": {"summary": "No runtime result.", "unresolved": ["State"]}}
     model = Model([partial, partial], [revise, delegate, stop])

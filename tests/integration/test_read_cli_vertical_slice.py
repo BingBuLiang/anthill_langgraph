@@ -23,11 +23,13 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
     CriticalUnknown,
-    DiagnosisDecisionUpdate,
     DiagnosisProposal,
     HypothesisUpdate,
+    InspectEvidenceDiagnosisAction,
     QuestionDisposition,
+    ReadCliDiagnosisAction,
 )
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
@@ -85,11 +87,13 @@ class _ScriptedDiagnosisModel(StructuredModel):
             turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
-                read_cli=CliReadProposal(
-                    device="CE",
-                    command="show ip ospf neighbor json",
-                    purpose=(
-                        "Inspect OSPF neighbor state on CE without a registered OSPF capability"
+                action=ReadCliDiagnosisAction(
+                    request=CliReadProposal(
+                        device="CE",
+                        command="show ip ospf neighbor json",
+                        purpose=(
+                            "Inspect OSPF neighbor state on CE without a registered OSPF capability"
+                        ),
                     ),
                 ),
             )
@@ -104,14 +108,16 @@ class _ScriptedDiagnosisModel(StructuredModel):
                     ref="q-adjacency", question="What adjacency state does CE report?",
                     hypothesis_refs=("h_ospf_init",),
                 ),),
-                investigate_question="q-adjacency",
-                inspect_evidence=EvidenceAction(
-                    ReadEvidenceAction(
-                        operation="read",
-                        observation_ids=(obs_id,),
-                        stream="stdout",
-                        line=1,
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    investigate_question="q-adjacency",
+                    request=EvidenceAction(
+                        ReadEvidenceAction(
+                            operation="read",
+                            observation_ids=(obs_id,),
+                            stream="stdout",
+                            line=1,
+                        )
+                    ),
                 ),
             )
         elif step == 3:
@@ -124,11 +130,13 @@ class _ScriptedDiagnosisModel(StructuredModel):
                 question_dispositions=(QuestionDisposition(
                     outcome="OPEN", reason="Retain the specific neighbor output before citing it.",
                 ),),
-                inspect_evidence=EvidenceAction(
-                    RetainEvidenceAction(
-                        operation="retain",
-                        receipt_id=ev_fb["windows"][0]["receipt_id"],
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        RetainEvidenceAction(
+                            operation="retain",
+                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        )
+                    ),
                 ),
             )
         elif step == 4:
@@ -136,16 +144,18 @@ class _ScriptedDiagnosisModel(StructuredModel):
             turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
-                investigate_question="q-adjacency",
                 question_dispositions=(QuestionDisposition(
                     outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
                     reason="The retained neighbor output identifies its adjacency state.",
                     basis_refs=(spans[0]["span_id"],),
                 ),),
-                read_cli=CliReadProposal(
-                    device="CE",
-                    command="show ip ospf interface json",
-                    purpose="Check OSPF interface parameters on CE",
+                action=ReadCliDiagnosisAction(
+                    investigate_question="q-adjacency",
+                    request=CliReadProposal(
+                        device="CE",
+                        command="show ip ospf interface json",
+                        purpose="Check OSPF interface parameters on CE",
+                    ),
                 ),
             )
         else:
@@ -161,15 +171,9 @@ class _ScriptedDiagnosisModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                proposal=DiagnosisDecisionUpdate(
-                    **{key: payload["decision_input"][key] for key in (
-                        "case_revision", "scope_revision", "evidence_version",
-                    )},
-                    decision="ABSTAIN",
-                    abstain="The candidate needs an applicable Checker.",
-                ),
+                action=AbstainAction(reason="The candidate needs an applicable Checker."),
             )
-        return schema.model_validate(turn.model_dump(exclude_unset=True))
+        return schema.model_validate(turn.model_dump(mode="json"))
 
 
 def _fake_ospf_docker(tmp_path: Path) -> Path:

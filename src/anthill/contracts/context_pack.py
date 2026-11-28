@@ -496,6 +496,8 @@ class CriticalUnknownStateSummary(StrictModel):
     # Formal verification status; ordinary dispositions cannot discharge it.
     status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"] = "OPEN"
     blocked_reason: str | None = None
+    supersedes_ref: str | None = None
+    superseded_by: str | None = None
     first_revision: int = 0
     last_revision: int = 0
     resolutions: tuple[CriticalUnknownResolution, ...] = ()

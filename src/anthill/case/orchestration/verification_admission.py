@@ -1222,7 +1222,27 @@ def claim_target_issue(
         return AdmissionIssue("INVALID_CLAIM", "Claim has no valid investigation target.")
     if not case.task.can_read(target.device):
         return AdmissionIssue("READ_NOT_AUTHORIZED", "Device is not readable.")
-    if active_scope.admits(target) and assignment.granted_scope.contains_exact_target(target):
+    input_bound_policy = (
+        assignment.goal.route_input_evidence_ref is not None
+        and claim.predicate is PredicateName.POLICY_EVALUATES_TO
+    )
+    if input_bound_policy:
+        evidence = tuple(evidence)
+        if not any(
+            row.evidence_id == assignment.goal.route_input_evidence_ref
+            and row.case_id == case.case_id
+            and row.version.config_epoch == evaluation.config_epoch
+            and row.version.state_epoch == evaluation.state_epoch
+            for row in evidence
+        ):
+            return AdmissionIssue(
+                "ROUTE_INPUT_EVIDENCE_UNAVAILABLE",
+                "The actual route input is no longer applicable to the policy evaluation.",
+            )
+    if (
+        not input_bound_policy and active_scope.admits(target)
+        and assignment.granted_scope.contains_exact_target(target)
+    ):
         return None
     if READ_DEVICE_CONFIG in assignment.allowed_operations and claim.predicate in {
         PredicateName.RELATION_EXISTS, PredicateName.POLICY_EVALUATES_TO,

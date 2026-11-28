@@ -171,7 +171,11 @@ def check_policy_evaluates_to(
     prefix = _PREFIX.validate_python(args.input_prefix)
     assert isinstance(prefix, IPv4Network)  # checked by the shared proof preparation
     action, sequence = _evaluate(snapshot, prefix)
-    truth = TruthValue.TRUE if action == args.expected_action else TruthValue.FALSE
+    truth = (
+        TruthValue.TRUE
+        if args.expected_action is None or action == args.expected_action
+        else TruthValue.FALSE
+    )
     return PolicyCheckResult(
         predicate_truth=truth,
         actual_action=action,

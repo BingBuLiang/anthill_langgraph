@@ -153,7 +153,7 @@ async def test_actual_verifier_wire_schema_and_execution(
             schema = json.loads(schema_json)
             payload = json.loads(messages[1]["content"])
             assert response_format == {"type": "json_object"}
-            if "action" in schema["properties"]:
+            if "claims" in str(schema) and "action" in schema["properties"]:
                 assert_wire_schema(schema)
                 assert all(kind in system for kind in schema["properties"]["action"][
                     "discriminator"
@@ -204,19 +204,18 @@ async def test_actual_verifier_wire_schema_and_execution(
                         "ref": "U-state", "hypothesis_refs": ["H1"],
                         "question": backend.question,
                     }],
-                    "verify_hypothesis": {
+                    "action": {
+                        "kind": "VERIFY_FORMAL",
                         "requested_operation": READ_BGP_PEER,
                         "targets": [TARGET],
-                        "goal": {
-                            "question": backend.question, "purpose": "DISCOVER_DEPENDENCY",
-                            "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U-state"],
-                        },
+                        "question": backend.question, "purpose": "DISCOVER_DEPENDENCY",
+                        "hypothesis_refs": ["H1"], "critical_unknown_refs": ["U-state"],
                     },
                 })
             else:
                 content = json.dumps(diagnosis_response(payload, {
                     "hypotheses": [], "critical_unknowns": [],
-                    "abstain": "Retain the verification report.",
+                    "action": {"kind": "ABSTAIN", "reason": "Retain the verification report."},
                 }))
             return SimpleNamespace(
                 _request_id="fixture-request", id="fixture-completion",
@@ -454,7 +453,7 @@ async def test_ospf_feedback_revalidation_and_real_receipt(tmp_path, monkeypatch
     def respond(messages):
         system = messages[0]["content"]
         payload = json.loads(messages[1]["content"])
-        if '"propertyName":"kind"' not in system:
+        if '"propertyName":"kind"' not in system or "READ_CLI" not in system or "CONCLUDE" in system:
             if "diagnosis_revision" in payload:
                 return gda.general(payload)
             return {"goal": {"symptoms": [{

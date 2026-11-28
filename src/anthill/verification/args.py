@@ -85,21 +85,20 @@ class CompareArgs(PredicateArgs):
 class PolicyEvaluatesToArgs(PredicateArgs):
     r"""路由策略求值谓词（`POLICY_EVALUATES_TO`）的参数模型。
 
-    用于有界的路由策略语义检查，断言指定的路由策略在输入特定网络前缀时
-    会确定性执行 Permit 还是 Deny 动作。
-
-    **设计原则（Section 4.1 & 4.3）**
-    路由策略语义求值绝不能被简化为“单条 CLI route-map deny 就能回答”。
-    底层策略 Checker 需要结合策略节点序列、前缀列表匹配、AFI/Peer 绑定等全局约束进行计算。
-    本参数模型作为前端命题接口，严格标准化其动作、输入前缀与策略名称。
+    区分两种正式语义：
+    - 属性求值模式（`expected_action=None`，默认）：不预设动作猜测，由确定性 Checker
+      计算该策略对 `input_prefix` 的有效动作（`policy_action`）和命中规则序列
+      （`policy_sequence`）。
+    - 断言检验模式（`expected_action="PERMIT" | "DENY"`）：验证有效动作是否等于期望值；
+      若实际动作不等于期望值，即使计算成功，`assertion_truth` 仍为 `FALSE`。
 
     Attributes:
-        expected_action: 预期的策略执行动作（`"PERMIT"` 或 `"DENY"`）。
+        expected_action: 可选期望动作（`"PERMIT"` 或 `"DENY"`）；省略时执行确定性动作求值。
         input_prefix: 输入的测试前缀，经过 `RoutePrefix` 严格 CIDR 斜杠规范化。
         policy_name: 待检验的目标路由策略名称（如 Route-Map 或 Policy-Statement 标识）。
     """
 
-    expected_action: Literal["PERMIT", "DENY"]
+    expected_action: Literal["PERMIT", "DENY"] | None = None
     input_prefix: str
     policy_name: str = Field(min_length=1, pattern=r"\S")
 

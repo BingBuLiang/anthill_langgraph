@@ -126,6 +126,7 @@ class HypothesisDecisionView(StrictModel):
 class CriticalUnknownDecisionView(StrictModel):
     ref: str
     question: str = ""
+    disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
     status: Literal["OPEN", "BLOCKED", "STALE", "RESOLVED", "SUPERSEDED"] = "OPEN"
     hypothesis_refs: tuple[str, ...] = ()
     resolution_count: int = 0

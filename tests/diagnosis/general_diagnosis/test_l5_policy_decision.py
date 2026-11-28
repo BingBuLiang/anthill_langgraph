@@ -46,6 +46,8 @@ VERSION = VersionAnchor(**EPOCHS.model_dump(), observed_at=datetime(2026, 11, 26
     ("view", "peer", "truth", "history", "rejection"),
     [
         ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, None, None),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "split-binding", None),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "stale-binding", "C2_INVALID_FINDING"),
         ("loc_rib", None, TruthValue.TRUE, None, "C1_POLICY_INPUT_UNVERIFIED"),
         (
             "adj_rib_in_pre_policy", "192.0.2.19", TruthValue.TRUE, None,
@@ -126,6 +128,25 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
                     "identity": route.model_dump(mode="json", exclude_none=True)},
         "scope": {"device": DEVICE}, "args": {"selection": "selected"},
     }, "f:route", truth, [observed.evidence_id])
+    relation_rows = ()
+    if history in {"split-binding", "stale-binding"}:
+        evaluation = evaluation.model_copy(update={
+            "finding": evaluation.finding.model_copy(update={"evidence_refs": [entry.evidence_id]}),
+        })
+        relation = summary({
+            "predicate": "RELATION_EXISTS",
+            "subject": {"object_type": "BGP_PEER", "identity": {
+                "device": DEVICE, "vrf": "default", "afi_safi": "ipv4", "peer": PEER,
+            }},
+            "scope": {"device": DEVICE},
+            "args": {
+                "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+                "policy": {"object_type": "ROUTING_POLICY", "identity": POLICY},
+            },
+        }, "f:binding", TruthValue.TRUE, [binding.evidence_id])
+        if history == "stale-binding":
+            relation = relation.model_copy(update={"epoch_match": EpochMatch.MISMATCH})
+        relation_rows = (relation,)
     records = {row.evidence_id: row for row in (entry, binding, observed)}
     ledger = InMemoryEvidenceLedger()
     for row in records.values():
@@ -136,8 +157,9 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
         network_view=initial_network_context(case.case_id), ledger=ledger,
         capabilities=containerlab_capabilities(), budget=BudgetLedger({}),
         budget_stage="VERIFICATION", epochs=EPOCHS,
-    ).model_copy(update={"finding_summary": (evaluation, runtime)})
+    ).model_copy(update={"finding_summary": (evaluation, runtime, *relation_rows)})
     refs = ["f:policy", "f:route"] if truth is TruthValue.TRUE else ["f:policy"]
+    refs += [row.finding.finding_id for row in relation_rows]
     turn = DiagnosisTurn.model_validate({
         "hypotheses": [{
             "ref": "H", "mechanism": "Import policy rejects the received prefix.",
@@ -146,8 +168,8 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
             "finding_refs": refs, "supported_findings": refs,
             "most_specific_localization": "IMPORT-UPLINK seq 5",
         }], "critical_unknowns": [],
-        "proposal": {
-            "decision": "CONCLUDE", "case_revision": 0, "scope_revision": 0,
+        "action": {
+            "kind": "CONCLUDE", "case_revision": 0, "scope_revision": 0,
             "evidence_version": "test", "selected_hypotheses": ["H"],
             "causal_adequacy": {"finding_refs": refs, "rationale": "Check the input and verdict."},
             "explained_symptoms": ["symptom-1"],
@@ -162,11 +184,12 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
     precheck = build_decision_input(
         case_id=case.case_id, scope_revision=0, evidence_version="test",
         hypotheses=[row.model_dump(mode="json") for row in turn.hypotheses], critical_unknowns=[],
-        available_findings={"f:policy": "TRUE", "f:route": truth.value},
+        available_findings={"f:policy": "TRUE", "f:route": truth.value}
+        | {row.finding.finding_id: "TRUE" for row in relation_rows},
         budget_used={}, budget_limits={}, constraints=(), selected_refs=frozenset({"H"}),
         grounded_anchor_refs=frozenset({"H"}),
     )
-    if history:
+    if history in {"processed", "omitted"}:
         peer_record = evidence("ev:peer", "bgp-peer:edge-a", {
             "peer": PEER, "session_state": "Established",
         })
@@ -200,7 +223,7 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
         })
         if history == "processed":
             payload = turn.model_dump(mode="json")
-            payload["proposal"]["contradictions"] = [{
+            payload["action"]["contradictions"] = [{
                 "finding_ref": "f:earlier", "disposition": "SUPERSEDED_BY_REVISION",
                 "finding_refs": ["f:policy", "f:route"],
                 "rationale": "The session is established. The revised mechanism is filtering.",
@@ -222,10 +245,14 @@ def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:
     payload = {
         "hypotheses": [{"ref": "H", "mechanism": "Example", "rationale": "Example"}],
         "critical_unknowns": [],
-        "proposal": {"decision": "CONCLUDE", "case_revision": 0, "scope_revision": 0,
-                     "evidence_version": "test"},
+        "action": {"kind": "CONCLUDE", "case_revision": 0, "scope_revision": 0,
+                   "evidence_version": "test"},
     }
-    with pytest.raises(ValidationError, match="CONCLUDE requires"):
+    with pytest.raises(ValidationError, match="Field required"):
         DiagnosisTurn.model_validate(payload)
-    with pytest.raises(ValidationError, match="CONCLUDE takes no action"):
-        DiagnosisTurn.model_validate({**payload, "abstain": "Mixed actions"})
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        DiagnosisTurn.model_validate({
+            "hypotheses": payload["hypotheses"],
+            "critical_unknowns": [],
+            "action": {**payload["action"], "reason": "Mixed actions"},
+        })

@@ -197,23 +197,27 @@ def test_redeclaration_after_resolution_preserves_decision() -> None:
     assert state.unresolved_critical_unknowns == ()
 
 
-def test_reformulation_keeps_question_history_and_reopens() -> None:
+def test_superseding_question_creates_fresh_identity_and_never_inherits_resolution() -> None:
     state = EpistemicState(case_id="case:p1")
     state.record_turn(
         _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
     )
+    first_id = state.summary().critical_unknowns[0].question_id
     state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     new_form = _unknown(
-        question=f"does the inbound policy {_POL} drop the exact advertised {_PREFIX}?"
+        "cu-refined",
+        question=f"does the inbound policy {_POL} drop the exact advertised {_PREFIX}?",
     )
-    new_form.revision_reason = "Clarify the direction and exact-match scope"
+    new_form.supersedes_ref = _CU
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(new_form,)), revision=4)
-    (entry,) = state.summary().critical_unknowns
-    # 演变历史完整；新形态未被同样直接回答过 → 回 OPEN；旧决议仍在。
-    assert entry.question == new_form.question
-    assert entry.questions == (_unknown().question, new_form.question)
-    assert entry.status == "OPEN"
-    assert len(entry.resolutions) == 1
+    entries = {row.ref: row for row in state.summary().critical_unknowns}
+    assert entries["cu-refined"].question == new_form.question
+    assert entries["cu-refined"].question_id != first_id
+    assert entries["cu-refined"].supersedes_ref == _CU
+    assert entries["cu-refined"].status == "OPEN"
+    assert entries["cu-refined"].resolutions == ()
+    assert entries[_CU].superseded_by == "cu-refined"
+    assert len(entries[_CU].resolutions) == 1
 
 
 def test_new_question_does_not_overwrite_existing_identity() -> None:
@@ -223,7 +227,7 @@ def test_new_question_does_not_overwrite_existing_identity() -> None:
     )
     state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     before = state.summary().critical_unknowns[0]
-    with pytest.raises(ContractViolation, match="QUESTION_REVISION_REQUIRED"):
+    with pytest.raises(ContractViolation, match="QUESTION_REF_IMMUTABLE"):
         state.record_turn(
             _turn(hypotheses=(), unknowns=(_unknown(question="What is the peer state?"),)),
             revision=3,
@@ -439,13 +443,13 @@ def test_redeclaring_a_blocked_unknown_preserves_the_limitation() -> None:
     assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"
 
 
-def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
+def test_superseding_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
     """问题形态变了 → 旧形态的阻塞理由绝不能张冠李戴到新问题上。"""
     state = EpistemicState(case_id="case:p1")
     state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
     state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
-    refinement = _unknown(question=f"does the attached policy {_POL} drop {_PREFIX}?")
-    refinement.revision_reason = "Specify the attachment"
+    refinement = _unknown("cu-attach", question=f"does the attached policy {_POL} drop {_PREFIX}?")
+    refinement.supersedes_ref = _CU
 
     state.record_turn(
         _turn(
@@ -455,10 +459,12 @@ def test_rewriting_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
         revision=3,
     )
 
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "OPEN"
-    assert unknown.blocked_reason is None
-    assert unknown.questions[-1] == refinement.question
+    by_ref = {row.ref: row for row in state.summary().critical_unknowns}
+    assert by_ref["cu-attach"].status == "OPEN"
+    assert by_ref["cu-attach"].blocked_reason is None
+    assert by_ref["cu-attach"].question == refinement.question
+    assert by_ref[_CU].status == "SUPERSEDED"
+    assert by_ref[_CU].superseded_by == "cu-attach"
 
 
 def test_blocked_status_survives_serialization_round_trip() -> None:

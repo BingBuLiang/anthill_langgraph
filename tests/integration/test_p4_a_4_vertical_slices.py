@@ -219,10 +219,10 @@ async def test_current_feedback_suppresses_same_run_dispatch_without_new_materia
         def general(self, payload):
             turn = super().general(payload)
             if self.gda_calls == 1:
-                self.first_dispatch = turn["verify_hypothesis"]
+                self.first_dispatch = turn["action"]
             if self.gda_calls == 2:
                 return {"hypotheses": [], "critical_unknowns": [],
-                        "verify_hypothesis": self.first_dispatch}
+                        "action": self.first_dispatch}
             return turn
 
     model = Repeat(fact_steps(CE_MTU, "SUPPORTED")[:-1], targets=[{"device": "CE"}],
@@ -239,21 +239,41 @@ async def test_current_feedback_suppresses_same_run_dispatch_without_new_materia
 class Hybrid(ScopedInvestigation):
     def general(self, payload):
         turn = super().general(payload)
-        if dispatch := turn.get("verify_hypothesis"):
-            dispatch["requested_operation"] = "READ_BGP_ROUTE"
-            dispatch["goal"]["critical_unknown_refs"] = ["cu-route"]
+        if turn["action"]["kind"] == "VERIFY_OPEN":
+            action = turn["action"]
+            turn["action"] = {
+                "kind": "VERIFY_FORMAL",
+                "requested_operation": "READ_BGP_ROUTE",
+                "targets": action["targets"],
+                "question": action["question"],
+                "purpose": action["purpose"],
+                "hypothesis_refs": action["hypothesis_refs"],
+                "critical_unknown_refs": ["cu-route"],
+            }
             turn["critical_unknowns"] = [{
-                "ref": "cu-route", "question": dispatch["goal"]["question"],
+                "ref": "cu-route", "question": action["question"],
                 "hypothesis_refs": ["h1"],
             }]
         return turn
 
 
+def direct_fact(**fields):
+    """Build a DirectAssessment compatible with VERIFY_FORMAL hybrid runs."""
+    data = {
+        key: value
+        for key, value in fact(ROUTE_STATEMENT, **fields).items()
+        if key not in {"statement", "tier", "conclusion_scope"}
+    }
+    if "evidence_refs" in data:
+        data["basis_refs"] = data.pop("evidence_refs")
+    return data
+
+
 @pytest.mark.asyncio
 async def test_sufficient_open_assessment_keeps_formal_obligation_live(tmp_path):
     def support(p, _):
-        return {"action": {"kind": "EVALUATE", "assessments": [fact(
-            ROUTE_STATEMENT, assessment="SUPPORTED",
+        return {"action": {"kind": "EVALUATE", "assessments": [direct_fact(
+            assessment="SUPPORTED",
             evidence_refs=p["context"]["read_feedback"]["evidence_refs"],
         )]}}
 
@@ -264,7 +284,7 @@ async def test_sufficient_open_assessment_keeps_formal_obligation_live(tmp_path)
 
     model = Hybrid(
         [
-            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            {"action": {"kind": "EVALUATE", "assessments": [direct_fact()]}},
             lambda p, _: discriminative_read(
                 p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
             ),
@@ -301,7 +321,7 @@ async def test_formal_answer_does_not_finish_an_unresolved_open_lane(tmp_path):
                 "action": {
                     "kind": "EVALUATE",
                     "claims": [ROUTE_CLAIM],
-                    "assessments": [fact(ROUTE_STATEMENT)],
+                    "assessments": [direct_fact()],
                 }
             },
             still_open,
@@ -399,7 +419,7 @@ async def test_epistemic_stop_can_be_followed_by_formal_discharge(tmp_path):
 
     model = Hybrid(
         [
-            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            {"action": {"kind": "EVALUATE", "assessments": [direct_fact()]}},
             {
                 "action": {
                     "kind": "STOP",
@@ -438,7 +458,7 @@ async def test_formal_capability_boundary_leaves_open_investigation_available(
             "action": {
                 "kind": "EVALUATE",
                 "claims": [ROUTE_CLAIM],
-                "assessments": [fact(ROUTE_STATEMENT)],
+                "assessments": [direct_fact()],
             }
         },
         lambda p, _: discriminative_read(
@@ -450,8 +470,8 @@ async def test_formal_capability_boundary_leaves_open_investigation_available(
         assert p["progress"].findings == ()
         assert not p["progress"].formal_answered
         assert p["context"]["read_feedback"]["evidence_refs"]
-        return {"action": {"kind": "EVALUATE", "assessments": [fact(
-            ROUTE_STATEMENT, assessment="SUPPORTED",
+        return {"action": {"kind": "EVALUATE", "assessments": [direct_fact(
+            assessment="SUPPORTED",
             evidence_refs=p["context"]["read_feedback"]["evidence_refs"],
         )]}}
 

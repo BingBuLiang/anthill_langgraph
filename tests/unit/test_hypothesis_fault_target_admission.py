@@ -34,6 +34,7 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
     DiagnosisTurn,
     Hypothesis,
     HypothesisAdmissionIssue,
@@ -115,7 +116,7 @@ def _turn(*, hypotheses: tuple[Hypothesis, ...]) -> DiagnosisTurn:
     return DiagnosisTurn(
         hypotheses=hypotheses,
         critical_unknowns=(),
-        abstain="unit-test abstain placeholder",
+        action=AbstainAction(reason="unit-test abstain placeholder"),
     )
 
 

@@ -105,17 +105,20 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         DiagnosisTurn.model_validate({
             "hypotheses": [],
             "critical_unknowns": [],
-            "inspect_evidence": {
-                "operation": "read",
-                "observation_ids": ["obs:1"],
-                "stream": "stdout",
-                "byte_range": [0, 800],
-                "line": 1,
+            "action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": {
+                    "operation": "read",
+                    "observation_ids": ["obs:1"],
+                    "stream": "stdout",
+                    "byte_range": [0, 800],
+                    "line": 1,
+                },
             },
         })
     details = _validation_detail(exc_info.value)
     assert details[0]["error_type"] == "evidence_read_window_conflict"
-    assert details[0]["field_path"] == "inspect_evidence.read.byte_range"
+    assert details[0]["field_path"] == "action.INSPECT_EVIDENCE.request.read.byte_range"
     assert "byte_range or line" in str(details[0]["message"])
 
     # Foreign field (receipt_id) on read
@@ -123,17 +126,21 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         DiagnosisTurn.model_validate({
             "hypotheses": [],
             "critical_unknowns": [],
-            "inspect_evidence": {
-                "operation": "read",
-                "observation_ids": ["obs:1"],
-                "stream": "stdout",
-                "byte_range": [0, 800],
-                "receipt_id": "rcpt:1",
+            "action": {
+                "kind": "INSPECT_EVIDENCE",
+                "request": {
+                    "operation": "read",
+                    "observation_ids": ["obs:1"],
+                    "stream": "stdout",
+                    "byte_range": [0, 800],
+                    "receipt_id": "rcpt:1",
+                },
             },
         })
     foreign_details = _validation_detail(exc_foreign.value, schema)
     assert foreign_details[0]["error_type"] == "extra_forbidden"
     assert "receipt_id" in str(foreign_details[0]["field_path"])
+    assert "Allowed fields" in str(foreign_details[0]["message"])
 
     # Valid actions across all 9 operations
     for payload in (
@@ -162,8 +169,7 @@ def test_hypothesis_patch_does_not_inherit_formal_support():
     )
     reply = DiagnosisProposal.model_validate({
         "hypotheses": [{"ref": "H1", "investigation_priority": "DEPRIORITIZED"}],
-        "proposal": {"decision": "ABSTAIN", "abstain": "More evidence is needed.",
-                     "case_revision": 1, "scope_revision": 1, "evidence_version": "v1"},
+        "action": {"kind": "ABSTAIN", "reason": "More evidence is needed."},
     })
     context = ContextPack.model_construct(evidence_summary=(), finding_summary=())
     resolved = _bind_hypothesis_updates(reply, {"H1": previous}, context)
@@ -173,7 +179,7 @@ def test_hypothesis_patch_does_not_inherit_formal_support():
     assert row.investigation_priority == "DEPRIORITIZED"
     assert row.assessment == "RETAINED"
     assert row.finding_refs == ()
-    assert resolved.abstain == "More evidence is needed."
+    assert resolved.action.reason == "More evidence is needed."
     schema = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
     assert {"assessment", "assessment_basis_refs", "evidence_assessment"}.isdisjoint(schema)
 
@@ -297,12 +303,15 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                         "hypothesis_refs": ["H1"],
                         "observation_operation": "READ_BGP_ROUTE",
                     }],
-                    "read_network": {
-                        "device": "CE",
-                        "operation": "READ_BGP_ROUTE",
-                        "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                        "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
-                        "purpose": "Check CE Loc-RIB.",
+                    "action": {
+                        "kind": "READ_NETWORK",
+                        "request": {
+                            "device": "CE",
+                            "operation": "READ_BGP_ROUTE",
+                            "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+                            "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
+                            "purpose": "Check CE Loc-RIB.",
+                        },
                     },
                 })
             if rev == 1:
@@ -315,17 +324,16 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                         "evidence_refs": [ev_id],
                     }],
                     "critical_unknowns": [],
-                    "verify_hypothesis": {
+                    "action": {
+                        "kind": "VERIFY_FORMAL",
                         "requested_operation": "READ_BGP_ROUTE",
                         "targets": [{
                             "device": "CE", "vrf": "default", "afi_safi": "ipv4",
                             "table": "loc_rib", "prefix": "10.10.10.10/32",
                         }],
-                        "goal": {
-                            "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                            "hypothesis_refs": ["H1"],
-                            "critical_unknown_refs": ["CU1"],
-                        },
+                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
+                        "hypothesis_refs": ["H1"],
+                        "critical_unknown_refs": ["CU1"],
                     },
                 })
             fs = payload["context_pack"].get("finding_summary", [])
@@ -340,7 +348,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                     "finding_refs": [fid],
                 }],
                 "critical_unknowns": [],
-                "abstain": "Route absence confirmed.",
+                "action": {"kind": "ABSTAIN", "reason": "Route absence confirmed."},
             })
 
     result = await VerificationCaseApplication(

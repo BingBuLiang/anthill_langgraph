@@ -81,6 +81,8 @@ def _policy_input_witness(
     stage = record.fact.get("stage")
     view = {"bgp_import": "adj_rib_in_pre_policy", "bgp_export": "loc_rib"}.get(str(stage))
     _require(view, "C3_UNSUPPORTED_POLICY_STAGE", anchor.evidence_ref)
+    matched_evaluation = False
+    confirmed_binding = False
     for row in basis:
         finding, claim = row.finding, row.claim
         if (
@@ -92,10 +94,24 @@ def _policy_input_witness(
             or anchor.evidence_ref not in finding.evidence_refs
         ):
             continue
+        matched_evaluation = True
         policy = claim.subject.identity
+        binding_refs = {
+            ref
+            for relation in basis
+            if relation.claim.predicate is PredicateName.RELATION_EXISTS
+            and relation.claim.subject.object_type is ObjectType.BGP_PEER
+            and relation.finding.predicate_truth is TruthValue.TRUE
+            and relation.claim.args.get("relation_type") == "ROUTE_MAP_BOUND_TO_PEER"
+            and relation.claim.args.get("policy") == {
+                "object_type": ObjectType.ROUTING_POLICY.value, "identity": policy,
+            }
+            for ref in relation.finding.evidence_refs
+            if evidence[ref].source_config_digest == record.source_config_digest
+        }
         peers = {
             evidence[ref].fact.get("peer")
-            for ref in finding.evidence_refs
+            for ref in {*finding.evidence_refs, *binding_refs}
             if evidence[ref].fact.get("kind") == "peer_policy_binding"
             and evidence[ref].fact.get("device") == anchor.device
             and evidence[ref].fact.get("policy") == record.fact.get("route_map")
@@ -103,6 +119,7 @@ def _policy_input_witness(
         }
         if not peers:
             continue
+        confirmed_binding = True
         prefix = claim.args.get("input_prefix")
         if not isinstance(prefix, str):
             continue
@@ -145,7 +162,15 @@ def _policy_input_witness(
                 export_effect_seen = True
         if input_seen and (stage == "bgp_import" or export_effect_seen):
             return
-    raise ContractViolation(f"C1_POLICY_INPUT_UNVERIFIED: {anchor.evidence_ref}")
+    detail = "No verified evaluation applies to the matched rule."
+    if matched_evaluation:
+        detail = (
+            "The matched rule and its peer binding are verified. "
+            f"A current Finding for actual input in {view} is missing or inapplicable."
+            if confirmed_binding else
+            "The matched rule is verified. Its applicable peer-policy binding is missing."
+        )
+    raise ContractViolation(f"C1_POLICY_INPUT_UNVERIFIED: {anchor.evidence_ref}. {detail}")
 
 
 def _anchor_admission(
@@ -170,12 +195,24 @@ def _anchor_admission(
                 )
             )
         )
-        and record.subject_key == anchor.subject_key
-        and any(anchor.evidence_ref in row.finding.evidence_refs for row in basis),
+        and record.subject_key == anchor.subject_key,
         "C3_INVALID_FAULT_ANCHOR",
         anchor.evidence_ref,
     )
     assert record is not None
+    linked = any(anchor.evidence_ref in row.finding.evidence_refs for row in basis)
+    if anchor.kind == "CONFIGURATION" and record.fact.get("kind") == "route_map_sequence":
+        _require(
+            any(
+                row.claim.predicate is PredicateName.POLICY_EVALUATES_TO
+                and anchor.evidence_ref in row.finding.evidence_refs
+                for row in basis
+            ),
+            "C3_POLICY_EVALUATION_REQUIRED",
+            f"Verify the configured action and matched rule for anchor {anchor.evidence_ref}. "
+            "Route-view Findings establish membership only.",
+        )
+    _require(linked, "C3_INVALID_FAULT_ANCHOR", anchor.evidence_ref)
     if anchor.kind == "CONFIGURATION":
         _require(
             record.origin is EvidenceOrigin.EXPLICIT_CONFIG
@@ -222,7 +259,7 @@ def admit_conclusion(
     decision_input: DiagnosisDecisionInput,
     evidence: Mapping[str, EvidenceRecord],
 ) -> DiagnosisResult:
-    proposal = turn.proposal
+    proposal = turn.decision_proposal
     assert proposal is not None and proposal.causal_adequacy is not None
     hypotheses = {row.ref: row for row in turn.hypotheses}
     selected = set(proposal.selected_hypotheses)
@@ -253,11 +290,25 @@ def admit_conclusion(
         "C1_UNRESOLVED_PRECONDITION",
         str(proposal.blocking_unknown_refs),
     )
+    expected_symptoms = {symptom.symptom_id for symptom in case.task.goal.symptoms}
+    unexplained = expected_symptoms - set(proposal.explained_symptoms)
+    unexpected = set(proposal.explained_symptoms) - expected_symptoms
+    unassociated = set(proposal.causal_adequacy.finding_refs) - supports
     _require(
-        set(proposal.explained_symptoms)
-        == {symptom.symptom_id for symptom in case.task.goal.symptoms}
-        and set(proposal.causal_adequacy.finding_refs) <= supports,
-        "C1_INCOMPLETE_CAUSAL_BASIS",
+        not (unexplained or unexpected or unassociated), "C1_INCOMPLETE_CAUSAL_BASIS",
+        f"Missing symptoms {sorted(unexplained)}, unknown symptoms {sorted(unexpected)}, "
+        f"Findings without selected hypothesis support {sorted(unassociated)}.",
+    )
+    proposal_findings = {
+        *proposal.causal_adequacy.finding_refs,
+        *(ref for anchor in proposal.anchors for ref in anchor.finding_refs),
+        *(ref for item in proposal.alternatives for ref in item.finding_refs),
+        *(ref for item in proposal.contradictions for ref in item.finding_refs),
+    }
+    _require(
+        proposal_findings <= finding_refs.keys(),
+        "C2_INVALID_FINDING",
+        str(sorted(proposal_findings - finding_refs.keys())),
     )
     prior = {row.ref: row for row in context.epistemic_state.hypotheses}
     for row in chosen:
@@ -298,11 +349,36 @@ def admit_conclusion(
     }
     blocking_refs |= required_refs - {row.ref for row in projected.critical_unknowns}
     _require(not blocking_refs, "C1_NECESSARY_UNKNOWN_OPEN", str(sorted(blocking_refs)))
+    anchors = {anchor.hypothesis_ref: anchor for anchor in proposal.anchors}
     _require(
-        unknowns.keys() == proposal.nonblocking_unknowns.keys(),
-        "DECISION_RELEVANCE_UNASSESSED",
-        str(sorted(unknowns.keys() - proposal.nonblocking_unknowns.keys())),
+        anchors.keys() == selected and len(anchors) == len(proposal.anchors),
+        "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR",
     )
+    for row in chosen:
+        _require(
+            set(row.fault_targets) == {anchors[row.ref].device}
+            and set(anchors[row.ref].finding_refs) <= set(row.supported_findings),
+            "C3_ATTRIBUTION_OR_BASIS_MISMATCH",
+            row.ref,
+        )
+
+    for anchor in anchors.values():
+        _require(
+            set(anchor.finding_refs) <= finding_refs.keys(), "C2_INVALID_FINDING",
+            str(sorted(set(anchor.finding_refs) - finding_refs.keys())),
+        )
+        _anchor_admission(case, anchor, finding_refs, evidence)
+    unassessed = {
+        ref: row
+        for ref, row in unknowns.items()
+        if row.disposition == "OPEN" and selected.intersection(row.hypothesis_refs)
+    }
+    if unassessed:
+        details = "; ".join(
+            f"{ref} ({row.status}): {row.question}"
+            for ref, row in sorted(unassessed.items())
+        )
+        _require(False, "DECISION_RELEVANCE_UNASSESSED", details)
 
     conflicts = {ref for row in chosen for ref in row.conflicting_findings}
     previous_conflicts = {
@@ -365,19 +441,6 @@ def admit_conclusion(
                 ref,
             )
 
-    anchors = {anchor.hypothesis_ref: anchor for anchor in proposal.anchors}
-    _require(
-        anchors.keys() == selected and len(anchors) == len(proposal.anchors),
-        "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR",
-    )
-    for row in chosen:
-        _require(
-            set(row.fault_targets) == {anchors[row.ref].device}
-            and set(anchors[row.ref].finding_refs) <= set(row.supported_findings),
-            "C3_ATTRIBUTION_OR_BASIS_MISMATCH",
-            row.ref,
-        )
-
     candidates = {row.ref: row for row in projected.hypotheses if row.ref not in selected}
     alternatives = {item.hypothesis_ref: item for item in proposal.alternatives}
     _require(
@@ -418,7 +481,6 @@ def admit_conclusion(
     for item in (
         *proposal.contradictions,
         *proposal.alternatives,
-        *proposal.nonblocking_unknowns.values(),
     ):
         used.update(item.finding_refs)
     _require(
@@ -438,8 +500,6 @@ def admit_conclusion(
             "C4_CONFLICTING_CURRENT_FACT",
             row.finding.finding_id,
         )
-    for anchor in anchors.values():
-        _anchor_admission(case, anchor, finding_refs, evidence)
     _require(decision_input.conclude_eligible, "DECISION_READY_PRECHECK_FAILED")
 
     used_evidence = {

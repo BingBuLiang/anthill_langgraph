@@ -131,18 +131,18 @@ def original_epochs(store):
 @pytest.mark.asyncio
 async def test_formal_finding_rechecked_after_local_invalidation(tmp_path):
     from test_p4_a_2_vertical_slices import ROUTE
-    from test_p4_a_3_vertical_slices import discriminative_read, fact
-    from test_p4_a_4_vertical_slices import ROUTE_CLAIM, ROUTE_READ, ROUTE_STATEMENT, Hybrid
+    from test_p4_a_3_vertical_slices import discriminative_read
+    from test_p4_a_4_vertical_slices import ROUTE_CLAIM, ROUTE_READ, ROUTE_STATEMENT, Hybrid, direct_fact
 
     def support(payload, _):
-        return {"action": {"kind": "EVALUATE", "assessments": [fact(
-            ROUTE_STATEMENT, assessment="SUPPORTED",
+        return {"action": {"kind": "EVALUATE", "assessments": [direct_fact(
+            assessment="SUPPORTED",
             evidence_refs=payload["context"]["read_feedback"]["evidence_refs"],
         )]}}
 
     model = Hybrid(
         [
-            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            {"action": {"kind": "EVALUATE", "assessments": [direct_fact()]}},
             lambda p, _: discriminative_read(
                 p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
             ),
@@ -289,18 +289,18 @@ async def test_interpretation_revision_and_bound_assessment_survive_restart(tmp_
             pack = payload["context_pack"]
             turn = {"hypotheses": [], "critical_unknowns": []}
             if self.stages == 1:
-                return {**turn, "read_cli": cli()}
+                return {**turn, "action": {"kind": "READ_CLI", "request": cli()}}
             if self.stages == 2:
                 return {
-                    **turn, "inspect_evidence": inspect(pack["read_feedback"]["observation_id"]),
+                    **turn, "action": {"kind": "INSPECT_EVIDENCE", "request": inspect(pack["read_feedback"]["observation_id"])},
                 }
             if self.stages == 3:
-                return {**turn, "inspect_evidence": {"operation": "retain", "receipt_id":
-                        pack["evidence_access_feedback"]["windows"][0]["receipt_id"]}}
+                return {**turn, "action": {"kind": "INSPECT_EVIDENCE", "request": {"operation": "retain", "receipt_id":
+                        pack["evidence_access_feedback"]["windows"][0]["receipt_id"]}}}
             if self.stages == 4:
                 turn = super().general(payload)
                 [span] = pack["retained_spans"]
-                turn["verify_hypothesis"]["goal"]["span_refs"] = [span["span_id"]]
+                turn["action"]["span_refs"] = [span["span_id"]]
                 self.original = {
                     "ref": "mtu-value", "claim_text": CE_MTU, "hypothesis_refs": ["h1"],
                     "span_refs": [span["span_id"]],
@@ -320,7 +320,7 @@ async def test_interpretation_revision_and_bound_assessment_survive_restart(tmp_
                     "candidate_interpretations": [
                         {**self.original, "claim_text": "Reconsider the original MTU value."},
                     ],
-                    "load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"},
+                    "action": {"kind": "LOAD_SKILL", "request": {"skill_id": "diagnostic.ospf", "section": "adjacency"}},
                 }
             return super().general(payload)
 
@@ -498,9 +498,12 @@ async def test_epistemic_stop_ignores_repeat_and_detects_new_observation(
                 action = cli(command="show ip ospf neighbor json") if new_command else cli()
                 return {
                     "hypotheses": [], "critical_unknowns": [],
-                    "read_cli": {
-                        **action,
-                        "refresh_reason": "Compare the state after the scoped assessment.",
+                    "action": {
+                        "kind": "READ_CLI",
+                        "request": {
+                            **action,
+                            "refresh_reason": "Compare the state after the scoped assessment.",
+                        },
                     },
                 }
             return turn

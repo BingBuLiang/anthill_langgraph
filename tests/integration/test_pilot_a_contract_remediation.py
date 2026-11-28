@@ -185,18 +185,21 @@ def _context_pack(
 
 
 def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail() -> None:
-    """Replay 1: Agent-facing goal omits Host-owned fields and reports extra causal_link_refs."""
+    """Replay 1: Agent-facing verify actions omit Host-owned fields and report extra fields with allowed fields."""
     schema = DiagnosisProposal.model_json_schema()
-    goal_props = schema["$defs"]["VerificationGoalProposal"]["properties"]
-    for internal_field in (
-        "goal_id",
-        "case_id",
-        "diagnosis_revision",
-        "requested_scope_ref",
-        "evaluation_context_ref",
-        "causal_link_refs",
-    ):
-        assert internal_field not in goal_props
+    for branch in ("VerifyOpenAction", "VerifyFormalAction"):
+        props = schema["$defs"][branch]["properties"]
+        for internal_field in (
+            "goal_id",
+            "case_id",
+            "diagnosis_revision",
+            "requested_scope_ref",
+            "evaluation_context_ref",
+            "causal_link_refs",
+        ):
+            assert internal_field not in props
+    assert "requested_operation" not in schema["$defs"]["VerifyOpenAction"]["properties"]
+    assert "assessment_tier" not in schema["$defs"]["VerifyFormalAction"]["properties"]
 
     with pytest.raises(ValidationError) as exc_info:
         DiagnosisProposal.model_validate({
@@ -210,22 +213,22 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
                     "hypothesis_refs": ["H1"],
                 }
             ],
-            "verify_hypothesis": {
+            "action": {
+                "kind": "VERIFY_FORMAL",
                 "requested_operation": "READ_DEVICE_CONFIG",
                 "targets": [{"device": "CE"}],
-                "goal": {
-                    "question": "Check CE import policy.",
-                    "purpose": "CONFIRM_MECHANISM",
-                    "hypothesis_refs": ["H1"],
-                    "critical_unknown_refs": ["CU1"],
-                    "causal_link_refs": ["CU1"],
-                },
+                "question": "Check CE import policy.",
+                "purpose": "CONFIRM_MECHANISM",
+                "hypothesis_refs": ["H1"],
+                "critical_unknown_refs": ["CU1"],
+                "causal_link_refs": ["CU1"],
             },
         })
-    details = _validation_detail(exc_info.value)
+    details = _validation_detail(exc_info.value, schema)
     assert details[0]["error_type"] == "extra_forbidden"
-    assert "causal_link_refs" in details[0]["field_path"]
-    assert "causal_link_refs" in details[0]["message"]
+    assert "causal_link_refs" in str(details[0]["field_path"])
+    assert "causal_link_refs" in str(details[0]["message"])
+    assert "Allowed fields" in str(details[0]["message"])
 
 
 def test_replay_struct_multihop_003_complementary_premises_same_observation() -> None:
@@ -288,7 +291,10 @@ def test_replay_struct_multihop_003_complementary_premises_same_observation() ->
     # Source count remains 1 (no inflation of independent sources)
     assert lineage[0].lineage.source_observation_count == 1
     pack = _context_pack(finding_summary=summaries)
-    turn = DiagnosisTurn(hypotheses=(hyp,), critical_unknowns=(), abstain="placeholder")
+    turn = DiagnosisTurn.model_validate({
+        "hypotheses": [hyp.model_dump()], "critical_unknowns": [],
+        "action": {"kind": "ABSTAIN", "reason": "placeholder"},
+    })
     verdict = _review_turn(
         turn,
         context=pack,
@@ -306,11 +312,11 @@ def test_replay_struct_multihop_003_complementary_premises_same_observation() ->
         FindingSummary(claim=claim_binding, finding=f_binding, epoch_match=EpochMatch.MATCH),
         FindingSummary(claim=claim_binding, finding=f_dup, epoch_match=EpochMatch.MATCH),
     )
-    dup_turn = DiagnosisTurn(
-        hypotheses=(hyp.model_copy(update={"finding_refs": ("vf-binding", "vf-binding-dup")}),),
-        critical_unknowns=(),
-        abstain="placeholder",
-    )
+    dup_turn = DiagnosisTurn.model_validate({
+        "hypotheses": [hyp.model_copy(update={"finding_refs": ("vf-binding", "vf-binding-dup")}).model_dump()],
+        "critical_unknowns": [],
+        "action": {"kind": "ABSTAIN", "reason": "placeholder"},
+    })
     dup_lineage = aggregate_hypothesis_lineage(
         {"H1": ("vf-binding", "vf-binding-dup")}, dup_summaries, [e1, e2]
     )
@@ -459,19 +465,15 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                         "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
                         "hypothesis_refs": ["H1"],
                     }],
-                    "read_network": {
-                        "device": "CE",
-                        "operation": "READ_BGP_ROUTE",
-                        "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                        "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
-                        "purpose": "Check CE Loc-RIB.",
-                    },
-                    "proposal": {
-                        "case_revision": payload["decision_input"]["case_revision"],
-                        "scope_revision": payload["decision_input"]["scope_revision"],
-                        "evidence_version": payload["decision_input"]["evidence_version"],
-                        "decision": "CONTINUE",
-                        "investigation_value": "Check whether 10.10.10.10/32 is in CE Loc-RIB.",
+                    "action": {
+                        "kind": "READ_NETWORK",
+                        "request": {
+                            "device": "CE",
+                            "operation": "READ_BGP_ROUTE",
+                            "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+                            "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
+                            "purpose": "Check CE Loc-RIB.",
+                        },
                     },
                 })
             if rev == 1:
@@ -485,18 +487,17 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                         "evidence_refs": [ev_id],
                     }],
                     "critical_unknowns": [],
-                    "verify_hypothesis": {
+                    "action": {
+                        "kind": "VERIFY_FORMAL",
                         "requested_operation": "READ_BGP_ROUTE",
                         "targets": [{
                             "device": "CE", "vrf": "default", "afi_safi": "ipv4",
                             "table": "loc_rib", "prefix": "10.10.10.10/32",
                         }],
-                        "goal": {
-                            "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                            "purpose": "CONFIRM_MECHANISM",
-                            "hypothesis_refs": ["H1"],
-                            "critical_unknown_refs": ["CU1"],
-                        },
+                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
+                        "purpose": "CONFIRM_MECHANISM",
+                        "hypothesis_refs": ["H1"],
+                        "critical_unknown_refs": ["CU1"],
                     },
                 })
             assert payload["feedback"].finding_refs, f"No findings: {payload['feedback']}"
@@ -509,7 +510,10 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                     "finding_refs": [fid],
                 }],
                 "critical_unknowns": [],
-                "abstain": "Route absence confirmed; upstream cause requires further evidence.",
+                "action": {
+                    "kind": "ABSTAIN",
+                    "reason": "Route absence confirmed; upstream cause requires further evidence.",
+                },
             })
 
     result = await VerificationCaseApplication(

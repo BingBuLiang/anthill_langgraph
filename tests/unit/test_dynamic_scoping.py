@@ -32,11 +32,12 @@ def test_scoping_goal_requires_structural_fields_and_excludes_host_authority(fie
 
 
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
-    turn = {"hypotheses": [], "critical_unknowns": [], "delegate_scoping": goal()}
+    turn = {"hypotheses": [], "critical_unknowns": [], "action": {"kind": "DELEGATE_SCOPING", "goal": goal()}}
     assert DiagnosisTurn.model_validate(turn).next_action is NextAction.DELEGATE_SCOPING
-    with pytest.raises(ValidationError, match="exactly one"):
-        DiagnosisTurn.model_validate(turn | {"inspect_evidence": {
-            "operation": "list_observations",
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        DiagnosisTurn.model_validate(turn | {"action": {
+            "kind": "DELEGATE_SCOPING", "goal": goal(),
+            "request": {"operation": "list_observations"},
         }})
 
 

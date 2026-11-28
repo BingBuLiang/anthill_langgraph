@@ -23,7 +23,7 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.explanation import ExplanationEdgeKind
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import AbstainAction, DiagnosisTurn, Hypothesis
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
 
 
@@ -254,7 +254,7 @@ def test_epistemic_state_and_explanation_graph_candidate_isolation() -> None:
             ),
         ),
         critical_unknowns=(),
-        abstain="Unverified without OSPF Checker.",
+        action=AbstainAction(reason="Unverified without OSPF Checker."),
     )
     state.record_turn(turn, revision=1)
     summary = state.summary()

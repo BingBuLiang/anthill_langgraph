@@ -4,6 +4,7 @@ from enum import StrEnum
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
@@ -47,9 +48,15 @@ class StructuralCandidate(StrictModel):
     @model_validator(mode="after")
     def require_support(self) -> Self:
         if not (self.evidence_refs or self.span_refs):
-            raise ValueError("a structural candidate requires evidence or retained spans")
+            raise PydanticCustomError(
+                "scoping_candidate_sources_required",
+                "A structural candidate requires evidence_refs or span_refs.",
+            )
         if self.source_object == self.target_object:
-            raise ValueError("a structural candidate requires two distinct endpoints")
+            raise PydanticCustomError(
+                "scoping_candidate_distinct_endpoints",
+                "A structural candidate requires two distinct endpoints.",
+            )
         return self
 
 
@@ -71,9 +78,15 @@ class ScopingFindings(StrictModel):
             self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
         )
         if self.answered and (not supported or self.unresolved):
-            raise ValueError("an answered goal needs sources and no unresolved questions")
+            raise PydanticCustomError(
+                "scoping_answered_requires_sources",
+                "answered=true requires supporting refs (relation_refs/evidence_refs/observation_refs/span_refs) and an empty unresolved list.",
+            )
         if not (supported or self.unresolved):
-            raise ValueError("report applicable sources or retain unresolved questions")
+            raise PydanticCustomError(
+                "scoping_findings_empty",
+                "Report applicable source refs or retain at least one unresolved question.",
+            )
         return self
 
 
@@ -90,7 +103,10 @@ class ScopingTurn(StrictModel):
             self.read_network, self.read_cli, self.load_skill,
             self.inspect_evidence, self.return_result,
         )) != 1:
-            raise ValueError("Scoping requires exactly one investigation action")
+            raise PydanticCustomError(
+                "scoping_exactly_one_action",
+                "Scoping requires exactly one action (read_network, read_cli, load_skill, inspect_evidence, or return_result).",
+            )
         return self
 
 

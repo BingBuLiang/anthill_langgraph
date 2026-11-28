@@ -33,7 +33,7 @@ DENY，属于支持竞争假设 H3 的证据）。“为什么弱化”全部沉
 
 from types import SimpleNamespace
 
-from anthill.case.orchestration.diagnosis import _review_turn
+from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates, _review_turn
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
@@ -57,6 +57,8 @@ from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
+    DiagnosisProposal,
     DiagnosisTurn,
     Hypothesis,
 )
@@ -178,7 +180,7 @@ def _turn(*hypotheses) -> DiagnosisTurn:
     return DiagnosisTurn(
         hypotheses=hypotheses,
         critical_unknowns=(),
-        abstain="unit-test abstain placeholder",
+        action=AbstainAction(reason="unit-test abstain placeholder"),
     )
 
 
@@ -288,6 +290,43 @@ def test_accepts_supported_findings_subset_and_bounded_fields() -> None:
         required_stop=None,
     )
     assert verdict is None
+
+
+def test_current_delivered_findings_are_bound_once_to_the_hypothesis() -> None:
+    good, stale, opposing, undelivered, remote = _summary(
+        "f:good", "f:stale", "f:opposes", "f:hidden", "f:remote",
+    )
+    stale = stale.model_copy(update={"epoch_match": EpochMatch.MISMATCH})
+    remote = remote.model_copy(update={
+        "claim": remote.claim.model_copy(update={"scope": ClaimScope(device="other")}),
+    })
+    pack = _pack((good, stale, opposing, undelivered, remote))
+    pack = pack.model_copy(update={
+        "task_constraints": pack.task_constraints.model_copy(
+            update={"readable_devices": (_RTR, "other")},
+        ),
+    })
+    cited = ["f:good", "f:stale", "f:opposes", "f:hidden", "f:remote"]
+    read = {"device": _RTR, "operation": "READ_DEVICE_CONFIG", "purpose": "Check the policy."}
+    proposal = DiagnosisProposal.model_validate({
+        "action": {"kind": "READ_NETWORK", "request": read},
+        "hypotheses": [{
+            "ref": "H", "mechanism": "A local policy drops the route.",
+            "rationale": "Evaluate the local policy.", "fault_targets": [_RTR],
+            "finding_refs": cited, "conflicting_findings": ["f:opposes"],
+        }],
+    })
+    turn = _bind_hypothesis_updates(proposal, {}, pack, set(cited) - {"f:hidden"})
+    assert turn.hypotheses[0].supported_findings == ("f:good",)
+
+    state = EpistemicState(case_id=_CASE)
+    state.record_turn(turn, revision=0)
+    snapshots = {"H": state._hypotheses["H"].current}
+    revised = DiagnosisProposal.model_validate({
+        "action": {"kind": "READ_NETWORK", "request": read},
+        "hypotheses": [{"ref": "H", "mechanism": "No input arrived on the local device."}],
+    })
+    assert not _bind_hypothesis_updates(revised, snapshots, pack).hypotheses[0].supported_findings
 
 
 # --------------------------------------------------------------------------- #

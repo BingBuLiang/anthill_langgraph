@@ -86,31 +86,27 @@ class Investigation:
             "fault_targets": ["CE"],
         }]
         dispatch = {
-            "goal": {
-                "question": self.question, "purpose": "CONFIRM_MECHANISM",
-                "hypothesis_refs": ["h1"],
-            },
+            "kind": "VERIFY_OPEN",
+            "question": self.question, "purpose": "CONFIRM_MECHANISM",
+            "hypothesis_refs": ["h1"],
             "targets": self.targets,
         }
         pack = payload["context_pack"]
         if self.gda_reads and self.gda_calls <= 3:
             if self.gda_calls == 1:
-                return {**turn, "hypotheses": hypotheses, "read_cli": cli()}
+                return {**turn, "hypotheses": hypotheses, "action": {"kind": "READ_CLI", "request": cli()}}
             if self.gda_calls == 2:
                 observation_id = pack["read_feedback"]["observation_id"]
-                return {**turn, "inspect_evidence": inspect(observation_id)}
+                return {**turn, "action": {"kind": "INSPECT_EVIDENCE", "request": inspect(observation_id)}}
             self.receipt = pack["evidence_access_feedback"]["windows"][0]["receipt_id"]
-            return {**turn, "verify_hypothesis": dispatch}
+            return {**turn, "action": dispatch}
         if self.gda_calls == 1:
-            return {**turn, "hypotheses": hypotheses, "verify_hypothesis": dispatch}
+            return {**turn, "hypotheses": hypotheses, "action": dispatch}
         if payload.get("feedback") is not None:
             self.gda_report = payload["feedback"]
-        return {**turn, "proposal": {
-            **{key: payload["decision_input"][key] for key in (
-                "case_revision", "scope_revision", "evidence_version",
-            )},
-            "decision": "ABSTAIN",
-            "abstain": "Record the scoped investigation and its remaining gaps.",
+        return {**turn, "action": {
+            "kind": "ABSTAIN",
+            "reason": "Record the scoped investigation and its remaining gaps.",
         }}
 
 
@@ -162,7 +158,7 @@ async def test_direct_report_answers_only_its_original_question_without_raw_rede
                     {"ref": "different", "question": "Is another interface down?",
                      "hypothesis_refs": ["h1"]},
                 ]
-                turn["verify_hypothesis"]["goal"]["critical_unknown_refs"] = ["original"]
+                turn["action"]["critical_unknown_refs"] = ["original"]
                 return turn
             [answer] = payload["decision_input"]["investigation_focus"][
                 "applicable_direct_report_answers"
@@ -533,10 +529,10 @@ async def test_host_rejects_overreach_chained_skill_only_and_cross_case_refs(tmp
                 self.loaded = True
                 return {
                     "hypotheses": [], "critical_unknowns": [],
-                    "load_skill": {"skill_id": "diagnostic.ospf"},
+                    "action": {"kind": "LOAD_SKILL", "request": {"skill_id": "diagnostic.ospf"}},
                 }
             result = super().general(payload)
-            if result.get("verify_hypothesis"):
+            if result["action"]["kind"] in {"VERIFY_OPEN", "VERIFY_FORMAL"}:
                 result["candidate_interpretations"] = [
                     {
                         "ref": candidate_id, "claim_text": "OSPF may check advertised MTU.",

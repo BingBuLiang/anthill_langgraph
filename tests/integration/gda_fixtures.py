@@ -24,15 +24,6 @@ def diagnosis_response(payload, data):
             {key: value for key, value in question.items() if key != "observation_operation"}
             for question in response["critical_unknowns"]
         ]
-    if (reason := response.pop("abstain", None)) is not None:
-        versions = {
-            key: payload["decision_input"][key]
-            for key in ("case_revision", "scope_revision", "evidence_version")
-        }
-        response["proposal"] = {
-            **versions, "decision": "ABSTAIN", **(response.get("proposal") or {}),
-            "abstain": reason,
-        }
     result = payload.get("context_pack", {}).get("question_result")
     if result and "question_dispositions" not in response:
         response["question_dispositions"] = [{

@@ -330,8 +330,14 @@ def _validate_outcome(
             proof.snapshot is None
             or (positive | negative) != set(proof.evidence_refs)
             or outcome.actual_action not in ("PERMIT", "DENY")
-            or bool(positive) != (outcome.actual_action == args.expected_action)
-            or bool(negative) != (outcome.actual_action != args.expected_action)
+            or bool(positive) != (
+                True if args.expected_action is None
+                else outcome.actual_action == args.expected_action
+            )
+            or bool(negative) != (
+                False if args.expected_action is None
+                else outcome.actual_action != args.expected_action
+            )
             or (
                 outcome.matched_sequence is None
                 and outcome.actual_action != profile.implementation.default_action

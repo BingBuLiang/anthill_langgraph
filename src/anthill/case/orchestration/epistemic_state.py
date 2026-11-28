@@ -159,6 +159,8 @@ class _CriticalUnknownTrack:
     latest_investigation: QuestionInvestigationResult | None = None
     status: _CriticalUnknownStatus = _CU_OPEN
     blocked_reason: str | None = None
+    supersedes_ref: str | None = None
+    superseded_by: str | None = None
     resolutions: list[CriticalUnknownResolution] = field(default_factory=list)
 
     @property
@@ -455,7 +457,8 @@ class EpistemicState:
                 operation = unknown.get("observation_operation") if legacy else None
                 value = unknown.get("investigation_value")
                 objects = tuple(unknown.get("target_objects", ()))
-                reason = unknown.get("revision_reason")
+                reason = unknown.get("revision_reason") if legacy else None
+                supersedes_ref = unknown.get("supersedes_ref") if not legacy else None
             else:
                 ref = unknown.ref
                 question = unknown.question
@@ -463,11 +466,31 @@ class EpistemicState:
                 operation = getattr(unknown, "observation_operation", None) if legacy else None
                 value = getattr(unknown, "investigation_value", None)
                 objects = tuple(getattr(unknown, "target_objects", ()))
-                reason = getattr(unknown, "revision_reason", None)
+                reason = getattr(unknown, "revision_reason", None) if legacy else None
+                supersedes_ref = getattr(unknown, "supersedes_ref", None) if not legacy else None
             track = self._critical_unknowns.get(ref)
             if track is None:
                 if reason:
                     raise ContractViolation(f"QUESTION_REVISION_UNKNOWN_REF: {ref}")
+                if supersedes_ref is not None:
+                    prior_track = pending.get(supersedes_ref) or self._critical_unknowns.get(
+                        supersedes_ref
+                    )
+                    if prior_track is None or supersedes_ref == ref:
+                        raise ContractViolation(
+                            f"INVALID_SUPERSEDES_QUESTION_REF: {supersedes_ref}"
+                        )
+                    pending[supersedes_ref] = replace(
+                        prior_track,
+                        status="SUPERSEDED" if prior_track.status != _CU_RESOLVED else prior_track.status,
+                        superseded_by=ref,
+                        disposition="DROPPED" if prior_track.disposition == "OPEN" else prior_track.disposition,
+                        disposition_reason=(
+                            f"SUPERSEDED_BY:{ref}" if prior_track.disposition == "OPEN"
+                            else prior_track.disposition_reason
+                        ),
+                        last_revision=revision,
+                    )
                 pending[ref] = _CriticalUnknownTrack(
                     ref=ref,
                     question_id=f"question:{uuid5(NAMESPACE_URL, f'{self.case_id}/{ref}').hex}",
@@ -478,21 +501,29 @@ class EpistemicState:
                     legacy_operation=operation,
                     investigation_value=value,
                     target_objects=objects,
+                    supersedes_ref=supersedes_ref,
                 )
                 continue
+            if supersedes_ref is not None:
+                raise ContractViolation(
+                    f"QUESTION_REF_ALREADY_EXISTS: {ref}; use a fresh ref when superseding {supersedes_ref}"
+                )
             reformulated = (
                 track.question != question
                 or set(track.hypothesis_refs) != set(refs)
+                or (objects and set(objects) != set(track.target_objects))
                 or (legacy and track.legacy_operation != operation)
             )
             if not legacy:
-                if objects and set(objects) != set(track.target_objects):
-                    raise ContractViolation(f"QUESTION_TARGET_CHANGED: {ref}; use a new ref")
-                if reformulated and not reason:
+                if reformulated:
                     raise ContractViolation(
-                        f"QUESTION_REVISION_REQUIRED: {ref}; use a new ref for a different question, "
-                        "or supply revision_reason for a refinement of the same question"
+                        f"QUESTION_REF_IMMUTABLE: {ref}; create a new question ref "
+                        f"(with optional supersedes_ref={ref!r}) when changing question semantics, "
+                        "or use question_dispositions to answer/drop/keep it open"
                     )
+                if value and not track.investigation_value:
+                    pending[ref] = replace(track, investigation_value=value)
+                continue
             if reformulated:
                 pending[ref] = replace(
                     track, questions=[*track.questions, question], hypothesis_refs=refs,
@@ -508,10 +539,6 @@ class EpistemicState:
                     track, last_revision=revision,
                     status=_CU_OPEN if track.status in {_CU_RESOLVED, _CU_BLOCKED} else track.status,
                     blocked_reason=None,
-                )
-            elif value:
-                pending[ref] = replace(
-                    track, investigation_value=value or track.investigation_value,
                 )
         seen: set[str] = set()
         for item in dispositions:
@@ -694,6 +721,8 @@ class EpistemicState:
                 latest_investigation=track.latest_investigation,
                 status=track.status,
                 blocked_reason=track.blocked_reason,
+                supersedes_ref=track.supersedes_ref,
+                superseded_by=track.superseded_by,
                 first_revision=track.first_revision,
                 last_revision=track.last_revision,
                 resolutions=tuple(track.resolutions),

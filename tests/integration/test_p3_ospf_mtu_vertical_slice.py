@@ -24,9 +24,13 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
     CriticalUnknown,
     DiagnosisTurn,
     Hypothesis,
+    InspectEvidenceDiagnosisAction,
+    LoadSkillDiagnosisAction,
+    ReadCliDiagnosisAction,
 )
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
@@ -128,29 +132,35 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                load_skill=SkillLoadProposal(
-                    skill_id="diagnostic.ospf",
-                    purpose="Check OSPF ExStart diagnostic leads",
+                action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(
+                        skill_id="diagnostic.ospf",
+                        purpose="Check OSPF ExStart diagnostic leads",
+                    ),
                 ),
             )
         elif s == 2:
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                load_skill=SkillLoadProposal(
-                    skill_id="vendor.frr",
-                    section="ospf",
-                    purpose="Check FRR OSPF commands",
+                action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(
+                        skill_id="vendor.frr",
+                        section="ospf",
+                        purpose="Check FRR OSPF commands",
+                    ),
                 ),
             )
         elif s == 3:
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                read_cli=CliReadProposal(
-                    device="CE",
-                    command="show ip ospf neighbor json",
-                    purpose="Observe OSPF neighbor state on CE",
+                action=ReadCliDiagnosisAction(
+                    request=CliReadProposal(
+                        device="CE",
+                        command="show ip ospf neighbor json",
+                        purpose="Observe OSPF neighbor state on CE",
+                    ),
                 ),
             )
         elif s == 4:
@@ -158,14 +168,16 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    ReadEvidenceAction(
-                        operation="read",
-                        observation_ids=(obs_id,),
-                        stream="stdout",
-                        line=1,
-                        structure_mode="json_object",
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        ReadEvidenceAction(
+                            operation="read",
+                            observation_ids=(obs_id,),
+                            stream="stdout",
+                            line=1,
+                            structure_mode="json_object",
+                        )
+                    ),
                 ),
             )
         elif s == 5:
@@ -173,11 +185,13 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    RetainEvidenceAction(
-                        operation="retain",
-                        receipt_id=ev_fb["windows"][0]["receipt_id"],
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        RetainEvidenceAction(
+                            operation="retain",
+                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        )
+                    ),
                 ),
             )
         elif s == 6:
@@ -224,10 +238,12 @@ class _P3OspfScriptedModel(StructuredModel):
                         hypothesis_refs=("h_mtu_mismatch", "h_auth_or_area"),
                     ),
                 ),
-                read_cli=CliReadProposal(
-                    device="CE",
-                    command="show ip ospf interface json",
-                    purpose="Inspect CE OSPF interface MTU",
+                action=ReadCliDiagnosisAction(
+                    request=CliReadProposal(
+                        device="CE",
+                        command="show ip ospf interface json",
+                        purpose="Inspect CE OSPF interface MTU",
+                    ),
                 ),
             )
         elif s == 7:
@@ -235,14 +251,16 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    ReadEvidenceAction(
-                        operation="read",
-                        observation_ids=(obs_id,),
-                        stream="stdout",
-                        line=1,
-                        structure_mode="json_object",
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        ReadEvidenceAction(
+                            operation="read",
+                            observation_ids=(obs_id,),
+                            stream="stdout",
+                            line=1,
+                            structure_mode="json_object",
+                        )
+                    ),
                 ),
             )
         elif s == 8:
@@ -250,21 +268,25 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    RetainEvidenceAction(
-                        operation="retain",
-                        receipt_id=ev_fb["windows"][0]["receipt_id"],
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        RetainEvidenceAction(
+                            operation="retain",
+                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        )
+                    ),
                 ),
             )
         elif s == 9:
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                read_cli=CliReadProposal(
-                    device="ISP",
-                    command="show ip ospf interface json",
-                    purpose="Inspect ISP OSPF interface MTU",
+                action=ReadCliDiagnosisAction(
+                    request=CliReadProposal(
+                        device="ISP",
+                        command="show ip ospf interface json",
+                        purpose="Inspect ISP OSPF interface MTU",
+                    ),
                 ),
             )
         elif s == 10:
@@ -272,14 +294,16 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    ReadEvidenceAction(
-                        operation="read",
-                        observation_ids=(obs_id,),
-                        stream="stdout",
-                        line=1,
-                        structure_mode="json_object",
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        ReadEvidenceAction(
+                            operation="read",
+                            observation_ids=(obs_id,),
+                            stream="stdout",
+                            line=1,
+                            structure_mode="json_object",
+                        )
+                    ),
                 ),
             )
         elif s == 11:
@@ -287,11 +311,13 @@ class _P3OspfScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    RetainEvidenceAction(
-                        operation="retain",
-                        receipt_id=ev_fb["windows"][0]["receipt_id"],
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        RetainEvidenceAction(
+                            operation="retain",
+                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        )
+                    ),
                 ),
             )
         elif s == 12:
@@ -313,7 +339,7 @@ class _P3OspfScriptedModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                abstain="Should be rejected due to cycle",
+                action=AbstainAction(reason="Should be rejected due to cycle"),
             )
         elif s == 13:
             # Adversarial test: forged knowledge_refs must be rejected
@@ -328,7 +354,7 @@ class _P3OspfScriptedModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                abstain="Should be rejected due to invalid knowledge_ref",
+                action=AbstainAction(reason="Should be rejected due to invalid knowledge_ref"),
             )
         else:
             spans = pack["retained_spans"]
@@ -363,9 +389,11 @@ class _P3OspfScriptedModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                abstain=(
-                    "Candidate MTU mismatch identified from raw EvidenceSpans; "
-                    "no deterministic OSPF Checker is installed, abstaining honestly."
+                action=AbstainAction(
+                    reason=(
+                        "Candidate MTU mismatch identified from raw EvidenceSpans; "
+                        "no deterministic OSPF Checker is installed, abstaining honestly."
+                    ),
                 ),
             )
         return validate_scripted_turn(schema, payload, turn.model_dump())

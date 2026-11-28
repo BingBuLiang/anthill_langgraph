@@ -23,7 +23,14 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
+    DiagnosisTurn,
+    Hypothesis,
+    InspectEvidenceDiagnosisAction,
+    LoadSkillDiagnosisAction,
+    ReadCliDiagnosisAction,
+)
 from anthill.knowledge.skills import SkillRegistry, SkillSessionState
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
@@ -107,9 +114,11 @@ class _SkillDrivenScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                load_skill=SkillLoadProposal(
-                    skill_id="diagnostic.ospf",
-                    purpose="Understand OSPF adjacency states before reading device",
+                action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(
+                        skill_id="diagnostic.ospf",
+                        purpose="Understand OSPF adjacency states before reading device",
+                    ),
                 ),
             )
         elif step == 2:
@@ -118,10 +127,12 @@ class _SkillDrivenScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                load_skill=SkillLoadProposal(
-                    skill_id="vendor.frr",
-                    section="ospf",
-                    purpose="Check FRR OSPF neighbor command syntax and JSON fields",
+                action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(
+                        skill_id="vendor.frr",
+                        section="ospf",
+                        purpose="Check FRR OSPF neighbor command syntax and JSON fields",
+                    ),
                 ),
             )
         elif step == 3:
@@ -133,10 +144,12 @@ class _SkillDrivenScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                read_cli=CliReadProposal(
-                    device="CE",
-                    command="show ip ospf neighbor json",
-                    purpose="Observe OSPF neighbor state on CE",
+                action=ReadCliDiagnosisAction(
+                    request=CliReadProposal(
+                        device="CE",
+                        command="show ip ospf neighbor json",
+                        purpose="Observe OSPF neighbor state on CE",
+                    ),
                 ),
             )
         elif step == 4:
@@ -144,13 +157,15 @@ class _SkillDrivenScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    ReadEvidenceAction(
-                        operation="read",
-                        observation_ids=(obs_id,),
-                        stream="stdout",
-                        line=1,
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        ReadEvidenceAction(
+                            operation="read",
+                            observation_ids=(obs_id,),
+                            stream="stdout",
+                            line=1,
+                        )
+                    ),
                 ),
             )
         elif step == 5:
@@ -158,11 +173,13 @@ class _SkillDrivenScriptedModel(StructuredModel):
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
-                inspect_evidence=EvidenceAction(
-                    RetainEvidenceAction(
-                        operation="retain",
-                        receipt_id=ev_fb["windows"][0]["receipt_id"],
-                    )
+                action=InspectEvidenceDiagnosisAction(
+                    request=EvidenceAction(
+                        RetainEvidenceAction(
+                            operation="retain",
+                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        )
+                    ),
                 ),
             )
         elif step == 6:
@@ -179,7 +196,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                abstain="Should be rejected by Host admission",
+                action=AbstainAction(reason="Should be rejected by Host admission"),
             )
         else:
             # After Host rejects invalid evidence_ref, submit valid span_ref and abstain honestly
@@ -201,9 +218,11 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
                 critical_unknowns=(),
-                abstain=(
-                    "No deterministic OSPF Checker is installed; "
-                    "retaining candidate hypothesis."
+                action=AbstainAction(
+                    reason=(
+                        "No deterministic OSPF Checker is installed; "
+                        "retaining candidate hypothesis."
+                    ),
                 ),
             )
         return validate_scripted_turn(schema, payload, turn.model_dump())

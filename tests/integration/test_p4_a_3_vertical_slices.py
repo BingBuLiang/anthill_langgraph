@@ -40,8 +40,8 @@ class ScopedInvestigation(Investigation):
 
     def general(self, payload):
         turn = super().general(payload)
-        if "verify_hypothesis" in turn:
-            turn["verify_hypothesis"]["goal"].update(
+        if turn["action"]["kind"] == "VERIFY_OPEN":
+            turn["action"].update(
                 assessment_tier=self.tier,
                 assessment_scope=self.assessment_scope,
                 causal_scope=self.causal_scope,
@@ -326,15 +326,14 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
                 return {
                     "hypotheses": [],
                     "critical_unknowns": [],
-                    "verify_hypothesis": {
-                        "goal": {
-                            "question": ACTUAL,
-                            "hypothesis_refs": ["h1"],
-                            "assessment_tier": 3,
-                            "assessment_scope": CAUSAL_SCOPE,
-                            "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
-                            "parent_goal_ref": strong_report.goal_id,
-                        },
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "question": ACTUAL,
+                        "hypothesis_refs": ["h1"],
+                        "assessment_tier": 3,
+                        "assessment_scope": CAUSAL_SCOPE,
+                        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                        "parent_goal_ref": strong_report.goal_id,
                         "targets": self.targets,
                     },
                 }
@@ -545,7 +544,6 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                         }
                     ]
                 else:
-                    turn.pop("proposal")
                     turn["hypotheses"] = [
                         {
                             "ref": "h1",
@@ -555,8 +553,8 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                             "explanation_status": "ADEQUATE",
                         }
                     ]
-                    turn["proposal"] = {
-                        "decision": "CONCLUDE",
+                    turn["action"] = {
+                        "kind": "CONCLUDE",
                         "case_revision": inputs["case_revision"],
                         "scope_revision": inputs["scope_revision"],
                         "evidence_version": inputs["evidence_version"],

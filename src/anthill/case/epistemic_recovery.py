@@ -88,7 +88,7 @@ def recover_epistemic_projection(
                             for row in cast(list[JsonValue], payload.get("hypotheses", []))
                             if isinstance(row, dict)
                         ],
-                    }, revision=revision, legacy_questions="question_schema_version" not in payload)
+                    }, revision=revision, legacy_questions=(payload.get("question_schema_version") or 0) < 3)
                 else:
                     history_valid = False
                     limitations.append(f"LEGACY_TURN_REVISION_UNAVAILABLE:{index}")

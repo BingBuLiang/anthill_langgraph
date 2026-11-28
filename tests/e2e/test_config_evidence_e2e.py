@@ -498,7 +498,10 @@ async def test_live_observed_route_prefix_reaches_policy_finding(tmp_path: Path)
                 assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
                 return schema.model_validate({
                     "hypotheses": hypotheses, "critical_unknowns": [],
-                    "abstain": "The observed route was evaluated. Live arrival remains unknown.",
+                    "action": {
+                        "kind": "ABSTAIN",
+                        "reason": "The observed route was evaluated. Live arrival remains unknown.",
+                    },
                 })
             target = {"device": "ISP", "vrf": "default", "afi_safi": "ipv4"}
             operation = "READ_BGP_ROUTE"
@@ -520,21 +523,17 @@ async def test_live_observed_route_prefix_reaches_policy_finding(tmp_path: Path)
                 "hypotheses": hypotheses,
                 "critical_unknowns": [{
                     "ref": "U1", "question": "Check the route observation or policy behavior.",
-                    "hypothesis_refs": ["H1"], "observation_operation": operation,
+                    "hypothesis_refs": ["H1"],
                 }],
-                "verify_hypothesis": {
-                    "requested_operation": operation, "targets": [target],
-                    "goal": {
-                        "goal_id": f"observed-route:{revision}", "case_id": case_id,
-                        "diagnosis_revision": revision,
-                        "question": "Check the delegated observable.",
-                        "purpose": "DISCOVER_DEPENDENCY",
-                        "requested_scope_ref": context.investigation_scope.scope_id,
-                        "evaluation_context_ref": f"eval:{case_id}",
-                        "critical_unknown_refs": ["U1"],
-                        "expected_decision_impact": "Compare evidence across the relevant segment.",
-                        "route_input_evidence_ref": chosen_ref,
-                    },
+                "action": {
+                    "kind": "VERIFY_FORMAL",
+                    "requested_operation": operation,
+                    "targets": [target],
+                    "question": "Check the delegated observable.",
+                    "purpose": "DISCOVER_DEPENDENCY",
+                    "critical_unknown_refs": ["U1"],
+                    "expected_decision_impact": "Compare evidence across the relevant segment.",
+                    "route_input_evidence_ref": chosen_ref,
                 },
             })
 

@@ -4,6 +4,7 @@ from enum import StrEnum
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
@@ -29,13 +30,29 @@ class PathGoal(StrictModel):
     @model_validator(mode="after")
     def validate_endpoints(self) -> Self:
         if (self.target is None) == (self.target_prefix_list is None):
-            raise ValueError("provide one object target or a named prefix-list target")
+            raise PydanticCustomError(
+                "scoping_path_target_exclusive",
+                "Provide either target or target_prefix_list (not both).",
+                {"field": "target"},
+            )
         if self.target_prefix_list and self.kind is not PathKind.CONFIGURATION_DEPENDENCY:
-            raise ValueError("a prefix-list target requires a configuration investigation")
+            raise PydanticCustomError(
+                "scoping_path_prefix_list_kind",
+                "target_prefix_list requires kind=CONFIGURATION_DEPENDENCY.",
+                {"field": "kind"},
+            )
         if self.policy_stage and self.kind is not PathKind.CONFIGURATION_DEPENDENCY:
-            raise ValueError("policy stage requires a configuration investigation")
+            raise PydanticCustomError(
+                "scoping_path_policy_stage_kind",
+                "policy_stage requires kind=CONFIGURATION_DEPENDENCY.",
+                {"field": "policy_stage"},
+            )
         if self.target == self.start:
-            raise ValueError("path endpoints must be distinct")
+            raise PydanticCustomError(
+                "scoping_path_distinct_endpoints",
+                "Path start and target endpoints must be distinct.",
+                {"field": "target"},
+            )
         return self
 
 
