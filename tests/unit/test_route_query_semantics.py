@@ -529,6 +529,79 @@ def test_checker_resolves_host_prefix_covering_witness() -> None:
     assert outcome.negative_evidence_refs == ()
 
 
+@pytest.mark.parametrize(("variant", "truth"), [
+    ("present", TruthValue.TRUE),
+    ("absent", TruthValue.FALSE),
+    ("partial_absence", TruthValue.UNKNOWN),
+    ("wrong_peer", TruthValue.UNKNOWN),
+    ("wrong_view", TruthValue.UNKNOWN),
+    ("legacy_selection", TruthValue.UNKNOWN),
+    ("wrong_parser", TruthValue.UNKNOWN),
+])
+def test_pre_policy_membership_proves_only_the_observed_peer_view(variant, truth) -> None:
+    request = pre_policy_request("10.10.10.0/24")
+    command = compile_read(request)
+    has_route = variant not in {"absent", "partial_absence"}
+    payload = parse_read(command, received_routes(*(["10.10.10.0/24"] if has_route else [])))
+    assert payload["selection"] == "any"
+    capability = _route_capability()
+    (draft,) = capability.interpret_payload(request, payload).evidence
+    assert draft.fact["selection"] == "any"
+    subject = BgpRouteIdentity(
+        device="CE", vrf="default", afi_safi="ipv4",
+        table="adj_rib_in_pre_policy", peer="192.0.2.6", prefix=IPv4Network("10.10.10.0/24"),
+    )
+    target = subject
+    if variant == "wrong_peer":
+        target = subject.model_copy(update={"peer": "192.0.2.10"})
+    if variant == "wrong_view":
+        target = subject.model_copy(update={"table": "adj_rib_out"})
+
+    fact = dict(draft.fact)
+    if variant == "legacy_selection":
+        fact.pop("selection")
+    coverage = draft.coverage
+    if variant == "partial_absence":
+        coverage = coverage.model_copy(update={"completeness": CoverageCompleteness.PARTIAL})
+    record = EvidenceRecord(
+        evidence_id="route-input", observation_id="received-routes", case_id=CASE_ID,
+        subject_key=draft.subject_key, fact=fact, coverage=coverage,
+        version=VersionAnchor(observed_at=TIME, config_epoch="C1", state_epoch="S1"),
+        origin=draft.origin, parser_version=capability.parser_version,
+        semantic_model_version=capability.semantic_model_version,
+    )
+    outcome = check_exists(
+        target, ExistsArgs(selection="any"), EvidenceBundle(CASE_ID, (record,)),
+        EvaluationContext(
+            config_epoch="C1", state_epoch="S1",
+            checker_model_version=capability.semantic_model_version,
+        ),
+        parser_versions={"other"} if variant == "wrong_parser" else {capability.parser_version},
+    )
+    assert outcome.predicate_truth is truth
+
+
+def test_exact_route_observation_matches_the_assignment_selector() -> None:
+    from anthill.case.orchestration.verification_admission import observation_target
+
+    request = pre_policy_request("10.10.10.0/24")
+    target = observation_target(request)
+    assert target is not None
+    assert target.table == "adj_rib_in_pre_policy"
+    assert target.peer == "192.0.2.6"
+    assert target.prefix == "10.10.10.0/24"
+    covering = request.model_copy(update={
+        "args": request.args | {"semantics": "covering_prefixes"},
+    })
+    assert observation_target(covering) is None
+
+
+def test_malformed_received_routes_view_cannot_prove_absence() -> None:
+    command = compile_read(pre_policy_request("10.10.10.0/24"))
+    with pytest.raises(ValueError, match="unrecognised prefix"):
+        parse_read(command, b'{"receivedRoutes":{"malformed":{}}}')
+
+
 @pytest.mark.parametrize(("variant", "error"), [
     ("actual", None),
     ("what_if", None),

@@ -1,10 +1,16 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 
 READ_CLI = "READ_CLI"
+BGP_PRE_POLICY_TABLE = "adj_rib_in_pre_policy"
+
+
+def bgp_route_selection(table: str) -> Literal["selected", "any"]:
+    """Map the route view to the selection semantics supported by its evidence."""
+    return "any" if table == BGP_PRE_POLICY_TABLE else "selected"
 
 
 class ReadScope(StrictModel):

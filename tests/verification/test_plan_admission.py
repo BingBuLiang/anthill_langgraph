@@ -14,8 +14,11 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     BudgetResource,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    NegativeProofStatus,
 )
-from anthill.contracts.evidence import EvaluationContext
+from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.goals import EvaluateAction, VerificationGoal
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
@@ -182,6 +185,45 @@ def host() -> dict[str, Any]:
 
 def evaluation(*claims) -> EvaluateAction:
     return EvaluateAction.model_validate({"kind": "EVALUATE", "claims": list(claims)})
+
+
+@pytest.mark.parametrize(("delivered", "completeness", "expected_domain"), [
+    (True, CoverageCompleteness.COMPLETE, "route-domain"),
+    (False, CoverageCompleteness.COMPLETE, None),
+    (True, CoverageCompleteness.PARTIAL, None),
+])
+def test_scoped_absence_reuses_only_a_delivered_closed_domain(
+    host, delivered, completeness, expected_domain,
+) -> None:
+    evidence = EvidenceRecord(
+        evidence_id="ev:route", observation_id="obs:route", case_id=host["case"].case_id,
+        subject_key="route-domain", fact={"present": False, "prefix": PREFIX},
+        coverage=Coverage(
+            domain="route-domain", completeness=completeness,
+            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+        ),
+        version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
+        origin=EvidenceOrigin.OBSERVED_STATE, parser_version="frr",
+        semantic_model_version="bgp-v1",
+    )
+    proposal = EvaluateAction.model_validate({
+        "kind": "EVALUATE", "assessments": [{
+            "statement": "The target prefix is absent from the observed route view.",
+            "assessment": "SUPPORTED", "tier": 2, "conclusion_scope": "CE target route",
+            "evidence_refs": [evidence.evidence_id],
+            "explanation": "The scoped route observation reports absence.",
+        }],
+    })
+    result = admit_verification_plan(
+        proposal, **host, available_evidence=(evidence,),
+        delivered_evidence_refs=(evidence.evidence_id,) if delivered else (),
+    )
+    if not delivered:
+        assert not result.accepted_assessments
+        assert [issue.code for issue in result.rejected_assessments] == ["EVIDENCE_NOT_DELIVERED"]
+        return
+    (accepted,) = result.accepted_assessments
+    assert accepted.proposal.absence_domain == expected_domain
 
 
 def test_f1_semantic_candidates_are_admitted_independently(host) -> None:

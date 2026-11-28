@@ -207,7 +207,7 @@ class VerificationHost:
         self._interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None
         self._assessment_span_basis: Callable[[str], bool] | None = None
         self._assessment_window: Callable[[str], str] | None = None
-        self._delivered_evidence_refs: Callable[[], Collection[str]] = lambda: ()
+        self._delivered_evidence_refs: Callable[[], Collection[str]] | None = None
         self._delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {}
         self._assessment_context: Callable[
             [tuple[AssessmentRecord, ...], datetime], AssessmentContext
@@ -424,7 +424,7 @@ class VerificationHost:
         finding_check: Callable[[AssessmentProposal], bool] | None = None,
         span_basis: Callable[[str], bool] | None = None,
         assessment_window: Callable[[str], str] | None = None,
-        delivered_evidence_refs: Callable[[], Collection[str]] = lambda: (),
+        delivered_evidence_refs: Callable[[], Collection[str]] | None = None,
         delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {},
         interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None,
         interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None,
@@ -549,7 +549,9 @@ class VerificationHost:
             assessment_finding_check=self._assessment_finding_check,
             assessment_span_basis=self._assessment_span_basis,
             assessment_window=self._assessment_window,
-            delivered_evidence_refs=self._delivered_evidence_refs(),
+            delivered_evidence_refs=(
+                self._delivered_evidence_refs() if self._delivered_evidence_refs else None
+            ),
             delivered_finding_claims=self._delivered_finding_claims(),
             interpretation_span_refs=(
                 self._interpretation_span_refs() if self._interpretation_span_refs else None

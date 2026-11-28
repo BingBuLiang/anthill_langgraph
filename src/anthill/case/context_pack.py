@@ -302,7 +302,7 @@ def build_context_pack(
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
             detail_requested=record.evidence_id in detail_ids,
         )
-        for record in evidence[:limit]
+        for record in evidence[: selection.evidence_max_items or limit]
     )
 
     if read_feedback:

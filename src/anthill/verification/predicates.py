@@ -66,7 +66,6 @@ from anthill.verification.args import (
 )
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
 from anthill.verification.objects import ObjectSchemaRegistry, RoutingPolicyIdentity
-from anthill.verification.route_support import ROUTE_SELECTION_CONTRACTS
 from anthill.verification.semantics import SemanticModelDescriptor
 
 #: 注册键：一条谓词在一个对象类型上的证明义务。
@@ -226,11 +225,12 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             acquisition_operations=(READ_BGP_ROUTE,),
             evidence_model_version=SEMANTIC_MODEL_VERSION,
             proof_scope=(
-                f"Route proof supports selection: {', '.join(sorted(ROUTE_SELECTION_CONTRACTS))}. "
+                "Use selection=any for adj_rib_in_pre_policy membership; other views use selected. "
+                "Pre-policy membership observes receiver input only. "
                 "For a destination address use a host prefix (/32 or /128) to test coverage. "
                 "A network prefix tests an exact match."
             ),
-            checker_version="2",
+            checker_version="3",
         )
     )
     registry.register(
@@ -242,8 +242,7 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             acquisition_operations=(READ_IP_ROUTE,),
             evidence_model_version=IP_ROUTE_SEMANTIC_MODEL_VERSION,
             proof_scope=(
-                "Installed zebra IP RIB / Linux FIB. Route proof supports selection: "
-                f"{', '.join(sorted(ROUTE_SELECTION_CONTRACTS))}."
+                "Installed zebra IP RIB / Linux FIB. Route proof supports selection=selected."
             ),
             checker_version="2",
         )

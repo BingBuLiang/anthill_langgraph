@@ -24,7 +24,14 @@ from anthill.case.orchestration.assessment_aggregation import (
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, PredicateName
+from anthill.contracts.enums import (
+    BudgetResource,
+    CaseStatus,
+    EvidenceOrigin,
+    ObjectType,
+    PredicateName,
+    PrefixQuerySemantics,
+)
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
@@ -282,7 +289,7 @@ def admit_verification_plan(
     assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None,
     assessment_span_basis: Callable[[str], bool] | None = None,
     assessment_window: Callable[[str], str] | None = None,
-    delivered_evidence_refs: Collection[str] = (),
+    delivered_evidence_refs: Collection[str] | None = None,
     delivered_finding_claims: Mapping[str, AtomicClaim] | None = None,
     interpretation_span_refs: Mapping[str, Collection[str]] | None = None,
     interpretation_basis_digests: Mapping[str, str] | None = None,
@@ -547,7 +554,7 @@ def _admit_assessments(
     finding_check: Callable[[AssessmentProposal], bool] | None,
     span_basis: Callable[[str], bool] | None,
     assessment_window: Callable[[str], str] | None,
-    delivered_evidence_refs: Collection[str],
+    delivered_evidence_refs: Collection[str] | None,
     delivered_finding_claims: Mapping[str, AtomicClaim],
     interpretation_span_refs: Mapping[str, Collection[str]] | None,
     interpretation_basis_digests: Mapping[str, str],
@@ -577,6 +584,7 @@ def _admit_assessments(
     case_evidence_ids = set(case_evidence)
     if evidence_refs is not None:
         case_evidence_ids = case_evidence_ids & set(evidence_refs)
+    delivered_evidence_ids = set(delivered_evidence_refs or ())
     previous = {row.premise_id: row for row in history if row.premise_id is not None}
     known_assessments = {row.assessment_id: row for row in history}
     plan_class = next(
@@ -642,7 +650,7 @@ def _admit_assessments(
 
         refs = item.basis_refs
         if refs:
-            cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_refs)
+            cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_ids)
             cited_findings = tuple(ref for ref in refs if ref in delivered_finding_claims)
             cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
             claims = tuple(delivered_finding_claims[ref] for ref in cited_findings)
@@ -771,6 +779,20 @@ def _admit_assessments(
                 )
             )
             continue
+        if delivered_evidence_refs is not None and (
+            undelivered := tuple(sorted(set(item.evidence_refs) - delivered_evidence_ids))
+        ):
+            rejected.append(AdmissionIssue(
+                "EVIDENCE_NOT_DELIVERED",
+                "Use an Evidence ID delivered in context.evidence_summary or fetch its fact.",
+                index,
+                reference_issue=VerificationReferenceIssue(
+                    field=f"action.assessments[{index}].evidence_refs",
+                    code="EVIDENCE_NOT_DELIVERED", invalid_refs=undelivered,
+                    reference_source="context.evidence_summary or delivered normalized evidence",
+                ),
+            ))
+            continue
 
         if invalid_findings := tuple(sorted(set(item.finding_refs) - finding_ids)):
             rejected.append(
@@ -834,6 +856,18 @@ def _admit_assessments(
                 index,
             ))
             continue
+        if not direct and item.absence_domain is None and item.assessment == "SUPPORTED":
+            # A scoped assessment can reuse the domain of its sole delivered
+            # negative observation without copying the serialized selector.
+            domains = {
+                record.coverage.domain
+                for ref in set(item.evidence_refs) & delivered_evidence_ids
+                if (record := case_evidence[ref]).origin is EvidenceOrigin.OBSERVED_STATE
+                and record.fact.get("present") is False
+                and record.coverage.can_prove_absence(record.coverage.domain)
+            }
+            if len(domains) == 1:
+                item = item.model_copy(update={"absence_domain": next(iter(domains))})
         if item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED":
             if item.absence_domain is not None and not (
                 item.finding_refs or any(
@@ -1334,7 +1368,11 @@ def observation_target(request: ReadRequest) -> InvestigationTarget | None:
     """Map the actual query scope without borrowing selectors from a premise."""
     if request.operation in {READ_CLI, READ_DEVICE_CONFIG, READ_VRRP_STATUS}:
         return InvestigationTarget(device=request.device) if request.scope == ReadScope() else None
-    if request.args.get("semantics", "EXACT_PREFIX") != "EXACT_PREFIX":
+    prefix_semantics = request.args.get("semantics", PrefixQuerySemantics.EXACT_PREFIX)
+    if (
+        not isinstance(prefix_semantics, str)
+        or prefix_semantics.casefold() != PrefixQuerySemantics.EXACT_PREFIX
+    ):
         return None
     return _read_target(request.device, request.scope, request.args)
 

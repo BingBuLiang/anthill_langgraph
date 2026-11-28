@@ -56,7 +56,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.network import ReadRequest, ReadScope, bgp_route_selection
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.evidence.applicability import config_facts_can_be_combined
 from anthill.network.capabilities import (
@@ -98,11 +98,7 @@ from anthill.verification.objects import (
 )
 from anthill.verification.peer_support import PeerAttributeSupport, read_peer_attribute
 from anthill.verification.predicates import PredicateRegistry, PredicateSpec, build_first_registry
-from anthill.verification.route_support import (
-    ROUTE_SELECTION_CONTRACTS,
-    ip_route_support,
-    route_support,
-)
+from anthill.verification.route_support import ip_route_support, route_support
 
 
 class RequirementRole(StrEnum):
@@ -677,16 +673,15 @@ class BgpRouteRequirementRule:
 
         - 只支持单前缀查询，不支持分页或多前缀查询；查询语义按前缀性质确定：
           宿主前缀（IPv4 `/32`、IPv6 `/128`）按 `COVERING_PREFIXES` 读、
-          真实网络前缀按 `EXACT_PREFIX` 读（仅 `loc_rib` 视图；逐 Peer 视图统一
-          按 `EXACT_PREFIX` 读——它们读的是该邻居的完整集合，不存在 /32 退化
-          查询陷阱）；
+          真实网络前缀按 `EXACT_PREFIX` 读。逐 Peer 视图读取该邻居的集合后，
+          根据请求选择匹配的前缀；
         - 四种视图（`loc_rib` / `adj_rib_out` / `adj_rib_in_pre_policy` /
           `adj_rib_in_post_policy`）Pilot-B 起均可由 `READ_BGP_ROUTE` 观察；
           逐 Peer 视图的 Peer 选择子进入查询参数（`args.peer`）与覆盖域。
           若某视图当前没有能力或设备不支持（如 soft-reconfiguration 未开启），
           `_route_queries` 产出无候选 + 明确缺口，**决不**用 Loc-RIB 的证明计划
           顶替——那样读回来的证据 domain 必然不匹配，白读一次还误导；
-        - 只支持 `ROUTE_SELECTION_CONTRACTS` 中已定义证明条件的 selection；
+        - 入向前集合成员使用 `any`；其他视图沿用 `selected`；
         - 不判定正反证据之间的冲突，联合一致性留给 Checker。
 
         Args:
@@ -721,23 +716,22 @@ class BgpRouteRequirementRule:
         # 视图当前没有能力（或设备不支持，如 soft-reconfiguration 未开启），
         # `_route_queries` 自然产出无候选 + 明确缺口，而不是退化成一次 Loc-RIB 读取。
         #
-        # 逐 Peer 视图统一使用 `EXACT_PREFIX` 语义（读该邻居完整集合做成员判定，
-        # 见 `BgpRouteScope` 校验）。
-        # Γ 只对 selected 定义了证据语义；即使某个能力支持 any，也不能因此
-        # 把按 selected 语义采集的证据复用于 any。
-        if args.selection not in ROUTE_SELECTION_CONTRACTS:
+        selection = bgp_route_selection(subject.table)
+        if args.selection != selection:
             return EvidenceRequirementPlan(
                 positive_proof_needs=[witness],
                 negative_proof_needs=[absence],
                 missing_needs=[witness, absence],
-                unresolved_reason=f"No route evidence contract covers selection={args.selection}.",
+                unresolved_reason=(
+                    f"No route evidence contract covers selection={args.selection} "
+                    f"in {subject.table}; this view supports selection={selection}."
+                ),
             )
 
         route_capabilities = [
             capability
             for operation in sorted(capabilities.operations)
             if isinstance(capability := capabilities.get(operation), BgpRouteCapability)
-            and capability.selection == args.selection
         ]
         # 白名单只由**已知的** parser 版本构成：
         # - 调用方显式给了 `parser_version`：就用它；
@@ -950,7 +944,7 @@ class IpRouteRequirementRule:
             reason=f"Confirm no matching path with selection={args.selection} in the complete "
             "closed-world domain.",
         )
-        if args.selection not in ROUTE_SELECTION_CONTRACTS:
+        if args.selection != "selected":
             return EvidenceRequirementPlan(
                 positive_proof_needs=[witness],
                 negative_proof_needs=[absence],

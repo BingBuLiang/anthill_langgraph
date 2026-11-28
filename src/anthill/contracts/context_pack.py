@@ -41,6 +41,7 @@ class ContextPackFocus(StrictModel):
     evidence_detail_ids: tuple[FocusRef, ...] = ()
     relation_refs: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
+    evidence_max_items: int | None = Field(default=None, ge=1, le=100)
 
 
 class ContextEpochs(StrictModel):

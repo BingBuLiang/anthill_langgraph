@@ -39,8 +39,8 @@ a.\mathrm{selection}\in\mathcal C_{\mathrm{sel}}, & (1)\\
 \end{cases}
 \]
 
-其中 $\mathcal C_{\mathrm{sel}}=\{\mathrm{selected}\}$ 是**当前已声明证明契约**的 selection 集合
-（`ROUTE_SELECTION_CONTRACTS`）。
+其中 $\mathcal C_{\mathrm{sel}}$ 由视图决定。入向前使用集合成员语义 `any`，
+其余视图沿用 `selected`。
 
 第 (1)～(6) 条回答“这条证据谈的是不是同一个命题”，
 第 (7) 条回答“它是否属于同一个 Case、同一个主体、同一个目标时间与同一组配置/状态 Epoch，
@@ -99,7 +99,7 @@ a.\mathrm{selection}\in\mathcal C_{\mathrm{sel}}, & (1)\\
 
 本模块**已实现**：
 
-- 精确前缀、单表（`loc_rib`）、单 selection 契约（`selected`）的对齐；
+- 前缀查询范围、路由视图及对应选路语义的对齐；
 - Case / 主体键 / 目标时间 / 配置 Epoch / 状态 Epoch / 语义模型版本的适用性过滤；
 - 正向见证与“完全覆盖 + 闭域”负向证明的区分。
 
@@ -122,6 +122,7 @@ from typing import Protocol
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
+from anthill.contracts.network import bgp_route_selection
 from anthill.evidence.applicability import assess_applicability_detail
 from anthill.evidence.coverage import can_prove_absence
 from anthill.verification.args import ExistsArgs
@@ -141,17 +142,6 @@ class _RouteEvidenceSubject(Protocol):
     """
 
     prefix: RoutePrefix
-
-# 当前**已定义证明契约**的路由选取语义集合（设计文档 4.4 的 $\mathcal C_{\mathrm{sel}}$）。
-#
-# 只有 `selected` 具备明确的证据语义：一条“被选中的路由”记录既能证明存在，
-# 也能在闭域完全覆盖下证明不存在。`ExistsArgs.selection` 还允许 `"any"`
-# （任意候选路径），但“任意候选路径为空”尚未定义负向证明契约，
-# 因此 `any` 不属于本集合：一旦 selection 不在集合内，本模块对所有记录一律返回 `None`，
-# 由 Checker 给出 `UNKNOWN` 并附明确原因，而不是把 `selected` 语义下的证据
-# 借用于 `any`，也不是把 `any` 的空结果当作“不存在”。
-ROUTE_SELECTION_CONTRACTS = frozenset({"selected"})
-
 
 def route_support(
     record: EvidenceRecord,
@@ -251,6 +241,7 @@ def route_support_detail(
         case_id=case_id,
         parser_versions=parser_versions,
         domain=domain,
+        selection=bgp_route_selection(subject.table),
     )
 
 
@@ -311,6 +302,7 @@ def _route_evidence_support(
     case_id: str,
     parser_versions: Set[str] | None,
     domain: str,
+    selection: str = "selected",
 ) -> tuple[bool | None, str | None]:
     r"""BGP / IP 路由证据共享的支撑判定内核。`domain` 由调用方按对象身份计算。
 
@@ -330,7 +322,7 @@ def _route_evidence_support(
     if record.fact.get("prefix") != str(subject.prefix):
         return None, "CHECKER.OBJECT_IDENTITY_MISMATCH"
     if (
-        args.selection not in ROUTE_SELECTION_CONTRACTS
+        args.selection != selection
         or record.fact.get("selection", "selected") != args.selection
     ):
         return None, "CHECKER.UNSUPPORTED_SEMANTIC_FEATURE"

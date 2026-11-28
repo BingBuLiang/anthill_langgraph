@@ -31,7 +31,7 @@ class ExistsArgs(PredicateArgs):
 
     用于声明存在性检查的选路/匹配范围。例如在 BGP Loc-RIB 中：
     - `"selected"`：仅检查当前被选中的最佳/优选（Best / Active）路由；
-    - `"any"`：检查是否存在任意匹配该前缀的有效候选路径（即使未被优选）。
+    - `"any"`：检查所指视图内是否存在任意匹配项。BGP 入向前集合的成员关系不要求路径已优选。
 
     Attributes:
         selection: 路径选择筛选模式，默认为 `"selected"`。

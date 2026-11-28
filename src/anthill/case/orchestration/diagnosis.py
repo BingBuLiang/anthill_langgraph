@@ -1318,6 +1318,7 @@ async def run_diagnosis(
         projection_access = role_access if goal else access
         focus = ContextPackFocus(
             object_hints=goal_hints,
+            evidence_max_items=24 if goal is None else None,
             relation_refs=relation_refs,
             evidence_detail_ids=tuple(dict.fromkeys((
                 *(ref for ref in scoping_evidence if ref in active_ids),
@@ -1684,10 +1685,11 @@ async def run_diagnosis(
                     or not question_basis_is_current(basis, terminal, verify_span=True)
                 ):
                     raise ContractViolation(
-                        f"INVALID_QUESTION_ANSWER_BASIS: {basis}; cite delivered current material. "
-                        "An archived CLI observation is metadata until a substantive window is delivered. "
-                        "Use only the direct report basis_ref for the linked question if available, "
-                        "or keep the question OPEN if material is still missing"
+                        f"INVALID_QUESTION_ANSWER_BASIS: {basis}. Cite the active Evidence ID "
+                        "from the delivered fact, the receipt_id of a substantive raw window, "
+                        "or the direct report basis_ref for this question. A failed or "
+                        "unsupported read supplies a limitation. Keep the question OPEN "
+                        "when the fact is still missing."
                     )
                 grounds.append(basis)
             data = item.model_dump(mode="json", exclude_none=True)
@@ -3305,6 +3307,7 @@ async def run_diagnosis(
                 retained_spans=verifier_access.spans(limit=None) if verifier_access else (),
                 focus=ContextPackFocus(
                     object_hints=tuple(sorted(assignment.granted_scope.devices)),
+                    evidence_max_items=24,
                     evidence_detail_ids=tuple(
                         ref for ref in (*goal.evidence_refs, *(
                             verifier_feedback.evidence_refs if verifier_feedback else ()

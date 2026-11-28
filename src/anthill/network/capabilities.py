@@ -42,7 +42,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import ConfigPath, Coverage
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import ReadRequest, bgp_route_selection
 from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config
@@ -587,37 +587,16 @@ class BgpRouteScope(BgpRouteArgs):
 
 
 class BgpRouteEntry(StrictModel):
-    r"""`READ_BGP_ROUTE` 结果中的单条路由条目。
-
-    **selected 响应契约**
-
-    当前能力只承诺读取 Loc-RIB 中被优选（best/selected）的路由。因此：
-
-    1. 适配器返回的每个条目都必须对应一条 selected 路由；
-    2. `selected` 显式为 `False` 的条目不是本能力允许的结果，构造时直接失败；
-    3. 该字段缺省为 `True`，表示“在该能力契约下，返回条目按定义就是 selected”。
-
-    第 3 点不是把任意路径偷换成 selected，而是把“本操作只返回 selected”
-    写成能力契约。若要读取任意候选路径，必须新增能力声明与相应证据语义。
-
-    Attributes:
-        prefix: 匹配的网络前缀。
-        selected: 是否为 Loc-RIB 优选路径；本能力只接受 `True`。
-    """
+    """A matching prefix with a best-path marker only where the view supplies one."""
 
     prefix: RoutePrefix
-    selected: Literal[True] = True
+    selected: Literal[True] | None = True
 
     @field_validator("selected", mode="before")
     @classmethod
-    def require_selected_route(cls, value: object) -> object:
-        r"""拒绝任何非 `True` 的选路标记，包括 `False`、`0`/`1` 与字符串。
-
-        使用 `is True` 而不是真值判断，避免适配器把“非优选路径”或
-        数值型标志混入 selected 结果。
-        """
-        if value is not True:
-            raise ValueError("only selected routes are supported")
+    def validate_selected_marker(cls, value: object) -> object:
+        if value is not True and value is not None:
+            raise ValueError("expected true or an unavailable selection marker")
         return value
 
 
@@ -630,14 +609,14 @@ class BgpRouteResponse(StrictModel):
     **不变量**
 
     1. 实际采集作用域必须与请求作用域完全一致；
-    2. `selection` 只能是 `selected`；本能力不支持 `any`；
-    3. 每条路由条目都必须是 selected 路径；
+    2. 入向前视图使用 `any` 表达集合成员，其他视图沿用 `selected`；
+    3. 路由条目的选路标记必须匹配视图语义；
     4. `completeness` 只描述本次覆盖，不自动等于闭域负向证明能力；
     5. Epoch 允许未知，但未知不能解释为与任意版本兼容。
 
     Attributes:
         scope: 适配器实际采集的 BGP 路由多维作用域。
-        selection: 结果对应的选路语义；当前只允许 `selected`。
+        selection: 结果对应的视图选路语义。
         routes: 采集到的路由条目列表。
         completeness: 覆盖完整度（`COMPLETE`、`PARTIAL`、`UNKNOWN`）。
         config_epoch: 设备当前的配置 Epoch 标识。
@@ -645,7 +624,7 @@ class BgpRouteResponse(StrictModel):
     """
 
     scope: BgpRouteScope
-    selection: Literal["selected"] = "selected"
+    selection: Literal["selected", "any"] = "selected"
     routes: list[BgpRouteEntry]
     completeness: CoverageCompleteness = CoverageCompleteness.UNKNOWN
     config_epoch: str | None = Field(default=None, min_length=1)
@@ -716,10 +695,8 @@ class BgpRouteCapability(StrictModel):
     4. **能力不执行查询**：本类只描述请求/结果 Schema 与适配器承诺；
        `interpret_payload` 只产生事实草稿，不写 Ledger，也不生成
        `ObservationRecord` 或 `EvidenceRecord`。
-    5. **当前只支持优选路由**：`selection = selected` 表示本能力只承诺读取
-       Loc-RIB 中被优选的最佳路由；结果载荷也必须声明 `selection=selected`
-       且每条路由为 selected。若要支持 `EXISTS(..., selection="any")`，
-       需要新的能力声明与证据语义，不能直接复用本类。
+    5. 入向前视图的成员关系使用 `any`，不表达优选、策略执行或安装状态。
+       其他视图沿用原有的 `selected` 契约。
 
     **特别不能混同的事**
 
@@ -738,9 +715,6 @@ class BgpRouteCapability(StrictModel):
     """
 
     operation: ClassVar[str] = READ_BGP_ROUTE
-    # 当前能力只承诺读取 Loc-RIB 中被优选（selected）的路由；
-    # "any" 需要新的能力声明与相应证据语义。
-    selection: ClassVar[str] = "selected"
     response_model: ClassVar[type[StrictModel]] = BgpRouteResponse
     evidence_kind: ClassVar[str] = "bgp-route"
     # 证据描述 BGP Loc-RIB；发现规划据此只在任务指向 BGP 时才考虑本能力。
@@ -818,7 +792,7 @@ class BgpRouteCapability(StrictModel):
         1. 先校验请求作用域，再用 `BgpRouteResponse` 校验结果 Schema；
         2. 结果作用域必须与请求作用域完全一致，且每条条目的前缀必须满足
            请求所声明查询语义的相对关系（精确相等 / 覆盖 / 更具体 / 整表）；
-        3. `selection` 必须是 `selected`，路由条目必须是 selected 路径；
+        3. 结果的选路语义与路径标记必须符合当前视图；
         4. 有路由 = 正向存在见证；无路由只有在
            `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
         5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失；
@@ -834,17 +808,19 @@ class BgpRouteCapability(StrictModel):
 
         Raises:
             ContractViolation: 请求作用域非法、载荷不符合结果 Schema、
-                响应越界或选路语义不是 `selected` 时。
+                响应越界或选路语义与视图不符时。
         """
         scope = self.requested_scope(request)
         try:
             body = BgpRouteResponse.model_validate(payload)
         except ValidationError as exc:
             raise ContractViolation("invalid BGP route response or request") from exc
-        if body.selection != self.selection:
-            raise ContractViolation(
-                f"invalid BGP route response or request: selection must be {self.selection}"
-            )
+        selection = bgp_route_selection(scope.table)
+        if body.selection != selection:
+            raise ContractViolation(f"selection must be {selection} for {scope.table}")
+        selected_marker = True if selection == "selected" else None
+        if any(route.selected is not selected_marker for route in body.routes):
+            raise ContractViolation(f"invalid path selection marker for {scope.table}")
         if body.scope != scope:
             raise ContractViolation("response outside the requested route scope")
         if any(not _route_matches_semantics(scope, route.prefix) for route in body.routes):
@@ -881,6 +857,7 @@ class BgpRouteCapability(StrictModel):
                 subject_key=scope.domain,
                 fact={
                     "prefix": str(scope.prefix), "present": present,
+                    **({"selection": selection} if selection == "any" else {}),
                     **({"observed_prefixes": sorted({str(route.prefix) for route in body.routes})}
                        if present else {}),
                 },
@@ -922,6 +899,8 @@ class BgpRouteCapability(StrictModel):
         present = fact.get("present")
         if isinstance(present, bool):
             fields["present"] = present
+        if fact.get("selection") == "any":
+            fields["selection"] = "any"
         observed = fact.get("observed_prefixes")
         if isinstance(observed, list) and all(isinstance(item, str) for item in observed):
             fields["observed_prefixes"] = observed[:limit]

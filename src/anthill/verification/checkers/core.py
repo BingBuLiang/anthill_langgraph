@@ -20,8 +20,7 @@ Checker 只消费 `EvidenceBundle` 中既有记录，不通过设备网关发起
 
 **当前实现范围**
 
-- `EXISTS`（目标：BGP Loc-RIB 精确前缀存在性），只支持
-  `ROUTE_SELECTION_CONTRACTS` 声明的 selection 语义；
+- `EXISTS`（BGP / IP 路由存在性）按视图、前缀查询范围及选路语义裁决；
 - `EQUALS`（目标：BGP Peer 的 `session_state`），本轮只覆盖单对象属性型谓词，
   只有 `PEER_EQUALS_ATTRIBUTES` 里的属性可裁决。
 

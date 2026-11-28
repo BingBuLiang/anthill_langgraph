@@ -521,7 +521,7 @@ def per_peer_view_claim(view: str = "adj_rib_in_post_policy") -> AtomicClaim:
             | {"table": view, "peer": "192.0.2.1"},
         ),
         scope=ClaimScope(device=IDENTITY.device),
-        args={"selection": "selected"},
+        args={"selection": "any" if view == "adj_rib_in_pre_policy" else "selected"},
     )
 
 
@@ -584,7 +584,7 @@ def test_per_peer_host_prefix_is_planned_as_covering_like_the_checker() -> None:
             },
         ),
         scope=ClaimScope(device=IDENTITY.device),
-        args={"selection": "selected"},
+        args={"selection": "any"},
     )
     plan = EvidenceRequirementResolver(capabilities()).resolve(
         host_claim, EVALUATION, case_id=CASE_ID, evidence=[]

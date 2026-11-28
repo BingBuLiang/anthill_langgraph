@@ -90,7 +90,12 @@ from anthill.contracts.enums import (
     PrefixQuerySemantics,
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.network import (
+    BGP_PRE_POLICY_TABLE,
+    ReadRequest,
+    ReadScope,
+    bgp_route_selection,
+)
 
 READ_BGP_PEER_STATUS: Final = "READ_BGP_PEER_STATUS"
 READ_BGP_ROUTE: Final = "READ_BGP_ROUTE"
@@ -1339,6 +1344,8 @@ def _parse_route_view(command: FrrCommand, payload: dict[str, Any]) -> dict[str,
         try:
             network = _canonical_network(key)
         except ValueError:
+            if table == BGP_PRE_POLICY_TABLE:
+                raise ValueError("unrecognised prefix in received-routes view") from None
             # 集合里一条畸形键不影响成员判定；跳过不整体失败。
             continue
         if network.version != prefix.version:
@@ -1351,7 +1358,11 @@ def _parse_route_view(command: FrrCommand, payload: dict[str, Any]) -> dict[str,
             raise ValueError(f"BGP {table} view path for {key} is not recognisable")
         matched.append(str(network))
 
-    routes_out = [{"prefix": str(network)} for network in sorted(set(matched))]
+    selection = bgp_route_selection(table)
+    route_fields = {"selected": None} if table == BGP_PRE_POLICY_TABLE else {}
+    routes_out = [
+        {"prefix": str(network), **route_fields} for network in sorted(set(matched))
+    ]
     return {
         "scope": {
             "device": command.device,
@@ -1362,7 +1373,7 @@ def _parse_route_view(command: FrrCommand, payload: dict[str, Any]) -> dict[str,
             "prefix": prefix_str,
             "semantics": command.semantics.value,
         },
-        "selection": "selected",
+        "selection": selection,
         "routes": routes_out,
         "completeness": str(CoverageCompleteness.COMPLETE),
     }
