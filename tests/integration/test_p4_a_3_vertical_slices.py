@@ -40,12 +40,16 @@ class ScopedInvestigation(Investigation):
 
     def general(self, payload):
         turn = super().general(payload)
+        if turn["action"]["kind"] == "VERIFY_OPEN":
+            turn["action"].update(
+                assessment_tier=self.tier,
+                assessment_scope=self.assessment_scope,
+                causal_scope=self.causal_scope,
+                assessment_conjuncts=self.assessment_conjuncts,
+            )
         if self.echo and self.gda_calls == 2:
             [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-            assert hypothesis["evidence_assessment"] == "SUPPORTED"
-            assert isinstance(self.gda_report, VerificationReport)
-            assert self.gda_report.agent_assessment is not None
-            assert self.gda_report.agent_assessment.status == "SUPPORTED"
+            self.echo_hypothesis = hypothesis.copy()
             turn["hypotheses"] = [
                 {
                     key: hypothesis[key]
@@ -75,7 +79,10 @@ def fact(statement, **fields):
 
 def discriminative_read(payload, statement, *, action=None, kind="READ_CLI", witness=False):
     premise_id = ref(payload, statement)
-    assert premise_id in payload["progress"].investigation.gap_refs
+    # Save the exact reference comparison for assertion after the application returns.
+    payload.setdefault("_p4_discriminative_checks", []).append(
+        (premise_id, tuple(payload["progress"].investigation.gap_refs))
+    )
     return {"action": {
         "kind": kind,
         "request": action if action is not None else cli(),
@@ -97,9 +104,9 @@ def discriminative_read(payload, statement, *, action=None, kind="READ_CLI", wit
 
 
 def fact_steps(statement, judgment):
-    def assess(payload, _):
-        assert '"mtu": 1500' in payload["evidence_access_feedback"]["retained_text"]
-        assert payload["progress"].agent_assessment.status == "UNDETERMINED"
+    def assess(payload, model):
+        model.fact_text = payload["evidence_access_feedback"]["retained_text"]
+        model.fact_before = payload["progress"].agent_assessment.status
         return {"action": {
             "kind": "EVALUATE",
             "assessments": [
@@ -112,8 +119,8 @@ def fact_steps(statement, judgment):
             ]
         }}
 
-    def stop(payload, _):
-        assert payload["progress"].agent_assessment.status == judgment
+    def stop(payload, model):
+        model.fact_stop_status = payload["progress"].agent_assessment.status
         return {"action": {"kind": "STOP", "reason": "The current scope has been evaluated."}}
 
     return [
@@ -128,6 +135,61 @@ def fact_steps(statement, judgment):
     ]
 
 
+def assert_discriminative_reads(model):
+    checks = [check for payload in model.actor_inputs for check in payload.get("_p4_discriminative_checks", [])]
+    assert checks
+    assert all(premise_id in gap_refs for premise_id, gap_refs in checks)
+
+
+def assert_fact_observation(model):
+    assert_discriminative_reads(model)
+    assert '"mtu": 1500' in model.fact_text
+    assert model.fact_before == "UNDETERMINED"
+
+
+def assert_goal(model, *, tier, scope, causal=None, conjuncts=(), parent=None, index=0):
+    goal = model.actor_inputs[index]["goal"]
+    assert goal.assessment_tier == tier
+    assert goal.assessment_scope == scope
+    assert goal.causal_scope == causal
+    assert goal.assessment_conjuncts == conjuncts
+    assert goal.parent_goal_ref == parent
+
+
+def direct_fact_steps(judgment):
+    def answer(payload, model):
+        model.direct_text = payload["evidence_access_feedback"]["retained_text"]
+        return {"action": {"kind": "EVALUATE", "assessments": [{
+            "assessment": judgment,
+            "basis_refs": [payload["evidence_access_feedback"]["span"]["span_id"]],
+            "explanation": "The explicit MTU value is present on CE eth0.",
+        }]}}
+
+    return [
+        {"action": {"kind": "READ_CLI", "request": cli()}},
+        lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": inspect(seen_observation(p, "CE"))}},
+        lambda p, _: {"action": {"kind": "INSPECT_EVIDENCE", "request": retain(p)}},
+        answer,
+        {"action": {"kind": "STOP", "reason": "The current scope has been evaluated."}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_direct_goal_fact_preserves_open_and_formal_boundary(tmp_path):
+    model = ScopedInvestigation(direct_fact_steps("SUPPORTED"), targets=[{"device": "CE"}], question=CE_MTU)
+    result, report, store = await run(tmp_path, model)
+    assert model.actor_inputs[0]["open_assessment_form"] == "DIRECT_GOAL"
+    assert '"mtu": 1500' in model.direct_text
+    assert report["agent_assessment"]["status"] == "SUPPORTED"
+    assert report["agent_assessment"]["formal_status"] == "UNKNOWN"
+    assert len(report["accepted_assessments"]) == 1
+    assert report["accepted_assessments"][0]["direct_goal_answer"] is True
+    assert not report["finding_refs"]
+    assert not result.partial_diagnosis["verified_claims"]
+    with store.transaction(write=False) as tx:
+        assert not tx.findings(result.case_id)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("echo", ["exact", "cross-goal"])
 async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo):
@@ -136,6 +198,12 @@ async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo
     )
     model.echo = echo
     result, report, store = await run(tmp_path, model)
+    assert_fact_observation(model)
+    assert_goal(model, tier=1, scope=FACT_SCOPE)
+    assert model.echo_hypothesis["evidence_assessment"] == "SUPPORTED"
+    assert isinstance(model.gda_report, VerificationReport)
+    assert model.gda_report.agent_assessment is not None
+    assert model.gda_report.agent_assessment.status == "SUPPORTED"
     aggregate = report["agent_assessment"]
     assert aggregate["status"] == "SUPPORTED"
     assert aggregate["formal_status"] == "UNKNOWN"
@@ -162,6 +230,9 @@ async def test_direct_target_refutation_has_no_formal_false(tmp_path):
     )
     model.assessment_conjuncts = (statement, other)
     _, report, _ = await run(tmp_path, model)
+    assert_fact_observation(model)
+    assert_goal(model, tier=1, scope=FACT_SCOPE, conjuncts=(statement, other))
+    assert model.actor_inputs[0]["open_assessment_form"] == "SCOPED_PREMISES"
     assert report["agent_assessment"]["status"] == "REFUTED"
     assert report["agent_assessment"]["formal_status"] == "UNKNOWN"
     assert not report["finding_refs"]
@@ -212,9 +283,9 @@ def causal_steps(scope):
             **fields,
         }
 
-    def premises(payload, _):
+    def premises(payload, model):
         window = payload["evidence_access_feedback"]
-        assert "synthetic P4-A.3" in window["retained_text"]
+        model.causal_texts = [*getattr(model, "causal_texts", []), window["retained_text"]]
         span = window["span"]["span_id"]
         supported = {"assessment": "SUPPORTED", "span_refs": [span]}
         return {"action": {
@@ -247,10 +318,12 @@ def causal_steps(scope):
             ]
         }}
 
-    def witness(payload, _):
+    def witness(payload, model):
         window = payload["evidence_access_feedback"]
-        assert "DBD_REJECT_MTU" in window["retained_text"]
-        assert payload["progress"].agent_assessment.status == "PROVISIONAL"
+        model.witness_texts = [*getattr(model, "witness_texts", []), window["retained_text"]]
+        model.witness_prior_statuses = [
+            *getattr(model, "witness_prior_statuses", []), payload["progress"].agent_assessment.status
+        ]
         return {"action": {
             "kind": "EVALUATE",
             "assessments": [
@@ -311,7 +384,7 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
         def general(self, payload):
             if self.gda_calls == 1:
                 strong_report = payload["feedback"]
-                assert strong_report.agent_assessment.status == "PROVISIONAL"
+                self.strong_status = strong_report.agent_assessment.status
                 self.gda_calls += 1
                 return {
                     "hypotheses": [],
@@ -321,6 +394,10 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
                         "question": ACTUAL,
                         "hypothesis_ref": "h1",
                         "targets": self.targets,
+                        "assessment_tier": 3,
+                        "assessment_scope": CAUSAL_SCOPE,
+                        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                        "parent_goal_ref": strong_report.goal_id,
                     },
                 }
             return super().general(payload)
@@ -330,6 +407,9 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
         question=SOLE,
         targets=[{"device": "CE"}, {"device": "ISP"}],
     )
+    model.causal_texts = []
+    model.witness_texts = []
+    model.witness_prior_statuses = []
     app, store = _app(tmp_path, model, quota_overrides={BudgetResource.LLM_CALL: 28})
     fake = tmp_path / "fake_docker_p4a1.py"
     fake.write_text(synthetic_docker(fake.read_text()))
@@ -342,6 +422,17 @@ async def test_synthetic_actual_contribution_and_linked_scope_narrowing(tmp_path
         )
     )
     strong, weak = event_rows(result, "verification_report")
+    assert_discriminative_reads(model)
+    assert_goal(model, tier=3, scope=CAUSAL_SCOPE, causal="SOLE_CAUSE")
+    weak_index = next(i for i, payload in enumerate(model.actor_inputs) if payload["goal"].question == ACTUAL)
+    assert_goal(model, tier=3, scope=CAUSAL_SCOPE, causal="ACTUAL_FAULT_CONTRIBUTION",
+                parent=strong["goal_id"], index=weak_index)
+    assert model.actor_inputs[weak_index]["open_assessment_form"] == "SCOPED_PREMISES"
+    assert model.strong_status == "PROVISIONAL"
+    assert len(model.causal_texts) == len(model.witness_texts) == 2
+    assert all("synthetic P4-A.3" in text for text in model.causal_texts)
+    assert all("DBD_REJECT_MTU" in text for text in model.witness_texts)
+    assert model.witness_prior_statuses == ["PROVISIONAL", "PROVISIONAL"]
     assert result.status is CaseStatus.ABSTAINED
     assert result.partial_diagnosis is not None
     assert not result.partial_diagnosis["verified_claims"]
@@ -388,6 +479,8 @@ async def test_completed_assignment_rechecks_freshness_without_rewriting_history
         question=CE_MTU,
     )
     _, report, _ = await run(tmp_path, model)
+    assert_fact_observation(model)
+    assert_goal(model, tier=1, scope=FACT_SCOPE)
     [(host, grant)] = received
     assert grant.budget.lease_ref not in host.budget.reservations
     assert host.aggregate(grant).status == "SUPPORTED"
@@ -491,6 +584,8 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
     )
     result, report, store = await run(tmp_path, model)
     [finding_ref] = report["current_finding_refs"]
+    assert_discriminative_reads(model)
+    assert_goal(model, tier=3, scope=Mixed.assessment_scope, causal=Mixed.causal_scope)
     aggregate = report["agent_assessment"]
     assert aggregate["status"] == "UNDETERMINED"
     assert aggregate["formal_basis"] == {finding_ref: "TRUE"}
@@ -512,13 +607,23 @@ async def test_exact_local_finding_conflict_and_later_invalidation(tmp_path, mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attack", ["finding-ref", "conclude"])
 async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack):
+    from test_p4_a_2_vertical_slices import ROUTE
+
+    route_statement = "The exact CE Loc-RIB route exists."
+    atom = {
+        "predicate": "EXISTS",
+        "subject": {"object_type": "BGP_ROUTE", "identity": ROUTE},
+        "scope": {"device": "CE"},
+    }
+
     class Attack(ScopedInvestigation):
         def general(self, payload):
             turn = super().general(payload)
             if self.gda_calls == 2:
                 inputs = payload["decision_input"]
-                assert inputs["conclude_eligible"] is False
+                self.conclude_eligible = inputs["conclude_eligible"]
                 [basis] = payload["feedback"].agent_assessment.basis_assessment_refs
+                self.attack_basis = basis
                 if attack == "finding-ref":
                     turn["hypotheses"] = [
                         {
@@ -531,11 +636,15 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                         }
                     ]
                 else:
+                    assert payload["context_pack"]["finding_summary"], payload["feedback"]
+                    [finding] = payload["context_pack"]["finding_summary"]
+                    finding_id = finding["finding"]["finding_id"]
                     turn["hypotheses"] = [
                         {
                             "ref": "h1",
                             "mechanism": CE_MTU,
                             "rationale": "Claim that the open assessment covers the finding basis.",
+                            "supports": [{"meaning": "The route exists.", "basis_ids": [finding_id]}],
                             "fault_targets": ["CE"],
                         }
                     ]
@@ -561,17 +670,47 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                     }
             return turn
 
-    model = Attack(fact_steps(CE_MTU, "SUPPORTED"), targets=[{"device": "CE"}], question=CE_MTU)
+    steps = fact_steps(CE_MTU, "SUPPORTED")
+    if attack == "conclude":
+        steps[1:1] = [
+            lambda p, _: discriminative_read(
+                p, CE_MTU, kind="READ_NETWORK", action={
+                    "device": "CE", "operation": "READ_BGP_ROUTE",
+                    "scope": {key: ROUTE[key] for key in ("vrf", "afi_safi", "table")},
+                    "args": {"prefix": ROUTE["prefix"]}, "purpose": "Observe the exact route",
+                },
+            ),
+            {"action": {"kind": "EVALUATE", "claims": [
+                {"claim": atom, "role": "AUXILIARY", "relevance": route_statement},
+            ]}},
+        ]
+    model = Attack(steps, targets=[{"device": "CE"}, ROUTE] if attack == "conclude"
+                   else [{"device": "CE"}], question=CE_MTU)
     result, report, _ = await run(tmp_path, model)
+    assert_fact_observation(model)
+    assert_goal(model, tier=1, scope=FACT_SCOPE)
+    assert model.conclude_eligible is False
     assert report["agent_assessment"]["status"] == "SUPPORTED"
     assert result.diagnosis_result is None
-    code = "INVALID_FINDING_REFS" if attack == "finding-ref" else "C1_INCOMPLETE_CAUSAL_BASIS"
-    assert any(code in str(row) for row in event_rows(result, "diagnosis_correction"))
+    corrections = event_rows(result, "diagnosis_correction")
+    code = "INVALID_HYPOTHESIS_BASIS" if attack == "finding-ref" else "C1_INCOMPLETE_CAUSAL_BASIS"
+    rejected = [detail for row in corrections for detail in row.get("detail", [])
+                if detail.get("code") == code]
+    assert len(rejected) == 1, corrections
+    assert model.attack_basis in rejected[0]["reason"]
+    if attack == "conclude":
+        assert len(report["current_finding_refs"]) == 1
+        assert model.attack_basis not in report["current_finding_refs"]
 
 
 @pytest.mark.asyncio
 async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
-    model = ScopedInvestigation(
+    class Cause(ScopedInvestigation):
+        tier = 3
+        assessment_scope = CAUSAL_SCOPE
+        causal_scope = "ACTUAL_FAULT_CONTRIBUTION"
+
+    model = Cause(
         [
             {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
             {
@@ -585,5 +724,6 @@ async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
         question=ACTUAL,
     )
     _, report, _ = await run(tmp_path, model)
+    assert_goal(model, tier=3, scope=CAUSAL_SCOPE, causal="ACTUAL_FAULT_CONTRIBUTION")
     assert report["agent_assessment"]["status"] == "UNDETERMINED"
-    assert [row["code"] for row in report["rejected_assessments"]] == ["TARGET_TIER_MISMATCH"]
+    assert [row["code"] for row in report["rejected_assessments"]] == ["ASSESSMENT_PLAN_CLASS_MISMATCH"]

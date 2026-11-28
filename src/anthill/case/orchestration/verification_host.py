@@ -11,6 +11,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     aggregate_assessment,
+    goal_classification_issue,
 )
 from anthill.case.orchestration.assessment_stop import finish_assessment
 from anthill.case.orchestration.verification_admission import (
@@ -47,6 +48,7 @@ from anthill.contracts.goals import (
     DiscoverBindingAction,
     EvaluateAction,
     GoalAssessment,
+    GoalAnalysis,
     GoalResolutionStatus,
     ObligationStatus,
     ObligationTransition,
@@ -183,6 +185,7 @@ class VerificationHost:
         self._obligations: dict[str, dict[str, VerificationObligation]] = {}
         self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
         self._assessments: dict[str, dict[str, AssessmentRecord]] = {}
+        self._goal_analyses: dict[str, GoalAnalysis] = {}
         self._initial_investigations: dict[str, int] = {}
         self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
@@ -453,6 +456,35 @@ class VerificationHost:
         if available_knowledge_refs is not None:
             self._available_knowledge_refs = available_knowledge_refs
 
+    def goal_analysis(self, assignment: VerificationAssignment) -> GoalAnalysis | None:
+        analysis = self._goal_analyses.get(assignment.assignment_ref)
+        return analysis.model_copy(deep=True) if analysis else None
+
+    def admit_goal_analysis(self, assignment: VerificationAssignment, analysis: GoalAnalysis) -> None:
+        self.authorize_turn(assignment)
+        previous = self.goal_analysis(assignment)
+        if previous is not None:
+            if previous != analysis:
+                raise ContractViolation("GOAL_ANALYSIS_ALREADY_LOCKED")
+            return
+        original = assignment.goal
+        fields = analysis.model_dump(exclude={"rationale"})
+        for key, value in fields.items():
+            assigned = getattr(original, key)
+            # An empty conjunction is also authoritative once the goal is classified.
+            locked = assigned is not None and (
+                key != "assessment_conjuncts" or bool(assigned)
+                or original.assessment_tier is not None
+            )
+            if locked and assigned != value:
+                raise ContractViolation("GOAL_ANALYSIS_CONFLICTS_WITH_ASSIGNED_GOAL")
+        candidate = original.model_copy(update=fields)
+        if issue := goal_classification_issue(candidate):
+            raise ContractViolation(issue)
+        if self.assessments(assignment):
+            raise ContractViolation("GOAL_ANALYSIS_AFTER_ASSESSMENTS")
+        self._goal_analyses[assignment.assignment_ref] = analysis.model_copy(deep=True)
+
     def assessments(self, assignment: VerificationAssignment) -> tuple[AssessmentRecord, ...]:
         """Return Host-admitted assessments for the given assignment."""
         records = self._assessments.get(assignment.assignment_ref, {})
@@ -472,6 +504,7 @@ class VerificationHost:
         if (
             not records
             and assignment.goal.assessment_tier is None
+            and self.goal_analysis(assignment) is None
             and assignment.allow_decisive_claims
         ):
             return None
@@ -485,7 +518,7 @@ class VerificationHost:
             or assignment.granted_scope.task_contract_revision != self.case.task.revision
         ):
             context = replace(context, assignment_applicable=False)
-        return aggregate_assessment(assignment, records, context)
+        return aggregate_assessment(assignment, records, context, self.goal_analysis(assignment))
 
     def conflicting_premises(self, assignment: VerificationAssignment) -> tuple[str, ...]:
         """Report opposing local judgments alongside their full history."""
@@ -512,10 +545,19 @@ class VerificationHost:
         self, assignment: VerificationAssignment, action: EvaluateAction
     ) -> PlanAdmissionResult:
         self.authorize_turn(assignment)
+        analysis = self.goal_analysis(assignment)
+        assignments = self._assignments
+        if analysis is not None:
+            effective_goal = assignment.goal.model_copy(
+                update=analysis.model_dump(exclude={"rationale"}),
+            )
+            assignments = {**assignments, assignment.assignment_ref: assignment.model_copy(
+                update={"goal": effective_goal},
+            )}
         result = admit_verification_plan(
             action,
             assignment_ref=assignment.assignment_ref,
-            assignments=self._assignments,
+            assignments=assignments,
             revoked_assignment_refs=self.revoked,
             case=self.case,
             diagnosis_revision=self.diagnosis_revision,
@@ -1330,6 +1372,7 @@ class VerificationHost:
             or any(ref not in self._finding_claims for ref in report.finding_refs)
             or not set(report.current_finding_refs) <= set(report.finding_refs)
             or (report.agent_assessment is not None and not replay)
+            or (report.goal_analysis is not None and not replay)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.status is GoalResolutionStatus.ANSWERED:
@@ -1360,6 +1403,7 @@ class VerificationHost:
         ), None)
         result = report.model_copy(
             update={
+                "goal_analysis": self.goal_analysis(assignment),
                 "agent_assessment": aggregate, "investigation": investigation,
                 "answer": direct_answer or report.answer,
             },

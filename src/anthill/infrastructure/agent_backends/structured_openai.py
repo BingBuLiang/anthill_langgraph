@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from asyncio import timeout
+from asyncio import sleep, timeout
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, JsonValue, ValidationError
-from pydantic_core import to_json
+from pydantic_core import to_json, to_jsonable_python
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
@@ -26,6 +26,10 @@ from anthill.diagnosis.agents.structured import (
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
+from anthill.diagnosis.hypothesis_verification.planner import (
+    VerificationProgress,
+    _compact_assessment_records,
+)
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
 if TYPE_CHECKING:
@@ -35,6 +39,8 @@ MAX_CALLS = CASE_MODEL_CALL_LIMIT
 MAX_OUTPUT_TOKENS = 6000
 MAX_INPUT_BYTES = 200_000
 MAX_CASE_SECONDS = CASE_MODEL_SECONDS
+CONNECT_TIMEOUT_SECONDS = 20.0
+TRANSPORT_RETRIES = 3
 
 
 def _compact_schema(value: object) -> object:
@@ -130,7 +136,31 @@ class OpenAIStructuredModel:
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T:
+        # The verifier owns its own assignment-level retry and dispatch accounting.
+        retries = 0 if role == "diagnosis.verifier" else TRANSPORT_RETRIES
+        for attempt in range(retries + 1):
+            try:
+                return await self._propose_once(role, instructions, payload, schema)
+            except ModelCallFailed as exc:
+                delay = 2 ** attempt
+                if (
+                    exc.stage != "MODEL_TRANSPORT" or not exc.retryable
+                    or attempt == retries or self.remaining_calls() <= 0
+                    or self.remaining_seconds() <= delay
+                ):
+                    raise
+                self._trace.append("llm_retry", {
+                    "role": role, "attempt": attempt + 1, "delay_seconds": delay,
+                    "code": exc.code, "remaining_calls": self.remaining_calls(),
+                })
+                await sleep(delay)
+        raise AssertionError("unreachable")
+
+    async def _propose_once[T: BaseModel](
+        self, role: str, instructions: str, payload: object, schema: type[T]
+    ) -> T:
         try:
+            import httpx
             from openai import (
                 APIConnectionError,
                 APIError,
@@ -170,12 +200,22 @@ class OpenAIStructuredModel:
             async with (
                 timeout(seconds),
                 AsyncOpenAI(
-                    api_key=self._api_key, base_url=self._base_url, max_retries=0
+                    api_key=self._api_key, base_url=self._base_url, max_retries=0,
+                    timeout=httpx.Timeout(seconds, connect=min(CONNECT_TIMEOUT_SECONDS, seconds)),
                 ) as client,
             ):
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
+                if (
+                    role == "diagnosis.verifier" and isinstance(payload, dict)
+                    and isinstance(payload.get("progress"), VerificationProgress)
+                ):
+                    progress_view = to_jsonable_python(payload["progress"])
+                    progress_view["admitted_assessments"] = _compact_assessment_records(
+                        progress_view["admitted_assessments"],
+                    )
+                    payload = {**payload, "progress": progress_view}
                 content = to_json(payload)
                 wire_schema = _compact_schema(schema.model_json_schema())
                 schema_json = json.dumps(wire_schema, separators=(",", ":"))
@@ -291,7 +331,7 @@ class OpenAIStructuredModel:
             status = exc.status_code if isinstance(exc, APIStatusError) else None
             retryable = dispatched and (
                 isinstance(exc, (APIConnectionError, TimeoutError))
-                or status in {408, 429, 500, 502, 503, 504}
+                or status in {408, 429} or (status is not None and 500 <= status < 600)
             ) and self.remaining_seconds() > 0
             if isinstance(exc, TimeoutError) and not retryable:
                 code = "LLM_CASE_DEADLINE"

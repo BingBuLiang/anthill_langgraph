@@ -14,9 +14,13 @@ Reuse applicable observations, including structured fact values and coverage in 
 
 A missing Predicate or Checker limits formal verification. Missing field evidence leaves a condition unresolved. An unsupported observation cannot settle the question. Failed commands, incomplete coverage and search misses do not establish absence.
 
+Assessment records can appear as `shared_assessment_fields` groups: reconstruct each record by merging the top-level fields in `common` with one entry in `assessments`; the entry wins if a field appears in both. Preserve each entry's distinct identifiers and complete proposal.
+
 # Action selection
 
 Return one JSON object conforming to the supplied action schema.
+
+- When the assigned goal does not already fix its assessment classification, analyze the entire assigned proposition before assessing premises. If its tier, scope, causal strength and conjunction structure are clear, provide `goal_analysis` alongside the action with `assessment_tier`, `assessment_scope`, any applicable `causal_scope` and `assessment_conjuncts`, and a concise `rationale`. Preserve every constraint already assigned by the Host. Do not classify the goal from a single narrower premise or weaken its causal strength; if the proposition is ambiguous, leave the analysis absent and explain the uncertainty. Once admitted, the analysis is locked for the assignment.
 
 - EVALUATE proposes registered formal claims, local evidence assessments, or both. A matching formal claim can trigger authorized evidence acquisition through Checker requirements. It does not require an open assessment plan.
 - READ_NETWORK and READ_CLI obtain material within the assignment. For the first two targeted, non-refreshing open-goal reads, provide kind and request only. Copy the required request fields from the schema and put the purpose in request.purpose. After that cite admitted IDs from progress.investigation.gap_refs. Temporal samples can cite current relevant_premise_refs with a concrete sampling intent and refresh reason. Respect allowed observations, exact formal targets, raw_text_devices and the remaining resources independently. If a scoped relation is missing and no authorized observation can establish it, return the gap for General Diagnosis or Scoping rather than switching propositions.

@@ -191,7 +191,14 @@ async def test_direct_report_answers_only_its_original_question_without_raw_rede
         }]}}
 
     model = DirectHandoff([
-        {"action": {"kind": "READ_CLI", "request": cli()}}, read_window, answer,
+        {
+            "goal_analysis": {
+                "assessment_tier": 1,
+                "assessment_scope": "CE eth0 MTU",
+                "rationale": "The original question asks for the reported interface MTU.",
+            },
+            "action": {"kind": "READ_CLI", "request": cli()},
+        }, read_window, answer,
     ], targets=[{"device": "CE"}], question=question)
     result, report, _ = await run(tmp_path, model)
     assert report["agent_assessment"]["status"] == "SUPPORTED"
@@ -253,6 +260,12 @@ async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
     model = Investigation(
         [
             {
+                "goal_analysis": {
+                    "assessment_tier": 3,
+                    "assessment_scope": "Current CE–ISP eth0 OSPF adjacency",
+                    "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                    "rationale": "The original question asks about actual contribution to the adjacency failure.",
+                },
                 "action": {
                     "kind": "LOAD_SKILL",
                     "request": {"skill_id": "diagnostic.ospf", "section": "adjacency"},

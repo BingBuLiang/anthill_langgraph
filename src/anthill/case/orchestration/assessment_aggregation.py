@@ -11,6 +11,7 @@ from anthill.contracts.enums import TargetTimeSemantics, TruthValue
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
+    GoalAnalysis,
     GoalAssessment,
     LocalAssessmentJudgment,
     VerificationAssignment,
@@ -96,9 +97,9 @@ def goal_classification_issue(goal: VerificationGoal) -> str | None:
 
 def direct_assessment_scope(goal: VerificationGoal) -> str | None:
     """Return the bound scope only for a simple factual or relational goal."""
-    if goal.assessment_tier not in (None, 1) or goal.assessment_conjuncts:
+    if goal.assessment_tier != 1 or goal.assessment_conjuncts:
         return None
-    if goal_classification_issue(goal.model_copy(update={"assessment_tier": 1})):
+    if goal_classification_issue(goal):
         return None
     if re.search(
         r"\b(?:actual(?:ly)?|prevent(?:ed|s)?|trigger(?:ed|s)?|led to|because of)\b"
@@ -106,7 +107,7 @@ def direct_assessment_scope(goal: VerificationGoal) -> str | None:
         r"|实际发生|阻止|触发", goal.question, re.I,
     ):
         return None
-    return goal.assessment_scope or "Assigned proposition and cited material"
+    return goal.assessment_scope
 
 
 
@@ -209,8 +210,11 @@ def aggregate_assessment(
     assignment: VerificationAssignment,
     records: tuple[AssessmentRecord, ...],
     context: AssessmentContext,
+    goal_analysis: GoalAnalysis | None = None,
 ) -> GoalAssessment:
     goal = assignment.goal
+    if goal_analysis is not None:
+        goal = goal.model_copy(update=goal_analysis.model_dump(exclude={"rationale"}))
     reasons = set()
     excluded: dict[str, tuple[str, ...]] = {}
     history: dict[str, list[AssessmentRecord]] = defaultdict(list)
@@ -243,26 +247,11 @@ def aggregate_assessment(
     if not context.assignment_applicable:
         reasons.add("ASSESSMENT_CONTEXT_CHANGED")
     classification = goal_classification_issue(goal)
-    direct_scope = direct_assessment_scope(goal)
-    if (
-        classification == "TARGET_CLASSIFICATION_REQUIRED" and direct_scope and plan
-        and all(
-            row.direct_goal_answer and row.proposal.statement == goal.question
-            and row.proposal.tier == 1 and row.proposal.conclusion_scope == direct_scope
-            for row in plan.values()
-        )
-    ):
-        classification = None
     if classification:
         reasons.add(classification)
-    inferred = next((row.proposal for row in seen.values() if row.proposal.tier is not None), None)
-    tier = goal.assessment_tier or (inferred.tier if inferred else None)
-    causal_scope = goal.causal_scope if goal.assessment_tier is not None else (
-        inferred.causal_scope if inferred else None
-    )
-    scope = goal.assessment_scope if goal.assessment_scope is not None else (
-        inferred.conclusion_scope if inferred else None
-    )
+    tier = goal.assessment_tier
+    causal_scope = goal.causal_scope
+    scope = goal.assessment_scope
     scoped = {
         ref for ref, row in plan.items()
         if scope is None or scope == row.proposal.conclusion_scope

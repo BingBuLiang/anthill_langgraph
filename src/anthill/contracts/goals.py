@@ -647,10 +647,19 @@ VerificationAction = Annotated[
 ]
 
 
+class GoalAnalysis(_AssessmentGoal):
+    """Verifier's explicit interpretation of the unchanged assigned proposition."""
+
+    assessment_tier: AssessmentTier
+    assessment_scope: Ref
+    rationale: Ref
+
+
 class VerificationTurnProposal(StrictModel):
-    """One action proposed for the Host's current verification assignment."""
+    """One action and optional explicit analysis of the assigned proposition."""
 
     action: VerificationAction
+    goal_analysis: GoalAnalysis | None = None
 
 
 class GoalAssessment(StrictModel):
@@ -749,6 +758,7 @@ class VerificationReport(VerificationGoalResult):
     conflicting_premise_refs: tuple[Ref, ...] = ()
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
     open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"
+    goal_analysis: GoalAnalysis | None = None
     agent_assessment: GoalAssessment | None = None
     formal_stop_reason: Ref | None = None
     investigation: InvestigationProgress | None = None

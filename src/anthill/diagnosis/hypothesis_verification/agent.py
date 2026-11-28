@@ -604,6 +604,16 @@ class HypothesisVerificationAgent:
                 try:
                     self._host.authorize_turn(assignment)
                     self._check_action_context()
+                    if proposal.goal_analysis is not None:
+                        try:
+                            self._host.admit_goal_analysis(assignment, proposal.goal_analysis)
+                        except ContractViolation as exc:
+                            gaps.add(str(exc))
+                            action_codes.add(str(exc))
+                            outcome = "REJECTED"
+                            continue
+                        self._assessments_admitted()
+                        checkpoint()
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):

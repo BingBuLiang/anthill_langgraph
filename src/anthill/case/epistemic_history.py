@@ -13,7 +13,12 @@ from anthill.contracts.case import TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.goals import AssessmentRecord, VerificationAssignment, VerificationReport
+from anthill.contracts.goals import (
+    AssessmentRecord,
+    GoalAnalysis,
+    VerificationAssignment,
+    VerificationReport,
+)
 from anthill.knowledge.skills import SkillSessionState
 
 _EPISTEMIC_EVENT_KINDS = {"verification_assessment_committed", "verification_report",
@@ -50,6 +55,7 @@ class EpistemicCommit(StrictModel):
     freshness_seconds: int = Field(gt=0)
     context: AssessmentContext
     records: tuple[AssessmentRecord, ...] = ()
+    goal_analysis: GoalAnalysis | None = None
     finding_claims: dict[str, AtomicClaim]
     knowledge: tuple[KnowledgeProjection, ...] = ()
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
@@ -68,6 +74,7 @@ class EpistemicCommit(StrictModel):
         if report is not None and (
             (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
             != (case_id, assignment.goal.goal_id, assignment.assignment_ref, self.records)
+            or report.goal_analysis != self.goal_analysis
         ):
             raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
         record_ids = {row.assessment_id for row in self.records}

@@ -247,8 +247,12 @@ class Hybrid(ScopedInvestigation):
                 "targets": action["targets"],
                 "question": action["question"],
                 "purpose": action["purpose"],
-                "hypothesis_refs": action["hypothesis_refs"],
-                "critical_unknown_refs": ["cu-route"],
+                "assessment_tier": action["assessment_tier"],
+                "assessment_scope": action["assessment_scope"],
+                "causal_scope": action["causal_scope"],
+                "assessment_conjuncts": action["assessment_conjuncts"],
+                "hypothesis_ref": action["hypothesis_ref"],
+                "investigate_question": "cu-route",
             }
             turn["critical_unknowns"] = [{
                 "ref": "cu-route", "question": action["question"],

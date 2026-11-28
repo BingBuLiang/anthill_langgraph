@@ -41,7 +41,14 @@ class VerifyHypothesisTool:
         try:
             report = await work.worker.run(work.assignment)
         except BaseException as error:
-            work.commit(None, type(error).__name__)
+            try:
+                work.commit(None, type(error).__name__)
+            except BaseException as commit_error:
+                commit_error.add_note(
+                    "Failed to persist verification interruption; "
+                    f"the original {type(error).__name__} is chained as the cause."
+                )
+                raise commit_error from error
             raise
         work.commit(report, None)
         return report

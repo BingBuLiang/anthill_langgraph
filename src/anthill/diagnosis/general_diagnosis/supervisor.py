@@ -32,6 +32,7 @@ from anthill.contracts.goals import (
     ProposalText,
     VerificationPurpose,
     VerificationReport,
+    _AssessmentGoal,
 )
 from anthill.contracts.scopes import (
     CandidateDomainProposal,
@@ -41,30 +42,25 @@ from anthill.contracts.scopes import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.hypothesis_verification.planner import (
+    _compact_assessment_records,
+    _compact_context_capabilities,
+)
 from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
-def _compact_capability_schema(value: object) -> object:
-    if isinstance(value, list):
-        return [_compact_capability_schema(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: _compact_capability_schema(item)
-            for key, item in value.items()
-            if key not in {"title", "examples"}
-            and not (key == "description" and isinstance(item, str) and len(item) > 200)
-        }
-    return value
+def _compact_verification_feedback(feedback: object) -> object:
+    if not isinstance(feedback, VerificationReport):
+        return feedback
+    result = feedback.model_dump(mode="json", exclude_defaults=True)
+    records = [row.model_dump(mode="json") for row in feedback.accepted_assessments]
+    if records:
+        result["accepted_assessments"] = _compact_assessment_records(records)
+    return result
 
 
 def _compact_diagnosis_view(pack_view: dict) -> dict:
-    capabilities = pack_view.get("available_capabilities")
-    if isinstance(capabilities, list):
-        pack_view["available_capabilities"] = [
-            {**item, "parameters": _compact_capability_schema(item["parameters"])}
-            if isinstance(item, dict) and "parameters" in item else item
-            for item in capabilities
-        ]
+    _compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict):
         hypotheses = state.get("hypotheses")
@@ -426,7 +422,7 @@ class ReviseScopeAction(StrictModel):
         )
 
 
-class VerifyOpenAction(StrictModel):
+class VerifyOpenAction(_AssessmentGoal):
     """Delegate an open proposition, comparison, or causal assessment to the Verifier."""
 
     kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
@@ -436,19 +432,24 @@ class VerifyOpenAction(StrictModel):
     hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
     unknown_text: ProposalText | None = Field(default=None, max_length=600)
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
 
 
-class VerifyFormalAction(StrictModel):
+class VerifyFormalAction(_AssessmentGoal):
     """Delegate formal predicate and exact-target verification to the Verifier."""
 
     kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
-    requested_operation: ProposalText = Field(max_length=80)
+    requested_operation: ProposalText = Field(
+        max_length=80,
+        description="Copy an operation from verification_operations; do not invent one.",
+    )
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
     question: ProposalText
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
     unknown_text: ProposalText | None = Field(default=None, max_length=600)
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
 
 
 class ConcludeAction(StrictModel):
@@ -816,17 +817,13 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
                         "evaluation_context_ref": f"eval:{pack.case_id}",
-                        "verification_operations": sorted(
-                            item.operation
-                            for item in pack.available_capabilities
-                            if item.operation in verification_operations
-                        ),
+                        "verification_operations": sorted(verification_operations),
                         "previous_turn": previous.model_dump(
                             mode="json", exclude_unset=True,
                             exclude={"critical_unknowns", "question_dispositions", "hypotheses"},
                         ) if previous else None,
                         "unavailable_hypothesis_findings": unavailable,
-                        "feedback": feedback,
+                        "feedback": _compact_verification_feedback(feedback),
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
                         "admission_correction_history": list(correction_history),

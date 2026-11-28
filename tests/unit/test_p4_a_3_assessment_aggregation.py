@@ -9,6 +9,7 @@ from test_p4_a_1_open_goal_and_assessments import NOW, _case_and_scope, _host_en
 from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     aggregate_assessment,
+    direct_assessment_scope,
 )
 from anthill.contracts.goals import (
     AssessmentProposal,
@@ -133,6 +134,19 @@ def test_tier_gate_requires_an_exact_observed_fact_or_relationship(tier, role, e
     assert result.status == expected
     assert result.formal_status == "UNKNOWN"
     assert result.authority == "agent"
+
+
+def test_unclassified_goal_does_not_inherit_premise_classification_or_invent_scope():
+    grant = assignment(tier=None, statement="The stated network property holds.")
+    row = record(grant, "target", 1, statement=grant.goal.question)
+    row = row.model_copy(update={"proposal": row.proposal.model_copy(update={"tier": 1})})
+    result = aggregate_assessment(grant, (row,), snapshot((row,)))
+    assert direct_assessment_scope(grant.goal) is None
+    assert result.status == "PROVISIONAL"
+    assert "TARGET_CLASSIFICATION_REQUIRED" in result.reason_codes
+    assert result.tier is None
+    assert result.scope is None
+    assert result.formal_status == "UNKNOWN"
 
 
 def test_only_refuting_the_target_can_refute_without_a_trusted_implication():

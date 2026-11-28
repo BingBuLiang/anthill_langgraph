@@ -1,5 +1,6 @@
+from asyncio import CancelledError
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -24,6 +25,7 @@ from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )
+from anthill.diagnosis.hypothesis_verification.tool import VerificationWork, VerifyHypothesisTool
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -37,6 +39,104 @@ NOW = datetime(2026, 11, 21, tzinfo=UTC)
 PREFIX = "10.10.10.0/24"
 READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 CONTEXT = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="route-v1")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preserves_interruption_and_attempts_both_closes():
+    host = Mock()
+    host.close.side_effect = ValueError("host close")
+    close_evidence = Mock(side_effect=RuntimeError("evidence close"))
+    agent = HypothesisVerificationAgent(
+        planner=Mock(), host=host, gateway=Mock(), interpreter=Mock(),
+        close_evidence=close_evidence,
+    )
+    original = AssertionError("planner failure")
+    agent._run = AsyncMock(side_effect=original)
+    assignment = Mock()
+
+    with pytest.raises(AssertionError) as caught:
+        await agent.run(assignment)
+
+    assert caught.value is original
+    assert len(original.__notes__) == 2
+    close_evidence.assert_called_once_with()
+    host.close.assert_called_once_with(assignment)
+    host.receive_report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_propagates_after_success_and_closes_host():
+    host = Mock()
+    close_evidence = Mock(side_effect=RuntimeError("evidence close"))
+    agent = HypothesisVerificationAgent(
+        planner=Mock(), host=host, gateway=Mock(), interpreter=Mock(),
+        close_evidence=close_evidence,
+    )
+    agent._run = AsyncMock(return_value=Mock())
+    assignment = Mock()
+
+    with pytest.raises(RuntimeError, match="evidence close"):
+        await agent.run(assignment)
+
+    host.close.assert_called_once_with(assignment)
+    host.receive_report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_closes_resources_and_records_interruption():
+    host = Mock()
+    close_evidence = Mock()
+    agent = HypothesisVerificationAgent(
+        planner=Mock(), host=host, gateway=Mock(), interpreter=Mock(),
+        close_evidence=close_evidence,
+    )
+    cancellation = CancelledError("cancelled")
+    agent._run = AsyncMock(side_effect=cancellation)
+    assignment = Mock()
+    commit = Mock()
+    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, agent, commit))
+
+    with pytest.raises(CancelledError) as caught:
+        await tool(Mock())
+    assert caught.value is cancellation
+    close_evidence.assert_called_once_with()
+    host.close.assert_called_once_with(assignment)
+    host.receive_report.assert_not_called()
+    commit.assert_called_once_with(None, "CancelledError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_interruption_commit_preserves_worker_exception(commit_fails):
+    original = AssertionError("worker failed")
+    worker = Mock()
+    worker.run = AsyncMock(side_effect=original)
+    commit_error = OSError("checkpoint unavailable")
+    commit = Mock(side_effect=commit_error if commit_fails else None)
+    assignment = Mock()
+    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, worker, commit))
+
+    with pytest.raises(OSError if commit_fails else AssertionError) as caught:
+        await tool(Mock())
+
+    assert caught.value is (commit_error if commit_fails else original)
+    if commit_fails:
+        assert caught.value.__cause__ is original
+        assert "Failed to persist" in caught.value.__notes__[0]
+    commit.assert_called_once_with(None, "AssertionError")
+
+
+@pytest.mark.asyncio
+async def test_report_commit_failure_propagates_without_interruption_commit():
+    worker = Mock()
+    report = Mock()
+    worker.run = AsyncMock(return_value=report)
+    commit = Mock(side_effect=OSError("report transaction failed"))
+    tool = VerifyHypothesisTool(lambda _: VerificationWork(Mock(), worker, commit))
+
+    with pytest.raises(OSError, match="report transaction failed"):
+        await tool(Mock())
+    commit.assert_called_once_with(report, None)
 
 
 def proposal(*, prefix: str = PREFIX, device: str = "CE") -> VerificationTurnProposal:

@@ -776,15 +776,12 @@ class EpistemicState:
 def hypothesis_goal_matches(
     hypothesis: HypothesisStateSummary, assignment: VerificationAssignment,
 ) -> bool:
-    """Allow a direct assessment to project only onto an exactly scoped hypothesis."""
-    goal = assignment.goal
-    return (
-        goal.hypothesis_refs == (hypothesis.ref,)
-        and goal.parent_goal_ref is None
-        and goal.question == hypothesis.mechanism
-        and goal.assessment_scope is not None
-        and goal.assessment_scope == hypothesis.most_specific_localization
-        and bool(hypothesis.fault_targets)
-        and assignment.granted_scope.devices == set(hypothesis.fault_targets)
-        and set(hypothesis.necessary_unknown_refs) <= set(goal.critical_unknown_refs)
-    )
+    """Fail closed until a Host-owned, versioned semantic binding is available.
+
+    Matching agent-authored text, localization and device names does not establish
+    that an assessment covers the hypothesis. The current records carry no trusted
+    equivalence decision linking the hypothesis revision to this goal, its full
+    scope and the basis of that decision. Fresh assessment material alone cannot
+    supply that missing binding.
+    """
+    return False

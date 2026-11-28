@@ -169,6 +169,7 @@ def recover_epistemic_projection(
             if report is not None and (
                 (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
                 != (case_id, assignment.goal.goal_id, assignment.assignment_ref, checkpoint.records)
+                or report.goal_analysis != checkpoint.goal_analysis
             ):
                 raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
             prior_commit = history.get(assignment.assignment_ref)
@@ -177,6 +178,8 @@ def recover_epistemic_projection(
                 if (
                     previous.termination != "CHECKPOINT" or previous.assignment != assignment
                     or previous.task != checkpoint.task
+                    or (previous.goal_analysis is not None
+                        and previous.goal_analysis != checkpoint.goal_analysis)
                     or not set(row.assessment_id for row in previous.records)
                     <= {row.assessment_id for row in checkpoint.records}
                 ):
@@ -421,7 +424,9 @@ def recover_epistemic_projection(
             material_issues=issues, assessment_issues=basis_issues,
         )
         before = perf_counter()
-        result = aggregate_assessment(assignment, checkpoint.records, rebuilt)
+        result = aggregate_assessment(
+            assignment, checkpoint.records, rebuilt, checkpoint.goal_analysis
+        )
         aggregate_seconds += perf_counter() - before
         current_spans.update(spans)
         if same_binding:

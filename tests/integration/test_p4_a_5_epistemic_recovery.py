@@ -120,6 +120,79 @@ async def test_restart_and_epoch_reopen(tmp_path, judgment, stop):
         assert tx.budget(CASE, "VERIFICATION")[1] == budget
 
 
+@pytest.mark.asyncio
+async def test_changed_hypothesis_rechecks_evidence_independently(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from test_p4_a_2_vertical_slices import ROUTE
+    from test_p4_a_3_vertical_slices import discriminative_read, fact
+    from test_p4_a_4_vertical_slices import ROUTE_READ, ROUTE_STATEMENT
+
+    from anthill.case.orchestration.verification_host import VerificationHost
+
+    completed = []
+    receive_report = VerificationHost.receive_report
+
+    def capture(host, report):
+        result = receive_report(host, report)
+        completed.append((host, host._assignments[report.assignment_ref]))
+        return result
+
+    monkeypatch.setattr(VerificationHost, "receive_report", capture)
+
+    def support(payload, _):
+        return {"action": {"kind": "EVALUATE", "assessments": [fact(
+            ROUTE_STATEMENT, assessment="SUPPORTED",
+            evidence_refs=payload["context"]["read_feedback"]["evidence_refs"],
+        )]}}
+
+    model = ScopedInvestigation(
+        [
+            {"action": {"kind": "EVALUATE", "assessments": [fact(ROUTE_STATEMENT)]}},
+            lambda p, _: discriminative_read(
+                p, ROUTE_STATEMENT, action=ROUTE_READ, kind="READ_NETWORK"
+            ),
+            support,
+        ],
+        targets=[ROUTE], question=ROUTE_STATEMENT,
+    )
+    model.echo = "cross-goal"
+    _, report, store = await run(tmp_path, model)
+    assert report["agent_assessment"]["status"] == "SUPPORTED"
+    [(host, grant)] = completed
+    [record] = [row for row in host.assessments(grant) if row.proposal.evidence_refs]
+    evidence_refs = record.proposal.evidence_refs
+    assert evidence_refs
+
+    current = host.aggregate(grant)
+    assert current.status == "UNDETERMINED"
+    assert "ASSESSMENT_CONTEXT_CHANGED" in current.reason_codes
+    assert not any("EVIDENCE_NOT_CURRENT" in issue
+                   for issues in current.excluded_assessments.values() for issue in issues)
+
+    epochs = original_epochs(store)
+    recovered = await recover(application(store.path), epochs)
+    [goal] = recovered["current_epistemic"]["open_assessments"]
+    assert "ASSESSMENT_CONTEXT_CHANGED" in goal["assessment"]["reason_codes"]
+    assert "EVIDENCE_NOT_CURRENT" not in str(goal["assessment"]["excluded_assessments"])
+
+    now = host.now()
+    host.now = lambda: now + timedelta(days=1)
+    stale = host.aggregate(grant)
+    assert "ASSESSMENT_CONTEXT_CHANGED" in stale.reason_codes
+    assert all(
+        f"EVIDENCE_NOT_CURRENT:{ref}" in stale.excluded_assessments[record.assessment_id]
+        for ref in evidence_refs
+    )
+
+    changed = await recover(
+        application(store.path), epochs.model_copy(update={"state_epoch": "later"})
+    )
+    [goal] = changed["current_epistemic"]["open_assessments"]
+    assert "ASSESSMENT_CONTEXT_CHANGED" in goal["assessment"]["reason_codes"]
+    assert "OBSERVATION_EPOCH_NOT_CURRENT" in str(goal["assessment"]["excluded_assessments"])
+
+
 def original_epochs(store):
     with store.transaction(write=False) as tx:
         source = tx.observations(CASE)[0]
@@ -223,6 +296,57 @@ async def test_report_transaction_failure_preserves_plan_and_pending_cost(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_commit_fails", [False, True])
+async def test_interruption_preserves_prior_checkpoint(tmp_path, monkeypatch, interrupt_commit_fails):
+    from test_p4_a_1_vertical_slices import _app
+
+    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.enums import CaseStatus
+
+    from anthill.case.orchestration.verification_host import VerificationHost
+
+    def fail_receive_report(host, report):
+        raise AssertionError("injected verifier failure")
+
+    monkeypatch.setattr(VerificationHost, "receive_report", fail_receive_report)
+    model = ScopedInvestigation(
+        fact_steps(CE_MTU, "SUPPORTED")[:-1],
+        targets=[{"device": "CE"}], question=CE_MTU,
+    )
+    app, store = _app(tmp_path, model)
+    append = DomainTransaction.append_diagnosis_event
+
+    def fail_interruption_insert(tx, case_id, sequence, event):
+        append(tx, case_id, sequence, event)
+        if interrupt_commit_fails and event["kind"] == "verification_interrupted":
+            raise RuntimeError("injected interruption transaction failure")
+
+    monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_interruption_insert)
+    result = await app.start(StartDiagnosisCommand(
+        case_id=CASE, scenario_id="scenario:p4a2", question=CE_MTU,
+        requested_read_devices={"CE", "ISP"},
+    ))
+    assert result.status is CaseStatus.FAILED
+    snapshot = await recover(application(store.path), original_epochs(store))
+    kinds = [event["kind"] for event in snapshot["events"]]
+    assert "verification_assessment_committed" in kinds
+    assert "verification_report" not in kinds
+    assert ("verification_interrupted" in kinds) is not interrupt_commit_fails
+    [assessment] = snapshot["current_epistemic"]["open_assessments"]
+    assert assessment["assignment_termination"] == (
+        "CHECKPOINT" if interrupt_commit_fails else "INTERRUPTED"
+    )
+    assert not assessment["feedback_reusable"]
+    if interrupt_commit_fails:
+        assert "interruption transaction failure" in result.rendered_answer
+    else:
+        event = next(event for event in snapshot["events"]
+                     if event["kind"] == "verification_interrupted")
+        assert event["payload"]["reason_code"] == "AssertionError"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["missing", "changed"])
 async def test_archive_damage_is_a_material_exclusion(tmp_path, damage):
     model = ScopedInvestigation(
@@ -300,7 +424,6 @@ async def test_interpretation_revision_and_bound_assessment_survive_restart(tmp_
             if self.stages == 4:
                 turn = super().general(payload)
                 [span] = pack["retained_spans"]
-                turn["action"]["span_refs"] = [span["span_id"]]
                 self.original = {
                     "ref": "mtu-value", "claim_text": CE_MTU, "hypothesis_refs": ["h1"],
                     "span_refs": [span["span_id"]],

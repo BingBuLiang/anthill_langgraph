@@ -2038,6 +2038,8 @@ async def run_diagnosis(
                     if row.status == "OPEN" and row.disposition != "DROPPED"
                 }
                 unknowns.update({row.ref: row for row in turn.critical_unknowns})
+                if not action.investigate_question and not action.unknown_text:
+                    unknowns = {}
                 if action.investigate_question:
                     unknowns = {ref: row for ref, row in unknowns.items()
                                 if ref == action.investigate_question}
@@ -2048,14 +2050,20 @@ async def run_diagnosis(
                                 if row.question == action.unknown_text}
                     if not unknowns:
                         raise ContractViolation("UNKNOWN_VERIFICATION_UNKNOWN_TEXT")
-                hypotheses = ((action.hypothesis_ref,) if action.hypothesis_ref else
-                              tuple(sorted(known)))
+                    if len(unknowns) > 1:
+                        raise ContractViolation("AMBIGUOUS_VERIFICATION_UNKNOWN_TEXT")
+                hypotheses = (action.hypothesis_ref,) if action.hypothesis_ref else ()
                 evidence = tuple(row.evidence_id for row in proposal_context.evidence_summary
                                  if row.active and row.epoch_match is EpochMatch.MATCH)
                 call = VerificationCall(
                     goal=VerificationGoalProposal(
                         question=action.question, purpose=action.purpose,
                         hypothesis_refs=hypotheses,
+                        assessment_tier=action.assessment_tier,
+                        assessment_scope=action.assessment_scope,
+                        causal_scope=action.causal_scope,
+                        assessment_conjuncts=action.assessment_conjuncts,
+                        parent_goal_ref=action.parent_goal_ref,
                         critical_unknown_refs=tuple(unknowns),
                         evidence_refs=evidence,
                         finding_refs=tuple(row.finding.finding_id for row in proposal_context.finding_summary),
@@ -3652,7 +3660,9 @@ async def run_diagnosis(
             if applicable and store is not None:
                 with store.transaction(write=False) as tx:
                     applicable = tx.get(case.case_id).task == case.task
-            if not applicable or not records:
+            # A changed assignment invalidates the assessment, not necessarily
+            # its evidence. Keep material checks independent of applicability.
+            if not records:
                 return AssessmentContext(scope.revision, applicable)
 
             # Current assessment uses the Case's configured read horizon, anchored
@@ -3720,7 +3730,7 @@ async def run_diagnosis(
             interpretations = grounded_interpretations()
             return AssessmentContext(
                 scope_revision=scope.revision,
-                assignment_applicable=True,
+                assignment_applicable=applicable,
                 spans=spans,
                 evidence=evidence,
                 interpretations={
@@ -4072,11 +4082,13 @@ async def run_diagnosis(
             return repr((request, span.stream, span.start_byte, span.end_byte, span.slice_digest))
 
         last_plan_records: tuple[AssessmentRecord, ...] = ()
+        last_goal_analysis = None
 
         def note_assessments_admitted() -> None:
-            nonlocal last_plan_records
+            nonlocal last_plan_records, last_goal_analysis
             records = host.assessments(assignment)
-            if records == last_plan_records:
+            analysis = host.goal_analysis(assignment)
+            if records == last_plan_records and analysis == last_goal_analysis:
                 return
             checkpoint = capture_checkpoint(records, "CHECKPOINT")
             trace.append(
@@ -4090,6 +4102,7 @@ async def run_diagnosis(
                     ref for record in records for ref in record.grounding_span_refs
                 })
             last_plan_records = records
+            last_goal_analysis = analysis
 
         worker = HypothesisVerificationAgent(
             planner=planner, host=host, gateway=assembly.gateway,
@@ -4136,6 +4149,7 @@ async def run_diagnosis(
                 },
                 epochs=epochs, freshness_seconds=read_wall_time_seconds,
                 context=replace(aggregation_context(records, now), findings=()), records=records,
+                goal_analysis=host.goal_analysis(assignment),
                 finding_claims={
                     finding.finding_id: claim for finding in assembly.findings.all()
                     if (claim := host.claim_for_finding(finding.finding_id)) is not None
@@ -4293,7 +4307,24 @@ async def run_diagnosis(
                 completed_assessments[goal.goal_id] = (host, assignment)
                 outcome = report.investigation.assessment_stop if report.investigation else None
                 if call.requested_operation is None and outcome and outcome.kind != "RESOURCE":
-                    completed_open_goals[key] = (
+                    # Bind the cache identity to the material visible after this
+                    # assignment, including evidence the verifier just acquired.
+                    # Later material changes still produce a different identity.
+                    completed_context = pack()
+                    completed_call = call.model_copy(update={"goal": call.goal.model_copy(update={
+                        "evidence_refs": tuple(
+                            row.evidence_id for row in completed_context.evidence_summary
+                            if row.active and row.epoch_match is EpochMatch.MATCH
+                        ),
+                        "finding_refs": tuple(
+                            row.finding.finding_id for row in completed_context.finding_summary
+                        ),
+                        "span_refs": tuple(
+                            row.span_id for row in completed_context.retained_spans[:8]
+                        ),
+                    })})
+                    completed_key = _goal_key(completed_call, completed_context)
+                    completed_open_goals[completed_key] = (
                         report, active_evidence_ids(),
                         tuple(row.observation_id for row in committed_observations),
                         {resource: budget.available(resource) for resource in budget.limits},

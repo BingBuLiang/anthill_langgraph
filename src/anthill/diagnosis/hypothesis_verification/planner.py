@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from json import dumps
 from typing import Protocol
 from uuid import uuid4
 
@@ -58,6 +59,65 @@ class VerificationProgress:
     investigation: InvestigationProgress | None = None
     formal_answered: bool = False
     remaining_seconds: float | None = None
+
+
+def _compact_capability_schema(value: object, *, named_members: bool = False) -> object:
+    """Drop schema presentation text from the model view, preserving constraints."""
+    if isinstance(value, list):
+        return [_compact_capability_schema(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                item if not named_members and key in {"default", "const", "enum"}
+                else _compact_capability_schema(
+                    item, named_members=not named_members and key in {
+                        "properties", "patternProperties", "$defs", "definitions",
+                        "dependentSchemas",
+                    },
+                )
+            )
+            for key, item in value.items()
+            if named_members or (
+                key not in {"title", "examples"}
+                and not (key == "description" and isinstance(item, str) and len(item) > 200)
+            )
+        }
+    return value
+
+
+def _compact_context_capabilities(context: dict[str, object]) -> dict[str, object]:
+    capabilities = context.get("available_capabilities")
+    if isinstance(capabilities, list):
+        context["available_capabilities"] = [
+            {**item, "parameters": _compact_capability_schema(item["parameters"])}
+            if isinstance(item, dict) and "parameters" in item else item
+            for item in capabilities
+        ]
+    return context
+
+
+def _compact_assessment_records(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Factor identical outer fields without dropping individual assessment records."""
+    if len(rows) < 2 or any(not isinstance(row, dict) for row in rows):
+        return rows
+    first = rows[0]
+    common = {
+        key: value for key, value in first.items()
+        if all(key in row and row[key] == value for row in rows[1:])
+    }
+    if not common:
+        return rows
+    group = {
+        "group_type": "shared_assessment_fields",
+        "common": common,
+        "assessments": [{key: value for key, value in row.items() if key not in common}
+                        for row in rows],
+    }
+    if len(dumps(group, default=str, ensure_ascii=False)) >= len(
+        dumps(rows, default=str, ensure_ascii=False)
+    ):
+        return rows
+    return [group]
 
 
 class PlannerExhausted(Exception):
@@ -316,9 +376,12 @@ class ModelVerificationPlanner:
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
             ],
-            "context": self._context.model_dump(mode="json", exclude_defaults=True),
+            "context": _compact_context_capabilities(
+                self._context.model_dump(mode="json", exclude_defaults=True),
+            ),
             "progress": replace(
-                progress, remaining_budget=self._assignment_resources(progress),
+                progress,
+                remaining_budget=self._assignment_resources(progress),
                 remaining_seconds=(
                     progress.remaining_seconds if self._remaining_seconds is None
                     else self._remaining_seconds()

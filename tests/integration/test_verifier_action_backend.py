@@ -39,6 +39,133 @@ CLAIM = {
 EVALUATE = {"action": {"kind": "EVALUATE", "claims": [CLAIM]}}
 
 
+async def test_transport_retry_is_metered_and_bounded(monkeypatch):
+    import httpx
+    from pydantic import BaseModel
+
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.infrastructure.agent_backends import structured_openai
+
+    openai = pytest.importorskip("openai")
+    attempts = []
+    delays = []
+    trace = DiagnosisTrace("case:transport", None)
+    backend = OpenAIStructuredModel(trace, api_key="test", base_url=None, model="fixture")
+
+    class Proposal(BaseModel):
+        value: int
+
+    class Client:
+        def __init__(self, *, timeout, max_retries, **_):
+            assert timeout.connect == 20
+            assert max_retries == 0
+            self.chat = SimpleNamespace(completions=self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def create(self, **_):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise openai.APITimeoutError(request=httpx.Request("POST", "https://test.invalid"))
+            return SimpleNamespace(
+                _request_id=None, id="response", usage=None,
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                    content='{"value":1}', refusal=None,
+                ))],
+            )
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    monkeypatch.setattr(structured_openai, "sleep", fake_sleep)
+    result = await backend.propose("diagnosis.general", "", {}, Proposal)
+    assert result.value == 1
+    assert delays == [1, 2]
+    assert backend.remaining_calls() == 25
+    assert [row["outcome"] for row in model_rows(trace, "llm_finished")] == [
+        "APITimeoutError", "APITimeoutError", "VALIDATED",
+    ]
+
+    attempts.clear()
+    backend.budget.limits[BudgetResource.LLM_CALL] = 4
+    with pytest.raises(ModelCallFailed, match="APITimeoutError"):
+        await backend.propose("diagnosis.general", "", {}, Proposal)
+    assert len(attempts) == 1
+    assert backend.remaining_calls() == 0
+
+
+async def test_verifier_wire_compacts_assessments_without_mutating_typed_progress(monkeypatch):
+    from datetime import UTC, datetime
+
+    from anthill.contracts.goals import (
+        AssessmentProposal,
+        AssessmentRecord,
+        VerificationTurnProposal,
+    )
+    from anthill.diagnosis.agents.structured import VerificationModelCall, verification_model_call
+    from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress
+
+    openai = pytest.importorskip("openai")
+    records = tuple(AssessmentRecord(
+        assessment_id=f"a{i}", case_id="case", goal_id="goal", assignment_ref="assignment",
+        producer_ref="assignment", case_revision=1, scope_revision=1,
+        admitted_at=datetime(2026, 11, 21, tzinfo=UTC),
+        proposal=AssessmentProposal(
+            statement=f"premise {i}", premise_role="FACTUAL", assessment="SUPPORTED",
+            conclusion_scope="scope", explanation="Supported by evidence.",
+        ),
+    ) for i in range(8))
+    progress = VerificationProgress(rounds=1, findings=(), gaps=(), admitted_assessments=records)
+    captured = []
+
+    class Client:
+        def __init__(self, **_):
+            self.chat = SimpleNamespace(completions=self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def create(self, **kwargs):
+            captured.append(json.loads(kwargs["messages"][1]["content"]))
+            return SimpleNamespace(
+                _request_id=None, id="response", usage=None,
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                    content='{"action":{"kind":"STOP","reason":"Finished."}}', refusal=None,
+                ))],
+            )
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    backend = OpenAIStructuredModel(
+        DiagnosisTrace("case", None), api_key="test", base_url=None, model="fixture",
+    )
+    call = VerificationModelCall(
+        call_id="call", case_id="case", goal_id="goal", assignment_ref="assignment",
+        round=1, attempt=1, prepare=lambda: {"progress": progress}, instructions=lambda: "",
+        on_dispatch=lambda: None, correction_bytes=0,
+    )
+    token = verification_model_call.set(call)
+    try:
+        await backend.propose("diagnosis.verifier", "", None, VerificationTurnProposal)
+    finally:
+        verification_model_call.reset(token)
+
+    [group] = captured[0]["progress"]["admitted_assessments"]
+    assert group["group_type"] == "shared_assessment_fields"
+    assert [{**group["common"], **entry} for entry in group["assessments"]] == [
+        row.model_dump(mode="json") for row in records
+    ]
+    assert progress.admitted_assessments == records
+    assert all(isinstance(row, AssessmentRecord) for row in progress.admitted_assessments)
+
+
 def test_trailing_comma_repair_preserves_strings():
     raw = '{"text":"literal ,} and \\\" quote", "values":[1,],}'
     assert json.loads(_remove_json_trailing_commas(raw)) == {

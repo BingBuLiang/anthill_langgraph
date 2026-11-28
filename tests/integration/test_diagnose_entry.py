@@ -3370,6 +3370,9 @@ async def test_p0a_direct_read_guards_and_feedback(
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             assert role == "diagnosis.general"
+            assert payload["verification_operations"] == (
+                ["READ_DEVICE_CONFIG"] if mode == "denied-operation" else ["READ_BGP_ROUTE"]
+            )
             rev = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
