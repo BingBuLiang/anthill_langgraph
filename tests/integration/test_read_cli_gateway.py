@@ -310,10 +310,10 @@ async def test_transport_rejects_non_vtysh_argv_prefix(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_read_cli_timeout_and_empty_output_semantics(tmp_path: Path) -> None:
     # Timeout preserves TIMED_OUT
-    docker_cli, _ = _fake_docker_cli(tmp_path, exec_stdout="", sleep_s=1.5)
+    docker_cli, _ = _fake_docker_cli(tmp_path, exec_stdout="", sleep_s=4)
     session = ContainerlabSession(
         topology=ContainerlabTopology(LAB, NODES),
-        transport=DockerExecTransport(ENDPOINT, timeout=0.5, executable=str(docker_cli)),
+        transport=DockerExecTransport(ENDPOINT, timeout=2, executable=str(docker_cli)),
         raw_outputs=RawOutputStore(tmp_path / "raw", "case-p1-1"),
     )
     case = _make_case()

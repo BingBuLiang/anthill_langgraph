@@ -17,17 +17,27 @@ from typing import Literal
 from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.assessment_aggregation import goal_classification_issue
+from anthill.case.orchestration.assessment_aggregation import (
+    direct_assessment_scope,
+    goal_classification_issue,
+)
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, PredicateName
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.errors import (
+    BudgetExceeded,
+    ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
+)
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.goals import (
+    AssessmentPremise,
     AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
+    DirectAssessment,
     EvaluateAction,
     LocalBudgetGrant,
     ResourceQuota,
@@ -208,11 +218,16 @@ def stable_claim_id(case_id: str, claim: AtomicClaim) -> str:
 
 
 def stable_assessment_id(
-    case_id: str, goal_id: str, assignment_ref: str, proposal: AssessmentProposal
+    case_id: str, goal_id: str, assignment_ref: str, proposal: AssessmentProposal,
+    *, direct_goal_answer: bool = False,
 ) -> str:
     """Derive a deterministic Host-owned identity for an admitted AssessmentProposal."""
     payload = json.dumps(
-        [case_id, goal_id, assignment_ref, proposal.model_dump(mode="json")],
+        [
+            case_id, goal_id, assignment_ref,
+            proposal.model_dump(mode="json", exclude={"basis_refs"}),
+            *([True] if direct_goal_answer else []),
+        ],
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -266,6 +281,9 @@ def admit_verification_plan(
     assessment_evidence_refs: Collection[str] | None = None,
     assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None,
     assessment_span_basis: Callable[[str], bool] | None = None,
+    assessment_window: Callable[[str], str] | None = None,
+    delivered_evidence_refs: Collection[str] = (),
+    delivered_finding_claims: Mapping[str, AtomicClaim] | None = None,
     interpretation_span_refs: Mapping[str, Collection[str]] | None = None,
     interpretation_basis_digests: Mapping[str, str] | None = None,
     available_knowledge_refs: Collection[str] | None = None,
@@ -491,6 +509,9 @@ def admit_verification_plan(
         evidence_refs=assessment_evidence_refs,
         finding_check=assessment_finding_check,
         span_basis=assessment_span_basis,
+        assessment_window=assessment_window,
+        delivered_evidence_refs=delivered_evidence_refs,
+        delivered_finding_claims=delivered_finding_claims or {},
         interpretation_span_refs=interpretation_span_refs,
         interpretation_basis_digests=interpretation_basis_digests or {},
         assignment=assignment,
@@ -519,12 +540,15 @@ def admit_verification_plan(
 
 
 def _admit_assessments(
-    candidates: list[AssessmentProposal],
+    candidates: list[DirectAssessment | AssessmentPremise],
     *,
     history: tuple[AssessmentRecord, ...],
     evidence_refs: Collection[str] | None,
     finding_check: Callable[[AssessmentProposal], bool] | None,
     span_basis: Callable[[str], bool] | None,
+    assessment_window: Callable[[str], str] | None,
+    delivered_evidence_refs: Collection[str],
+    delivered_finding_claims: Mapping[str, AtomicClaim],
     interpretation_span_refs: Mapping[str, Collection[str]] | None,
     interpretation_basis_digests: Mapping[str, str],
     assignment: VerificationAssignment,
@@ -576,7 +600,30 @@ def _admit_assessments(
     accepted: list[AssessmentRecord] = []
     rejected: list[AdmissionIssue] = []
 
-    for index, item in enumerate(candidates):
+    for index, candidate in enumerate(candidates):
+        direct = isinstance(candidate, DirectAssessment)
+        if isinstance(candidate, DirectAssessment):
+            if (scope := direct_assessment_scope(goal)) is None:
+                rejected.append(AdmissionIssue(
+                    "DIRECT_ASSESSMENT_REQUIRES_SIMPLE_GOAL",
+                    "Use a scoped premise assessment for this Goal's conditions and dependencies.",
+                    index,
+                ))
+                continue
+            item = AssessmentProposal(
+                statement=goal.question, tier=1, conclusion_scope=scope,
+                addresses_refs=tuple(sorted(allowed_refs))[:8],
+                coverage_explanation=candidate.explanation,
+                **candidate.model_dump(),
+            )
+        else:
+            item = AssessmentProposal.model_validate(candidate.model_dump())
+            if goal.assessment_tier is not None and item.tier is None:
+                item = item.model_copy(update={
+                    "tier": goal.assessment_tier, "causal_scope": goal.causal_scope,
+                })
+            if item.conclusion_scope is None and goal.assessment_scope is not None:
+                item = item.model_copy(update={"conclusion_scope": goal.assessment_scope})
         if item.goal_id is not None and item.goal_id != goal.goal_id:
             rejected.append(
                 AdmissionIssue(
@@ -592,6 +639,22 @@ def _admit_assessments(
                 )
             )
             continue
+
+        refs = item.basis_refs
+        if refs:
+            cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_refs)
+            cited_findings = tuple(ref for ref in refs if ref in delivered_finding_claims)
+            cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
+            claims = tuple(delivered_finding_claims[ref] for ref in cited_findings)
+            finding_claim = item.finding_claim or (claims[0] if direct and claims else None)
+            item = item.model_copy(update={
+                "evidence_refs": tuple(dict.fromkeys((*item.evidence_refs, *cited_evidence))),
+                "finding_refs": tuple(dict.fromkeys((*item.finding_refs, *cited_findings))),
+                "span_refs": tuple(dict.fromkeys((*item.span_refs, *cited_spans))),
+                "finding_claim": finding_claim,
+                "basis_refs": tuple(ref for ref in refs
+                                    if ref not in cited_evidence + cited_findings + cited_spans),
+            })
 
         premise_id = stable_premise_id(assignment, item)
         prior = previous.get(premise_id)
@@ -784,9 +847,39 @@ def _admit_assessments(
                     index,
                 ))
                 continue
-            direct_spans = bool(item.span_refs) if span_basis is None else any(
+        if item.basis_refs:
+            try:
+                if assessment_window is None:
+                    raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+                windows = tuple(assessment_window(ref) for ref in item.basis_refs)
+            except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                code = str(exc).partition(":")[0]
+                rejected.append(AdmissionIssue(
+                    code, str(exc), index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"action.assessments[{index}].basis_refs", code=code,
+                        invalid_refs=item.basis_refs,
+                        reference_source="Use exact receipt_id values from delivered_windows.",
+                    ),
+                ))
+                continue
+            item = item.model_copy(update={
+                "span_refs": tuple(dict.fromkeys((*item.span_refs, *windows))),
+                "basis_refs": (),
+            })
+        else:
+            windows = ()
+        if len(item.span_refs) > 8 or len(item.finding_refs) > 8 or len(item.evidence_refs) > 12:
+            rejected.append(AdmissionIssue(
+                "ASSESSMENT_BASIS_LIMIT",
+                "Cite only the material needed for this judgment.",
+                index,
+            ))
+            continue
+        if item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED":
+            direct_spans = bool(windows) or (bool(item.span_refs) if span_basis is None else any(
                 span_basis(ref) for ref in item.span_refs
-            )
+            ))
             if span_basis is not None and item.assessment == "REFUTED" and not (
                 item.coverage_explanation or item.finding_refs
             ):
@@ -828,7 +921,8 @@ def _admit_assessments(
                 continue
 
         assessment_id = stable_assessment_id(
-            case.case_id, goal.goal_id, assignment.assignment_ref, item
+            case.case_id, goal.goal_id, assignment.assignment_ref, item,
+            direct_goal_answer=direct,
         )
         if assessment_id in known_assessments:
             accepted.append(known_assessments[assessment_id])
@@ -850,6 +944,7 @@ def _admit_assessments(
             premise_id=premise_id,
             plan_revision=revision,
             previous_assessment_ref=prior.assessment_id if prior else None,
+            direct_goal_answer=direct,
             grounding_span_refs=tuple(sorted({
                 *item.span_refs,
                 *(span for ref in item.interpretation_refs

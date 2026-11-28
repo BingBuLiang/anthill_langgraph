@@ -94,6 +94,27 @@ def goal_classification_issue(goal: VerificationGoal) -> str | None:
     return None
 
 
+def direct_assessment_scope(goal: VerificationGoal) -> str | None:
+    """Return the bound scope only for a simple factual or relational goal."""
+    if goal.assessment_tier not in (None, 1) or goal.assessment_conjuncts:
+        return None
+    if goal_classification_issue(goal.model_copy(update={"assessment_tier": 1})):
+        return None
+    if re.search(
+        r"\b(?:actual(?:ly)?|prevent(?:ed|s)?|trigger(?:ed|s)?|led to|because of)\b"
+        r"|\b(?:given|under)\b.{0,30}\b(?:input|condition|assumption)s?\b"
+        r"|实际发生|阻止|触发", goal.question, re.I,
+    ):
+        return None
+    return goal.assessment_scope or "Assigned proposition and cited material"
+
+
+
+def depends_on_hypothesis_revision(records: tuple[AssessmentRecord, ...]) -> bool:
+    """A direct answer tracks its bound proposition; plans track hypothesis revisions."""
+    return not records or any(not row.direct_goal_answer for row in records)
+
+
 def _and(states: tuple[LocalAssessmentJudgment, ...]) -> LocalAssessmentJudgment:
     if "REFUTED" in states:
         return "REFUTED"
@@ -222,6 +243,16 @@ def aggregate_assessment(
     if not context.assignment_applicable:
         reasons.add("ASSESSMENT_CONTEXT_CHANGED")
     classification = goal_classification_issue(goal)
+    direct_scope = direct_assessment_scope(goal)
+    if (
+        classification == "TARGET_CLASSIFICATION_REQUIRED" and direct_scope and plan
+        and all(
+            row.direct_goal_answer and row.proposal.statement == goal.question
+            and row.proposal.tier == 1 and row.proposal.conclusion_scope == direct_scope
+            for row in plan.values()
+        )
+    ):
+        classification = None
     if classification:
         reasons.add(classification)
     inferred = next((row.proposal for row in seen.values() if row.proposal.tier is not None), None)

@@ -150,6 +150,65 @@ def seen_observation(payload, device):
 
 
 @pytest.mark.asyncio
+async def test_direct_report_answers_only_its_original_question_without_raw_redelivery(tmp_path):
+    question = "Does CE eth0 report MTU 1500?"
+
+    class DirectHandoff(Investigation):
+        def general(self, payload):
+            turn = super().general(payload)
+            if self.gda_calls == 1:
+                turn["critical_unknowns"] = [
+                    {"ref": "original", "question": question, "hypothesis_refs": ["h1"]},
+                    {"ref": "different", "question": "Is another interface down?",
+                     "hypothesis_refs": ["h1"]},
+                ]
+                turn["verify_hypothesis"]["goal"]["critical_unknown_refs"] = ["original"]
+                return turn
+            [answer] = payload["decision_input"]["investigation_focus"][
+                "applicable_direct_report_answers"
+            ]
+            expected = answer["basis_ref"]
+            wrong_question = self.gda_calls == 2
+            if not wrong_question:
+                assert payload["admission_feedback"]["code"] == "INVALID_QUESTION_ANSWER_BASIS"
+                turn["hypotheses"] = [{
+                    "ref": "h1", "rationale": "The measured value now informs the candidate.",
+                }]
+            turn["question_dispositions"] = [{
+                "question_ref": "different" if wrong_question else "original",
+                "outcome": "ANSWERED",
+                "answer": "CE eth0 reports MTU 1500.",
+                "reason": "Use the current delegated assessment.",
+                "basis_refs": [expected, *self.gda_report.span_refs],
+            }]
+            return turn
+
+    def read_window(payload, _):
+        return {"action": {"kind": "INSPECT_EVIDENCE",
+                           "request": inspect(seen_observation(payload, "CE"))}}
+
+    def answer(payload, _):
+        window = payload["evidence_access_feedback"]["windows"][0]
+        return {"action": {"kind": "EVALUATE", "assessments": [{
+            "assessment": "SUPPORTED", "basis_refs": [window["receipt_id"]],
+            "explanation": "CE eth0 reports MTU 1500.",
+        }]}}
+
+    model = DirectHandoff([
+        {"action": {"kind": "READ_CLI", "request": cli()}}, read_window, answer,
+    ], targets=[{"device": "CE"}], question=question)
+    result, report, _ = await run(tmp_path, model)
+    assert report["agent_assessment"]["status"] == "SUPPORTED"
+    assert len(event_rows(result, "verification_read")) == 1
+    assert not event_rows(result, "diagnosis_read")
+    [assessment] = report["accepted_assessments"]
+    outcomes = {row.ref: row for row in result.context_pack.epistemic_state.critical_unknowns}
+    assert outcomes["original"].answer_basis_refs == (assessment["assessment_id"],)
+    assert outcomes["original"].status == "OPEN"
+    assert outcomes["different"].disposition == "OPEN"
+
+
+@pytest.mark.asyncio
 async def test_ospf_autonomous_cli_skill_spans_and_premise_branches(tmp_path):
     def decompose(payload, _):
         [skill] = payload["context"]["knowledge_slices"]

@@ -1,5 +1,5 @@
 id = "diagnosis.scoping"
-version = 5
+version = 6
 name = "Diagnosis Scoping Agent"
 description = "Interpret task scope and investigate delegated structure within trusted limits"
 model = "deepseek-flash"

@@ -241,6 +241,36 @@ def test_assessment_proposal_forbids_authority_fields() -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("causal", [False, True])
+def test_compact_answer_uses_bound_proposition_and_keeps_causal_gate(causal):
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    if not causal:
+        goal = goal.model_copy(update={"question": "Do the two interface values match?"})
+    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
+    host.set_assessment_context(assessment_window=lambda _: "span:verified")
+    host.begin(assignment)
+    try:
+        result = host.admit(assignment, EvaluateAction.model_validate({
+            "kind": "EVALUATE",
+            "assessments": [{
+                "assessment": "SUPPORTED", "basis_refs": ["actual-receipt"],
+                "explanation": "Both current windows show 1500.",
+            }],
+        }))
+        if causal:
+            assert not result.accepted_assessments
+            assert result.rejected_assessments[0].code == "DIRECT_ASSESSMENT_REQUIRES_SIMPLE_GOAL"
+        else:
+            [record] = result.accepted_assessments
+            assert record.direct_goal_answer
+            assert record.proposal.statement == goal.question
+            assert record.proposal.span_refs == ("span:verified",)
+            assert record.proposal.basis_refs == ()
+    finally:
+        host.close(assignment)
+
+
 def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)

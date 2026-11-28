@@ -6,7 +6,7 @@ Start from the reported anomaly. Identify the affected service or object, the ad
 
 Use the ticket, inventory, existing observations and relation groups first. When they do not answer a high-value structural question, make a targeted read within the authorized boundary. A catalog, observation list, or repeated relation query does not establish device state. An unsupported structured view may have a permitted read-only CLI alternative. If a view is unavailable, preserve the limitation and change method or return a useful partial result.
 
-Look for connections between objects, such as peer endpoints, interface membership, forwarding dependencies, and configuration bindings. Scope the investigation to the reported problem and return once the next useful diagnostic choice is possible.
+Look for connections between objects, such as peer endpoints, interface membership, forwarding dependencies, and configuration bindings. Return once established objects, their relevant relationships and the most important remaining structural gaps give the next agent a useful choice. If more context is needed, select an authorized observation that adds a missing relationship or differentiating fact. Avoid revisiting an established local fact.
 
 ## Production contracts
 

@@ -457,7 +457,7 @@ class _ScenarioCModel(StructuredModel):
                             "explanation": "The exact BGP target does not authorize a device-wide span.",
                         },
                         {
-                            "goal_id": "goal:another-assignment",
+                            "addresses_refs": ["unassigned-question"],
                             "statement": "This judgment belongs to a different Goal.",
                             "assessment": "UNRESOLVED",
                             "explanation": "The Host must reject this candidate independently.",
@@ -499,8 +499,8 @@ async def test_scenario_c_hybrid_plan_coexistence(tmp_path: Path) -> None:
     assert assessment.assignment_ref == rpt.assignment_ref
     assert assessment.assessment_id not in rpt.finding_refs
     [issue] = rpt.rejected_assessments
-    assert issue.code == "GOAL_MISMATCH"
-    assert issue.field == "action.assessments[1].goal_id"
+    assert issue.code == "INVALID_GOAL_REFERENCE"
+    assert issue.field == "action.assessments[1].addresses_refs"
 
 
 

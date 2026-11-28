@@ -347,6 +347,9 @@ class GeneralDiagnosisAgent:
         delegate_scoping: Callable[[ScopingGoal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
+        carry_evidence: Callable[
+            [dict[str, JsonValue] | None, str], list[dict[str, JsonValue]]
+        ] = lambda *_: [],
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
@@ -426,11 +429,13 @@ class GeneralDiagnosisAgent:
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
+                carried = carry_evidence(evidence_feedback, f"diagnosis:{revision}")
                 turn = await self._model.propose(
                     "diagnosis.general",
                     self._instructions,
                     {
                         "decision_input": decision_input(pack),
+                        **({"previously_delivered_windows": carried} if carried else {}),
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,

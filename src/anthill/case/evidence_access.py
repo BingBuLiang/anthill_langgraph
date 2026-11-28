@@ -1,6 +1,6 @@
 """Bounded, shared access to committed Case material for one Agent invocation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps, loads
@@ -69,6 +69,13 @@ class Receipt:
         }
 
 
+def _retained_span_id(case_id: str, receipt: Receipt) -> str:
+    return "span:" + sha256(dumps([
+        case_id, receipt.observation_id, receipt.stream,
+        receipt.start, receipt.end, receipt.slice_digest,
+    ]).encode()).hexdigest()
+
+
 class EvidenceAccess:
     def __init__(
         self, *, store: SQLiteDomainStore, case: Callable[[], CaseRecord], actor: str,
@@ -80,6 +87,7 @@ class EvidenceAccess:
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         project_retained_text: bool = False,
+        carry_delivered_text: bool = False,
         availability: Callable[[BudgetResource], int] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
@@ -97,13 +105,17 @@ class EvidenceAccess:
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
         self.project_retained_text = project_retained_text
+        self.carry_delivered_text = carry_delivered_text
         self.available = availability or budget.available
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
+        self._delivered_text: dict[str, str] = {}
+        self._delivered_reads: dict[str, set[str]] = {}
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
+        self._assessment_windows: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._feedback: dict[str, JsonValue] | None = None
@@ -197,6 +209,12 @@ class EvidenceAccess:
         try:
             if not self.allow_text:
                 return None
+            span = self._assessment_windows.get(span_id)
+            if span is not None:
+                row, ref = self._raw_ref(span.observation_id, span.stream)
+                if self._epoch(row) != "HISTORICAL" and ref.digest == span.blob_digest:
+                    return row
+                return None
             span = self._span(span_id)
             row, _ = self._raw_ref(span.observation_id, span.stream)
             if not self._delivered(span, row, substantive=True):
@@ -235,13 +253,128 @@ class EvidenceAccess:
                     break
         return tuple(allowed)
 
-    def delivered_windows(self) -> list[JsonValue]:
+    def assessment_window(self, reference: str) -> str:
+        """Prepare a verified, metered window for atomic assessment persistence."""
+        receipts = self.delivered_answer_receipts(reference)
+        if len(receipts) != 1:
+            if receipts:
+                raise ContractViolation("AMBIGUOUS_DELIVERED_WINDOW: use an exact receipt_id")
+            raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+        if self.seconds() <= 0:
+            raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+        identity = receipts[0].removeprefix("receipt:")
+        receipt = self.receipts[identity]
+        if receipt.end - receipt.start > 2048:
+            raise ContractViolation("ASSESSMENT_WINDOW_TOO_WIDE: use a narrower delivered window")
+        row, ref = self._raw_ref(receipt.observation_id, receipt.stream)
+        if any(expected is not None and row.payload.get(key) != expected
+               for key, expected in self.epochs.model_dump().items()):
+            raise ContractViolation("ASSESSMENT_WINDOW_EPOCH_NOT_CURRENT")
+        span_id = _retained_span_id(self.case().case_id, receipt)
+        if (
+            span_id in self._retained_deliveries and self.assessment_span_source(span_id)
+            or span_id in self._assessment_windows
+        ):
+            return span_id
+        call = uuid4().hex
+        spent = {BudgetResource.EVIDENCE_ACCESS: 1}
+        self.budget.reserve(call, {**spent, BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes})
+        try:
+            def account(count: int) -> None:
+                spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
+
+            _, _, span = self._read(
+                EvidenceAction(root=RetainEvidenceAction(operation="retain", receipt_id=identity)),
+                "", ((row, ref),), None, receipt, 0, 0, 0, account,
+            )
+            assert span is not None
+            if self.seconds() <= 0:
+                raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+            self._assessment_windows[span_id] = span
+        finally:
+            self.budget.commit(call, spent)
+        return span_id
+
+    def commit_assessment_windows(self, tx: DomainTransaction, refs: Collection[str]) -> None:
+        for ref in sorted(self._assessment_windows.keys() & refs):
+            tx.retain_span(self.case().case_id, self._assessment_windows[ref])
+
+    def assessment_windows_committed(self, refs: Collection[str]) -> None:
+        for ref in self._assessment_windows.keys() & refs:
+            self._retained_deliveries[ref] = True
+            del self._assessment_windows[ref]
+
+    def carried_windows(
+        self, feedback: dict[str, JsonValue] | None, *, require_distinct_devices: bool = False,
+    ) -> list[dict[str, JsonValue]]:
+        """Include recent delivered excerpts from distinct sources under the raw byte limit."""
+        supplied = (feedback or {}).get("windows", [])
+        current = [
+            window for window in supplied
+            if isinstance(window, dict) and isinstance(window.get("text"), str)
+        ] if isinstance(supplied, list) else []
+        seen = {window["observation_id"] for window in current}
+        capacity = self.available(BudgetResource.MODEL_RAW_BYTES) - sum(
+            len(str(window["text"]).encode()) for window in current
+        )
+        delivered = [
+            locator for locator in self.delivered_windows()
+            if locator["receipt_id"] in self._delivered_text
+        ]
+        if len(seen | {locator["observation_id"] for locator in delivered}) < 2:
+            return []
+        if require_distinct_devices:
+            devices = {window["device"] for window in delivered}
+            for window in current:
+                try:
+                    row, _ = self._raw_ref(str(window["observation_id"]), "stdout")
+                except _ACCESS_ERRORS:
+                    continue
+                devices.add(row.device)
+            if len(devices) < 2:
+                return []
+        windows: list[dict[str, JsonValue]] = []
+        for locator in delivered:
+            identity = str(locator["receipt_id"])
+            source = locator["observation_id"]
+            text = self._delivered_text.get(identity)
+            if text is None or source in seen or len(text.encode()) > capacity:
+                continue
+            windows.append({**locator, "text": text})
+            seen.add(source)
+            capacity -= len(text.encode())
+            if len(windows) == 3:
+                break
+        return windows
+
+    def dispatch_carried_windows(
+        self, invocation: str, windows: list[dict[str, JsonValue]],
+    ) -> None:
+        if not windows:
+            return
+        for window in windows:
+            if not self.delivered_answer_receipts(str(window["receipt_id"])):
+                raise PermissionDenied("CARRIED_WINDOW_NO_LONGER_AVAILABLE")
+        quota = {BudgetResource.MODEL_RAW_BYTES: sum(
+            len(str(window["text"]).encode()) for window in windows
+        )}
+        call = invocation + ":carried"
+        self.budget.reserve(call, quota)
+        self.budget.commit(call, quota)
+        self.trace.append("evidence_windows_carried", {
+            "actor": self.actor, "invocation": invocation,
+            "receipt_ids": [window["receipt_id"] for window in windows],
+            "raw_bytes": quota[BudgetResource.MODEL_RAW_BYTES],
+        }, commit=self.persist_budget)
+
+    def delivered_windows(self) -> list[dict[str, JsonValue]]:
         """Project bounded locators for your already delivered, reusable raw windows."""
-        windows: list[JsonValue] = []
+        windows: list[dict[str, JsonValue]] = []
         for identity, receipt in reversed(self.receipts.items()):
             if self.delivered_answer_receipts(identity):
+                row, _ = self._raw_ref(receipt.observation_id, receipt.stream)
                 windows.append({
-                    "receipt_id": identity,
+                    "receipt_id": identity, "device": row.device, "operation": row.operation,
                     "observation_id": receipt.observation_id,
                     "stream": receipt.stream,
                     "start_byte": receipt.start,
@@ -482,6 +615,33 @@ class EvidenceAccess:
             self.receipts[identity] = receipt
             if substantive:
                 self._substantive_receipts.add(identity)
+                if len(text.encode()) <= 2048 and self.carry_delivered_text:
+                    self._delivered_text[identity] = text
+                    origin = self._feedback_origin
+                    if origin is not None and origin[1].operation == "read":
+                        key = origin[1].model_dump_json(exclude_defaults=True)
+                        self._delivered_reads.setdefault(key, set()).add(identity)
+
+    def reuse_delivered_read(self, action: EvidenceAction) -> bool:
+        if action.operation != "read":
+            return False
+        refs = self._delivered_reads.get(action.model_dump_json(exclude_defaults=True))
+        if not refs:
+            return False
+        carried = [
+            {key: value for key, value in window.items() if key != "text"}
+            for window in self.carried_windows(None) if window["receipt_id"] in refs
+        ]
+        if not carried:
+            return False
+        self._feedback = {
+            "operation": "read", "status": "REJECTED", "code": "EVIDENCE_WINDOW_ALREADY_DELIVERED",
+            "delivered_windows": carried, "new_observation": False,
+            "guidance": "Use the carried window as basis or investigate a different missing property.",
+            "remaining": self.remaining(),
+        }
+        self.trace.append("evidence_read_reused", {"actor": self.actor, **self._feedback})
+        return True
 
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
@@ -934,9 +1094,9 @@ class EvidenceAccess:
             except UnicodeDecodeError as exc:
                 raise ContractViolation("EVIDENCE_RETAIN_TEXT_BOUNDARY") from exc
             digest = sha256(data).hexdigest()
-            span_id = "span:" + sha256(dumps([
-                self.case().case_id, row.observation_id, ref.stream, start, end, digest,
-            ]).encode()).hexdigest()
+            span_id = _retained_span_id(
+                self.case().case_id, replace(receipt, start=start, end=end, slice_digest=digest),
+            )
             candidate = EvidenceSpan(
                 span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
                 start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,

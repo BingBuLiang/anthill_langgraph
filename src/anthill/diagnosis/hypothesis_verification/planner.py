@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.case.orchestration.assessment_aggregation import direct_assessment_scope
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
@@ -98,6 +99,12 @@ class ModelVerificationPlanner:
         evidence_prepare: Callable[
             [dict[str, JsonValue], str, bool], dict[str, JsonValue]
         ] = lambda feedback, *_: feedback,
+        carried_windows: Callable[
+            [dict[str, JsonValue] | None], list[dict[str, JsonValue]]
+        ] = lambda _: [],
+        charge_carried_windows: Callable[
+            [str, list[dict[str, JsonValue]]], None
+        ] = lambda *_: None,
         evidence_dispatch: Callable[[str], None] = lambda _: None,
         evidence_cleanup: Callable[[], None] = lambda: None,
         structured_retries: int = 2,
@@ -131,6 +138,8 @@ class ModelVerificationPlanner:
         self._evidence_delivered = evidence_delivered
         self._evidence_prepare = evidence_prepare
         self._evidence_dispatch = evidence_dispatch
+        self._carried_windows = carried_windows
+        self._charge_carried_windows = charge_carried_windows
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
 
@@ -147,6 +156,7 @@ class ModelVerificationPlanner:
         actual_calls = 0
         feedback: dict[str, JsonValue] | None = None
         prepared: dict[str, JsonValue] | None = None
+        carried: list[dict[str, JsonValue]] = []
         binding = {
             "case_id": goal.case_id, "goal_id": goal.goal_id,
             "assignment_ref": self._assignment.assignment_ref, "round": progress.rounds,
@@ -155,7 +165,7 @@ class ModelVerificationPlanner:
             feedback = self._evidence_input()
 
             def prepare() -> object:
-                nonlocal feedback, prepared
+                nonlocal feedback, prepared, carried
                 self._authorize_model_call()
                 if self._refresh_context is not None:
                     refreshed = self._refresh_context()
@@ -175,12 +185,16 @@ class ModelVerificationPlanner:
                 payload = self._payload(goal, progress)
                 if prepared is not None:
                     payload["evidence_access_feedback"] = prepared
+                carried = self._carried_windows(prepared)
+                if carried:
+                    payload["previously_delivered_windows"] = carried
                 return payload
 
             def dispatch() -> None:
                 self._check_dispatch()
                 if attempt > 1 and prepared is not None:
                     self._evidence_dispatch(call.call_id)
+                self._charge_carried_windows(call.call_id, carried)
 
             total = 1 + self._structured_retries
             for attempt in range(1, total + 1):
@@ -291,6 +305,9 @@ class ModelVerificationPlanner:
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
         payload: dict[str, object] = {
             "goal": goal,
+            "open_assessment_form": (
+                "DIRECT_GOAL" if direct_assessment_scope(goal) else "SCOPED_PREMISES"
+            ),
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
             "observation_operations": sorted(self._assignment.observation_operations),

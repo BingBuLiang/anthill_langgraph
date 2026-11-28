@@ -10,7 +10,10 @@ from typing import Any, cast
 from pydantic import JsonValue, ValidationError
 
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.orchestration.assessment_aggregation import aggregate_assessment
+from anthill.case.orchestration.assessment_aggregation import (
+    aggregate_assessment,
+    depends_on_hypothesis_revision,
+)
 from anthill.case.orchestration.decision_admission import evidence_version
 from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
@@ -324,8 +327,11 @@ def recover_epistemic_projection(
             history_valid and context.assignment_applicable and checkpoint.task == case.task
             and assignment.granted_scope.revision == scope.revision
             and set(checkpoint.hypothesis_revisions) == set(assignment.goal.hypothesis_refs)
-            and all(hypothesis_revisions.get(ref) == revision
-                    for ref, revision in checkpoint.hypothesis_revisions.items())
+            and (
+                not depends_on_hypothesis_revision(checkpoint.records)
+                or all(hypothesis_revisions.get(ref) == revision
+                       for ref, revision in checkpoint.hypothesis_revisions.items())
+            )
         )
         issues = dict(context.material_issues)
         spans = {}
@@ -476,6 +482,13 @@ def recover_epistemic_projection(
     state.refresh_resolutions(terminal_findings)
 
     def question_basis_current(ref: str) -> bool:
+        if (record := assessments.get(ref)) is not None:
+            result = projections.get(record.goal_id)
+            return (
+                record.direct_goal_answer and result is not None
+                and result.status in {"SUPPORTED", "REFUTED"}
+                and ref in result.basis_assessment_refs
+            )
         if ref in terminal_findings:
             return True
         receipt = general_receipts.get(ref)

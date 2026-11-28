@@ -21,7 +21,11 @@ from anthill.case.discovery import DiscoveryPass
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.inventory import AttestedInventory
-from anthill.case.orchestration.assessment_aggregation import AssessmentContext
+from anthill.case.orchestration.assessment_aggregation import (
+    AssessmentContext,
+    depends_on_hypothesis_revision,
+    direct_assessment_scope,
+)
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
     evidence_version,
@@ -77,6 +81,7 @@ from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     ContextPackFocus,
+    CriticalUnknownStateSummary,
     EpistemicStateSummary,
     EpochMatch,
     FindingSummary,
@@ -1010,6 +1015,7 @@ async def run_diagnosis(
     epistemic_commits: list[EpistemicCommit] = []
     historical_findings: dict[str, VerificationFinding] = {}
     completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = {}
+    delivered_direct_assessments: dict[str, tuple[str, str]] = {}
     no_progress = 0
     installed_verification_operations = VERIFICATION_OPERATIONS & capabilities.operations
     verification_operations = (
@@ -1052,7 +1058,7 @@ async def run_diagnosis(
 
     def local_access(
         actor: str, seconds: Callable[[], float], goal: PathGoal | None = None,
-        *, access_budget: BudgetLedger | None = None,
+        *, access_budget: BudgetLedger | None = None, carry_delivered_text: bool = False,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
@@ -1067,6 +1073,7 @@ async def run_diagnosis(
             permits_observation=permits_observation,
             permits_raw=permits_raw,
             project_retained_text=permits_observation is not None,
+            carry_delivered_text=carry_delivered_text,
             availability=availability, observation_is_fresh=observation_is_fresh,
             persist_budget=persist_budget,
             relations=read_relation_projection if permits_observation is None else None,
@@ -1107,11 +1114,48 @@ async def run_diagnosis(
             return False
         return True
 
+    def current_direct_assessment(ref: str) -> bool:
+        binding = delivered_direct_assessments.get(ref)
+        if binding is None or (completed := completed_assessments.get(binding[0])) is None:
+            return False
+        host, assignment = completed
+        assessment = host.aggregate(assignment)
+        return (
+            assessment is not None and assessment.status in {"SUPPORTED", "REFUTED"}
+            and ref in assessment.basis_assessment_refs
+        )
+
+    def direct_answer_basis(
+        question: CriticalUnknownStateSummary | None, refs: tuple[str, ...],
+    ) -> tuple[str, set[str]] | None:
+        if question is None:
+            return None
+        for assessment_ref, (goal_id, question_id) in delivered_direct_assessments.items():
+            if question.question_id != question_id:
+                continue
+            assignment = completed_assessments[goal_id][1]
+            if question.question.strip() != assignment.goal.question.strip():
+                continue
+            report = completed_reports[goal_id]
+            row = next(row for row in report.accepted_assessments
+                       if row.assessment_id == assessment_ref)
+            sources = {
+                *row.proposal.span_refs, *row.proposal.finding_refs, *row.proposal.evidence_refs,
+            }
+            if (
+                (assessment_ref in refs or (sources and sources <= set(refs)))
+                and current_direct_assessment(assessment_ref)
+            ):
+                return assessment_ref, sources | {assessment_ref}
+        return None
+
     def question_basis_is_current(
         ref: str, finding_refs: frozenset[str], *, verify_span: bool = False,
     ) -> bool:
         if ref in finding_refs:
             return True
+        if ref.startswith("assess:"):
+            return current_direct_assessment(ref)
         if ref.startswith("receipt:"):
             return access is not None and bool(access.delivered_answer_receipts(ref))
         if ref.startswith("span:"):
@@ -1197,7 +1241,9 @@ async def run_diagnosis(
         record = ledger.get(ref)
         return record if record is not None and not ledger.invalidations(ref) else None
 
-    access = local_access(f"diagnosis.general:{uuid4().hex}", read_seconds)
+    access = local_access(
+        f"diagnosis.general:{uuid4().hex}", read_seconds, carry_delivered_text=True,
+    )
 
     def current_epistemic() -> EpistemicStateSummary:
         applicable_findings = frozenset(
@@ -1595,8 +1641,12 @@ async def run_diagnosis(
                 })
             ):
                 raise ContractViolation(f"QUESTION_RESULT_CANNOT_SUPPORT_ANSWER: {ref}")
-            grounds: list[str] = []
+            direct = direct_answer_basis(selected.get(ref), item.basis_refs)
+            grounds: list[str] = [direct[0]] if direct else []
+            covered = direct[1] if direct else set()
             for basis in item.basis_refs:
+                if basis in covered:
+                    continue
                 if basis.startswith("obs:"):
                     delivered = [
                         row.evidence_id for row in context.evidence_summary
@@ -1630,13 +1680,14 @@ async def run_diagnosis(
                             grounds.extend(sources)
                             continue
                 if (
-                    basis not in delivered_question_basis
+                    basis.startswith("assess:") or basis not in delivered_question_basis
                     or not question_basis_is_current(basis, terminal, verify_span=True)
                 ):
                     raise ContractViolation(
                         f"INVALID_QUESTION_ANSWER_BASIS: {basis}; cite delivered current material. "
                         "An archived CLI observation is metadata until a substantive window is delivered. "
-                        "Keep the question OPEN and inspect the window if material is still missing"
+                        "Use only the direct report basis_ref for the linked question if available, "
+                        "or keep the question OPEN if material is still missing"
                     )
                 grounds.append(basis)
             data = item.model_dump(mode="json", exclude_none=True)
@@ -2977,6 +3028,7 @@ async def run_diagnosis(
 
         verifier_access = local_access(
             verifier_actor, verifier_seconds,
+            carry_delivered_text=bool(direct_assessment_scope(goal)),
             access_budget=host.access_budget(assignment, ACCESS_LIMITS) if store else None,
             permits_observation=permits_observation, permits_raw=permits_raw,
             observation_is_fresh=observation_is_fresh,
@@ -3099,7 +3151,10 @@ async def run_diagnosis(
                 case.case_id == goal.case_id
                 and case.task.revision == assignment.granted_scope.task_contract_revision
                 and scope.revision == assignment.granted_scope.revision
-                and all(current_hypotheses.get(ref) == revision for ref, revision in bound)
+                and (
+                    not depends_on_hypothesis_revision(records)
+                    or all(current_hypotheses.get(ref) == revision for ref, revision in bound)
+                )
             )
             if applicable and store is not None:
                 with store.transaction(write=False) as tx:
@@ -3189,9 +3244,17 @@ async def run_diagnosis(
                 material_issues=issues,
             )
 
+        delivered_verifier_evidence: set[str] = set()
+        delivered_verifier_findings: dict[str, AtomicClaim] = {}
+        projected_verifier_evidence: tuple[str, ...] = ()
+        projected_verifier_findings: dict[str, AtomicClaim] = {}
+
         host.set_assessment_context(
             has_span=delivered_span,
             span_basis=lambda ref: delivered_span(ref, substantive=True),
+            assessment_window=verifier_access.assessment_window if verifier_access else None,
+            delivered_evidence_refs=lambda: delivered_verifier_evidence,
+            delivered_finding_claims=lambda: delivered_verifier_findings,
             evidence_refs=lambda: tuple(row.evidence_id for row in visible_evidence()),
             available_finding_ids=lambda: tuple(
                 finding.finding_id for _, finding in verifier_findings()
@@ -3210,13 +3273,19 @@ async def run_diagnosis(
         def note_verifier_delivery(feedback: object, invocation: str) -> None:
             if verifier_access is not None:
                 verifier_access.delivered(feedback, invocation)
+            delivered_verifier_evidence.update(projected_verifier_evidence)
+            delivered_verifier_findings.update(projected_verifier_findings)
+            if isinstance(feedback, dict) and feedback.get("active") is True:
+                normalized = feedback.get("normalized_evidence")
+                if isinstance(normalized, dict) and isinstance(ref := normalized.get("evidence_id"), str):
+                    delivered_verifier_evidence.add(ref)
             if projected_knowledge and (
                 not knowledge_deliveries or knowledge_deliveries[-1] != projected_knowledge
             ):
                 knowledge_deliveries.append(projected_knowledge)
 
         def verifier_pack() -> ContextPack:
-            nonlocal projected_knowledge
+            nonlocal projected_knowledge, projected_verifier_evidence, projected_verifier_findings
             material = InMemoryEvidenceLedger()
             records = visible_evidence()
             for row in records:
@@ -3243,6 +3312,10 @@ async def run_diagnosis(
                     ),
                 ),
             )
+            projected_verifier_evidence = tuple(row.evidence_id for row in result.evidence_summary)
+            projected_verifier_findings = {
+                row.finding.finding_id: row.claim for row in result.finding_summary
+            }
             return result.model_copy(update={
                 "evidence_access_options": (
                     {"available": True, "raw_text_authorized": allow_model_raw_output,
@@ -3398,6 +3471,8 @@ async def run_diagnosis(
 
         def inspect_verifier(action: EvidenceAction) -> bool | str:
             assert verifier_access is not None
+            if direct_assessment_scope(goal) and verifier_access.reuse_delivered_read(action):
+                return "EVIDENCE_WINDOW_ALREADY_DELIVERED"
             prior_spans = verifier_access.used_spans.copy()
             progress = verifier_access.execute(action)
             host.note_spans(assignment, verifier_access.used_spans)
@@ -3447,6 +3522,13 @@ async def run_diagnosis(
             record=trace.append,
             evidence_input=verifier_access.take_feedback if verifier_access else lambda: None,
             evidence_delivered=note_verifier_delivery,
+            carried_windows=(
+                verifier_access.carried_windows
+                if verifier_access is not None and direct_assessment_scope(goal) else lambda _: []
+            ),
+            charge_carried_windows=(
+                verifier_access.dispatch_carried_windows if verifier_access else lambda *_: None
+            ),
             evidence_prepare=(
                 verifier_access.prepare_delivery if verifier_access
                 else lambda feedback, *_: feedback
@@ -3507,6 +3589,10 @@ async def run_diagnosis(
                 commit=lambda tx: persist_verification(tx, checkpoint, None),
                 authority=checkpoint.model_dump(mode="json", exclude={"knowledge"}),
             )
+            if verifier_access is not None:
+                verifier_access.assessment_windows_committed({
+                    ref for record in records for ref in record.grounding_span_refs
+                })
             last_plan_records = records
 
         worker = HypothesisVerificationAgent(
@@ -3525,6 +3611,11 @@ async def run_diagnosis(
         def persist_verification(
             tx: DomainTransaction, checkpoint: EpistemicCommit, report: VerificationReport | None,
         ) -> None:
+            if verifier_access is not None and checkpoint.termination == "CHECKPOINT":
+                require_current_read_context(tx, ())
+                verifier_access.commit_assessment_windows(tx, {
+                    ref for record in checkpoint.records for ref in record.grounding_span_refs
+                })
             persist_formal_material(tx)
             persist_budget(tx)
             tx.register_relations(
@@ -3780,6 +3871,17 @@ async def run_diagnosis(
             })
         if general_question_result is not None:
             delivered_question_results.add(general_question_result.link.action_ref)
+            if (
+                general_question_result.link.action == "VERIFY" and question_report is not None
+                and question_report.agent_assessment is not None
+                and question_report.agent_assessment.status in {"SUPPORTED", "REFUTED"}
+            ):
+                refs = set(question_report.agent_assessment.basis_assessment_refs)
+                for row in question_report.accepted_assessments:
+                    if row.direct_goal_answer and row.assessment_id in refs:
+                        delivered_direct_assessments[row.assessment_id] = (
+                            question_report.goal_id, general_question_result.link.question_id,
+                        )
             trace.append("diagnosis_question_result_delivered", {
                 "invocation": invocation,
                 "question_result": general_question_result.model_dump(mode="json"),
@@ -3794,6 +3896,15 @@ async def run_diagnosis(
             if isinstance(normalized, dict) and isinstance(ref := normalized.get("evidence_id"), str):
                 if feedback.get("active") and feedback.get("epoch_match") != "HISTORICAL":
                     delivered_question_basis.add(ref)
+
+    def carry_general_evidence(
+        feedback: dict[str, JsonValue] | None, invocation: str,
+    ) -> list[dict[str, JsonValue]]:
+        if access is None or read_seconds() <= 0:
+            return []
+        windows = access.carried_windows(feedback, require_distinct_devices=True)
+        access.dispatch_carried_windows(invocation, windows)
+        return windows
 
     def model_input(context: ContextPack) -> JsonValue:
         nonlocal general_knowledge, general_scoping, general_questions, general_question_result, general_basis
@@ -3834,7 +3945,34 @@ async def run_diagnosis(
                     if row.observation_id == context.read_feedback.observation_id
                 ],
             })
-        return decision_input(context).model_dump(mode="json")
+        decision = decision_input(context).model_dump(mode="json")
+        questions = context.epistemic_state.critical_unknowns
+        latest = context.question_result
+        decision["investigation_focus"] = {
+            "last_targeted_question": next((
+                row.question for row in questions
+                if latest is not None and row.question_id == latest.link.question_id
+            ), None),
+            "established_answers": [
+                {"question_ref": row.ref, "question": row.question, "answer": row.answer,
+                 "basis_refs": list(row.answer_basis_refs), "formal_status": row.status}
+                for row in sorted(questions, key=lambda item: item.last_revision, reverse=True)
+                if row.disposition == "ANSWERED"
+            ][:4],
+            "open_question_refs": [row.ref for row in questions if row.disposition == "OPEN"][:8],
+            "applicable_direct_report_answers": [
+                {"basis_ref": row.assessment_id, "question_ref": latest.link.question_ref,
+                 "explanation": row.proposal.explanation, "limitations": list(row.proposal.limitations)}
+                for row in question_report.accepted_assessments
+                if row.direct_goal_answer and row.assessment_id in latest.assessment_refs
+                and row.assessment_id in question_report.agent_assessment.basis_assessment_refs
+            ] if (
+                latest is not None and question_report is not None
+                and question_report.agent_assessment is not None
+                and question_report.agent_assessment.status in {"SUPPORTED", "REFUTED"}
+            ) else [],
+        }
+        return decision
 
     async def initialize_scoping() -> None:
         if initial_scoping is None:
@@ -3920,6 +4058,7 @@ async def run_diagnosis(
             delegate_scoping=delegate_scoping,
             evidence_input=access.take_feedback if access else lambda: None,
             evidence_delivered=note_general_delivery,
+            carry_evidence=carry_general_evidence,
             review_turn=review_turn,
             required_stop=required_stop,
             verification_operations=verification_operations,

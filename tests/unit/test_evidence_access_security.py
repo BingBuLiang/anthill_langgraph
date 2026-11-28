@@ -28,6 +28,7 @@ from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -147,6 +148,39 @@ def delivered_window(session, observation_id: str, start: int, end: int, invocat
     (window,) = response["windows"]
     session.delivered(response, invocation)
     return window
+
+
+def test_assessment_retention_is_actor_scoped_exact_and_metered(archive):
+    record, access, store, case = archive
+    observation = record("obs:comparison", b"first value\nsecond value")
+    session = access(actor="verification-assignment")
+    first = delivered_window(session, observation.observation_id, 0, 11, "verifier:1")
+    delivered_window(session, observation.observation_id, 12, 24, "verifier:2")
+    identity = first["receipt_id"]
+
+    with pytest.raises(ContractViolation, match="AMBIGUOUS_DELIVERED_WINDOW"):
+        session.assessment_window(observation.observation_id)
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        access(actor="other-assignment").assessment_window(identity)
+
+    before = session.remaining()
+    span_id = session.assessment_window(identity)
+    assert session.assessment_window(f"receipt:{identity}") == span_id
+    after = session.remaining()
+    assert before["EVIDENCE_ACCESS"] - after["EVIDENCE_ACCESS"] == 1
+    assert before["ARCHIVE_SCAN_BYTES"] - after["ARCHIVE_SCAN_BYTES"] == 24
+    assert before["MODEL_RAW_BYTES"] == after["MODEL_RAW_BYTES"]
+
+    with pytest.raises(RuntimeError, match="rollback"), store.transaction() as tx:
+        assert tx.span(case.case_id, span_id) is None
+        session.commit_assessment_windows(tx, {span_id})
+        raise RuntimeError("rollback")
+    with store.transaction() as tx:
+        assert tx.span(case.case_id, span_id) is None
+        session.commit_assessment_windows(tx, {span_id})
+        session.commit_assessment_windows(tx, {span_id})
+        [span] = tx.spans(case.case_id)
+        assert (span.start_byte, span.end_byte, span.receipt_id) == (0, 11, identity)
 
 
 def retain(session, receipt_id: str, **fields):

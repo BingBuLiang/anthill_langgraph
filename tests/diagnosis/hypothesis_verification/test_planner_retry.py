@@ -362,7 +362,7 @@ def test_negative_retries_are_rejected() -> None:
             }, "sampling_intent": "STATE_CHANGE"}},
             {"action": {"kind": "READ_NETWORK", "request": {
                 "device": "CE", "operation": READ_BGP_ROUTE, "purpose": "Investigate.",
-            }, "material_gap": "Explain evidence gap."}},
+            }, "investigation_refs": ["premise:existing"], "material_gap": "Explain evidence gap."}},
             {"action": {"kind": "STOP", "reason": "Legal stop."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],

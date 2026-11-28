@@ -206,6 +206,9 @@ class VerificationHost:
         self._interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None
         self._interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None
         self._assessment_span_basis: Callable[[str], bool] | None = None
+        self._assessment_window: Callable[[str], str] | None = None
+        self._delivered_evidence_refs: Callable[[], Collection[str]] = lambda: ()
+        self._delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {}
         self._assessment_context: Callable[
             [tuple[AssessmentRecord, ...], datetime], AssessmentContext
         ] | None = None
@@ -420,6 +423,9 @@ class VerificationHost:
         evidence_refs: Callable[[], Collection[str]] | None = None,
         finding_check: Callable[[AssessmentProposal], bool] | None = None,
         span_basis: Callable[[str], bool] | None = None,
+        assessment_window: Callable[[str], str] | None = None,
+        delivered_evidence_refs: Callable[[], Collection[str]] = lambda: (),
+        delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {},
         interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None,
         interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None,
         aggregation_context: Callable[
@@ -430,6 +436,9 @@ class VerificationHost:
         self._assessment_evidence_refs = evidence_refs
         self._assessment_finding_check = finding_check
         self._assessment_span_basis = span_basis
+        self._assessment_window = assessment_window
+        self._delivered_evidence_refs = delivered_evidence_refs
+        self._delivered_finding_claims = delivered_finding_claims
         self._interpretation_span_refs = interpretation_span_refs
         self._interpretation_basis_digests = interpretation_basis_digests
         self._assessment_context = aggregation_context
@@ -539,6 +548,9 @@ class VerificationHost:
             ),
             assessment_finding_check=self._assessment_finding_check,
             assessment_span_basis=self._assessment_span_basis,
+            assessment_window=self._assessment_window,
+            delivered_evidence_refs=self._delivered_evidence_refs(),
+            delivered_finding_claims=self._delivered_finding_claims(),
             interpretation_span_refs=(
                 self._interpretation_span_refs() if self._interpretation_span_refs else None
             ),
@@ -1338,8 +1350,18 @@ class VerificationHost:
                 ),
                 "resource_usage": self.resource_usage(assignment),
             })
+        direct_answer = next((
+            row.proposal.explanation for row in reversed(report.accepted_assessments)
+            if row.direct_goal_answer and aggregate is not None
+            and aggregate.status in {"SUPPORTED", "REFUTED"}
+            and row.assessment_id in aggregate.basis_assessment_refs
+        ), None)
         result = report.model_copy(
-            update={"agent_assessment": aggregate, "investigation": investigation}, deep=True,
+            update={
+                "agent_assessment": aggregate, "investigation": investigation,
+                "answer": direct_answer or report.answer,
+            },
+            deep=True,
         )
         self.reports[report.assignment_ref] = result.model_copy(deep=True)
         return result

@@ -403,14 +403,13 @@ class ClaimProposal(StrictModel):
     requires_true: tuple[ProposalText, ...] = ()
 
 
-class AssessmentProposal(StrictModel):
+class AssessmentPremise(StrictModel):
     """Agent-proposed local evidence assessment for an open or hybrid VerificationGoal.
 
     Never constitutes a deterministic Checker verdict, VerificationFinding, or overall
     Goal sufficiency result.
     """
 
-    goal_id: ProposalText | None = None
     statement: ProposalText
     premise_role: PremiseRole = "FACTUAL"
     necessity: PremiseNecessity = "NECESSARY"
@@ -427,6 +426,7 @@ class AssessmentProposal(StrictModel):
     relative_contribution: ProposalText | None = None
     coverage_explanation: ProposalText | None = None
     absence_domain: ProposalText | None = None
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
@@ -464,6 +464,7 @@ class AssessmentProposal(StrictModel):
             )
         for field, refs in (
             ("requires_premise_refs", self.requires_premise_refs),
+            ("basis_refs", self.basis_refs),
             ("span_refs", self.span_refs),
             ("evidence_refs", self.evidence_refs),
             ("finding_refs", self.finding_refs),
@@ -478,6 +479,21 @@ class AssessmentProposal(StrictModel):
                     {"field": field},
                 )
         return self
+
+
+class AssessmentProposal(AssessmentPremise):
+    """Persisted proposal. Older records may carry a redundant Goal identity."""
+
+    goal_id: ProposalText | None = None
+
+
+class DirectAssessment(StrictModel):
+    """Answer the assigned simple proposition using delivered material."""
+
+    assessment: LocalAssessmentJudgment
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    explanation: ProposalText
+    limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
 class AssessmentRecord(StrictModel):
@@ -497,6 +513,7 @@ class AssessmentRecord(StrictModel):
     premise_id: Ref | None = None
     plan_revision: int = Field(default=0, ge=0)
     previous_assessment_ref: Ref | None = None
+    direct_goal_answer: bool = False
     grounding_span_refs: tuple[Ref, ...] = ()
     interpretation_basis_digests: dict[str, str] = Field(default_factory=dict)
 
@@ -530,7 +547,9 @@ class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)
                 "verification_sampling_requires_refresh",
                 "A sampling intent requires a refresh reason", {"field": "request.refresh_reason"},
             )
-        if self.material_gap or self.expected_outcomes:
+        if (self.investigation_refs or self.sampling_intent) and (
+            self.material_gap or self.expected_outcomes
+        ):
             if (
                 not self.material_gap or len(self.expected_outcomes) < 2
                 or len({item.observation.strip() for item in self.expected_outcomes}) < 2
@@ -565,7 +584,9 @@ class LoadSkillAction(StrictModel):
 class EvaluateAction(StrictModel):
     kind: Literal["EVALUATE"]
     claims: list[ClaimProposal] = Field(default_factory=list)
-    assessments: list[AssessmentProposal] = Field(default_factory=list, max_length=16)
+    assessments: list[DirectAssessment | AssessmentPremise] = Field(
+        default_factory=list, max_length=16,
+    )
 
     @model_validator(mode="after")
     def require_work(self) -> Self:
