@@ -250,10 +250,12 @@ async def investigate_structure(
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                 return None, "SCOPING_MODEL_FAILED", calls
             feedback = "SCOPING_INVALID_MODEL_OUTPUT"
+            if exc.detail:
+                feedback += ": " + dumps(exc.detail, ensure_ascii=False)
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
             no_progress += 1
             if no_progress >= max_no_progress:
-                return None, feedback, calls
+                return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
         if access:
             access.delivered(prepared, f"{delegation_id}:{calls}")
@@ -303,6 +305,21 @@ async def investigate_structure(
                 )
             except ContractViolation as exc:
                 feedback = str(exc)
+                if feedback == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT":
+                    eligible = {
+                        row.relation.relation_id
+                        for row in context.network_context.relevant_relations
+                        if row.applicability is RelationApplicability.CURRENT
+                        and row.relation.origin in (
+                            RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
+                        )
+                    }
+                    invalid = sorted(set(findings.relation_refs) - eligible)
+                    feedback += (
+                        f": relation_refs contains {invalid!r}; remove these IDs and use only "
+                        "current observation- or checker-derived relations from the context. "
+                        "Use evidence_refs or candidates for other sources."
+                    )
             else:
                 audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
                 return findings, "RETURN_RESULT", calls
@@ -335,7 +352,7 @@ async def investigate_structure(
         })
         no_progress = 0 if progress else no_progress + 1
         if no_progress >= max_no_progress:
-            return None, feedback or "SCOPING_NO_PROGRESS", calls
+            return None, (feedback or "SCOPING_NO_PROGRESS").split(":", 1)[0], calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 

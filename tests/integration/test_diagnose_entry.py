@@ -4284,9 +4284,10 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     assert "windows" not in ctx.evidence_access_feedback
                 elif mode == "bad-relation":
                     if child_rounds == 2:
-                        assert payload["admission_feedback"] == (
-                            "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT"
+                        assert payload["admission_feedback"].startswith(
+                            "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT: relation_refs contains"
                         )
+                        assert "r:guessed" in payload["admission_feedback"]
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "An uncommitted link.",
                         "relation_refs": ["r:guessed"], "answered": True, "unresolved": [],

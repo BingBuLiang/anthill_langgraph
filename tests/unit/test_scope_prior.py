@@ -170,6 +170,53 @@ def test_review_drops_protocol_domains_without_a_rationale() -> None:
     assert any("no rationale" in note for note in review.notes)
 
 
+@pytest.mark.parametrize("rationale", ["", "  "])
+def test_review_inherits_accepted_candidate_rationale_for_protocols(rationale: str) -> None:
+    task = vrrp_task()
+    candidate = CandidateDomainProposal(
+        domain=CandidateDomain.CONNECTIVITY,
+        rationale="The reported symptom requires connectivity checks.",
+        related_symptom_indices=(0,),
+    )
+    prior = ScopePrior(
+        protocol_domains=(" BGP ", "bgp"), candidate_domains=(candidate,),
+        rationale=rationale,
+    )
+
+    review = review_scope_prior(prior, goal=task.goal)
+    assert review.accepted.protocol_domains == ("bgp",)
+    assert review.accepted.rationale == candidate.rationale
+    assert not any("protocol domains dropped" in note for note in review.notes)
+
+    scope = initialize_scope(
+        task=task, case_id="case:inherit", known_topology=_VRRP_NODES, prior=prior,
+    )
+    assert "bgp" in scope.protocol_domains
+
+
+def test_review_does_not_inherit_rejected_candidate_rationale() -> None:
+    task = vrrp_task()
+    candidate = CandidateDomainProposal(
+        domain=CandidateDomain.CONNECTIVITY, rationale="Invalid symptom reference.",
+        related_symptom_indices=(len(task.goal.symptoms),),
+    )
+    review = review_scope_prior(
+        ScopePrior(protocol_domains=("bgp",), candidate_domains=(candidate,)),
+        goal=task.goal,
+    )
+    assert review.accepted.protocol_domains == ()
+    assert review.accepted.candidate_domains == ()
+    assert any("out of range" in note for note in review.notes)
+    assert any("no rationale" in note for note in review.notes)
+
+
+def test_review_keeps_explicit_rationale() -> None:
+    prior = vrrp_prior()
+    review = review_scope_prior(prior, goal=vrrp_task().goal)
+    assert review.accepted.rationale == prior.rationale
+    assert review.accepted.protocol_domains == ("vrrp",)
+
+
 def test_review_drops_out_of_range_symptom_indices() -> None:
     task = vrrp_task()
     prior = ScopePrior(

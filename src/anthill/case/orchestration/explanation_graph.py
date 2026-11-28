@@ -611,6 +611,21 @@ def build_explanation_graph(
                 },
             )
         )
+        for eref in interp.get("evidence_refs") or ():
+            if eref in evidence_ids:
+                edges.append(
+                    ExplanationEdge(
+                        kind=ExplanationEdgeKind.DERIVED_FROM,
+                        source_kind="candidate_interpretation",
+                        source=iref,
+                        target_kind="evidence",
+                        target=str(eref),
+                        authority="agent",
+                        basis_refs=(str(eref),),
+                        producer_ref=iproducer,
+                        produced_at_revision=revision,
+                    )
+                )
         for sref in interp.get("span_refs") or ():
             if sref in span_ids:
                 edges.append(

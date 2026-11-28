@@ -236,6 +236,7 @@ def test_epistemic_state_and_explanation_graph_candidate_isolation() -> None:
                 kind="DIRECT_READING",
                 claim_text="CE eth0 MTU is 1500",
                 target_objects=("CE:eth0",),
+                evidence_refs=("ev:ce",),
                 span_refs=("span:1",),
                 knowledge_refs=("vendor.frr:ospf",),
                 hypothesis_refs=("h_mtu",),
@@ -296,7 +297,7 @@ def test_epistemic_state_and_explanation_graph_candidate_isolation() -> None:
                 "unavailable_evidence_refs": [],
             }
         ],
-        evidence=[],
+        evidence=[{"evidence_id": "ev:ce", "observation_id": "obs:shared"}],
         spans=spans,
         interpretations=state.interpretations(),
         knowledge_slices=[ks.model_dump(mode="json") for ks in skill_state.historical_slices()],
@@ -307,6 +308,11 @@ def test_epistemic_state_and_explanation_graph_candidate_isolation() -> None:
     assert any(n.kind == "candidate_interpretation" and n.id == "i_comb" for n in graph.nodes)
     assert any(n.kind == "knowledge_slice" for n in graph.nodes)
     assert any(n.kind == "evidence_span" and n.id == "span:1" for n in graph.nodes)
+    assert any(
+        e.kind is ExplanationEdgeKind.DERIVED_FROM and e.source == "i_ce"
+        and e.target_kind == "evidence" and e.target == "ev:ce"
+        for e in graph.edges
+    )
 
     # Candidate interpretations NEVER produce SUPPORTS / WEAKENS / GROUNDED_IN edges
     assert not any(

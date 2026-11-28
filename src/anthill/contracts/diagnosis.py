@@ -94,7 +94,13 @@ class CandidateInterpretation(StrictModel):
     kind: Literal["DIRECT_READING", "COMBINATION_INFERENCE"] = "DIRECT_READING"
     claim_text: Text
     target_objects: tuple[Text, ...] = Field(default=(), max_length=6)
-    span_refs: tuple[Text, ...] = Field(default=(), max_length=8)
+    span_refs: tuple[Text, ...] = Field(
+        default=(), max_length=8, description="Retained raw evidence span IDs, not Evidence IDs."
+    )
+    evidence_refs: tuple[Text, ...] = Field(
+        default=(), max_length=12,
+        description="Current structured Evidence IDs from evidence_summary.",
+    )
     depends_on_interpretations: tuple[Text, ...] = Field(default=(), max_length=6)
     knowledge_refs: tuple[Text, ...] = Field(default=(), max_length=6)
     hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)

@@ -79,6 +79,7 @@ class CandidateInterpretationSnapshot:
     unresolved_preconditions: tuple[str, ...]
     revision: int
     dependency_revisions: tuple[tuple[str, int], ...] = ()
+    evidence_refs: tuple[str, ...] = ()
 
 
 _INTERPRETATION = TypeAdapter(CandidateInterpretationSnapshot)
@@ -207,6 +208,7 @@ class EpistemicState:
                 "claim_text": item.claim_text,
                 "target_objects": list(item.target_objects),
                 "span_refs": list(item.span_refs),
+                "evidence_refs": list(item.evidence_refs),
                 "depends_on_interpretations": list(item.depends_on_interpretations),
                 "knowledge_refs": list(item.knowledge_refs),
                 "hypothesis_refs": list(item.hypothesis_refs),
@@ -250,6 +252,7 @@ class EpistemicState:
                     claim_text=str(interp.get("claim_text") or ""),
                     target_objects=tuple(interp.get("target_objects", ())),
                     span_refs=tuple(interp.get("span_refs", ())),
+                    evidence_refs=tuple(interp.get("evidence_refs", ())),
                     depends_on_interpretations=tuple(interp.get("depends_on_interpretations", ())),
                     knowledge_refs=tuple(interp.get("knowledge_refs", ())),
                     hypothesis_refs=tuple(interp.get("hypothesis_refs", ())),
@@ -265,6 +268,7 @@ class EpistemicState:
                     claim_text=interp.claim_text,
                     target_objects=tuple(interp.target_objects),
                     span_refs=tuple(interp.span_refs),
+                    evidence_refs=tuple(interp.evidence_refs),
                     depends_on_interpretations=tuple(interp.depends_on_interpretations),
                     knowledge_refs=tuple(interp.knowledge_refs),
                     hypothesis_refs=tuple(interp.hypothesis_refs),

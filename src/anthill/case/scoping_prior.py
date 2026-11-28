@@ -19,7 +19,7 @@ ScopePrior (Agent 提议)
 
 | 提议 | 接受条件 | 拒绝条件 |
 | --- | --- | --- |
-| `protocol_domains` | 非空、已规范化、附有 `rationale` | 没有理由（无法说明任务相关性） |
+| `protocol_domains` | 非空、已规范化、附有范围理由或已接受候选域的理由 | 没有理由（无法说明任务相关性） |
 | `candidate_domains` | 下标在 `goal.symptoms` 范围内、领域不重复 | 下标越界、重复领域 |
 | `context_need_proposals` | 下标在范围内、问句不重复 | 下标越界、重复问句 |
 
@@ -137,8 +137,13 @@ def review_scope_prior(prior: ScopePrior, *, goal: DiagnosisGoal) -> PriorReview
     notes: list[str] = []
     count = len(goal.symptoms)
 
-    protocols = _protocol_domains(prior, notes)
     domains = _candidate_domains(prior.candidate_domains, count, notes)
+    rationale = prior.rationale
+    if not rationale.strip():
+        rationale = " ".join(
+            proposal.rationale.strip() for proposal in domains if proposal.rationale.strip()
+        )
+    protocols = _protocol_domains(prior, notes, rationale=rationale)
     needs = _context_needs(prior.context_need_proposals, count, notes)
 
     accepted = ScopePrior(
@@ -147,12 +152,14 @@ def review_scope_prior(prior: ScopePrior, *, goal: DiagnosisGoal) -> PriorReview
         protocol_domains=protocols,
         candidate_domains=domains,
         context_need_proposals=needs,
-        rationale=prior.rationale,
+        rationale=rationale,
     )
     return PriorReview(accepted=accepted, notes=tuple(notes))
 
 
-def _protocol_domains(prior: ScopePrior, notes: list[str]) -> tuple[str, ...]:
+def _protocol_domains(
+    prior: ScopePrior, notes: list[str], *, rationale: str
+) -> tuple[str, ...]:
     r"""规范化协议域；没有理由的提议一律拒绝。
 
     协议域只说明“值得先看哪个协议”，因此不要求它出现在 Question 原文里
@@ -168,7 +175,7 @@ def _protocol_domains(prior: ScopePrior, notes: list[str]) -> tuple[str, ...]:
     )
     if not domains:
         return ()
-    if not prior.rationale.strip():
+    if not rationale.strip():
         notes.append(
             "scoping agent protocol domains dropped: no rationale explains why they relate "
             "to the reported symptoms"

@@ -35,9 +35,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from anthill.contracts.errors import ContractViolation
-
-from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates, _review_turn
+from anthill.case.orchestration.diagnosis import (
+    _bind_hypothesis_updates,
+    _bind_interpretation_evidence_refs,
+    _review_turn,
+    _span_reference_verdict,
+)
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
@@ -52,12 +55,16 @@ from anthill.contracts.context_pack import (
     PackScope,
     PackTaskConstraints,
 )
+from anthill.contracts.diagnosis import CandidateInterpretation
 from anthill.contracts.enums import (
     ObjectType,
     PredicateName,
     TruthValue,
 )
-from anthill.contracts.errors import PermissionDenied  # noqa: F401  (契约可读性参考)
+from anthill.contracts.errors import (
+    ContractViolation,
+    PermissionDenied,  # noqa: F401  (契约可读性参考)
+)
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
@@ -192,6 +199,62 @@ def _turn(*hypotheses) -> DiagnosisTurn:
 # --------------------------------------------------------------------------- #
 # 1. `_review_turn` 最小解释结构闸门（硬拒绝、结构化反馈）
 # --------------------------------------------------------------------------- #
+def test_interpretation_evidence_refs_and_span_feedback() -> None:
+    evidence = SimpleNamespace(evidence_id="ev:one", active=True, epoch_match=EpochMatch.MATCH)
+    pack = _pack().model_copy(update={"evidence_summary": (evidence,)})
+    interp = CandidateInterpretation(ref="i1", claim_text="reading", evidence_refs=("ev:one",))
+    turn = _turn().model_copy(update={"candidate_interpretations": (interp,)})
+    assert _review_turn(
+        turn, context=pack, task=_task(), known_hypotheses=set(), revision=0,
+        required_stop=None,
+    ) is None
+    state = EpistemicState(case_id=_CASE)
+    state.record_turn(turn, revision=1)
+    assert state.interpretations()[0]["evidence_refs"] == ["ev:one"]
+    replay = EpistemicState(case_id=_CASE)
+    replay.record_turn(turn.model_dump(mode="json"), revision=1)
+    assert replay.interpretations()[0]["evidence_refs"] == ["ev:one"]
+
+    invalid = interp.model_copy(update={"evidence_refs": ("ev:missing",)})
+    verdict = _review_turn(
+        turn.model_copy(update={"candidate_interpretations": (invalid,)}), context=pack,
+        task=_task(), known_hypotheses=set(), revision=0, required_stop=None,
+    )
+    assert verdict is not None
+    assert verdict.feedback["field_path"] == "candidate_interpretations[0].evidence_refs"
+    assert verdict.feedback["invalid_refs"] == ["ev:missing"]
+
+    misplaced = interp.model_copy(update={"span_refs": ("ev:one", "span:missing")})
+    access = SimpleNamespace(has_span=lambda ref: ref == "span:valid")
+    verdict = _span_reference_verdict(
+        turn.model_copy(update={"candidate_interpretations": (misplaced,)}), pack, access,
+    )
+    assert verdict is not None
+    assert verdict.feedback["field_path"] == "candidate_interpretations[0].span_refs"
+    assert verdict.feedback["invalid_refs"] == ["ev:one", "span:missing"]
+    assert verdict.feedback["misplaced_evidence_refs"] == ["ev:one"]
+    valid = interp.model_copy(update={"span_refs": ("span:valid",)})
+    assert _span_reference_verdict(
+        turn.model_copy(update={"candidate_interpretations": (valid,)}), pack, access,
+    ) is None
+
+
+def test_host_binds_only_visible_misplaced_evidence() -> None:
+    evidence = SimpleNamespace(evidence_id="ev:one", active=True, epoch_match=EpochMatch.MATCH)
+    pack = _pack().model_copy(update={"evidence_summary": (evidence,)})
+    interp = CandidateInterpretation(
+        ref="i1", claim_text="reading", span_refs=("ev:one", "span:missing"),
+    )
+    turn = _turn().model_copy(update={"candidate_interpretations": (interp,)})
+    access = SimpleNamespace(has_span=lambda ref: False)
+    bound = _bind_interpretation_evidence_refs(turn, pack, pack, access)
+    assert bound.candidate_interpretations[0].evidence_refs == ("ev:one",)
+    assert bound.candidate_interpretations[0].span_refs == ("span:missing",)
+    assert _span_reference_verdict(bound, pack, access) is not None
+    assert _bind_interpretation_evidence_refs(turn, pack, _pack(), access) == turn
+    assert _bind_interpretation_evidence_refs(turn, _pack(), pack, access) == turn
+
+
 def test_rejects_supported_findings_outside_finding_refs() -> None:
     verdict = _review_turn(
         _turn(

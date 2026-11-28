@@ -71,6 +71,8 @@ Distinguish observed facts, inferred relationships, configuration conditions, mo
 
 Interpret evidence within its observation scope, semantics, coverage, and validity.
 
+Ground candidate interpretations in the available evidence and preserve the distinction between structured observations and retained raw text. Obtain a retained span through evidence access when raw text is needed.
+
 Use unverified observations as investigative leads without treating them as authoritative facts.
 
 The absence of an observation does not establish the absence of the underlying condition.

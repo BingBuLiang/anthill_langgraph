@@ -233,6 +233,67 @@ def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
     return [value for value in sorted(values)]
 
 
+def _bind_interpretation_evidence_refs(
+    turn: DiagnosisTurn, context: ContextPack, model_context: ContextPack,
+    access: EvidenceAccess | None,
+) -> DiagnosisTurn:
+    def visible(pack: ContextPack) -> set[str]:
+        return {row.evidence_id for row in pack.evidence_summary
+                if row.active and row.epoch_match is not EpochMatch.MISMATCH}
+
+    eligible = visible(context) & visible(model_context)
+    interpretations = []
+    for item in turn.candidate_interpretations:
+        misplaced = tuple(ref for ref in item.span_refs
+                          if ref in eligible and (access is None or not access.has_span(ref)))
+        evidence = tuple(dict.fromkeys((*item.evidence_refs, *misplaced)))
+        if not misplaced or len(evidence) > 12:
+            interpretations.append(item)
+            continue
+        interpretations.append(item.model_copy(update={
+            "evidence_refs": evidence,
+            "span_refs": tuple(ref for ref in item.span_refs if ref not in misplaced),
+        }))
+    return turn.model_copy(update={"candidate_interpretations": tuple(interpretations)})
+
+
+def _span_reference_verdict(
+    turn: DiagnosisTurn, context: ContextPack, access: EvidenceAccess | None,
+) -> _AdmissionVerdict | None:
+    """Identify the exact bad field and distinguish structured evidence from raw spans."""
+    fields = [
+        (f"{name}[{index}].span_refs", item.ref, item.span_refs)
+        for name in ("hypotheses", "candidate_interpretations")
+        for index, item in enumerate(getattr(turn, name))
+    ]
+    if turn.verify_call is not None:
+        fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
+    visible_evidence = {
+        row.evidence_id for row in context.evidence_summary
+        if row.active and row.epoch_match is not EpochMatch.MISMATCH
+    }
+    for field_path, owner_ref, refs in fields:
+        invalid = {ref for ref in refs if access is None or not access.has_span(ref)}
+        if invalid:
+            reason = "INVALID_SPAN_REFERENCE"
+            return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION", "code": reason, "field_path": field_path,
+                "owner_ref": owner_ref, "invalid_refs": _sorted_json_list(invalid),
+                "available_span_refs": _sorted_json_list(
+                    row.span_id for row in context.retained_spans
+                ),
+                "misplaced_evidence_refs": _sorted_json_list(invalid & visible_evidence),
+                "allowed_corrections": [
+                    "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
+                    "use the owning object's evidence_refs where supported; otherwise omit "
+                    "the reference or obtain a retained span through evidence access."
+                ],
+                "reason": "Span IDs must refer to accessible committed raw evidence spans.",
+                "committed": False,
+            })
+    return None
+
+
 def _bind_hypothesis_updates(
     proposal: DiagnosisProposal,
     previous: Mapping[str, HypothesisSnapshot],
@@ -476,6 +537,18 @@ def _review_turn(
                 ],
                 "committed": False,
                 "reason": reason,
+            })
+
+    for index, interp in enumerate(turn.candidate_interpretations):
+        if invalid_ev := _sorted_json_list(set(interp.evidence_refs) - visible_evidence):
+            reason = "INVALID_INTERPRETATION_EVIDENCE_REFS"
+            return _AdmissionVerdict(reason=reason, feedback={
+                "stage": "HOST_ADMISSION", "code": reason,
+                "field_path": f"candidate_interpretations[{index}].evidence_refs",
+                "interpretation_ref": interp.ref, "invalid_refs": invalid_ev,
+                "available_evidence_refs": _sorted_json_list(visible_evidence),
+                "reason": "Use active current Evidence IDs from context_pack.evidence_summary.",
+                "committed": False,
             })
 
     available = {
@@ -1919,6 +1992,8 @@ async def run_diagnosis(
             return feedback
         turn = turn.model_copy(update={"question_dispositions": ()})
         context = pack()
+        if model_context is not None:
+            turn = _bind_interpretation_evidence_refs(turn, context, model_context, access)
         previous_snapshots = {
             item.ref: item
             for item in (
@@ -2025,14 +2100,9 @@ async def run_diagnosis(
                 for claim, finding in current_pairs()
             },
         )
-        span_refs = {ref for item in turn.hypotheses for ref in item.span_refs}
-        span_refs.update(ref for item in turn.candidate_interpretations for ref in item.span_refs)
         verify_call = turn.verify_call
-        if verify_call is not None:
-            span_refs.update(verify_call.goal.span_refs)
-        if verdict is None and any(not access or not access.has_span(ref) for ref in span_refs):
-            reason = "INVALID_SPAN_REFERENCE"
-            verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+        if verdict is None:
+            verdict = _span_reference_verdict(turn, context, access)
         if verdict is None:
             k_refs = {ref for item in turn.hypotheses for ref in item.knowledge_refs}
             k_refs.update(
