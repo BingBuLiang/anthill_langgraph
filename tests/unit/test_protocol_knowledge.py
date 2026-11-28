@@ -282,8 +282,15 @@ def test_context_pack_exposes_knowledge_for_established_domains() -> None:
     assert len(pack.protocol_knowledge) == 1
     knowledge = pack.protocol_knowledge[0]
     assert knowledge.domain == "bgp"
-    assert knowledge.version
+    assert knowledge.version == "v2"
     assert "READ_BGP_PEER_STATUS" in knowledge.operations
+    guidance = " ".join(lead.rationale for lead in knowledge.forensic_leads)
+    assert "this device's peer status before querying its corresponding adj-rib" in guidance
+    assert "Each endpoint's peer address is the other endpoint's session interface IP" in guidance
+    assert "AS numbers, actual interface addresses and network evidence" in guidance
+    assert "router_id is only a clue, not necessarily an interface address" in guidance
+    assert "/30 is not a general requirement" in guidance
+    assert "If the pairing is uncertain, gather more evidence" in guidance
     assert any(lead.question for lead in knowledge.forensic_leads)
     # 未登记协议域不伪造条目。
     assert all(p.domain != "not-a-protocol" for p in pack.protocol_knowledge)

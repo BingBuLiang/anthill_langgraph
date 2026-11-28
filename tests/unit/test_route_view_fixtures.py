@@ -333,7 +333,7 @@ def test_adapter_normalize_soft_reconfig_warning_is_unsupported() -> None:
 
 
 def test_adapter_normalize_bad_peer_warning_is_failed() -> None:
-    r"""查询不存在的邻居：其他任何 warning 不能当空集合，整体归 FAILED。"""
+    r"""FRR 明确报邻居不存在时，错误码贯通至证据解释结果。"""
     request = route_request(DEVICE, "adj_rib_in_pre_policy", Q, peer="192.0.2.99")
     command = compile_read(request)
     parsed, status, error = ContainerlabReadGateway._normalize(
@@ -343,7 +343,50 @@ def test_adapter_normalize_bad_peer_warning_is_failed() -> None:
     )
     assert parsed == {}
     assert status == "FAILED"
+    assert error == "PEER_NOT_FOUND"
+    observation = ObservationRecord(
+        observation_id="obs:bad-peer", request_id=request.request_id,
+        case_id=request.case_id, device=request.device, operation=request.operation,
+        status=ObservationStatus.SUCCEEDED, collected_at=datetime.now(UTC),
+        payload=parsed, request=request, normalization_status=status,
+        normalization_error=error,
+    )
+    result = ObservationInterpreter(_caps()).interpret_result(request, observation)
+    assert result.error_code == "PEER_NOT_FOUND"
+    assert not result.records
+
+
+@pytest.mark.parametrize("raw", [
+    b'{}',
+    b'{"warning":"No such neighbor in this view/vrf; other failure"}',
+    b'{"warning":"No such neighbor in this view/vrf","error":"other failure"}',
+    b'not json',
+])
+def test_other_peer_errors_are_not_peer_not_found(raw: bytes) -> None:
+    request = route_request(DEVICE, "adj_rib_in_post_policy", Q, peer=PEER)
+    _, status, error = ContainerlabReadGateway._normalize(
+        compile_read(request), Capture(stdout=raw, stderr=b"", exit_code=0, status="SUCCESS"),
+        raw_only=False,
+    )
+    assert status == "FAILED"
     assert error == "DEVICE_OUTPUT_UNRECOGNISED"
+
+
+def test_peer_detail_explicit_missing_warning() -> None:
+    from anthill.contracts.network import ReadRequest, ReadScope
+    from anthill.network.capabilities import READ_BGP_PEER
+
+    request = ReadRequest(
+        request_id="peer-missing", case_id="case", device=DEVICE,
+        operation=READ_BGP_PEER, scope=ReadScope(vrf="default", afi_safi="ipv4"),
+        args={"peer": PEER},
+    )
+    _, status, error = ContainerlabReadGateway._normalize(
+        compile_read(request),
+        Capture(stdout=BAD_PEER_WARNING_RAW, stderr=b"", exit_code=0, status="SUCCESS"),
+        raw_only=False,
+    )
+    assert (status, error) == ("FAILED", "PEER_NOT_FOUND")
 
 
 # --------------------------------------------------------------------------- #

@@ -56,6 +56,7 @@ from anthill.network.containerlab import (
 )
 from anthill.network.frr import (
     FrrCommand,
+    PeerNotFound,
     RouteViewUnsupported,
     compile_read,
     parse_read,
@@ -309,6 +310,8 @@ class ContainerlabReadGateway:
                     return {}, "FAILED", "OUTPUT_TRUNCATED"
                 return salvaged, "PARTIAL", None
             return parse_read(command, capture.stdout), "READY", None
+        except PeerNotFound:
+            return {}, "FAILED", "PEER_NOT_FOUND"
         except RouteViewUnsupported as exc:
             # 设备/配置无法提供该视图（如 inbound soft-reconfiguration 未开启）：这是
             # “能力/视图不可用”，绝不是“没有路由”。归为 UNSUPPORTED，解释器把它映射

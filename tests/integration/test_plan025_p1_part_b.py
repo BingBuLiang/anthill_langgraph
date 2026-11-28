@@ -99,7 +99,13 @@ def _admission_fixture() -> tuple[
     return case, ctx, {"ev:1": ev}, {"vf-1": fs}
 
 
-def test_closure_skips_historical_ordinary_questions_without_backfill() -> None:
+@pytest.mark.parametrize(
+    "scenario", [
+        "current", "committed", "insufficient", "override", "invalid", "unknown",
+        "stale_support", "unresolved", "multiple_blockers", "blocking_unknown", "duplicate",
+    ],
+)
+def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: str) -> None:
     case, ctx, evidence, _ = _admission_fixture()
     state = EpistemicState(case_id="case:partb")
     state.record_turn({
@@ -174,6 +180,83 @@ def test_closure_skips_historical_ordinary_questions_without_backfill() -> None:
     )
     assert projected.hypotheses[0].explanation_status == "ADEQUATE"
     assert ready.conclude_eligible is True
+    if scenario != "current":
+        committed = projected.hypotheses[0]
+        if scenario == "insufficient":
+            committed = committed.model_copy(update={"explanation_status": "INSUFFICIENT"})
+        elif scenario == "invalid":
+            committed = committed.model_copy(update={"assessment": "INVALID"})
+        elif scenario == "unresolved":
+            committed = committed.model_copy(update={"unresolved_preconditions": ("Q-missing",)})
+        ctx = ctx.model_copy(update={"epistemic_state": projected.model_copy(update={
+            "hypotheses": (committed, *projected.hypotheses[1:]),
+        })})
+        if scenario == "override":
+            revised = resolved_turn.hypotheses[0].model_copy(update={
+                "explanation_status": "INSUFFICIENT",
+            })
+            resolved_turn = resolved_turn.model_copy(update={"hypotheses": (revised,)})
+        elif scenario != "multiple_blockers":
+            resolved_turn = resolved_turn.model_copy(update={"hypotheses": ()})
+        if scenario == "multiple_blockers":
+            first = resolved_turn.hypotheses[0].model_copy(update={
+                "unresolved_preconditions": ("peer established", "route present"),
+            })
+            second = resolved_turn.hypotheses[1].model_copy(update={
+                "unresolved_preconditions": ("timer verified",),
+                "explanation_status": "INSUFFICIENT",
+            })
+            resolved_turn = resolved_turn.model_copy(update={
+                "hypotheses": (first, second),
+                "decision_proposal": resolved_turn.decision_proposal.model_copy(update={
+                    "selected_hypotheses": ("H1", "H2"),
+                    "blocking_unknown_refs": ("Q-block",),
+                }),
+            })
+        elif scenario == "blocking_unknown":
+            resolved_turn = resolved_turn.model_copy(update={
+                "decision_proposal": resolved_turn.decision_proposal.model_copy(update={
+                    "blocking_unknown_refs": ("Q-block",),
+                }),
+            })
+        if scenario == "unknown":
+            ctx = ctx.model_copy(update={"epistemic_state": EpistemicStateSummary()})
+        elif scenario == "stale_support":
+            ctx = ctx.model_copy(update={"finding_summary": ()})
+        elif scenario == "duplicate":
+            proposal = resolved_turn.decision_proposal.model_copy(update={
+                "selected_hypotheses": ("H1", "H1"),
+            })
+            resolved_turn = resolved_turn.model_copy(update={"decision_proposal": proposal})
+        error = {
+            "insufficient": "C1_UNRESOLVED_PRECONDITION",
+            "override": "C1_UNRESOLVED_PRECONDITION",
+            "invalid": "INVALID_COMMITTED_HYPOTHESIS",
+            "unknown": "UNKNOWN_SELECTED_HYPOTHESIS",
+            "duplicate": "UNKNOWN_SELECTED_HYPOTHESIS",
+            "stale_support": "C2_INVALID_FINDING",
+            "unresolved": "C1_UNRESOLVED_PRECONDITION",
+            "multiple_blockers": "C1_UNRESOLVED_PRECONDITION",
+            "blocking_unknown": "C1_UNRESOLVED_PRECONDITION",
+        }.get(scenario)
+        if error:
+            with pytest.raises(ContractViolation, match=error) as exc_info:
+                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+            detail = str(exc_info.value)
+            if scenario == "unresolved":
+                assert "H1" in detail and "Q-missing" in detail
+                assert "only when supported by current evidence" in detail
+                assert "add new supporting Findings" in detail
+            if scenario in {"insufficient", "override"}:
+                assert "H1" in detail and "INSUFFICIENT" in detail
+            if scenario == "multiple_blockers":
+                assert all(value in detail for value in (
+                    "H1", "peer established", "route present", "H2", "timer verified",
+                    "INSUFFICIENT", "Q-block",
+                ))
+            if scenario == "blocking_unknown":
+                assert "Q-block" in detail and "Selected hypotheses" not in detail
+            return
     result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
     assert result.proposal.selected_hypotheses == ("H1",)
 
@@ -391,7 +474,7 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             rev = payload["diagnosis_revision"]
-            ctx = ContextPack.model_validate(payload["context_pack"])
+            ctx = payload["context_pack"]
             if rev == 0:
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{"ref": "H1", "mechanism": "Import filter drops route.", "rationale": "Check config.", "fault_targets": ["CE"]}],
@@ -406,22 +489,35 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
                     },
                 })
             if rev == 1 and not payload.get("admission_feedback"):
-                assert ctx.read_feedback is not None
-                assert len(ctx.evidence_summary) > 1
+                read_feedback = ctx["read_feedback"]
+                obs_id = read_feedback["observation_id"]
+                groups = [row for row in ctx["evidence_summary"]
+                          if row.get("group_type") == "shared_config_evidence"
+                          and row["common"]["observation_id"] == obs_id]
+                assert groups, "Expected the real config read to be shown as a group"
+                evidence_ids = [entry["evidence_id"] for group in groups
+                                for entry in group["evidence"]]
+                assert len(evidence_ids) > 1
                 return validate_scripted_turn(schema, payload, {
                     "question_dispositions": [{
                         "question_ref": "Q-cfg",
                         "outcome": "ANSWERED",
                         "answer": "Policy bound.",
                         "reason": "Config read shows multiple rules.",
-                        "basis_refs": [ctx.read_feedback.observation_id],
+                        "basis_refs": [obs_id],
                     }],
                     "action": {"kind": "ABSTAIN", "reason": "Test ambiguous obs."},
                 })
             fb = payload["admission_feedback"]
             assert fb["code"] == "INVALID_QUESTION_ANSWER_BASIS"
             assert "multiple delivered current references" in fb["reason"]
-            assert any(row.evidence_id in fb["reason"] for row in ctx.evidence_summary)
+            obs_id = ctx["read_feedback"]["observation_id"]
+            evidence_ids = [entry["evidence_id"] for row in ctx["evidence_summary"]
+                            if row.get("group_type") == "shared_config_evidence"
+                            and row["common"]["observation_id"] == obs_id
+                            for entry in row["evidence"]]
+            assert len(evidence_ids) > 1
+            assert any(evidence_id in fb["reason"] for evidence_id in evidence_ids)
             seen_candidates.append(fb["reason"])
             return validate_scripted_turn(schema, payload, {
                 "question_dispositions": [{
@@ -429,7 +525,7 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
                     "outcome": "ANSWERED",
                     "answer": "Policy bound.",
                     "reason": "Cited specific Evidence ID.",
-                    "basis_refs": [ctx.evidence_summary[0].evidence_id],
+                    "basis_refs": [evidence_ids[0]],
                 }],
                 "action": {"kind": "ABSTAIN", "reason": "Finished after resolving exact ref."},
             })

@@ -14,7 +14,10 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.resolution import HostPolicy
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.infrastructure.agent_backends.structured_openai import (
+    OpenAIStructuredModel,
+    _remove_json_trailing_commas,
+)
 from anthill.network.capabilities import READ_BGP_PEER
 from anthill.verification.predicates import build_first_registry
 
@@ -34,6 +37,16 @@ CLAIM = {
     },
 }
 EVALUATE = {"action": {"kind": "EVALUATE", "claims": [CLAIM]}}
+
+
+def test_trailing_comma_repair_preserves_strings():
+    raw = '{"text":"literal ,} and \\\" quote", "values":[1,],}'
+    assert json.loads(_remove_json_trailing_commas(raw)) == {
+        "text": 'literal ,} and " quote', "values": [1],
+    }
+    for invalid in ('{"values":[,]}', '{"values":[1,,]}'):
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(_remove_json_trailing_commas(invalid))
 
 
 def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
@@ -79,6 +92,10 @@ def assert_wire_schema(schema):
     ("raw", "expected_error"),
     [
         (json.dumps(EVALUATE), None),
+        (json.dumps(EVALUATE)[:-1] + ",}", None),
+        ('{"action":{"kind":"STOP","reason":"truncated"', "json_invalid"),
+        ('{"action":{"kind":"STOP","reason":"a",},"action":'
+         + json.dumps(EVALUATE["action"]) + ',}', "duplicate_json_key"),
         ("LOCAL_INPUT_LIMIT", "LLM_INPUT_LIMIT"),
         ("AUTHENTICATION_FAILED", "MODEL_AUTHENTICATION_FAILED"),
         ("CONNECTION_THEN_SUCCESS", None),

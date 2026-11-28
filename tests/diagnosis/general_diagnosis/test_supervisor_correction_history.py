@@ -1,3 +1,7 @@
+from types import SimpleNamespace
+
+from anthill.case.orchestration.diagnosis import _span_reference_verdict
+from anthill.contracts.context_pack import EpochMatch
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
@@ -74,3 +78,139 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
             payloads[5]["admission_correction_history"]] == [4]
     assert payloads[5]["admission_correction"]["consecutive_rejections"] == 1
     assert [entry.get("accepted") for entry in recorded].count(True) == 2
+
+
+async def test_reference_details_survive_correction_and_distinct_ids_do_not_repeat():
+    payloads = []
+    recorded = []
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            payloads.append(payload)
+            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+
+    class Pack:
+        finding_summary = ()
+        case_id = "case:test"
+        available_capabilities = ()
+
+        def model_dump(self, **kwargs):
+            return {}
+
+    def review(turn, revision, stop_code):
+        if revision == 2:
+            return None
+        return {
+            "stage": "HOST_ADMISSION", "code": "INVALID_SPAN_REFERENCE",
+            "field_path": "hypotheses[0].span_refs", "owner_ref": "h1",
+            "invalid_refs": ["bad-0"], "committed": False,
+            "invalid_fields": [
+                {"field_path": "hypotheses[0].span_refs", "invalid_refs": ["bad-0"]},
+                {"field_path": "hypotheses[1].span_refs", "invalid_refs": [f"other-{revision}"]},
+            ],
+            "reference_status": "NOT_ACCESSIBLE", "reason": "Invalid span.",
+        }
+
+    async def unused(action):
+        raise AssertionError("Unexpected action")
+
+    result = await GeneralDiagnosisAgent(Model(), max_turns=4).run(
+        context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
+        review_turn=review, required_stop=lambda: None, verification_operations=frozenset(),
+        record_correction=recorded.append,
+    )
+    assert result.code == "ABSTAIN"
+    assert len(payloads) == 3
+    for revision, entry in enumerate(recorded[:2]):
+        detail = entry["detail"][0]
+        assert detail["value"] == ["bad-0"]
+        assert detail["invalid_refs"] == ["bad-0"]
+        assert detail["invalid_fields"][1]["invalid_refs"] == [f"other-{revision}"]
+        assert detail["owner_ref"] == "h1"
+        assert detail["committed"] is False
+        assert not entry["repeated"]
+
+
+async def test_missing_access_is_host_failure_without_retry():
+    calls = []
+    recorded = []
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            calls.append(payload)
+            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+
+    class Pack:
+        finding_summary = ()
+        case_id = "case:test"
+        available_capabilities = ()
+
+        def model_dump(self, **kwargs):
+            return {}
+
+    async def unused(action):
+        raise AssertionError("Unexpected action")
+
+    result = await GeneralDiagnosisAgent(Model(), max_turns=4).run(
+        context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
+        review_turn=lambda *args: {
+            "code": "INVALID_SPAN_REFERENCE", "reason": "Access unavailable",
+            "responsibility": "HOST", "reference_status": "ACCESS_UNAVAILABLE",
+            "retryable": False, "invalid_refs": ["span-1"], "committed": False,
+        },
+        required_stop=lambda: None, verification_operations=frozenset(),
+        record_correction=recorded.append,
+    )
+    assert result.code == "DIAGNOSIS_HOST_ADMISSION_FAILED"
+    assert len(calls) == 1
+    assert recorded[0]["retryable"] is False
+    assert recorded[0]["detail"][0]["reference_status"] == "ACCESS_UNAVAILABLE"
+
+
+def test_span_feedback_only_discloses_authorized_retained_spans():
+    turn = SimpleNamespace(
+        hypotheses=(SimpleNamespace(ref="h1", span_refs=("invalid",)),),
+        candidate_interpretations=(), verify_call=None,
+    )
+    context = SimpleNamespace(
+        evidence_summary=(),
+        retained_spans=(SimpleNamespace(span_id="allowed"), SimpleNamespace(span_id="denied")),
+    )
+    access = SimpleNamespace(has_span=lambda ref: ref == "allowed")
+    issue = _span_reference_verdict(turn, context, access).feedback
+    assert issue["invalid_refs"] == ["invalid"]
+    assert issue["available_span_refs"] == ["allowed"]
+    assert issue["reference_status"] == "NOT_ACCESSIBLE"
+    assert issue["committed"] is False
+    missing = _span_reference_verdict(turn, context, None).feedback
+    assert missing["available_span_refs"] == []
+    assert missing["responsibility"] == "HOST"
+    assert missing["retryable"] is False
+
+
+def test_span_feedback_classifies_only_evidence_in_model_snapshot():
+    def evidence(ref, *, active=True, epoch=EpochMatch.MATCH):
+        return SimpleNamespace(evidence_id=ref, active=active, epoch_match=epoch)
+
+    turn = SimpleNamespace(
+        hypotheses=(SimpleNamespace(ref="h1", span_refs=("current", "stale", "hidden", "unknown")),),
+        candidate_interpretations=(SimpleNamespace(ref="ci", span_refs=("inactive",)),),
+        verify_call=None,
+    )
+    context = SimpleNamespace(
+        evidence_summary=(evidence("current"), evidence("stale", epoch=EpochMatch.MISMATCH),
+                          evidence("hidden"), evidence("inactive", active=False)),
+        retained_spans=(SimpleNamespace(span_id="allowed"), SimpleNamespace(span_id="new")),
+    )
+    model = SimpleNamespace(
+        evidence_summary=(evidence("current"), evidence("stale"), evidence("inactive")),
+        retained_spans=(SimpleNamespace(span_id="allowed"),),
+    )
+    access = SimpleNamespace(has_span=lambda ref: ref in {"allowed", "new"})
+    issue = _span_reference_verdict(turn, context, access, model).feedback
+    first, second = issue["invalid_fields"]
+    assert first["invalid_refs"] == ["current", "hidden", "stale", "unknown"]
+    assert first["misplaced_evidence_refs"] == ["current"]
+    assert first["stale_evidence_refs"] == ["stale"]
+    assert second["stale_evidence_refs"] == ["inactive"]
+    assert issue["available_span_refs"] == ["allowed"]

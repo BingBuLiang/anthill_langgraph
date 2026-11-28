@@ -37,6 +37,7 @@ from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
+    known_peer_ips_from_summary,
 )
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
@@ -135,7 +136,7 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI
+from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
@@ -181,6 +182,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, SkillSessionState
 from anthill.network.capabilities import (
     READ_BGP_PEER,
+    READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
     READ_IP_ROUTE,
@@ -261,8 +263,9 @@ def _bind_interpretation_evidence_refs(
 
 def _span_reference_verdict(
     turn: DiagnosisTurn, context: ContextPack, access: EvidenceAccess | None,
+    model_context: ContextPack | None = None,
 ) -> _AdmissionVerdict | None:
-    """Identify the exact bad field and distinguish structured evidence from raw spans."""
+    """Report rejected fields using only evidence visible in the model snapshot."""
     fields = [
         (f"{name}[{index}].span_refs", item.ref, item.span_refs)
         for name in ("hypotheses", "candidate_interpretations")
@@ -270,29 +273,61 @@ def _span_reference_verdict(
     ]
     if turn.verify_call is not None:
         fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
-    visible_evidence = {
-        row.evidence_id for row in context.evidence_summary
-        if row.active and row.epoch_match is not EpochMatch.MISMATCH
-    }
+    model_pack = model_context if model_context is not None else context
+    model_evidence = {row.evidence_id: row for row in model_pack.evidence_summary}
+    current_evidence = {row.evidence_id: row for row in context.evidence_summary}
+    fields_with_errors: list[dict[str, JsonValue]] = []
     for field_path, owner_ref, refs in fields:
         invalid = {ref for ref in refs if access is None or not access.has_span(ref)}
         if invalid:
-            reason = "INVALID_SPAN_REFERENCE"
-            return _AdmissionVerdict(reason=reason, feedback={
-                "stage": "HOST_ADMISSION", "code": reason, "field_path": field_path,
-                "owner_ref": owner_ref, "invalid_refs": _sorted_json_list(invalid),
-                "available_span_refs": _sorted_json_list(
-                    row.span_id for row in context.retained_spans
-                ),
-                "misplaced_evidence_refs": _sorted_json_list(invalid & visible_evidence),
-                "allowed_corrections": [
-                    "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
-                    "use the owning object's evidence_refs where supported; otherwise omit "
-                    "the reference or obtain a retained span through evidence access."
-                ],
-                "reason": "Span IDs must refer to accessible committed raw evidence spans.",
-                "committed": False,
+            known_evidence = invalid & model_evidence.keys()
+            current = {
+                ref for ref in known_evidence
+                if (row := current_evidence.get(ref)) is not None
+                and row.active and row.epoch_match is not EpochMatch.MISMATCH
+                and model_evidence[ref].active
+                and model_evidence[ref].epoch_match is not EpochMatch.MISMATCH
+            }
+            stale = {
+                ref for ref in known_evidence
+                if not model_evidence[ref].active
+                or model_evidence[ref].epoch_match is EpochMatch.MISMATCH
+                or ((row := current_evidence.get(ref)) is not None and (
+                    not row.active or row.epoch_match is EpochMatch.MISMATCH
+                ))
+            }
+            fields_with_errors.append({
+                "field_path": field_path, "owner_ref": owner_ref,
+                "invalid_refs": _sorted_json_list(invalid),
+                "misplaced_evidence_refs": _sorted_json_list(current),
+                "stale_evidence_refs": _sorted_json_list(stale),
             })
+    if fields_with_errors:
+        reason = "INVALID_SPAN_REFERENCE"
+        first = fields_with_errors[0]
+        model_spans = {row.span_id for row in model_pack.retained_spans}
+        return _AdmissionVerdict(reason=reason, feedback={
+            "stage": "HOST_ADMISSION", "code": reason, **first,
+            "invalid_fields": fields_with_errors,
+            "responsibility": "HOST" if access is None else "REFERENCE_ADMISSION",
+            "reference_status": "ACCESS_UNAVAILABLE" if access is None else "NOT_ACCESSIBLE",
+            "retryable": access is not None,
+            "available_span_refs": _sorted_json_list(
+                row.span_id for row in context.retained_spans
+                if row.span_id in model_spans and access is not None and access.has_span(row.span_id)
+            ),
+            "allowed_corrections": [] if access is None else [
+                "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
+                "use the owning object's evidence_refs where supported; otherwise omit "
+                "the reference or obtain a retained span through evidence access."
+            ],
+            "reason": (
+                "Evidence access is unavailable to the host."
+                if access is None else
+                "Span IDs must refer to accessible committed raw evidence spans."
+            ),
+            "committed": False,
+        })
     return None
 
 
@@ -358,7 +393,8 @@ def _bind_hypothesis_updates(
             )
             if findings:
                 data[target] = tuple(dict.fromkeys((*data.get(target, ()), *findings)))
-                data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *findings)))
+                if field == "supports":
+                    data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *findings)))
             if evidence:
                 data["evidence_refs"] = tuple(dict.fromkeys((*data["evidence_refs"], *evidence)))
         conflict_prefix = "Unbound conflict: "
@@ -2086,7 +2122,7 @@ async def run_diagnosis(
         )
         verify_call = turn.verify_call
         if verdict is None:
-            verdict = _span_reference_verdict(turn, context, access)
+            verdict = _span_reference_verdict(turn, context, access, model_context)
         if verdict is None:
             k_refs = {ref for item in turn.hypotheses for ref in item.knowledge_refs}
             k_refs.update(
@@ -2655,6 +2691,7 @@ async def run_diagnosis(
         host: VerificationHost | None = None,
     ) -> bool:
         nonlocal case, network_context, read_feedback, uncommitted_read, archive_failed
+        nonlocal budget_revision
         feedback, result = await admitted.execute(interpreter, remaining_seconds=seconds)
         uncommitted_read = feedback
         (observation,) = admitted.observations.all_for_case(case.case_id)
@@ -2755,6 +2792,57 @@ async def run_diagnosis(
             raw_reads[raw_key] = digest
         else:
             raw_reads.pop(raw_key, None)
+
+        # A summary is a separate authorized, budgeted and archived read.  Keep the
+        # original failure as the feedback even if this optional lookup fails.
+        if (
+            feedback.error_code == "PEER_NOT_FOUND"
+            and role == "diagnosis.general"
+            and assignment is None
+            and budget.available(BudgetResource.NETWORK_READ) > 0
+            and read_seconds() > 0
+        ):
+            summary_observations = InMemoryObservationStore()
+            summary_request = ReadRequest(
+                request_id=f"{admitted.request.request_id}:known-peers",
+                case_id=case.case_id, device=admitted.request.device,
+                operation=READ_BGP_PEER_STATUS,
+                scope=ReadScope(vrf=admitted.request.scope.vrf,
+                                afi_safi=admitted.request.scope.afi_safi),
+                task_ref=admitted.request.task_ref,
+            )
+            summary_gateway = read_gateway(case, summary_observations, role)
+            try:
+                summary_gateway.validate_request(summary_request)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                pass
+            else:
+                summary_read = AdmittedDiagnosisRead(
+                    summary_request, summary_gateway, summary_observations,
+                )
+                before = deepcopy(budget)
+                previous_budget_revision = budget_revision
+                try:
+                    budget.reserve(summary_read.lease, {BudgetResource.NETWORK_READ: 1})
+                    trace.append(
+                        "known_peers_read_reserved",
+                        {"request_id": summary_request.request_id}, commit=persist_budget,
+                    )
+                except Exception:
+                    budget.__dict__.update(deepcopy(before.__dict__))
+                    budget_revision = previous_budget_revision
+                    raise
+                await commit_read(summary_read, "diagnosis.peer_summary", read_seconds())
+                (summary_observation,) = summary_observations.all_for_case(case.case_id)
+                peers = known_peer_ips_from_summary(summary_observation, summary_request)
+                read_feedback = feedback.model_copy(update={
+                    "known_peer_ips": peers,
+                    "known_peer_observation_id": (
+                        summary_observation.observation_id if peers is not None else None
+                    ),
+                })
+                read_results[raw_key] = read_feedback
+                trace.append("known_peers_feedback", read_feedback.model_dump(mode="json"))
         return fresh_raw and allow_model_raw_output and bool(stdout and stdout.captured_bytes)
 
     async def delegate_scoping(proposal: ScopingProposal) -> None:

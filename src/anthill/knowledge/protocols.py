@@ -324,7 +324,7 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
     ProtocolDomainKnowledge(
         domain="bgp",
         name="BGP",
-        version="v1",
+        version="v2",
         description=(
             "Border Gateway Protocol: neighbour sessions, route propagation, import / "
             "export policy and best-path selection into the routing table."
@@ -380,7 +380,14 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
                 relation_types=(NetworkRelationType.BGP_PEER_ON_DEVICE,),
                 rationale=(
                     "per-neighbour session state locates the failure at the TCP/FSM "
-                    "layer or the remote side, before touching routing"
+                    "layer or the remote side, before touching routing. Confirm the "
+                    "peer address from this device's peer status before querying its "
+                    "corresponding adj-rib. Each endpoint's peer address is the other "
+                    "endpoint's session interface IP; correlate endpoints using AS numbers, "
+                    "actual interface addresses and network evidence. router_id is only "
+                    "a clue, not necessarily an interface address; /30 is not a general "
+                    "requirement. If the pairing is uncertain, gather more evidence "
+                    "rather than assuming it"
                 ),
             ),
             ForensicLead(

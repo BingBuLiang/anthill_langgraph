@@ -44,6 +44,105 @@ from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
+def _compact_capability_schema(value: object) -> object:
+    if isinstance(value, list):
+        return [_compact_capability_schema(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _compact_capability_schema(item)
+            for key, item in value.items()
+            if key not in {"title", "examples"}
+            and not (key == "description" and isinstance(item, str) and len(item) > 200)
+        }
+    return value
+
+
+def _compact_diagnosis_view(pack_view: dict) -> dict:
+    capabilities = pack_view.get("available_capabilities")
+    if isinstance(capabilities, list):
+        pack_view["available_capabilities"] = [
+            {**item, "parameters": _compact_capability_schema(item["parameters"])}
+            if isinstance(item, dict) and "parameters" in item else item
+            for item in capabilities
+        ]
+    state = pack_view.get("epistemic_state")
+    if isinstance(state, dict):
+        unknowns = state.get("critical_unknowns")
+        if isinstance(unknowns, list):
+            state["critical_unknowns"] = [
+                {key: value for key, value in item.items() if key in {
+                    "ref", "question", "disposition", "answer", "answer_basis_refs",
+                    "status", "blocked_reason", "supersedes_ref", "superseded_by",
+                }} if isinstance(item, dict) and item.get("disposition") == "ANSWERED"
+                else item
+                for item in unknowns
+            ]
+    return _compact_config_evidence(pack_view)
+
+
+def _compact_config_evidence(pack_view: dict) -> dict:
+    """Compact only the model view; each group can reconstruct its original rows."""
+    rows = pack_view.get("evidence_summary")
+    if not isinstance(rows, list):
+        return pack_view
+    by_source: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        if (isinstance(row, dict) and row.get("origin") == "EXPLICIT_CONFIG"
+                and isinstance(row.get("observation_id"), str)
+                and row["observation_id"] and isinstance(row.get("fact"), dict)):
+            by_source.setdefault(row["observation_id"], []).append(index)
+
+    replacements: dict[int, dict] = {}
+    removed: set[int] = set()
+    for indices in by_source.values():
+        if len(indices) < 2:
+            continue
+        members = [rows[index] for index in indices]
+        first = members[0]
+        common = {
+            key: value for key, value in first.items()
+            if key not in {"evidence_id", "coverage", "fact"}
+            and all(key in row and dumps(row[key], sort_keys=True) == dumps(value, sort_keys=True)
+                    for row in members[1:])
+        }
+        common_fact = {
+            key: value for key, value in first["fact"].items()
+            if all(key in row["fact"] and dumps(row["fact"][key], sort_keys=True)
+                   == dumps(value, sort_keys=True) for row in members[1:])
+        }
+        if common_fact:
+            common["fact"] = common_fact
+        entries = []
+        for row in members:
+            entry = {
+                key: value for key, value in row.items() if key not in common and key != "fact"
+            }
+            fact = {key: value for key, value in row["fact"].items() if key not in common_fact}
+            if fact or not common_fact:
+                entry["fact"] = fact
+            entries.append(entry)
+        group = {"group_type": "shared_config_evidence", "common": common, "evidence": entries}
+        if len(dumps(group, ensure_ascii=False)) >= len(dumps(members, ensure_ascii=False)):
+            continue
+        replacements[indices[0]] = group
+        removed.update(indices[1:])
+    if not replacements:
+        return pack_view
+    compacted = {**pack_view,
+        "evidence_summary_format": (
+            "For shared_config_evidence, each evidence entry is a separate citable record. "
+            "Combine common fields with the entry; merge common.fact with entry.fact. "
+            "Entries share one observation, not independent observations."
+        ),
+        "evidence_summary": [
+            replacements.get(index, row) for index, row in enumerate(rows) if index not in removed
+        ],
+    }
+    return compacted if len(dumps(compacted, ensure_ascii=False)) < len(
+        dumps(pack_view, ensure_ascii=False)
+    ) else pack_view
+
+
 class Hypothesis(StrictModel):
     """Host state for an accepted hypothesis revision."""
     ref: ProposalText = Field(max_length=64)
@@ -198,15 +297,26 @@ class CriticalUnknown(StrictModel):
     hypothesis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
     investigation_value: ProposalText | None = Field(default=None, max_length=400)
     target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    supersedes_ref: ProposalText | None = Field(default=None, max_length=64)
+    supersedes_ref: ProposalText | None = Field(
+        default=None, max_length=64,
+        description="Optional existing question ref replaced by this new, distinct ref. Question semantics and associated hypotheses or targets are immutable under an existing ref.",
+    )
 
 
 class QuestionDisposition(StrictModel):
-    question_ref: ProposalText | None = Field(default=None, max_length=64)
-    outcome: Literal["ANSWERED", "OPEN", "NOT_APPLICABLE", "NO_CHANGE", "DROPPED"]
+    question_ref: ProposalText | None = Field(
+        default=None, max_length=64,
+        description="Existing question ref or a question declared in this turn. If omitted, the delivered active result's question is used; without one, a sole newly declared question can be inferred for OPEN or ANSWERED.",
+    )
+    outcome: Literal["ANSWERED", "OPEN", "NOT_APPLICABLE", "NO_CHANGE", "DROPPED"] = Field(
+        description="ANSWERED requires an answer and current delivered basis; a failed or rejected active result cannot support it. OPEN retains a gap; DROPPED closes an unneeded question. NO_CHANGE and NOT_APPLICABLE require a delivered result and do not change the question disposition.",
+    )
     reason: ProposalText = Field(max_length=600)
     answer: ProposalText | None = Field(default=None, max_length=600)
-    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    basis_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description="For ANSWERED, cite current delivered evidence, a substantive receipt or span, current finding, or applicable direct report basis.",
+    )
 
     @model_validator(mode="after")
     def answered_has_basis(self) -> Self:
@@ -323,7 +433,10 @@ class ConcludeAction(StrictModel):
     """Submit a formal grounded RCA conclusion for Host C1-C5 admission."""
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
-    selected_hypotheses: tuple[ProposalText, ...] = Field(min_length=1)
+    selected_hypotheses: tuple[ProposalText, ...] = Field(
+        min_length=1,
+        description="Refs of selected hypotheses, including existing hypotheses from prior turns; do not resubmit unchanged hypotheses solely to conclude.",
+    )
     anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
     causal_adequacy: DecisionBasis
     explained_symptoms: tuple[ProposalText, ...] = Field(min_length=1)
@@ -450,7 +563,10 @@ class DiagnosisTurn(_DiagnosisTurnBase):
 class DiagnosisProposal(_DiagnosisTurnBase):
     """Model-facing single-turn proposal: Semantic Revision + Single Action."""
 
-    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4)
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(
+        default=(), max_length=4,
+        description="Only new or meaningfully changed hypotheses; omit unchanged hypotheses, including when CONCLUDE selects existing refs.",
+    )
 
 
 VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
@@ -563,7 +679,7 @@ class GeneralDiagnosisAgent:
             signature = frozenset(
                 dumps([action_kind, *(item.get(key) for key in (
                     "stage", "error_type", "field_path", "constraint",
-                    "hypothesis_ref", "value", "message",
+                    "hypothesis_ref", "value", "invalid_fields", "message",
                 ))], sort_keys=True)
                 for item in details
             )
@@ -583,6 +699,7 @@ class GeneralDiagnosisAgent:
             retryable = (
                 not repeated and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
+                and all(item.get("retryable", True) is not False for item in details)
             )
             action_blocked = retryable and max_repeats > 1 and prior_repeats >= 1
             correction = {
@@ -625,7 +742,11 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
             if remaining == 0:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", reason)
-            return DiagnosisStop(stop_code or "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
+            return DiagnosisStop(stop_code or (
+                "DIAGNOSIS_HOST_ADMISSION_FAILED"
+                if any(item.get("responsibility") == "HOST" for item in details)
+                else "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+            ), reason)
 
         for revision in range(self._max_turns):
             pack = context_pack()
@@ -658,15 +779,17 @@ class GeneralDiagnosisAgent:
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,
-                        "context_pack": pack.model_dump(
+                        "context_pack": _compact_diagnosis_view(pack.model_dump(
                             mode="json", exclude_defaults=True,
                             exclude={
                                 "epistemic_state": {
                                     "critical_unknowns": {"__all__": {"questions", "resolutions"}},
-                                    "hypotheses": {"__all__": {"audits", "revisions"}},
+                                    "hypotheses": {
+                                        "__all__": {"assessment", "audits", "revisions"},
+                                    },
                                 },
                             },
-                        ),
+                        )),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
@@ -712,14 +835,15 @@ class GeneralDiagnosisAgent:
                 reason = str(issue.get("reason", admission_feedback))
                 code = str(issue.get("code", reason.partition(":")[0]))
                 detail: dict[str, JsonValue] = {
-                    "stage": "HOST_ADMISSION", "error_type": code,
+                    **issue,
+                    "stage": issue.get("stage", "HOST_ADMISSION"), "error_type": code,
                     "field_path": issue.get("field_path", "$"),
                     "constraint": issue.get("constraint", issue.get("constraints", code)),
-                    "message": reason[:240], "retryable": True,
+                    "message": reason[:240], "retryable": issue.get("retryable", True),
                     "hypothesis_ref": issue.get(
-                        "hypothesis_ref", issue.get("rejected_hypothesis_refs"),
+                        "hypothesis_ref", issue.get("rejected_hypothesis_refs", issue.get("owner_ref")),
                     ),
-                    "value": issue.get("value", issue.get("rejected_fault_targets")),
+                    "value": issue.get("value", issue.get("rejected_fault_targets", issue.get("invalid_refs"))),
                 }
                 if stop := reject(revision, (detail,), reason, stop_code, action_kind=turn.action.kind):
                     return stop

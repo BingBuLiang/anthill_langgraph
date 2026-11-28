@@ -64,6 +64,32 @@ def _invalid_json_constant(_: str) -> None:
     ),))
 
 
+def _remove_json_trailing_commas(raw: str) -> str:
+    """Remove commas before closing delimiters outside strings, without completing JSON."""
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(raw):
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+            result.append(char)
+        elif (char == "," and next((c for c in reversed(result) if not c.isspace()), "")
+              not in {"", "{", "[", ",", ":"}
+              and raw[index + 1:].lstrip().startswith(("}", "]"))):
+            continue
+        else:
+            result.append(char)
+    return "".join(result)
+
+
 class OpenAIStructuredModel:
     manages_verification_dispatch = True
 
@@ -137,6 +163,7 @@ class OpenAIStructuredModel:
         dispatched = False
         started = monotonic()
         raw = None
+        json_repaired = False
         system = schema_json = ""
         content = b""
         try:
@@ -220,16 +247,28 @@ class OpenAIStructuredModel:
             choice = completion.choices[0] if completion.choices else None
             finish_reason = choice.finish_reason if choice is not None else None
             raw = choice.message.content if choice is not None else None
-            if finish_reason != "stop" or not raw:
+            if finish_reason != "stop" or not raw or getattr(choice.message, "refusal", None):
                 raise ModelCallFailed(
                     "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
                     retryable=finish_reason in {None, "stop"},
                 )
-            result = schema.model_validate_json(raw)
+            parsed_raw = raw
+            try:
+                json.loads(raw)
+            except (json.JSONDecodeError, RecursionError):
+                repaired = _remove_json_trailing_commas(raw)
+                try:
+                    json.loads(repaired)
+                except (json.JSONDecodeError, RecursionError):
+                    pass
+                else:
+                    parsed_raw = repaired
+                    json_repaired = repaired != raw
+            result = schema.model_validate_json(parsed_raw)
             if role == "diagnosis.verifier":
                 try:
                     json.loads(
-                        raw, object_pairs_hook=_unique_json_object,
+                        parsed_raw, object_pairs_hook=_unique_json_object,
                         parse_constant=_invalid_json_constant,
                     )
                 except (json.JSONDecodeError, RecursionError):
@@ -291,6 +330,7 @@ class OpenAIStructuredModel:
                     "request_id_sha256": request_id,
                     "response_id_sha256": response_id,
                     "action_kind": action_kind,
+                    "json_repaired": json_repaired,
                     "finish_reason": finish_reason if finish_reason in {
                         "stop", "length", "content_filter", "tool_calls", "function_call",
                     } else None,

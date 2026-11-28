@@ -523,6 +523,8 @@ class ReadFeedback(StrictModel):
     coverage: Coverage | None = None
     evidence_refs: tuple[str, ...] = ()
     error_code: str | None = None
+    known_peer_ips: tuple[str, ...] | None = None
+    known_peer_observation_id: str | None = None
     truncated: bool = False
     adapter_calls: int = Field(ge=0, le=1)
     physical_reads: int | None = Field(default=None, ge=0, le=1)

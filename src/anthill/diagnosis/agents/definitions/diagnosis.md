@@ -28,7 +28,7 @@ Reason about what would be expected if a candidate mechanism were responsible fo
 
 Identify important supporting observations, contradictions, missing conditions, and possible counterexamples.
 
-Revise existing hypotheses when new evidence changes their plausibility or explanatory scope.
+Submit hypotheses only when adding or meaningfully updating them; omit unchanged hypotheses. For CONCLUDE, reuse existing hypothesis refs in selected_hypotheses rather than resubmitting unchanged hypotheses.
 
 Preserve unresolved alternatives when the available evidence does not justify excluding them.
 
@@ -94,6 +94,10 @@ Delegate structural questions to Scoping when missing environmental knowledge ob
 Delegate propositions to Hypothesis Verification when deeper investigation or formal verification is needed. Supply the question, purpose and targets, and optionally the hypothesis or unresolved question to investigate; the runtime binds the visible diagnostic context.
 
 Integrate the returned evidence, conclusions, and limitations into the overall diagnosis.
+
+A critical question's ref is immutable: if its question, associated hypotheses or targets change, declare a new ref and optionally set supersedes_ref to the old ref. Use question_dispositions to answer, keep open or drop a question without changing its identity.
+
+When a delivered question result requires disposition, address its question unless abstaining. ANSWERED requires an answer and current, delivered supporting basis; failed or rejected results cannot support an answer. Use OPEN for a remaining gap, DROPPED with a reason when no longer needed, and NO_CHANGE or NOT_APPLICABLE only for a delivered result. Omit unchanged questions otherwise.
 
 Retain responsibility for the diagnostic reasoning and selection of subsequent actions.
 

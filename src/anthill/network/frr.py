@@ -198,6 +198,10 @@ _AFI_LABEL: Final = {"ipv4": "ipv4-unicast", "ipv6": "ipv6-unicast"}
 #: 设备侧无法提供某个 BGP 路由视图时的显式异常（如 inbound soft-reconfiguration
 #: 未开启导致 ``received-routes`` 不可用）。它**不是**“没有路由”：适配器据此把
 #: 观测归类为 `UNSUPPORTED` / BLOCKED，解释器不生成任何存在性事实。
+class PeerNotFound(Exception):
+    """FRR explicitly reports that the requested peer is absent in this view/VRF."""
+
+
 class RouteViewUnsupported(Exception):
     r"""该视图在当前设备/配置下不可用；绝不能解释为“路由未收到”。"""
 
@@ -649,6 +653,17 @@ def parse_read(command: FrrCommand, raw: bytes) -> dict[str, Any]:
 
     if not isinstance(payload, dict):
         raise ValueError("device output is not a JSON object")
+
+    # Only the explicit FRR warning for an individually requested peer is conclusive.
+    # Empty objects can also indicate an absent VRF, and arbitrary warnings are errors.
+    if (
+        command.peer is not None
+        and command.operation in {READ_BGP_PEER, READ_BGP_ROUTE}
+        and set(payload) == {"warning"}
+        and isinstance(payload["warning"], str)
+        and payload["warning"].strip().casefold() == "no such neighbor in this view/vrf"
+    ):
+        raise PeerNotFound()
 
     if command.operation == READ_BGP_PEER_STATUS:
         return _parse_peer_summary(command, payload)

@@ -3,6 +3,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates
+from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.context_pack import EpochMatch
 from anthill.contracts.errors import ContractViolation
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal, GeneralDiagnosisAgent
@@ -48,6 +49,46 @@ def test_basis_admission_and_feedback_share_availability(ref, accepted):
         with pytest.raises(ContractViolation, match="INVALID_HYPOTHESIS_BASIS"):
             _bind_hypothesis_updates(update, {}, pack, delivered)
     assert unavailable_hypothesis_basis(update, pack, delivered) == ({} if accepted else {"h": [ref]})
+
+
+def test_support_and_conflict_findings_keep_their_directions_across_turns():
+    pack = NS(finding_summary=[finding("finding:s"), finding("finding:c"), finding("finding:both")],
+              evidence_summary=[evidence("ev:raw")], retained_spans=[],
+              epistemic_state=NS(critical_unknowns=[]))
+    payload = proposal(["finding:s", "finding:s", "finding:both", "ev:raw", "ev:raw"]).model_dump()
+    payload["hypotheses"][0]["conflicts"] = [
+        {"meaning": "counter", "basis_ids": ["finding:c", "finding:c", "finding:both"]},
+    ]
+    update = DiagnosisProposal.model_validate(payload)
+    first_turn = _bind_hypothesis_updates(update, {}, pack)
+    (bound,) = first_turn.hypotheses
+    assert bound.finding_refs == ("finding:s", "finding:both")
+    assert bound.supported_findings == ("finding:s", "finding:both")
+    assert bound.conflicting_findings == ("finding:c", "finding:both")
+    assert bound.evidence_refs == ("ev:raw",)
+
+    state = EpistemicState(case_id="case:test")
+    state.record_turn(first_turn, revision=1)
+    prior = state._hypotheses["h"].current
+    next_update = DiagnosisProposal.model_validate({
+        "hypotheses": [{"ref": "h", "supports": [
+            {"meaning": "repeat", "basis_ids": ["finding:s", "finding:s"]},
+        ]}],
+        "action": {"kind": "ABSTAIN", "reason": "done"},
+    })
+    second_turn = _bind_hypothesis_updates(next_update, {"h": prior}, pack)
+    (rebound,) = second_turn.hypotheses
+    assert rebound.finding_refs == ("finding:s", "finding:both")
+    assert rebound.supported_findings == ("finding:s", "finding:both")
+    assert rebound.conflicting_findings == ("finding:c", "finding:both")
+    assert rebound.evidence_refs == ("ev:raw",)
+    state.record_turn(second_turn, revision=2)
+    (history,) = state.summary().hypotheses
+    assert history.revisions == (1, 2)
+    assert history.audits[0].finding_delta == ("finding:both", "finding:s")
+    assert history.audits[1].finding_delta == ()
+    assert history.audits[0].conflicting_findings == ("finding:c", "finding:both")
+    assert state._hypotheses["h"].history[0] == prior
 
 
 async def test_next_turn_feedback_accepts_visible_evidence():

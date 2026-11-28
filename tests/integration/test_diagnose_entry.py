@@ -5160,3 +5160,57 @@ async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
         assert saved.path_result.completeness == ("PARTIAL" if raw_only else "COMPLETE")
         assert not tx.findings(case_id)
         assert len(tx.network_view(case_id).relations) == (0 if raw_only else 2)
+
+
+async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, fake_docker, monkeypatch):
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    store = SQLiteDomainStore(tmp_path / "span-rejection.sqlite")
+    case_id = "case:span-rejection"
+    payloads = []
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+            assert role == "diagnosis.general"
+            payloads.append(payload)
+            if payload["diagnosis_revision"] == 0:
+                return validate_scripted_turn(schema, payload, {
+                    "candidate_interpretations": [
+                        {"ref": "ci1", "claim_text": "First observation", "span_refs": ["bad:1", "bad:2"]},
+                        {"ref": "ci2", "claim_text": "Second observation", "span_refs": ["bad:3"]},
+                    ],
+                    "action": {"kind": "ABSTAIN", "reason": "Not enough evidence"},
+                })
+            return validate_scripted_turn(schema, payload, {
+                "action": {"kind": "ABSTAIN", "reason": "Not enough evidence"},
+            })
+
+    outcome = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="scenario:span-rejection",
+        question=f"Destination {PREFIX} is unreachable from CE.", requested_read_devices={"CE"},
+    ))
+    rejected = next(e["payload"] for e in outcome.diagnosis_trace if e["kind"] == "diagnosis_turn_rejected")
+    issue = rejected["admission_issue"]
+    assert issue["committed"] is False
+    assert [field["invalid_refs"] for field in issue["invalid_fields"]] == [["bad:1", "bad:2"], ["bad:3"]]
+    correction = next(e["payload"] for e in outcome.diagnosis_trace if e["kind"] == "diagnosis_correction")
+    assert correction["detail"][0]["invalid_fields"] == issue["invalid_fields"]
+    assert correction["detail"][0]["committed"] is False
+    assert payloads[1]["admission_feedback"] == issue
+    recovered = recover_diagnosis_trace(store, case_id)
+    stored = next(e["payload"] for e in recovered["events"] if e["kind"] == "diagnosis_turn_rejected")
+    assert stored["admission_issue"] == issue
+    stored_correction = next(e["payload"] for e in recovered["events"] if e["kind"] == "diagnosis_correction")
+    assert stored_correction == correction
+    logged_outcome = json.loads(outcome.model_dump_json(indent=2))
+    logged_issue = next(e["payload"]["admission_issue"] for e in logged_outcome["diagnosis_trace"]
+                        if e["kind"] == "diagnosis_turn_rejected")
+    assert logged_issue == issue
+    assert json.loads(json.dumps(recovered))["events"] == recovered["events"]

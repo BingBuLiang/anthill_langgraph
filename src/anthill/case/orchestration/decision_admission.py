@@ -5,6 +5,8 @@ from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from json import dumps
 
+from pydantic import ValidationError
+
 from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.case.policies.fault_targets import ensure_decision_fault_target
 from anthill.contracts.case import CaseRecord
@@ -19,7 +21,7 @@ from anthill.contracts.enums import EvidenceOrigin, ObjectType, PredicateName, T
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
 from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 
 
@@ -261,13 +263,24 @@ def admit_conclusion(
 ) -> DiagnosisResult:
     proposal = turn.decision_proposal
     assert proposal is not None and proposal.causal_adequacy is not None
+    # Recover committed snapshots using only fields in the Hypothesis contract. A
+    # same-ref declaration in this turn is the complete replacement, not a merge.
     hypotheses = {row.ref: row for row in turn.hypotheses}
     selected = set(proposal.selected_hypotheses)
+    prior = {row.ref: row for row in context.epistemic_state.hypotheses}
     _require(
-        len(selected) == len(proposal.selected_hypotheses) and selected <= hypotheses.keys(),
+        len(selected) == len(proposal.selected_hypotheses)
+        and selected <= (hypotheses.keys() | prior.keys()),
         "UNKNOWN_SELECTED_HYPOTHESIS",
-        str(sorted(selected - hypotheses.keys())),
+        str(sorted(selected - (hypotheses.keys() | prior.keys()))),
     )
+    for ref in selected - hypotheses.keys():
+        row = prior[ref]
+        data = row.model_dump(include=set(Hypothesis.model_fields))
+        try:
+            hypotheses[ref] = Hypothesis.model_validate(data)
+        except ValidationError as exc:
+            raise ContractViolation(f"INVALID_COMMITTED_HYPOTHESIS: {ref}") from exc
     # 判据与 E–C–H 投影共用（SDO-P0.3 / 审计 R-02）：`decisive_finding_ids()`
     # 是"当前适用且终结"的唯一定义处。本处在此基础上**再加一条**只属于结案准入
     # 的条件——引用证据必须真的存在于本 Case 证据集（那是证据集条件，不是
@@ -281,24 +294,36 @@ def admit_conclusion(
     }
     chosen = tuple(hypotheses[ref] for ref in proposal.selected_hypotheses)
     supports = {ref for row in chosen for ref in row.supported_findings}
-    _require(
-        all(
-            not row.unresolved_preconditions
-            and (
-                row.explanation_status == "ADEQUATE"
-                or (
-                    row.explanation_status == "INCOMPLETE"
-                    and row.supported_findings
-                    and any(row.ref in item.hypothesis_refs for item in projected.critical_unknowns)
-                )
-                or (row.explanation_status == "CONTRADICTED" and row.conflicting_findings)
+    blockers = []
+    for row in chosen:
+        reasons = []
+        if row.unresolved_preconditions:
+            reasons.append(f"unresolved preconditions: {list(row.unresolved_preconditions)}")
+        status_allowed = (
+            row.explanation_status == "ADEQUATE"
+            or (
+                row.explanation_status == "INCOMPLETE"
+                and row.supported_findings
+                and any(row.ref in item.hypothesis_refs for item in projected.critical_unknowns)
             )
-            for row in chosen
+            or (row.explanation_status == "CONTRADICTED" and row.conflicting_findings)
         )
-        and not proposal.blocking_unknown_refs,
-        "C1_UNRESOLVED_PRECONDITION",
-        str(proposal.blocking_unknown_refs),
-    )
+        if not status_allowed:
+            reasons.append(f"inadmissible explanation status: {row.explanation_status}")
+        if reasons:
+            blockers.append(f"{row.ref}: {'; '.join(reasons)}")
+    details = []
+    if blockers:
+        details.append("Selected hypotheses: " + " | ".join(blockers))
+    if proposal.blocking_unknown_refs:
+        details.append(f"Blocking unknown refs: {list(proposal.blocking_unknown_refs)}")
+    if any(row.unresolved_preconditions for row in chosen):
+        details.append(
+            "Clear a precondition only when supported by current evidence; for a previously "
+            "committed precondition, add new supporting Findings. Necessary unknowns must "
+            "also be resolved with valid Findings. Otherwise retain the precondition."
+        )
+    _require(not blockers and not proposal.blocking_unknown_refs, "C1_UNRESOLVED_PRECONDITION", ". ".join(details))
     expected_symptoms = {symptom.symptom_id for symptom in case.task.goal.symptoms}
     unexplained = expected_symptoms - set(proposal.explained_symptoms)
     unexpected = set(proposal.explained_symptoms) - expected_symptoms
@@ -319,7 +344,6 @@ def admit_conclusion(
         "C2_INVALID_FINDING",
         str(sorted(proposal_findings - finding_refs.keys())),
     )
-    prior = {row.ref: row for row in context.epistemic_state.hypotheses}
     for row in chosen:
         previous = prior.get(row.ref)
         if previous and previous.unresolved_preconditions:
