@@ -113,6 +113,8 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
         evidence_summary=rows,
         epistemic_state=EpistemicStateSummary(hypotheses=(HypothesisStateSummary(
             ref="H1", assessment="SUPPORTED", mechanism="route filtering",
+            unresolved_preconditions=("check route",), alternative_to=("H2",),
+            evidence_refs=("ev:state",), explanation_status="INCOMPLETE",
             audits=(HypothesisAssessmentAudit(revision=1, assessment="SUPPORTED"),),
             revisions=(1,),
         ),)),
@@ -131,5 +133,10 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     assert hypothesis["ref"] == "H1" and hypothesis["mechanism"] == "route filtering"
     assert "assessment" not in hypothesis and "audits" not in hypothesis
     assert "revisions" not in hypothesis
+    assert hypothesis["unknowns"] == ["check route"] and hypothesis["rivals"] == ["H2"]
+    assert "unresolved_preconditions" not in hypothesis
+    [host_state] = payloads[0]["context_pack"]["epistemic_state"]["hypothesis_host_state"]
+    assert host_state["evidence_refs"] == ["ev:state"]
+    assert host_state["explanation_status"] == "INCOMPLETE"
     assert any(row.get("group_type") == "shared_config_evidence"
                for row in payloads[0]["context_pack"]["evidence_summary"])

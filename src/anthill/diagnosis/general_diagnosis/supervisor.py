@@ -67,6 +67,28 @@ def _compact_diagnosis_view(pack_view: dict) -> dict:
         ]
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict):
+        hypotheses = state.get("hypotheses")
+        if isinstance(hypotheses, list):
+            model_fields = set(HypothesisUpdate.model_fields)
+            host_state = []
+            projected = []
+            for item in hypotheses:
+                if not isinstance(item, dict):
+                    projected.append(item)
+                    continue
+                row = {key: value for key, value in item.items() if key in model_fields}
+                if "unresolved_preconditions" in item:
+                    row["unknowns"] = item["unresolved_preconditions"]
+                if "alternative_to" in item:
+                    row["rivals"] = item["alternative_to"]
+                projected.append(row)
+                host_state.append({
+                    "ref": item.get("ref"),
+                    **{key: value for key, value in item.items()
+                       if key not in model_fields | {"unresolved_preconditions", "alternative_to"}},
+                })
+            state["hypotheses"] = projected
+            state["hypothesis_host_state"] = host_state
         unknowns = state.get("critical_unknowns")
         if isinstance(unknowns, list):
             state["critical_unknowns"] = [

@@ -105,11 +105,25 @@ class HypothesisVerificationAgent:
 
     async def run(self, assignment: VerificationAssignment) -> VerificationReport:
         self._host.begin(assignment)
+        failure: BaseException | None = None
         try:
             report = await self._run(assignment)
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            self._close_evidence()
-            self._host.close(assignment)
+            cleanup_failure: BaseException | None = None
+            for close in (self._close_evidence, lambda: self._host.close(assignment)):
+                try:
+                    close()
+                except BaseException as exc:
+                    primary = failure or cleanup_failure
+                    if primary is None:
+                        cleanup_failure = exc
+                    else:
+                        primary.add_note(f"Verification cleanup failed: {type(exc).__name__}: {exc}")
+            if failure is None and cleanup_failure is not None:
+                raise cleanup_failure
         return self._host.receive_report(report)
 
     async def _investigation_action(

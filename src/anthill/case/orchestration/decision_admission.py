@@ -310,6 +310,12 @@ def admit_conclusion(
         )
         if not status_allowed:
             reasons.append(f"inadmissible explanation status: {row.explanation_status}")
+            if row.explanation_status == "INCOMPLETE" and not row.supported_findings:
+                reasons.append(
+                    "no current supporting Findings; raw Evidence IDs are not Findings. "
+                    "Use VERIFY_FORMAL to verify the relevant route and policy claims, "
+                    "then associate the returned Finding IDs with the hypothesis supports"
+                )
         if reasons:
             blockers.append(f"{row.ref}: {'; '.join(reasons)}")
     details = []

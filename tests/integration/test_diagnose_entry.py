@@ -2844,7 +2844,10 @@ async def test_l5_formal_decision_through_case_application(
                     } for expected in (("Established", "Active") if mode == "decisive"
                                        else ("Established",))],
                 }})
-            context = ContextPack.model_validate(payload["context_pack"])
+            context = ContextPack.model_validate({
+                key: value for key, value in payload["context_pack"].items()
+                if key != "epistemic_state"
+            })
             revision = payload["diagnosis_revision"]
             with store.transaction(write=False) as tx:
                 assert tx.get(case_id).status is CaseStatus.RUNNING

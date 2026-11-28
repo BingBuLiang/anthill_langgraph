@@ -363,7 +363,7 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                     }],
                 }})
             rev = payload["diagnosis_revision"]
-            ctx = ContextPack.model_validate(payload["context_pack"])
+            ctx = payload["context_pack"]
             if rev == 0:
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
@@ -387,8 +387,8 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                     },
                 })
             if rev == 1:
-                assert ctx.read_feedback is not None
-                obs_id = ctx.read_feedback.observation_id
+                assert ctx.get("read_feedback") is not None
+                obs_id = ctx["read_feedback"]["observation_id"]
                 # Cite obs:... (unique delivered Evidence) AND duplicate read to inspect enriched feedback!
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [],
@@ -433,10 +433,11 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                     },
                 })
             # Reached after VERIFY_FORMAL: Q-peer must now be RESOLVED despite reworded question!
-            q_peer = next(row for row in ctx.epistemic_state.critical_unknowns if row.ref == "Q-peer")
-            assert q_peer.status == "RESOLVED"
-            assert q_peer.disposition == "ANSWERED"
-            assert all(ref.startswith("ev:") for ref in q_peer.answer_basis_refs)
+            q_peer = next(row for row in ctx["epistemic_state"]["critical_unknowns"] if row["ref"] == "Q-peer")
+            assert q_peer["status"] == "RESOLVED"
+            assert q_peer["latest_investigation"]["status"] == "ANSWERED"
+            assert all(ref.startswith("ev:") for ref in q_peer["latest_investigation"]["evidence_refs"])
+            assert q_peer["latest_investigation"]["finding_refs"]
             return validate_scripted_turn(schema, payload, {
                 "action": {"kind": "ABSTAIN", "reason": "Verified CU resolution and basis resolution."},
             })
