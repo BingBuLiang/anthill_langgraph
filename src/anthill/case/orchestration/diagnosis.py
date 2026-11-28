@@ -289,27 +289,41 @@ def _bind_hypothesis_updates(
         for field, target in (("supports", "supported_findings"), ("conflicts", "conflicting_findings")):
             items = getattr(update, field)
             refs = tuple(dict.fromkeys(ref for item in items for ref in item.basis_ids))
-            invalid = set(refs) - available_basis
+            invalid = (set(refs) - available_basis - visible_evidence) | (
+                set(refs) & (visible_findings - available_basis)
+            ) | (set(refs) & available_basis & visible_evidence)
             if invalid:
                 raise ContractViolation(
-                    f"INVALID_HYPOTHESIS_BASIS: {update.ref}; unavailable Finding IDs: "
-                    + ", ".join(sorted(invalid))
+                    f"INVALID_HYPOTHESIS_BASIS: {update.ref}.{field}.basis_ids contains "
+                    "unavailable IDs: " + ", ".join(sorted(invalid)) + ". Use current "
+                    "visible Evidence IDs or current delivered Finding IDs; omit unknown, "
+                    "stale, or undelivered references."
                 )
-            if refs:
-                data[target] = tuple(dict.fromkeys((*data.get(target, ()), *refs)))
-                data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *refs)))
+            findings = tuple(ref for ref in refs if ref in available_basis)
+            evidence = tuple(
+                ref for ref in refs if ref in visible_evidence and ref not in available_basis
+            )
+            if findings:
+                data[target] = tuple(dict.fromkeys((*data.get(target, ()), *findings)))
+                data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *findings)))
+            if evidence:
+                data["evidence_refs"] = tuple(dict.fromkeys((*data["evidence_refs"], *evidence)))
         conflict_prefix = "Unbound conflict: "
         prior_conditions = data.get("unresolved_preconditions", ())
         conflict_conditions = tuple(
             value for value in prior_conditions if value.startswith(conflict_prefix)
         )
         if "conflicts" in update.model_fields_set:
-            grounded_meanings = {item.meaning for item in update.conflicts if item.basis_ids}
+            grounded_meanings = {
+                item.meaning for item in update.conflicts
+                if any(ref in available_basis for ref in item.basis_ids)
+            }
             conflict_conditions = tuple(
                 value for value in conflict_conditions
                 if value[len(conflict_prefix):] not in grounded_meanings
             ) + tuple(
-                conflict_prefix + item.meaning for item in update.conflicts if not item.basis_ids
+                conflict_prefix + item.meaning for item in update.conflicts
+                if not any(ref in available_basis for ref in item.basis_ids)
             )
         other_conditions = (
             update.unknowns if "unknowns" in update.model_fields_set

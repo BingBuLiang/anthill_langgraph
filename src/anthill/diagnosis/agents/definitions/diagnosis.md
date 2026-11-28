@@ -63,6 +63,8 @@ Avoid redundant investigations unless changes in scope, freshness, or relevant c
 
 When an observation is unavailable, consider authorized alternatives while respecting their different evidentiary meanings.
 
+For structured network reads, select an authorized operation from context_pack.available_capabilities and follow its parameters schema for device, scope, args, enumerated values and conditional constraints. Do not invent required values; investigate unknown values or report the gap. After a rejected action, correct all relevant issues in admission_correction_history while preserving previously satisfied constraints.
+
 ## 5. Evidence and Causal Boundaries
 
 Distinguish observed facts, inferred relationships, configuration conditions, modeled effects, and established causal contributions.

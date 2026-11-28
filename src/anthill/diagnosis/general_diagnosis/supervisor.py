@@ -144,7 +144,15 @@ class Hypothesis(StrictModel):
 
 class HypothesisBasis(StrictModel):
     meaning: ProposalText = Field(max_length=600)
-    basis_ids: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    basis_ids: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description=(
+            "IDs from current visible evidence_summary or current delivered finding_summary. "
+            "Evidence IDs often start with ev:; Finding IDs may use finding: or f:. "
+            "The host resolves their types and verifies availability; raw evidence is not "
+            "a verified Finding. Omit IDs when no available basis exists."
+        ),
+    )
 
 
 class HypothesisUpdate(StrictModel):
@@ -494,6 +502,7 @@ class GeneralDiagnosisAgent:
         feedback: VerificationReport | str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
+        correction_history: list[dict[str, JsonValue]] = []
         repeat_counts: Counter[frozenset[str]] = Counter()
         consecutive_rejections = 0
         remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
@@ -561,6 +570,8 @@ class GeneralDiagnosisAgent:
                             "INSPECT_EVIDENCE, READ_NETWORK, DELEGATE_SCOPING) or choose ABSTAIN."
                         ),
                     }
+            correction_history.append(correction)
+            del correction_history[:-2]
             record_correction(correction)
             if retryable:
                 return None
@@ -637,6 +648,7 @@ class GeneralDiagnosisAgent:
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
+                        "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                     },
                     DiagnosisProposal,
@@ -682,6 +694,7 @@ class GeneralDiagnosisAgent:
                     "accepted": True,
                 })
                 correction = None
+                correction_history.clear()
                 consecutive_rejections = 0
                 repeat_counts.clear()
             previous = turn

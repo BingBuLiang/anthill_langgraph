@@ -60,7 +60,7 @@ from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
 from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge import knowledge_for_domains
-from anthill.network.capabilities import CapabilityRegistry, ReadCapability
+from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
 from anthill.network.context import NetworkContextView
 from anthill.network.relation_projection import (
     ProjectedGroup,
@@ -449,6 +449,7 @@ def build_context_pack(
                 operation=capability.operation,
                 discovery_intents=tuple(sorted(capability.discovery_intents)),
                 required_parameters=capability.required_parameters,
+                parameters=capability_parameters(capability),
             )
             for capability in (capabilities.get(name) for name in sorted(allowed_operations))
         ),

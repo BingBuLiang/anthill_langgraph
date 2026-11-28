@@ -18,6 +18,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
+from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.relations import (
     NetworkRelation,
     NetworkRelationKind,
@@ -33,6 +34,8 @@ from anthill.network.capabilities import (
     BgpPeerStatusCapability,
     BgpRouteCapability,
     CapabilityRegistry,
+    capability_parameters,
+    containerlab_capabilities,
 )
 from anthill.network.context import initial_network_context, register_relations
 
@@ -190,6 +193,9 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
     assert pack.context_needs.resolved[0].resolution_refs == ("ev:current",)
     assert pack.remaining_budget == {BudgetResource.NETWORK_READ: 2}
     assert [item.operation for item in pack.available_capabilities] == [READ_BGP_PEER_STATUS]
+    assert pack.available_capabilities[0].parameters["properties"]["scope"]["required"] == [
+        "vrf", "afi_safi"
+    ]
     assert pack.task_constraints.excluded_fault_targets == ("ISP",)
 
     relations = {
@@ -259,3 +265,73 @@ def test_pack_cannot_pair_a_discovery_delta_with_newer_case_state(materials) -> 
 
     with pytest.raises(ContractViolation, match="DISCOVERY_SNAPSHOT_MISMATCH"):
         build_context_pack(**materials, discovery=previous)
+
+
+def test_pack_exposes_all_default_capability_parameter_contracts(materials) -> None:
+    registry = containerlab_capabilities()
+    operations = frozenset(registry.operations)
+    materials["capabilities"] = registry
+    materials["case"] = materials["case"].model_copy(update={
+        "task": materials["case"].task.model_copy(update={
+            "allowed_operations": operations, "denied_operations": frozenset(),
+        })
+    })
+    pack = build_context_pack(**materials)
+    contracts = {item.operation: item.parameters for item in pack.available_capabilities}
+    assert len(contracts) == 7
+    assert all(value is not None for value in contracts.values())
+    bgp = contracts[READ_BGP_ROUTE]
+    scope = bgp["properties"]["scope"]
+    assert scope["required"] == ["vrf", "afi_safi", "table"]
+    assert scope["properties"]["vrf"]["minLength"] == 1
+    assert set(scope["properties"]["table"]["enum"]) == {
+        "loc_rib", "loc-rib", "adj_rib_out", "adj_rib_in_pre_policy",
+        "adj_rib_in_post_policy",
+    }
+    assert bgp["properties"]["args"]["required"] == ["prefix"]
+    assert "peer" in bgp["allOf"][0]["else"]["properties"]["args"]["required"]
+    assert "address family" in bgp["description"]
+    assert contracts["READ_DEVICE_CONFIG"]["properties"]["args"]["required"] == ["section"]
+    assert contracts["READ_BGP_PEER"]["properties"]["args"]["required"] == ["peer"]
+    for name in ("READ_LLDP_NEIGHBORS", "READ_VRRP_STATUS", READ_BGP_PEER_STATUS):
+        assert contracts[name]["properties"]["args"]["additionalProperties"] is False
+
+
+def test_custom_capability_can_omit_or_supply_parameter_metadata() -> None:
+    class Custom:
+        pass
+
+    assert capability_parameters(Custom()) is None
+    Custom.parameters = {"type": "object"}
+    assert capability_parameters(Custom()) == {"type": "object"}
+
+
+@pytest.mark.parametrize(("table", "peer", "semantics", "valid"), [
+    ("loc_rib", None, "exact_prefix", True),
+    ("loc-rib", None, "exact_prefix", True),
+    ("loc_rib", "192.0.2.1", "exact_prefix", False),
+    ("adj_rib_out", None, "exact_prefix", False),
+    ("adj_rib_out", "192.0.2.1", "exact_prefix", True),
+    ("adj_rib_in_pre_policy", "192.0.2.1", "full_table", False),
+])
+def test_bgp_contract_agrees_with_runtime(table, peer, semantics, valid) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    capability = containerlab_capabilities().get(READ_BGP_ROUTE)
+    args = {"prefix": "192.0.2.0/24", "semantics": semantics}
+    if peer is not None:
+        args["peer"] = peer
+    scope = {"vrf": "default", "afi_safi": "ipv4", "table": table}
+    proposal = {"device": "CE", "scope": scope, "args": args}
+    schema_valid = not list(jsonschema.Draft202012Validator(
+        capability_parameters(capability)
+    ).iter_errors(proposal))
+    request = ReadRequest(
+        request_id="r", case_id="c", device="CE", operation=READ_BGP_ROUTE,
+        scope=ReadScope(**scope), args=args,
+    )
+    if valid:
+        capability.validate_request(request)
+    else:
+        with pytest.raises(ContractViolation):
+            capability.validate_request(request)
+    assert schema_valid == valid

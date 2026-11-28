@@ -168,10 +168,17 @@ class OpenAIStructuredModel:
                 feedback = (
                     payload.get("evidence_access_feedback") if isinstance(payload, dict) else None
                 )
+                admission_correction = {
+                    name: payload[name] for name in (
+                        "admission_feedback", "admission_correction", "admission_correction_history"
+                    ) if isinstance(payload, dict) and payload.get(name)
+                } if role == "diagnosis.general" else {}
                 sizes: dict[str, JsonValue] = {
                     "system": len(system_bytes), "instructions": len(instructions.encode()),
                     "schema": len(schema_json.encode()), "payload": len(content),
-                    "correction": call.correction_bytes if call else 0,
+                    "correction": call.correction_bytes if call else (
+                        len(to_json(admission_correction)) if admission_correction else 0
+                    ),
                     "evidence_feedback": len(to_json(feedback)) if feedback is not None else 0,
                 }
                 self._trace.append("llm_started", {

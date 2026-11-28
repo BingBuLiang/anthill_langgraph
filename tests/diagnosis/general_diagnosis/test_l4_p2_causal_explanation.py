@@ -45,6 +45,7 @@ from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     EpochMatch,
+    EvidenceSummary,
     FindingSummary,
     PackContextNeeds,
     PackNetworkContext,
@@ -421,6 +422,46 @@ def test_committed_open_unknown_constrains_hypothesis_without_redeclaration() ->
     assert hypothesis.explanation_status == "INCOMPLETE"
     assert hypothesis.supported_findings == ("f:good",)
     assert hypothesis.necessary_unknown_refs == ()
+
+
+def test_visible_raw_evidence_is_bound_without_becoming_a_finding() -> None:
+    pack = _pack(_summary("f:verified")).model_copy(update={"evidence_summary": (
+        EvidenceSummary.model_construct(
+            evidence_id="ev:current", active=True, epoch_match=EpochMatch.MATCH,
+        ),
+        EvidenceSummary.model_construct(
+            evidence_id="ev:stale", active=True, epoch_match=EpochMatch.MISMATCH,
+        ),
+        EvidenceSummary.model_construct(
+            evidence_id="ev:inactive", active=False, epoch_match=EpochMatch.MATCH,
+        ),
+    )})
+    payload = {
+        "action": {"kind": "ABSTAIN", "reason": "Review"},
+        "hypotheses": [{
+            "ref": "H", "mechanism": "Mechanism", "rationale": "Reason",
+            "supports": [{"meaning": "Observation", "basis_ids": ["ev:current", "f:verified"]}],
+            "conflicts": [{"meaning": "Possible counterexample", "basis_ids": ["ev:current"]}],
+        }],
+    }
+    turn = _bind_hypothesis_updates(
+        DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified"},
+    )
+    hypothesis = turn.hypotheses[0]
+    assert hypothesis.evidence_refs == ("ev:current",)
+    assert hypothesis.finding_refs == hypothesis.supported_findings == ("f:verified",)
+    assert hypothesis.conflicting_findings == ()
+    assert hypothesis.unresolved_preconditions == ("Unbound conflict: Possible counterexample",)
+    assert hypothesis.explanation_status == "INCOMPLETE"
+    assert _review_turn(
+        turn, context=pack, task=_task(), known_hypotheses=set(), revision=0, required_stop=None,
+    ) is None
+    for ref in ("ev:stale", "ev:inactive", "ev:missing"):
+        payload["hypotheses"][0]["supports"][0]["basis_ids"] = [ref]
+        with pytest.raises(ContractViolation, match=r"H\.supports\.basis_ids"):
+            _bind_hypothesis_updates(
+                DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified"},
+            )
 
 
 def test_basis_must_be_current_and_delivered_and_omission_adds_no_support() -> None:

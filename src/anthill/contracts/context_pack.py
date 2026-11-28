@@ -230,6 +230,7 @@ class CapabilitySummary(StrictModel):
     operation: str
     discovery_intents: tuple[DiscoveryIntent, ...]
     required_parameters: tuple[str, ...]
+    parameters: dict[str, JsonValue] | None = None
 
 
 class PackGap(StrictModel):

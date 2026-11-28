@@ -42,7 +42,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import ConfigPath, Coverage
-from anthill.contracts.network import ReadRequest, bgp_route_selection
+from anthill.contracts.network import ReadRequest, ReadScope, bgp_route_selection
 from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config
@@ -2451,6 +2451,87 @@ class DeviceConfigCapability(StrictModel):
             for key in ("peer", "policy", "direction"):
                 put(key)
         return FactSummary(fields=fields, omitted=omitted, match_tokens=tuple(tokens))
+
+
+def capability_parameters(capability: ReadCapability) -> dict[str, Any] | None:
+    """Project built-in request models into the existing read proposal shape.
+
+    This is descriptive metadata, not a native tool registration. Custom capabilities
+    may expose their own ``parameters`` dictionary; absent metadata remains unknown.
+    """
+    declarations = {
+        BgpRouteCapability: (BgpRouteScope, BgpRouteArgs, ("vrf", "afi_safi", "table")),
+        IpRouteCapability: (IpRouteScope, IpRouteArgs, ("vrf", "afi_safi", "table")),
+        BgpPeerStatusCapability: (BgpPeerScope, None, ("vrf", "afi_safi")),
+        BgpPeerReadCapability: (BgpPeerSessionScope, BgpPeerArgs, ("vrf", "afi_safi")),
+        LldpNeighborsCapability: (LldpNeighborsScope, None, ()),
+        VrrpStatusCapability: (VrrpStatusScope, None, ()),
+        DeviceConfigCapability: (DeviceConfigScope, ConfigSectionArgs, ()),
+    }
+    declaration = declarations.get(type(capability))
+    if declaration is None:
+        return getattr(capability, "parameters", None)
+
+    scope_model, args_model, scope_fields = declaration
+    scope_schema = scope_model.model_json_schema()
+    args_schema = args_model.model_json_schema() if args_model else {
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }
+    definitions = args_schema.pop("$defs", {})
+    definitions.update(scope_schema.get("$defs", {}))
+    # ReadScope accepts the remaining dimensions, but these operations ignore them.
+    scope_properties = ReadScope.model_json_schema()["properties"]
+    for name in scope_fields:
+        scope_properties[name] = scope_schema["properties"][name]
+    if isinstance(capability, (BgpRouteCapability, IpRouteCapability)):
+        table = scope_properties["table"]
+        table["enum"].append("loc-rib" if isinstance(capability, BgpRouteCapability) else "ip-rib")
+        args_schema["properties"]["semantics"] = {
+            "type": "string",
+            "enum": sorted(item.value for item in capability.supported_semantics),
+            "default": PrefixQuerySemantics.EXACT_PREFIX.value,
+        }
+    scope = {
+        "type": "object", "properties": scope_properties,
+        "required": list(scope_fields), "additionalProperties": False,
+        "description": "Fields not required by this operation are ignored by its validation.",
+    }
+    result: dict[str, Any] = {
+        "type": "object",
+        "description": (
+            "Parameters within the existing read action: device, scope and args. "
+            "The action protocol and host admission remain unchanged."
+        ),
+        "properties": {
+            "device": scope_schema["properties"]["device"],
+            "scope": scope,
+            "args": args_schema,
+        },
+        "required": ["device"] + (["scope"] if scope_fields else [])
+        + (["args"] if args_schema.get("required") else []),
+    }
+    if definitions:
+        result["$defs"] = definitions
+    if isinstance(capability, (BgpRouteCapability, IpRouteCapability)):
+        result["description"] += " The prefix address family must match scope.afi_safi."
+    if isinstance(capability, BgpRouteCapability):
+        result["description"] += (
+            " loc_rib (also loc-rib) forbids a non-null peer; per-peer tables require "
+            "args.peer and support only exact_prefix semantics."
+        )
+        result["allOf"] = [{
+            "if": {"properties": {"scope": {"properties": {"table": {
+                "enum": ["loc_rib", "loc-rib"]
+            }}, "required": ["table"]}}, "required": ["scope"]},
+            "then": {"properties": {"args": {"properties": {"peer": {"type": "null"}}}}},
+            "else": {"properties": {"args": {
+                "required": ["peer"], "properties": {
+                    "peer": {"type": "string"},
+                    "semantics": {"const": PrefixQuerySemantics.EXACT_PREFIX.value},
+                },
+            }}},
+        }]
+    return result
 
 
 def containerlab_capabilities() -> CapabilityRegistry:
