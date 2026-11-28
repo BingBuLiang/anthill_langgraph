@@ -7,6 +7,7 @@ from inspect import isawaitable
 from json import dumps
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
@@ -65,19 +66,19 @@ class Model:
                         }
                     ]
                 }
-            return schema.model_validate(proposal)
+            return validate_scripted_turn(schema, payload, proposal)
         if role == "diagnosis.scoping":
-            assert "In INITIAL_SCOPE" in instructions
+            assert "INITIAL_SCOPE" in instructions
             self.structured_turns.append(payload)
             proposal = next(self.scoping)
         else:
             assert role == "diagnosis.general"
-            assert "preliminary interpretations" in instructions
+            assert "Find plausible fault mechanisms" in instructions
             if self.first_gda is None:
                 self.first_gda = payload
             proposal = next(self.general)
         result = proposal(payload) if callable(proposal) else proposal
-        return schema.model_validate(await result if isawaitable(result) else result)
+        return validate_scripted_turn(schema, payload, await result if isawaitable(result) else result)
 
 
 async def run(

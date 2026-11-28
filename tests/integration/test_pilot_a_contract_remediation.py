@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel, ValidationError
 
 from anthill.case.application import VerificationCaseApplication
@@ -15,7 +16,7 @@ from anthill.case.discovery_planning import plan_context_discovery
 from anthill.case.inventory import DeviceCapabilityApplicability, attested_inventory
 from anthill.case.orchestration.diagnosis import _review_turn
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
+from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context import ContextNeed, ContextNeedKind, ContextNeedOrigin
@@ -44,7 +45,11 @@ from anthill.contracts.enums import (
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    DiagnosisProposal,
+    DiagnosisTurn,
+    Hypothesis,
+)
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
 from anthill.network.capabilities import (
@@ -181,7 +186,7 @@ def _context_pack(
 
 def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail() -> None:
     """Replay 1: Agent-facing goal omits Host-owned fields and reports extra causal_link_refs."""
-    schema = DiagnosisTurn.model_json_schema()
+    schema = DiagnosisProposal.model_json_schema()
     goal_props = schema["$defs"]["VerificationGoalProposal"]["properties"]
     for internal_field in (
         "goal_id",
@@ -194,7 +199,7 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
         assert internal_field not in goal_props
 
     with pytest.raises(ValidationError) as exc_info:
-        DiagnosisTurn.model_validate({
+        DiagnosisProposal.model_validate({
             "hypotheses": [
                 {"ref": "H1", "mechanism": "CE import policy", "rationale": "Route absent."}
             ],
@@ -203,7 +208,6 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
                     "ref": "CU1",
                     "question": "Does FROM-ISP deny 10.10.10.0/24?",
                     "hypothesis_refs": ["H1"],
-                    "observation_operation": "READ_DEVICE_CONFIG",
                 }
             ],
             "verify_hypothesis": {
@@ -222,90 +226,6 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
     assert details[0]["error_type"] == "extra_forbidden"
     assert "causal_link_refs" in details[0]["field_path"]
     assert "causal_link_refs" in details[0]["message"]
-
-
-def test_replay_non_terminal_finding_refs_actionable_feedback_and_retained_revision() -> None:
-    """Replay 2: Evidence-grounded RETAINED update succeeds; STRENGTHENED without Findings gives actionable feedback."""
-    ev = _evidence("ev:obs:1:bgp-route", "obs:1")
-    ev_summary = EvidenceSummary(
-        evidence_id=ev.evidence_id,
-        observation_id=ev.observation_id,
-        subject_key=ev.subject_key,
-        fact=ev.fact,
-        coverage=ev.coverage,
-        version=ev.version,
-        origin=ev.origin,
-        parser_version="frr/test",
-        semantic_model_version=None,
-        epoch_match=EpochMatch.MATCH,
-        active=True,
-    )
-    pack = _context_pack(
-        evidence_summary=(ev_summary,),
-        hypotheses=(
-            HypothesisStateSummary(
-                ref="H1",
-                assessment="PROPOSED",
-                mechanism="CE import policy filters 10.10.10.0/24",
-                rationale="Initial lead.",
-                first_revision=0,
-                last_revision=0,
-            ),
-        ),
-    )
-    task = _task()
-
-    # Illegal upgrade without terminal Findings -> rejected with actionable feedback
-    bad_turn = DiagnosisTurn(
-        hypotheses=(
-            Hypothesis(
-                ref="H1",
-                mechanism="CE import policy filters 10.10.10.0/24",
-                assessment="STRENGTHENED",
-                rationale="Control prefix 10.20.20.10/32 is present while 10.10.10.10/32 is absent.",
-                evidence_refs=(ev.evidence_id,),
-            ),
-        ),
-        critical_unknowns=(),
-        abstain="placeholder",
-    )
-    verdict = _review_turn(
-        bad_turn, context=pack, task=task, known_hypotheses={"H1"}, revision=1, required_stop=None
-    )
-    assert verdict is not None
-    assert verdict.reason.startswith("NON_TERMINAL_FINDING_REFS")
-    assert isinstance(verdict.feedback, dict)
-    assert verdict.feedback["code"] == "NON_TERMINAL_FINDING_REFS"
-    assert verdict.feedback["field_path"] == "hypotheses[0].assessment"
-    assert verdict.feedback["hypothesis_ref"] == "H1"
-    assert verdict.feedback["allowed_assessments"] == ["RETAINED"]
-    assert verdict.feedback["committed"] is False
-
-    # Legal revision under RETAINED citing Evidence -> accepted
-    good_turn = DiagnosisTurn(
-        hypotheses=(
-            Hypothesis(
-                ref="H1",
-                mechanism="CE import policy filters 10.10.10.0/24",
-                assessment="RETAINED",
-                rationale="Control prefix 10.20.20.10/32 is present while 10.10.10.10/32 is absent.",
-                evidence_refs=(ev.evidence_id,),
-            ),
-        ),
-        critical_unknowns=(),
-        abstain="placeholder",
-    )
-    assert (
-        _review_turn(
-            good_turn,
-            context=pack,
-            task=task,
-            known_hypotheses={"H1"},
-            revision=1,
-            required_stop=None,
-        )
-        is None
-    )
 
 
 def test_replay_struct_multihop_003_complementary_premises_same_observation() -> None:
@@ -479,10 +399,10 @@ def test_replay_discovery_skips_attested_unsupported_client_not_by_name() -> Non
     assert plan_unknown.status is DiscoveryPlanStatus.OPTIONS_AVAILABLE
 
 
-async def test_vertical_invalid_assessment_recovers_into_host_bound_verification(
+async def test_vertical_ordinary_revision_continues_into_host_bound_verification(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    """Vertical Chain 1 & 4: Invalid STRENGTHENED -> actionable feedback -> RETAINED + VERIFY -> Finding -> CONCLUDE/ABSTAIN."""
+    """An ordinary priority update continues to formal Verification without prior Findings."""
     fake_docker.configure(_local_scenario())
     environment = LabEnvironment.from_env(
         dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
@@ -497,14 +417,14 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]}
                 })
             if role == "diagnosis.verifier":
                 goal = payload["goal"]
                 bound_goals.append(goal.goal_id)
                 assert goal.case_id == case_id
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
@@ -528,18 +448,16 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
                 }})
             rev = payload["diagnosis_revision"]
             if rev == 0:
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
-                        "assessment": "PROPOSED",
                         "rationale": "Initial hypothesis.",
                     }],
                     "critical_unknowns": [{
                         "ref": "CU1",
                         "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
                         "hypothesis_refs": ["H1"],
-                        "observation_operation": "READ_BGP_ROUTE",
                     }],
                     "read_network": {
                         "device": "CE",
@@ -557,44 +475,12 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
                     },
                 })
             if rev == 1:
-                # Try illegal STRENGTHENED without Findings
-                ev_list = payload["context_pack"].get("evidence_summary", [])
-                assert ev_list, f"No evidence_summary at rev=1: {payload['context_pack'].get('read_feedback')}"
-                ev_id = ev_list[0]["evidence_id"]
-                return schema.model_validate({
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "Route missing on CE.",
-                        "assessment": "STRENGTHENED",
-                        "rationale": "Evidence shows route absent.",
-                        "evidence_refs": [ev_id],
-                    }],
-                    "critical_unknowns": [],
-                    "verify_hypothesis": {
-                        "requested_operation": "READ_BGP_ROUTE",
-                        "targets": [{
-                            "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                            "table": "loc_rib", "prefix": "10.10.10.10/32",
-                        }],
-                        "goal": {
-                            "question": "Verify 10.10.10.10/32 presence in CE Loc-RIB.",
-                            "purpose": "CONFIRM_MECHANISM",
-                            "hypothesis_refs": ["H1"],
-                            "critical_unknown_refs": ["CU1"],
-                        },
-                    },
-                })
-            if rev == 2:
-                fb = payload["admission_feedback"]
-                assert fb is not None
-                assert fb["code"] == "NON_TERMINAL_FINDING_REFS"
-                assert fb["allowed_assessments"] == ["RETAINED"]
                 ev_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
-                        "assessment": "RETAINED",
+                        "investigation_priority": "PRIMARY",
                         "rationale": "Evidence shows route absent; verifying formally.",
                         "evidence_refs": [ev_id],
                     }],
@@ -606,21 +492,19 @@ async def test_vertical_invalid_assessment_recovers_into_host_bound_verification
                             "table": "loc_rib", "prefix": "10.10.10.10/32",
                         }],
                         "goal": {
-                            "question": "Verify 10.10.10.10/32 presence in CE Loc-RIB.",
+                            "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
                             "purpose": "CONFIRM_MECHANISM",
                             "hypothesis_refs": ["H1"],
                             "critical_unknown_refs": ["CU1"],
                         },
                     },
                 })
-            # rev == 3: Verifier returned Finding -> update formal assessment & abstain
             assert payload["feedback"].finding_refs, f"No findings: {payload['feedback']}"
             fid = payload["feedback"].finding_refs[0]
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     "ref": "H1",
                     "mechanism": "Route missing on CE.",
-                    "assessment": "SUPPORTED",
                     "rationale": "Finding confirms route is absent.",
                     "finding_refs": [fid],
                 }],

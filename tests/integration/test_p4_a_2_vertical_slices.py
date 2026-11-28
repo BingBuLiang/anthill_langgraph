@@ -81,7 +81,7 @@ class Investigation:
         self.gda_calls += 1
         turn = {"hypotheses": [], "critical_unknowns": []}
         hypotheses = [{
-            "ref": "h1", "mechanism": self.question, "assessment": "PROPOSED",
+            "ref": "h1", "mechanism": self.question,
             "rationale": "The reported symptom motivates a scoped investigation.",
             "fault_targets": ["CE"],
         }]
@@ -105,7 +105,13 @@ class Investigation:
             return {**turn, "hypotheses": hypotheses, "verify_hypothesis": dispatch}
         if payload.get("feedback") is not None:
             self.gda_report = payload["feedback"]
-        return {**turn, "abstain": "Record the scoped investigation and its remaining gaps."}
+        return {**turn, "proposal": {
+            **{key: payload["decision_input"][key] for key in (
+                "case_revision", "scope_revision", "evidence_version",
+            )},
+            "decision": "ABSTAIN",
+            "abstain": "Record the scoped investigation and its remaining gaps.",
+        }}
 
 
 def event_rows(result: CaseRunResult, kind: str) -> list[dict[str, Any]]:

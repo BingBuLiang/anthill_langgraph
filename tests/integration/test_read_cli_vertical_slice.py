@@ -23,7 +23,11 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    CriticalUnknown, DiagnosisTurn, Hypothesis, QuestionDisposition,
+    CriticalUnknown,
+    DiagnosisDecisionUpdate,
+    DiagnosisProposal,
+    HypothesisUpdate,
+    QuestionDisposition,
 )
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
@@ -78,7 +82,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
 
         if step == 1:
             # Exploratory read_cli BEFORE any hypothesis is formed
-            turn = DiagnosisTurn(
+            turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
                 read_cli=CliReadProposal(
@@ -91,8 +95,8 @@ class _ScriptedDiagnosisModel(StructuredModel):
             )
         elif step == 2:
             obs_id = pack["read_feedback"]["observation_id"]
-            turn = DiagnosisTurn(
-                hypotheses=(Hypothesis(
+            turn = DiagnosisProposal(
+                hypotheses=(HypothesisUpdate(
                     ref="h_ospf_init", mechanism="The adjacency may be stuck before Full.",
                     rationale="Use the captured neighbor details to distinguish adjacency states.",
                 ),),
@@ -114,7 +118,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
             ev_fb = pack.get("evidence_access_feedback") or {}
             assert pack["question_result"]["link"]["question_ref"] == "q-adjacency"
             assert pack["question_result"]["requires_disposition"]
-            turn = DiagnosisTurn(
+            turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
                 question_dispositions=(QuestionDisposition(
@@ -129,7 +133,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
             )
         elif step == 4:
             # Second command in the same reviewed family -> zero new Capabilities/Schemas/Parsers
-            turn = DiagnosisTurn(
+            turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
                 investigate_question="q-adjacency",
@@ -146,24 +150,26 @@ class _ScriptedDiagnosisModel(StructuredModel):
             )
         else:
             span_refs = tuple(s["span_id"] for s in spans)
-            turn = DiagnosisTurn(
+            turn = DiagnosisProposal(
                 hypotheses=(
-                    Hypothesis(
+                    HypothesisUpdate(
                         ref="h_ospf_init",
                         mechanism="OSPF neighbor 10.0.0.2 on CE eth0 is stuck in Init/DROther",
-                        assessment="PROPOSED",
                         rationale="Observed raw CLI output retained as EvidenceSpan",
                         span_refs=span_refs,
                         fault_targets=("CE",),
                     ),
                 ),
                 critical_unknowns=(),
-                abstain=(
-                    "No deterministic OSPF Checker is installed; "
-                    "retaining candidate hypothesis and abstaining honestly."
+                proposal=DiagnosisDecisionUpdate(
+                    **{key: payload["decision_input"][key] for key in (
+                        "case_revision", "scope_revision", "evidence_version",
+                    )},
+                    decision="ABSTAIN",
+                    abstain="The candidate needs an applicable Checker.",
                 ),
             )
-        return schema.model_validate(turn.model_dump())
+        return schema.model_validate(turn.model_dump(exclude_unset=True))
 
 
 def _fake_ospf_docker(tmp_path: Path) -> Path:

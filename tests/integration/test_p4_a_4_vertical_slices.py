@@ -243,8 +243,8 @@ class Hybrid(ScopedInvestigation):
             dispatch["requested_operation"] = "READ_BGP_ROUTE"
             dispatch["goal"]["critical_unknown_refs"] = ["cu-route"]
             turn["critical_unknowns"] = [{
-                "ref": "cu-route", "question": "Does the exact route exist in CE Loc-RIB?",
-                "hypothesis_refs": ["h1"], "observation_operation": "READ_BGP_ROUTE",
+                "ref": "cu-route", "question": dispatch["goal"]["question"],
+                "hypothesis_refs": ["h1"],
             }]
         return turn
 

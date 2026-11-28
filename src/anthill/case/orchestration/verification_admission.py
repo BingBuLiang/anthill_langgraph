@@ -81,6 +81,7 @@ def issue_verification_assignment(
     wall_time_seconds: int,
     observation_operations: Collection[str] = (),
     allow_decisive_claims: bool = True,
+    allow_normalized_config: bool = False,
 ) -> VerificationAssignment:
     """Host chooses an attenuated scope and operations, then reserves local budget.
 
@@ -123,15 +124,20 @@ def issue_verification_assignment(
     ):
         raise ContractViolation("quota values must be positive integers")
 
+    observable = (
+        frozenset(observation_operations) & frozenset(installed_operations)
+        & frozenset(host_authorized_operations) & case.task.allowed_operations
+    ) - case.task.denied_operations
     grant = VerificationAssignment(
         assignment_ref=assignment_ref,
         goal=goal,
         granted_scope=granted_scope,
         allowed_operations=frozenset(requested_operations),
-        observation_operations=(
-            frozenset(observation_operations) & frozenset(installed_operations)
-            & frozenset(host_authorized_operations) & case.task.allowed_operations
-        ) - case.task.denied_operations,
+        observation_operations=observable,
+        normalized_config_devices=(
+            granted_scope.devices if allow_normalized_config and READ_DEVICE_CONFIG in observable
+            else frozenset()
+        ),
         allow_decisive_claims=allow_decisive_claims,
         authorization_ref=authorization_ref,
         budget=LocalBudgetGrant(

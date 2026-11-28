@@ -48,6 +48,7 @@ class HypothesisSnapshot:
     finding_refs: tuple[str, ...]
     fault_targets: tuple[str, ...]
     revision: int
+    investigation_priority: str | None = None
     explanation_status: str | None = None
     supported_findings: tuple[str, ...] = ()
     conflicting_findings: tuple[str, ...] = ()
@@ -148,7 +149,7 @@ class _CriticalUnknownTrack:
     last_revision: int
     questions: list[str] = field(default_factory=list)
     hypothesis_refs: tuple[str, ...] = ()
-    observation_operation: str | None = None
+    legacy_operation: str | None = None
     investigation_value: str | None = None
     target_objects: tuple[str, ...] = ()
     disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
@@ -301,6 +302,10 @@ class EpistemicState:
                 necessary_refs = tuple(getattr(hypothesis, "necessary_unknown_refs", ()))
                 finding_refs = tuple(hypothesis.finding_refs)
                 fault_targets = tuple(hypothesis.fault_targets)
+            investigation_priority = (
+                hypothesis.get("investigation_priority") if isinstance(hypothesis, dict)
+                else getattr(hypothesis, "investigation_priority", None)
+            )
             explanation_status = (
                 hypothesis.get("explanation_status")
                 if isinstance(hypothesis, dict)
@@ -363,6 +368,7 @@ class EpistemicState:
             changed = previous is None or (
                 previous.assessment != assessment
                 or previous.rationale != rationale
+                or previous.investigation_priority != investigation_priority
                 or previous.mechanism != mechanism
                 or previous.necessary_unknown_refs != necessary_refs
                 or previous.finding_refs != finding_refs
@@ -388,6 +394,7 @@ class EpistemicState:
                     ref=ref,
                     assessment=assessment,
                     rationale=rationale,
+                    investigation_priority=investigation_priority,
                     mechanism=mechanism,
                     necessary_unknown_refs=necessary_refs,
                     finding_refs=finding_refs,
@@ -445,7 +452,7 @@ class EpistemicState:
                 ref = unknown["ref"]
                 question = unknown["question"]
                 refs = tuple(unknown.get("hypothesis_refs", ()))
-                operation = unknown.get("observation_operation")
+                operation = unknown.get("observation_operation") if legacy else None
                 value = unknown.get("investigation_value")
                 objects = tuple(unknown.get("target_objects", ()))
                 reason = unknown.get("revision_reason")
@@ -453,7 +460,7 @@ class EpistemicState:
                 ref = unknown.ref
                 question = unknown.question
                 refs = tuple(unknown.hypothesis_refs)
-                operation = unknown.observation_operation
+                operation = getattr(unknown, "observation_operation", None) if legacy else None
                 value = getattr(unknown, "investigation_value", None)
                 objects = tuple(getattr(unknown, "target_objects", ()))
                 reason = getattr(unknown, "revision_reason", None)
@@ -468,7 +475,7 @@ class EpistemicState:
                     last_revision=revision,
                     questions=[question],
                     hypothesis_refs=refs,
-                    observation_operation=operation,
+                    legacy_operation=operation,
                     investigation_value=value,
                     target_objects=objects,
                 )
@@ -476,7 +483,7 @@ class EpistemicState:
             reformulated = (
                 track.question != question
                 or set(track.hypothesis_refs) != set(refs)
-                or ((legacy or operation is not None) and track.observation_operation != operation)
+                or (legacy and track.legacy_operation != operation)
             )
             if not legacy:
                 if objects and set(objects) != set(track.target_objects):
@@ -490,7 +497,7 @@ class EpistemicState:
                 pending[ref] = replace(
                     track, questions=[*track.questions, question], hypothesis_refs=refs,
                     investigation_value=value or track.investigation_value,
-                    observation_operation=operation if legacy or operation else track.observation_operation,
+                    legacy_operation=operation if legacy else track.legacy_operation,
                     last_revision=revision, status=_CU_OPEN, blocked_reason=None,
                     disposition="OPEN", disposition_reason=None,
                     answer=None, answer_basis_refs=(),
@@ -634,6 +641,7 @@ class EpistemicState:
                 ref=track.ref,
                 assessment=track.current.assessment,
                 rationale=track.current.rationale,
+                investigation_priority=track.current.investigation_priority,
                 mechanism=track.current.mechanism,
                 finding_refs=track.current.finding_refs,
                 evidence_refs=track.current.evidence_refs,
@@ -677,7 +685,6 @@ class EpistemicState:
                 questions=tuple(track.questions),
                 question=track.question,
                 hypothesis_refs=track.hypothesis_refs,
-                observation_operation=track.observation_operation,
                 investigation_value=track.investigation_value,
                 target_objects=track.target_objects,
                 disposition=track.disposition,

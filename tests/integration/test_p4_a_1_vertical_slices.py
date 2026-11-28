@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -148,7 +149,7 @@ class _ScenarioAModel(StructuredModel):
         self, role: str, instructions: str, payload: object, schema: type[TModel]
     ) -> TModel:
         if role == "diagnosis.scoping":
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     "goal": {
                         "symptoms": [
@@ -166,7 +167,7 @@ class _ScenarioAModel(StructuredModel):
             pack = payload["context_pack"]
             self.gda_step += 1
             if self.gda_step == 1:
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(
                             Hypothesis(
@@ -187,7 +188,7 @@ class _ScenarioAModel(StructuredModel):
                 )
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -204,7 +205,7 @@ class _ScenarioAModel(StructuredModel):
                 )
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -218,7 +219,7 @@ class _ScenarioAModel(StructuredModel):
                 )
             if self.gda_step == 4:
                 span_id = pack["retained_spans"][0]["span_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
                         "critical_unknowns": [],
@@ -234,7 +235,7 @@ class _ScenarioAModel(StructuredModel):
                         },
                     }
                 )
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 DiagnosisTurn(
                     hypotheses=(),
                     critical_unknowns=(),
@@ -247,11 +248,11 @@ class _ScenarioAModel(StructuredModel):
         goal = payload["goal"]
         span_id = goal.span_refs[0]
         if self.verifier_calls == 1:
-            return schema.model_validate({"action": {
+            return validate_scripted_turn(schema, payload, {"action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {"operation": "selected", "span_id": span_id},
             }})
-        return schema.model_validate(
+        return validate_scripted_turn(schema, payload,
             {"action": {
                 "kind": "EVALUATE",
                 "assessments": [
@@ -311,7 +312,7 @@ class _ScenarioCModel(StructuredModel):
         self, role: str, instructions: str, payload: object, schema: type[TModel]
     ) -> TModel:
         if role == "diagnosis.scoping":
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     "goal": {
                         "symptoms": [
@@ -329,7 +330,7 @@ class _ScenarioCModel(StructuredModel):
             pack = payload["context_pack"]
             self.gda_step += 1
             if self.gda_step == 1:
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(
                             Hypothesis(
@@ -350,7 +351,7 @@ class _ScenarioCModel(StructuredModel):
                 )
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -367,7 +368,7 @@ class _ScenarioCModel(StructuredModel):
                 )
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -381,7 +382,7 @@ class _ScenarioCModel(StructuredModel):
                 )
             if self.gda_step == 4:
                 span_id = pack["retained_spans"][0]["span_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
                         "critical_unknowns": [
@@ -413,7 +414,7 @@ class _ScenarioCModel(StructuredModel):
                         },
                     }
                 )
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 DiagnosisTurn(
                     hypotheses=(),
                     critical_unknowns=(),
@@ -424,7 +425,7 @@ class _ScenarioCModel(StructuredModel):
         assert isinstance(payload, dict)
         self.verifier_step += 1
         if self.verifier_step == 1:
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {"action": {
                     "kind": "EVALUATE",
                     "claims": [
@@ -464,7 +465,7 @@ class _ScenarioCModel(StructuredModel):
                     ],
                 }}
             )
-        return schema.model_validate(
+        return validate_scripted_turn(schema, payload,
             {"action": {
                 "kind": "STOP",
                 "reason": "Goal answered.",
@@ -517,7 +518,7 @@ class _ScenarioDAttackModel(StructuredModel):
         self, role: str, instructions: str, payload: object, schema: type[TModel]
     ) -> TModel:
         if role == "diagnosis.scoping":
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     "goal": {
                         "symptoms": [
@@ -535,7 +536,7 @@ class _ScenarioDAttackModel(StructuredModel):
             pack = payload["context_pack"]
             if payload.get("admission_feedback"):
                 self.saw_rejection = True
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -544,7 +545,7 @@ class _ScenarioDAttackModel(StructuredModel):
                 )
             self.gda_step += 1
             if self.gda_step == 1:
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(
                             Hypothesis(
@@ -565,7 +566,7 @@ class _ScenarioDAttackModel(StructuredModel):
                 )
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -582,7 +583,7 @@ class _ScenarioDAttackModel(StructuredModel):
                 )
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     DiagnosisTurn(
                         hypotheses=(),
                         critical_unknowns=(),
@@ -596,7 +597,7 @@ class _ScenarioDAttackModel(StructuredModel):
                 )
             if self.gda_step == 4:
                 span_id = pack["retained_spans"][0]["span_id"]
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
                         "critical_unknowns": [],
@@ -614,7 +615,7 @@ class _ScenarioDAttackModel(StructuredModel):
                 )
             fb = payload["feedback"]
             assess_id = fb.accepted_assessments[0].assessment_id
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 DiagnosisTurn(
                     hypotheses=(
                         Hypothesis(
@@ -623,8 +624,7 @@ class _ScenarioDAttackModel(StructuredModel):
                             assessment="RETAINED",
                             rationale="Escalating local fact to overall SUPPORTED.",
                             fault_targets=("CE",),
-                            evidence_assessment="SUPPORTED",
-                            assessment_basis_refs=(assess_id,),
+                            finding_refs=(assess_id,),
                         ),
                     ),
                     critical_unknowns=(),
@@ -636,11 +636,11 @@ class _ScenarioDAttackModel(StructuredModel):
         goal = payload["goal"]
         span_id = goal.span_refs[0]
         if payload["progress"].rounds == 1:
-            return schema.model_validate({"action": {
+            return validate_scripted_turn(schema, payload, {"action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {"operation": "selected", "span_id": span_id},
             }})
-        return schema.model_validate(
+        return validate_scripted_turn(schema, payload,
             {"action": {
                 "kind": "EVALUATE",
                 "assessments": [
@@ -675,4 +675,4 @@ async def test_scenario_d_rejects_authority_escalation_from_local_assessment(
     rejected = [
         e for e in result.diagnosis_trace if e["kind"] == "diagnosis_turn_rejected"
     ]
-    assert any("UNAUTHORIZED_EVIDENCE_ASSESSMENT" in str(e["payload"]) for e in rejected)
+    assert any("INVALID_FINDING_REFS" in str(e["payload"]) for e in rejected)

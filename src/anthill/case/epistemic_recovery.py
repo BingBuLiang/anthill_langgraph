@@ -102,7 +102,7 @@ def recover_epistemic_projection(
                 general_receipts[f"receipt:{receipt_id}"] = payload
             if kind in {
                 "diagnosis_read", "diagnosis_turn_rejected", "evidence_access",
-                "diagnosis_verification_feedback",
+                "diagnosis_verification_feedback", "diagnosis_scoping_feedback",
             } and (
                 result := payload.get("question_result")
             ) is not None:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -107,7 +108,7 @@ class _P3OspfScriptedModel(StructuredModel):
         schema: type[TModel],
     ) -> TModel:
         if role == "diagnosis.scoping":
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "goal": {
                     "symptoms": [
                         {
@@ -367,7 +368,7 @@ class _P3OspfScriptedModel(StructuredModel):
                     "no deterministic OSPF Checker is installed, abstaining honestly."
                 ),
             )
-        return schema.model_validate(turn.model_dump())
+        return validate_scripted_turn(schema, payload, turn.model_dump())
 
 
 @pytest.mark.asyncio

@@ -112,6 +112,7 @@ def _host_env(
     available_knowledge_refs=None,
     available_interpretation_refs=None,
     grounded_interpretation_refs=None,
+    collaborative=False,
 ) -> tuple[VerificationHost, object, BudgetLedger, ReadPermissionPolicy]:
     caps = containerlab_capabilities()
     predicates = build_first_registry()
@@ -147,6 +148,9 @@ def _host_env(
         requested_operations=requested_operations,
         host_authorized_operations=case.task.allowed_operations,
         installed_operations=caps.operations,
+        observation_operations=case.task.allowed_operations if collaborative else (),
+        allow_decisive_claims=not collaborative,
+        allow_normalized_config=collaborative,
         case_budget=budget,
         quotas={BudgetResource.VERIFY_STEP: 3, BudgetResource.NETWORK_READ: 3},
         assignment_ref="assign:1",
@@ -556,3 +560,45 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
         host.close(assignment)
     assert not budget.used.get(BudgetResource.NETWORK_READ, 0)
     assert assignment.budget.lease_ref not in budget.reservations
+
+
+def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope():
+    from anthill.contracts.errors import ContractViolation
+    from anthill.contracts.goals import ReadNetworkAction
+    from anthill.contracts.network import ReadRequest
+
+    case, scope = _case_and_scope()
+    case = case.model_copy(update={"task": case.task.model_copy(update={
+        "allowed_operations": frozenset({"READ_DEVICE_CONFIG"}),
+        "allowed_config_sections": frozenset({"bgp"}),
+    })})
+    scope = scope.model_copy(update={
+        "targets": (InvestigationTarget(device="CE", vrf="default"),),
+    })
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id), collaborative=True,
+    )
+    assert assignment.normalized_config_devices == {"CE"}
+    action = ReadNetworkAction.model_validate({
+        "kind": "READ_NETWORK",
+        "request": {"device": "CE", "operation": "READ_DEVICE_CONFIG",
+                    "args": {"section": "bgp"}, "purpose": "Check the relevant configuration binding."},
+    })
+    request = ReadRequest(
+        case_id=case.case_id, request_id="read:r1", task_ref=assignment.assignment_ref,
+        device="CE", operation=action.request.operation, args=action.request.args,
+    )
+    host.begin(assignment)
+    try:
+        assert host.permits_observation(assignment, request)
+        assert not host.permits_observation(assignment, request.model_copy(update={"device": "ISP"}))
+        assert not host.permits_observation(
+            assignment, request.model_copy(update={"args": {"section": "unapproved"}}),
+        )
+        assert not assignment.granted_scope.contains_exact_target(InvestigationTarget(device="CE"))
+        host.admit_investigation(assignment, action)
+        host.admit_investigation(assignment, action)
+        with pytest.raises(ContractViolation, match="INITIAL_INVESTIGATION_LIMIT"):
+            host.admit_investigation(assignment, action)
+    finally:
+        host.close(assignment)

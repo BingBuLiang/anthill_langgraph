@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -83,7 +84,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
         schema: type[TModel],
     ) -> TModel:
         if role == "diagnosis.scoping":
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "goal": {
                     "symptoms": [
                         {
@@ -205,7 +206,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     "retaining candidate hypothesis."
                 ),
             )
-        return schema.model_validate(turn.model_dump())
+        return validate_scripted_turn(schema, payload, turn.model_dump())
 
 
 @pytest.mark.asyncio

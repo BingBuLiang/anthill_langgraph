@@ -183,6 +183,7 @@ class VerificationHost:
         self._obligations: dict[str, dict[str, VerificationObligation]] = {}
         self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
         self._assessments: dict[str, dict[str, AssessmentRecord]] = {}
+        self._initial_investigations: dict[str, int] = {}
         self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
         self._attempted: dict[str, set[ReadAttemptKey]] = {}
@@ -293,6 +294,11 @@ class VerificationHost:
         except (PermissionDenied, ContractViolation, UnsupportedCapability):
             return False
         target = observation_target(request)
+        if (
+            request.operation == READ_DEVICE_CONFIG and target is not None
+            and request.device in assignment.normalized_config_devices
+        ):
+            return self.active_scope.observes(request.device)
         return (
             target is not None and assignment.granted_scope.contains_exact_target(target)
             and self.active_scope.admits(target)
@@ -309,6 +315,14 @@ class VerificationHost:
     ) -> None:
         self.authorize_turn(assignment)
         refs = {row.premise_id for row in self.assessments(assignment)}
+        if not assignment.allow_decisive_claims and not refs and not action.investigation_refs:
+            count = self._initial_investigations.get(assignment.assignment_ref, 0)
+            if count >= 2:
+                raise ContractViolation("INITIAL_INVESTIGATION_LIMIT: declare the current material gap as a premise")
+            if action.request.refresh_reason or action.sampling_intent:
+                raise ContractViolation("INITIAL_INVESTIGATION_CANNOT_REFRESH")
+            self._initial_investigations[assignment.assignment_ref] = count + 1
+            return
         if not action.investigation_refs or set(action.investigation_refs) - refs:
             raise ContractViolation("INVALID_INVESTIGATION_PREMISE_REF")
         assessment = self.aggregate(assignment)
@@ -1174,6 +1188,13 @@ class VerificationHost:
         r"""本 Goal 目前已知的必需 Claim 身份集合（`DECISIVE` 的那些）。"""
         return frozenset(
             item.claim_id for item in self.obligations(assignment) if item.role == "DECISIVE"
+        )
+
+    def required_claims_address_question(self, assignment: VerificationAssignment, ref: str) -> bool:
+        required = self.required_claim_ids(assignment)
+        admitted = self._admitted.get(assignment.assignment_ref, {})
+        return bool(required) and all(
+            ref in admitted[claim_id].proposal.addresses_refs for claim_id in required
         )
 
     def goal_answered(

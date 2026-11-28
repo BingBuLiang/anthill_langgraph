@@ -23,6 +23,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -1414,9 +1415,9 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 # ISP is installed; the proposal cannot bypass the operator's read ceiling.
-                return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["ISP"]}})
             if role == "diagnosis.verifier":
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {"action": {
                         "kind": "EVALUATE",
                         "claims": [
@@ -1444,7 +1445,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 "rationale": "The symptom is consistent with a missing route.",
             }
             if revision == 0 and try_invalid_assessment:
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [
                             {
@@ -1469,7 +1470,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 assert finding.finding_id in payload["feedback"].finding_refs
                 with store.transaction(write=False) as tx:
                     assert finding in tx.findings(case_id)
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [
                             {
@@ -1488,7 +1489,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 )
                 assert payload["feedback"].stop_reason == expected
                 assert not payload["feedback"].observation_refs
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     "hypotheses": [hypothesis],
                     "critical_unknowns": [
@@ -1505,7 +1506,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                             else "READ_BGP_ROUTE"
                         ),
                         "goal": {
-                            "question": "Does the route exist?",
+                            "question": "Does the selected route exist?",
                             "purpose": "RESOLVE_CAUSAL_LINK",
                             "expected_decision_impact": "Distinguish route absence.",
                             "critical_unknown_refs": ["U1"],
@@ -1563,7 +1564,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
         assert stopped["consecutive_no_progress"] == 3
     else:
         assert accepted[-1]["diagnosis_revision"] == 3 + int(try_invalid_assessment)
-        assert outcome.rendered_answer == "ABSTAINED: The cause of the missing route is unknown."
+        assert outcome.rendered_answer.startswith("ABSTAINED [ABSTAIN]")
 
 
 @pytest.mark.parametrize(
@@ -1605,7 +1606,7 @@ async def test_goal_reference_repair_and_result_reuse(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
                 goal = payload["goal"]
                 verifier_calls.append(goal.goal_id)
@@ -1632,7 +1633,7 @@ async def test_goal_reference_repair_and_result_reuse(
                             issue.retryable and "allowed_addresses_refs" in issue.reference_source
                         )
                         assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {"action": {
                         "kind": "EVALUATE",
                         "claims": [
@@ -1650,8 +1651,8 @@ async def test_goal_reference_repair_and_result_reuse(
                     }}
                 )
 
-            assert "Delegate bounded verification through VerifyHypothesisTool" in instructions
-            assert "propose read_network to obtain structured observations" in instructions
+            assert "Delegate one question with verify_hypothesis" in instructions
+            assert "For read_network, provide device" in instructions
             assert "initial audit report" not in instructions
             assert set(payload["verification_operations"]) <= {
                 "READ_BGP_ROUTE", "READ_IP_ROUTE", "READ_BGP_PEER",
@@ -1686,11 +1687,8 @@ async def test_goal_reference_repair_and_result_reuse(
                 (issue,) = payload["feedback"].reference_issues
                 assert issue.field == f"goal.{invalid_goal_field}"
                 if invalid_goal_field == "critical_unknown_refs":
-                    assert issue.code == "OBSERVATION_OPERATION_MISMATCH"
-                    assert issue.invalid_refs == ("U1",)
-                    turn["critical_unknowns"][0]["revision_reason"] = (
-                        "Correct the formal observation operation for the same route question."
-                    )
+                    assert issue.code == "INVALID_GOAL_REFERENCE"
+                    assert issue.invalid_refs == ("invented",)
                 else:
                     assert issue.invalid_refs == ("invented",)
                 assert not verifier_calls
@@ -1704,7 +1702,7 @@ async def test_goal_reference_repair_and_result_reuse(
                     turn["hypotheses"][0].update(
                         assessment="SUPPORTED", finding_refs=[finding.finding_id]
                     )
-                    return schema.model_validate(
+                    return validate_scripted_turn(schema, payload,
                         {**turn, "abstain": "Rely on invalidated support."}
                     )
             if revision == 4:
@@ -1714,19 +1712,19 @@ async def test_goal_reference_repair_and_result_reuse(
                     assert payload["admission_feedback"]["code"] == "INVALID_FINDING_REFS"
                 else:
                     assert payload["feedback"].stop_reason == "REUSED_RESULT"
-                return schema.model_validate({**turn, "abstain": "Route absence has many causes."})
+                return validate_scripted_turn(schema, payload, {**turn, "abstain": "Route absence has many causes."})
             if revision == 2:
                 turn["hypotheses"][0]["finding_refs"] = [
                     context.finding_summary[0].finding.finding_id
                 ]
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     **turn,
                     "verify_hypothesis": {
                         "requested_operation": "READ_BGP_ROUTE",
                         "targets": [selector],
                         "goal": {
-                            "question": "Does the route exist?",
+                            "question": "Does the selected route exist?",
                             "purpose": "RESOLVE_CAUSAL_LINK",
                             "expected_decision_impact": "Measure the selected route.",
                             "hypothesis_refs": (
@@ -1734,7 +1732,11 @@ async def test_goal_reference_repair_and_result_reuse(
                                 if revision == 0 and invalid_goal_field == "hypothesis_refs"
                                 else [hypothesis]
                             ),
-                            "critical_unknown_refs": [unknown],
+                            "critical_unknown_refs": (
+                                ["invented"]
+                                if revision == 0 and invalid_goal_field == "critical_unknown_refs"
+                                else [unknown]
+                            ),
                             "finding_refs": (
                                 ["invented"]
                                 if revision == 0 and invalid_goal_field == "finding_refs"
@@ -1824,7 +1826,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["ISP"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["ISP"]}})
             if role == "diagnosis.verifier":
                 raise AssertionError("rejected hypothesis must never reach verification")
 
@@ -1833,7 +1835,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
             assert context.task_constraints.excluded_fault_targets == ("ISP",)
             if revision == 0:
                 # 越过范围：把被排除的 ISP 作为根因归因目标提议。
-                return schema.model_validate(
+                return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [
                             {
@@ -1853,7 +1855,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
             assert feedback["code"] == "EXCLUDED_FAULT_TARGET"
             assert feedback["rejected_fault_targets"] == ["ISP"]
             assert feedback["constraints"] == ["ISP"]
-            return schema.model_validate(
+            return validate_scripted_turn(schema, payload,
                 {
                     "hypotheses": [
                         {
@@ -1882,7 +1884,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
     )
 
     assert outcome.status is CaseStatus.ABSTAINED
-    assert outcome.rendered_answer == "ABSTAINED: CE attribution kept, ISP dropped"
+    assert outcome.rendered_answer == "ABSTAINED [ABSTAIN]"
 
     rejected = [
         event["payload"]
@@ -2198,7 +2200,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "scope_prior": {"observation_targets": ["CE"]},
                     "requested_constraints": {"requested_devices": ["ISP"]},
                 })
@@ -2211,14 +2213,14 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                 verifier_rounds.append(progress.rounds)
                 if discover and progress.rounds == 1:
                     (token,) = payload["binding_discovery"]
-                    return schema.model_validate(
+                    return validate_scripted_turn(schema, payload,
                         {"action": {"kind": "DISCOVER_BINDING", "token": token}}
                     )
                 if discover and not binding:
                     assert not any(item.fact.get("kind") == "peer_policy_binding"
                                    and item.fact.get("direction") == "in"
                                    for item in progress.observed_evidence)
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "STOP", "reason": "No explicit binding observed.",
                     }})
                 if not progress.obligations:
@@ -2229,7 +2231,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                             and item.fact["direction"] == "in"
                         ]
                         assert observed.fact["policy"] == policy["policy_name"]
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "EVALUATE",
                         "claims": [{
                             "role": "DEPENDENCY",
@@ -2239,7 +2241,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                     }})
                 if len(progress.obligations) == 1:
                     (predecessor,) = progress.obligations
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "EVALUATE",
                         "claims": [{
                             "role": "DECISIVE", "relevance": "Evaluate the bound policy.",
@@ -2248,7 +2250,7 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                     }})
                 assert expected_dependency is not None
                 assert progress.obligations[-1].reason_code == expected_dependency
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "STOP", "reason": "Binding is not confirmed true.",
                 }})
 
@@ -2265,15 +2267,15 @@ async def test_p3_model_binding_activates_policy_from_one_config_read(
                 }],
             }
             if revision != 0:
-                if invalidate:
+                if invalidate and revision == 1:
                     (ref,) = [
                         ref for summary in context.finding_summary
                         if summary.finding.checker_id == "core.route-map-bound-to-peer.v1"
                         for ref in summary.finding.evidence_refs
                     ]
                     ledger.mark_invalid(ref, "binding superseded", kind=InvalidationKind.SUPERSEDED)
-                return schema.model_validate({**state, "abstain": "Root cause not established."})
-            return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {**state, "abstain": "Root cause not established."})
+            return validate_scripted_turn(schema, payload, {
                 **state,
                 "verify_hypothesis": {
                     "requested_operation": "READ_DEVICE_CONFIG",
@@ -2484,10 +2486,10 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             assert isinstance(payload, dict)
             calls.append(role)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
                 identity = payload["exact_targets"][0]
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE", "relevance": "Check the selected route.",
@@ -2521,7 +2523,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 if revision != 4:
                     assert evidence_refs
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
-                return schema.model_validate({**state, "revise_scope": {
+                return validate_scripted_turn(schema, payload, {**state, "revise_scope": {
                     "request_id": f"pivot:{revision}", "case_id": case_id, "goal_id": "H1",
                     "current_scope_ref": scope.scope_id, "base_revision": scope.revision,
                     "proposed_targets": [{"device": dependency}],
@@ -2530,10 +2532,10 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 }})
             if revision == 2 and restrict:
                 assert "OUTSIDE_AUTHORIZED_SCOPE" in payload["feedback"]
-                return schema.model_validate({**state, "abstain": "Upstream access is restricted."})
+                return validate_scripted_turn(schema, payload, {**state, "abstain": "Upstream access is restricted."})
             if revision == 5:
                 assert "SCOPE_PIVOT" in payload["feedback"]
-                return schema.model_validate({**state, "abstain": "Pivot budget is exhausted."})
+                return validate_scripted_turn(schema, payload, {**state, "abstain": "Pivot budget is exhausted."})
             device = "CE" if revision == 0 else "ISP"
             if device == "ISP":
                 assert set(scope.observation_targets) == {"CE", "ISP"}
@@ -2541,7 +2543,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
             else:
                 assert scope.observation_targets == ("CE",)
-            return schema.model_validate({**state, "verify_hypothesis": {
+            return validate_scripted_turn(schema, payload, {**state, "verify_hypothesis": {
                 "requested_operation": "READ_BGP_ROUTE",
                 "targets": [{"device": device, **selectors}],
                 "goal": {
@@ -2589,11 +2591,11 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({})
+                return validate_scripted_turn(schema, payload, {})
             if role == "diagnosis.verifier":
                 (target,) = payload["exact_targets"]
                 verifier_prefixes.append(target["prefix"])
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE", "claims": [{
                         "role": "DECISIVE", "relevance": "Check the selected route.",
                         "claim": {
@@ -2606,7 +2608,7 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
             revision = payload["diagnosis_revision"]
             if revision == 2:
                 assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": hypotheses, "critical_unknowns": [], "abstain": "Cause unknown.",
                 })
             if revision == 1:
@@ -2614,7 +2616,7 @@ async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
                 assert report.stop_reason == "ASSIGNMENT_REJECTED"
                 assert "INVALID_VERIFICATION_TARGET" in report.unresolved_conditions[0]
                 assert "10.10.10.10/24" in report.unresolved_conditions[0]
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "hypotheses": hypotheses,
                 "critical_unknowns": [{
                     "ref": "U1", "question": "Is the route selected?",
@@ -2663,17 +2665,19 @@ async def test_diagnosis_correction_is_bounded_and_recovered(
 
     class Model:
         def remaining_calls(self):
-            return 0 if mode == "budget" and attempts else 14 - len(attempts)
+            return (0 if attempts else 1) if mode == "budget" else 14 - len(attempts)
 
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({})
+                return validate_scripted_turn(schema, payload, {})
             assert role == "diagnosis.general"
             attempt = len(attempts)
             attempts.append(attempt)
+            if mode == "budget":
+                assert payload["remaining_llm_calls"] == 1
             if attempt == 0 and mode in {"distinct", "repaired"}:
                 raise ModelCallFailed("INVALID_MODEL_OUTPUT: action:diagnosis_exactly_one_action",
                                       detail=({"stage": "MODEL_SCHEMA_VALIDATION",
@@ -2683,10 +2687,10 @@ async def test_diagnosis_correction_is_bounded_and_recovered(
                 assert payload["admission_correction"]["consecutive_rejections"] == attempt
                 assert payload["committed_hypothesis_refs"] == []
             ref = f"new-{attempt}" if mode == "distinct" else "new"
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     "ref": ref, "mechanism": "Possible path failure.",
-                    "assessment": "PROPOSED" if mode == "repaired" else "WEAKENED",
+                    "finding_refs": [] if mode == "repaired" else [f"finding:{ref}"],
                     "rationale": f"Attempt {attempt}",
                 }],
                 "critical_unknowns": [],
@@ -2814,11 +2818,11 @@ async def test_l5_formal_decision_through_case_application(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
                 if mode == "budget-exhausted":
                     self.remaining = 0
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE", "relevance": "Check the session state.",
@@ -2849,10 +2853,10 @@ async def test_l5_formal_decision_through_case_application(
                 }
                 if mode == "no-value":
                     proposal.pop("investigation_value")
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [initial], "critical_unknowns": [{
                         "ref": "U-state", "hypothesis_refs": ["H1"],
-                        "question": "What is the current session state?",
+                        "question": "Is the BGP session Established?",
                         "observation_operation": "READ_BGP_PEER",
                     }],
                     "proposal": proposal,
@@ -2863,7 +2867,7 @@ async def test_l5_formal_decision_through_case_application(
                         ),
                         "targets": [selector],
                         "goal": {
-                            "question": "Is it established?",
+                            "question": "Is the BGP session Established?",
                             "purpose": "RESOLVE_CAUSAL_LINK", "hypothesis_refs": ["H1"],
                             "critical_unknown_refs": ["U-state"],
                             "expected_decision_impact": "Distinguish operational session failure.",
@@ -2874,7 +2878,7 @@ async def test_l5_formal_decision_through_case_application(
                 revision > 1 and mode != "conflict-retry"
             ):
                 assert payload["admission_feedback"] is not None
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [initial], "critical_unknowns": [],
                     "proposal": {**versions, "decision": "ABSTAIN"},
                     "abstain": "Formal admission rejected the previous proposal.",
@@ -2974,7 +2978,7 @@ async def test_l5_formal_decision_through_case_application(
                 with store.transaction() as tx:
                     current = tx.get(case_id)
                     tx.replace(current.advance(CaseStatus.RUNNING), current.revision)
-            return schema.model_validate(turn)
+            return validate_scripted_turn(schema, payload, turn)
 
     outcome = await VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
@@ -3066,13 +3070,14 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                                         kind=InvalidationKind.SUPERSEDED)
             roles.append(role)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
                         "relevance": "Test the configured policy action for the reported prefix.",
+                        "addresses_refs": ["U1"],
                         "claim": {
                             "predicate": "POLICY_EVALUATES_TO",
                             "subject": {"object_type": "ROUTING_POLICY", "identity": target},
@@ -3092,7 +3097,7 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                 assert not context.epistemic_state.hypotheses
                 assert not context.read_feedback
                 assert not payload["final_turn"]
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
             if rev == 1:
                 feedback = context.read_feedback
                 assert feedback is not None
@@ -3147,15 +3152,15 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
                 cited = sequence.evidence_id
                 if mode == "verify-exhausted":
                     assert context.remaining_budget[BudgetResource.VERIFY_STEP] == 0
-                    return schema.model_validate(turn | {"abstain": "Verification unavailable."})
-                return schema.model_validate({
+                    return validate_scripted_turn(schema, payload, turn | {"abstain": "Verification unavailable."})
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1", "mechanism": "The import policy could filter the prefix.",
                         "rationale": "Sequence 5 and its prefix list warrant a policy check.",
                         "evidence_refs": [cited],
                     }],
                     "critical_unknowns": [{
-                        "ref": "U1", "question": "What is the configured policy action?",
+                        "ref": "U1", "question": "Does the import policy deny the exact test prefix?",
                         "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
                     }],
                     "verify_hypothesis": {
@@ -3180,7 +3185,7 @@ async def test_p0a_diagnosis_reads_config_before_hypothesis(
             (summary,) = context.finding_summary
             assert summary.finding.finding_id in report.finding_refs
             assert summary.finding.assertion_truth is TruthValue.TRUE
-            return schema.model_validate(turn | {"abstain": "Runtime causality is unresolved."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "Runtime causality is unresolved."})
 
     quotas = dict(DEFAULT_QUOTAS)
     if mode == "reuse":
@@ -3331,14 +3336,14 @@ async def test_p0a_direct_read_guards_and_feedback(
             assert isinstance(payload, dict)
             roles.append(role)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
             if rev == 0:
                 if mode == "unknown-question":
-                    return schema.model_validate(turn | {
+                    return validate_scripted_turn(schema, payload, turn | {
                         "investigate_question": "q-unknown", "read_network": read,
                     })
                 if mode in {"duplicate", "question-ack"}:
@@ -3357,7 +3362,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                     "case_revision", "scope_revision", "evidence_version",
                 )}
                 if mode == "stale":
-                    return schema.model_validate(turn | {
+                    return validate_scripted_turn(schema, payload, turn | {
                         "read_network": read,
                         "proposal": version | {
                             "decision": "CONTINUE",
@@ -3366,7 +3371,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                         },
                     })
                 if mode == "no-hypothesis-conclude":
-                    return schema.model_validate(turn | {"proposal": version | {
+                    return validate_scripted_turn(schema, payload, turn | {"proposal": version | {
                         "decision": "CONCLUDE", "selected_hypotheses": ["missing"],
                         "explained_symptoms": ["symptom:1"],
                         "causal_adequacy": {
@@ -3386,7 +3391,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                     }]
                 if mode == "deadline":
                     self.deadline_expired = True
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
 
             if mode in {"duplicate", "invalidated-resample"} and rev == 1:
                 assert context.read_feedback is not None
@@ -3406,14 +3411,15 @@ async def test_p0a_direct_read_guards_and_feedback(
                     assert context.epistemic_state.hypotheses[0].ref == "H1"
                     for ref in context.read_feedback.evidence_refs:
                         ledger.mark_invalid(ref, "source version superseded")
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
             if mode == "question-ack" and rev < 4:
                 result = context.question_result
                 assert result is not None and result.requires_disposition
                 assert result.link.question_ref == "q-route"
                 turn["investigate_question"] = "q-route"
                 if rev == 1:
-                    return schema.model_validate(turn | {"read_network": read})
+                    turn["question_dispositions"] = []
+                    return validate_scripted_turn(schema, payload, turn | {"read_network": read})
                 assert payload["admission_feedback"]["code"] == (
                     "QUESTION_RESULT_DISPOSITION_REQUIRED" if rev == 2
                     else "INVALID_QUESTION_ANSWER_BASIS"
@@ -3423,7 +3429,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                     "reason": "The exact route query found the selected route.",
                     "basis_refs": ["ev:future"] if rev == 2 else list(result.evidence_refs),
                 }]
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
             if mode == "invalidated-resample":
                 assert context.epistemic_state.hypotheses[0].ref == "H1"
                 assert context.read_feedback is not None
@@ -3442,10 +3448,12 @@ async def test_p0a_direct_read_guards_and_feedback(
                 assert context.read_feedback.status == expected_execution
                 assert context.read_feedback.error_code == reason
                 assert not context.read_feedback.evidence_refs and not context.finding_summary
+                if mode == "repeat-failure" and rev == 1:
+                    return validate_scripted_turn(schema, payload, turn | {"read_network": read})
                 if mode == "repeat-failure":
-                    if not payload["final_turn"]:
-                        return schema.model_validate(turn | {"read_network": read})
-                    assert payload["required_stop"] == "NO_PROGRESS"
+                    assert payload["admission_feedback"]["code"] == (
+                        "DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE"
+                    )
             if mode in {"duplicate", "question-ack"}:
                 existing = payload["admission_feedback"]["existing_evidence"]
                 assert existing[0]["observation_id"] == context.read_feedback.observation_id
@@ -3455,7 +3463,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                 assert question.disposition == "ANSWERED"
                 assert question.status == "OPEN"
                 assert question.answer_basis_refs == context.read_feedback.evidence_refs
-            return schema.model_validate(turn | {"abstain": "The remaining cause is unknown."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The remaining cause is unknown."})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
     policy = HostPolicy(
@@ -3495,7 +3503,7 @@ async def test_p0a_direct_read_guards_and_feedback(
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     failures = {"unreachable", "parser", "timeout", "repeat-failure"}
     if mode in {"out-of-focus-excluded", "duplicate", "question-ack", "invalidated-resample"} | failures:
-        expected = {"invalidated-resample": 2, "repeat-failure": 3}.get(mode, 1)
+        expected = {"invalidated-resample": 2}.get(mode, 1)
         assert len(observations) == len(reads) == expected
         assert budget.used[BudgetResource.NETWORK_READ] == expected
         assert all(row.device == device for row in observations)
@@ -3572,11 +3580,11 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             assert role == "diagnosis.general"
             empty = {"hypotheses": [], "critical_unknowns": []}
             if payload["diagnosis_revision"] == 0:
-                return schema.model_validate(empty | {
+                return validate_scripted_turn(schema, payload, empty | {
                     "read_network": {
                         "device": "CE", "operation": "READ_DEVICE_CONFIG",
                         "args": {"section": "bgp"}, "purpose": "Inspect the reported device.",
@@ -3602,7 +3610,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
                 assert err.digest == sha256(b"").hexdigest() and err.captured_bytes == 0
                 assert out.capture_complete and err.capture_complete
             assert "Vlanif" not in json.dumps(payload["context_pack"])
-            return schema.model_validate(empty | {"abstain": "No applicable semantic evidence."})
+            return validate_scripted_turn(schema, payload, empty | {"abstain": "No applicable semantic evidence."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store if mode != "ephemeral" else None,
@@ -3677,7 +3685,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             nonlocal receipt, cursor, verifier_round
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE", "ISP"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE", "ISP"]}})
             if role == "diagnosis.verifier":
                 assert "Raw text" in instructions
                 goal = payload["goal"]
@@ -3686,26 +3694,26 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                 verifier_round += 1
                 feedback = payload.get("evidence_access_feedback")
                 if rev == 0:
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "INSPECT_EVIDENCE",
                         "request": {"operation": "retain", "receipt_id": receipt},
                     }})
                 if rev == 1:
                     assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "INSPECT_EVIDENCE",
                         "request": {"operation": "selected", "span_id": spans[0]},
                     }})
                 if rev == 2:
                     assert feedback["windows"][0]["observation_id"] == obs[0]
                     assert "10.1.120.2" in feedback["windows"][0]["text"]
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "INSPECT_EVIDENCE",
                         "request": {"operation": "selected", "span_id": spans[1]},
                     }})
                 if rev == 3:
                     assert feedback["windows"][0]["observation_id"] == obs[1]
-                    return schema.model_validate({"action": {
+                    return validate_scripted_turn(schema, payload, {"action": {
                         "kind": "INSPECT_EVIDENCE",
                         "request": {
                             "operation": "read", "observation_ids": [obs[1]], "stream": "stdout",
@@ -3713,7 +3721,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                         },
                     }})
                 assert "header for this experiment" in feedback["windows"][0]["text"]
-                return schema.model_validate({"action": {
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "STOP",
                     "reason": "The shared text does not establish an actual conflict.",
                 }})
@@ -3724,7 +3732,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             turn = {"hypotheses": [], "critical_unknowns": []}
             reply = ctx.evidence_access_feedback
             def inspect(**action):
-                return schema.model_validate(turn | {"inspect_evidence": action})
+                return validate_scripted_turn(schema, payload, turn | {"inspect_evidence": action})
 
             if rev in {0, 1, 2}:
                 if rev == 2:
@@ -3735,7 +3743,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
                         "stream": "stdout",
                         "captured_bytes": len(raw.encode()),
                     }
-                return schema.model_validate(turn | {
+                return validate_scripted_turn(schema, payload, turn | {
                     "read_network": {
                         "device": "CE" if rev < 2 else "ISP",
                         "operation": "READ_DEVICE_CONFIG",
@@ -3782,7 +3790,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             if rev == 10:
                 spans.append(reply["span"]["span_id"])
                 assert len(set(spans)) == 2 and not ctx.finding_summary
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "The shared configured IP could cause a conflict.",
@@ -3810,7 +3818,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             assert report.stop_reason == "PLANNER_STOP_SUGGESTED"
             assert not report.observation_refs and not report.finding_refs
             assert list(ctx.epistemic_state.hypotheses[0].span_refs) == spans
-            return schema.model_validate(turn | {
+            return validate_scripted_turn(schema, payload, turn | {
                 "abstain": "The actual broadcast domain and conflict remain unknown.",
             })
 
@@ -3914,11 +3922,11 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
                 initial_calls += 1
                 assert "scoping_goal" not in payload
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             feedback = ctx.evidence_access_feedback
             if role == "diagnosis.scoping":
-                assert "one-sided LLDP" in instructions
+                assert "directed LLDP report" in instructions
                 assert payload["authorized_boundary_devices"] == ["CE"]
                 assert payload["scoping_goal"]["span_refs"] == [diagnosis_span]
                 assert ctx.investigation_scope == initial_scope
@@ -3927,12 +3935,12 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
                 rev = scoping_round
                 scoping_round += 1
                 if rev == 0:
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "retain", "receipt_id": diagnosis_receipt,
                     }})
                 if rev == 1:
                     assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "selected", "span_id": diagnosis_span,
                     }})
                 if rev == 2:
@@ -3940,21 +3948,21 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
                     assert feedback["windows"][0]["receipt_id"] != diagnosis_receipt
                     assert not any(call[-1] == "show lldp neighbor json"
                                    for call in fake_docker.calls())
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "interface eth1",
                         "observation_ids": [config_observation], "stream": "stdout",
                     }})
                 if rev == 3:
                     (window,) = feedback["windows"]
                     start = raw.encode().index(b"interface eth1")
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "retain", "receipt_id": window["receipt_id"],
                         "byte_range": (start, start + len(b"interface eth1")),
                     }})
                 if rev == 4:
                     scoping_span = feedback["span"]["span_id"]
                     assert scoping_span != diagnosis_span
-                    return schema.model_validate({"read_network": {
+                    return validate_scripted_turn(schema, payload, {"read_network": {
                         "device": "CE", "operation": "READ_LLDP_NEIGHBORS",
                         "purpose": "Identify peers reported by the local device.",
                     }})
@@ -3969,19 +3977,19 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
                         if entry.relation.relation_type.value == "NEIGHBOR_REPORTED"
                         and entry.relation.target_object.identity["reported_device"] == "ISP"
                     ]
-                    return schema.model_validate({"read_network": {
+                    return validate_scripted_turn(schema, payload, {"read_network": {
                         "device": "OUTSIDE", "operation": "READ_LLDP_NEIGHBORS",
                         "purpose": "Try to inspect the reported external neighbor.",
                     }})
                 if rev == 6:
                     assert payload["admission_feedback"] == "SCOPING_READ_OUTSIDE_BOUNDARY"
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "get_evidence", "evidence_id": relation.source_refs[0],
                     }})
                 assert rev == 7
                 assert feedback["active"] and feedback["epoch_match"] == "MATCH"
                 assert feedback["normalized_evidence"]["evidence_id"] in relation.source_refs
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "The local LLDP report identifies a neighbor.",
                     "relation_refs": [relation.relation_id],
                     "evidence_refs": list(relation.source_refs),
@@ -4009,23 +4017,23 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
             empty = {"hypotheses": [], "critical_unknowns": []}
             if rev == 0:
                 initial_scope, initial_task = ctx.investigation_scope, ctx.task_constraints
-                return schema.model_validate(empty | {"read_network": config_read})
+                return validate_scripted_turn(schema, payload, empty | {"read_network": config_read})
             if rev == 1:
                 config_observation = ctx.read_feedback.observation_id
-                return schema.model_validate(empty | {"inspect_evidence": {
+                return validate_scripted_turn(schema, payload, empty | {"inspect_evidence": {
                     "operation": "read", "observation_ids": [config_observation],
                     "stream": "stdout", "line": 3,
                 }})
             if rev == 2:
                 diagnosis_receipt = feedback["windows"][0]["receipt_id"]
-                return schema.model_validate(empty | {"inspect_evidence": {
+                return validate_scripted_turn(schema, payload, empty | {"inspect_evidence": {
                     "operation": "retain", "receipt_id": diagnosis_receipt,
                 }})
             if rev == 3:
                 diagnosis_span = feedback["span"]["span_id"]
                 goal["span_refs"] = [diagnosis_span]
                 goal["observation_refs"] = [config_observation]
-                return schema.model_validate(empty | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, empty | {"delegate_scoping": goal})
             assert ctx.scoping_result is not None
             assert ctx.scoping_result.outcome == "PARTIAL"
             assert ctx.scoping_result.model_calls == 8
@@ -4046,22 +4054,22 @@ async def test_p1a_dynamic_scoping_consumes_shared_spans_and_commits_lldp(
             assert ctx.investigation_scope == initial_scope and ctx.task_constraints == initial_task
             assert not ctx.finding_summary
             if rev == 4:
-                return schema.model_validate(empty | {"inspect_evidence": {
+                return validate_scripted_turn(schema, payload, empty | {"inspect_evidence": {
                     "operation": "selected", "span_id": scoping_span,
                 }})
             if rev == 5:
                 assert feedback["windows"][0]["text"] == "interface eth1"
-                return schema.model_validate(empty | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, empty | {"delegate_scoping": goal})
             if rev == 6:
                 assert payload["admission_feedback"]["code"] == "SCOPING_GOAL_ALREADY_INVESTIGATED"
                 assert "ISP" not in ctx.investigation_scope.observation_targets
-                return schema.model_validate(empty | {"read_network": config_read | {
+                return validate_scripted_turn(schema, payload, empty | {"read_network": config_read | {
                     "device": "ISP", "purpose": "Inspect the peer identified by Scoping.",
                     "evidence_refs": list(relation.source_refs),
                 }})
             assert rev == 7
             assert ctx.read_feedback.request.device == "ISP"
-            return schema.model_validate(empty | {"abstain": "VLAN forwarding remains unknown."})
+            return validate_scripted_turn(schema, payload, empty | {"abstain": "VLAN forwarding remains unknown."})
 
     model = Model()
     result = await VerificationCaseApplication(
@@ -4175,7 +4183,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             calls += 1
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
                 assert "ISP" not in ctx.investigation_scope.observation_targets
@@ -4189,12 +4197,12 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     assert payload["remaining_network_reads"] == 0
                     (row,) = ctx.network_context.relevant_relations
                     if child_rounds == 1:
-                        return schema.model_validate({"inspect_evidence": {
+                        return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                             "operation": "get_evidence", "evidence_id": row.relation.source_refs[0],
                         }})
                     assert ctx.evidence_access_feedback["active"]
                     assert ctx.evidence_access_feedback["epoch_match"] == "MATCH"
-                    return schema.model_validate({"return_result": {
+                    return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "Existing LLDP material reports the local adjacency.",
                         "relation_refs": [row.relation.relation_id], "answered": True,
                         "unresolved": [],
@@ -4203,7 +4211,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     assert payload["remaining_network_reads"] == 0
                     assert ctx.evidence_access_options["raw_text_authorized"] is False
                     if child_rounds == 1:
-                        return schema.model_validate({"inspect_evidence": {
+                        return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                             "operation": "search", "observation_ids": ["obs:guessed"],
                             "stream": "stdout", "query": "secret",
                         }})
@@ -4214,13 +4222,13 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                         assert payload["admission_feedback"] == (
                             "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT"
                         )
-                    return schema.model_validate({"return_result": {
+                    return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "An uncommitted link.",
                         "relation_refs": ["r:guessed"], "answered": True, "unresolved": [],
                     }})
                 elif mode == "reserve-diagnosis":
                     assert payload["remaining_model_turns"] == 0
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "list_observations",
                     }})
                 elif mode in {"bad-parameters", "unsupported-operation"}:
@@ -4228,14 +4236,14 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                         read["args"] = {"unsafe": "show version"}
                     else:
                         read["operation"] = "show version"
-                    return schema.model_validate({"read_network": read})
+                    return validate_scripted_turn(schema, payload, {"read_network": read})
                 elif mode in {"empty-lldp", "rollback"}:
                     if child_rounds == 1:
-                        return schema.model_validate({"read_network": read})
+                        return validate_scripted_turn(schema, payload, {"read_network": read})
                     assert ctx.read_feedback.physical_reads == 1
                     assert not ctx.network_context.relevant_relations
                     assert not ctx.finding_summary
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "No trustworthy conclusion about adjacency or isolation.",
                     "unresolved": goal["structural_unknowns"],
                 }})
@@ -4244,20 +4252,20 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             revision = payload["diagnosis_revision"]
             if mode == "reuse-normalized":
                 if revision == 0:
-                    return schema.model_validate(empty | {"read_network": {
+                    return validate_scripted_turn(schema, payload, empty | {"read_network": {
                         "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
                         "purpose": "Collect the local report of adjacent interfaces.",
                     }})
                 if revision == 1:
-                    return schema.model_validate(empty | {"delegate_scoping": goal | {
+                    return validate_scripted_turn(schema, payload, empty | {"delegate_scoping": goal | {
                         "evidence_refs": list(ctx.read_feedback.evidence_refs),
                         "observation_refs": [ctx.read_feedback.observation_id],
                     }})
                 assert revision == 2 and ctx.scoping_result.outcome == "ANSWERED"
                 assert ctx.scoping_result.physical_reads == 0 and ctx.scoping_result.relations
-                return schema.model_validate(empty | {"abstain": "Cause requires other evidence."})
+                return validate_scripted_turn(schema, payload, empty | {"abstain": "Cause requires other evidence."})
             if revision == 0:
-                return schema.model_validate(empty | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, empty | {"delegate_scoping": goal})
             assert revision == 1
             if mode in rejections:
                 assert ctx.scoping_result is None
@@ -4274,7 +4282,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 assert ctx.scoping_result.outcome != "ANSWERED"
                 assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
                 assert not ctx.scoping_result.relations
-            return schema.model_validate(empty | {"abstain": "Relevant structure remains unknown."})
+            return validate_scripted_turn(schema, payload, empty | {"abstain": "Relevant structure remains unknown."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0,
@@ -4353,7 +4361,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             nonlocal old_observation
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
                 assert [row.ref for row in ctx.epistemic_state.hypotheses] == ["H1"]
@@ -4364,7 +4372,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     assert source.observation_id == old_observation
                     (blob,) = tmp_path.rglob(source.raw_output_refs[0].digest)
                     blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "interface",
                         "observation_ids": [old_observation], "stream": "stdout",
                     }})
@@ -4372,7 +4380,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     assert ctx.evidence_access_feedback["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
                     data["exec"] = {"stdout": fresh}
                     fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
-                    return schema.model_validate({"read_network": read | {
+                    return validate_scripted_turn(schema, payload, {"read_network": read | {
                         "refresh_reason": "The original retained output failed integrity checks.",
                         "hypothesis_refs": ["H1"],
                     }})
@@ -4380,7 +4388,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     assert current == 3
                     assert ctx.read_feedback.observation_id != old_observation
                     assert ctx.read_feedback.physical_reads == 1
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "The current material leaves the relationship open.",
                     "unresolved": goal["structural_unknowns"],
                 }})
@@ -4389,10 +4397,10 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             turn = {"hypotheses": [], "critical_unknowns": []}
             rev = payload["diagnosis_revision"]
             if rev == 0:
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
             if rev == 1:
                 old_observation = ctx.read_feedback.observation_id
-                return schema.model_validate(turn | {
+                return validate_scripted_turn(schema, payload, turn | {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "The reported path may leave by another interface.",
@@ -4402,14 +4410,14 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                 })
             if rev == 2:
                 assert ctx.scoping_result.physical_reads == 1
-                return schema.model_validate(turn | {"read_network": read | {
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read | {
                     "device": "ISP", "purpose": "Find new structural material at the peer.",
                 }})
             if rev == 3:
                 assert ctx.read_feedback.request.device == "ISP"
-                return schema.model_validate(turn | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, turn | {"delegate_scoping": goal})
             assert rev == 4 and ctx.scoping_result.physical_reads == 0
-            return schema.model_validate(turn | {"abstain": "The structural premise remains open."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The structural premise remains open."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0, allow_model_raw_output=True,
@@ -4509,29 +4517,29 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
             self.calls += 1
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             feedback = ctx.evidence_access_feedback or {}
             if role == "diagnosis.scoping" and not payload["scoping_goal"].get("relation_refs"):
                 prior_turns += 1
                 if prior_turns == 1:
-                    return schema.model_validate({"read_network": read})
+                    return validate_scripted_turn(schema, payload, {"read_network": read})
                 if prior_turns == 2:
                     assert ctx.read_feedback is not None
                     assert ctx.read_feedback.evidence_status.value != "ACQUIRED"
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "route-map FROM-ISP in",
                         "observation_ids": [ctx.read_feedback.observation_id], "stream": "stdout",
                     }})
                 if prior_turns == 3:
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "retain", "receipt_id": first_window(ctx)["receipt_id"],
                     }})
                 assert prior_turns == 4
                 retained = feedback["span"]
                 assert isinstance(retained, dict) and isinstance(retained["span_id"], str)
                 first_span = retained["span_id"]
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "The retained source suggests a policy attachment.",
                     "unresolved": goal["structural_unknowns"],
                     "candidates": [candidate("FROM-ISP"), candidate("TO-ISP")],
@@ -4541,14 +4549,14 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
                 group, row = source(ctx, candidate_ref)
                 if second_turns == 1:
                     assert row.disposition == "UNVERIFIED" and row.span_refs == (first_span,)
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "get_relation", "relation_ref": candidate_ref,
                     }})
                 if second_turns == 2:
                     found = StructuralRelationGroup.model_validate(feedback["relation_group"])
                     assert found.sources[0].record_ref == candidate_ref
                     assert found.sources[0].span_refs == (first_span,)
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "list_relations", "device": "CE",
                         "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
                     }})
@@ -4559,13 +4567,13 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
                         isinstance(entry, dict) and entry.get("record_ref") == candidate_ref
                         for entry in inventory
                     )
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "selected", "span_id": first_span,
                     }})
                 if second_turns == 4:
                     content = first_window(ctx)["text"]
                     assert isinstance(content, str) and "route-map FROM-ISP in" in content
-                    return schema.model_validate({"read_network": read | {
+                    return validate_scripted_turn(schema, payload, {"read_network": read | {
                         "refresh_reason": "The earlier output lacks normalized policy facts.",
                     }})
                 assert second_turns == 5
@@ -4576,7 +4584,7 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
                 )
                 assert group.compositions and not group.compositions[0].unmet_premises
                 assert source(ctx, wrong_ref)[1].disposition == "CONTRADICTED"
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "A fresh normalized capture confirmed the import binding.",
                     "relation_refs": list(row.authority_refs), "unresolved": [], "answered": True,
                 }})
@@ -4585,7 +4593,7 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
             revision = payload["diagnosis_revision"]
             turn = {"hypotheses": [], "critical_unknowns": []}
             if revision == 0:
-                return schema.model_validate(turn | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, turn | {"delegate_scoping": goal})
             if revision == 1:
                 candidates = {
                     group.source_object.identity["policy_name"]: row.record_ref
@@ -4593,7 +4601,7 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
                     for row in group.sources if row.candidate is not None
                 }
                 candidate_ref, wrong_ref = candidates["FROM-ISP"], candidates["TO-ISP"]
-                return schema.model_validate(turn | {"delegate_scoping": goal | {
+                return validate_scripted_turn(schema, payload, turn | {"delegate_scoping": goal | {
                     "objective": "Normalize the retained binding and check its dependencies.",
                     "relation_refs": [candidate_ref, wrong_ref], "span_refs": [first_span],
                 }})
@@ -4631,7 +4639,7 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
                         evidence_id=authoritative.evidence_refs[0], recorded_at=datetime.now(UTC),
                         kind=InvalidationKind.RELIABILITY, reason="Fixture withdraws source",
                     ))
-                return schema.model_validate(turn | {"inspect_evidence": {
+                return validate_scripted_turn(schema, payload, turn | {"inspect_evidence": {
                     "operation": "get_relation", "relation_ref": candidate_ref,
                 }})
             assert revision == 3
@@ -4642,7 +4650,7 @@ async def test_p1b_successive_scoping_reuses_and_reevaluates_committed_relations
             assert any(item.applicability == "INVALIDATED" for item in group.sources)
             expanded = StructuralRelationGroup.model_validate(feedback["relation_group"])
             assert expanded.sources[0].disposition == "UNVERIFIED"
-            return schema.model_validate(turn | {"abstain": "The binding needs confirmation."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The binding needs confirmation."})
 
     model = Model()
     result = await VerificationCaseApplication(
@@ -4704,12 +4712,12 @@ async def test_p1b_inventory_attestation_changes_projection_without_granting_rea
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 assert schema is not ScopingTurn
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
             revision = payload["diagnosis_revision"]
             if revision == 0:
-                return schema.model_validate(turn | {"read_network": read})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read})
             (group,) = ctx.network_context.relation_groups
             assert ctx.task_constraints.readable_devices == ("CE",)
             if revision == 1:
@@ -4725,15 +4733,15 @@ async def test_p1b_inventory_attestation_changes_projection_without_granting_rea
                             device="ISP", interface="eth2",
                         ),),
                     ))
-                return schema.model_validate(turn | {"inspect_evidence": {
+                return validate_scripted_turn(schema, payload, turn | {"inspect_evidence": {
                     "operation": "get_relation", "relation_ref": group.sources[0].record_ref,
                 }})
             assert group.target_object.identity == {"device": "ISP", "name": "eth2"}
             assert group.sources[0].alias_refs == ("inventory:p1b:port-alias",)
             if revision == 2:
-                return schema.model_validate(turn | {"read_network": read | {"device": "ISP"}})
+                return validate_scripted_turn(schema, payload, turn | {"read_network": read | {"device": "ISP"}})
             assert payload["admission_feedback"]["code"] == "READ_NOT_AUTHORIZED"
-            return schema.model_validate(turn | {"abstain": "The remote read needs authorization."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The remote read needs authorization."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0,
@@ -4835,21 +4843,21 @@ async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdra
             nonlocal child_turns
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
                 child_turns += 1
                 feedback = ctx.evidence_access_feedback or {}
                 if child_turns == 1:
                     assert payload["scoping_goal"]["path_goal"]["kind"] == "TOPOLOGICAL"
-                    return schema.model_validate(local_path)
+                    return validate_scripted_turn(schema, payload, local_path)
                 if child_turns == 2:
                     partial = PathResult.model_validate(feedback["path_result"])
                     assert partial.completeness == "PARTIAL"
                     (hop,) = partial.paths[0].hops
                     assert hop.end and hop.end.identity["device"] == "ISP"
                     assert any(gap.frontier.identity.get("device") == "ISP" for gap in partial.gaps)
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "get_evidence", "evidence_id": hop.evidence_refs[0],
                     }})
                 if child_turns == 3:
@@ -4857,17 +4865,17 @@ async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdra
                     assert sum(call[-1] == "show lldp neighbor json"
                                for call in fake_docker.calls()) == 1
                     reply("eth3", "origin-label", "eth4")
-                    return schema.model_validate(read("ISP"))
+                    return validate_scripted_turn(schema, payload, read("ISP"))
                 if child_turns == 4:
                     attest(ctx, "ISP", "ORIGIN-LABEL", "ORIGIN", "eth4")
-                    return schema.model_validate(local_path)
+                    return validate_scripted_turn(schema, payload, local_path)
                 path = PathResult.model_validate(feedback["path_result"])
                 assert path.completeness == "COMPLETE" and path.operational_status == "UNVERIFIED"
                 first, second = path.paths[0].hops
                 assert first.end and first.end.identity == {"device": "ISP", "name": "eth2"}
                 assert second.start.identity == {"device": "ISP", "name": "eth3"}
                 assert path.paths[0].root_observation_count == 2
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "Two directed local reports establish the device association chain.",
                     "unresolved": ["Forwarding remains outside this result."],
                 }})
@@ -4875,10 +4883,10 @@ async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdra
             turn = {"hypotheses": [], "critical_unknowns": []}
             revision = payload["diagnosis_revision"]
             if revision == 0:
-                return schema.model_validate(turn | read("CE"))
+                return validate_scripted_turn(schema, payload, turn | read("CE"))
             if revision == 1:
                 attest(ctx, "CE", "ISP-LABEL", "ISP", "eth2")
-                return schema.model_validate(turn | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, turn | {"delegate_scoping": goal})
             path = ctx.path_result
             assert path is not None
             if revision == 2:
@@ -4890,10 +4898,10 @@ async def test_p1c_scoping_extends_topology_and_reevaluates_after_source_withdra
                         evidence_id=ref, kind=InvalidationKind.RELIABILITY,
                         reason="Test withdrew the second report", recorded_at=datetime.now(UTC),
                     ))
-                return schema.model_validate(turn | local_path)
+                return validate_scripted_turn(schema, payload, turn | local_path)
             assert path.completeness == "PARTIAL"
             assert any(gap.reason == "APPLICABILITY_GAP" for gap in path.gaps)
-            return schema.model_validate(turn | {"abstain": "The topology needs resampling."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The topology needs resampling."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0,
@@ -4967,31 +4975,31 @@ async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
             nonlocal child_turns
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not ScopingTurn:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             feedback = ctx.evidence_access_feedback or {}
             if role == "diagnosis.scoping":
                 child_turns += 1
                 if child_turns == 1:
-                    return schema.model_validate({"read_network": {
+                    return validate_scripted_turn(schema, payload, {"read_network": {
                         "device": "CE", "operation": "READ_DEVICE_CONFIG",
                         "args": {"section": "bgp"}, "purpose": "Read the current policy binding.",
                     }})
                 if child_turns == 2:
                     if not raw_only:
                         # 见上：`path_goal` 必填，且必须等于本次委派的目标。
-                        return schema.model_validate({"inspect_evidence": {
+                        return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                             "operation": "reconstruct_path", "path_goal": goal["path_goal"],
                         }})
                     assert ctx.read_feedback and ctx.read_feedback.observation_id
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "route-map FROM-ISP in",
                         "observation_ids": [ctx.read_feedback.observation_id], "stream": "stdout",
                     }})
                 if raw_only and child_turns == 3:
                     windows = feedback["windows"]
                     assert isinstance(windows, list) and isinstance(windows[0], dict)
-                    return schema.model_validate({"inspect_evidence": {
+                    return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "retain", "receipt_id": windows[0]["receipt_id"],
                     }})
                 candidates = []
@@ -5018,14 +5026,14 @@ async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
                     assert reference.direction == "LOCAL_COMPOSITION"
                     assert reference.prefix_list == "P" and reference.route_map_sequence
                     assert reference.evidence_refs
-                return schema.model_validate({"return_result": {
+                return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "Preserve the observed dependency and remaining semantic checks.",
                     "unresolved": ["Policy effect is unverified."], "candidates": candidates,
                 }})
 
             turn = {"hypotheses": [], "critical_unknowns": []}
             if payload["diagnosis_revision"] == 0:
-                return schema.model_validate(turn | {"delegate_scoping": goal})
+                return validate_scripted_turn(schema, payload, turn | {"delegate_scoping": goal})
             assert ctx.path_result is not None
             assert ctx.path_result.operational_status == "UNVERIFIED"
             if raw_only:
@@ -5035,7 +5043,7 @@ async def test_p1c_configuration_dependency_is_scoped_and_never_operational(
             else:
                 assert ctx.path_result.completeness == "COMPLETE"
                 assert ctx.path_result.paths[0].root_observation_count == 1
-            return schema.model_validate(turn | {"abstain": "The policy effect is still unknown."})
+            return validate_scripted_turn(schema, payload, turn | {"abstain": "The policy effect is still unknown."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0,

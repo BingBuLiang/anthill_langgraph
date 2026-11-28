@@ -1357,6 +1357,7 @@ class VerificationCaseApplication:
             installed_operations=capabilities.operations | {READ_CLI},
             observation_operations=capabilities.operations | {READ_CLI} if live else (),
             allow_decisive_claims=not live or requested_operation is not None,
+            allow_normalized_config=live,
             case_budget=budget,
             quotas=local_quotas,
             assignment_ref=assignment_ref,

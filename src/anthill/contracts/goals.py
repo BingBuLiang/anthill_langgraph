@@ -270,6 +270,7 @@ class VerificationAssignment(StrictModel):
     # Host 批准的正式需求取证操作、独立观测操作及决定性 Claim 权限
     allowed_operations: frozenset[Ref]
     observation_operations: frozenset[Ref] = frozenset()
+    normalized_config_devices: frozenset[Ref] = frozenset()
     allow_decisive_claims: bool = True
 
     # Host 授权记录
@@ -287,6 +288,9 @@ class VerificationAssignment(StrictModel):
 
         if self.goal.case_id != self.granted_scope.case_id:
             raise ValueError("scope belongs to a different case")
+        if not self.normalized_config_devices <= self.granted_scope.devices:
+            raise ValueError("normalized config devices must belong to the assignment")
+
 
         if self.issued_at >= self.expires_at:
             raise ValueError("assignment expiration must follow issuance")

@@ -61,17 +61,12 @@ class ScopedInvestigation(Investigation):
                     for key in (
                         "ref",
                         "mechanism",
-                        "assessment",
-                        "evidence_assessment",
-                        "assessment_basis_refs",
                         "most_specific_localization",
                         "fault_targets",
                         "rationale",
                     )
                 }
             ]
-            if self.echo == "forge":
-                turn["hypotheses"][0]["evidence_assessment"] = "REFUTED"
             if self.echo == "cross-goal":
                 turn["hypotheses"][0]["mechanism"] = "The entire business failure is explained."
         return turn
@@ -144,7 +139,7 @@ def fact_steps(statement, judgment):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("echo", ["exact", "forge", "cross-goal"])
+@pytest.mark.parametrize("echo", ["exact", "cross-goal"])
 async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo):
     model = ScopedInvestigation(
         fact_steps(CE_MTU, "SUPPORTED"), targets=[{"device": "CE"}], question=CE_MTU
@@ -160,12 +155,8 @@ async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo
     assert result.partial_diagnosis is not None
     assert not result.partial_diagnosis["verified_claims"]
     assert result.context_pack is not None
-    assert result.context_pack.epistemic_state.hypotheses[0].evidence_assessment == "SUPPORTED"
-    corrections = event_rows(result, "diagnosis_correction")
-    unauthorized = [
-        row for row in corrections if "UNAUTHORIZED_EVIDENCE_ASSESSMENT" in str(row)
-    ]
-    assert bool(unauthorized) == (echo != "exact")
+    hypothesis = result.context_pack.epistemic_state.hypotheses[0]
+    assert hypothesis.evidence_assessment == ("SUPPORTED" if echo == "exact" else None)
     with store.transaction(write=False) as tx:
         assert not tx.findings(result.case_id)
 
@@ -548,19 +539,17 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
                         {
                             "ref": "h1",
                             "mechanism": CE_MTU,
-                            "assessment": "SUPPORTED",
                             "rationale": "Try citing an Assessment as a formal Finding.",
                             "finding_refs": [basis],
                             "fault_targets": ["CE"],
                         }
                     ]
                 else:
-                    turn.pop("abstain")
+                    turn.pop("proposal")
                     turn["hypotheses"] = [
                         {
                             "ref": "h1",
                             "mechanism": CE_MTU,
-                            "assessment": "PROPOSED",
                             "rationale": "Claim that the open assessment covers the finding basis.",
                             "fault_targets": ["CE"],
                             "explanation_status": "ADEQUATE",

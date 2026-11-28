@@ -414,6 +414,7 @@ class HypothesisStateSummary(StrictModel):
     Finding”，是被轮内 `approved_turn` 之外可以跨轮引用的唯一事实来源。
     """
 
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
     ref: str
     assessment: str
     rationale: str = ""
@@ -484,7 +485,6 @@ class CriticalUnknownStateSummary(StrictModel):
     question: str
     questions: tuple[str, ...] = ()
     hypothesis_refs: tuple[str, ...] = ()
-    observation_operation: str | None = None
     investigation_value: str | None = None
     target_objects: tuple[str, ...] = ()
     disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"

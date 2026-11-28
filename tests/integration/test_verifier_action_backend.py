@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from gda_fixtures import diagnosis_response
 from test_p4_a_2_vertical_slices import event_rows, run
 
 from anthill.case.diagnosis_trace import DiagnosisTrace
@@ -201,7 +202,7 @@ async def test_actual_verifier_wire_schema_and_execution(
                     }],
                     "critical_unknowns": [{
                         "ref": "U-state", "hypothesis_refs": ["H1"],
-                        "question": backend.question, "observation_operation": READ_BGP_PEER,
+                        "question": backend.question,
                     }],
                     "verify_hypothesis": {
                         "requested_operation": READ_BGP_PEER,
@@ -213,10 +214,10 @@ async def test_actual_verifier_wire_schema_and_execution(
                     },
                 })
             else:
-                content = json.dumps({
+                content = json.dumps(diagnosis_response(payload, {
                     "hypotheses": [], "critical_unknowns": [],
                     "abstain": "Retain the verification report.",
-                })
+                }))
             return SimpleNamespace(
                 _request_id="fixture-request", id="fixture-completion",
                 usage=SimpleNamespace(

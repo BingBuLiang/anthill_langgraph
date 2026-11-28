@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel, ValidationError
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
-from anthill.case.orchestration.diagnosis import _resolve_hypothesis_assessments
+from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates
 from anthill.case.orchestration.epistemic_state import HypothesisSnapshot
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseStatus
@@ -29,7 +30,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.findings import VerificationFinding
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 from anthill.network.containerlab import ContainerlabTopology, DockerExecTransport
@@ -150,48 +151,31 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         assert action.operation == payload["operation"]
 
 
-def test_af2_hypothesis_omitted_assessment_and_semantic_revision_safety() -> None:
-    """AF2: Omitted assessment binds safely and never inherits formal support across semantic changes."""
-    # New hypothesis without assessment -> PROPOSED
-    turn_new = DiagnosisTurn(
-        hypotheses=(Hypothesis(ref="H1", mechanism="CE import policy", rationale="Route absent."),),
-        critical_unknowns=(),
-        abstain="placeholder",
-    )
-    resolved_new, bindings_new = _resolve_hypothesis_assessments(
-        turn_new, known_hypotheses=set(), previous_snapshots={}
-    )
-    assert resolved_new.hypotheses[0].assessment == "PROPOSED"
-    assert bindings_new == {"H1": "HOST_DEFAULT_PROPOSED"}
+def test_hypothesis_patch_does_not_inherit_formal_support():
+    from anthill.contracts.context_pack import ContextPack
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
-    # Existing SUPPORTED hypothesis with changed mechanism & omitted assessment -> reset to RETAINED
-    prev = HypothesisSnapshot(
-        ref="H1",
-        assessment="SUPPORTED",
-        rationale="Old rationale",
-        finding_refs=("vf-1",),
-        fault_targets=("CE",),
+    previous = HypothesisSnapshot(
+        ref="H1", assessment="SUPPORTED", rationale="Prior evidence suggests a filter.",
+        finding_refs=("vf-1",), fault_targets=("CE",), mechanism="A policy could filter the route.",
         revision=1,
-        mechanism="Old mechanism: CE export policy",
     )
-    turn_changed = DiagnosisTurn(
-        hypotheses=(
-            Hypothesis(
-                ref="H1",
-                mechanism="New mechanism: CE import policy",
-                rationale="Updated lead.",
-                fault_targets=("CE",),
-                finding_refs=("vf-1",),
-            ),
-        ),
-        critical_unknowns=(),
-        abstain="placeholder",
-    )
-    resolved_changed, bindings_changed = _resolve_hypothesis_assessments(
-        turn_changed, known_hypotheses={"H1"}, previous_snapshots={"H1": prev}
-    )
-    assert resolved_changed.hypotheses[0].assessment == "RETAINED"
-    assert bindings_changed == {"H1": "HOST_RETAINED_SEMANTIC_REVISION"}
+    reply = DiagnosisProposal.model_validate({
+        "hypotheses": [{"ref": "H1", "investigation_priority": "DEPRIORITIZED"}],
+        "proposal": {"decision": "ABSTAIN", "abstain": "More evidence is needed.",
+                     "case_revision": 1, "scope_revision": 1, "evidence_version": "v1"},
+    })
+    context = ContextPack.model_construct(evidence_summary=(), finding_summary=())
+    resolved = _bind_hypothesis_updates(reply, {"H1": previous}, context)
+    (row,) = resolved.hypotheses
+    assert row.mechanism == previous.mechanism
+    assert row.fault_targets == previous.fault_targets
+    assert row.investigation_priority == "DEPRIORITIZED"
+    assert row.assessment == "RETAINED"
+    assert row.finding_refs == ()
+    assert resolved.abstain == "More evidence is needed."
+    schema = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
+    assert {"assessment", "assessment_basis_refs", "evidence_assessment"}.isdisjoint(schema)
 
 
 def test_af3_partial_shared_roots_preserve_lineage_dependency() -> None:
@@ -274,17 +258,18 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]}
                 })
             if role == "diagnosis.verifier":
                 goal = payload["goal"]
-                return schema.model_validate({"action": {
+                refs = goal["critical_unknown_refs"] if isinstance(goal, dict) else goal.critical_unknown_refs
+                return validate_scripted_turn(schema, payload, {"action": {
                     "kind": "EVALUATE",
                     "claims": [{
                         "role": "DECISIVE",
                         "relevance": "Verify route.",
-                        "addresses_refs": list(goal.critical_unknown_refs),
+                        "addresses_refs": list(refs),
                         "claim": {
                             "predicate": "EXISTS",
                             "subject": {
@@ -300,7 +285,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                 }})
             rev = payload["diagnosis_revision"]
             if rev == 0:
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
@@ -322,7 +307,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                 })
             if rev == 1:
                 ev_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
-                return schema.model_validate({
+                return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
@@ -337,7 +322,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                             "table": "loc_rib", "prefix": "10.10.10.10/32",
                         }],
                         "goal": {
-                            "question": "Verify 10.10.10.10/32 presence.",
+                            "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
                             "hypothesis_refs": ["H1"],
                             "critical_unknown_refs": ["CU1"],
                         },
@@ -346,7 +331,7 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
             fs = payload["context_pack"].get("finding_summary", [])
             assert fs, f"No finding_summary: feedback={payload['feedback']}"
             fid = fs[0]["finding"]["finding_id"]
-            return schema.model_validate({
+            return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     "ref": "H1",
                     "mechanism": "Route missing on CE.",
@@ -370,6 +355,6 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
     )
     assert result.status is CaseStatus.ABSTAINED
     assert result.context_pack is not None
-    assert result.context_pack.epistemic_state.hypotheses[0].assessment == "SUPPORTED", [
-        (ev["kind"], ev["payload"].get("reason")) for ev in result.diagnosis_trace if ev["kind"] in {"diagnosis_turn_rejected", "diagnosis_stopped"}
-    ]
+    hypothesis = result.context_pack.epistemic_state.hypotheses[0]
+    assert hypothesis.assessment == "RETAINED"
+    assert hypothesis.finding_refs

@@ -29,13 +29,11 @@ from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
-class Hypothesis(StrictModel):
+class HypothesisUpdate(StrictModel):
     ref: ProposalText = Field(max_length=64)
-    mechanism: ProposalText = Field(max_length=600)
-    assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = (
-        None
-    )
-    rationale: ProposalText = Field(max_length=800)
+    mechanism: ProposalText | None = Field(default=None, max_length=600)
+    rationale: ProposalText | None = Field(default=None, max_length=800)
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
@@ -54,7 +52,7 @@ class Hypothesis(StrictModel):
     )
     # L4-P2 最小解释结构（§5.2/5.4，gap 对照分析 §10.1 的“最小档”）：由模型声明、
     # 宿主按确定性纪律核稿（只校验引用完整性/结构自洽，绝不作为真值来源）。
-    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = (
+    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CHALLENGED"] | None = (
         None
     )
     r"""`A_t(h,g)` 四档解释力自评（§5.4），与 `VerificationReport.overall_status`
@@ -115,20 +113,6 @@ class Hypothesis(StrictModel):
             "actually discriminates them."
         ),
     )
-    evidence_assessment: EvidenceAssessment | None = (
-        Field(
-            default=None,
-            description=(
-                "Host-projected agent-side evidence assessment (parallel to formal "
-                "assessment). Omit this field or echo the current Host projection verbatim."
-            ),
-        )
-    )
-    assessment_basis_refs: tuple[ProposalText, ...] = Field(
-        default=(),
-        description="Read-only basis of the current Host projection. Omit on ordinary updates.",
-    )
-
     @model_validator(mode="after")
     def unique_fault_targets(self) -> Self:
         if len(set(self.fault_targets)) != len(self.fault_targets):
@@ -137,6 +121,17 @@ class Hypothesis(StrictModel):
                 {"field": "fault_targets"},
             )
         return self
+
+
+class Hypothesis(HypothesisUpdate):
+    """Host state for an accepted hypothesis revision."""
+
+    mechanism: ProposalText = Field(max_length=600)
+    rationale: ProposalText = Field(max_length=800)
+    explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = None
+    assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = None
+    evidence_assessment: EvidenceAssessment | None = None
+    assessment_basis_refs: tuple[ProposalText, ...] = ()
 
 
 class HypothesisAdmissionIssue(StrictModel):
@@ -187,7 +182,6 @@ class CriticalUnknown(StrictModel):
     investigation_value: ProposalText | None = Field(default=None, max_length=400)
     target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=4)
     revision_reason: ProposalText | None = Field(default=None, max_length=400)
-    observation_operation: ProposalText | None = Field(default=None, max_length=80)
 
 
 class QuestionDisposition(StrictModel):
@@ -240,10 +234,14 @@ class DiagnosisTurn(StrictModel):
         return NextAction.NONE
 
     @property
+    def stop_reason(self) -> str | None:
+        return self.abstain
+
+    @property
     def decision(self) -> DiagnosisDecision:
         if self.proposal is not None:
             return self.proposal.decision
-        return DiagnosisDecision.ABSTAIN if self.abstain else DiagnosisDecision.CONTINUE
+        return DiagnosisDecision.ABSTAIN if self.stop_reason else DiagnosisDecision.CONTINUE
 
     @model_validator(mode="after")
     def validate_refs(self) -> Self:
@@ -252,12 +250,12 @@ class DiagnosisTurn(StrictModel):
             for action in (
                 self.verify_hypothesis, self.revise_scope, self.read_network,
                 self.read_cli, self.load_skill, self.inspect_evidence,
-                self.delegate_scoping, self.abstain,
+                self.delegate_scoping, self.stop_reason,
             )
         )
         valid = {
-            DiagnosisDecision.CONTINUE: actions == 1 and self.abstain is None,
-            DiagnosisDecision.ABSTAIN: actions == 1 and self.abstain is not None,
+            DiagnosisDecision.CONTINUE: actions == 1 and self.stop_reason is None,
+            DiagnosisDecision.ABSTAIN: actions == 1 and self.stop_reason is not None,
             DiagnosisDecision.CONCLUDE: actions == 0,
         }
         if not valid[self.decision]:
@@ -295,9 +293,25 @@ class DiagnosisTurn(StrictModel):
         return self
 
 
+class DiagnosisDecisionUpdate(DiagnosisDecisionProposal):
+    abstain: ProposalText | None = Field(default=None, max_length=1200)
+
+
+class DiagnosisProposal(DiagnosisTurn):
+    """The model edits candidate explanations. Formal fields are Host-owned."""
+
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4)
+    abstain: None = Field(default=None, exclude=True)
+    proposal: DiagnosisDecisionUpdate | None = None
+
+    @property
+    def stop_reason(self) -> str | None:
+        return self.proposal.abstain if self.proposal is not None else None
+
+
 VerifyHypothesis = Callable[[VerificationCall], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
-ReviewTurn = Callable[[DiagnosisTurn, int, str | None], JsonValue | None]
+ReviewTurn = Callable[[DiagnosisProposal, int, str | None], JsonValue | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,7 +351,7 @@ class GeneralDiagnosisAgent:
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
-        previous: DiagnosisTurn | None = None
+        previous: DiagnosisProposal | None = None
         feedback: VerificationReport | str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
@@ -436,7 +450,8 @@ class GeneralDiagnosisAgent:
                             if item.operation in verification_operations
                         ),
                         "previous_turn": previous.model_dump(
-                            mode="json", exclude={"critical_unknowns", "question_dispositions"},
+                            mode="json", exclude_unset=True,
+                            exclude={"critical_unknowns", "question_dispositions", "hypotheses"},
                         ) if previous else None,
                         "unavailable_hypothesis_findings": unavailable,
                         "feedback": feedback,
@@ -444,7 +459,7 @@ class GeneralDiagnosisAgent:
                         "admission_correction": correction,
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                     },
-                    DiagnosisTurn,
+                    DiagnosisProposal,
                 )
             except BudgetExceeded:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
@@ -522,12 +537,12 @@ class GeneralDiagnosisAgent:
                     raise RuntimeError("Scoping dispatcher is unavailable")
                 await delegate_scoping(turn.delegate_scoping)
                 feedback = None
-            elif turn.abstain:
+            elif turn.stop_reason:
                 unavailable = isinstance(feedback, VerificationReport) and (
                     feedback.stop_reason == "UNSUPPORTED"
                 )
                 return DiagnosisStop(
                     stop_code or ("CAPABILITY_UNAVAILABLE" if unavailable else "ABSTAIN"),
-                    turn.abstain,
+                    turn.stop_reason,
                 )
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

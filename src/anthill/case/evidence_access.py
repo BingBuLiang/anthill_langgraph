@@ -235,6 +235,22 @@ class EvidenceAccess:
                     break
         return tuple(allowed)
 
+    def delivered_windows(self) -> list[JsonValue]:
+        """Project bounded locators for your already delivered, reusable raw windows."""
+        windows: list[JsonValue] = []
+        for identity, receipt in reversed(self.receipts.items()):
+            if self.delivered_answer_receipts(identity):
+                windows.append({
+                    "receipt_id": identity,
+                    "observation_id": receipt.observation_id,
+                    "stream": receipt.stream,
+                    "start_byte": receipt.start,
+                    "end_byte": receipt.end,
+                })
+                if len(windows) == 8:
+                    break
+        return windows
+
     def _epoch(self, row: ObservationRecord) -> str:
         actual = row.payload
         pairs = [(actual.get(key), value) for key, value in self.epochs.model_dump().items()]
