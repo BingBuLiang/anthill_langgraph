@@ -13,12 +13,12 @@ from anthill.contracts.context_pack import (
     EpistemicStateSummary,
     EpochMatch,
 )
-from anthill.contracts.diagnosis import DiagnosisResult
+from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
+from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
 
 
@@ -38,6 +38,20 @@ def evidence_version(
 def _require(condition: object, code: str, detail: str = "") -> None:
     if not condition:
         raise ContractViolation(f"{code}: {detail}")
+
+
+def validate_conclusion_selection(proposal: DiagnosisDecisionProposal) -> None:
+    refuted = {
+        alternative.hypothesis_ref for alternative in proposal.alternatives
+        if alternative.disposition == "REFUTED"
+    }
+    rejected = sorted(refuted.intersection(proposal.selected_hypotheses))
+    _require(
+        not rejected,
+        "SELECTED_HYPOTHESIS_REFUTED",
+        f"Selected hypotheses also marked REFUTED: {rejected}. "
+        "Continue investigating a supported alternative or use ABSTAIN if evidence is exhausted.",
+    )
 
 
 def admit_conclusion(
@@ -86,6 +100,7 @@ def admit_conclusion(
             "INVALID_HYPOTHESIS_EVIDENCE",
             f"{row.ref}: {sorted(set(row.evidence_refs) - current.keys())}",
         )
+    validate_conclusion_selection(proposal)
     findings = {
         row.finding.finding_id: row.finding
         for row in context.finding_summary
@@ -120,7 +135,8 @@ def admit_conclusion(
     duplicate = sorted(ref for ref, count in anchor_counts.items() if count > 1)
     unexpected = sorted(anchors.keys() - selected)
     details = [
-        f"selected_hypotheses {list(proposal.selected_hypotheses)} requires exactly one anchor per hypothesis"
+        f"selected_hypotheses {list(proposal.selected_hypotheses)} "
+        "requires exactly one anchor per hypothesis"
     ]
     if missing:
         details.append(f"missing anchor for {missing}")

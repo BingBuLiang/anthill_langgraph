@@ -73,7 +73,7 @@ def _fake_docker(tmp_path: Path) -> Path:
     return script
 
 
-def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None):
+def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, validate_conclusion=None):
     docker = _fake_docker(tmp_path)
     store = SQLiteDomainStore(tmp_path / "case.db")
     env = LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1", docker_cli=str(docker))
@@ -84,6 +84,7 @@ def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None):
             allowed_operations=frozenset({READ_BGP_ROUTE, READ_CLI}),
         ),
         discovery_reads=0, allow_model_raw_output=True, model_factory=lambda _trace: model,
+        validate_conclusion=validate_conclusion,
         quotas={
             BudgetResource.VERIFY_STEP: 4, BudgetResource.NETWORK_READ: 6,
             BudgetResource.LLM_CALL: 16, BudgetResource.EVIDENCE_ACCESS: 8,

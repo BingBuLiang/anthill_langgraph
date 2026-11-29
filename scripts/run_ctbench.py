@@ -2,8 +2,10 @@
 import argparse
 import asyncio
 import json
+import re
 import sys
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
@@ -14,12 +16,14 @@ from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.case.orchestration.decision_admission import validate_conclusion_selection
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.errors import DomainError
+from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.session import Q1_COMMANDS, Q1_DEVICES, CTBenchEnvironment
@@ -62,8 +66,8 @@ REPLAY_GUIDANCE = (
     "explicitly read display ip interface brief on both authorized peers and compare the real "
     "interface addresses separately from the virtual address. A projection that omits "
     "a feature cannot establish that it is absent; compare runtime values instead. "
-    "Choose the fault reason from the category corresponding to the selected record shape "
-    "and the observed fault, not an unrelated category. "
+    "On CONCLUDE, fill each anchor with the observed fault_reason from the public question "
+    "and the corresponding destination or fault_port. The runner renders benchmark answers. "
     "The replay establishes the recorded values and states. Keep actual causation pending if the "
     "replay has no observation of the operating mechanism. A captured CLI output is not a "
     "deterministic Finding or evidence of current live state."
@@ -89,6 +93,74 @@ class CTBenchModel(OpenAIStructuredModel):
             return await super().propose(role, instructions, payload, schema)
         finally:
             call.instructions = original
+
+
+def _reason_labels(question: str, family: str) -> dict[str, str]:
+    section = re.search(
+        rf"^{family} fault output format:[^\n]*?Fault root causes include: (.*?)\. If multiple",
+        question, flags=re.MULTILINE,
+    )
+    if section is None:
+        raise ValueError(
+            f"CTBench question is missing the public {family.lower()} fault categories"
+        )
+    labels = [item.strip(" ;") for item in re.split(r"\(\d+\)", section[1]) if item.strip(" ;")]
+    return {label.casefold(): label for label in labels}
+
+
+def _ctbench_answer(result: DiagnosisResult, question: str) -> str:
+    """Validate and render the public benchmark record fields deterministically."""
+    validate_conclusion_selection(result.proposal)
+    route_reasons = _reason_labels(question, "Route")
+    port_reasons = _reason_labels(question, "Port")
+
+    def fail(ref: str, detail: str) -> ContractViolation:
+        return ContractViolation(
+            f"CTBENCH_ANSWER_FIELDS: {ref}: {detail}. "
+            "Supply the supported anchor fields or use ABSTAIN if they remain unknown."
+        )
+
+    def token(value: str) -> bool:
+        return bool(value) and value.isascii() and ";" not in value and not any(
+            char.isspace() or not char.isprintable() for char in value
+        )
+
+    lines = []
+    for anchor in result.proposal.anchors:
+        ref = anchor.hypothesis_ref
+        reason = anchor.fault_reason
+        if reason is None:
+            raise fail(ref, "fault_reason is required")
+        route_label = route_reasons.get(reason.casefold())
+        port_label = port_reasons.get(reason.casefold())
+        if not (route_label or port_label):
+            raise fail(ref, "fault_reason must be a listed CTBench category")
+        if route_label and port_label:
+            if bool(anchor.destination) == bool(anchor.fault_port):
+                raise fail(ref, "this category requires exactly one of destination and fault_port")
+            if anchor.destination:
+                port_label = None
+            else:
+                route_label = None
+
+        if route_label is not None:
+            if anchor.destination is None:
+                raise fail(ref, "destination is required for a route fault")
+            try:
+                ip_address(anchor.destination)
+            except ValueError as exc:
+                raise fail(ref, "destination must be an IP address") from exc
+            locator, label = anchor.destination, route_label
+        else:
+            if anchor.fault_port is None or port_label is None:
+                raise fail(ref, "fault_port is required for a port fault")
+            locator, label = anchor.fault_port, port_label
+        if not token(anchor.device) or not token(locator):
+            raise fail(ref, "device and locator must be single ASCII fields")
+        lines.append(";".join((anchor.device, locator, label)))
+    if not lines:
+        raise fail("RCA", "at least one fault anchor is required")
+    return "\n".join(lines)
 
 
 def _replay_environment(args: argparse.Namespace) -> CTBenchEnvironment:
@@ -130,6 +202,9 @@ async def _diagnose(
             trace, api_key=api_key, base_url=config.get("OPENAI_BASE_URL"), model=args.model,
         )
 
+    def validate_answer(result: DiagnosisResult) -> None:
+        _ctbench_answer(result, case.question)
+
     app = VerificationCaseApplication(
         environment=_replay_environment(args), capabilities=CapabilityRegistry(()),
         discovery_reads=0,
@@ -139,6 +214,7 @@ async def _diagnose(
         ),
         domain_store=store,
         allow_model_raw_output=True, model_factory=backend, initial_scoping=InitialScopingLimits(),
+        validate_conclusion=validate_answer,
     )
     return await app.start(StartDiagnosisCommand(
         case_id=Q1_CASE_PREFIX + uuid4().hex, scenario_id=case.scenario_id, question=case.question,
@@ -164,11 +240,18 @@ async def run(
     db_path = args.state_db or directory / "state.sqlite3"
     if diagnose:
         result = await _diagnose(args, case, SQLiteDomainStore(db_path), config)
+        answer = (
+            _ctbench_answer(result.diagnosis_result, case.question)
+            if result.status is CaseStatus.COMPLETED and result.diagnosis_result is not None
+            else None
+        )
+        result = result.model_copy(update={"rendered_answer": answer})
         (directory / "result.json").write_text(
             result.model_dump_json(indent=2) + "\n", encoding="utf-8",
         )
         print(f"case_id={result.case_id} status={result.status.value}", flush=True)
-        print(result.rendered_answer, flush=True)
+        if answer is not None:
+            print(answer, flush=True)
         if not repair:
             return 2 if result.status is CaseStatus.FAILED else 0
         if result.status is not CaseStatus.COMPLETED or result.diagnosis_result is None:
@@ -180,6 +263,11 @@ async def run(
         db_path, case_id=case_id, question=case.question, change_devices=Q1_CHANGE_DEVICES,
         case_prefix=Q1_CASE_PREFIX,
     )
+    if not diagnose:
+        with SQLiteDomainStore(db_path, read_only=True).transaction(write=False) as tx:
+            archived = tx.get(task.case_id).diagnosis_result
+        assert archived is not None
+        _ctbench_answer(archived, case.question)
     factory, allow_raw_output = build_repair_model(args.dotenv, args.model)
     outcome = await run_repair(
         SQLiteDomainStore(db_path), task, factory, allow_raw_output=allow_raw_output,

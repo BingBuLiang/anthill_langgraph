@@ -6,8 +6,8 @@ from test_p4_a_1_vertical_slices import _app
 from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
 from anthill.contracts.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
+from anthill.contracts.enums import CaseStatus
 
 
 def test_conclusion_schema_uses_evidence_references():
@@ -128,3 +128,37 @@ async def test_invalid_decision_evidence_is_rejected(tmp_path):
         for row in event_rows(outcome, "diagnosis_turn_rejected")
     )
     assert outcome.diagnosis_result is None
+
+
+async def test_selected_refuted_hypothesis_cannot_complete_case(tmp_path):
+    class ContradictoryConclusion(DirectConclusionModel):
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.general" and self.calls == 2:
+                feedback = payload["admission_feedback"]
+                assert feedback["code"] == "SELECTED_HYPOTHESIS_REFUTED"
+                assert "H" in feedback["reason"] and "ABSTAIN" in feedback["reason"]
+                return schema.model_validate({"action": {
+                    "kind": "ABSTAIN", "reason": "The selected mechanism was refuted.",
+                }})
+            turn = await super().propose(role, instructions, payload, schema)
+            if role == "diagnosis.general" and self.calls == 2:
+                data = turn.model_dump(mode="json")
+                data["action"]["alternatives"] = [{
+                    "hypothesis_ref": "H", "disposition": "REFUTED",
+                    "rationale": "The evidence refutes this mechanism.",
+                    "evidence_refs": [self.evidence_id],
+                }]
+                return schema.model_validate(data)
+            return turn
+
+    model = ContradictoryConclusion()
+    app, store = _app(tmp_path, model)
+    case_id = "case:refuted"
+    result = await app.start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="scenario:refuted", question="Does CE have the route?",
+        requested_read_devices=("CE",),
+    ))
+    assert result.status is CaseStatus.ABSTAINED
+    assert result.diagnosis_result is None
+    with store.transaction(write=False) as tx:
+        assert tx.get(case_id).diagnosis_result is None

@@ -118,6 +118,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.evidence import EvaluationContext
@@ -327,6 +328,7 @@ class VerificationCaseApplication:
         probe_capabilities: bool = False,
         initial_scoping: InitialScopingLimits | None = None,
         trace_action_tags: bool = False,
+        validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -350,6 +352,7 @@ class VerificationCaseApplication:
         self._probe_capabilities = probe_capabilities
         self._initial_scoping = initial_scoping
         self._trace_action_tags = trace_action_tags
+        self._validate_conclusion = validate_conclusion
         directory = (
             semantics_directory if semantics_directory is not None
             else Path(__file__).resolve().parents[3] / "config/semantics"
@@ -912,6 +915,7 @@ class VerificationCaseApplication:
                     requested_operation=operation,
                 ),
                 persist_material=self._persist_material,
+                validate_conclusion=self._validate_conclusion,
             )
         return CaseRunResult(
             case_id=case.case_id,

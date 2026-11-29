@@ -4,9 +4,14 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import pytest
+from test_direct_conclude_e2e import DirectConclusionModel
+from test_p4_a_1_vertical_slices import _app
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.enums import CaseStatus
+from anthill.contracts.errors import ContractViolation
 from anthill.ctbench import CTBenchCase
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,3 +75,53 @@ def test_repair_only_stops_before_model_setup_without_completed_rca(
     assert runner.main(["--state-db", str(db), "--run-dir", str(directory)]) == 2
     assert "requires a completed diagnosis RCA" in capsys.readouterr().err
     assert not (directory / "repair-run.json").exists()
+
+async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
+    case = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
+
+    class MissingFieldsFirst(DirectConclusionModel):
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.general" and self.calls == 2:
+                feedback = payload["admission_feedback"]
+                assert feedback["code"] == "CTBENCH_ANSWER_FIELDS"
+                assert "fault_reason is required" in feedback["reason"]
+            turn = await super().propose(role, instructions, payload, schema)
+            if role == "diagnosis.general" and self.calls == 3:
+                data = turn.model_dump(mode="json")
+                data["action"]["anchors"][0].update({
+                    "fault_reason": "INTERFACE IP ERROR", "fault_port": "Vlanif120",
+                })
+                return schema.model_validate(data)
+            return turn
+
+    def validate(result):
+        runner._ctbench_answer(result, case.question)
+
+    model = MissingFieldsFirst()
+    app, store = _app(tmp_path, model, validate_conclusion=validate)
+    case_id = "case:benchmark-fields"
+    result = await app.start(StartDiagnosisCommand(
+        case_id=case_id, scenario_id="scenario:direct", question="Does CE have the route?",
+        requested_read_devices=("CE",),
+    ))
+    assert result.status is CaseStatus.COMPLETED
+    assert result.diagnosis_result is not None and model.calls == 3
+    assert runner._ctbench_answer(result.diagnosis_result, case.question) == (
+        "CE;Vlanif120;interface IP error"
+    )
+    with store.transaction(write=False) as tx:
+        assert tx.get(case_id).diagnosis_result == result.diagnosis_result
+    proposal = result.diagnosis_result.proposal
+    [anchor] = proposal.anchors
+
+    def replace_anchor(**fields):
+        return result.diagnosis_result.model_copy(update={"proposal": proposal.model_copy(
+            update={"anchors": (anchor.model_copy(update=fields),)},
+        )})
+
+    with pytest.raises(ContractViolation, match="fault_port is required"):
+        runner._ctbench_answer(replace_anchor(fault_port=None), case.question)
+    with pytest.raises(ContractViolation, match="destination is required"):
+        runner._ctbench_answer(replace_anchor(fault_reason="blackhole route"), case.question)
+    route = replace_anchor(fault_reason="BLACKHOLE ROUTE", destination="192.0.2.1", fault_port=None)
+    assert runner._ctbench_answer(route, case.question) == "CE;192.0.2.1;blackhole route"

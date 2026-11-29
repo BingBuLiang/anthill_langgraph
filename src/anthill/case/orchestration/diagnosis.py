@@ -1140,6 +1140,7 @@ async def run_diagnosis(
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
     skill_registry: SkillRegistry | None = None,
+    validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
 ) -> CaseRunResult:
     store = trace.store
     budget_revision = 0
@@ -2296,6 +2297,8 @@ async def run_diagnosis(
                         {row.evidence_id: row for row in ledger.active_for_case(case.case_id)},
                         {row.observation_id: row for row in committed_observations},
                     )
+                    if validate_conclusion is not None:
+                        validate_conclusion(candidate_result)
                     payload["proposal"] = proposal.model_dump(mode="json")
                     payload["host_checks"] = [
                         check.model_dump(mode="json") for check in ready.checks
