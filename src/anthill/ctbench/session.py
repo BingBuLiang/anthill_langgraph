@@ -5,6 +5,8 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from pydantic import JsonValue
+
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
@@ -20,7 +22,9 @@ from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 PLATFORM = "huawei-vrp-ctbench"
-SCOPED_CONFIG = "display current-configuration interface Vlanif120"
+CONFIG_CAPTURE = "display current-configuration"
+SCOPED_INTERFACE = "Vlanif120"
+SCOPED_CONFIG = f"{CONFIG_CAPTURE} interface {SCOPED_INTERFACE}"
 Q1_DEVICES = frozenset({"CORE_SW_01", "CORE_SW_02"})
 Q1_COMMANDS = (
     "display vrrp verbose", "display ip interface brief", "display interface brief",
@@ -45,6 +49,24 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
             True, platform, "ctbench-q1-v1", command, normalized_command=normalized,
             output_format="text", command_family="ctbench_static_replay",
         )
+
+
+def _interface_capture(text: str) -> tuple[str, int, int] | None:
+    """Select one original interface block from the trusted full HTTP capture."""
+    lines = text.splitlines(keepends=True)
+    starts = [
+        i for i, line in enumerate(lines)
+        if line.rstrip().casefold() == f"interface {SCOPED_INTERFACE}".casefold()
+    ]
+    if len(starts) != 1:
+        return None
+    [start] = starts
+    end = start + 1
+    while end < len(lines) and lines[end].startswith((" ", "\t")):
+        end += 1
+    if end == start + 1:
+        return None
+    return "".join(lines[start:end]), start + 1, end
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,14 +121,17 @@ class CTBenchSession:
         ):
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
         api_device = self.api_devices[request.device]
+        source_command = CONFIG_CAPTURE if command == SCOPED_CONFIG else command
         reply = await self.client.request("/ip/api/agent/execute", {
-            "question_number": 1, "device_name": api_device, "command": command,
+            "question_number": 1, "device_name": api_device, "command": source_command,
         })
-        payload = {
+        payload: dict[str, JsonValue] = {
             **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
             "platform": PLATFORM, "executed_command": command,
             "http_status": reply.status,
         }
+        if command == SCOPED_CONFIG:
+            payload["source_command"] = source_command
         error = reply.error or ("OUTPUT_TRUNCATED" if reply.truncated else None)
         text: str | None = None
         if error is None:
@@ -115,7 +140,7 @@ class CTBenchSession:
             except (ValueError, RecursionError):
                 body = None
             if isinstance(body, dict) and body.get("device_name") == api_device and (
-                body.get("command_executed") == command
+                body.get("command_executed") == source_command
             ) and isinstance(body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
                     text = body["result"]
@@ -126,18 +151,31 @@ class CTBenchSession:
             if text is None and error is None:
                 error = "PERMISSION_DENIED" if reply.status == 403 else "CTBENCH_INVALID_RESPONSE"
 
+        if text is not None and command == SCOPED_CONFIG:
+            projection = _interface_capture(text)
+            if projection is None:
+                text = None
+                error = "CTBENCH_INTERFACE_CAPTURE_MISSING"
+            else:
+                text, start_line, end_line = projection
+                payload["capture_projection"] = {
+                    "interface": SCOPED_INTERFACE, "start_line": start_line, "end_line": end_line,
+                }
+
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
         refs = ()
+        http_digest = None
         if self.raw_outputs is not None:
             try:
                 if reply.body:
-                    payload["http_body_sha256"] = self.raw_outputs.put(reply.body)
+                    http_digest = self.raw_outputs.put(reply.body)
+                    payload["http_body_sha256"] = http_digest
                     payload["http_body_bytes"] = len(reply.body)
                     # This audit reference is deliberately not a model-readable
                     # stream: scoped responses may contain the full configuration.
                     payload["http_body_capture"] = {
-                        "digest": payload["http_body_sha256"],
+                        "digest": http_digest,
                         "captured_bytes": len(reply.body),
                         "capture_complete": not reply.truncated and reply.error is None,
                         "truncated": reply.truncated,
@@ -151,11 +189,11 @@ class CTBenchSession:
                     ),)
                     archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
                 elif (
-                    reply.body and command != SCOPED_CONFIG
+                    http_digest is not None and command != SCOPED_CONFIG
                     and error != "CTBENCH_INVALID_RESPONSE"
                 ):
                     refs = (RawOutputRef(
-                        stream="stderr", digest=payload["http_body_sha256"],
+                        stream="stderr", digest=http_digest,
                         captured_bytes=len(reply.body),
                         capture_complete=not reply.truncated and reply.error is None,
                         truncated=reply.truncated,

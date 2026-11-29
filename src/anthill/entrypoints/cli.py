@@ -17,7 +17,7 @@ r"""CLI：解析参数、校验输入、调用应用、展示结果。
 （缺症状、对象绑定不上、格式缺字段等）由该 Agent 补齐；它只返回候选，
 授权仍由 Host 核定。
 
- ``--case-id`` 只为**新 Case**指定标识，不表示恢复历史 Case；恢复使用独立的
+ 诊断时 ``--case-id`` 指定新 Case。仅修复时可用它选择历史 Case，恢复诊断使用
  ``resume --case-id``。
 """
 
@@ -39,9 +39,12 @@ from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
+from anthill.diagnosis.agents.registry import AgentRoleRegistry
+from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.scoping import ScopingAgent
-from anthill.entrypoints.bootstrap import build_application
+from anthill.entrypoints.bootstrap import build_application, build_repair_model
 from anthill.entrypoints.input import (
     ScenarioInput,
     interpret_scenario,
@@ -49,11 +52,24 @@ from anthill.entrypoints.input import (
     read_verification_plans,
     scenario_gaps,
 )
+from anthill.entrypoints.pipeline import (
+    configured_repair_task,
+    load_pipeline_config,
+    pipeline_stages,
+)
+from anthill.network.cli_policy import CommandSafetyPolicy
+from anthill.network.environment import LabEnvironment
+from anthill.repair.contracts import RepairTask
+from anthill.repair.workflow import RepairAudit, read_repair_run, run_repair
 
 
 def build_parser() -> argparse.ArgumentParser:
     r"""构造命令行解析器（标准库 argparse，不额外引入 CLI 框架）。"""
-    parser = argparse.ArgumentParser(prog="anthill", description="anthill RCA CLI")
+    parser = argparse.ArgumentParser(
+        prog="anthill",
+        description="Anthill diagnosis and repair CLI",
+        epilog="Pass pipeline options directly, e.g. anthill --input scenario.json --execute.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("doctor", help="Show Python and installed package versions")
@@ -113,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose.add_argument(
         "--case-id",
         default=None,
-        help="Optional explicit ID for a NEW Case (not for resuming a Case)",
+        help="Case ID for a new diagnosis or to select a Case in repair-only mode",
     )
     diagnose.add_argument(
         "--dotenv",
@@ -131,6 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="Actually invoke the wired Case application (otherwise preview only)",
+    )
+    diagnose.add_argument(
+        "--historical-only", action="store_true", help="Use only archived evidence during repair",
     )
     diagnose.add_argument(
         "--graph-dir", type=Path,
@@ -158,6 +177,22 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--graph-dir", type=Path, help="Output directory for --export-graphs")
     resume.add_argument("--config-epoch", help="Current Host-attested configuration epoch")
     resume.add_argument("--state-epoch", help="Current Host-attested state epoch")
+    repair = commands.add_parser("repair", help="Propose advisory repair from a completed Case")
+    repair.add_argument("--state-db", type=Path, required=True)
+    repair_mode = repair.add_mutually_exclusive_group(required=True)
+    repair_mode.add_argument("--case-id", help="Start a run from this completed diagnosis Case")
+    repair_mode.add_argument("--run-id", help="Read the persisted trace of an existing Repair Run")
+    repair.add_argument("--goal", help="Desired network behavior for a new repair run")
+    repair.add_argument(
+        "--change-device", action="append", default=[],
+        help="Explicit device scope for proposed changes (repeatable, required for a new run)",
+    )
+    repair.add_argument(
+        "--requirement", action="append", default=[],
+        help="Known requirement for the candidate (repeatable)",
+    )
+    repair.add_argument("--dotenv", type=Path, default=Path(".env"))
+    repair.add_argument("--model", help="Override the configured model for both repair roles")
     return parser
 
 
@@ -245,13 +280,29 @@ def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
 async def _diagnose(args: argparse.Namespace) -> int:
     r"""预览或执行一次诊断启动。"""
     scenario = read_scenario(args.input)
-    command = _command_from_args(args, scenario)
-    plans = read_verification_plans(args.plan) if args.plan is not None else ()
-    draft = interpret_scenario(scenario)
     if not args.execute:
+        command = _command_from_args(args, scenario)
+        plans = read_verification_plans(args.plan) if args.plan is not None else ()
+        draft = interpret_scenario(scenario)
         print(_preview(command, plans, draft, scenario_gaps(scenario, draft)))
         return 0
 
+    diagnose, repair = pipeline_stages(load_pipeline_config(args.dotenv))
+    if not (diagnose or repair):
+        print("Anthill diagnosis and repair are both disabled.")
+        return 0
+
+    # Initialization and scripted verification retain their existing development entry points.
+    repair = repair and (not diagnose or args.live_agents)
+    if repair and (args.state_db is None or scenario.repair is None):
+        raise ValueError("Pipeline repair requires --state-db and scenario repair.change_devices")
+    if not diagnose:
+        result = await _pipeline_repair(args, scenario, args.case_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    command = _command_from_args(args, scenario)
+    plans = read_verification_plans(args.plan) if args.plan is not None else ()
     agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
     app = build_application(
         plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
@@ -263,8 +314,28 @@ async def _diagnose(args: argparse.Namespace) -> int:
         for event in outcome.diagnosis_trace
     ):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
-    print(outcome.model_dump_json(indent=2))
+    if not repair:
+        print(outcome.model_dump_json(indent=2))
+        return 0
+    if outcome.status is not CaseStatus.COMPLETED or outcome.diagnosis_result is None:
+        print(outcome.model_dump_json(indent=2))
+        raise ValueError("Repair requires a completed diagnosis RCA")
+    result = await _pipeline_repair(args, scenario, outcome.case_id)
+    payload = outcome.model_dump(mode="json")
+    payload["repair"] = result
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
+
+
+async def _pipeline_repair(args: argparse.Namespace, scenario: ScenarioInput, case_id: str | None):
+    settings = scenario.repair
+    assert settings is not None and args.state_db is not None
+    task = configured_repair_task(
+        args.state_db, case_id=case_id, question=scenario.task.question,
+        change_devices=settings.change_devices, goal=settings.goal,
+        known_requirements=settings.known_requirements,
+    )
+    return await _run_repair_task(args, task, device_reads=not args.historical_only)
 
 
 def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
@@ -311,6 +382,44 @@ async def _resume(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _repair(args: argparse.Namespace) -> int:
+    if not args.state_db.is_file():
+        raise ValueError(f"state database does not exist: {args.state_db}")
+    if args.run_id is not None:
+        if args.goal is not None or args.change_device or args.requirement or args.model:
+            raise ValueError("--run-id reads an existing run and takes no new-run inputs")
+        result = read_repair_run(SQLiteDomainStore(args.state_db, read_only=True), args.run_id)
+    else:
+        if not args.goal or not args.change_device:
+            raise ValueError("new repair runs require --goal and at least one --change-device")
+        task = RepairTask(
+            case_id=args.case_id, goal=args.goal, change_devices=frozenset(args.change_device),
+            known_requirements=tuple(args.requirement),
+        )
+        result = await _run_repair_task(args, task)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+async def _run_repair_task(
+    args: argparse.Namespace, task: RepairTask, *, device_reads: bool = False,
+):
+    factory, allow_raw = build_repair_model(args.dotenv, args.model)
+
+    def announce(audit: RepairAudit, roles: AgentRoleRegistry) -> StructuredModel:
+        print(f"repair_run_id={audit.run_id}", file=sys.stderr, flush=True)
+        return factory(audit, roles)
+
+    async def connect_reader():
+        return await LabEnvironment.from_env(dotenv_path=args.dotenv).connect()
+
+    return await run_repair(
+        SQLiteDomainStore(args.state_db), task, announce, allow_raw_output=allow_raw,
+        connect_reader=connect_reader if device_reads else None,
+        read_commands=CommandSafetyPolicy.safe_examples() if device_reads else (),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     r"""CLI 入口；``asyncio.run`` 只在此边界调用一次。
 
@@ -320,11 +429,16 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         进程退出码：0 成功，2 输入/配置/领域错误，130 中断。
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0].startswith("--") and argv[0] != "--help":
+        # Pipeline options may be used directly without selecting the legacy entry point.
+        argv = ["diagnose", *argv]
     args = build_parser().parse_args(argv)
     if args.command == "doctor":
         return _doctor()
     try:
-        return asyncio.run(_resume(args) if args.command == "resume" else _diagnose(args))
+        handlers = {"diagnose": _diagnose, "resume": _resume, "repair": _repair}
+        return asyncio.run(handlers[args.command](args))
     except KeyboardInterrupt:
         print("anthill: interrupted", file=sys.stderr)
         return 130

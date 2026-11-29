@@ -1,0 +1,10 @@
+id = "repair.analysis"
+version = 2
+name = "Repair Analysis Agent"
+description = "Evaluate the impact of a fixed proposed configuration revision"
+model = "deepseek-flash"
+capabilities = ["repair_analysis"]
+tool_tags = []
+max_turns = 8
+max_seconds = 90
+prompt_file = "analysis.md"

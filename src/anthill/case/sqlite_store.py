@@ -220,6 +220,11 @@ class DomainTransaction:
         row = self._one("SELECT payload FROM cases WHERE case_id = ?", case_id)
         return CaseRecord.model_validate_json(row["payload"])
 
+    def case_ids(self) -> tuple[str, ...]:
+        return tuple(row["case_id"] for row in self._db.execute(
+            "SELECT case_id FROM cases ORDER BY case_id"
+        ))
+
     def create(self, case: CaseRecord) -> None:
         if case.revision != 0 or case.status is not CaseStatus.CREATED or case.diagnosis_result:
             raise ContractViolation("a new Case must have status CREATED and revision 0")
@@ -685,6 +690,67 @@ class DomainTransaction:
             (case_id,),
         )
         return tuple(loads(row["payload"]) for row in rows)
+
+    def create_repair_run(
+        self, run_id: str, case_id: str, case_revision: int, header: dict[str, JsonValue],
+    ) -> None:
+        case = self.get(case_id)
+        if (
+            case.status is not CaseStatus.COMPLETED or case.diagnosis_result is None
+            or case.revision != case_revision
+        ):
+            raise ContractViolation("REPAIR_DIAGNOSIS_CHANGED")
+        self._db.execute(
+            "INSERT INTO repair_runs (run_id, case_id, payload) VALUES (?, ?, ?)",
+            (run_id, case_id, dumps(header, sort_keys=True)),
+        )
+
+    def append_repair_event(
+        self,
+        run_id: str,
+        *,
+        expected_sequence: int,
+        candidate_revision: int,
+        kind: str,
+        payload: dict[str, JsonValue],
+    ) -> None:
+        next_revision = candidate_revision + int(kind == "candidate")
+        if kind == "analysis" and candidate_revision == 0:
+            raise ContractViolation("REPAIR_ANALYSIS_WITHOUT_CANDIDATE")
+        updated = self._db.execute(
+            """UPDATE repair_runs SET sequence = sequence + 1, candidate_revision = ?, finished = ?
+               WHERE run_id = ? AND sequence = ? AND candidate_revision = ? AND finished = 0""",
+            (next_revision, int(kind == "stopped"), run_id, expected_sequence, candidate_revision),
+        )
+        if updated.rowcount != 1:
+            raise ContractViolation("REPAIR_RUN_OR_CANDIDATE_CHANGED")
+        event = {
+            "kind": kind,
+            "recorded_at": datetime.now(UTC).isoformat(),
+            "candidate_revision": next_revision or None,
+            "payload": payload,
+        }
+        self._db.execute(
+            "INSERT INTO repair_events VALUES (?, ?, ?)",
+            (run_id, expected_sequence + 1, dumps(event, sort_keys=True)),
+        )
+
+    def repair_run(self, run_id: str) -> dict[str, JsonValue]:
+        row = self._one(
+            "SELECT payload, case_id, finished FROM repair_runs WHERE run_id = ?", run_id,
+        )
+        events = [
+            loads(event["payload"]) for event in self._db.execute(
+                "SELECT payload FROM repair_events WHERE run_id = ? ORDER BY sequence", (run_id,),
+            )
+        ]
+        return {
+            "run_id": run_id,
+            "case_id": row["case_id"],
+            "state": "FINISHED" if row["finished"] else "INCOMPLETE",
+            "input": loads(row["payload"]),
+            "events": events,
+        }
 
     def scoping_results(self, case_id: str) -> tuple[ScopingResult, ...]:
         """Read committed results from the existing diagnosis event log."""

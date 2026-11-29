@@ -1,0 +1,10 @@
+id = "repair.synthesis"
+version = 2
+name = "Repair Synthesis Agent"
+description = "Propose goal-driven configuration changes for an existing diagnosis"
+model = "deepseek-flash"
+capabilities = ["repair_synthesis"]
+tool_tags = []
+max_turns = 8
+max_seconds = 90
+prompt_file = "synthesis.md"

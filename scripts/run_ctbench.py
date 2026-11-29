@@ -1,15 +1,15 @@
-"""Run the current anthill diagnosis runtime against the CTBench Q1 replay API."""
+"""Run CTBench Q1 diagnosis, advisory repair, or both."""
 import argparse
 import asyncio
 import json
+import sys
 from datetime import datetime
-from os import environ
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from dotenv import dotenv_values
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -17,21 +17,34 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.contracts.enums import CaseStatus
+from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.session import Q1_COMMANDS, Q1_DEVICES, CTBenchEnvironment
 from anthill.diagnosis.agents.structured import verification_model_call
+from anthill.entrypoints.bootstrap import build_repair_model
+from anthill.entrypoints.pipeline import (
+    configured_repair_task,
+    load_pipeline_config,
+    pipeline_stages,
+)
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.raw_outputs import RawOutputStore
+from anthill.repair.workflow import run_repair
+
+Q1_CASE_PREFIX = "case:ctbench-q1:"
+# Explicit proposal scope of this benchmark runner, independent of model-selected fault targets.
+Q1_CHANGE_DEVICES = frozenset({"CORE_SW_01"})
 
 REPLAY_GUIDANCE = (
     "\nCTBench Q1 returns static Huawei VRP captures over HTTP. "
     "READ_CLI is the only observation operation. The permitted command strings are "
     + ", ".join(Q1_COMMANDS)
-    + ". The interface configuration command projects addressing and reviewed VRRP "
-    "lines; it cannot prove absence of an omitted configuration feature. "
+    + ". The interface configuration command projects one interface block from the captured "
+    "configuration. The full capture is not available as an agent command. "
     "Reuse current observations through EvidenceAccess rather than reissuing a static replay. "
     "For search use stdout, current observation_ids and a literal query. For read specify "
     "stdout and exactly one of line (1-based) or byte_range ([start, end)). "
@@ -45,11 +58,15 @@ REPLAY_GUIDANCE = (
     "when the question can be assessed from permitted replay material. "
     "For a reported two-peer disagreement, compare authorized runtime and interface "
     "configuration observations on both peers, including their interface addresses, "
-    "before attributing a fault when these captures are available. A projection that omits "
+    "before attributing a fault when these captures are available. For a dual-master VLANIF, "
+    "explicitly read display ip interface brief on both authorized peers and compare the real "
+    "interface addresses separately from the virtual address. A projection that omits "
     "a feature cannot establish that it is absent; compare runtime values instead. "
     "Choose the fault reason from the category corresponding to the selected record shape "
     "and the observed fault, not an unrelated category. "
-    "The replay establishes the recorded values and states. Keep actual causation pending if the replay has no observation of the operating mechanism. A captured CLI output is not a deterministic Finding or evidence of current live state."
+    "The replay establishes the recorded values and states. Keep actual causation pending if the "
+    "replay has no observation of the operating mechanism. A captured CLI output is not a "
+    "deterministic Finding or evidence of current live state."
 )
 
 
@@ -74,37 +91,36 @@ class CTBenchModel(OpenAIStructuredModel):
             call.instructions = original
 
 
-async def run(args: argparse.Namespace, directory: Path) -> int:
-    case = CTBenchCase.load(args.input)
-    if case.question_number != 1:
-        raise ValueError("This runner supports CTBench Q1")
+def _replay_environment(args: argparse.Namespace) -> CTBenchEnvironment:
     endpoint = urlsplit(args.server)
     if endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("CTBench Q1 replay must use a loopback endpoint")
-    environment = CTBenchEnvironment(CTBenchClient(args.server, timeout=args.timeout))
-    case_id = f"case:ctbench-q1:{uuid4().hex}"
-    (directory / "public_question.json").write_text(
-        json.dumps(case.public_payload(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-    )
+    return CTBenchEnvironment(CTBenchClient(args.server, timeout=args.timeout))
 
-    if args.probe:
-        device, command = args.probe
-        archive = RawOutputStore(directory / "outputs", case_id)
-        session = (await environment.connect()).with_raw_outputs(archive)
-        result = await session.read(ReadRequest(
-            request_id=f"probe:{uuid4().hex}", case_id=case_id, device=device.upper(),
-            operation=READ_CLI, args={"command": command},
-        ))
-        print(result.model_dump_json(indent=2))
-        if args.search and result.raw_output_refs:
-            [ref] = result.raw_output_refs
-            hits = archive.search(
-                ref.digest, ref.captured_bytes, args.search.encode(), 0, ref.captured_bytes,
-            )
-            print(hits)
-        return 0 if result.status.value == "SUCCEEDED" else 2
 
-    config = {**dotenv_values(args.dotenv), **environ}
+async def _probe(args: argparse.Namespace, directory: Path) -> int:
+    device, command = args.probe
+    case_id = Q1_CASE_PREFIX + uuid4().hex
+    archive = RawOutputStore(directory / "outputs", case_id)
+    session = (await _replay_environment(args).connect()).with_raw_outputs(archive)
+    result = await session.read(ReadRequest(
+        request_id=f"probe:{uuid4().hex}", case_id=case_id, device=device.upper(),
+        operation=READ_CLI, args={"command": command},
+    ))
+    print(result.model_dump_json(indent=2))
+    if args.search and result.raw_output_refs:
+        [ref] = result.raw_output_refs
+        hits = archive.search(
+            ref.digest, ref.captured_bytes, args.search.encode(), 0, ref.captured_bytes,
+        )
+        print(hits)
+    return 0 if result.status.value == "SUCCEEDED" else 2
+
+
+async def _diagnose(
+    args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
+    config: dict[str, str | None],
+) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
         raise ValueError("OPENAI_API_KEY is required for model diagnosis")
@@ -115,27 +131,71 @@ async def run(args: argparse.Namespace, directory: Path) -> int:
         )
 
     app = VerificationCaseApplication(
-        environment=environment, capabilities=CapabilityRegistry(()), discovery_reads=0,
+        environment=_replay_environment(args), capabilities=CapabilityRegistry(()),
+        discovery_reads=0,
         host_policy=HostPolicy(
             readable_devices=Q1_DEVICES, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),
         ),
-        domain_store=SQLiteDomainStore(directory / "state.sqlite3"),
+        domain_store=store,
         allow_model_raw_output=True, model_factory=backend, initial_scoping=InitialScopingLimits(),
     )
-    result = await app.start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id=case.scenario_id, question=case.question,
+    return await app.start(StartDiagnosisCommand(
+        case_id=Q1_CASE_PREFIX + uuid4().hex, scenario_id=case.scenario_id, question=case.question,
         requested_read_devices=set(Q1_DEVICES),
     ))
-    (directory / "result.json").write_text(
-        result.model_dump_json(indent=2) + "\n", encoding="utf-8",
+
+
+async def run(
+    args: argparse.Namespace, directory: Path, config: dict[str, str | None],
+    *, diagnose: bool, repair: bool,
+) -> int:
+    case = CTBenchCase.load(args.input)
+    if case.question_number != 1:
+        raise ValueError("This runner supports CTBench Q1")
+    (directory / "public_question.json").write_text(
+        json.dumps(case.public_payload(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
-    print(f"case_id={case_id} status={result.status.value}")
-    print(result.rendered_answer)
-    return 0 if result.status.value != "FAILED" else 2
+    if args.probe:
+        return await _probe(args, directory)
+
+    case_id = None
+    db_path = args.state_db or directory / "state.sqlite3"
+    if diagnose:
+        result = await _diagnose(args, case, SQLiteDomainStore(db_path), config)
+        (directory / "result.json").write_text(
+            result.model_dump_json(indent=2) + "\n", encoding="utf-8",
+        )
+        print(f"case_id={result.case_id} status={result.status.value}", flush=True)
+        print(result.rendered_answer, flush=True)
+        if not repair:
+            return 2 if result.status is CaseStatus.FAILED else 0
+        if result.status is not CaseStatus.COMPLETED or result.diagnosis_result is None:
+            raise ValueError("CTBench repair requires a completed diagnosis RCA")
+        case_id = result.case_id
+
+    # Check the preexisting Case before migration, model setup or repair dispatch.
+    task = configured_repair_task(
+        db_path, case_id=case_id, question=case.question, change_devices=Q1_CHANGE_DEVICES,
+        case_prefix=Q1_CASE_PREFIX,
+    )
+    factory, allow_raw_output = build_repair_model(args.dotenv, args.model)
+    outcome = await run_repair(
+        SQLiteDomainStore(db_path), task, factory, allow_raw_output=allow_raw_output,
+        connect_reader=None if args.historical_only else _replay_environment(args).connect,
+        read_commands=Q1_COMMANDS if not args.historical_only else (),
+    )
+    trace_path = directory / "repair-run.json"
+    trace_json = json.dumps(outcome, ensure_ascii=False, indent=2)
+    trace_path.write_text(trace_json + "\n", encoding="utf-8")
+    print(f"repair_run_id={outcome['run_id']} state_db={db_path.resolve()}", flush=True)
+    print(f"repair_trace={trace_path.resolve()}", flush=True)
+    print(trace_json)
+    return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -145,11 +205,37 @@ def main() -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--state-db", type=Path, help="Existing diagnosis DB in repair-only mode")
+    parser.add_argument(
+        "--historical-only", action="store_true", help="Use only archived evidence during repair",
+    )
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        config = load_pipeline_config(args.dotenv)
+        diagnose, repair = (False, False) if args.probe else pipeline_stages(config)
+        if args.state_db is not None and (args.probe or diagnose or not repair):
+            raise ValueError("--state-db is only for repair-only mode")
+        if not (args.probe or diagnose or repair):
+            print("CTBench diagnosis and repair are both disabled.")
+            return 0
+        if repair and not diagnose and (args.state_db is None or not args.state_db.is_file()):
+            raise ValueError(
+                "Repair-only mode requires --state-db pointing to an existing SQLite DB"
+            )
+        return _run_in_directory(args, root, config, diagnose=diagnose, repair=repair)
+    except (DomainError, OSError, ValueError, SQLiteError) as exc:
+        print(f"ctbench: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_in_directory(
+    args: argparse.Namespace, root: Path, config: dict[str, str | None],
+    *, diagnose: bool, repair: bool,
+) -> int:
     directory = args.run_dir
     if directory is None:
         run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -161,7 +247,7 @@ def main() -> int:
             raise
         directory = Path(mkdtemp(prefix=f"{directory.name}-", dir=directory.parent))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
-    return asyncio.run(run(args, directory))
+    return asyncio.run(run(args, directory, config, diagnose=diagnose, repair=repair))
 
 
 if __name__ == "__main__":

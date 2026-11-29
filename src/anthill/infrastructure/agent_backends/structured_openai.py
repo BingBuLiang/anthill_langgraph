@@ -8,14 +8,13 @@ from asyncio import sleep, timeout
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json, to_jsonable_python
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
@@ -168,17 +167,25 @@ def _parse_model_json(raw: str) -> tuple[str, str | None]:
         raise invalid_output((detail,)) from None
 
 
+class ModelTrace(Protocol):
+    @property
+    def case_id(self) -> str: ...
+
+    def append(self, kind: str, payload: dict[str, JsonValue]) -> None: ...
+
+
 class OpenAIStructuredModel:
     manages_verification_dispatch = True
 
     def __init__(
         self,
-        trace: DiagnosisTrace,
+        trace: ModelTrace,
         *,
         api_key: str | None,
         base_url: str | None,
         model: str | None,
         local_debug_dir: Path | None = None,
+        roles: AgentRoleRegistry | None = None,
     ) -> None:
         self._trace = trace
         self._api_key = api_key
@@ -188,7 +195,7 @@ class OpenAIStructuredModel:
             LocalModelDebugArchive(local_debug_dir, trace.case_id, api_key)
             if local_debug_dir is not None else None
         )
-        self._roles = AgentRoleRegistry.from_package()
+        self._roles = roles if roles is not None else AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: MAX_CALLS})
         self._deadline = monotonic() + MAX_CASE_SECONDS
         self._case_budget_bound = False

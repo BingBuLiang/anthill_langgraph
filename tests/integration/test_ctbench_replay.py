@@ -7,7 +7,7 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
-from anthill.ctbench.session import SCOPED_CONFIG, CTBenchEnvironment
+from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
 from anthill.network.raw_outputs import RawOutputStore
 
 
@@ -29,14 +29,16 @@ class ReplayClient(CTBenchClient):
         else:
             assert payload == {
                 "question_number": 1, "device_name": "Core_SW_01",
-                "command": SCOPED_CONFIG,
+                "command": CONFIG_CAPTURE,
             }
             body = {
-                "status": "success", "command_executed": SCOPED_CONFIG,
+                "status": "success", "command_executed": CONFIG_CAPTURE,
                 "device_name": "Core_SW_02" if self.mismatched else "Core_SW_01",
                 "result": (
+                    "sysname Core_SW_01\n#\n"
                     "interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n"
                     " vrrp vrid 1 virtual-ip 192.0.2.254\n"
+                    "#\ninterface Vlanif121\n description outside the approved scope\n"
                 ),
             }
         return HTTPReply(200, json.dumps(body).encode())
@@ -61,6 +63,10 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
         assert not observation.raw_output_refs
     else:
         assert observation.status == ObservationStatus.SUCCEEDED
+        assert observation.payload["source_command"] == CONFIG_CAPTURE
+        assert observation.payload["capture_projection"] == {
+            "interface": "Vlanif120", "start_line": 3, "end_line": 5,
+        }
         [stdout] = observation.raw_output_refs
         window = archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes)
         assert window.data == (

@@ -1,6 +1,6 @@
 """Composition root for initialization, scripted verification and live diagnosis."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from os import environ
 from pathlib import Path
 
@@ -11,9 +11,11 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.goals import VerificationTurnProposal
+from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
+from anthill.repair.workflow import RepairAudit
 
 
 def build_application(
@@ -74,3 +76,20 @@ def build_application(
         initial_scoping=InitialScopingLimits() if live_agents and initial_scoping else None,
         trace_action_tags=trace_action_tags or (trace_config.get("TRACE_ACTION_TAGS") or "").strip().lower() in {"1", "true"},
     )
+
+
+def build_repair_model(
+    dotenv_path: Path, model: str | None,
+) -> tuple[Callable[[RepairAudit, AgentRoleRegistry], OpenAIStructuredModel], bool]:
+    config = {**dotenv_values(dotenv_path), **environ}
+    api_key = config.get("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("OPENAI_API_KEY is required for model-backed repair")
+
+    def factory(audit: RepairAudit, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
+        return OpenAIStructuredModel(
+            audit, api_key=api_key, base_url=config.get("OPENAI_BASE_URL"),
+            model=model, roles=roles,
+        )
+
+    return factory, config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1"

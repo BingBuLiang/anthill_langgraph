@@ -76,6 +76,16 @@ def test_doctor_reports_python_and_packages(capsys) -> None:
     assert "langgraph: " in out
 
 
+def test_pipeline_options_run_without_subcommand(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ANTHILL_DIAGNOSE", raising=False)
+    monkeypatch.delenv("ANTHILL_REPAIR", raising=False)
+    (tmp_path / ".env").write_text("ANTHILL_DIAGNOSE=false\nANTHILL_REPAIR=false\n")
+    scenario = scenario_file(tmp_path, question="Destination unreachable")
+    assert main(["--execute", "--live-agents", "--input", str(scenario)]) == 0
+    assert "diagnosis and repair are both disabled" in capsys.readouterr().out
+
+
 def test_preview_prints_command_without_lab(tmp_path, capsys, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
 
