@@ -60,11 +60,6 @@ _PS_FORMAT: Final = (
     '[{{json .Names}},{{json (.Label "containerlab")}},{{json (.Label "clab-node-name")}}]'
 )
 
-# 容器内 vtysh 缺少 /etc/frr/vtysh.conf 时只会打印该提示，不改变命令结果。
-_MISSING_VTYSH_CONFIG: Final = (
-    b"% Can't open configuration file /etc/frr/vtysh.conf due to 'No such file or directory'."
-)
-
 _CONNECTION_ERRORS: Final = (
     b"error during connect",
     b"cannot connect to the docker daemon",
@@ -572,7 +567,7 @@ class DockerExecTransport:
             stdout,
             stderr,
             exit_code,
-            self._classify(exit_code, stdout, stderr, timed_out, truncated),
+            self._classify(exit_code, stderr, timed_out, truncated),
             truncated,
             stdout_truncated,
             stderr_truncated,
@@ -580,20 +575,15 @@ class DockerExecTransport:
 
     @staticmethod
     def _classify(
-        exit_code: int | None, stdout: bytes, stderr: bytes, timed_out: bool, truncated: bool
+        exit_code: int | None, stderr: bytes, timed_out: bool, truncated: bool
     ) -> str:
         if timed_out:
             return "TIMEOUT"
         if truncated:
             return "OUTPUT_TRUNCATED"
-        diagnostic = (stderr + b"\n" + stdout[:1024]).lower()
-        warning_only = stderr.strip() == _MISSING_VTYSH_CONFIG
-        if (
-            exit_code == 0
-            and (not stderr.strip() or warning_only)
-            and not stdout.lstrip().startswith(b"%")
-        ):
+        if exit_code == 0:
             return "SUCCESS"
+        diagnostic = stderr.lower()
         if b"no such object" in diagnostic or b"no such container" in diagnostic:
             return "TARGET_NOT_FOUND"
         if any(marker in diagnostic for marker in _CONNECTION_ERRORS):

@@ -2,9 +2,10 @@
 
 import os
 import re
+import sqlite3
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -83,6 +84,57 @@ class RawOutputStore:
         ):
             yield base
 
+    def _request_db(self) -> sqlite3.Connection:
+        # Keep this index beside, but independent from, existing content blobs.
+        try:
+            with self._base(create=True):
+                pass
+            path = self._root / self._case / "requests.sqlite3"
+            if path.is_symlink():
+                raise RawOutputError("REQUEST_STORE_UNSAFE")
+            db = sqlite3.connect(path, timeout=10)
+            os.chmod(path, 0o600)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS requests "
+                "(request_id TEXT PRIMARY KEY, request TEXT NOT NULL, observation TEXT)"
+            )
+            db.commit()
+            return db
+        except (OSError, sqlite3.Error) as exc:
+            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
+
+    def reserve_request(self, request_id: str, request: str) -> tuple[bool, str | None]:
+        """Reserve once, or return the durable result; incomplete reservations fail closed."""
+        try:
+            with closing(self._request_db()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT request, observation FROM requests WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if row is None:
+                    db.execute("INSERT INTO requests VALUES (?, ?, NULL)", (request_id, request))
+                    return True, None
+                if row[0] != request:
+                    raise ContractViolation(f"conflicting request ID: {request_id}")
+                return False, row[1]
+        except sqlite3.Error as exc:
+            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
+
+    def complete_request(self, request_id: str, request: str, observation: str) -> None:
+        try:
+            with closing(self._request_db()) as db, db:
+                cursor = db.execute(
+                    "UPDATE requests SET observation=? "
+                    "WHERE request_id=? AND request=? AND observation IS NULL",
+                    (observation, request_id, request),
+                )
+                if cursor.rowcount != 1:
+                    raise RawOutputError("REQUEST_RESERVATION_LOST")
+        except sqlite3.Error as exc:
+            raise RawOutputError("REQUEST_STORE_UNAVAILABLE") from exc
+
     @staticmethod
     def _read(
         blob_dir: int, digest: str, size: int, account: Callable[[int], None] | None = None,
@@ -120,8 +172,6 @@ class RawOutputStore:
             os.unlink(temp, dir_fd=blob_dir)
 
     def put(self, data: bytes) -> str:
-        if len(data) > MAX_CAPTURE_BYTES:
-            raise RawOutputError("RAW_OUTPUT_CAPTURE_LIMIT")
         digest = sha256(data).hexdigest()
         try:
             with self._base(create=True) as base, _directory(
@@ -146,7 +196,7 @@ class RawOutputStore:
     ) -> bytes:
         if (
             not isinstance(digest, str) or not _SHA256.fullmatch(digest)
-            or type(size) is not int or not 0 <= size <= MAX_CAPTURE_BYTES
+            or type(size) is not int or size < 0
         ):
             raise RawOutputError("RAW_OUTPUT_INVALID_REFERENCE")
         try:
@@ -180,7 +230,7 @@ class RawOutputStore:
         """
         if (
             not isinstance(digest, str) or not _SHA256.fullmatch(digest)
-            or type(size) is not int or not 0 <= size <= MAX_CAPTURE_BYTES
+            or type(size) is not int or size < 0
         ):
             raise RawOutputError("OBSERVATION_ARCHIVE_INVALID_REF")
         try:

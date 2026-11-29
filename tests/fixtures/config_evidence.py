@@ -1,12 +1,4 @@
-r"""P0 配置证据生产链路的共享测试原料。
-
-本模块是**真实生产代码**（`compile_read` / `parse_read` / `containerlab_capabilities` /
-`ObservationInterpreter` / `DevcountConfigCapability`）的薄壳，绝不手造
-`EvidenceRecord`：所有记录都从一次 `READ_DEVICE_CONFIG` 回显经 Slicer 派生而来，
-与 `tests/e2e/test_config_evidence_e2e.py` 的真实 Containerlab 输出同构
-（`tests/unit/test_device_config_capability.py` 的 `_SAMPLE_BGP_RAW` 即真实回显
-的注释化镜像，e2e 守护其行数 = 38 / banner_offset = 3 / 版本 = 8.4_git）。
-"""
+"""Structured configuration fixtures for evidence and historical-record tests."""
 
 from datetime import UTC, datetime
 
@@ -15,7 +7,7 @@ from anthill.contracts.network import ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
-from anthill.network.frr import compile_read, parse_read
+from anthill.network.frr import compile_read, config_body_digest
 
 #: 与真实 Containerlab CE 的 ``vtysh -d bgpd -c show running-config bgp`` 回显同构的
 #: 规范化输入镜像（banner 3 行 → ``banner_offset == 3``，38 行正文，frr 8.4_git，
@@ -68,7 +60,6 @@ SAMPLE_BGP_RAW = (
 
 
 def sample_config_payload(*, device: str = "CE", section: str = "bgp") -> dict:
-    r"""用真实生产解析器把 `SAMPLE_BGP_RAW` 编成 `ConfigSnapshotResponse` 载荷。"""
     request = ReadRequest(
         request_id="cfg-sample",
         case_id="case-sample",
@@ -76,8 +67,7 @@ def sample_config_payload(*, device: str = "CE", section: str = "bgp") -> dict:
         operation=READ_DEVICE_CONFIG,
         args={"section": section},
     )
-    command = compile_read(request)
-    return parse_read(command, SAMPLE_BGP_RAW)
+    return _snapshot_fixture(request, SAMPLE_BGP_RAW)
 
 
 def produce_sample_records(
@@ -95,7 +85,7 @@ def produce_sample_records(
 
 
 def produce_config_material(raw, case_id, observation_id, device, *, collected_at=None):
-    """Interpret FRR output using the production capability and return observation plus evidence."""
+    """Exercise the evidence layer with a structured historical observation fixture."""
     capabilities = containerlab_capabilities()
     request = ReadRequest(
         request_id="cfg-sample",
@@ -104,7 +94,7 @@ def produce_config_material(raw, case_id, observation_id, device, *, collected_a
         operation=READ_DEVICE_CONFIG,
         args={"section": "bgp"},
     )
-    payload = parse_read(compile_read(request), raw) | {"config_epoch": "C1", "state_epoch": "S1"}
+    payload = _snapshot_fixture(request, raw) | {"config_epoch": "C1", "state_epoch": "S1"}
     interpreter = ObservationInterpreter(capabilities)
     observation = ObservationRecord(
         observation_id=observation_id,
@@ -119,3 +109,20 @@ def produce_config_material(raw, case_id, observation_id, device, *, collected_a
     )
     result = interpreter.interpret_result(request, observation)
     return observation, result.records
+
+
+def _snapshot_fixture(request, source):
+    command = compile_read(request)
+    before, _, body = source.decode().partition("Current configuration:\n")
+    lines = tuple(body.splitlines())
+    return {
+        "section": request.args["section"],
+        "view": "bgpd" if command.daemon else "integrated-vtysh",
+        "daemon": command.daemon,
+        "command": " ".join(command.argv()),
+        "raw_lines": lines,
+        "banner_offset": before.count("\n") + 1,
+        "source_config_digest": config_body_digest(lines),
+        "completeness": "COMPLETE" if lines and lines[-1] == "end" else "PARTIAL",
+        "platform_version": "8.4_git",
+    }

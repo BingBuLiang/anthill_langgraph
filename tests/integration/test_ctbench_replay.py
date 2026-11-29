@@ -1,4 +1,4 @@
-"""The native CTBench gateway keeps replay provenance and scopes model-visible config."""
+"""The native CTBench gateway archives the exact output of a scoped command."""
 import json
 
 import pytest
@@ -29,16 +29,14 @@ class ReplayClient(CTBenchClient):
         else:
             assert payload == {
                 "question_number": 1, "device_name": "Core_SW_01",
-                "command": "display current-configuration",
+                "command": SCOPED_CONFIG,
             }
             body = {
-                "status": "success", "command_executed": "display current-configuration",
+                "status": "success", "command_executed": SCOPED_CONFIG,
                 "device_name": "Core_SW_02" if self.mismatched else "Core_SW_01",
                 "result": (
                     "interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n"
                     " vrrp vrid 1 virtual-ip 192.0.2.254\n"
-                    " vrrp vrid 1 authentication-mode simple private\n"
-                    "#\ninterface Vlanif121\n ip address 198.51.100.1 255.255.255.0\n"
                 ),
             }
         return HTTPReply(200, json.dumps(body).encode())
@@ -74,3 +72,46 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
         denied = request.model_copy(update={"args": {"command": "display current-configuration"}})
         await session.read(denied)
     assert len(client.requests) == 3
+
+
+@pytest.mark.parametrize("reply, code, truncated", [
+    (HTTPReply(0, b"", error="CONNECTION_FAILED"), "CONNECTION_FAILED", False),
+    (HTTPReply(200, b'{"partial":', truncated=True), "OUTPUT_TRUNCATED", True),
+    (HTTPReply(422, json.dumps({"device_name": "Core_SW_01", "command_executed":
+        "display vlan", "result": "missing", "reason": "File missing"}).encode()),
+     "CTBENCH_CAPTURE_MISSING", False),
+])
+async def test_failure_status_and_captured_bytes_are_preserved(tmp_path, reply, code, truncated):
+    client = ReplayClient()
+    session = await CTBenchEnvironment(client).connect()
+    async def respond(path, payload=None):
+        return reply
+    client.request = respond
+    archive = RawOutputStore(tmp_path / "outputs", "case:ctbench")
+    request = ReadRequest(request_id="request:failed", case_id="case:ctbench", device="CORE_SW_01",
+        operation=READ_CLI, args={"command": "display vlan"})
+    result = await session.with_raw_outputs(archive).read(request)
+    assert result.status != ObservationStatus.SUCCEEDED
+    assert result.error_code == code and result.truncated == truncated
+    if reply.body:
+        [ref] = result.raw_output_refs
+        assert archive._verified(ref.digest, ref.captured_bytes) == reply.body
+        assert ref.truncated == truncated
+
+
+async def test_large_response_is_archived_in_full(tmp_path):
+    client = ReplayClient()
+    session = await CTBenchEnvironment(client).connect()
+    text = "x" * (1024 * 1024 + 7)
+    reply = HTTPReply(200, json.dumps({"device_name": "Core_SW_01", "command_executed":
+        "display vlan", "result": text, "status": "success"}).encode())
+    async def respond(path, payload=None):
+        return reply
+    client.request = respond
+    archive = RawOutputStore(tmp_path / "outputs", "case:ctbench")
+    request = ReadRequest(request_id="request:large", case_id="case:ctbench", device="CORE_SW_01",
+        operation=READ_CLI, args={"command": "display vlan"})
+    result = await session.with_raw_outputs(archive).read(request)
+    [ref] = result.raw_output_refs
+    assert archive._verified(ref.digest, ref.captured_bytes) == text.encode()
+    assert archive._verified(result.payload["http_body_sha256"], len(reply.body)) == reply.body

@@ -113,6 +113,13 @@ _OUTPUT_CUE = re.compile(
     r"|no extra characters",
     re.IGNORECASE,
 )
+_SYMPTOM_OUTPUT_EXAMPLE = re.compile(
+    r"^\s*(?:fault root causes? include\s*[:：]|"
+    r"(?:route|port) fault examples?\s*[:：]|"
+    r"[A-Za-z0-9_-]+;(?:\d{1,3}(?:\.\d{1,3}){3}|"
+    r"[A-Za-z][A-Za-z-]*\d+(?:/\d+)*);[^;\n]+\s*$)",
+    re.IGNORECASE,
+)
 # 出现在“字段列表”位置却只是普通英文词的记号，说明这不是格式定义。
 _FIELD_STOPWORDS = frozenset(
     {
@@ -593,6 +600,8 @@ def _symptoms(sentences: Iterable[str]) -> list[ReportedSymptom]:
     symptoms: list[ReportedSymptom] = []
     seen: set[str] = set()
     for sentence in sentences:
+        if _OUTPUT_CUE.search(sentence) or _SYMPTOM_OUTPUT_EXAMPLE.search(sentence):
+            continue
         if _symptom_label(sentence) is None:
             continue
         description = sentence[:500]
@@ -807,6 +816,21 @@ def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:
     ]
     field_sets: list[tuple[str, ...]] = []
     delimiter: str | None = None
+    # Natural-language format labels can contain spaces; do not mistake fragments
+    # such as "node;destination" for the complete requested field list.
+    labels = {
+        "fault node": "fault-node", "destination ip": "destination-IP",
+        "fault port": "fault-port", "fault root cause": "fault-reason",
+    }
+    for match in re.finditer(r"output format\s*:\s*([^\n.]+)", text, re.IGNORECASE):
+        parts = [part.strip().casefold() for part in match.group(1).split(";")]
+        if len(parts) >= 2 and all(part in labels for part in parts):
+            fields = tuple(labels[part] for part in parts)
+            if fields not in field_sets:
+                field_sets.append(fields)
+                delimiter = ";"
+    if field_sets:
+        groups = []
     for group in groups:
         separator = ";" if ";" in group else "|"
         fields = tuple(part.strip() for part in group.split(separator) if part.strip())
@@ -847,7 +871,7 @@ def _output_spec(text: str) -> tuple[OutputSpec | None, tuple[str, ...]]:
             delimiter=delimiter,
             allowed_fault_reasons=reasons,
             one_fault_per_line=bool(
-                re.search(r"\bone line\b|\bper line\b|每行|一行", text, re.IGNORECASE)
+                re.search(r"\bone line\b|\bper line\b|\beach line\b|每行|一行", text, re.IGNORECASE)
             ),
             formatting_constraints=constraints,
             alternate_field_sets=tuple(field_sets[1:]),

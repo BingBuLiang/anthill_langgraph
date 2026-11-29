@@ -450,7 +450,7 @@ def build_explanation_graph(
             epoch_match=finding.get("epoch_match", "MATCH"),
             unavailable_evidence_refs=finding.get("unavailable_evidence_refs") or (),
             evidence_refs=finding.get("evidence_refs") or (),
-        )
+        ) and set(finding.get("evidence_refs") or ()) <= evidence_ids
         if decisive:
             decisive_ids.add(fid)
         nodes.append(
@@ -900,6 +900,7 @@ def build_decision_input(
     budget_used: Mapping[str, int],
     budget_limits: Mapping[str, int],
     constraints: Iterable[str],
+    available_evidence: frozenset[str] = frozenset(),
     case_revision: int | None = None,
     decision_category: Literal["CONTINUE", "CONCLUDE", "ABSTAIN"] = "ABSTAIN",
     selected_refs: frozenset[str] = frozenset(),
@@ -912,6 +913,7 @@ def build_decision_input(
             assessment=str(h.get("assessment") or "PROPOSED"),
             explanation_status=h.get("explanation_status"),
             most_specific_localization=h.get("most_specific_localization"),
+            evidence_refs=tuple(h.get("evidence_refs") or ()),
             supported_findings=tuple(h.get("supported_findings") or ()),
             conflicting_findings=tuple(h.get("conflicting_findings") or ()),
             unresolved_preconditions=tuple(h.get("unresolved_preconditions") or ()),
@@ -979,10 +981,16 @@ def build_decision_input(
             ref for candidate in candidates for ref in candidate.supported_findings
             if available_findings.get(ref) not in {"TRUE", "FALSE"}
         })
-        c2_passed = all(candidate.supported_findings for candidate in candidates) and not bad
+        invalid_evidence = sorted({
+            ref for candidate in candidates for ref in candidate.evidence_refs
+            if ref not in available_evidence
+        })
+        c2_passed = all(
+            candidate.supported_findings or candidate.evidence_refs for candidate in candidates
+        ) and not bad and not invalid_evidence
         c2_detail = (
-            "selected support has current terminal Findings"
-            if c2_passed else f"missing or non-terminal supported Findings: {bad}"
+            "selected support has current Evidence or terminal Findings"
+            if c2_passed else f"missing or invalid support: findings={bad}, evidence={invalid_evidence}"
         )
     checks.append(
         DecisionReadyCheck(

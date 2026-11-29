@@ -8,7 +8,7 @@ ReadRequest
   -> 编译白名单 FRR 命令（固定 argv）
   -> docker inspect 核对实验标签 / 节点标签 / 运行状态 -> 容器 ID
   -> docker --host <endpoint> exec <容器 ID> vtysh ...
-  -> 归档原始字节 -> 可选解析 -> ObservationRecord
+  -> 归档原始字节 -> ObservationRecord
 ```
 
 **不变量**
@@ -17,10 +17,8 @@ ReadRequest
    只记录执行失败，不尝试修复。
 2. **设备来自运行时发现**：设备必须出现在 ``docker ps`` 的 Containerlab 标签清单中，
    适配器不使用硬编码容器名。
-3. **执行状态与语义事实解耦（INV-04）**：超时、连接失败和命令失败是执行层结果；
-   回显不可识别是解析结果，绝不表示“没有该路由”或“邻居不存在”。
-4. **回显不做补全**：成功回显交由 :mod:`anthill.network.frr` 归一化为能力载荷；
-   无法确认作用域时记录解析失败，而不是返回空集合冒充“无数据”。
+3. **执行状态只描述采集**：根据传输状态、退出码和截断情况记录结果。
+4. **回显按原始字节归档**：观测保留命令、来源和采集范围。
 5. **版本标签来自接入快照**：成功载荷会并入接入时固定的
    ``config_epoch`` / ``state_epoch``（见 `LabSnapshot`），使同一 Case 内的证据
    可通过 L2 适用性检查；这两个标签是接入标识，不是从设备读出的配置版本。
@@ -54,14 +52,7 @@ from anthill.network.containerlab import (
     LabSnapshot,
     is_frr_image,
 )
-from anthill.network.frr import (
-    FrrCommand,
-    PeerNotFound,
-    RouteViewUnsupported,
-    compile_read,
-    parse_read,
-    salvage_truncated_read,
-)
+from anthill.network.frr import compile_read
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 _EXCERPT_BYTES = 4096
@@ -96,14 +87,12 @@ class ContainerlabReadGateway:
         snapshot: LabSnapshot | None = None,
         *,
         raw_outputs: RawOutputStore | None = None,
-        raw_only_operations: frozenset[str] = frozenset(),
         cli_policy: CommandSafetyPolicy | None = None,
     ) -> None:
         self.topology = topology
         self.transport = transport
         self.snapshot = snapshot
         self.raw_outputs = raw_outputs
-        self.raw_only_operations = raw_only_operations
         self._cli_policy = cli_policy or DEFAULT_CLI_SAFETY_POLICY
 
     @property
@@ -158,47 +147,7 @@ class ContainerlabReadGateway:
                 started_at=started, query_dispatched=query_dispatched,
             )
 
-        status = {
-            "SUCCESS": ObservationStatus.SUCCEEDED,
-            "TIMEOUT": ObservationStatus.TIMED_OUT,
-        }.get(capture.status, ObservationStatus.FAILED)
-        if capture.status == "OUTPUT_TRUNCATED" and capture.exit_code == 0:
-            status = ObservationStatus.SUCCEEDED
-        error = None if capture.status == "SUCCESS" else (
-            "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
-        )
-
-        refs: tuple[RawOutputRef, ...] = ()
-        archive_status: ArchiveStatus = "UNAVAILABLE"
-        archive_error = None
-        normalization: NormalizationStatus = "NOT_ATTEMPTED"
-        normalization_error = None
-        payload = (
-            {"command": command.command}
-            if capture.status not in {"SUCCESS", "OUTPUT_TRUNCATED"} else {}
-        )
-        if self.snapshot is not None:
-            payload.update(self.snapshot.stamp())
-        try:
-            refs = self._archive(capture)
-        except RawOutputError as exc:
-            archive_status, archive_error = "FAILED", str(exc)
-        else:
-            if refs and self.raw_outputs is not None:
-                archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
-            if capture.status in {"SUCCESS", "OUTPUT_TRUNCATED"}:
-                parsed, normalization, normalization_error = self._normalize(
-                    command, capture, raw_only=request.operation in self.raw_only_operations,
-                )
-                payload = parsed | payload
-
-        return self._record(
-            request, status, error, payload, truncated=capture.truncated,
-            query_dispatched=True, started_at=started, exit_code=capture.exit_code,
-            raw_archive_status=archive_status, raw_archive_error=archive_error,
-            raw_output_refs=refs, normalization_status=normalization,
-            normalization_error=normalization_error,
-        )
+        return self._capture_record(request, capture, {"command": command.command}, started)
 
     async def _read_cli(self, request: ReadRequest, device: str) -> ObservationRecord:
         """Execute an admitted general-purpose FRR CLI read without a business Parser."""
@@ -233,19 +182,6 @@ class ContainerlabReadGateway:
                 started_at=started, query_dispatched=query_dispatched,
             )
 
-        status = {
-            "SUCCESS": ObservationStatus.SUCCEEDED,
-            "TIMEOUT": ObservationStatus.TIMED_OUT,
-        }.get(capture.status, ObservationStatus.FAILED)
-        if capture.status == "OUTPUT_TRUNCATED" and capture.exit_code == 0:
-            status = ObservationStatus.SUCCEEDED
-        error = None if capture.status == "SUCCESS" else (
-            "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
-        )
-
-        refs: tuple[RawOutputRef, ...] = ()
-        archive_status: ArchiveStatus = "UNAVAILABLE"
-        archive_error = None
         payload: dict = {
             "requested_command": decision.requested_command,
             "executed_command": decision.normalized_command,
@@ -257,6 +193,27 @@ class ContainerlabReadGateway:
             "safety_policy_version": decision.policy_version,
             "admission_decision": "ADMITTED",
         }
+        return self._capture_record(request, capture, payload, started)
+
+    def _capture_record(
+        self, request: ReadRequest, capture: Capture, payload: dict, started: datetime,
+    ) -> ObservationRecord:
+        status = {
+            "SUCCESS": ObservationStatus.SUCCEEDED,
+            "TIMEOUT": ObservationStatus.TIMED_OUT,
+        }.get(capture.status, ObservationStatus.FAILED)
+        if capture.status == "OUTPUT_TRUNCATED" and capture.exit_code == 0:
+            status = ObservationStatus.SUCCEEDED
+        error = None if capture.status == "SUCCESS" else (
+            "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
+        )
+
+        if capture.truncated and status == ObservationStatus.SUCCEEDED:
+            status = ObservationStatus.FAILED
+            error = error or "OUTPUT_TRUNCATED"
+        refs: tuple[RawOutputRef, ...] = ()
+        archive_status: ArchiveStatus = "UNAVAILABLE"
+        archive_error = None
         if self.snapshot is not None:
             payload.update(self.snapshot.stamp())
         try:
@@ -271,8 +228,10 @@ class ContainerlabReadGateway:
             request, status, error, payload, truncated=capture.truncated,
             query_dispatched=True, started_at=started, exit_code=capture.exit_code,
             raw_archive_status=archive_status, raw_archive_error=archive_error,
-            raw_output_refs=refs, normalization_status="UNSUPPORTED",
-            normalization_error="RAW_CLI_UNPARSED",
+            raw_output_refs=refs, normalization_status=(
+                "UNSUPPORTED" if request.operation == READ_CLI else "NOT_ATTEMPTED"
+            ),
+            normalization_error="RAW_CLI_UNPARSED" if request.operation == READ_CLI else None,
         )
 
     def _archive(self, capture: Capture) -> tuple[RawOutputRef, ...]:
@@ -296,32 +255,6 @@ class ContainerlabReadGateway:
             for stream, data, truncated in streams
             if data or (capture.streams_completed and not unknown_truncation) or truncated
         )
-
-    @staticmethod
-    def _normalize(
-        command: FrrCommand, capture: Capture, *, raw_only: bool,
-    ) -> tuple[dict, NormalizationStatus, str | None]:
-        if raw_only:
-            return {}, "UNSUPPORTED", "PARSER_UNAVAILABLE"
-        try:
-            if capture.truncated:
-                salvaged = salvage_truncated_read(command, capture.stdout)
-                if salvaged is None:
-                    return {}, "FAILED", "OUTPUT_TRUNCATED"
-                return salvaged, "PARTIAL", None
-            return parse_read(command, capture.stdout), "READY", None
-        except PeerNotFound:
-            return {}, "FAILED", "PEER_NOT_FOUND"
-        except RouteViewUnsupported as exc:
-            # 设备/配置无法提供该视图（如 inbound soft-reconfiguration 未开启）：这是
-            # “能力/视图不可用”，绝不是“没有路由”。归为 UNSUPPORTED，解释器把它映射
-            # 成 EvidenceReadStatus.UNSUPPORTED，上游据此区分“查了但没有”与“根本查不了”。
-            return {}, "UNSUPPORTED", exc.reason
-        except (ValueError, KeyError, TypeError):
-            return {}, "FAILED", "DEVICE_OUTPUT_UNRECOGNISED"
-        except Exception:
-            # Parser failures retain the raw source without copying its content into logs.
-            return {}, "FAILED", "PARSER_FAILED"
 
     # ------------------------------------------------------------------ steps
 

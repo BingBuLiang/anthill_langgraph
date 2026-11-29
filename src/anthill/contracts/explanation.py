@@ -116,6 +116,7 @@ class HypothesisDecisionView(StrictModel):
     assessment: str
     explanation_status: str | None = None
     most_specific_localization: str | None = None
+    evidence_refs: tuple[str, ...] = ()
     supported_findings: tuple[str, ...] = ()
     conflicting_findings: tuple[str, ...] = ()
     unresolved_preconditions: tuple[str, ...] = ()

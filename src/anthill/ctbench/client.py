@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 import math
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -41,14 +41,31 @@ class CTBenchClient:
         request = Request(self.endpoint + path, data=json.dumps(payload).encode() if payload is not None else None,
                           headers={"Content-Type": "application/json", "Accept": "application/json"},
                           method="POST" if payload is not None else "GET")
+        parts: list[bytes] = []
+        size = 0
+        status = 0
         try:
             try:
                 response = build_opener(_NoRedirect()).open(request, timeout=self.timeout)
             except HTTPError as exc:
                 response = exc  # 403/422 are archived API replies, not successful observations.
             with response:
-                body = response.read(self.max_response_bytes + 1)
-                return HTTPReply(response.code, body[:self.max_response_bytes], len(body) > self.max_response_bytes)
+                status = response.code
+                while size <= self.max_response_bytes:
+                    read = getattr(response, "read1", response.read)
+                    chunk = read(min(65536, self.max_response_bytes + 1 - size))
+                    if not chunk:
+                        if getattr(response, "length", None) not in (None, 0):
+                            return HTTPReply(status, b"".join(parts), error="CONNECTION_FAILED")
+                        return HTTPReply(status, b"".join(parts))
+                    parts.append(chunk)
+                    size += len(chunk)
+                # Preserve even the extra byte that established the overflow.
+                return HTTPReply(status, b"".join(parts), truncated=True)
         except (TimeoutError, URLError, OSError, HTTPException) as exc:
+            if isinstance(exc, IncompleteRead) and exc.partial:
+                parts.append(exc.partial)
             reason = getattr(exc, "reason", exc)
-            return HTTPReply(0, b"", error="TIMEOUT" if isinstance(reason, TimeoutError) else "CONNECTION_FAILED")
+            return HTTPReply(status, b"".join(parts), error=(
+                "TIMEOUT" if isinstance(reason, TimeoutError) else "CONNECTION_FAILED"
+            ))

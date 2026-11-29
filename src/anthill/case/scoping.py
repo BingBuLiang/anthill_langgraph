@@ -174,8 +174,9 @@ def initialize_scope(
             if device in topology and task.can_read(device)
         ),
     )
-    # 合并时内置项在前，Agent 只能增补；两者随后走同一套核定（重复问题在这里挡掉）。
-    merged = merge_scope_priors(seeded, prior)
+    # 只合并已核定的外部提议：内置候选域的理由不能为被拒绝的协议域背书。
+    # 合并后仍需核定，以检查内置项与外部项之间的重复。
+    merged = merge_scope_priors(seeded, preliminary.accepted if preliminary else None)
     review = review_scope_prior(merged, goal=task.goal) if merged is not None else None
     reviewed = review.accepted if review is not None else None
 
@@ -233,6 +234,8 @@ def initialize_scope(
 
     if reviewed is not None and reviewed.protocol_domains:
         rationale += f"; scope prior: {reviewed.rationale or 'no rationale given'}"
+    if preliminary is not None:
+        rationale += "".join(f"; {note}" for note in preliminary.notes)
     if review is not None:
         rationale += "".join(f"; {note}" for note in review.notes)
     # 来源分界：没有独立枚举与状态模型，只把两条来源的数量写进范围理由，便于审计

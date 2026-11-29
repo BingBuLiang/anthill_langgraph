@@ -26,7 +26,9 @@ import json
 from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness, EvidenceReadStatus, ObservationStatus
+from anthill.contracts.enums import (
+    CoverageCompleteness, EvidenceOrigin, EvidenceReadStatus, NegativeProofStatus, ObservationStatus,
+)
 from anthill.contracts.errors import (
     ContractViolation,
     ObservationProcessingError,
@@ -152,15 +154,53 @@ class ObservationInterpreter:
             return InterpretationResult(
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
             )
-        if request.operation == READ_CLI or observation.operation == READ_CLI:
+        unparsed = (
+            request.operation == READ_CLI
+            or observation.normalization_status == "NOT_ATTEMPTED"
+        )
+        if unparsed:
             if observation.status is not ObservationStatus.SUCCEEDED:
                 status = {
                     ObservationStatus.PERMISSION_DENIED: EvidenceReadStatus.BLOCKED,
                     ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
                 }.get(observation.status, EvidenceReadStatus.ERROR)
                 return InterpretationResult(status=status, error_code=observation.error_code)
+            if request.operation != READ_CLI and not observation.raw_output_refs:
+                return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
+            coverage = Coverage(
+                domain=f"cli:{observation.device}:{observation.observation_id}",
+                completeness=(CoverageCompleteness.PARTIAL if observation.truncated
+                              else CoverageCompleteness.UNKNOWN),
+                negative_proof=NegativeProofStatus.OPEN_WORLD,
+            )
+            record = EvidenceRecord(
+                evidence_id=f"ev:{observation.observation_id}:raw-cli",
+                observation_id=observation.observation_id,
+                case_id=observation.case_id,
+                subject_key=f"cli:{observation.device}:{observation.observation_id}",
+                fact={"kind": "raw_cli", "device": observation.device,
+                      "command": request.args.get("command") or observation.payload.get("command"),
+                      **({"source_operation": request.operation}
+                         if request.operation != READ_CLI else {}),
+                      "raw_output_refs": [ref.model_dump(mode="json")
+                                          for ref in observation.raw_output_refs]},
+                coverage=coverage,
+                version=VersionAnchor(
+                    observed_at=observation.collected_at,
+                    collection_started_at=observation.collection_started_at,
+                    collection_ended_at=observation.collection_ended_at,
+                    config_epoch=observation.payload.get("config_epoch"),
+                    state_epoch=observation.payload.get("state_epoch"),
+                    version_scope=observation_version_scope(observation),
+                ),
+                origin=EvidenceOrigin.OBSERVED_STATE,
+                capability=READ_CLI,
+                parser_version="raw-cli-v1",
+                initiator=observation.initiator, executor=observation.executor,
+                task_ref=observation.task_ref,
+            )
             return InterpretationResult(
-                status=EvidenceReadStatus.UNSUPPORTED, error_code="RAW_CLI_UNPARSED",
+                status=EvidenceReadStatus.ACQUIRED, coverage=coverage, records=(record,),
             )
         if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
             return InterpretationResult(
@@ -181,10 +221,6 @@ class ObservationInterpreter:
             return InterpretationResult(
                 status=status,
                 error_code=observation.error_code,
-            )
-        if observation.normalization_status == "NOT_ATTEMPTED":
-            return InterpretationResult(
-                status=EvidenceReadStatus.INCOMPLETE, error_code=observation.normalization_error,
             )
         if observation.error_code is not None and not partial:
             raise ObservationProcessingError(observation.observation_id, "unexpected tool error")

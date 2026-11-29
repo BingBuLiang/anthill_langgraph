@@ -9,7 +9,6 @@ from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFact
 ROLES = {
     "diagnosis.scoping": "scoping",
     "diagnosis.general": "diagnosis",
-    "diagnosis.verifier": "verifier",
 }
 
 

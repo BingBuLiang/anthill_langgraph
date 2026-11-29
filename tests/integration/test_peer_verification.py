@@ -238,92 +238,21 @@ def latest_finding(result: dict[str, object]) -> dict[str, object]:
     return summary[0]
 
 
-def test_peer_established_returns_true(
-    tmp_path, capsys, fake_docker, monkeypatch
+@pytest.mark.parametrize("state", ["Established", "Active"])
+def test_raw_peer_capture_cannot_answer_formal_claim(
+    tmp_path, capsys, fake_docker, monkeypatch, state,
 ) -> None:
-    r"""设备报 `Established`，`EQUALS(session_state, Established)` 得 `TRUE`。"""
     result, calls = run_case(
-        tmp_path, capsys, fake_docker, monkeypatch, stdout=peer_detail(state="Established")
+        tmp_path, capsys, fake_docker, monkeypatch, stdout=peer_detail(state=state),
     )
-
     summary = latest_finding(result)
-    assert summary["claim"]["predicate"] == "EQUALS"
-    assert summary["claim"]["args"] == {
-        "attribute": "session_state",
-        "expected": "Established",
-    }
-    assert summary["claim"]["subject"]["identity"]["peer"] == PEER
-    assert summary["finding"]["predicate_truth"] == "TRUE"
-    assert summary["finding"]["assertion_truth"] == "TRUE"
-    # 正向见证：引用落在正向上，不是“没有负向证据所以为真”。
-    assert summary["finding"]["positive_evidence_refs"]
-    assert summary["finding"]["negative_evidence_refs"] == []
-    assert "predicate=TRUE" in result["rendered_answer"]
-
-    # 见证是一条会话观测，不是一条路由/地址族观测：域是五段会话域，语义模型版本
-    # 是会话版本，而且能力自认 OPEN_WORLD（单对象读取不可能证明别的 Peer 不存在）。
-    (evidence,) = result["context_pack"]["evidence_summary"]
-    assert json.loads(evidence["subject_key"]) == [
-        "BGP_PEER",
-        DEVICE,
-        "default",
-        "ipv4",
-        PEER,
-    ]
-    assert evidence["semantic_model_version"] == "bgp-peer-session-v1"
-    assert evidence["coverage"]["negative_proof"] == "OPEN_WORLD"
-
-    # 精确查询：一次读取，命令里带着被请求的地址，没有枚举邻居清单。
+    assert summary["finding"]["predicate_truth"] == "UNKNOWN"
+    assert summary["finding"]["evidence_refs"] == []
+    (observation,) = result["context_pack"]["observation_summary"]
+    assert observation["operation"] == "READ_BGP_PEER"
+    assert observation["normalization_status"] == "NOT_ATTEMPTED"
+    assert observation["raw_output_refs"]
     assert only_exec_command(calls) == f"show bgp neighbors {PEER} json"
-    assert all("summary" not in command for command in device_commands(calls))
-
-
-def test_peer_active_returns_false(tmp_path, capsys, fake_docker, monkeypatch) -> None:
-    r"""设备报 `Active`：显式不等即 `FALSE`，不需要任何闭域前提。"""
-    result, calls = run_case(
-        tmp_path, capsys, fake_docker, monkeypatch, stdout=peer_detail(state="Active")
-    )
-
-    summary = latest_finding(result)
-    assert summary["finding"]["predicate_truth"] == "FALSE"
-    assert summary["finding"]["assertion_truth"] == "FALSE"
-    # 负向见证是“观测到另一个取值”，不是“没观测到任何取值”。
-    assert summary["finding"]["negative_evidence_refs"]
-    assert summary["finding"]["positive_evidence_refs"] == []
-    # 只有真正读到状态才可能给出 FALSE；UNKNOWN 不会被写成 FALSE。
-    assert result["status"] == CaseStatus.ABSTAINED.value
-    assert "predicate=FALSE" in result["rendered_answer"]
-
-    assert only_exec_command(calls) == f"show bgp neighbors {PEER} json"
-
-
-def test_negative_claim_inverts_assertion_not_predicate_truth(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    r"""`NOT EQUALS(...)`：谓词仍是 `FALSE`，被翻转的只有断言真值。
-
-    这条用例守护的是“只翻一次”。若 Checker 在 `EqualsCheckResult` 里也带一份
-    断言真值，`NOT EQUALS` 会被翻两次，回到“负向断言恒真”。
-    """
-    result, _ = run_case(
-        tmp_path,
-        capsys,
-        fake_docker,
-        monkeypatch,
-        stdout=peer_detail(state="Active"),
-        polarity="NEGATIVE",
-    )
-
-    summary = latest_finding(result)
-    assert summary["claim"]["polarity"] == "NEGATIVE"
-    # 谓词真值描述的是“这个会话是不是 Established”，与断言怎么写无关。
-    assert summary["finding"]["predicate_truth"] == "FALSE"
-    assert summary["finding"]["assertion_truth"] == "TRUE"
-    # 断言为真并没有换来新的正向证据：见证仍然是“观测到 Active”。
-    assert summary["finding"]["positive_evidence_refs"] == []
-    assert summary["finding"]["negative_evidence_refs"]
-    # 报告里的 predicate 字段只反映基础谓词，不跟着断言翻。
-    assert "predicate=FALSE" in result["rendered_answer"]
 
 
 def test_empty_peer_response_returns_unknown(

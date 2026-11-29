@@ -1,7 +1,7 @@
 r"""P0-3：一次配置观测派生多条 EXPLICIT_CONFIG 证据（多证据生产验收，7 条）。
 
 原料走**真实装配**：`tests/fixtures/config_evidence.py` 用生产解析器
-（`compile_read` / `parse_read`）把镜像回显编成载荷，再经
+使用结构化的历史配置观测测试数据，再经
 `containerlab_capabilities()` + `ObservationInterpreter` 派生记录；
 **测试不手造 `EvidenceRecord`**。
 

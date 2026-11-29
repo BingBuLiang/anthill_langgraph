@@ -219,6 +219,13 @@ class GatekeepingReadGateway:
         Returns:
             统一格式化的 `ObservationRecord` 记录（包含成功或失败状态）。
         """
+        record = await self._execute_read(request, timeout_seconds=timeout_seconds)
+        self._observations.append_once(record)
+        return record
+
+    async def _execute_read(
+        self, request: ReadRequest, *, timeout_seconds: float | None,
+    ) -> ObservationRecord:
         request = request.model_copy(deep=True)
         executed = False
         try:
@@ -269,9 +276,7 @@ class GatekeepingReadGateway:
             update["executor"] = self._executor
         if request.task_ref is not None:
             update["task_ref"] = request.task_ref
-        record = record.model_copy(deep=True, update=update)
-        self._observations.append_once(record)
-        return record
+        return record.model_copy(deep=True, update=update)
 
     async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
         try:

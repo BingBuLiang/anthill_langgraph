@@ -15,7 +15,6 @@ r"""Part-3 纵向切片：LLDP / VRRP 能力的命令编译、回显解析与载
 
 from __future__ import annotations
 
-import json
 
 import pytest
 
@@ -27,7 +26,6 @@ from anthill.network.frr import (
     READ_LLDP_NEIGHBORS,
     READ_VRRP_STATUS,
     compile_read,
-    parse_read,
 )
 
 
@@ -67,161 +65,6 @@ def test_compile_rejects_arguments_for_device_level_reads(operation) -> None:
 
 
 # --------------------------------------------------------------- frr parse
-
-
-def test_parse_lldp_neighbors_normalises_to_adjacencies() -> None:
-    command = compile_read(_request(READ_LLDP_NEIGHBORS))
-    raw = json.dumps(
-        {
-            "lldp": {
-                "interface": {
-                    "eth1": [
-                        {
-                            "chassis": {"name": "peer1", "id": {"value": "00:11:22:33:44:55"}},
-                            "port": {"id": {"value": "eth2"}, "descr": "uplink"},
-                            "ttl": 120,
-                        }
-                    ]
-                }
-            }
-        }
-    ).encode()
-
-    payload = parse_read(command, raw)
-
-    assert payload == {
-        "device": "CE",
-        "adjacencies": [
-            {
-                "local_device": "CE",
-                "local_interface": "eth1",
-                "remote_device": "peer1",
-                "remote_interface": "eth2",
-            }
-        ],
-        "completeness": "COMPLETE",
-    }
-
-
-def test_parse_lldp_neighbors_without_lldp_wrapper_key() -> None:
-    # 有的 lldpd 版本直接以接口集合为根；两种布局都按“接口 → 邻居列表”接受。
-    command = compile_read(_request(READ_LLDP_NEIGHBORS))
-    payload = parse_read(command, json.dumps({"interface": {"eth1": []}}).encode())
-
-    assert payload["adjacencies"] == []
-
-
-def test_parse_lldp_skips_neighbor_without_chassis_name() -> None:
-    # 远端没有设备名时不能把 chassis MAC 冒充成设备名；跳过这条，其余照常派生。
-    command = compile_read(_request(READ_LLDP_NEIGHBORS))
-    raw = json.dumps(
-        {
-            "interface": {
-                "eth1": [
-                    {"chassis": {"id": {"value": "00:11:22:33:44:55"}}, "port": {"descr": "x"}},
-                    {
-                        "chassis": {"name": "peer1"},
-                        "port": {"id": {"value": "eth7"}},
-                    },
-                ]
-            }
-        }
-    ).encode()
-
-    payload = parse_read(command, raw)
-
-    assert [row["remote_device"] for row in payload["adjacencies"]] == ["peer1"]
-
-
-def test_parse_lldp_rejects_malformed_shapes() -> None:
-    command = compile_read(_request(READ_LLDP_NEIGHBORS))
-    for bad in (
-        b"not json",
-        b"[]",
-        b'{"interface": "eth1"}',  # 接口集合不是对象
-        b'{"interface": {"eth1": {"chassis": {}}}}',  # 邻接缺 port
-    ):
-        with pytest.raises(ValueError):
-            parse_read(command, bad)
-
-
-def test_parse_vrrp_status_realistic_dual_stack_schema() -> None:
-    command = compile_read(_request(READ_VRRP_STATUS))
-    raw = json.dumps(
-        [
-            {
-                "vrid": 1,
-                "version": 3,
-                "autoconfigured": False,
-                "shutdown": False,
-                "preemptMode": True,
-                "acceptMode": False,
-                "interface": "eth0",
-                "advertisementInterval": 1000,
-                "v4": {
-                    "interface": "eth0",
-                    "vmac": "00:00:5e:00:01:01",
-                    "primaryAddress": "192.0.2.254",
-                    "status": "Master",
-                    "effectivePriority": 100,
-                    "masterAdverInterval": 1000,
-                    "skewTime": 0,
-                    "masterDownInterval": 3000,
-                    "stats": {"adverTx": 3, "adverRx": 2, "garpTx": 1, "transitions": 1},
-                    "addresses": [],
-                },
-                "v6": {
-                    "interface": "eth0",
-                    "vmac": "00:00:5e:00:02:01",
-                    "primaryAddress": "::",
-                    "status": "Init",
-                    "effectivePriority": 100,
-                    "masterAdverInterval": 1000,
-                    "skewTime": 0,
-                    "masterDownInterval": 3000,
-                    "stats": {"adverTx": 0, "adverRx": 0, "neighborAdverTx": 0, "transitions": 0},
-                    "addresses": [],
-                },
-            }
-        ]
-    ).encode()
-
-    payload = parse_read(command, raw)
-
-    assert payload["device"] == "CE"
-    assert [item["family"] for item in payload["instances"]] == ["ipv4", "ipv6"]
-    (v4, v6) = payload["instances"]
-    assert v4["status"] == "Master" and v4["effective_priority"] == 100
-    assert v6["status"] == "Init" and v6["primary_address"] == "::"
-
-
-def test_parse_vrrp_empty_array_is_a_successful_empty_enumeration() -> None:
-    # 空数组只出现在“命令确实成功且 vrrpd 确实在运行”时；它是正常回显，不是失败。
-    command = compile_read(_request(READ_VRRP_STATUS))
-
-    payload = parse_read(command, b"[]")
-
-    assert payload == {
-        "device": "CE",
-        "instances": [],
-        "completeness": "COMPLETE",
-    }
-
-
-@pytest.mark.parametrize(
-    "raw",
-    [
-        b"vrrpd is not running",
-        b"",
-        b"{}",  # 顶层必须是实例数组
-        b"[{}]",  # 实例缺 vrid
-        b"null",
-    ],
-)
-def test_parse_vrrp_never_accepts_unrecognised_output_as_empty(raw: bytes) -> None:
-    command = compile_read(_request(READ_VRRP_STATUS))
-    with pytest.raises(ValueError):
-        parse_read(command, raw)
 
 
 # ------------------------------------------------------------- capabilities

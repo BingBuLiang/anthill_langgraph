@@ -328,6 +328,27 @@ def test_agent_rationale_stays_the_only_justification_for_protocol_domains() -> 
 
     assert scope.protocol_domains == frozenset()
     assert "no rationale explains why they relate" in scope.rationale
+    # 内置候选域的理由不能被写成支持这条被拒绝协议提议的外部理由。
+    assert "; scope prior:" not in scope.rationale
+
+
+def test_rejected_candidate_does_not_justify_protocol_after_seeding() -> None:
+    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
+    prior = ScopePrior(
+        protocol_domains=("bgp",),
+        candidate_domains=(CandidateDomainProposal(
+            domain=CandidateDomain.CONNECTIVITY,
+            rationale="Candidate points to a nonexistent symptom.",
+            related_symptom_indices=(1,),
+        ),),
+    )
+
+    scope = scope_for(task, prior=prior)
+
+    assert "bgp" not in scope.protocol_domains
+    assert "out of range" in scope.rationale
+    assert "no rationale explains why they relate" in scope.rationale
+    assert "; scope prior:" not in scope.rationale
 
 
 def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() -> None:

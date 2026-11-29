@@ -1,7 +1,6 @@
 """Exercise the production relation derivation and the Case-local projected semantics."""
 
 from datetime import UTC, datetime, timedelta
-from json import dumps
 
 import pytest
 from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
@@ -30,7 +29,7 @@ from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.context import NetworkContextView
 from anthill.network.derivation import relations_from_observation_evidence
-from anthill.network.frr import READ_LLDP_NEIGHBORS, compile_read, parse_read
+from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.relation_projection import RelationProjection, project_relations
 
 CASE = "case:projection"
@@ -46,19 +45,13 @@ def lldp(device, port, peer, peer_port, *, suffix="", observed_at=NOW, state="S1
         device=device,
         operation=READ_LLDP_NEIGHBORS,
     )
-    payload = parse_read(
-        compile_read(request),
-        dumps(
-            {
-                "interface": {
-                    port: {
-                        "chassis": {"name": peer},
-                        "port": {"id": {"value": peer_port}},
-                    }
-                },
-            }
-        ).encode(),
-    )
+    payload = {
+        "device": device, "completeness": "COMPLETE",
+        "adjacencies": [{
+            "local_device": device, "local_interface": port,
+            "remote_device": peer, "remote_interface": peer_port,
+        }],
+    }
     return ObservationRecord(
         observation_id=oid,
         request_id=request.request_id,

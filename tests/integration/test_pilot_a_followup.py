@@ -247,10 +247,10 @@ async def test_af4_capability_probe_respects_case_authorized_devices(
     assert all("client" not in t for t in inspect_targets)
 
 
-async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
+async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    """Vertical Chain 2 & 4: Omitted assessment ordinary update + EvidenceAction error recovery."""
+    """An ordinary hypothesis update can conclude directly from Evidence."""
     fake_docker.configure(_local_scenario())
     environment = LabEnvironment.from_env(
         dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
@@ -265,30 +265,9 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {
-                    "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]}
+                    "goal": {"symptoms": [{"symptom_id": "sym-1", "description": "10.10.10.10 is unreachable from CE."}]}
                 })
-            if role == "diagnosis.verifier":
-                goal = payload["goal"]
-                refs = goal["critical_unknown_refs"] if isinstance(goal, dict) else goal.critical_unknown_refs
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [{
-                        "role": "DECISIVE",
-                        "relevance": "Verify route.",
-                        "addresses_refs": list(refs),
-                        "claim": {
-                            "predicate": "EXISTS",
-                            "subject": {
-                                "object_type": "BGP_ROUTE",
-                                "identity": {
-                                    "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                                    "table": "loc_rib", "prefix": "10.10.10.10/32",
-                                },
-                            },
-                            "scope": {"device": "CE"},
-                        },
-                    }],
-                }})
+            assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
             if rev == 0:
                 return validate_scripted_turn(schema, payload, {
@@ -314,39 +293,25 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
                         },
                     },
                 })
-            if rev == 1:
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "Route missing on CE.",
-                        "rationale": "Updated with Evidence, still omitting assessment.",
-                    }],
-                    "critical_unknowns": [],
-                    "action": {
-                        "kind": "VERIFY_FORMAL",
-                        "requested_operation": "READ_BGP_ROUTE",
-                        "targets": [{
-                            "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                            "table": "loc_rib", "prefix": "10.10.10.10/32",
-                        }],
-                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_ref": "H1",
-                        "investigate_question": "CU1",
-                    },
-                })
-            fs = payload["context_pack"].get("finding_summary", [])
-            assert fs, f"No finding_summary: feedback={payload['feedback']}"
-            fid = fs[0]["finding"]["finding_id"]
+            evidence = payload["context_pack"]["evidence_summary"][0]
+            evidence_id = evidence["evidence_id"]
             return validate_scripted_turn(schema, payload, {
                 "hypotheses": [{
                     "ref": "H1",
                     "mechanism": "Route missing on CE.",
-                    "rationale": "Finding confirms route absence.",
-                    "supports": [{"meaning": "Route absence confirmed.", "basis_ids": [fid]}],
+                    "rationale": "Evidence shows route absence, still omitting assessment.",
+                    "fault_targets": ["CE"],
+                    "supports": [{"meaning": "Route absence observed.", "basis_ids": [evidence_id]}],
                 }],
-                "critical_unknowns": [],
-                "action": {"kind": "ABSTAIN", "reason": "Route absence confirmed."},
+                "action": {
+                    "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
+                    "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
+                                 "device": "CE", "subject_key": evidence["subject_key"],
+                                 "evidence_ref": evidence_id, "contribution": "Route absent"}],
+                    "causal_adequacy": {"rationale": "The route is absent on CE.",
+                                        "evidence_refs": [evidence_id]},
+                    "explained_symptoms": ["sym-1"],
+                },
             })
 
     result = await VerificationCaseApplication(
@@ -359,8 +324,11 @@ async def test_af2_af5_vertical_omitted_assessment_and_schema_recovery(
             requested_read_devices={"CE"},
         )
     )
-    assert result.status is CaseStatus.ABSTAINED
+    assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-5:]
+    assert result.diagnosis_result is not None
+    assert result.diagnosis_result.evidence_ids
+    assert result.diagnosis_result.finding_refs == ()
     assert result.context_pack is not None
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
     assert hypothesis.assessment == "RETAINED"
-    assert hypothesis.finding_refs
+    assert not hypothesis.finding_refs

@@ -173,6 +173,36 @@ def test_reasoning_state_claims_projection_carries_explanation_basis() -> None:
 # --------------------------------------------------------------------------- #
 # 3. E–C–H 投影（G_t^D）
 # --------------------------------------------------------------------------- #
+def test_graph_does_not_mark_finding_with_missing_evidence_as_support() -> None:
+    graph = build_explanation_graph(
+        case_id=_CASE, revision=1, evidence_version="v1", hypotheses=(_H1,),
+        critical_unknowns=(), findings=_FINDINGS, evidence=(),
+    )
+    node = next(item for item in graph.nodes if item.id == "finding:f1")
+    assert node.payload["terminal"] is False
+    assert not any(edge.kind.value == "SUPPORTS" for edge in graph.edges)
+
+
+def test_partially_missing_evidence_does_not_support_or_weaken() -> None:
+    finding = {
+        "finding_id": "finding:partial", "assertion_truth": "TRUE",
+        "evidence_refs": ["ev:a", "ev:missing"],
+    }
+    hypothesis = {
+        "ref": "H-partial", "supported_findings": ("finding:partial",),
+        "conflicting_findings": ("finding:partial",),
+    }
+    graph = build_explanation_graph(
+        case_id=_CASE, revision=1, evidence_version="v1", hypotheses=(hypothesis,),
+        critical_unknowns=(), findings=(finding,), evidence=_EVIDENCE,
+    )
+    node = next(item for item in graph.nodes if item.id == "finding:partial")
+    assert node.payload["terminal"] is False
+    assert not any(edge.kind.value in {"SUPPORTS", "WEAKENS"} for edge in graph.edges)
+    assert any(edge.kind.value == "GROUNDED_IN" and edge.target == "ev:a"
+               and edge.applicability == "HISTORICAL" for edge in graph.edges)
+
+
 def test_explanation_graph_builds_nodes_and_edges_with_authority() -> None:
     graph = build_explanation_graph(
         case_id=_CASE,

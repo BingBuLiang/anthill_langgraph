@@ -26,6 +26,7 @@ def build_application(
     model: str | None = None,
     recovery_only: bool = False,
     initial_scoping: bool = True,
+    trace_action_tags: bool = False,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -43,9 +44,8 @@ def build_application(
             或 endpoint / 实验名非法。
     """
     environment = LabEnvironment.from_env(dotenv_path=dotenv_path)
-    config = (
-        {**dotenv_values(dotenv_path), **environ} if live_agents or recovery_only else {}
-    )
+    trace_config = {**dotenv_values(dotenv_path), **environ}
+    config = trace_config if live_agents or recovery_only else {}
     if live_agents and not config.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is required for live diagnosis")
     if live_agents and state_db is None:
@@ -68,8 +68,9 @@ def build_application(
         quotas=DEFAULT_QUOTAS,
         model_factory=model_factory if live_agents else None,
         scoping_agent=scoping_agent,
-        allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT") == "1",
+        allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1",
         domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
         probe_capabilities=live_agents,
         initial_scoping=InitialScopingLimits() if live_agents and initial_scoping else None,
+        trace_action_tags=trace_action_tags or (trace_config.get("TRACE_ACTION_TAGS") or "").strip().lower() in {"1", "true"},
     )

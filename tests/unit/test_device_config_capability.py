@@ -24,8 +24,6 @@ r"""Step 2-a：设备运行配置读取能力（READ_DEVICE_CONFIG）。
    - containerlab_capabilities() 已装配 DeviceConfigCapability。
 """
 
-import hashlib
-import json
 
 import pytest
 
@@ -33,8 +31,6 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.enums import (
     ConfigSection,
-    CoverageCompleteness,
-    EvidenceOrigin,
     NegativeProofStatus,
 )
 from anthill.contracts.errors import ContractViolation, PermissionDenied
@@ -43,7 +39,6 @@ from anthill.network.capabilities import (
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,
     READ_DEVICE_CONFIG,
-    ConfigSnapshotResponse,
     DeviceConfigCapability,
     DeviceConfigScope,
     containerlab_capabilities,
@@ -51,8 +46,6 @@ from anthill.network.capabilities import (
 from anthill.network.frr import (
     FrrCommand,
     compile_read,
-    parse_read,
-    salvage_truncated_read,
 )
 
 # 本样本保留 `Building configuration...` 后的空行（`banner_offset == 4`，见
@@ -220,115 +213,9 @@ def test_compile_read_extra_arguments_rejected() -> None:
 # ======================================================================
 
 
-def test_parse_read_bgp_config_full() -> None:
-    req = _make_request(device="CE", section="bgp")
-    cmd = compile_read(req)
-    payload = parse_read(cmd, _SAMPLE_BGP_RAW)
-
-    # 验证符合 ConfigSnapshotResponse
-    snapshot = ConfigSnapshotResponse.model_validate(payload)
-    assert snapshot.section == ConfigSection.BGP
-    assert snapshot.view == "bgpd"
-    assert snapshot.daemon == "bgpd"
-    assert snapshot.command == "vtysh -d bgpd -c show running-config bgp"
-    assert snapshot.completeness == CoverageCompleteness.COMPLETE
-    assert snapshot.platform_version == "8.4_git"
-
-    # Banner 剥离与行偏移
-    # 样本前 4 行为 stderr 错误与 vtysh banner
-    assert snapshot.banner_offset == 4
-    assert snapshot.raw_lines[0] == "!"
-    assert snapshot.raw_lines[1] == "frr version 8.4_git"
-    assert snapshot.raw_lines[-1] == "end"
-
-    # 双行号偏移不变量验证：raw_line == line + banner_offset
-    raw_lines_all = _SAMPLE_BGP_RAW.decode("utf-8").splitlines()
-    for line_idx, line_content in enumerate(snapshot.raw_lines, start=1):
-        raw_line_idx = line_idx + snapshot.banner_offset
-        assert raw_lines_all[raw_line_idx - 1] == line_content
-
-    # source_config_digest 严格哈希规范化正文
-    expected_digest = (
-        "sha256:" + hashlib.sha256("\n".join(snapshot.raw_lines).encode("utf-8")).hexdigest()
-    )
-    assert snapshot.source_config_digest == expected_digest
-
-
-def test_parse_read_all_config_full() -> None:
-    req = _make_request(device="CE", section="all")
-    cmd = compile_read(req)
-    payload = parse_read(cmd, _SAMPLE_ALL_RAW)
-
-    snapshot = ConfigSnapshotResponse.model_validate(payload)
-    assert snapshot.section == ConfigSection.ALL
-    assert snapshot.view == "integrated-vtysh"
-    assert snapshot.daemon is None
-    assert snapshot.command == "vtysh -c show running-config"
-    assert snapshot.completeness == CoverageCompleteness.COMPLETE
-    assert any("interface eth1" in line for line in snapshot.raw_lines)
-
-
-def test_parse_read_missing_end_marks_partial() -> None:
-    # 移除最后的 'end' 行
-    raw_no_end = _SAMPLE_BGP_RAW.replace(b"end\n", b"")
-    cmd = compile_read(_make_request(device="CE", section="bgp"))
-    payload = parse_read(cmd, raw_no_end)
-
-    snapshot = ConfigSnapshotResponse.model_validate(payload)
-    assert snapshot.completeness == CoverageCompleteness.PARTIAL
-
-
-def test_parse_read_unrecognised_banner_fails() -> None:
-    # 破坏 banner，使其不包含 'Current configuration:'
-    bad_raw = b"Some corrupted device output without standard marker\nrouter bgp 65010\nend\n"
-    cmd = compile_read(_make_request(device="CE", section="bgp"))
-    with pytest.raises(ValueError, match="unrecognised banner"):
-        parse_read(cmd, bad_raw)
-
-
-def test_parse_read_non_utf8_fails() -> None:
-    bad_raw = b"\xff\xfe\x00\x00corrupt"
-    cmd = compile_read(_make_request(device="CE", section="bgp"))
-    with pytest.raises(ValueError, match="not valid UTF-8"):
-        parse_read(cmd, bad_raw)
-
-
 # ======================================================================
 # 3. 截断打捞（§5.5）
 # ======================================================================
-
-
-def test_salvage_truncated_config_keeps_closed_blocks() -> None:
-    # 截断在 route-map FROM-ISP deny 5 中间，未出现 exit
-    truncated_raw = b"""Building configuration...
-
-Current configuration:
-!
-hostname ce
-!
-ip prefix-list CLIENT seq 5 permit 192.0.2.0/30
-!
-route-map FROM-ISP deny 5
- match ip address prefix-list P
-"""
-    cmd = compile_read(_make_request(device="CE", section="bgp"))
-    salvaged = salvage_truncated_read(cmd, truncated_raw)
-    assert salvaged is not None
-
-    snapshot = ConfigSnapshotResponse.model_validate(salvaged)
-    assert snapshot.completeness == CoverageCompleteness.PARTIAL
-    # 未闭合的 route-map 块被丢弃，不进入 raw_lines
-    assert not any("route-map FROM-ISP deny 5" in line for line in snapshot.raw_lines)
-    # 闭合的独立单行配置被保留
-    assert any("hostname ce" in line for line in snapshot.raw_lines)
-    assert any("ip prefix-list CLIENT" in line for line in snapshot.raw_lines)
-    assert "salvaged_from_truncated_output" in snapshot.diagnostics
-
-
-def test_salvage_truncated_config_without_banner_returns_none() -> None:
-    truncated_no_banner = b"Building configuration...\nrouter bgp 65010\n"
-    cmd = compile_read(_make_request(device="CE", section="bgp"))
-    assert salvage_truncated_read(cmd, truncated_no_banner) is None
 
 
 # ======================================================================
@@ -395,46 +282,6 @@ def test_device_config_capability_scope_and_open_world() -> None:
     assert scope.device == "CE"
     assert scope.section == ConfigSection.BGP
     assert scope.domain == "CE/config/bgp"
-
-
-def test_device_config_capability_interpret_payload() -> None:
-    cap = DeviceConfigCapability(
-        parser_version=CONFIG_PARSER_VERSION,
-        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-    )
-    req = _make_request(device="CE", section="bgp")
-    cmd = compile_read(req)
-    payload = parse_read(cmd, _SAMPLE_BGP_RAW)
-
-    result = cap.interpret_payload(req, payload)
-    assert result.status.value == "ACQUIRED"
-    assert result.coverage is not None
-    assert result.coverage.domain == "CE/config/bgp"
-    assert result.coverage.completeness == CoverageCompleteness.COMPLETE
-    assert result.coverage.negative_proof == NegativeProofStatus.OPEN_WORLD
-    # 2-c：一次配置观测派生多条 EXPLICIT_CONFIG 事实草稿（BGP 邻居 / 邻居↔策略
-    # 绑定 / route-map 条目 / prefix-list）。真实样本切片得到 10 条。
-    drafts = result.evidence
-    assert len(drafts) == 10
-    assert all(draft.origin is EvidenceOrigin.EXPLICIT_CONFIG for draft in drafts)
-    # 全部草稿共享同一配置摘要，且每个片段都有精确 source_span（双行号，banner 偏移恒定）。
-    assert len({draft.source_config_digest for draft in drafts}) == 1
-    assert all(draft.source_span is not None for draft in drafts)
-    for draft in drafts:
-        span = draft.source_span
-        assert span is not None
-        assert span.raw_line_start - span.line_start == span.raw_line_end - span.line_end
-        assert span.raw_line_start - span.line_start == payload["banner_offset"]
-    # fact 只放结构化语义，绝不复制配置正文。
-    for draft in drafts:
-        assert "route-map FROM-ISP deny 5" not in json.dumps(draft.fact, ensure_ascii=False)
-    # per-object subject_key 稳定且互相可区分：peer/binding 同键，FROM-ISP import 与
-    # TO-ISP export 各一键，prefix-list 3 键。
-    subjects = [draft.subject_key for draft in drafts]
-    assert len(set(subjects)) == 6
-    # 幂等：同一观测重复解释产出完全相同的草稿序列。
-    again = cap.interpret_payload(req, payload)
-    assert again.evidence == drafts
 
 
 def test_containerlab_capabilities_includes_device_config() -> None:

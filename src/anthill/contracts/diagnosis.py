@@ -21,16 +21,23 @@ class FaultAnchor(StrictModel):
     device: Text
     subject_key: Text
     evidence_ref: Text
-    finding_refs: tuple[Text, ...] = Field(min_length=1)
     contribution: Text
     destination: Text | None = None
+    fault_port: Text | None = None
+    fault_reason: Text | None = None
 
 
 class DecisionBasis(StrictModel):
-    """Agent interpretation, with its local facts referenced by Finding ID."""
+    """Agent interpretation grounded in current Evidence."""
 
     rationale: Text
-    finding_refs: tuple[Text, ...] = Field(min_length=1)
+    evidence_refs: tuple[Text, ...] = ()
+
+    @model_validator(mode="after")
+    def require_basis(self) -> "DecisionBasis":
+        if not self.evidence_refs:
+            raise ValueError("Provide at least one Evidence reference")
+        return self
 
 
 class AlternativeJudgment(DecisionBasis):
@@ -39,9 +46,18 @@ class AlternativeJudgment(DecisionBasis):
     anchor_evidence_ref: Text | None = None
 
 
-class ContradictionJudgment(DecisionBasis):
+class ContradictionJudgment(StrictModel):
+    rationale: Text
+    finding_refs: tuple[Text, ...] = ()
+    evidence_refs: tuple[Text, ...] = ()
     finding_ref: Text
     disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
+
+    @model_validator(mode="after")
+    def require_basis(self) -> "ContradictionJudgment":
+        if not self.finding_refs and not self.evidence_refs:
+            raise ValueError("Provide at least one Evidence or Finding reference")
+        return self
 
 
 class DiagnosisReadProposal(StrictModel):
@@ -140,5 +156,7 @@ class DiagnosisResult(StrictModel):
     supporting_findings: tuple[str, ...]
     conflicting_findings: tuple[str, ...]
     evidence_versions: dict[str, VersionAnchor]
+    evidence_ids: tuple[str, ...] = ()
+    config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"

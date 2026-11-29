@@ -1,10 +1,119 @@
 # anthill（证据驱动的网络 RCA 原型）
 
-只读网络采集（L2）支持接入**已经部署并运行**的 Containerlab 实验：诊断程序通过目标
-Docker Engine 发现节点，在目标容器内执行固定模板的 FRR 查询，再把结果接回现有
-`GatekeepingReadGateway` / `ObservationRecord` / 能力解释链路。
+anthill 从故障症状出发，确定调查范围，通过只读查询收集证据，用 Checker 核验原子命题，
+再根据 Finding 修订诊断假设。网络采集支持接入已部署的 Containerlab/FRR 实验。
 
-## 从注册表创建诊断智能体
+## 目录和职责
+
+```text
+.
+├── pyproject.toml                        # Python 版本、CLI 入口和可选 Agent / 开发依赖
+├── .env.example                          # 模型与本地 Docker、Colima、远程 Docker 的配置
+├── configs/
+│   ├── containerlab/                     # 实验拓扑和 FRR 配置
+│   └── scenarios/                        # F1 任务输入和开发用验证计划
+├── examples/                             # 自然语言诊断任务示例
+├── tests/                                # 单元、集成与真实 Containerlab 测试
+└── src/anthill/
+    ├── __main__.py                       # python -m anthill 的转发入口
+    ├── entrypoints/
+    │   ├── cli.py                        # doctor、diagnose、resume 命令与 JSON 输出
+    │   ├── input.py                      # 读取和校验任务 JSON 与验证计划
+    │   └── bootstrap.py                  # 装配实验环境、Case Application、模型和 SQLite
+    ├── case/
+    │   ├── application.py                # Case 初始化、范围核定及诊断路径装配
+    │   ├── discovery*.py                 # 上下文发现、执行租约、持久化和恢复
+    │   ├── orchestration/                # Host 准入、验证委派授权、预算和状态提交
+    │   ├── policies/                     # 读权限及故障归因范围策略
+    │   ├── context_pack.py               # 将可信上下文、Finding 和预算汇总给 Agent
+    │   ├── sqlite_store.py               # SQLite 领域状态和事务
+    │   └── diagnosis_trace.py            # 诊断轮次、验证报告和停止原因的记录与导出
+    ├── contracts/                        # Case、Scope、Claim、Evidence、Finding 等共享契约
+    ├── diagnosis/
+    │   ├── agents/                       # Agent 角色定义、提示词、注册表及模型接口
+    │   ├── scoping/                      # 解释症状并提出范围与上下文需求
+    │   ├── general_diagnosis/            # Supervisor 提出、修订假设并直接委派验证
+    │   └── hypothesis_verification/      # 将验证目标转成原子命题并返回验证报告
+    ├── evidence/                         # 解释观测，管理证据账本、覆盖范围及版本适用性
+    ├── infrastructure/agent_backends/    # 线上结构化模型适配器与独立 Agents SDK 工厂
+    ├── network/
+    │   ├── environment.py                # 加载实验配置并建立会话
+    │   ├── containerlab.py               # Docker 传输和实验节点发现
+    │   ├── adapters/                     # Containerlab 和测试用假采集实现
+    │   ├── gateway.py                    # 只读请求准入与网关
+    │   ├── capabilities.py               # 查询能力、参数及回显解释
+    │   ├── frr.py                        # FRR 命令模板和回显解析
+    │   └── lab_smoke.py                  # 实验连接和只读查询冒烟入口
+    ├── verification/
+    │   ├── objects.py                    # 可核验对象的类型及规范身份
+    │   ├── predicates.py                 # 谓词与 Checker 的注册关系
+    │   ├── requirements.py               # 从原子命题推导证据需求
+    │   ├── checkers/                     # 确定性命题裁决、Verification Runtime 和 Finding Store
+    │   └── semantics/                    # 检查器使用的语义配置
+    └── ctbench/                          # CTBench 任务、HTTP 客户端与静态回放会话
+```
+
+## 从命令行启动
+
+从仓库根目录执行。项目要求 Python 3.13 或更高版本。
+
+```bash
+uv sync
+uv run anthill doctor
+uv run anthill diagnose --help
+uv run anthill resume --help
+```
+
+`uv run anthill` 通过 `pyproject.toml` 注册的脚本调用 `entrypoints/cli.py:main`。
+`uv run python -m anthill` 和 `uv run python -m anthill.entrypoints.cli` 调用同一个入口。
+`input.py` 先校验外部 JSON，执行模式再由 `bootstrap.py` 装配 Case Application。
+
+### 预览、初始化与 L3 验证
+
+预览只处理任务输入。加 `--execute` 后连接 [.env 配置指向的实验](#接入已部署的-containerlab-实验)。
+以下命令分别运行预览、Case 初始化和仓库自带的 L3 验证计划。
+
+```bash
+uv run anthill diagnose \
+  --input configs/scenarios/ebgp_evidence_p0_f1.json --request-device CE
+
+uv run anthill diagnose \
+  --input configs/scenarios/ebgp_evidence_p0_f1.json --request-device CE --execute
+
+uv run anthill diagnose \
+  --input configs/scenarios/ebgp_evidence_p0_f1.json \
+  --plan configs/scenarios/ebgp_evidence_p0_f1.plan.json \
+  --request-device CE --execute
+```
+
+### 启动 L4 模型诊断
+
+安装模型依赖，在 `.env` 中填写 `OPENAI_API_KEY`、提供商所需的 `OPENAI_BASE_URL`
+及已部署实验的 Docker 配置。运行时默认使用角色配置中的模型，可用 `--model` 覆盖。
+
+```bash
+uv sync --extra agents
+
+uv run anthill diagnose \
+  --input configs/scenarios/ebgp_evidence_p0_f1.json \
+  --request-device CE --request-device ISP --request-device ORIGIN \
+  --protocol-domain bgp --live-agents --execute \
+  --case-id case:f1-live --state-db .anthill/f1-live.sqlite3
+
+uv run anthill resume --diagnosis \
+  --case-id case:f1-live --state-db .anthill/f1-live.sqlite3 > .anthill/f1-live-trace.json
+```
+
+`--live-agents` 需要 `--state-db`，与 `--plan` 互斥。重复运行时使用新的 `--case-id`。
+可通过 `--dotenv` 换用其他配置文件。每个 `--request-device` 都是一次设备读取范围请求，
+由 Host 核定。导出命令离线读取假设状态、验证报告、证据、Finding、预算和停止原因。
+`resume --execute` 用于继续未决的上下文发现需求。
+
+Supervisor 直接调用 Verifier。Host 审查目标、约束读取并提交结果，Checker 裁决原子命题。
+当前 L4 实时验证覆盖精确 BGP Loc-RIB 前缀和已知邻居会话状态。遇到通告、策略绑定或
+策略求值等能力缺口时，诊断可能返回 `ABSTAINED`，并记录已验证的信息和剩余问题。
+
+## 从注册表创建独立 Agents SDK 实例
 
 安装可选依赖 `uv sync --extra agents`。使用仓库根目录的 `.env` 时，设置
 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`，再运行下面的代码。三种角色默认使用
@@ -38,8 +147,8 @@ verifier = factory.build(registry.blueprint("diagnosis.verifier"))
 # 1. 部署（拓扑由 Containerlab 负责；本仓库不执行这一步）
 containerlab deploy -t configs/containerlab/ebgp-evidence-p0/topology_f1.clab.yml
 
-# 2. 配置诊断侧
-cp .env.example .env
+# 2. 首次配置诊断侧
+test -f .env || cp .env.example .env
 # 编辑 .env：实验名、endpoint、可选的 Engine ID
 
 # 3. 只读冒烟：核对 Engine / 实验名 / 节点清单
@@ -63,7 +172,7 @@ uv run python -m anthill.network.lab_smoke --device CE --route 10.10.10.0/24
 启动时先读取仓库根目录 `.env`，再由进程环境变量覆盖同名键；不需要 `--env-file`。
 解析交给 `python-dotenv`（支持 `export`、引号、`${VAR}` 展开）。
 
-### 诊断入口（CLI）
+### Case 初始化与上下文发现
 
 入口只做“解析 → 校验 → 调用应用 → 展示”，不判断 RCA 语义、不读设备、不拼最终答案。
 
@@ -144,6 +253,15 @@ NetworkRelation = Typed Relation + Object Identity + Provenance + Validity Conte
 对象类型与方向由 `RELATION_SPECS` 强制，`caveat` 写明它**不**证明什么——报告连接
 不证明直连或链路 UP，物理邻接不证明链路 UP，配置邻居不证明会话 `Established`，
 策略绑定不证明前缀被拒绝。
+
+**能力边界是透明的四层投影（P0-3）**：知识语义模型能表达的关系类型固定于
+`RELATION_SPECS`（含 `VRRP_INSTANCE_ON_INTERFACE` 等），但适配器只注册了
+BGP 路由 / 邻居 / 设备配置四类只读操作，**没有** VRRP 或策略求值采集操作。因此
+“模型能表达” ≠ “适配器能读” ≠ “策略允许” ≠ “本案例已观察到”。`ContextPack.
+capability_transparency` 把这四个面并列呈现（L1 初始化输出同样渲染）：未被列为
+`adapter_can_read` 的操作请求在读取授权层被显式 `UNSUPPORTED` 拒绝，被策略拒绝的
+以 `PermissionDenied` 拒绝——两者都不会伪装成“查询结果为空”。所以“检测不到
+VRRP / 策略”绝不等于“VRRP / 策略不存在”。
 
 `NetworkContextView` 只做登记（append-only）、查询（按对象 / 设备 / 类型 / 版本）
 与按语义键聚合：同一语义关系的多条来源记录并存，聚合不会丢掉 Provenance。两条
@@ -319,38 +437,9 @@ Need、关系、证据和观测的引用，已失效的证据仍可沿来源链�
 处理函数使用传入的 SQLite 事务更新领域状态，消费确认随状态一起提交。进程中断时，
 未提交的处理可以重试；同一消费者的已确认事件仍可审计，并从待处理列表中移除。
 
-`--plan` 是可选的 **L3 开发测试入口**。常规初始化路径在遇到未决需求时至多
-执行 `discovery_reads` 次受控只读（默认 1）并提交可信上下文增量。
-```bash
-# 环境自检
-uv run python -m anthill doctor          # 或安装后：anthill doctor
-
-# 预览：打印启动请求 + 确定性解释 + 缺口，不连接任何 Engine
-uv run python -m anthill diagnose \
-  --input configs/scenarios/ebgp_evidence_p0_f1.json \
-  --request-device CE
-
-# 执行（只初始化）：连接实验，核定授权并建立初始范围
-uv run python -m anthill diagnose \
-  --input configs/scenarios/ebgp_evidence_p0_f1.json \
-  --request-device CE --execute
-
-# 执行（附带 L3 开发用验证计划）
-uv run python -m anthill diagnose \
-  --input configs/scenarios/ebgp_evidence_p0_f1.json \
-  --plan configs/scenarios/ebgp_evidence_p0_f1.plan.json \
-  --request-device CE --execute
-```
-
-仓库里还没有内置模型适配器，因此默认不注入 Agent。需要兜底时用
-`--scoping-agent module:factory` 指定一个返回 `ScopingAgent` 的工厂：
-
-```bash
-uv run python -m anthill diagnose \
-  --input configs/scenarios/vrrp_dual_master.json \
-  --request-device Core_SW_01 --request-device Core_SW_02 \
-  --scoping-agent my_agents.vrrp:build --execute
-```
+常规初始化遇到未决需求时，最多执行 `discovery_reads` 次受控只读（默认 1）并提交可信
+上下文增量。开发时可用 `--scoping-agent module:factory` 注入返回 `ScopingAgent` 的工厂，
+为确定性解释补充候选。模型驱动的完整流程使用 `--live-agents`。
 
 预览输出里 `effective_policy` 固定是 `PENDING_HOST_RESOLUTION`：$\pi$ 只能在连接实验、
 取得可信节点清单后核定，预览阶段不会假装已经授权。`interpretation_state` 固定是
@@ -365,16 +454,16 @@ uv run python -m anthill diagnose \
 它与禁止读取是两个维度：`excluded_fault_targets` 只影响故障归因，
 `denied_read_devices` 才影响读取。
 
-`--plan` 是验证提案文件（单个提案对象或提案数组），形状等于 `VerificationPlanProposal`：
+`--plan` 是验证提案文件（单个提案对象或提案数组），形状等于 `VerificationTurnProposal`：
 
 ```json
-{"goal_id": "goal:pending",
+{"action": {"kind": "EVALUATE",
  "claims": [{"role": "DECISIVE", "relevance": "…",
    "claim": {"predicate": "EXISTS",
      "subject": {"object_type": "BGP_ROUTE",
        "identity": {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                     "table": "loc_rib", "prefix": "10.10.10.0/24"}},
-     "scope": {"device": "CE"}}}]}
+     "scope": {"device": "CE"}}}]}}
 ```
 
 提案里的设备与目标只是**请求**：Host 先把它和运行时发现的节点清单求交，
@@ -384,13 +473,10 @@ uv run python -m anthill diagnose \
 计划里的精确目标只能落在已初始化的活动范围 $\rho_t$ 内：如果计划的设备不在症状指向的
 范围内，或者检查器不可用，Host 会拒绝签发委派，而不是悄悄扩大范围。
 
-`--execute` 的输出是 `CaseRunResult`（`case_id` / `status` / `diagnosis_ref` /
-`rendered_answer` / `context_pack`）：
-
-- 不带 `--plan`：`status = CREATED`，`diagnosis_ref = null`，`rendered_answer`
-  是 $K^{\mathrm{core}}$ 与 $\rho_0$ 的摘要（症状、策略、输出规格、报告上下文、范围）；
-- 带 `--plan`：`status = ABSTAINED`，因为还没有 L5 决策层，只能保留已提交的
-  Finding 与缺口；它不是 `COMPLETED`，也不是“假设被证伪”。
+`--execute` 输出 `CaseRunResult`，包括 Case ID、状态、诊断引用和 ContextPack。
+常规初始化返回 `CREATED`，并给出任务契约与初始范围摘要。L3 验证计划返回
+`ABSTAINED`，保留 Finding 和未决条件。L4 模型诊断还在 `diagnosis_trace` 中记录
+假设修订、委派反馈、预算与停止原因。
 
 #### 观测快照（config / state epoch）
 
@@ -423,12 +509,15 @@ ReadRequest
   -> 回显归一化 -> ObservationRecord -> 现有能力解释 / 证据链路
 ```
 
-只读命令白名单（`src/anthill/network/frr.py`）：
+FRR 适配层的只读命令模板位于 `src/anthill/network/frr.py`。每条诊断路径还要经过 Host
+的能力和范围审查。
 
 | operation | 容器内命令 |
 | --- | --- |
 | `READ_BGP_PEER_STATUS` | `show bgp vrf default ipv4 unicast summary json` |
 | `READ_BGP_ROUTE` | `show bgp vrf default ipv4 unicast <prefix> longer-prefixes json` |
+| `READ_BGP_PEER` | `show bgp neighbors <peer> json`（默认 VRF） |
+| `READ_DEVICE_CONFIG` | `show running-config bgp` 或 `show running-config`，由 `section` 决定 |
 
 超时、连接失败、命令失败、回显不可识别都记录为执行层失败（`TIMED_OUT` / `FAILED`），
 不会被解释为“没有该路由”或“邻居不存在”。
@@ -436,6 +525,8 @@ ReadRequest
 ## 测试
 
 ```bash
+uv sync --extra dev
+
 # 单元测试：endpoint 校验、argv 组装、inspect 身份核对、FRR 回显解析
 uv run pytest tests/unit/test_containerlab_transport.py
 

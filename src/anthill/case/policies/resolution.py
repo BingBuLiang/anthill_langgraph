@@ -224,8 +224,10 @@ def resolve_policy(
     return EffectivePolicy(
         readable_devices=readable,
         denied_read_devices=denied,
-        excluded_fault_targets=_normalize(host_policy.excluded_fault_targets)
-        | _normalize(user_constraints.excluded_fault_targets),
+        excluded_fault_targets=(
+            _normalize(host_policy.excluded_fault_targets)
+            | _normalize(user_constraints.excluded_fault_targets)
+        ) & deployed,
         allowed_operations=allowed_operations,
         denied_operations=_normalize_operations(host_policy.denied_operations)
         | _normalize_operations(user_constraints.denied_operations),

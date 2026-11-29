@@ -57,10 +57,48 @@ def runtime_source_identity() -> dict[str, JsonValue]:
     }
 
 
+def derive_trace_action_tag(kind: str, payload: dict[str, JsonValue]) -> str | None:
+    """Classify only actions and states explicitly recorded by the Host."""
+    if kind == "scoping_started":
+        return "SCOPING.PLAN_SCOPE"
+    if kind == "scoping_read_admitted":
+        return "SCOPING.EXPLORE_EVIDENCE"
+    if kind == "scoping_turn":
+        action = payload.get("action")
+        if action in ("READ_NETWORK", "READ_CLI", "INSPECT_EVIDENCE"):
+            return "SCOPING.EXPLORE_EVIDENCE"
+        return None
+    if kind == "diagnosis_correction":
+        return "DIAGNOSIS.RECOVER"
+    if kind == "diagnosis_stopped":
+        return "DIAGNOSIS.ABSTAIN" if payload.get("status") == "ABSTAINED" else None
+    if kind != "diagnosis_turn":
+        return None
+
+    action = payload.get("action")
+    if isinstance(action, dict):
+        action = action.get("kind")
+    if not isinstance(action, str):
+        action = payload.get("next_action")
+    decision = payload.get("decision")
+    if action == "CONCLUDE" or decision == "CONCLUDE":
+        return "DIAGNOSIS.CONCLUDE"
+    if action == "ABSTAIN" or decision == "ABSTAIN":
+        return "DIAGNOSIS.ABSTAIN"
+    if action in ("READ_NETWORK", "READ_CLI", "INSPECT_EVIDENCE"):
+        return "DIAGNOSIS.EXPLORE_EVIDENCE"
+    if action in ("DELEGATE_SCOPING", "REVISE_SCOPE", "LOAD_SKILL"):
+        return "DIAGNOSIS.ANALYZE_EVIDENCE"
+    return None
+
+
 class DiagnosisTrace:
-    def __init__(self, case_id: str, store: SQLiteDomainStore | None) -> None:
+    def __init__(
+        self, case_id: str, store: SQLiteDomainStore | None, *, trace_action_tags: bool = False,
+    ) -> None:
         self.case_id = case_id
         self.store = store
+        self.trace_action_tags = trace_action_tags
         self.events: list[dict[str, JsonValue]] = []
 
     def record(self, kind: str, model: StrictModel) -> None:
@@ -80,6 +118,10 @@ class DiagnosisTrace:
             "recorded_at": datetime.now(UTC).isoformat(),
             "payload": payload,
         }
+        if self.trace_action_tags:
+            action_tag = derive_trace_action_tag(kind, payload)
+            if action_tag is not None:
+                entry["action_tag"] = action_tag
         if authority is not None:
             entry["epistemic_commit"] = authority
         if self.store is not None:
@@ -165,7 +207,7 @@ def recover_diagnosis_trace(
         reason = terminal_event.get("reason") if isinstance(terminal_event, dict) else None
         rendered = None
         if case and result:
-            rendered = render_diagnosis_result(result, case.task.output_spec)
+            rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
         elif case and isinstance(reason, str):
             rendered = render_diagnosis_stop(
                 case.status, reason, partial if isinstance(partial, dict) else {},
