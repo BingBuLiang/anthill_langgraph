@@ -32,16 +32,6 @@ SECRET = "fixture-ground-truth-do-not-project"
 QUESTION = "Destination 203.0.113.78 is unreachable from CE."
 
 
-@pytest.mark.parametrize("kind", ["VERIFY_OPEN", "VERIFY_FORMAL"])
-def test_verify_proposal_exposes_only_semantic_fields(kind):
-    action = {"kind": kind, "question": "Does the peer work?", "targets": [{"device": "CE"}]}
-    if kind == "VERIFY_FORMAL":
-        action["requested_operation"] = "READ_BGP_PEER"
-    assert DiagnosisProposal.model_validate({"action": action}).action.kind == kind
-    with pytest.raises(ValidationError):
-        DiagnosisProposal.model_validate({"action": action | {"critical_unknown_refs": ["U1"]}})
-
-
 def test_scoping_proposal_rejects_internal_fields():
     action = {"kind": "DELEGATE_SCOPING", "goal": {
         "objective": "Locate peer", "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],

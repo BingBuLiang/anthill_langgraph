@@ -25,7 +25,6 @@ from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     depends_on_hypothesis_revision,
     direct_assessment_scope,
-    goal_classification_issue,
 )
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
@@ -163,8 +162,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
     ScopingProposal,
-    VerifyFormalAction,
-    VerifyOpenAction,
     hypothesis_basis_sets,
     invalid_hypothesis_basis,
 )
@@ -173,7 +170,6 @@ from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationP
 from anthill.diagnosis.hypothesis_verification.tool import (
     VerificationCall,
     VerificationWork,
-    VerifyHypothesisTool,
 )
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.coverage import observed_absence_domain
@@ -272,8 +268,6 @@ def _span_reference_verdict(
         for name in ("hypotheses", "candidate_interpretations")
         for index, item in enumerate(getattr(turn, name))
     ]
-    if turn.verify_call is not None:
-        fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
     model_pack = model_context if model_context is not None else context
     model_evidence = {row.evidence_id: row for row in model_pack.evidence_summary}
     current_evidence = {row.evidence_id: row for row in context.evidence_summary}
@@ -452,7 +446,7 @@ def _bind_hypothesis_updates(
         data["explanation_status"] = (
             "CONTRADICTED" if set(data.get("conflicting_findings", ())) & terminal
             else "INCOMPLETE" if data.get("unresolved_preconditions") or data.get("necessary_unknown_refs") or linked_open
-            else "ADEQUATE" if data.get("supported_findings")
+            else "ADEQUATE" if data.get("supported_findings") or data.get("evidence_refs")
             else "INCOMPLETE"
         )
         data["assessment"] = "RETAINED" if prior is not None else "PROPOSED"
@@ -501,15 +495,6 @@ def _review_turn(
     hypothesis_lineage: tuple[HypothesisLineage, ...] = (),
     finding_claims: Mapping[str, str] | None = None,
 ) -> _AdmissionVerdict | None:
-    verify_call = turn.verify_call
-    if (
-        verify_call is not None
-        and isinstance(verify_call.goal, VerificationGoal)
-        and verify_call.goal.diagnosis_revision != revision
-    ):
-        return _AdmissionVerdict(
-            reason="DIAGNOSIS_REVISION_MISMATCH", feedback="DIAGNOSIS_REVISION_MISMATCH"
-        )
     if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
         reason = f"{required_stop}: further investigation is unavailable"
         return _AdmissionVerdict(reason=reason, feedback=reason)
@@ -1155,7 +1140,6 @@ async def run_diagnosis(
         VerificationReport, frozenset[str], tuple[str, ...], dict[BudgetResource, int],
     ]] = {}
     approved_turn: DiagnosisTurn | None = None
-    pending_verification: tuple[DiagnosisTurn, int] | None = None
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
@@ -1166,6 +1150,7 @@ async def run_diagnosis(
     delivered_question_results: set[str] = set()
     pending_question_results: dict[str, QuestionInvestigationResult] = {}
     delivered_question_basis: set[str] = set()
+    pending_verification: tuple[DiagnosisTurn, int] | None = None
     question_report: VerificationReport | None = None
     observation_questions: dict[str, set[str]] = {}
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
@@ -1703,9 +1688,13 @@ async def run_diagnosis(
     ) -> DiagnosisDecisionInput:
         state = state if state is not None else context.epistemic_state
         proposal = turn.decision_proposal if turn else None
+        active_evidence = {row.evidence_id for row in ledger.active_for_case(case.case_id)}
+        decisive = decisive_finding_ids(context.finding_summary)
         available = {
             row.finding.finding_id: row.finding.assertion_truth.value
             for row in context.finding_summary
+            if row.finding.finding_id in decisive
+            and set(row.finding.evidence_refs) <= active_evidence
         }
         return build_decision_input(
             case_id=case.case_id,
@@ -1713,7 +1702,8 @@ async def run_diagnosis(
             scope_revision=context.investigation_scope.revision,
             decision_category=category.value,
             evidence_version=evidence_version(
-                epochs, ledger.active_for_case(case.case_id), available,
+                epochs, ledger.active_for_case(case.case_id),
+                (row.finding.finding_id for row in context.finding_summary),
             ),
             hypotheses=[row.model_dump(mode="json") for row in state.hypotheses],
             critical_unknowns=[
@@ -1726,6 +1716,10 @@ async def run_diagnosis(
                 for row in state.critical_unknowns
             ],
             available_findings=available,
+            available_evidence=frozenset(
+                row.evidence_id for row in context.evidence_summary
+                if row.active and row.epoch_match is EpochMatch.MATCH
+            ),
             budget_used={key.value: value for key, value in budget.used.items()},
             budget_limits={key.value: value for key, value in budget.limits.items()},
             constraints=tuple(sorted(case.task.excluded_fault_targets)),
@@ -1980,12 +1974,12 @@ async def run_diagnosis(
     def review_turn(
         turn: DiagnosisProposal, revision: int, required_stop: str | None
     ) -> JsonValue | None:
-        nonlocal approved_turn, pending_verification, case, epistemic, formal_result
+        nonlocal approved_turn, case, epistemic, formal_result
         nonlocal question_action, latest_question_result
         nonlocal decision_conflict, pending_read, pending_cli_read, pending_skill_load, pending_access, pending_scoping
         nonlocal budget_revision
         context = pack()
-        if isinstance(turn.action, (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
+        if isinstance(turn.action, (ConcludeAction, DelegateScopingAction)):
             if model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
             current = decision_input(context)
@@ -2036,67 +2030,6 @@ async def run_diagnosis(
             turn = _bind_hypothesis_updates(
                 turn, previous_snapshots, context, delivered_question_basis,
             )
-            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
-                action = turn.action
-                assert model_context is not None
-                proposal_context = model_context
-                known = {row.ref for row in proposal_context.epistemic_state.hypotheses} | {
-                    row.ref for row in turn.hypotheses
-                }
-                if action.hypothesis_ref and action.hypothesis_ref not in known:
-                    raise ContractViolation("UNKNOWN_VERIFICATION_HYPOTHESIS")
-                unknowns = {
-                    row.ref: row for row in proposal_context.epistemic_state.critical_unknowns
-                    if row.status == "OPEN" and row.disposition != "DROPPED"
-                }
-                unknowns.update({row.ref: row for row in turn.critical_unknowns})
-                if not action.investigate_question and not action.unknown_text:
-                    unknowns = {}
-                if action.investigate_question:
-                    unknowns = {ref: row for ref, row in unknowns.items()
-                                if ref == action.investigate_question}
-                    if not unknowns:
-                        raise ContractViolation("UNKNOWN_VERIFICATION_QUESTION")
-                if action.unknown_text:
-                    unknowns = {ref: row for ref, row in unknowns.items()
-                                if row.question == action.unknown_text}
-                    if not unknowns:
-                        raise ContractViolation("UNKNOWN_VERIFICATION_UNKNOWN_TEXT")
-                    if len(unknowns) > 1:
-                        raise ContractViolation("AMBIGUOUS_VERIFICATION_UNKNOWN_TEXT")
-                hypotheses = (action.hypothesis_ref,) if action.hypothesis_ref else ()
-                evidence = tuple(row.evidence_id for row in proposal_context.evidence_summary
-                                 if row.active and row.epoch_match is EpochMatch.MATCH)
-                call = VerificationCall(
-                    goal=VerificationGoalProposal(
-                        question=action.question, purpose=action.purpose,
-                        hypothesis_refs=hypotheses,
-                        assessment_tier=action.assessment_tier,
-                        assessment_scope=action.assessment_scope,
-                        causal_scope=action.causal_scope,
-                        assessment_conjuncts=action.assessment_conjuncts,
-                        parent_goal_ref=action.parent_goal_ref,
-                        critical_unknown_refs=tuple(unknowns),
-                        evidence_refs=evidence,
-                        finding_refs=tuple(row.finding.finding_id for row in proposal_context.finding_summary),
-                        span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
-                    ),
-                    requested_operation=(action.requested_operation
-                                         if isinstance(action, VerifyFormalAction) else None),
-                    targets=action.targets,
-                )
-                if isinstance(action, VerifyFormalAction) and call.goal.assessment_tier is not None:
-                    if issue := goal_classification_issue(call.goal):
-                        raise ContractViolation(
-                            f"{issue}: For VERIFY_FORMAL, ask a factual question matching the "
-                            "requested operation and use Tier 1 or 2 as appropriate; for a causal "
-                            "question use Tier 3 with a matching causal_scope. Keep purpose and "
-                            "assessment_conjuncts consistent with the question."
-                        )
-                call = _bind_delivered_route_input(
-                    call, evidence, delivered_question_basis, case, scope, ledger, epochs,
-                )
-                turn = turn.model_copy(update={"bound_verification_call": call})
             if isinstance(turn.action, ConcludeAction):
                 assert model_snapshot is not None
                 turn = turn.model_copy(update={"decision_proposal": turn.action.to_decision_proposal(
@@ -2106,13 +2039,10 @@ async def run_diagnosis(
         except (ContractViolation, ValidationError) as exc:
             reason = (
                 str(exc) if isinstance(exc, ContractViolation)
-                else ("INVALID_ACTION_CONTEXT: unable to bind the requested action"
-                      if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction))
-                      else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references")
+                else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
             )
             feedback = {"stage": "HOST_ADMISSION", "code": reason.partition(":")[0],
-                        "field_path": ("action.question" if reason.startswith("TARGET_")
-                                       else "hypotheses"), "reason": reason}
+                        "field_path": "hypotheses", "reason": reason}
             trace.append("diagnosis_turn_rejected", {
                 "diagnosis_revision": revision, "next_action": turn.next_action.value,
                 "reason": reason, "admission_issue": feedback,
@@ -2149,7 +2079,6 @@ async def run_diagnosis(
                 for claim, finding in current_pairs()
             },
         )
-        verify_call = turn.verify_call
         if verdict is None:
             verdict = _span_reference_verdict(turn, context, access, model_context)
         if verdict is None:
@@ -2243,17 +2172,6 @@ async def run_diagnosis(
                     payload["question_dispositions"] = pending_dispositions
                 state = projected.summary()
                 question_ref = turn.investigate_question
-                if verify_call is not None:
-                    refs = verify_call.goal.critical_unknown_refs
-                    if question_ref is None and len(refs) == 1:
-                        question_ref = refs[0] if any(
-                            row.ref == refs[0] for row in state.critical_unknowns
-                        ) else None
-                    if question_ref is not None and question_ref not in refs:
-                        raise ContractViolation(
-                            "VERIFICATION_QUESTION_MISMATCH: cite the investigated question "
-                            f"in action.{action.kind}.critical_unknown_refs"
-                        )
                 if question_ref is None and isinstance(action, InspectEvidenceDiagnosisAction) and access is not None:
                     source_refs = access.source_observation_refs(action.request)
                     operation = action.request.root
@@ -2275,8 +2193,7 @@ async def run_diagnosis(
                 if question_ref is not None:
                     if not isinstance(action, (
                         ReadNetworkDiagnosisAction, ReadCliDiagnosisAction,
-                        InspectEvidenceDiagnosisAction, VerifyOpenAction, VerifyFormalAction,
-                        DelegateScopingAction,
+                        InspectEvidenceDiagnosisAction, DelegateScopingAction,
                     )):
                         raise ContractViolation("QUESTION_ACTION_NOT_SUPPORTED")
                     link = projected.link_question(question_ref, revision, turn.next_action.value)
@@ -2347,11 +2264,6 @@ async def run_diagnosis(
                         row.ref for row in state.critical_unknowns if row.status == "OPEN"
                     }:
                         raise ContractViolation("UNKNOWN_BLOCKING_PRECONDITION")
-                if turn.decision is DiagnosisDecision.CONTINUE:
-                    if verify_call is not None and not (
-                        verify_call.goal.hypothesis_refs or verify_call.goal.critical_unknown_refs
-                    ):
-                        raise ContractViolation("CONTINUE_MISSING_DECISION_DEPENDENCY")
                 if turn.decision is DiagnosisDecision.CONCLUDE:
                     ready = decision_input(
                         context, category=turn.decision, state=state, turn=turn,
@@ -2614,7 +2526,6 @@ async def run_diagnosis(
         approved_turn = turn
         question_action = link
         latest_question_result = None
-        pending_verification = (turn, revision) if verify_call is not None else None
         pending_access = action.request if isinstance(action, InspectEvidenceDiagnosisAction) else None
         pending_skill_load = action.request if isinstance(action, LoadSkillDiagnosisAction) else None
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
@@ -4637,37 +4548,10 @@ async def run_diagnosis(
                 )))
                 return
 
-    verifier_tool = VerifyHypothesisTool(authorize)
-
-    async def execute_verification(action: VerifyOpenAction | VerifyFormalAction) -> VerificationReport:
-        nonlocal question_report
-        if pending_verification is None or pending_verification[0].action != action:
-            raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
-        call = pending_verification[0].verify_call
-        assert call is not None
-        link = question_action
-        report = await verifier_tool(call)
-        question_report = None
-        if link is not None and link.action == "VERIFY":
-            question_report = report
-            related = QuestionInvestigationResult(
-                link=link, outcome="EXECUTED" if report.rounds or report.reused_goal_ref else "REJECTED",
-                status=report.status.value, error_code=report.stop_reason,
-                observation_refs=report.observation_refs, evidence_refs=report.evidence_refs,
-                span_refs=report.span_refs, finding_refs=report.current_finding_refs,
-                assessment_refs=report.current_assessment_refs, requires_disposition=True,
-            )
-            trace.append("diagnosis_verification_feedback", {
-                "goal_id": report.goal_id, "question_result": related.model_dump(mode="json"),
-            })
-            record_question_result(related)
-        return report
-
     try:
         await initialize_scoping()
         stop = await GeneralDiagnosisAgent(model).run(
             context_pack=pack,
-            verify_hypothesis=execute_verification,
             revise_scope=review_scope,
             read_network=execute_read,
             read_cli=execute_cli_read,
@@ -4679,7 +4563,6 @@ async def run_diagnosis(
             carry_evidence=carry_general_evidence,
             review_turn=review_turn,
             required_stop=required_stop,
-            verification_operations=verification_operations,
             committed_hypothesis_refs=lambda: sorted(known_hypotheses),
             delivered_hypothesis_findings=lambda: delivered_question_basis,
             record_correction=record_correction,
@@ -4715,6 +4598,11 @@ async def run_diagnosis(
     _l5_input = decision_input(
         final_pack, category=stop.decision, turn=approved_turn if formal_result else None,
     )
+    if formal_result is not None:
+        _l5_input = _l5_input.model_copy(update={
+            "conclude_eligible": True,
+            "note": "Conclusion accepted by Host; checks record the pre-admission projection.",
+        })
     _hypotheses_json = [
         {
             **h.model_dump(mode="json"),
@@ -4945,7 +4833,7 @@ async def run_diagnosis(
         diagnosis_result=formal_result,
         partial_diagnosis=partial if status is CaseStatus.ABSTAINED else None,
         rendered_answer=(
-            render_diagnosis_result(formal_result, case.task.output_spec)
+            render_diagnosis_result(formal_result, case.task.output_spec, case.task)
             if formal_result else render_diagnosis_stop(status, stop.reason, partial)
         ),
         context_pack=final_pack,

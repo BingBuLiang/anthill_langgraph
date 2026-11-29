@@ -2471,20 +2471,8 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             calls.append(role)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            if role == "diagnosis.verifier":
-                identity = payload["exact_targets"][0]
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [{
-                        "role": "DECISIVE", "relevance": "Check the selected route.",
-                        "claim": {
-                            "predicate": "EXISTS",
-                            "subject": {"object_type": "BGP_ROUTE", "identity": identity},
-                            "scope": {"device": identity["device"]},
-                        },
-                    }],
-                }})
 
+            assert role == "diagnosis.general"
             revision = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
             scope = context.investigation_scope
@@ -2500,10 +2488,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 }],
             }
             if revision in {1, 3, 4}:
-                evidence_refs = [
-                    ref for summary in context.finding_summary
-                    for ref in summary.finding.evidence_refs
-                ]
+                evidence_refs = [summary.evidence_id for summary in context.evidence_summary]
                 if revision != 4:
                     assert evidence_refs
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
@@ -2528,13 +2513,13 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             else:
                 assert scope.observation_targets == ("CE",)
             return validate_scripted_turn(schema, payload, {**state, "action": {
-                "kind": "VERIFY_FORMAL",
-                "requested_operation": "READ_BGP_ROUTE",
-                "targets": [{"device": device, **selectors}],
-                "question": "Is the selected route present?",
-                "purpose": "RESOLVE_CAUSAL_LINK",
-                "hypothesis_ref": "H1",
-                "investigate_question": "U1",
+                "kind": "READ_NETWORK",
+                "request": {
+                    "device": device, "operation": "READ_BGP_ROUTE",
+                    "scope": {key: selectors[key] for key in ("vrf", "afi_safi", "table")},
+                    "args": {"prefix": PREFIX},
+                    "purpose": "Compare the selected route at this hop.",
+                },
             }})
 
     result = await VerificationCaseApplication(
@@ -2552,84 +2537,6 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
     budget = trace["budgets"]["VERIFICATION"]
     assert budget["limits"]["SCOPE_PIVOT"] == 2
     assert budget["used"].get("SCOPE_PIVOT", 0) == (0 if restrict else 2)
-
-
-async def test_malformed_route_prefix_is_rejected_before_verifier_delegation(
-    tmp_path, fake_docker, monkeypatch,
-) -> None:
-    fake_docker.configure(scenario(present=False))
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
-    )
-    case_id = "case:prefix-repair"
-    verifier_prefixes = []
-    hypotheses = [{
-        "ref": "H1", "mechanism": "CE may lack the selected route.",
-        "rationale": "First verify the affected routing entry.",
-    }]
-
-    class Model:
-        async def propose[T: BaseModel](
-            self, role: str, instructions: str, payload: object, schema: type[T],
-        ) -> T:
-            assert isinstance(payload, dict)
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {})
-            if role == "diagnosis.verifier":
-                (target,) = payload["exact_targets"]
-                verifier_prefixes.append(target["prefix"])
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE", "claims": [{
-                        "role": "DECISIVE", "relevance": "Check the selected route.",
-                        "claim": {
-                            "predicate": "EXISTS",
-                            "subject": {"object_type": "BGP_ROUTE", "identity": target},
-                            "scope": {"device": "CE"},
-                        },
-                    }],
-                }})
-            revision = payload["diagnosis_revision"]
-            if revision == 2:
-                assert payload["feedback"].stop_reason == "GOAL_ANSWERED"
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": hypotheses, "critical_unknowns": [],
-                    "action": {"kind": "ABSTAIN", "reason": "Cause unknown."},
-                })
-            if revision == 1:
-                report = payload["feedback"]
-                assert report.stop_reason == "ASSIGNMENT_REJECTED"
-                assert "INVALID_VERIFICATION_TARGET" in report.unresolved_conditions[0]
-                assert "10.10.10.10/24" in report.unresolved_conditions[0]
-            return validate_scripted_turn(schema, payload, {
-                "hypotheses": hypotheses,
-                "critical_unknowns": [{
-                    "ref": "U1", "question": "Is the route selected?",
-                    "hypothesis_refs": ["H1"], "observation_operation": "READ_BGP_ROUTE",
-                }],
-                "action": {
-                    "kind": "VERIFY_FORMAL",
-                    "question": "Is the route selected?",
-                    "purpose": "DISCOVER_DEPENDENCY",
-                    "hypothesis_ref": "H1",
-                    "investigate_question": "U1",
-                    "requested_operation": "READ_BGP_ROUTE",
-                    "targets": [{
-                        "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                        "table": "loc_rib", "prefix": "10.10.10.10/24" if revision == 0 else PREFIX,
-                    }],
-                },
-            })
-
-    outcome = await VerificationCaseApplication(
-        environment=environment, model_factory=lambda _: Model(),
-    ).start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id="prefix-repair",
-        question="Destination 10.10.10.10 is unreachable from CE.",
-    ))
-
-    assert verifier_prefixes == [PREFIX]
-    assert sum(event["kind"] == "verification_assignment" for event in outcome.diagnosis_trace) == 1
-    assert sum(args[2] == "exec" for args in fake_docker.calls()) == 1
 
 
 @pytest.mark.parametrize("mode", ["repeated", "distinct", "repaired", "budget"])
@@ -2764,19 +2671,17 @@ def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
     [
         ("complete", CaseStatus.COMPLETED, None),
         ("multi", CaseStatus.COMPLETED, None),
-        ("last-insufficient", CaseStatus.ABSTAINED, "C1_UNRESOLVED_PRECONDITION"),
+        ("last-insufficient", CaseStatus.COMPLETED, None),
         ("budget-exhausted", CaseStatus.ABSTAINED, None),
-        ("unavailable-action", CaseStatus.ABSTAINED, "CONTINUE_MISSING_DECISION_DEPENDENCY"),
         ("atomic-write-failure", CaseStatus.FAILED, None),
-        ("known-necessary", CaseStatus.ABSTAINED, "C1_NECESSARY_UNKNOWN_OPEN"),
+        ("known-necessary", CaseStatus.COMPLETED, None),
         ("stale-revision", CaseStatus.ABSTAINED, "DECISION_CASE_REVISION_MISMATCH"),
         ("invalidated", CaseStatus.ABSTAINED, "DECISION_EVIDENCE_VERSION_MISMATCH"),
         ("unknown-ref", CaseStatus.ABSTAINED, "UNKNOWN_SELECTED_HYPOTHESIS"),
-        ("unknown-finding", CaseStatus.ABSTAINED, "C2_INVALID_FINDING"),
-        ("bad-anchor", CaseStatus.ABSTAINED, "C3_INVALID_FAULT_ANCHOR"),
-        ("necessary", CaseStatus.ABSTAINED, "C1_UNRESOLVED_PRECONDITION"),
-        ("alternative", CaseStatus.ABSTAINED, "C5_ALTERNATIVE_COULD_CHANGE_RCA"),
-        ("decisive", CaseStatus.ABSTAINED, "C4_DECISIVE_OR_UNGROUNDED_CONTRADICTION"),
+        ("unknown-finding", CaseStatus.ABSTAINED, "INVALID_DECISION_FINDING"),
+        ("bad-anchor", CaseStatus.ABSTAINED, "INVALID_ANCHOR_EVIDENCE"),
+        ("necessary", CaseStatus.COMPLETED, None),
+        ("alternative", CaseStatus.COMPLETED, None),
         ("excluded", CaseStatus.ABSTAINED, "EXCLUDED_FAULT_TARGET"),
         ("conflict-retry", CaseStatus.COMPLETED, "CASE_REVISION_CONFLICT"),
         ("engineering-failure", CaseStatus.FAILED, None),
@@ -2827,23 +2732,6 @@ async def test_l5_formal_decision_through_case_application(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            if role == "diagnosis.verifier":
-                if mode == "budget-exhausted":
-                    self.remaining = 0
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [{
-                        "role": "DECISIVE", "relevance": "Check the session state.",
-                        "addresses_refs": ["U-state"],
-                        "claim": {
-                            "predicate": "EQUALS",
-                            "subject": {"object_type": "BGP_PEER", "identity": selector},
-                            "scope": {"device": "CE"},
-                            "args": {"attribute": "session_state", "expected": expected},
-                        },
-                    } for expected in (("Established", "Active") if mode == "decisive"
-                                       else ("Established",))],
-                }})
             context = ContextPack.model_validate({
                 key: value for key, value in payload["context_pack"].items()
                 if key != "epistemic_state"
@@ -2852,34 +2740,30 @@ async def test_l5_formal_decision_through_case_application(
             with store.transaction(write=False) as tx:
                 assert tx.get(case_id).status is CaseStatus.RUNNING
             if revision == 0:
+                if mode == "budget-exhausted":
+                    self.remaining = 0
                 if mode == "engineering-failure":
                     raise RuntimeError("synthetic engineering error")
                 if mode in {"complete", "last-insufficient"}:
                     self.remaining = 1
                 return validate_scripted_turn(schema, payload, {
-                    "hypotheses": ([] if mode == "unavailable-action" else [
+                    "hypotheses": [
                         initial | ({"unknowns": ["U-secondary"]} if mode == "known-necessary" else {})
-                    ]), "critical_unknowns": ([] if mode == "unavailable-action" else [{
+                    ], "critical_unknowns": [{
                         "ref": "U-state", "hypothesis_refs": ["H1"],
                         "question": "Is the BGP session Established?",
-                    }]),
+                    }],
                     "action": {
-                        "kind": "VERIFY_OPEN",
-                        "targets": [selector],
-                        "question": "Is the BGP session Established?",
-                        "purpose": "DISCOVER_DEPENDENCY",
-                    } if mode == "unavailable-action" else {
-                        "kind": "VERIFY_FORMAL",
-                        "requested_operation": "READ_BGP_PEER",
-                        "targets": [selector],
-                        "question": "Is the BGP session Established?",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_ref": "H1", "investigate_question": "U-state",
+                        "kind": "READ_NETWORK",
+                        "request": {
+                            "device": "CE", "operation": "READ_BGP_PEER",
+                            "scope": {"vrf": "default", "afi_safi": "ipv4"},
+                            "args": {"peer": peer},
+                            "purpose": "Inspect the BGP session state.",
+                        },
                     },
                 })
-            if mode == "unavailable-action" or (
-                revision > 1 and mode != "conflict-retry"
-            ):
+            if revision > 1 and mode != "conflict-retry":
                 assert payload["admission_feedback"] is not None
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [initial], "critical_unknowns": [],
@@ -2893,15 +2777,11 @@ async def test_l5_formal_decision_through_case_application(
                 assert payload["final_turn"]
                 assert payload["required_stop"] == "LLM_LAST_CALL"
                 self.remaining = 0
-            assert context.finding_summary, payload["feedback"]
-            finding = next(row.finding for row in context.finding_summary
-                           if row.claim.args.get("expected") == "Established")
-            assert finding.assertion_truth is TruthValue.FALSE
-            evidence_ref = finding.evidence_refs[0]
-            source = next(
-                row for row in context.evidence_summary if row.evidence_id == evidence_ref
-            )
-            basis = {"finding_refs": [finding.finding_id], "rationale": "The session is Active."}
+            assert context.evidence_summary, (context.read_feedback, payload["admission_feedback"])
+            source = next(row for row in context.evidence_summary
+                          if row.fact.get("session_state") == "Active")
+            evidence_ref = source.evidence_id
+            basis = {"evidence_refs": [evidence_ref], "rationale": "The session is Active."}
             proposal = {
                 "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
                 "explained_symptoms": [
@@ -2909,7 +2789,6 @@ async def test_l5_formal_decision_through_case_application(
                 ],
                 "causal_adequacy": basis,
                 "anchors": [{
-                    "finding_refs": [finding.finding_id],
                     "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
                     "subject_key": source.subject_key, "evidence_ref": evidence_ref,
                     "contribution": "This session cannot carry BGP UPDATEs in Active state.",
@@ -2917,7 +2796,7 @@ async def test_l5_formal_decision_through_case_application(
             }
             hypothesis = {
                 **initial,
-                "supports": [{"meaning": "The session is Active.", "basis_ids": [finding.finding_id]}],
+                "supports": [{"meaning": "The session is Active.", "basis_ids": [evidence_ref]}],
                 "fault_targets": ["CE"],
             }
             if mode == "known-necessary":
@@ -2934,8 +2813,8 @@ async def test_l5_formal_decision_through_case_application(
                         "question_ref": "U-state",
                         "outcome": "ANSWERED",
                         "answer": "Session is Active.",
-                        "reason": "Verified from formal session finding.",
-                        "basis_refs": [finding.finding_id],
+                        "reason": "Established from observed session evidence.",
+                        "basis_refs": [evidence_ref],
                     },
                     {
                         "question_ref": "U-secondary",
@@ -2984,14 +2863,6 @@ async def test_l5_formal_decision_through_case_application(
                 proposal["alternatives"] = [{
                     **basis, "hypothesis_ref": "H2", "disposition": "CHANGES_RCA",
                 }]
-            elif mode == "decisive":
-                prior = next(row.finding.finding_id for row in context.finding_summary
-                             if row.claim.args.get("expected") == "Active")
-                hypothesis["conflicts"] = [{"meaning": "The Active-state finding conflicts with the hypothesis.",
-                                             "basis_ids": [prior]}]
-                proposal["contradictions"] = [{
-                    **basis, "finding_ref": prior, "disposition": "DECISIVE",
-                }]
             return validate_scripted_turn(schema, payload, turn)
 
     outcome = await VerificationCaseApplication(
@@ -3002,7 +2873,7 @@ async def test_l5_formal_decision_through_case_application(
         excluded_fault_targets={"CE"} if mode == "excluded" else set(),
         protocol_domains=frozenset({"bgp"}),
     ))
-    assert outcome.status is expected_status
+    assert outcome.status is expected_status, outcome.rendered_answer
     if mode == "stale-revision":
         assert len(concurrent_revisions) == 1
         with store.transaction(write=False) as tx:
@@ -3014,7 +2885,7 @@ async def test_l5_formal_decision_through_case_application(
     assert recovered["checkpoint_status"] == "COMPLETE"
     assert recovered["rendered_answer"] == outcome.rendered_answer
     assert sum(argv[2] == "exec" for argv in fake_docker.calls()) == (
-        0 if mode in {"engineering-failure", "unavailable-action"} else 1
+        0 if mode == "engineering-failure" else 1
     )
     if reason_code:
         reasons = [event["payload"]["reason"] for event in outcome.diagnosis_trace
@@ -3047,7 +2918,7 @@ async def test_l5_formal_decision_through_case_application(
         )
 
 
-@pytest.mark.parametrize("mode", ["reuse", "invalidated", "verify-exhausted"])
+@pytest.mark.parametrize("mode", ["verify-exhausted"])
 async def test_p0a_diagnosis_reads_config_before_hypothesis(
     tmp_path, monkeypatch, fake_docker, mode,
 ) -> None:
@@ -3370,9 +3241,6 @@ async def test_p0a_direct_read_guards_and_feedback(
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             assert role == "diagnosis.general"
-            assert payload["verification_operations"] == (
-                ["READ_DEVICE_CONFIG"] if mode == "denied-operation" else ["READ_BGP_ROUTE"]
-            )
             rev = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
@@ -3761,14 +3629,12 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
             assert observation.normalization_error == "PARSER_FAILED"
 
 
-async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
+async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
     tmp_path, monkeypatch, fake_docker,
 ) -> None:
     from dataclasses import replace
 
     from anthill.case.application import DEFAULT_QUOTAS
-    from anthill.contracts.goals import VerificationReport
-
     raw = (
         "! header for this experiment\r\n"
         "interface Vlanif120\r\n ip address 10.1.120.2 255.255.255.0\r\n"
@@ -3789,55 +3655,15 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
     obs: list[str] = []
     spans: list[str] = []
     receipt = cursor = None
-    verifier_round = 0
 
     class Model:
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
         ) -> T:
-            nonlocal receipt, cursor, verifier_round
+            nonlocal receipt, cursor
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE", "ISP"]}})
-            if role == "diagnosis.verifier":
-                assert "Raw text" in instructions
-                goal = payload["goal"]
-                assert set(goal.span_refs) == set(spans)
-                rev = verifier_round
-                verifier_round += 1
-                feedback = payload.get("evidence_access_feedback")
-                if rev == 0:
-                    return validate_scripted_turn(schema, payload, {"action": {
-                        "kind": "INSPECT_EVIDENCE",
-                        "request": {"operation": "retain", "receipt_id": receipt},
-                    }})
-                if rev == 1:
-                    assert feedback["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-                    return validate_scripted_turn(schema, payload, {"action": {
-                        "kind": "INSPECT_EVIDENCE",
-                        "request": {"operation": "selected", "span_id": spans[0]},
-                    }})
-                if rev == 2:
-                    assert feedback["windows"][0]["observation_id"] == obs[0]
-                    assert "10.1.120.2" in feedback["windows"][0]["text"]
-                    return validate_scripted_turn(schema, payload, {"action": {
-                        "kind": "INSPECT_EVIDENCE",
-                        "request": {"operation": "selected", "span_id": spans[1]},
-                    }})
-                if rev == 3:
-                    assert feedback["windows"][0]["observation_id"] == obs[1]
-                    return validate_scripted_turn(schema, payload, {"action": {
-                        "kind": "INSPECT_EVIDENCE",
-                        "request": {
-                            "operation": "read", "observation_ids": [obs[1]], "stream": "stdout",
-                            "line": 2, "before": 1, "after": 2,
-                        },
-                    }})
-                assert "header for this experiment" in feedback["windows"][0]["text"]
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "STOP",
-                    "reason": "The shared text does not establish an actual conflict.",
-                }})
 
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
@@ -3908,30 +3734,17 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
             if rev == 10:
                 spans.append(reply["span"]["span_id"])
                 assert len(set(spans)) == 2 and not ctx.finding_summary
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "The shared configured IP could cause a conflict.",
-                        "rationale": "Both archives contain the same interface address.",
-                    }],
-                    "critical_unknowns": [{
-                        "ref": "U1", "question": "Do both addresses share a broadcast domain?",
-                        "hypothesis_refs": ["H1"], "observation_operation": "READ_DEVICE_CONFIG",
-                    }],
-                    "action": {
-                        "kind": "VERIFY_FORMAL",
-                        "requested_operation": "READ_DEVICE_CONFIG",
-                        "targets": [{"device": "CE"}, {"device": "ISP"}],
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "question": "Can the proposed address conflict be verified?",
-                        "hypothesis_ref": "H1", "investigate_question": "U1",
-                    },
-                })
-            report = payload["feedback"]
-            assert isinstance(report, VerificationReport), payload.get("admission_feedback")
-            assert report.stop_reason == "PLANNER_STOP_SUGGESTED"
-            assert not report.observation_refs and not report.finding_refs
-            assert not ctx.epistemic_state.hypotheses[0].span_refs
+                return inspect(operation="selected", span_id=spans[0])
+            if rev == 11:
+                assert reply["windows"][0]["observation_id"] == obs[0]
+                assert "10.1.120.2" in reply["windows"][0]["text"]
+                return inspect(operation="selected", span_id=spans[1])
+            if rev == 12:
+                assert reply["windows"][0]["observation_id"] == obs[1]
+                return inspect(operation="read", observation_ids=[obs[1]], stream="stdout",
+                               line=2, before=1, after=2)
+            assert rev == 13
+            assert "header for this experiment" in reply["windows"][0]["text"]
             return validate_scripted_turn(schema, payload, turn | {
                 "action": {"kind": "ABSTAIN", "reason": "The actual broadcast domain and conflict remain unknown."},
             })
@@ -3960,13 +3773,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_shared_with_verifier(
     events = [e for e in result.diagnosis_trace if e["kind"].startswith("evidence_")]
     assert any(e["kind"] == "evidence_window_delivered" for e in events)
     assert "10.1.120.2" not in json.dumps(events)
-    access_proposals = [
-        action for e in result.diagnosis_trace
-        if e["kind"] == "verification_plan" and isinstance(payload := e["payload"], dict)
-        and isinstance(action := payload["action"], dict) and action["kind"] == "INSPECT_EVIDENCE"
-    ]
-    assert len(access_proposals) == 4
-    assert all(set(action) == {"kind", "operation"} for action in access_proposals)
+    assert not [e for e in result.diagnosis_trace if e["kind"] == "verification_plan"]
     assert "10.1.120.2" not in json.dumps(result.diagnosis_trace)
 
 

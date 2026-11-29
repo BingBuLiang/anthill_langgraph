@@ -16,7 +16,9 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 并明确说明“视图里没有某条关系”不等于“网络中不存在”。
 """
 
+import re
 from collections.abc import Mapping, Sequence
+from ipaddress import ip_address
 
 from pydantic import JsonValue
 
@@ -565,16 +567,37 @@ def _join(values: frozenset[str] | Sequence[str]) -> str:
     return ", ".join(ordered) if ordered else "(none)"
 
 
-def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) -> str:
-    """Project the committed fields into the requested format when they are available."""
+def _requested_destination(task: TaskContract | None) -> str | None:
+    """Use an explicitly assigned destination only when the task is unambiguous."""
+    if task is None:
+        return None
+    assignments = re.findall(
+        r"\b(?:use|and)\s+([0-9a-fA-F:.]+)\s+for\s+destination-IP\b",
+        task.question,
+        flags=re.IGNORECASE,
+    )
+    addresses = set()
+    for value in assignments:
+        try:
+            addresses.add(str(ip_address(value)))
+        except ValueError:
+            return None
+    return next(iter(addresses)) if len(addresses) == 1 else None
+
+
+def render_diagnosis_result(
+    result: DiagnosisResult, output: OutputSpec | None, task: TaskContract | None = None,
+) -> str:
+    """Project committed fields and explicit task assignments without changing the result."""
     anchors = result.proposal.anchors
+    requested_destination = _requested_destination(task)
     if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
         lines: list[str] = []
         for anchor in anchors:
             reason = result.fault_reasons.get(anchor.hypothesis_ref)
             values = {
                 "fault-node": anchor.device,
-                "destination-IP": anchor.destination,
+                "destination-IP": anchor.destination or requested_destination,
                 "fault-reason": reason,
             }
             if output.allowed_fault_reasons and reason not in output.allowed_fault_reasons:
@@ -587,12 +610,27 @@ def render_diagnosis_result(result: DiagnosisResult, output: OutputSpec | None) 
                     break
         if len(lines) == len(anchors) and (output.one_fault_per_line or len(lines) == 1):
             return "\n".join(lines)
+        else:
+            conclusion = ""
+    else:
+        conclusion = ""
 
-    return "\n".join(
-        f"{anchor.device} / {result.localization[anchor.hypothesis_ref]} — "
-        f"{result.mechanisms[anchor.hypothesis_ref]}. {anchor.contribution}"
+    if not conclusion:
+        conclusion = "\n".join(
+            f"{anchor.device} / {result.localization[anchor.hypothesis_ref]} — "
+            f"{result.mechanisms[anchor.hypothesis_ref]}. {anchor.contribution}"
+            for anchor in anchors
+        )
+    details = [
+        f"Anchor {anchor.hypothesis_ref}: {anchor.device} / {anchor.subject_key} "
+        f"(Evidence ID: {anchor.evidence_ref})"
         for anchor in anchors
-    )
+    ]
+    details.extend((
+        f"Evidence IDs: {', '.join(result.evidence_ids) or '(none)'}",
+        f"Config Epoch: {result.config_epoch or '(none)'}",
+    ))
+    return "\n".join((conclusion, *details))
 
 def render_diagnosis_stop(
     status: CaseStatus, reason: str, partial: Mapping[str, JsonValue],

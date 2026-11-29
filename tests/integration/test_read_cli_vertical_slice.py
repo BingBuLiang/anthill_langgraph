@@ -23,7 +23,6 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
     CriticalUnknown,
     DiagnosisProposal,
     HypothesisUpdate,
@@ -33,6 +32,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
+from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -68,7 +68,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
                         {
                             "symptom_id": "sym-1",
                             "description": (
-                                "OSPF adjacency between CE and ISP is not reaching Full."
+                                "CE reports a BGP route; inspect nearby OSPF state as context."
                             ),
                         }
                     ]
@@ -158,21 +158,30 @@ class _ScriptedDiagnosisModel(StructuredModel):
                     ),
                 ),
             )
+        elif step == 5:
+            return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
+                "device": "CE", "operation": "READ_BGP_ROUTE",
+                "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+                "args": {"prefix": "10.10.10.0/24"},
+                "purpose": "Inspect the route alongside the OSPF observations",
+            }}})
         else:
-            span_refs = tuple(s["span_id"] for s in spans)
-            turn = DiagnosisProposal(
-                hypotheses=(
-                    HypothesisUpdate(
-                        ref="h_ospf_init",
-                        mechanism="OSPF neighbor 10.0.0.2 on CE eth0 is stuck in Init/DROther",
-                        rationale="Observed raw CLI output retained as EvidenceSpan",
-                        span_refs=span_refs,
-                        fault_targets=("CE",),
-                    ),
-                ),
-                critical_unknowns=(),
-                action=AbstainAction(reason="The candidate needs an applicable Checker."),
-            )
+            evidence = pack["evidence_summary"][0]
+            evidence_id = evidence["evidence_id"]
+            return schema.model_validate({"hypotheses": [{
+                "ref": "h_route", "mechanism": "CE has the observed BGP route",
+                "rationale": "The route was observed on CE.",
+                "fault_targets": ["CE"],
+                "supports": [{"meaning": "Observed route", "basis_ids": [evidence_id]}],
+            }], "action": {
+                "kind": "CONCLUDE", "selected_hypotheses": ["h_route"],
+                "anchors": [{"hypothesis_ref": "h_route", "kind": "NON_CONFIGURATION",
+                             "device": "CE", "subject_key": evidence["subject_key"],
+                             "evidence_ref": evidence_id, "contribution": "Route observed"}],
+                "causal_adequacy": {"rationale": "The observed route supports the diagnosis.",
+                                    "evidence_refs": [evidence_id]},
+                "explained_symptoms": ["sym-1"],
+            }})
         return schema.model_validate(turn.model_dump(mode="json"))
 
 
@@ -183,6 +192,7 @@ def _fake_ospf_docker(tmp_path: Path) -> Path:
         "import json, sys\n"
         f"NEIGH = {OSPF_NEIGHBOR_OUTPUT!r}\n"
         f"IFACE = {OSPF_IFACE_OUTPUT!r}\n"
+        f"ROUTE = {BGP_ROUTE_OUT!r}\n"
         "args = sys.argv[1:]\n"
         "if '--host' in args:\n"
         "    idx = args.index('--host')\n"
@@ -207,6 +217,8 @@ def _fake_ospf_docker(tmp_path: Path) -> Path:
         "        sys.stdout.write(NEIGH)\n"
         "    elif 'interface' in cli:\n"
         "        sys.stdout.write(IFACE)\n"
+        "    elif '10.10.10.0/24' in cli:\n"
+        "        sys.stdout.write(ROUTE)\n"
         "    sys.exit(0)\n"
         "sys.exit(1)\n",
         encoding="utf-8",
@@ -245,29 +257,32 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
         StartDiagnosisCommand(
             case_id="case-ospf-p1",
             scenario_id="sdo-p1-ospf",
-            question="OSPF adjacency between CE and ISP is not reaching Full.",
+            question="Does CE have the route? Inspect OSPF adjacency as context.",
             requested_read_devices=("CE", "ISP"),
         ),
     )
 
-    assert result.status is CaseStatus.ABSTAINED
+    assert result.status is CaseStatus.COMPLETED, result.rendered_answer
     with store.transaction(write=False) as tx:
         observations = tx.observations("case-ospf-p1")
         evidence = tx.evidence("case-ospf-p1")
         spans = tx.spans("case-ospf-p1")
 
     # Two distinct CLI commands ran through the single generic READ_CLI contract
-    assert len(observations) == 2
-    assert all(obs.operation == READ_CLI for obs in observations)
-    assert [obs.payload["executed_command"] for obs in observations] == [
+    cli_observations = [obs for obs in observations if obs.operation == READ_CLI]
+    assert len(observations) == 3
+    assert len(cli_observations) == 2
+    assert [obs.payload["executed_command"] for obs in cli_observations] == [
         "show ip ospf neighbor json",
         "show ip ospf interface json",
     ]
-    assert all(obs.raw_archive_status == "AVAILABLE" for obs in observations)
-    assert all(obs.normalization_status == "UNSUPPORTED" for obs in observations)
+    assert all(obs.raw_archive_status == "AVAILABLE" for obs in cli_observations)
+    assert all(obs.normalization_status == "UNSUPPORTED" for obs in cli_observations)
 
-    # Raw CLI NEVER creates deterministic Evidence or Findings
-    assert evidence == ()
+    # The structured route read supplies Evidence; raw CLI remains a retained span.
+    assert evidence
+    assert all(row.observation_id not in {obs.observation_id for obs in cli_observations}
+               for row in evidence)
     assert len(spans) == 1
     linked_accesses = [e["payload"]["question_result"] for e in result.diagnosis_trace
                        if e["kind"] == "evidence_access" and "question_result" in e["payload"]]
@@ -278,7 +293,6 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     question = result.context_pack.epistemic_state.critical_unknowns[0]
     assert question.disposition == "ANSWERED"
     assert question.status == "OPEN"
-    assert result.diagnosis_result is None
-    assert result.partial_diagnosis is not None
-    assert result.partial_diagnosis["candidate_hypotheses"] == ["h_ospf_init"]
-    assert result.partial_diagnosis["current_findings"] == {}
+    assert result.diagnosis_result is not None
+    assert result.diagnosis_result.evidence_ids
+    assert result.diagnosis_result.finding_refs == ()

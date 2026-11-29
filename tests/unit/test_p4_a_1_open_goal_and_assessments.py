@@ -241,6 +241,50 @@ def test_assessment_proposal_forbids_authority_fields() -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("reference_field", ["finding_refs", "basis_refs"])
+@pytest.mark.parametrize("current", [True, False])
+def test_delivered_finding_reference_requires_current_finding(reference_field, current):
+    from anthill.contracts.claims import AtomicClaim
+
+    case, scope = _case_and_scope()
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
+    )
+    claim = AtomicClaim.model_validate({
+        "predicate": "EXISTS",
+        "subject": {"object_type": "BGP_PEER", "identity": {
+            "device": "CE", "peer": "192.0.2.1", "vrf": "default",
+        }},
+        "scope": {"device": "CE"},
+    })
+    host.set_assessment_context(
+        available_finding_ids=lambda: {"finding:current"} if current else set(),
+        delivered_finding_claims=lambda: {"finding:current": claim},
+        finding_check=lambda _: True,
+    )
+    host.begin(assignment)
+    try:
+        result = host.admit(assignment, EvaluateAction.model_validate({
+            "kind": "EVALUATE",
+            "assessments": [{
+                "statement": "The CE peer exists.", "assessment": "SUPPORTED",
+                reference_field: ["finding:current"],
+                "finding_claim": claim.model_dump(mode="json"),
+                "explanation": "The delivered Finding supports the peer.",
+            }],
+        }))
+        if current:
+            [record] = result.accepted_assessments
+            assert record.proposal.finding_refs == ("finding:current",)
+            assert record.proposal.basis_refs == ()
+            assert not result.rejected_assessments
+        else:
+            assert not result.accepted_assessments
+            assert result.rejected_assessments[0].code == "INVALID_FINDING_REFERENCE"
+    finally:
+        host.close(assignment)
+
+
 def test_current_finding_must_also_be_delivered_to_the_verifier():
     case, scope = _case_and_scope()
     host, assignment, _, _ = _host_env(

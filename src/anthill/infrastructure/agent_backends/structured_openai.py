@@ -129,6 +129,16 @@ def _parse_model_json(raw: str) -> tuple[str, str | None]:
     except RecursionError:
         raise invalid_output((schema_issue("json_invalid", "$", "JSON nesting is too deep."),)) from None
     except json.JSONDecodeError as original:
+        if original.msg == "Extra data":
+            try:
+                decoder = json.JSONDecoder(
+                    object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant,
+                )
+                start = len(raw) - len(raw.lstrip(" \t\r\n"))
+                _, end = decoder.raw_decode(raw, start)
+                return raw[:end], "EXTRA_DATA"
+            except (json.JSONDecodeError, RecursionError):
+                pass
         candidates = []
         repaired = _remove_json_trailing_commas(raw)
         if repaired != raw:

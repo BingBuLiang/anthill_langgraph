@@ -165,7 +165,7 @@ def recover_diagnosis_trace(
         reason = terminal_event.get("reason") if isinstance(terminal_event, dict) else None
         rendered = None
         if case and result:
-            rendered = render_diagnosis_result(result, case.task.output_spec)
+            rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
         elif case and isinstance(reason, str):
             rendered = render_diagnosis_stop(
                 case.status, reason, partial if isinstance(partial, dict) else {},

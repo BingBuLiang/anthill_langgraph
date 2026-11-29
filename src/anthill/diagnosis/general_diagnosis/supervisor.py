@@ -30,9 +30,7 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import (
     EvidenceAssessment,
     ProposalText,
-    VerificationPurpose,
     VerificationReport,
-    _AssessmentGoal,
 )
 from anthill.contracts.scopes import (
     CandidateDomainProposal,
@@ -46,7 +44,6 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
     _compact_context_capabilities,
 )
-from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
 def _compact_verification_feedback(feedback: object) -> object:
@@ -400,36 +397,6 @@ class ReviseScopeAction(StrictModel):
         )
 
 
-class VerifyOpenAction(_AssessmentGoal):
-    """Delegate an open proposition, comparison, or causal assessment to the Verifier."""
-
-    kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
-    question: ProposalText
-    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
-    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
-    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
-    unknown_text: ProposalText | None = Field(default=None, max_length=600)
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
-    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
-
-
-class VerifyFormalAction(_AssessmentGoal):
-    """Delegate formal predicate and exact-target verification to the Verifier."""
-
-    kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
-    requested_operation: ProposalText = Field(
-        max_length=80,
-        description="Copy an operation from verification_operations; do not invent one.",
-    )
-    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
-    question: ProposalText
-    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
-    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
-    unknown_text: ProposalText | None = Field(default=None, max_length=600)
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
-    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
-
-
 class ConcludeAction(StrictModel):
     """Submit a formal grounded RCA conclusion for Host C1-C5 admission."""
 
@@ -477,16 +444,12 @@ DiagnosisAction = Annotated[
     | LoadSkillDiagnosisAction
     | DelegateScopingAction
     | ReviseScopeAction
-    | VerifyOpenAction
-    | VerifyFormalAction
     | ConcludeAction
     | AbstainAction,
     Field(discriminator="kind"),
 ]
 
 _NEXT_ACTION_BY_KIND = {
-    "VERIFY_OPEN": NextAction.VERIFY,
-    "VERIFY_FORMAL": NextAction.VERIFY,
     "REVISE_SCOPE": NextAction.REVISE_SCOPE,
     "READ_NETWORK": NextAction.READ_NETWORK,
     "READ_CLI": NextAction.READ_CLI,
@@ -524,9 +487,6 @@ class _DiagnosisTurnBase(StrictModel):
     def investigate_question(self) -> str | None:
         return getattr(self.action, "investigate_question", None)
 
-    @property
-    def verify_call(self) -> VerificationCall | None:
-        return None
 
     @model_validator(mode="after")
     def validate_refs(self) -> Self:
@@ -554,11 +514,6 @@ class DiagnosisTurn(_DiagnosisTurnBase):
 
     hypotheses: tuple[Hypothesis, ...] = Field(default=(), max_length=4)
     decision_proposal: DiagnosisDecisionProposal | None = None
-    bound_verification_call: VerificationCall | None = None
-
-    @property
-    def verify_call(self) -> VerificationCall | None:
-        return self.bound_verification_call
 
 
 class DiagnosisProposal(_DiagnosisTurnBase):
@@ -570,7 +525,6 @@ class DiagnosisProposal(_DiagnosisTurnBase):
     )
 
 
-VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ReviseScopeAction], Awaitable[str]]
 ReviewTurn = Callable[[DiagnosisProposal, int, str | None], JsonValue | None]
 
@@ -641,11 +595,11 @@ class GeneralDiagnosisAgent:
         self,
         *,
         context_pack: Callable[[], ContextPack],
-        verify_hypothesis: VerifyHypothesis,
+        verify_hypothesis: Callable[[object], Awaitable[object]] | None = None,
+        verification_operations: frozenset[str] = frozenset(),
         revise_scope: ReviewScope,
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
-        verification_operations: frozenset[str],
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         load_skill: Callable[[SkillLoadProposal], None] | None = None,
@@ -662,7 +616,7 @@ class GeneralDiagnosisAgent:
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisProposal | None = None
-        feedback: VerificationReport | str | None = None
+        feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
         correction_history: list[dict[str, JsonValue]] = []
@@ -794,7 +748,6 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
                         "evaluation_context_ref": f"eval:{pack.case_id}",
-                        "verification_operations": sorted(verification_operations),
                         "previous_turn": previous.model_dump(
                             mode="json", exclude_unset=True,
                             exclude={"critical_unknowns", "question_dispositions", "hypotheses"},
@@ -848,18 +801,19 @@ class GeneralDiagnosisAgent:
                         "hypotheses": sorted(candidate.selected_hypotheses),
                         "anchors": sorted(
                             (anchor.hypothesis_ref, anchor.kind, anchor.device, anchor.subject_key,
-                             anchor.evidence_ref, anchor.destination or "", sorted(anchor.finding_refs))
+                             anchor.evidence_ref, anchor.destination or "")
                             for anchor in candidate.anchors
                         ),
-                        "basis": sorted(candidate.causal_adequacy.finding_refs),
+                        "basis": sorted(candidate.causal_adequacy.evidence_refs),
                         "symptoms": sorted(candidate.explained_symptoms),
                         "alternatives": sorted(
                             (row.hypothesis_ref, row.disposition, row.anchor_evidence_ref or "",
-                             sorted(row.finding_refs))
+                             sorted(row.evidence_refs))
                             for row in candidate.alternatives
                         ),
                         "contradictions": sorted(
-                            (row.finding_ref, row.disposition, sorted(row.finding_refs))
+                            (row.finding_ref, row.disposition, sorted(row.finding_refs),
+                             sorted(row.evidence_refs))
                             for row in candidate.contradictions
                         ),
                     }, sort_keys=True)
@@ -883,9 +837,7 @@ class GeneralDiagnosisAgent:
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
-            if isinstance(action, (VerifyOpenAction, VerifyFormalAction)):
-                feedback = await verify_hypothesis(action)
-            elif isinstance(action, ReviseScopeAction):
+            if isinstance(action, ReviseScopeAction):
                 feedback = await revise_scope(action)
             elif isinstance(action, ReadNetworkDiagnosisAction):
                 if read_network is None:
@@ -913,11 +865,5 @@ class GeneralDiagnosisAgent:
                 await delegate_scoping(action.goal)
                 feedback = None
             elif isinstance(action, AbstainAction):
-                unavailable = isinstance(feedback, VerificationReport) and (
-                    feedback.stop_reason == "UNSUPPORTED"
-                )
-                return DiagnosisStop(
-                    stop_code or ("CAPABILITY_UNAVAILABLE" if unavailable else "ABSTAIN"),
-                    action.reason,
-                )
+                return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

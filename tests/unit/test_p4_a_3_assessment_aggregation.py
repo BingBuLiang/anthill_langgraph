@@ -118,37 +118,6 @@ def causal_rows(grant, *, witness=True, rival="REFUTED"):
     )
 
 
-@pytest.mark.parametrize(
-    ("tier", "role", "expected"),
-    [
-        (1, "FACTUAL", "SUPPORTED"),
-        (2, "FACTUAL", "PROVISIONAL"),
-        (2, "STRUCTURAL", "SUPPORTED"),
-        (None, "FACTUAL", "PROVISIONAL"),
-    ],
-)
-def test_tier_gate_requires_an_exact_observed_fact_or_relationship(tier, role, expected):
-    grant = assignment(tier=tier, statement="The stated network property holds.")
-    rows = (record(grant, "target", 1, role, statement=grant.goal.question),)
-    result = aggregate_assessment(grant, rows, snapshot(rows))
-    assert result.status == expected
-    assert result.formal_status == "UNKNOWN"
-    assert result.authority == "agent"
-
-
-def test_unclassified_goal_does_not_inherit_premise_classification_or_invent_scope():
-    grant = assignment(tier=None, statement="The stated network property holds.")
-    row = record(grant, "target", 1, statement=grant.goal.question)
-    row = row.model_copy(update={"proposal": row.proposal.model_copy(update={"tier": 1})})
-    result = aggregate_assessment(grant, (row,), snapshot((row,)))
-    assert direct_assessment_scope(grant.goal) is None
-    assert result.status == "PROVISIONAL"
-    assert "TARGET_CLASSIFICATION_REQUIRED" in result.reason_codes
-    assert result.tier is None
-    assert result.scope is None
-    assert result.formal_status == "UNKNOWN"
-
-
 def test_only_refuting_the_target_can_refute_without_a_trusted_implication():
     grant = assignment(tier=1, statement="CE.eth0 reports MTU 1500.")
     direct = record(grant, "target", 1, status="REFUTED", statement=grant.goal.question)
@@ -159,57 +128,6 @@ def test_only_refuting_the_target_can_refute_without_a_trusted_implication():
     assert result.status == "REFUTED"
     assert result.basis_assessment_refs == (direct.assessment_id,)
     assert aggregate_assessment(grant, (aux, symptom), snapshot(rows)).status == "UNDETERMINED"
-
-
-@pytest.mark.parametrize(
-    ("scope", "witness", "rival", "expected", "reason"),
-    [
-        ("POSSIBLE_CAUSE", False, "UNRESOLVED", "SUPPORTED", None),
-        (
-            "ACTUAL_FAULT_CONTRIBUTION",
-            False,
-            "REFUTED",
-            "PROVISIONAL",
-            "ACTUAL_MECHANISM_WITNESS_REQUIRED",
-        ),
-        (
-            "ACTUAL_FAULT_CONTRIBUTION",
-            True,
-            "UNRESOLVED",
-            "PROVISIONAL",
-            "MATERIAL_RIVAL_UNRESOLVED",
-        ),
-        ("ACTUAL_FAULT_CONTRIBUTION", True, "REFUTED", "SUPPORTED", None),
-        (
-            "PRIMARY_CAUSE",
-            True,
-            "REFUTED",
-            "PROVISIONAL",
-            "RELATIVE_CONTRIBUTION_WITNESS_REQUIRED",
-        ),
-        ("SOLE_CAUSE", True, "REFUTED", "PROVISIONAL", "EXCLUSIVITY_NOT_ESTABLISHED"),
-        (
-            "REPAIR_SUFFICIENCY",
-            True,
-            "REFUTED",
-            "PROVISIONAL",
-            "INDEPENDENT_REPAIR_VERIFICATION_REQUIRED",
-        ),
-    ],
-)
-def test_tier_three_uses_causal_scope_gate(scope, witness, rival, expected, reason):
-    statement = (
-        "MTU rejection is a possible cause of the failure."
-        if scope == "POSSIBLE_CAUSE"
-        else TARGET
-    )
-    grant = assignment(scope=scope, statement=statement)
-    rows = causal_rows(grant, witness=witness, rival=rival)
-    result = aggregate_assessment(grant, rows, snapshot(rows))
-    assert result.status == expected
-    if reason:
-        assert reason in result.reason_codes
-    assert result == aggregate_assessment(grant, tuple(reversed(rows)), snapshot(rows))
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ from anthill.case.diagnosis_graph_svg import render_svg
 from anthill.case.diagnosis_visualization import DiagnosisGraphSnapshot, edge, node, ref
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult
+from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult, FaultAnchor
 from anthill.contracts.enums import CaseStatus, DiagnosisDecision
 from anthill.contracts.explanation import (
     ExplanationEdge,
@@ -170,6 +170,33 @@ def test_reasoning_slice_follows_each_original_direction_and_keeps_limits(snapsh
         link["status"] == "HISTORICAL" for link in view["edges"] if link["source"] == "evidence:E1"
     )
     assert any(item["kind"] == "evidence_invalidation" for item in view["limitations"])
+
+
+def test_direct_evidence_conclusion_renders_without_findings(snapshot):
+    snapshot.graph = snapshot.graph.model_copy(update={
+        "nodes": tuple(n for n in snapshot.graph.nodes if n.kind != "finding"),
+        "edges": (
+            relation("GROUNDED_IN", "hypothesis", "H1", "evidence", "E1"),
+        ),
+    })
+    anchor = FaultAnchor(
+        hypothesis_ref="H1", kind="CONFIGURATION", device="edge-b",
+        subject_key="policy-7", evidence_ref="E1", contribution="filtering",
+    )
+    snapshot.result = snapshot.result.model_copy(update={
+        "proposal": snapshot.result.proposal.model_copy(update={
+            "selected_hypotheses": ("H1",), "anchors": (anchor,),
+        }),
+        "supporting_findings": (), "conflicting_findings": (), "evidence_ids": ("E1",),
+    })
+    view = snapshot.view("diagnostic_reasoning")
+    ids = {item["id"] for item in view["nodes"]}
+    assert "hypothesis:H1" in ids and "evidence:E1" in ids
+    assert not any(identity.startswith("finding:") for identity in ids)
+    assert any(
+        link["source"] == "evidence:E1" and link["target"] == "hypothesis:H1"
+        for link in view["edges"]
+    )
 
 
 def test_causal_view_uses_reported_symptom_and_compound_scope_without_inferred_edges(snapshot):

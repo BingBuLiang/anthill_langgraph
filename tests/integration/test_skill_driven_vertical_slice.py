@@ -225,7 +225,16 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        return validate_scripted_turn(schema, payload, turn.model_dump())
+        data = turn.model_dump(include={"hypotheses", "critical_unknowns", "action", "question_dispositions"})
+        if turn.hypotheses:
+            hypothesis = turn.hypotheses[0]
+            basis = hypothesis.evidence_refs or hypothesis.span_refs
+            data["hypotheses"] = [{
+                "ref": hypothesis.ref, "mechanism": hypothesis.mechanism,
+                "rationale": hypothesis.rationale, "fault_targets": hypothesis.fault_targets,
+                "supports": [{"meaning": "Observation", "basis_ids": basis}],
+            }]
+        return validate_scripted_turn(schema, payload, data)
 
 
 @pytest.mark.asyncio
@@ -263,7 +272,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         ),
     )
 
-    assert result.status is CaseStatus.ABSTAINED
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert result.diagnosis_result is None
     with store.transaction(write=False) as tx:
         observations = tx.observations("case-sdo-p2")
@@ -277,7 +286,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
     # Verify Host rejected the attempt to cite skill_id as evidence_ref in step 6
     assert any(
         ev["kind"] == "diagnosis_turn_rejected"
-        and "INVALID_HYPOTHESIS_EVIDENCE_REFS" in str(ev["payload"])
+        and "INVALID_HYPOTHESIS_BASIS" in str(ev["payload"])
         for ev in result.diagnosis_trace
     )
 

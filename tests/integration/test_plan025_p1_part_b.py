@@ -20,7 +20,9 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import (
+    ContextEpochs,
     ContextPack,
+    EvidenceSummary,
     EpochMatch,
     EpistemicStateSummary,
     FindingSummary,
@@ -90,11 +92,16 @@ def _admission_fixture() -> tuple[
     fs = FindingSummary(claim=claim, finding=finding, epoch_match=EpochMatch.MATCH)
     ctx = ContextPack.model_construct(
         case_id="case:partb",
+        target_epochs=ContextEpochs(config_epoch="cfg1", state_epoch="st1"),
         question=task.question,
         diagnosis_goal=task.goal,
         finding_summary=(fs,),
         epistemic_state=EpistemicStateSummary(),
-        evidence_summary=(),
+        evidence_summary=(EvidenceSummary(
+            evidence_id=ev.evidence_id, observation_id=ev.observation_id, subject_key=ev.subject_key,
+            origin=ev.origin, coverage=ev.coverage, version=ev.version, epoch_match=EpochMatch.MATCH,
+            active=True, parser_version=ev.parser_version, semantic_model_version=None, fact=ev.fact,
+        ),),
     )
     return case, ctx, {"ev:1": ev}, {"vf-1": fs}
 
@@ -128,7 +135,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             {
                 "ref": "H1", "assessment": "SUPPORTED", "mechanism": "Session Active.",
                 "rationale": "Confirmed by vf-1.", "fault_targets": ["CE"],
-                "finding_refs": ["vf-1"], "supported_findings": ["vf-1"],
+                "evidence_refs": ["ev:1"],
                 "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer 192.0.2.6",
             },
             {
@@ -144,7 +151,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             {
                 "ref": "H1", "assessment": "SUPPORTED", "mechanism": "Session Active.",
                 "rationale": "Confirmed by vf-1.", "fault_targets": ["CE"],
-                "finding_refs": ["vf-1"], "supported_findings": ["vf-1"],
+                "evidence_refs": ["ev:1"],
                 "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer 192.0.2.6",
             },
             {
@@ -156,13 +163,13 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
         "action": {
             "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
             "explained_symptoms": ["S1"],
-            "causal_adequacy": {"finding_refs": ["vf-1"], "rationale": "Session Active."},
+            "causal_adequacy": {"evidence_refs": ["ev:1"], "rationale": "Session Active."},
             "anchors": [{
                 "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
                 "subject_key": "CE/bgp_peer/192.0.2.6", "evidence_ref": "ev:1",
-                "finding_refs": ["vf-1"], "contribution": "Peer Active.",
+                "contribution": "Peer Active.",
             }],
-            "alternatives": [{"hypothesis_ref": "H2", "disposition": "REFUTED", "finding_refs": ["vf-1"], "rationale": "Contradicted by vf-1."}],
+            "alternatives": [{"hypothesis_ref": "H2", "disposition": "REFUTED", "evidence_refs": ["ev:1"], "rationale": "Contradicted by observation."}],
         },
     })
     resolved_turn = resolved_turn.model_copy(update={
@@ -179,7 +186,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
         grounded_anchor_refs=frozenset({"H1"}),
     )
     assert projected.hypotheses[0].explanation_status == "ADEQUATE"
-    assert ready.conclude_eligible is True
+    assert ready.conclude_eligible is False
     if scenario != "current":
         committed = projected.hypotheses[0]
         if scenario == "insufficient":
@@ -222,53 +229,38 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
         if scenario == "unknown":
             ctx = ctx.model_copy(update={"epistemic_state": EpistemicStateSummary()})
         elif scenario == "stale_support":
-            ctx = ctx.model_copy(update={"finding_summary": ()})
+            ctx = ctx.model_copy(update={"evidence_summary": ()})
         elif scenario == "duplicate":
             proposal = resolved_turn.decision_proposal.model_copy(update={
                 "selected_hypotheses": ("H1", "H1"),
             })
             resolved_turn = resolved_turn.model_copy(update={"decision_proposal": proposal})
         error = {
-            "insufficient": "C1_UNRESOLVED_PRECONDITION",
-            "override": "C1_UNRESOLVED_PRECONDITION",
             "invalid": "INVALID_COMMITTED_HYPOTHESIS",
             "unknown": "UNKNOWN_SELECTED_HYPOTHESIS",
             "duplicate": "UNKNOWN_SELECTED_HYPOTHESIS",
-            "stale_support": "C2_INVALID_FINDING",
-            "unresolved": "C1_UNRESOLVED_PRECONDITION",
-            "multiple_blockers": "C1_UNRESOLVED_PRECONDITION",
-            "blocking_unknown": "C1_UNRESOLVED_PRECONDITION",
+            "stale_support": "INVALID_HYPOTHESIS_EVIDENCE",
         }.get(scenario)
         if error:
-            with pytest.raises(ContractViolation, match=error) as exc_info:
+            with pytest.raises(ContractViolation, match=error):
                 admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
-            detail = str(exc_info.value)
-            if scenario == "unresolved":
-                assert "H1" in detail and "Q-missing" in detail
-                assert "only when supported by current evidence" in detail
-                assert "add new supporting Findings" in detail
-            if scenario in {"insufficient", "override"}:
-                assert "H1" in detail and "INSUFFICIENT" in detail
-            if scenario == "multiple_blockers":
-                assert all(value in detail for value in (
-                    "H1", "peer established", "route present", "H2", "timer verified",
-                    "INSUFFICIENT", "Q-block",
-                ))
-            if scenario == "blocking_unknown":
-                assert "Q-block" in detail and "Selected hypotheses" not in detail
+            return
+        if scenario == "multiple_blockers":
+            with pytest.raises(ContractViolation, match="HYPOTHESIS_EVIDENCE_REQUIRED"):
+                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
             return
     result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
     assert result.proposal.selected_hypotheses == ("H1",)
 
 
-def test_open_question_on_selected_and_necessary_superseded_cannot_bypass() -> None:
+def test_necessary_superseded_question_is_separate_from_structural_admission() -> None:
     case, ctx, evidence, _ = _admission_fixture()
     state = EpistemicState(case_id="case:partb")
     state.record_turn({
         "hypotheses": [{
             "ref": "H1", "assessment": "SUPPORTED", "mechanism": "Session Active.",
             "rationale": "Confirmed by vf-1.", "fault_targets": ["CE"],
-            "finding_refs": ["vf-1"], "supported_findings": ["vf-1"],
+            "evidence_refs": ["ev:1"],
             "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer 192.0.2.6",
             "necessary_unknown_refs": ["Q-nec"],
         }],
@@ -294,17 +286,17 @@ def test_open_question_on_selected_and_necessary_superseded_cannot_bypass() -> N
         "hypotheses": [{
             "ref": "H1", "assessment": "SUPPORTED", "mechanism": "Session Active.",
             "rationale": "Confirmed by vf-1.", "fault_targets": ["CE"],
-            "finding_refs": ["vf-1"], "supported_findings": ["vf-1"],
+            "evidence_refs": ["ev:1"],
             "explanation_status": "ADEQUATE", "most_specific_localization": "CE peer 192.0.2.6",
         }],
         "action": {
             "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
             "explained_symptoms": ["S1"],
-            "causal_adequacy": {"finding_refs": ["vf-1"], "rationale": "Session Active."},
+            "causal_adequacy": {"evidence_refs": ["ev:1"], "rationale": "Session Active."},
             "anchors": [{
                 "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
                 "subject_key": "CE/bgp_peer/192.0.2.6", "evidence_ref": "ev:1",
-                "finding_refs": ["vf-1"], "contribution": "Peer Active.",
+                "contribution": "Peer Active.",
             }],
         },
     })
@@ -322,17 +314,16 @@ def test_open_question_on_selected_and_necessary_superseded_cannot_bypass() -> N
         grounded_anchor_refs=frozenset({"H1"}),
     )
     assert ready.conclude_eligible is False
-    with pytest.raises(ContractViolation, match="C1_NECESSARY_UNKNOWN_OPEN"):
-        admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+    result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+    assert result.proposal.selected_hypotheses == ("H1",)
 
 
 @pytest.mark.asyncio
-async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded_formal_cu(
+async def test_obs_basis_resolves_unique_and_duplicate_read_reports_existing_evidence(
     tmp_path: Path, fake_docker, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify: (1) unique delivered obs: resolves deterministically, (2) reworded VERIFY_FORMAL resolves CU, (3) duplicate read carries rich metadata."""
+    """A unique observation resolves to evidence and duplicate reads report their existing data."""
     peer = "192.0.2.6"
-    selector = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": peer}
     fake_docker.configure(scenario(present=False) | {
         "exec": {"stdout": json.dumps({peer: {"bgpState": "Active"}})},
     })
@@ -347,21 +338,6 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            if role == "diagnosis.verifier":
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [{
-                        "role": "DECISIVE",
-                        "relevance": "Check peer session state.",
-                        "addresses_refs": ["Q-peer"],
-                        "claim": {
-                            "predicate": "EQUALS",
-                            "subject": {"object_type": "BGP_PEER", "identity": selector},
-                            "scope": {"device": "CE"},
-                            "args": {"attribute": "session_state", "expected": "Established"},
-                        },
-                    }],
-                }})
             rev = payload["diagnosis_revision"]
             ctx = payload["context_pack"]
             if rev == 0:
@@ -415,32 +391,23 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
                 assert fb["new_observation"] is False
                 assert fb["existing_observation_id"].startswith("obs:")
                 assert fb["existing_evidence"]
-                # Verify formally with REWORDED question (no exact string equality required!)
+                evidence = ctx["evidence_summary"][0]
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
                         "ref": "H1", "mechanism": "Peer session down.",
-                        "rationale": "Check formally.", "fault_targets": ["CE"],
-                        "unknowns": ["Is CE BGP peer 192.0.2.6 in Established state?"],
+                        "rationale": "Peer is observed in Active state.", "fault_targets": ["CE"],
+                        "supports": [{"meaning": "Peer is Active.", "basis_ids": [evidence["evidence_id"]]}],
                     }],
                     "action": {
-                        "kind": "VERIFY_FORMAL",
-                        "requested_operation": "READ_BGP_PEER",
-                        "targets": [selector],
-                        "question": "Formally verify whether CE peer 192.0.2.6 is Established.",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_ref": "H1",
-                        "investigate_question": "Q-peer",
+                        "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
+                        "explained_symptoms": [s["symptom_id"] for s in ctx["diagnosis_goal"]["symptoms"]],
+                        "causal_adequacy": {"evidence_refs": [evidence["evidence_id"]], "rationale": "Peer is Active."},
+                        "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
+                                     "subject_key": evidence["subject_key"], "evidence_ref": evidence["evidence_id"],
+                                     "contribution": "Peer is Active."}],
                     },
                 })
-            # Reached after VERIFY_FORMAL: Q-peer must now be RESOLVED despite reworded question!
-            q_peer = next(row for row in ctx["epistemic_state"]["critical_unknowns"] if row["ref"] == "Q-peer")
-            assert q_peer["status"] == "RESOLVED"
-            assert q_peer["latest_investigation"]["status"] == "ANSWERED"
-            assert all(ref.startswith("ev:") for ref in q_peer["latest_investigation"]["evidence_refs"])
-            assert q_peer["latest_investigation"]["finding_refs"]
-            return validate_scripted_turn(schema, payload, {
-                "action": {"kind": "ABSTAIN", "reason": "Verified CU resolution and basis resolution."},
-            })
+            raise AssertionError(f"Unexpected diagnosis turn: {rev}, {payload.get('admission_feedback')}")
 
     outcome = await VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
@@ -450,7 +417,7 @@ async def test_obs_basis_resolves_unique_rejects_ambiguous_and_resolves_reworded
         question=f"Destination {PREFIX} is unreachable from CE.",
         requested_read_devices={"CE"},
     ))
-    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
+    assert outcome.status is CaseStatus.COMPLETED, outcome.rendered_answer
 
 
 @pytest.mark.asyncio

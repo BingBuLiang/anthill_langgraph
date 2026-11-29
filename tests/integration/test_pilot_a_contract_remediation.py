@@ -184,54 +184,6 @@ def _context_pack(
     )
 
 
-def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail() -> None:
-    """Replay 1: Agent-facing verify actions omit Host-owned fields and report extra fields with allowed fields."""
-    schema = DiagnosisProposal.model_json_schema()
-    for branch in ("VerifyOpenAction", "VerifyFormalAction"):
-        props = schema["$defs"][branch]["properties"]
-        for internal_field in (
-            "goal_id",
-            "case_id",
-            "diagnosis_revision",
-            "requested_scope_ref",
-            "evaluation_context_ref",
-            "causal_link_refs",
-        ):
-            assert internal_field not in props
-    assert "requested_operation" not in schema["$defs"]["VerifyOpenAction"]["properties"]
-    assert "assessment_tier" in schema["$defs"]["VerifyFormalAction"]["properties"]
-    assert "assessment_tier" not in schema["$defs"]["VerifyFormalAction"]["required"]
-
-    with pytest.raises(ValidationError) as exc_info:
-        DiagnosisProposal.model_validate({
-            "hypotheses": [
-                {"ref": "H1", "mechanism": "CE import policy", "rationale": "Route absent."}
-            ],
-            "critical_unknowns": [
-                {
-                    "ref": "CU1",
-                    "question": "Does FROM-ISP deny 10.10.10.0/24?",
-                    "hypothesis_refs": ["H1"],
-                }
-            ],
-            "action": {
-                "kind": "VERIFY_FORMAL",
-                "requested_operation": "READ_DEVICE_CONFIG",
-                "targets": [{"device": "CE"}],
-                "question": "Check CE import policy.",
-                "purpose": "CONFIRM_MECHANISM",
-                "hypothesis_ref": "H1",
-                "investigate_question": "CU1",
-                "causal_link_refs": ["CU1"],
-            },
-        })
-    details = _validation_detail(exc_info.value, schema)
-    assert details[0]["error_type"] == "extra_forbidden"
-    assert "causal_link_refs" in str(details[0]["field_path"])
-    assert "causal_link_refs" in str(details[0]["message"])
-    assert "Allowed fields" in str(details[0]["message"])
-
-
 def test_replay_struct_multihop_003_complementary_premises_same_observation() -> None:
     """Replay 3: Complementary distinct claims from one observation are allowed; same-claim corroboration is rejected."""
     e1 = _evidence("ev:obs:a219:binding", "obs:a219")
@@ -406,17 +358,17 @@ def test_replay_discovery_skips_attested_unsupported_client_not_by_name() -> Non
     assert plan_unknown.status is DiscoveryPlanStatus.OPTIONS_AVAILABLE
 
 
-async def test_vertical_ordinary_revision_continues_into_host_bound_verification(
+async def test_vertical_ordinary_revision_uses_direct_observation(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    """An ordinary priority update continues to formal Verification without prior Findings."""
+    """An ordinary priority update can use direct network evidence without Findings."""
     fake_docker.configure(_local_scenario())
     environment = LabEnvironment.from_env(
         dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     )
     store = SQLiteDomainStore(tmp_path / "state.db")
     case_id = "case:pilot-a-vertical"
-    bound_goals: list[str] = []
+    roles: list[str] = []
 
     class Model:
         async def propose[T: BaseModel](
@@ -427,32 +379,8 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                 return validate_scripted_turn(schema, payload, {
                     "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]}
                 })
-            if role == "diagnosis.verifier":
-                goal = payload["goal"]
-                bound_goals.append(goal.goal_id)
-                assert goal.case_id == case_id
-                return validate_scripted_turn(schema, payload, {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [{
-                        "role": "DECISIVE",
-                        "relevance": "Check whether route exists.",
-                        "addresses_refs": list(goal.critical_unknown_refs),
-                        "claim": {
-                            "predicate": "EXISTS",
-                            "subject": {
-                                "object_type": "BGP_ROUTE",
-                                "identity": {
-                                    "device": "CE",
-                                    "vrf": "default",
-                                    "afi_safi": "ipv4",
-                                    "table": "loc_rib",
-                                    "prefix": "10.10.10.10/32",
-                                },
-                            },
-                            "scope": {"device": "CE"},
-                        },
-                    }],
-                }})
+            roles.append(role)
+            assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
             if rev == 0:
                 return validate_scripted_turn(schema, payload, {
@@ -484,38 +412,16 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                         "ref": "H1",
                         "mechanism": "Route missing on CE.",
                         "investigation_priority": "PRIMARY",
-                        "rationale": "Evidence shows route absent; verifying formally.",
+                        "rationale": "Evidence shows route absent; upstream cause needs investigation.",
                         "supports": [{"meaning": "Observed route lookup.", "basis_ids": [ev_id]}],
                     }],
                     "critical_unknowns": [],
                     "action": {
-                        "kind": "VERIFY_FORMAL",
-                        "requested_operation": "READ_BGP_ROUTE",
-                        "targets": [{
-                            "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                            "table": "loc_rib", "prefix": "10.10.10.10/32",
-                        }],
-                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                        "purpose": "CONFIRM_MECHANISM",
-                        "hypothesis_ref": "H1",
-                        "investigate_question": "CU1",
+                        "kind": "ABSTAIN",
+                        "reason": "Route lookup observed; upstream cause requires further evidence.",
                     },
                 })
-            assert payload["feedback"].finding_refs, f"No findings: {payload['feedback']}"
-            fid = payload["feedback"].finding_refs[0]
-            return validate_scripted_turn(schema, payload, {
-                "hypotheses": [{
-                    "ref": "H1",
-                    "mechanism": "Route missing on CE.",
-                    "rationale": "Finding confirms route is absent.",
-                    "supports": [{"meaning": "Formal route lookup.", "basis_ids": [fid]}],
-                }],
-                "critical_unknowns": [],
-                "action": {
-                    "kind": "ABSTAIN",
-                    "reason": "Route absence confirmed; upstream cause requires further evidence.",
-                },
-            })
+            raise AssertionError("Unexpected additional diagnosis turn")
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
@@ -528,7 +434,9 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
         )
     )
     assert result.status is CaseStatus.ABSTAINED
-    assert len(bound_goals) == 1
-    assert bound_goals[0].startswith(f"goal:{case_id}:")
+    assert roles == ["diagnosis.general", "diagnosis.general"]
     assert result.context_pack is not None
-    assert len(result.context_pack.finding_summary) == 1
+    assert result.context_pack.evidence_summary
+    assert not result.context_pack.finding_summary
+    hypothesis = result.context_pack.epistemic_state.hypotheses[0]
+    assert hypothesis.investigation_priority == "PRIMARY"
