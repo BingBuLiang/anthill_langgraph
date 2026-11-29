@@ -23,6 +23,8 @@ class FaultAnchor(StrictModel):
     evidence_ref: Text
     contribution: Text
     destination: Text | None = None
+    fault_port: Text | None = None
+    fault_reason: Text | None = None
 
 
 class DecisionBasis(StrictModel):

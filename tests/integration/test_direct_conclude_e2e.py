@@ -16,7 +16,8 @@ def test_conclusion_schema_uses_evidence_references():
 
 
 class DirectConclusionModel:
-    def __init__(self, invalid=False, prior=False):
+    def __init__(self, invalid=False, prior=False, cli=False):
+        self.cli = cli
         self.calls = 0
         self.invalid = invalid
         self.prior = prior
@@ -32,6 +33,11 @@ class DirectConclusionModel:
         assert role == "diagnosis.general"
         self.calls += 1
         if self.calls == 1:
+            if self.cli:
+                return schema.model_validate({"action": {"kind": "READ_CLI", "request": {
+                    "device": "CE", "command": "show ip ospf neighbor json",
+                    "purpose": "Inspect CE route",
+                }}})
             return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
                 "device": "CE", "operation": "READ_BGP_ROUTE",
                 "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
@@ -90,6 +96,22 @@ async def test_direct_evidence_conclusion_persisted(tmp_path, prior):
     hypothesis = next(row for row in stopped["epistemic_state"]["hypotheses"] if row["ref"] == "H")
     assert hypothesis["explanation_status"] == "ADEQUATE"
     assert stopped["l5_input"]["conclude_eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_raw_cli_evidence_can_conclude_without_verifier(tmp_path):
+    model = DirectConclusionModel(cli=True)
+    app, store = _app(tmp_path, model)
+    outcome = await app.start(StartDiagnosisCommand(
+        case_id="case:raw-direct", scenario_id="scenario:direct", question="Does CE have the route?",
+        requested_read_devices=("CE", "ISP"),
+    ))
+    assert outcome.status is CaseStatus.COMPLETED, outcome.diagnosis_trace[-8:]
+    assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
+    assert outcome.diagnosis_result.finding_refs == ()
+    assert "diagnosis.verifier" not in model.roles
+    with store.transaction(write=False) as tx:
+        assert tx.evidence("case:raw-direct")[0].fact["kind"] == "raw_cli"
 
 
 @pytest.mark.asyncio

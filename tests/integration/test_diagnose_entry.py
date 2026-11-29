@@ -2678,7 +2678,7 @@ def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
         ("stale-revision", CaseStatus.ABSTAINED, "DECISION_CASE_REVISION_MISMATCH"),
         ("invalidated", CaseStatus.ABSTAINED, "DECISION_EVIDENCE_VERSION_MISMATCH"),
         ("unknown-ref", CaseStatus.ABSTAINED, "UNKNOWN_SELECTED_HYPOTHESIS"),
-        ("unknown-finding", CaseStatus.ABSTAINED, "INVALID_DECISION_FINDING"),
+        ("unknown-finding", CaseStatus.ABSTAINED, "INVALID_DECISION_EVIDENCE"),
         ("bad-anchor", CaseStatus.ABSTAINED, "INVALID_ANCHOR_EVIDENCE"),
         ("necessary", CaseStatus.COMPLETED, None),
         ("alternative", CaseStatus.COMPLETED, None),
@@ -2850,7 +2850,7 @@ async def test_l5_formal_decision_through_case_application(
             elif mode == "unknown-ref":
                 proposal["selected_hypotheses"] = ["missing"]
             elif mode == "unknown-finding":
-                proposal["anchors"][0]["finding_refs"] = ["missing"]
+                proposal["causal_adequacy"]["evidence_refs"] = ["missing"]
             elif mode == "bad-anchor":
                 proposal["anchors"][0]["evidence_ref"] = "missing"
             elif mode in {"necessary", "last-insufficient"}:
@@ -3272,11 +3272,11 @@ async def test_p0a_direct_read_guards_and_feedback(
                             "kind": "CONCLUDE",
                             "selected_hypotheses": ["missing"],
                             "explained_symptoms": ["symptom:1"],
-                            "causal_adequacy": {"rationale": "No grounded basis.", "finding_refs": ["f"]},
+                            "causal_adequacy": {"rationale": "No grounded basis.", "evidence_refs": ["f"]},
                             "anchors": [{
                                 "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
                                 "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                                "finding_refs": ["f"], "contribution": "Unproven.",
+                                "contribution": "Unproven.",
                             }],
                         },
                     })
@@ -3285,12 +3285,11 @@ async def test_p0a_direct_read_guards_and_feedback(
                         "kind": "CONCLUDE", "selected_hypotheses": ["missing"],
                         "explained_symptoms": ["symptom:1"],
                         "causal_adequacy": {
-                            "rationale": "No grounded basis.", "finding_refs": ["f"],
+                            "rationale": "No grounded basis.", "evidence_refs": ["f"],
                         },
                         "anchors": [{
                             "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
                             "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                            "finding_refs": ["f"],
                             "contribution": "Unproven.",
                         }],
                     }})
@@ -3346,11 +3345,11 @@ async def test_p0a_direct_read_guards_and_feedback(
                         "action": {
                             "kind": "CONCLUDE", "selected_hypotheses": ["missing"],
                             "explained_symptoms": ["symptom:1"],
-                            "causal_adequacy": {"rationale": "No grounded basis.", "finding_refs": ["f"]},
+                            "causal_adequacy": {"rationale": "No grounded basis.", "evidence_refs": ["f"]},
                             "anchors": [{
                                 "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
                                 "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                                "finding_refs": ["f"], "contribution": "Unproven.",
+                                "contribution": "Unproven.",
                             }],
                         },
                     })

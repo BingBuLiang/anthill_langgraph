@@ -281,7 +281,8 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
 
     assert len(observations) == 1
     assert observations[0].operation == READ_CLI
-    assert evidence == ()  # Knowledge + Raw CLI NEVER create deterministic Evidence
+    assert len(evidence) == 1
+    assert evidence[0].fact["kind"] == "raw_cli"
     assert len(spans) == 1
     # Verify Host rejected the attempt to cite skill_id as evidence_ref in step 6
     assert any(

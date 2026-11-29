@@ -28,6 +28,7 @@ from anthill.contracts.context_pack import (
     FindingSummary,
 )
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.enums import (
     CaseStatus,
     EvidenceOrigin,
@@ -104,6 +105,13 @@ def _admission_fixture() -> tuple[
         ),),
     )
     return case, ctx, {"ev:1": ev}, {"vf-1": fs}
+
+
+def _observations(evidence):
+    return {row.observation_id: ObservationRecord(
+        observation_id=row.observation_id, request_id="request:fixture", case_id=row.case_id,
+        device="CE", operation=row.capability, status="SUCCEEDED", collected_at=row.version.observed_at,
+    ) for row in evidence.values()}
 
 
 @pytest.mark.parametrize(
@@ -239,17 +247,16 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             "invalid": "INVALID_COMMITTED_HYPOTHESIS",
             "unknown": "UNKNOWN_SELECTED_HYPOTHESIS",
             "duplicate": "UNKNOWN_SELECTED_HYPOTHESIS",
-            "stale_support": "INVALID_HYPOTHESIS_EVIDENCE",
         }.get(scenario)
         if error:
             with pytest.raises(ContractViolation, match=error):
-                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence, _observations(evidence))
             return
         if scenario == "multiple_blockers":
             with pytest.raises(ContractViolation, match="HYPOTHESIS_EVIDENCE_REQUIRED"):
-                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+                admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence, _observations(evidence))
             return
-    result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+    result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence, _observations(evidence))
     assert result.proposal.selected_hypotheses == ("H1",)
 
 
@@ -314,7 +321,7 @@ def test_necessary_superseded_question_is_separate_from_structural_admission() -
         grounded_anchor_refs=frozenset({"H1"}),
     )
     assert ready.conclude_eligible is False
-    result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence)
+    result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence, _observations(evidence))
     assert result.proposal.selected_hypotheses == ("H1",)
 
 

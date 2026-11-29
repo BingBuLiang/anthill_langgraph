@@ -2271,6 +2271,7 @@ async def run_diagnosis(
                     candidate_result = admit_conclusion(
                         case, turn, context, state, ready,
                         {row.evidence_id: row for row in ledger.active_for_case(case.case_id)},
+                        {row.observation_id: row for row in committed_observations},
                     )
                     payload["proposal"] = proposal.model_dump(mode="json")
                     payload["host_checks"] = [

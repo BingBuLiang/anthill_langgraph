@@ -16,7 +16,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.containerlab import LabSnapshot
-from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 PLATFORM = "huawei-vrp-ctbench"
@@ -104,10 +104,11 @@ class CTBenchSession:
         self, *, case: CaseRecord, capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
         initiator: str | None = "host",
-    ) -> GatekeepingReadGateway:
-        return GatekeepingReadGateway(
+    ) -> OutputSession:
+        return OutputSession(
             self, case=case, capabilities=capabilities, observations=observations,
             permissions=permissions, initiator=initiator, cli_policy=CTBenchReadPolicy(),
+            raw_outputs=self.raw_outputs,
         )
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
@@ -148,19 +149,41 @@ class CTBenchSession:
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
         refs = ()
-        if self.raw_outputs is not None and not reply.error:
+        if text is not None and command == SCOPED_CONFIG:
+            text = _config_projection(text)
+            payload["projection"] = "Vlanif120 addressing and reviewed VRRP lines"
+            if text is None:
+                error = "CTBENCH_INTERFACE_SECTION_MISSING"
+        if self.raw_outputs is not None:
             try:
-                payload["http_body_sha256"] = self.raw_outputs.put(reply.body)
-                if text is not None and command == SCOPED_CONFIG:
-                    text = _config_projection(text)
-                    payload["projection"] = "Vlanif120 addressing and reviewed VRRP lines"
-                    if text is None:
-                        error = "CTBENCH_INTERFACE_SECTION_MISSING"
+                if reply.body:
+                    payload["http_body_sha256"] = self.raw_outputs.put(reply.body)
+                    payload["http_body_bytes"] = len(reply.body)
+                    # This audit reference is deliberately not a model-readable
+                    # stream: scoped responses may contain the full configuration.
+                    payload["http_body_capture"] = {
+                        "digest": payload["http_body_sha256"],
+                        "captured_bytes": len(reply.body),
+                        "capture_complete": not reply.truncated and reply.error is None,
+                        "truncated": reply.truncated,
+                        "access": "RESTRICTED_AUDIT",
+                    }
                 if text is not None:
                     data = text.encode()
                     refs = (RawOutputRef(
                         stream="stdout", digest=self.raw_outputs.put(data),
                         captured_bytes=len(data), capture_complete=True,
+                    ),)
+                    archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
+                elif (
+                    reply.body and command != SCOPED_CONFIG
+                    and error != "CTBENCH_INVALID_RESPONSE"
+                ):
+                    refs = (RawOutputRef(
+                        stream="stderr", digest=payload["http_body_sha256"],
+                        captured_bytes=len(reply.body),
+                        capture_complete=not reply.truncated and reply.error is None,
+                        truncated=reply.truncated,
                     ),)
                     archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
             except RawOutputError as exc:

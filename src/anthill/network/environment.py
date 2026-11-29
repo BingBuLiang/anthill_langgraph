@@ -54,7 +54,7 @@ from anthill.network.containerlab import (
     validate_docker_endpoint,
     validate_lab_name,
 )
-from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputStore
 
 NETWORK_MODE = "containerlab"
@@ -333,7 +333,7 @@ class ContainerlabSession:
         permissions: ReadPermissionPolicy,
         initiator: str | None = "host",
         cli_policy: CommandSafetyPolicy | None = DEFAULT_CLI_SAFETY_POLICY,
-    ) -> GatekeepingReadGateway:
+    ) -> OutputSession:
         r"""把实验适配器装入现有门禁网关。
 
         Args:
@@ -352,8 +352,9 @@ class ContainerlabSession:
         Returns:
             已接入真实实验的 `GatekeepingReadGateway`。
         """
-        return GatekeepingReadGateway(
+        return OutputSession(
             self.adapter(),
+            raw_outputs=self.raw_outputs,
             case=case,
             capabilities=capabilities,
             observations=observations,

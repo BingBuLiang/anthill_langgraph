@@ -23,10 +23,11 @@ from anthill.contracts.context_pack import (
     HypothesisAssessmentAudit,
     HypothesisStateSummary,
 )
-from anthill.contracts.enums import EvidenceOrigin, TruthValue
+from anthill.contracts.enums import EvidenceOrigin, ObservationStatus, TruthValue
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
@@ -68,7 +69,7 @@ VERSION = VersionAnchor(**EPOCHS.model_dump(), observed_at=datetime(2026, 11, 26
         ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "omitted", "C4_UNHANDLED_CONTRADICTION"),
     ],
 )
-def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, history, rejection):
+def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, history, rejection):
     case = CaseRecord(
         case_id="case:synthetic-policy",
         task=TaskContract(
@@ -293,7 +294,7 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
                 "kind": "CONCLUDE",
                 "selected_hypotheses": ["H"],
                 "causal_adequacy": {
-                    "finding_refs": refs,
+                    "evidence_refs": [entry.evidence_id],
                     "rationale": "Check the input and verdict.",
                 },
                 "explained_symptoms": ["symptom-1"],
@@ -304,7 +305,6 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
                         "device": DEVICE,
                         "subject_key": entry.subject_key,
                         "evidence_ref": entry.evidence_id,
-                        "finding_refs": refs,
                         "contribution": "The entry rejects the peer's prefix.",
                         "destination": DESTINATION,
                     }
@@ -413,11 +413,11 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
             )
         }
     )
-    if history == "stale-binding":
-        with pytest.raises(ContractViolation, match="INVALID_DECISION_FINDING"):
-            admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records)
-        return
-    result = admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records)
+    observations = {row.observation_id: ObservationRecord(
+        observation_id=row.observation_id, request_id="request:fixture", case_id=row.case_id,
+        device=DEVICE, operation="READ_CLI", status="SUCCEEDED", collected_at=row.version.observed_at,
+    ) for row in records.values()}
+    result = admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records, observations)
     assert result.configuration_sources["H"] == entry.source_span
     assert result.evidence_ids == (entry.evidence_id,)
     assert result.config_epoch == EPOCHS.config_epoch
@@ -432,57 +432,36 @@ def test_policy_conclusion_requires_exact_observed_input(view, peer, truth, hist
     anchor_turn = turn.model_copy(update={
         "decision_proposal": turn.decision_proposal.model_copy(update={"anchors": (anchor,)})
     })
-    anchored = admit_conclusion(case, anchor_turn, pack, EpistemicStateSummary(), precheck, records)
+    anchored = admit_conclusion(case, anchor_turn, pack, EpistemicStateSummary(), precheck, records, observations)
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
     assert set(anchored.evidence_ids) == {entry.evidence_id, binding.evidence_id}
     assert anchored.evidence_versions[binding.evidence_id] == binding.version
-    for changes in ({"active": False}, {"epoch_match": EpochMatch.MISMATCH}):
-        summaries = tuple(
-            row.model_copy(update=changes) if row.evidence_id == binding.evidence_id else row
-            for row in pack.evidence_summary
-        )
-        # Remove findings that also refer to this evidence to isolate anchor validation.
-        anchor_pack = pack.model_copy(update={"evidence_summary": summaries, "finding_summary": ()})
-        proposal = anchor_turn.decision_proposal.model_copy(update={
-            "causal_adequacy": None,
-            "anchors": (anchor.model_copy(update={"finding_refs": ()}),),
-            "contradictions": (),
-        })
+    anchor_only_turn = anchor_turn.model_copy(update={"decision_proposal":
+        anchor_turn.decision_proposal.model_copy(update={"contradictions": ()})})
+    for invalid_records, invalid_observations in (
+        ({key: value for key, value in records.items() if key != binding.evidence_id}, observations),
+        (records, {key: value for key, value in observations.items() if key != binding.observation_id}),
+        (records | {binding.evidence_id: binding.model_copy(update={
+            "version": binding.version.model_copy(update={"config_epoch": "old"}),
+        })}, observations),
+        (records, observations | {binding.observation_id: observations[binding.observation_id].model_copy(
+            update={"status": ObservationStatus.FAILED},
+        )}),
+    ):
         with pytest.raises(ContractViolation, match="INVALID_ANCHOR_EVIDENCE"):
-            admit_conclusion(
-                case, anchor_turn.model_copy(update={"decision_proposal": proposal}),
-                anchor_pack, EpistemicStateSummary(), precheck, records,
-            )
+            admit_conclusion(case, anchor_only_turn, pack, EpistemicStateSummary(), precheck,
+                             invalid_records, invalid_observations)
 
-    for refs, summaries, code in (
-        ((), pack.evidence_summary, "HYPOTHESIS_EVIDENCE_REQUIRED"),
-        (("ev:missing",), pack.evidence_summary, "INVALID_HYPOTHESIS_EVIDENCE"),
-        (
-            (entry.evidence_id,),
-            tuple(row.model_copy(update={"active": False}) for row in pack.evidence_summary),
-            "INVALID_HYPOTHESIS_EVIDENCE",
-        ),
-        (
-            (entry.evidence_id,),
-            tuple(
-                row.model_copy(update={"epoch_match": EpochMatch.MISMATCH})
-                for row in pack.evidence_summary
-            ),
-            "INVALID_HYPOTHESIS_EVIDENCE",
-        ),
+    for refs, code in (
+        ((), "HYPOTHESIS_EVIDENCE_REQUIRED"),
+        (("ev:missing",), "INVALID_HYPOTHESIS_EVIDENCE"),
     ):
         invalid_turn = turn.model_copy(
             update={"hypotheses": (turn.hypotheses[0].model_copy(update={"evidence_refs": refs}),)}
         )
         with pytest.raises(ContractViolation, match=code):
-            admit_conclusion(
-                case,
-                invalid_turn,
-                pack.model_copy(update={"evidence_summary": summaries}),
-                EpistemicStateSummary(),
-                precheck,
-                records,
-            )
+            admit_conclusion(case, invalid_turn, pack, EpistemicStateSummary(), precheck,
+                             records, observations)
 
 
 def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:

@@ -168,6 +168,9 @@ class ContainerlabReadGateway:
             "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
         )
 
+        if capture.truncated and status == ObservationStatus.SUCCEEDED:
+            status = ObservationStatus.FAILED
+            error = error or "OUTPUT_TRUNCATED"
         refs: tuple[RawOutputRef, ...] = ()
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
@@ -243,6 +246,9 @@ class ContainerlabReadGateway:
             "COMMAND_TIMEOUT" if capture.status == "TIMEOUT" else capture.status
         )
 
+        if capture.truncated and status == ObservationStatus.SUCCEEDED:
+            status = ObservationStatus.FAILED
+            error = error or "OUTPUT_TRUNCATED"
         refs: tuple[RawOutputRef, ...] = ()
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None

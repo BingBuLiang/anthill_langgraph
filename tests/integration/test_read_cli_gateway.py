@@ -20,10 +20,14 @@ from anthill.contracts.evidence_access import (
     ReadEvidenceAction,
     RetainEvidenceAction,
 )
+from anthill.contracts.evidence import Coverage
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
+    CapabilityEvidenceDraft,
+    CapabilityReadResult,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
     containerlab_capabilities,
@@ -106,7 +110,7 @@ def _make_case(
 
 
 @pytest.mark.asyncio
-async def test_read_cli_executes_without_capability_and_never_produces_evidence(
+async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     tmp_path: Path,
 ) -> None:
     ospf_out = json.dumps({"neighbors": {"10.0.0.2": [{"nbrState": "Full/DR"}]}})
@@ -158,13 +162,14 @@ async def test_read_cli_executes_without_capability_and_never_produces_evidence(
     exec_call = [c for c in calls if "exec" in c][0]
     assert exec_call[-3:] == ["vtysh", "-c", "show ip ospf neighbor json"]
 
-    # Interpreter must NEVER produce EvidenceRecords for READ_CLI, even if payload is forged
+    # Raw CLI evidence is available without a parser and never invents structured facts.
     assert obs.request is not None
     interpreter = ObservationInterpreter(containerlab_capabilities())
     result = interpreter.interpret_result(obs.request, obs)
-    assert result.status is EvidenceReadStatus.UNSUPPORTED
-    assert result.error_code == "RAW_CLI_UNPARSED"
-    assert result.records == ()
+    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.error_code is None
+    assert len(result.records) == 1
+    assert result.records[0].fact["kind"] == "raw_cli"
 
     forged = obs.model_copy(
         deep=True,
@@ -175,8 +180,43 @@ async def test_read_cli_executes_without_capability_and_never_produces_evidence(
         },
     )
     forged_result = interpreter.interpret_result(obs.request, forged)
-    assert forged_result.status is EvidenceReadStatus.UNSUPPORTED
-    assert forged_result.records == ()
+    assert forged_result.status is EvidenceReadStatus.ACQUIRED
+    assert forged_result.records[0].fact["kind"] == "raw_cli"
+
+    class Parser:
+        operation = READ_CLI
+        evidence_kind = "ospf-neighbor"
+        parser_version = "test-parser"
+        semantic_model_version = None
+
+        def interpret_payload(self, request, payload):
+            coverage = Coverage(domain="ospf", completeness="UNKNOWN", negative_proof="OPEN_WORLD")
+            return CapabilityReadResult(status=EvidenceReadStatus.ACQUIRED, coverage=coverage, evidence=(
+                CapabilityEvidenceDraft(subject_key="CE/ospf", fact={"state": "Full"},
+                    coverage=coverage, origin="OBSERVED_STATE", config_epoch="cfg:1"),
+            ))
+
+    class Registry:
+        def get(self, operation):
+            assert operation == READ_CLI
+            return Parser()
+
+    enhanced = ObservationInterpreter(Registry()).interpret_result(obs.request, forged)
+    assert [row.fact for row in enhanced.records][1] == {"state": "Full"}
+    assert enhanced.records[0].fact["kind"] == "raw_cli"
+    assert enhanced.records[1].parser_version == "test-parser"
+
+    class BrokenParser(Parser):
+        def interpret_payload(self, request, payload):
+            raise ContractViolation("bad parser input")
+
+    class BrokenRegistry(Registry):
+        def get(self, operation):
+            return BrokenParser()
+
+    fallback = ObservationInterpreter(BrokenRegistry()).interpret_result(obs.request, forged)
+    assert len(fallback.records) == 1 and fallback.records[0].fact["kind"] == "raw_cli"
+    assert "routes" not in forged_result.records[0].fact
 
     # Commit observation and verify EvidenceAccess works with full P0-C protections
     with store.transaction(write=True) as tx:
@@ -363,5 +403,5 @@ async def test_read_cli_timeout_and_empty_output_semantics(tmp_path: Path) -> No
     result = ObservationInterpreter(containerlab_capabilities()).interpret_result(
         empty_obs.request, empty_obs
     )
-    assert result.records == ()
-    assert result.status is EvidenceReadStatus.UNSUPPORTED
+    assert result.status is EvidenceReadStatus.ACQUIRED
+    assert result.records[0].fact["kind"] == "raw_cli"

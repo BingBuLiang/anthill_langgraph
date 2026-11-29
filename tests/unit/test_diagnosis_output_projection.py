@@ -69,6 +69,20 @@ def test_missing_or_ambiguous_assignment_does_not_invent_record(question):
     assert "Evidence IDs: ev:1" in answer
 
 
+def test_projection_uses_agent_port_and_reason():
+    result = fixture_result()
+    anchor = result.proposal.anchors[0].model_copy(update={"fault_port": "Vlanif120"})
+    result = result.model_copy(update={
+        "proposal": result.proposal.model_copy(update={"anchors": (anchor,)}),
+        "fault_reasons": {"H": "interface IP error"},
+    })
+    output = spec().model_copy(update={
+        "allowed_fault_reasons": (),
+        "alternate_field_sets": (("fault-node", "fault-port", "fault-reason"),),
+    })
+    assert render_diagnosis_result(result, output) == "edge-b;Vlanif120;interface IP error"
+
+
 def test_anchor_destination_wins_and_disallowed_reason_is_not_rendered():
     result = fixture_result()
     anchor = result.proposal.anchors[0].model_copy(update={"destination": "192.0.2.9"})

@@ -95,6 +95,48 @@ def build_task(
 # --------------------------------------------------------------- interpretation
 
 
+def test_ctbench_output_examples_are_not_symptoms() -> None:
+    path = _EXAMPLES.parent / "CTBench_question/q1_full_question_information.json"
+    text = json.loads(path.read_text(encoding="utf-8"))["question"]["text"]
+    interpretation = interpret_task(text)
+
+    assert [s.description for s in interpretation.goal.symptoms] == [
+        "Core_SW_01 and Core_SW_02 corresponding Vlanif120 VRRP dual-master root cause."
+    ]
+    assert interpretation.question == text
+
+
+def test_output_examples_do_not_mask_following_real_symptom() -> None:
+    text = (
+        "Fault root causes include: (1) missing static route; (2) interface IP error.\n"
+        "Route fault examples:\nR1;192.0.2.1;missing static route\n"
+        "Port fault examples:\nR2;GE1/0/1;interface IP error\n"
+        "Router CE is unreachable."
+    )
+    interpretation = interpret_task(text)
+    assert [s.description for s in interpretation.goal.symptoms] == [
+        "Router CE is unreachable."
+    ]
+
+
+def test_policy_filters_exclusions_against_inventory_case_insensitively() -> None:
+    interpretation = interpret_task(
+        "Router CE is unreachable. Do not look for faults on device Core_SW_02."
+    )
+    policy = resolve_policy(
+        deployed_devices={"ce", "core_sw_02"},
+        host_policy=HostPolicy(
+            readable_devices=frozenset({"CE", "CORE_SW_02"}),
+            excluded_fault_targets=frozenset({"DEVICE", "core_sw_02"}),
+            allowed_operations=_OPERATIONS,
+        ),
+        user_constraints=interpretation.requested_constraints,
+        registered_operations=_OPERATIONS,
+    )
+    assert policy.excluded_fault_targets == frozenset({"CORE_SW_02"})
+    assert policy.readable_devices == frozenset({"CE", "CORE_SW_02"})
+
+
 def test_bgp_question_yields_one_symptom_and_a_structured_output_spec() -> None:
     interpretation = interpret_task(question("ebgp_evidence_p0_f1"))
 
@@ -124,6 +166,20 @@ def test_bgp_question_yields_one_symptom_and_a_structured_output_spec() -> None:
     assert kinds.count("TOPOLOGY_HINT") == 2
     # 用户没有提出限制：pi_u 为空，不代表系统没有权限。
     assert interpretation.requested_constraints.excluded_fault_targets == frozenset()
+
+
+def test_ctbench_natural_language_field_sets_are_complete() -> None:
+    interpretation = interpret_task(
+        "Output format requirements: each line represents one fault. "
+        "Route fault output format: fault node;destination IP;fault root cause.\n"
+        "Port fault output format: fault node;fault port;fault root cause.\n"
+        "Core_SW_01 and Core_SW_02 Vlanif120 VRRP dual-master."
+    )
+    spec = interpretation.output_spec
+    assert spec is not None
+    assert spec.fields == ("fault-node", "destination-IP", "fault-reason")
+    assert spec.alternate_field_sets == (("fault-node", "fault-port", "fault-reason"),)
+    assert spec.one_fault_per_line
 
 
 def test_vrrp_question_separates_exclusion_from_output_variants() -> None:

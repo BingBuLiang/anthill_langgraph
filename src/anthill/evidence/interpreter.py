@@ -22,11 +22,14 @@ Step 2 / 2-c：一次观测可以派生**多条**事实草稿（配置语义切�
 
 import hashlib
 import json
+import logging
 
 from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness, EvidenceReadStatus, ObservationStatus
+from anthill.contracts.enums import (
+    CoverageCompleteness, EvidenceOrigin, EvidenceReadStatus, NegativeProofStatus, ObservationStatus,
+)
 from anthill.contracts.errors import (
     ContractViolation,
     ObservationProcessingError,
@@ -159,9 +162,61 @@ class ObservationInterpreter:
                     ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
                 }.get(observation.status, EvidenceReadStatus.ERROR)
                 return InterpretationResult(status=status, error_code=observation.error_code)
-            return InterpretationResult(
-                status=EvidenceReadStatus.UNSUPPORTED, error_code="RAW_CLI_UNPARSED",
+            coverage = Coverage(
+                domain=f"cli:{observation.device}:{observation.observation_id}",
+                completeness=(CoverageCompleteness.PARTIAL if observation.truncated
+                              else CoverageCompleteness.UNKNOWN),
+                negative_proof=NegativeProofStatus.OPEN_WORLD,
             )
+            record = EvidenceRecord(
+                evidence_id=f"ev:{observation.observation_id}:raw-cli",
+                observation_id=observation.observation_id,
+                case_id=observation.case_id,
+                subject_key=f"cli:{observation.device}:{observation.observation_id}",
+                fact={"kind": "raw_cli", "device": observation.device,
+                      "command": request.args.get("command"),
+                      "raw_output_refs": [ref.model_dump(mode="json")
+                                          for ref in observation.raw_output_refs]},
+                coverage=coverage,
+                version=VersionAnchor(
+                    observed_at=observation.collected_at,
+                    collection_started_at=observation.collection_started_at,
+                    collection_ended_at=observation.collection_ended_at,
+                    config_epoch=observation.payload.get("config_epoch"),
+                    state_epoch=observation.payload.get("state_epoch"),
+                    version_scope=observation_version_scope(observation),
+                ),
+                origin=EvidenceOrigin.OBSERVED_STATE,
+                capability=READ_CLI,
+                parser_version="raw-cli-v1",
+                initiator=observation.initiator, executor=observation.executor,
+                task_ref=observation.task_ref,
+            )
+            # A registered CLI interpreter may enrich the raw evidence, but parser
+            # absence or malformed output must never suppress the observation itself.
+            enriched = ()
+            if observation.normalization_status in {"READY", "PARTIAL"}:
+                try:
+                    capability = self._capabilities.get(READ_CLI)
+                    result = capability.interpret_payload(request, observation.payload)
+                    if not observation.truncated or all(
+                        item.completeness is not CoverageCompleteness.COMPLETE
+                        for item in (result.coverage, *(draft.coverage for draft in result.evidence))
+                        if item is not None
+                    ):
+                        enriched = tuple(
+                            self._bind_record(observation, capability, draft)
+                            for draft in result.evidence
+                        )
+                except UnsupportedCapability:
+                    pass
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Optional CLI parser failed for observation %s", observation.observation_id,
+                        exc_info=True,
+                    )
+            return InterpretationResult(status=EvidenceReadStatus.ACQUIRED,
+                                        coverage=coverage, records=(record, *enriched))
         if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
             return InterpretationResult(
                 status=(EvidenceReadStatus.UNSUPPORTED

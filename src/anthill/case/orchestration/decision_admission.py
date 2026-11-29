@@ -16,6 +16,8 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
 
@@ -45,6 +47,7 @@ def admit_conclusion(
     projected: EpistemicStateSummary,
     decision_input: DiagnosisDecisionInput,
     evidence: Mapping[str, EvidenceRecord],
+    observations: Mapping[str, ObservationRecord],
 ) -> DiagnosisResult:
     """Accept current evidence references without judging the agent's causal interpretation."""
     proposal = turn.decision_proposal
@@ -69,9 +72,12 @@ def admit_conclusion(
             raise ContractViolation(f"INVALID_COMMITTED_HYPOTHESIS: {ref}") from exc
     chosen = tuple(hypotheses[ref] for ref in proposal.selected_hypotheses)
     current = {
-        row.evidence_id: row
-        for row in context.evidence_summary
-        if row.active and row.epoch_match is EpochMatch.MATCH
+        ref: row for ref, row in evidence.items()
+        if row.case_id == case.case_id
+        and context.target_epochs.config_epoch is not None
+        and row.version.config_epoch == context.target_epochs.config_epoch
+        and (source := observations.get(row.observation_id)) is not None
+        and source.case_id == case.case_id and source.status is ObservationStatus.SUCCEEDED
     }
     for row in chosen:
         _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
@@ -138,13 +144,13 @@ def admit_conclusion(
         fault_reasons={
             anchor.hypothesis_ref: reason
             for anchor in anchors.values()
-            if (record := evidence.get(anchor.evidence_ref)) is not None
-            and record.fact.get("kind") == "route_map_sequence"
-            and (
-                reason := {"bgp_import": "import-policy", "bgp_export": "export-policy"}.get(
+            if (reason := anchor.fault_reason or (
+                {"bgp_import": "import-policy", "bgp_export": "export-policy"}.get(
                     str(record.fact.get("stage"))
                 )
-            )
+                if (record := evidence.get(anchor.evidence_ref)) is not None
+                and record.fact.get("kind") == "route_map_sequence" else None
+            ))
         },
         finding_refs=tuple(sorted({ref for row in chosen for ref in row.finding_refs})),
         supporting_findings=tuple(

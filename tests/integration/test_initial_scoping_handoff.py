@@ -335,7 +335,8 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     pack = model.first_gda["context_pack"]
     (window,) = pack["evidence_access_feedback"]["windows"]
     assert window["text"] == RAW
-    assert not pack["evidence_summary"] and not pack["finding_summary"]
+    assert pack["evidence_summary"]
+    assert not pack["finding_summary"]
     assert not pack.get("knowledge_slices")
     assert not pack["network_context"]["relevant_relations"]
     assert "OSPF_PEER_LEAD" in dumps(pack["network_context"]["relation_groups"])
@@ -349,7 +350,7 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert event_rows(result, "scoping_knowledge_delivered")
     assert Counter(call[-1] for call in fake_docker.calls() if "exec" in call) == {CLI: 1}
     with store.transaction(write=False) as tx:
-        assert not tx.evidence(result.case_id) and not tx.findings(result.case_id)
+        assert tx.evidence(result.case_id) and not tx.findings(result.case_id)
         (span,) = tx.spans(result.case_id)
         (observation,) = tx.observations(result.case_id)
         assert span.retained_by == child_delivery["actor"]
@@ -602,7 +603,24 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     fake_docker,
     raw,
 ):
-    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    def inspect_raw(payload):
+        pack = payload["context_pack"]
+        assert "evidence_access_feedback" not in pack
+        (observation,) = pack["observation_summary"]
+        assert pack["evidence_summary"]
+        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
+            "operation": "read", "observation_ids": [observation["observation_id"]],
+            "stream": "stdout", "line": 1,
+        }}}
+
+    def after_read(payload):
+        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == raw
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}
+
+    model = Model(
+        [{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}],
+        [inspect_raw, after_read] if raw else None,
+    )
     _, store, result = await run(
         tmp_path,
         monkeypatch,
@@ -613,13 +631,14 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         exec_responses={"stdout": raw},
     )
     pack = model.first_gda["context_pack"]
+    assert "evidence_access_feedback" not in pack
+    assert pack["evidence_summary"] and not pack["finding_summary"]
     if raw:
-        assert pack["evidence_access_feedback"]["windows"][0]["text"] == raw
         assert pack["scoping_result"]["outcome"] == "PARTIAL"
+        assert len(event_rows(result, "evidence_window_delivered")) == 1
     else:
-        assert "evidence_access_feedback" not in pack
         assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
-    assert not pack["evidence_summary"] and not pack["finding_summary"]
+        assert not event_rows(result, "evidence_window_delivered")
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         assert not tx.spans(result.case_id)
@@ -727,12 +746,26 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         )
         return {"return_result": {"summary": "Raw budget reached.", "unresolved": ["Peer state"]}}
 
+    def general_read(payload):
+        pack = payload["context_pack"]
+        assert "evidence_access_feedback" not in pack
+        (observation,) = pack["observation_summary"]
+        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
+            "operation": "read", "observation_ids": [observation["observation_id"]],
+            "stream": "stdout", "line": 1,
+        }}}
+
+    def general_stop(payload):
+        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == RAW
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}
+
     model = Model(
         [
             {"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
             inspect,
             stop,
-        ]
+        ],
+        [general_read, general_stop],
     )
     _, _, result = await run(
         tmp_path,
@@ -742,6 +775,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         protocol="ospf",
         limits=InitialScopingLimits(max_raw_bytes=0),
     )
-    assert model.first_gda["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == RAW
+    assert model.first_gda["context_pack"]["evidence_summary"]
+    assert "evidence_access_feedback" not in model.first_gda["context_pack"]
     assert "MODEL_RAW_BYTES" not in event_rows(result, "scoping_result")[0]["budget_used"]
     assert len(event_rows(result, "evidence_window_delivered")) == 1

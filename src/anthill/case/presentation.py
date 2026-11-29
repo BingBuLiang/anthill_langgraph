@@ -598,6 +598,7 @@ def render_diagnosis_result(
             values = {
                 "fault-node": anchor.device,
                 "destination-IP": anchor.destination or requested_destination,
+                "fault-port": anchor.fault_port,
                 "fault-reason": reason,
             }
             if output.allowed_fault_reasons and reason not in output.allowed_fault_reasons:
