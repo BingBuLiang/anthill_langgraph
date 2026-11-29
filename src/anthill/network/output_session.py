@@ -117,7 +117,7 @@ class OutputSession(GatekeepingReadGateway):
         result = {}
         for ref in record.raw_output_refs:
             description = ref.model_dump()
-            if self._output_store is not None and ref.captured_bytes <= INLINE_OUTPUT_BYTES:
+            if self._output_store is not None and ref.captured_bytes < INLINE_OUTPUT_BYTES:
                 try:
                     data = self._output_store._verified(ref.digest, ref.captured_bytes)
                 except RawOutputError:

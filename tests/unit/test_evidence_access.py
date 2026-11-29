@@ -10,7 +10,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.context_pack import ContextEpochs, EvidenceSummary
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
@@ -69,6 +69,50 @@ def perform(session, **params):
 def read(session, oid, start, end):
     return perform(session, operation="read", observation_ids=[oid], stream="stdout",
                    byte_range=(start, end))
+
+
+def test_inline_stdout_requires_complete_authorized_archive_and_budget(archive):
+    record, open_access, _, _ = archive
+    text = "BGP peer 状态\n" * 600
+    record("obs:short", text.encode())
+    record("obs:truncated", b"incomplete", truncated=True)
+    record("obs:below-boundary", b"x" * (16 * 1024 - 1))
+    record("obs:boundary", b"x" * (16 * 1024))
+    record("obs:large", b"x" * (16 * 1024 + 1))
+    session = open_access()
+    assert session.inline_stdout("obs:short") == text
+    for _ in range(20):
+        assert session.inline_stdout("obs:short") == text
+    assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == 21 * len(text.encode())
+    assert session.inline_stdout("obs:truncated") is None
+    assert session.inline_stdout("obs:below-boundary") == "x" * (16 * 1024 - 1)
+    assert session.inline_stdout("obs:boundary") is None
+    assert session.inline_stdout("obs:large") is None
+    assert open_access(False).inline_stdout("obs:short") is None
+    session.permits_raw = lambda _: False
+    assert session.inline_stdout("obs:short") is None
+    limits = dict(ACCESS_LIMITS)
+    limits[BudgetResource.ARCHIVE_SCAN_BYTES] = 1
+    assert open_access(limits=limits).inline_stdout("obs:short") is None
+
+
+def test_inline_projection_limits_bytes_and_prefers_recent_observations(archive):
+    record, open_access, _, _ = archive
+    observations = [record(f"obs:{index}", ("界" * 4000).encode()) for index in range(4)]
+    summaries = tuple(EvidenceSummary.model_construct(
+        evidence_id=f"ev:{index}", observation_id=row.observation_id,
+        fact={"kind": "raw_cli"}, active=True,
+    ) for index, row in enumerate(observations))
+    session = open_access()
+    result = session.project_inline_evidence(summaries, observations)
+    assert [row.evidence_id for row in result] == [f"ev:{i}" for i in range(4)]
+    assert all("raw_text" not in row.fact for row in result[:2])
+    assert all("INSPECT_EVIDENCE" in row.fact["retrieval_guidance"] for row in result[:2])
+    assert all(row.fact["raw_text"] == "界" * 4000 for row in result[2:])
+    assert sum(len(row.fact.get("raw_text", "").encode()) for row in result) == 24000
+    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == 24000
+    assert session.project_inline_evidence(summaries, observations) == result
 
 
 def test_inventory_paginates_committed_historical_sources(archive):

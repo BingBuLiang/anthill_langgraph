@@ -15,6 +15,7 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
+    EvidenceSummary,
     QuestionActionLink,
     QuestionInvestigationResult,
 )
@@ -39,6 +40,7 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
+from anthill.network.output_session import INLINE_OUTPUT_BYTES
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
 from anthill.network.relation_projection import RelationProjection
 
@@ -47,6 +49,7 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
+INLINE_PROJECTION_BYTES = 32 * 1024
 _TEXT_OPERATIONS = {"search", "read", "retain", "selected"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
@@ -176,6 +179,73 @@ class EvidenceAccess:
             "stream": ref.stream,
             "captured_bytes": ref.captured_bytes,
         }
+
+    def inline_stdout(self, observation_id: str, *, max_bytes: int = INLINE_OUTPUT_BYTES) -> str | None:
+        """Project a complete short archive under read authority and scan budget."""
+        if not self.allow_text or self.seconds() <= 0:
+            return None
+        try:
+            row, ref = self._raw_ref(observation_id, "stdout")
+            size = ref.captured_bytes
+            if (row.status is not ObservationStatus.SUCCEEDED or row.truncated
+                    or ref.truncated or not ref.capture_complete
+                    or not 0 < size < INLINE_OUTPUT_BYTES or size > max_bytes):
+                return None
+            quota = {BudgetResource.ARCHIVE_SCAN_BYTES: size}
+            if any(self.available(resource) < amount for resource, amount in quota.items()):
+                return None
+            call = uuid4().hex
+            self.budget.reserve(call, quota)
+            spent: dict[BudgetResource, int] = {}
+            try:
+                def account(count: int) -> None:
+                    spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
+
+                data = self.store.raw_outputs(self.case().case_id)._verified(
+                    ref.digest, size, account=account,
+                )
+                text = data.decode("utf-8", errors="strict")
+            finally:
+                self.budget.commit(call, spent)
+                self.trace.append("evidence_inline_projection", {
+                    "actor": self.actor, "observation_id": observation_id,
+                    "stream": "stdout", "usage": {key.value: value for key, value in spent.items()},
+                }, commit=self.persist_budget)
+            return text
+        except (*_ACCESS_ERRORS, UnicodeDecodeError):
+            return None
+
+    def project_inline_evidence(
+        self, summaries: tuple[EvidenceSummary, ...], observations: Collection[ObservationRecord],
+    ) -> tuple[EvidenceSummary, ...]:
+        """Favor recent complete outputs within a fresh per-pack byte budget."""
+        timestamps = {row.observation_id: row.collected_at for row in observations}
+        candidates = [index for index, item in enumerate(summaries)
+                      if item.active and item.fact.get("kind") == "raw_cli"]
+        candidates.sort(
+            key=lambda index: (
+                summaries[index].observation_id in timestamps,
+                timestamps[summaries[index].observation_id].timestamp()
+                if summaries[index].observation_id in timestamps else 0,
+                index,
+            ), reverse=True,
+        )
+        projected = list(summaries)
+        remaining = INLINE_PROJECTION_BYTES
+        for index in candidates:
+            item = projected[index]
+            text = self.inline_stdout(item.observation_id, max_bytes=remaining)
+            if text is not None:
+                remaining -= len(text.encode("utf-8"))
+                fact = {**item.fact, "raw_text": text}
+            else:
+                fact = {**item.fact, "raw_text_omitted": True,
+                        "retrieval_guidance": (
+                            "Use INSPECT_EVIDENCE with operation=search and observation_ids "
+                            "to search the archived stdout by keyword; use read for a window."
+                        )}
+            projected[index] = item.model_copy(update={"fact": fact})
+        return tuple(projected)
 
     def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
         span = self.visible_span(span_id)

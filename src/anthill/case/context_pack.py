@@ -748,7 +748,7 @@ def _summarize_evidence(
     没有能力指纹（旧记录）或能力已不在注册表里时，退化为**不依赖协议**的安全摘要：
     保留类型、主体、来源、覆盖、版本与引用，不展示任何 `fact` 字段，
     但把未展示的条目数如实记进 `omitted_fact_items`。
-    绝不把原始回显整块塞进 Pack。
+    原始回显由调用方在授权和预算允许时单独投影，不在此处读取归档。
 
     `detail_requested`（P0-2）表示调用方按 `evidence_detail_ids` 指名要看这条
     **已入库**证据的明细：此时把能力投影的条目上限放宽到 `EVIDENCE_DETAIL_LIMIT`，

@@ -1575,6 +1575,10 @@ async def run_diagnosis(
             hypotheses={row.ref: row.finding_refs for row in state.hypotheses},
             focus=focus,
         )
+        if projection_access is not None:
+            result = result.model_copy(update={"evidence_summary": projection_access.project_inline_evidence(
+                result.evidence_summary, committed_observations,
+            )})
         recent_paths = tuple(
             row for row in reversed(scoping_history) if row.goal.path_goal is not None
         )[:3]

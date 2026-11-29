@@ -425,6 +425,29 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     assert rendered == f"{DEVICE};{DESTINATION};import-policy"
     assert result.proposal.anchors[0].evidence_ref == entry.evidence_id
 
+    second = turn.hypotheses[0].model_copy(update={"ref": "H2"})
+    original_anchor = turn.decision_proposal.anchors[0]
+    for anchors, expected in (
+        ((original_anchor,), "missing anchor for ['H2']"),
+        ((original_anchor, original_anchor, original_anchor.model_copy(update={"hypothesis_ref": "H2"})),
+         "duplicate anchors for ['H']"),
+        ((original_anchor, original_anchor.model_copy(update={"hypothesis_ref": "H3"})),
+         "anchors for unselected hypotheses ['H3']"),
+    ):
+        invalid = turn.model_copy(update={
+            "hypotheses": (*turn.hypotheses, second),
+            "decision_proposal": turn.decision_proposal.model_copy(update={
+                "selected_hypotheses": ("H", "H2"), "anchors": anchors,
+            }),
+        })
+        with pytest.raises(ContractViolation) as error:
+            admit_conclusion(case, invalid, pack, EpistemicStateSummary(), precheck, records, observations)
+        assert "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR" in str(error.value)
+        assert "selected_hypotheses ['H', 'H2']" in str(error.value)
+        assert expected in str(error.value)
+        if "missing" in expected:
+            assert "Either select only ['H'] or provide an anchor for each" in str(error.value)
+
     # An anchor may cite a different current record than the hypothesis itself.
     anchor = turn.decision_proposal.anchors[0].model_copy(
         update={"evidence_ref": binding.evidence_id}

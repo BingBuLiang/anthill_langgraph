@@ -113,9 +113,31 @@ def admit_conclusion(
         str(sorted(cited_findings - findings.keys())),
     )
     anchors = {anchor.hypothesis_ref: anchor for anchor in proposal.anchors}
+    anchor_counts: dict[str, int] = {}
+    for anchor in proposal.anchors:
+        anchor_counts[anchor.hypothesis_ref] = anchor_counts.get(anchor.hypothesis_ref, 0) + 1
+    missing = sorted(selected - anchors.keys())
+    duplicate = sorted(ref for ref, count in anchor_counts.items() if count > 1)
+    unexpected = sorted(anchors.keys() - selected)
+    details = [
+        f"selected_hypotheses {list(proposal.selected_hypotheses)} requires exactly one anchor per hypothesis"
+    ]
+    if missing:
+        details.append(f"missing anchor for {missing}")
+    if duplicate:
+        details.append(f"duplicate anchors for {duplicate}")
+    if unexpected:
+        details.append(f"anchors for unselected hypotheses {unexpected}")
+    if missing:
+        remaining = [ref for ref in proposal.selected_hypotheses if ref not in missing]
+        if remaining:
+            details.append(f"Either select only {remaining} or provide an anchor for each")
+        else:
+            details.append("Provide an anchor for each selected hypothesis")
     _require(
-        anchors.keys() == selected and len(anchors) == len(proposal.anchors),
+        not (missing or duplicate or unexpected),
         "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR",
+        ". ".join(details) + ".",
     )
     anchor_evidence = {anchor.evidence_ref for anchor in proposal.anchors}
     _require(

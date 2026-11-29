@@ -200,6 +200,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     def finish(payload):
         pack = payload["context_pack"]
         (evidence,) = pack["evidence_summary"]
+        assert evidence["fact"]["raw_text"] == _peer_summary()
         return {
             "return_result": {
                 "summary": "CE's BGP summary identifies a peer at 192.0.2.2.",
@@ -234,6 +235,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["remaining_budget"]["NETWORK_READ"] == 6  # One probe, one observation.
     assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 13
     assert pack["evidence_summary"][0]["fact"]["kind"] == "raw_cli"
+    assert pack["evidence_summary"][0]["fact"]["raw_text"] == _peer_summary()
     assert not pack["network_context"]["relevant_relations"]
     assert pack["scoping_result"]["findings"]["summary"].startswith("CE's BGP summary")
     assert pack["scoping_result"]["unresolved"]
