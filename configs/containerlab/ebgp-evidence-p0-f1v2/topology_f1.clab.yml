@@ -1,0 +1,49 @@
+name: ebgp-evidence-p0-f1v2
+
+topology:
+  nodes:
+    client:
+      kind: linux
+      image: frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce
+      exec:
+        - ip link set eth1 up
+        - ip address replace 192.0.2.2/30 dev eth1
+        - ip route replace default via 192.0.2.1 dev eth1
+    ce:
+      kind: linux
+      image: frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce
+      binds:
+        - configs_f1/ce/frr.conf:/etc/frr/frr.conf
+        - configs_f1/ce/daemons:/etc/frr/daemons
+      sysctls:
+        net.ipv4.ip_forward: 1
+    isp:
+      kind: linux
+      image: frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce
+      binds:
+        - configs_f1/isp/frr.conf:/etc/frr/frr.conf
+        - configs_f1/isp/daemons:/etc/frr/daemons
+      sysctls:
+        net.ipv4.ip_forward: 1
+    origin:
+      kind: linux
+      image: frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce
+      binds:
+        - configs_f1/origin/frr.conf:/etc/frr/frr.conf
+        - configs_f1/origin/daemons:/etc/frr/daemons
+      sysctls:
+        net.ipv4.ip_forward: 1
+    server:
+      kind: linux
+      image: frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a89693946f46f45ce
+      exec:
+        - ip link set eth1 up
+        - ip address replace 10.10.10.10/24 dev eth1
+        - ip address replace 10.20.20.10/24 dev eth1
+        - ip route replace default via 10.10.10.1 dev eth1
+
+  links:
+    - endpoints: ["client:eth1", "ce:eth1"]
+    - endpoints: ["ce:eth2", "isp:eth1"]
+    - endpoints: ["isp:eth2", "origin:eth1"]
+    - endpoints: ["origin:eth2", "server:eth1"]

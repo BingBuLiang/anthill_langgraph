@@ -590,6 +590,27 @@ polarity: NEGATIVE
 
 **Gateway Capability Registry** 负责回答“有哪些读操作可用”，**Predicate Registry** 负责回答“哪些命题如何被检查”。两者通过证据需求契约连接，不能合成一个概念。
 
+### 4.3.1 当前确定性谓词范围
+
+| Predicate / ObjectType | 已接入的证据与支持范围 |
+|---|---|
+| `EXISTS / BGP_ROUTE` | Loc-RIB 已选路由。正向为精确见证，负向要求闭域覆盖 |
+| `EQUALS / BGP_PEER`、`IN_SET / BGP_PEER` | 单 Peer 的运行态 `session_state`。共享取证和正反证明归并，集合参数按 FSM 值域去重排序 |
+| `RELATION_EXISTS / BGP_PEER` | FRR bgpd IPv4 unicast 显式 route-map import/export 绑定。主对象是 peer，参数中是完整类型化 policy 端点，关系方向为 policy → peer |
+| `POLICY_EVALUATES_TO / ROUTING_POLICY` | 已 Pin 的受支持模型中求值，依赖同源配置局部闭包 |
+| `COMPARE / VRRP_INSTANCE` | 单实例运行态 `effective_priority` 与 0–255 整数常量比较。供给条件为可用的 FRR vrrpd 观测 |
+| `SET_CONTAINS` | 当前缺少可用于 Trunk Allowed VLAN 裁决的正式集合生产与覆盖契约 |
+
+`RELATION_EXISTS` 的精确授权目标同时包含两端共享的设备、VRF、AFI/SAFI 和
+peer、stage、policy_name。Checker 从证据记录重建同一条配置关系，Finding 引用原始
+`EXPLICIT_CONFIG` 证据。缺少绑定见证时保留 UNKNOWN。绑定与策略动作可以作为独立
+Claim 求值。实际目标依赖绑定确认时，后继责任可用 `requires_true`，并复用同一次配置读取。
+
+每个注册组合声明所需证据模型、Checker 模型和读取操作。Planner 通过实际注册、安装
+及授权投影所支持范围。各单记录证明共享 Applicability、联合兼容性、Grounding 和极性
+处理。配置语义档仍由策略 Checker 的独立证明契约核验。跨对象优先级比较和集合缺失证明
+依赖后续的联合适用性及覆盖数据。
+
 ## 4.4 Evidence Requirement Contract：检查条件，不是全量验证清单
 
 定义：
@@ -636,6 +657,11 @@ polarity: NEGATIVE
 4. 目标时间、配置和运行状态版本是否适用；
 5. 多份 Evidence 是否能够被联合解释。
 
+候选集合先按对象与必要依赖限定。相关性回答是否值得考虑，适用性回答能否在
+当前上下文使用，支持描述所提供的依据，充分性由具体 Checker 对所选集合判定。
+候选记录可能因条件不符被排除，也可能参与证明或成为合法但未选的替代依据。
+逐证据原因由执行相应检查的可信组件记录，供 Finding 和下游反馈使用。
+
 **不能一律要求 Evidence 覆盖整个 Claim 作用域**：存在性命题有单个见证即可为 TRUE；全称命题若只观察一部分，通常不能据此证明全体成立；但观察到一个有效反例可以证明它不成立。
 
 **不能简单采取“最新 Epoch 优先”**：故障发生时的历史状态可能正是 RCA 所需；不同 Epoch 不能无条件合并；同名 Epoch 也不自动保证跨查询同步。
@@ -649,6 +675,11 @@ polarity: NEGATIVE
 \operatorname{Neg}(p,\mathcal E^*,\chi)\in\{0,1\}
 \]
 
+令 $\operatorname{Proves}^{\pm}_{\mu}(S,p,\chi)$ 表示集合 $S$ 满足 Checker 的
+对应方向充分条件。$\operatorname{Pos}$ 与 $\operatorname{Neg}$ 分别表示存在
+这样的适用子集。单条见证可构成某些证明，策略求值则要求同一配置观测中的完整
+序列和引用闭包。证明方向属于所选集合，每条依赖可以只支撑一个前提。
+
 这里 1 表示存在满足对应证明契约的**可信依据**，不是 LLM 给出的概率分数。先在兼容的目标上下文中计算依据，再进行四值聚合：
 
 | Pos | Neg | `Truth` | 含义 |
@@ -659,6 +690,10 @@ polarity: NEGATIVE
 | 1 | 1 | `INCONSISTENT` | **同一适用上下文**存在不可消解的正反依据 |
 
 这里 `INCONSISTENT` **不是**“只要两个回显文字相反就代表震荡”。先排除不同时间、不同属性（例如 admin-state 与 oper-state）、不同对象、缓存失效或模型语义不兼容。若版本兼容性本身未知，可以返回 UNKNOWN，并提出复查需求。
+
+等值谓词按取值是否等于期望值划分证明方向。两个不同取值若都不等于期望值，
+只提供反向证明。相反方向的充分证明若无法建立共同上下文，保持未决。网络
+约束由对应命题单独表述，因此两台设备各自的状态事实可以都得到 TRUE。
 
 ### 第三步：区别基础谓词与完整断言真值
 
@@ -681,6 +716,10 @@ polarity: NEGATIVE
 \]
 
 每份 Finding 应能够追踪：`claim_id`、`predicate_truth`、`assertion_truth`、检查器/模型版本、目标时间与版本、正反依据引用、使用的 Evidence、排除的关键 Evidence、缺失事实与 UNKNOWN 原因。
+
+证据原因、方向证明引用和可追溯的策略动作属于内容寻址的裁决内容。取证失败
+可追加诊断注解。当前视图和 Goal 复用使用已提交 Finding，并复核 Claim、执行
+版本、评估上下文、语义档及相关候选证据。历史记录继续保留原始裁决。
 
 **Finding 只承诺在其适用模型、Scope、时间和证据条件下的局部判定**，不是对整个真实网络的无条件 soundness 保证，更不是对根因因果关系的形式化证明。
 
@@ -707,6 +746,31 @@ flowchart TD
 - **Subagent 可以因足够、阻塞、预算或决定性反证而提前结束当前 Verification Task**，无需清空整个 Obligation Graph。
 
 Registry 插件需要声明所支持的语义范围和版本；Checker 不自行通过设备网关获取新的实况数据。它可以使用受控的模型分析 Backend，但新的网络观测应通过 Subagent 与 Gateway 取得。
+
+### 4.6.1 验证责任与重规划
+
+Host 为每条已准入 Claim 建立按 Case、Goal、委派和规范 Claim 标识的
+`VerificationObligation`。同一委派中的 Readmission、语义档 Pinning 和证据变更
+沿用原义务身份。计划可以追加责任，已准入的 DECISIVE 角色及执行依赖受 Host
+保护。计划重复提案按规范 Claim 合并。报告中的状态转换记录执行依据，FindingStore
+仍保存真值与证明。
+
+正常完成要求当前适用且已提交的 TRUE 或 FALSE Finding。可推进的未决责任保持
+OPEN，开始检查或授权读取时进入 RUNNING，当前无可行路径时以结构化原因进入
+BLOCKED。当前依据失效后记录 INVALIDATED，合法重新准入沿用原责任。前置责任获得
+当前 TRUE 时可以激活显式后继，FALSE 仍可完成前置责任本身。后继只能引用同一委派
+内此前 Host 已签发的责任。依赖证据、E-C-H 支持关系和跨责任执行条件各自沿用其契约。
+
+Requirement Resolver 根据可信材料计算 CONDITIONAL 的 TRUE、FALSE 或 UNKNOWN。
+策略需求在完整同源序列清单中发现 prefix-list 引用后激活相应闭包义务。一次获准
+配置读取可以供应全部相关材料。证明替代组表达同一方向内的 OR，取证候选表达执行
+替代，OPTIONAL 缺口保留诊断用途。最终证明充分性由 Checker 和 Runtime 核验。
+
+Planner 使用实际注册的对象、谓词、Checker、读取能力、授权范围及 Profile 范围形成
+提案，并消费 Host 的未决原因、预算及义务状态。只有 Host 可以授权执行和确认完成。
+报告和 SQLite Trace 保存义务投影及审计依据。可信范围修订撤销旧委派，后续在新范围
+重新签发责任。WAIVED 保留给具有明确批准依据的策略。进程级继续执行仍依赖后续的
+恢复协议，当前可以恢复已提交的审计记录。
 
 ## 4.7 L3 输入、输出与成功边界
 

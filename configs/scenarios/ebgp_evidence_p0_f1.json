@@ -1,7 +1,7 @@
 {
-  "scenario_id": "scenario:ebgp-evidence-p0-f1",
+  "scenario_id": "ab7610c3-a9f0-4ad2-a1f7-49252ce3f963",
   "task": {
     "id": 1,
-    "question": "Destination 10.10.10.0/24 is unreachable from Client."
+    "question": "This question involves a routing fault. Output format requirements: return one line in the format fault-node;destination-IP;fault-reason. Use the topology node name for fault-node and 10.10.10.10 for destination-IP. Use English characters with no extra whitespace or blank lines. Choose fault-reason from these categories: route-advertisement, export-policy, import-policy, route-selection-or-installation, or forwarding. The Linux host named client (192.0.2.2) is directly connected to router CE. Routers CE, ISP, and ORIGIN are connected in that order, and router ORIGIN is directly connected to the Linux host named server. From client, server address 10.10.10.10 is reported unreachable, while server address 10.20.20.10 remains reachable. Diagnose the routing fault affecting 10.10.10.10."
   }
 }

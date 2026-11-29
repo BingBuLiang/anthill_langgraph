@@ -1,52 +1,56 @@
 [
   {
-    "goal_id": "goal:pending",
-    "claims": [
-      {
-        "role": "DECISIVE",
-        "relevance": "The reported destination is missing from the CE Loc-RIB (expected F1 symptom).",
-        "claim": {
-          "predicate": "EXISTS",
-          "subject": {
-            "object_type": "BGP_ROUTE",
-            "identity": {
-              "device": "CE",
-              "vrf": "default",
-              "afi_safi": "ipv4",
-              "table": "loc_rib",
-              "prefix": "10.10.10.0/24"
+    "action": {
+      "kind": "EVALUATE",
+      "claims": [
+        {
+          "role": "DECISIVE",
+          "relevance": "The reported destination is missing from the CE Loc-RIB (expected F1 symptom).",
+          "claim": {
+            "predicate": "EXISTS",
+            "subject": {
+              "object_type": "BGP_ROUTE",
+              "identity": {
+                "device": "CE",
+                "vrf": "default",
+                "afi_safi": "ipv4",
+                "table": "loc_rib",
+                "prefix": "10.10.10.0/24"
+              }
+            },
+            "scope": {
+              "device": "CE"
             }
-          },
-          "scope": {
-            "device": "CE"
           }
         }
-      }
-    ]
+      ]
+    }
   },
   {
-    "goal_id": "goal:pending",
-    "claims": [
-      {
-        "role": "DECISIVE",
-        "relevance": "Control prefix on the same session; distinguishes a prefix-specific fault from a session fault.",
-        "claim": {
-          "predicate": "EXISTS",
-          "subject": {
-            "object_type": "BGP_ROUTE",
-            "identity": {
-              "device": "CE",
-              "vrf": "default",
-              "afi_safi": "ipv4",
-              "table": "loc_rib",
-              "prefix": "10.20.20.0/24"
+    "action": {
+      "kind": "EVALUATE",
+      "claims": [
+        {
+          "role": "DECISIVE",
+          "relevance": "Control prefix on the same session; distinguishes a prefix-specific fault from a session fault.",
+          "claim": {
+            "predicate": "EXISTS",
+            "subject": {
+              "object_type": "BGP_ROUTE",
+              "identity": {
+                "device": "CE",
+                "vrf": "default",
+                "afi_safi": "ipv4",
+                "table": "loc_rib",
+                "prefix": "10.20.20.0/24"
+              }
+            },
+            "scope": {
+              "device": "CE"
             }
-          },
-          "scope": {
-            "device": "CE"
           }
         }
-      }
-    ]
+      ]
+    }
   }
 ]
