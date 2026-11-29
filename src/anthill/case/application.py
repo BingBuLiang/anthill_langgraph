@@ -326,6 +326,7 @@ class VerificationCaseApplication:
         semantics_directory: Path | None = None,
         probe_capabilities: bool = False,
         initial_scoping: InitialScopingLimits | None = None,
+        trace_action_tags: bool = False,
     ) -> None:
         if wall_time_seconds <= 0:
             raise ContractViolation("wall_time_seconds must be positive")
@@ -348,6 +349,7 @@ class VerificationCaseApplication:
         self._allow_model_raw_output = allow_model_raw_output
         self._probe_capabilities = probe_capabilities
         self._initial_scoping = initial_scoping
+        self._trace_action_tags = trace_action_tags
         directory = (
             semantics_directory if semantics_directory is not None
             else Path(__file__).resolve().parents[3] / "config/semantics"
@@ -394,7 +396,9 @@ class VerificationCaseApplication:
         capabilities = self._capabilities
         session = (await self._environment.connect()).with_raw_outputs(raw_outputs)
 
-        trace = DiagnosisTrace(command.case_id, self._domain_store)
+        trace = DiagnosisTrace(
+            command.case_id, self._domain_store, trace_action_tags=self._trace_action_tags,
+        )
         model = self._model_factory(trace) if self._model_factory is not None else None
         if model is not None:
             case_budget = BudgetLedger({
