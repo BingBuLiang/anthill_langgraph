@@ -622,7 +622,7 @@ async def test_host_rejects_overreach_chained_skill_only_and_cross_case_refs(tmp
     assert {issue["code"] for issue in report["rejected_assessments"]} == {
         "SKILL_ONLY_ASSESSMENT_REJECTED", "ASSESSMENT_REQUIRES_FIELD_EVIDENCE",
         "INVALID_SPAN_REFERENCE", "INVALID_FINDING_REFERENCE", "INVALID_PREMISE_DEPENDENCY",
-        "ASSESSMENT_PLAN_CLASS_MISMATCH",
+        "PREMISE_IDENTITY_CHANGED",
     }
     assert len(report["accepted_assessments"]) == 2
     with store.transaction(write=False) as tx:

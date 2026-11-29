@@ -205,7 +205,13 @@ def original_epochs(store):
 async def test_formal_finding_rechecked_after_local_invalidation(tmp_path):
     from test_p4_a_2_vertical_slices import ROUTE
     from test_p4_a_3_vertical_slices import discriminative_read
-    from test_p4_a_4_vertical_slices import ROUTE_CLAIM, ROUTE_READ, ROUTE_STATEMENT, Hybrid, direct_fact
+    from test_p4_a_4_vertical_slices import (
+        ROUTE_CLAIM,
+        ROUTE_READ,
+        ROUTE_STATEMENT,
+        Hybrid,
+        direct_fact,
+    )
 
     def support(payload, _):
         return {"action": {"kind": "EVALUATE", "assessments": [direct_fact(
@@ -228,6 +234,10 @@ async def test_formal_finding_rechecked_after_local_invalidation(tmp_path):
     result, report, store = await run(tmp_path, model)
     epochs = original_epochs(store)
     [ref] = report["current_finding_refs"]
+    assert any(
+        row["kind"] == "verification_finding_committed" and ref in row["payload"]["finding_refs"]
+        for row in result.diagnosis_trace
+    )
     first = await recover(application(store.path), epochs)
     assert first["current_partial_diagnosis"]["verified_claims"] == [ref]
     [verified] = first["current_partial_diagnosis"]["verified_claim_details"]
@@ -296,15 +306,54 @@ async def test_report_transaction_failure_preserves_plan_and_pending_cost(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupt_commit_fails", [False, True])
-async def test_interruption_preserves_prior_checkpoint(tmp_path, monkeypatch, interrupt_commit_fails):
+async def test_checker_finding_survives_report_transaction_rollback(tmp_path, monkeypatch):
     from test_p4_a_1_vertical_slices import _app
+    from test_p4_a_2_vertical_slices import ROUTE
+    from test_p4_a_4_vertical_slices import ROUTE_CLAIM, ROUTE_STATEMENT, Hybrid
 
     from anthill.case.sqlite_store import DomainTransaction
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.enums import CaseStatus
 
+    model = Hybrid(
+        [{"action": {"kind": "EVALUATE", "claims": [ROUTE_CLAIM]}}],
+        targets=[ROUTE], question=ROUTE_STATEMENT,
+    )
+    app, store = _app(tmp_path, model)
+    append = DomainTransaction.append_diagnosis_event
+
+    def fail_after_insert(tx, case_id, sequence, event):
+        append(tx, case_id, sequence, event)
+        if event["kind"] == "verification_report":
+            raise RuntimeError("injected report transaction failure")
+
+    monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_after_insert)
+    result = await app.start(StartDiagnosisCommand(
+        case_id=CASE, scenario_id="scenario:p4a2", question=ROUTE_STATEMENT,
+        requested_read_devices={"CE", "ISP"},
+    ))
+    assert result.status is CaseStatus.FAILED
+    with store.transaction(write=False) as tx:
+        [finding] = [row for row in tx.findings(CASE) if row.assertion_truth == "TRUE"]
+    recovered = await recover(application(store.path), original_epochs(store))
+    assert finding.finding_id in recovered["current_epistemic"]["verified_claims"]
+    assert not any(row["kind"] == "verification_report" for row in recovered["events"])
+    assert any(
+        row["kind"] == "verification_finding_committed"
+        and finding.finding_id in row["payload"]["finding_refs"]
+        for row in recovered["events"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_commit_fails", [False, True])
+async def test_interruption_preserves_prior_checkpoint(tmp_path, monkeypatch, interrupt_commit_fails):
+    from test_p4_a_1_vertical_slices import _app
+
     from anthill.case.orchestration.verification_host import VerificationHost
+    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.enums import CaseStatus
 
     def fail_receive_report(host, report):
         raise AssertionError("injected verifier failure")
@@ -576,7 +625,7 @@ async def test_legacy_rule_and_cross_case_history(tmp_path, change):
     if change == "rule-version":
         [goal] = current["open_assessments"]
         assert goal["historical_rule_version"] == "SEA-previous"
-        assert goal["assessment"]["rule_version"] == "SEA-A3.1"
+        assert goal["assessment"]["rule_version"] == "SEA-A3.2"
         assert not goal["feedback_reusable"]
     elif change == "legacy":
         assert not current["open_assessments"]

@@ -445,11 +445,13 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
         for i in range(12)
     ]
     before = deepcopy(assessments)
-    [group] = _compact_assessment_records(assessments)
-    assert group["group_type"] == "shared_assessment_fields"
-    assert [{**group["common"], **row} for row in group["assessments"]] == before
+    projected = _compact_assessment_records(assessments)
+    assert projected == [
+        {"assessment_id": row["assessment_id"], "proposal": row["proposal"]} for row in before
+    ]
     assert assessments == before
-    assert len(json.dumps([group])) < len(json.dumps(before))
+    assert len(json.dumps(projected)) < len(json.dumps(before))
+
 
 
 async def test_verifier_fake_receives_typed_progress_and_compacted_context():
@@ -514,9 +516,11 @@ def test_general_feedback_preserves_complete_assessment_records():
     )
     before = report.model_dump(mode="json")
     projected = _compact_verification_feedback(report)
-    [group] = projected["accepted_assessments"]
-    assert [{**group["common"], **row} for row in group["assessments"]] == before[
-        "accepted_assessments"
+    assert [row["assessment_id"] for row in projected["accepted_assessments"]] == [
+        row.assessment_id for row in records
+    ]
+    assert [row["proposal"] for row in projected["accepted_assessments"]] == [
+        row.proposal.model_dump(mode="json") for row in records
     ]
     assert projected["current_assessment_refs"] == ["a0", "a1"]
     assert report.model_dump(mode="json") == before

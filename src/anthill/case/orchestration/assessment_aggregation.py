@@ -10,6 +10,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import TargetTimeSemantics, TruthValue
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    AssessmentPremise,
     AssessmentRecord,
     GoalAnalysis,
     GoalAssessment,
@@ -19,6 +20,8 @@ from anthill.contracts.goals import (
     VerificationGoalProposal,
     VerificationPurpose,
 )
+
+ASSESSMENT_RULE_VERSION = "SEA-A3.2"
 
 _CAUSAL = re.compile(
     r"\b(?:root cause|cause[ds]?|causal|contribut\w*|due to|resulted in|responsible for)\b"
@@ -94,6 +97,29 @@ def goal_classification_issue(goal: VerificationGoal | VerificationGoalProposal)
     if goal.assessment_conjuncts and goal.question != " AND ".join(goal.assessment_conjuncts):
         return "TARGET_CONJUNCTION_MISMATCH"
     return None
+
+
+
+def premise_addresses_scope(goal: VerificationGoal, premise: AssessmentPremise) -> bool:
+    """Treat free-text narrowing as an Agent assertion bound to a known obligation."""
+    return (
+        goal.assessment_scope is None or premise.conclusion_scope == goal.assessment_scope
+        or bool(premise.addresses_refs)
+        and set(premise.addresses_refs) <= goal.plan_addressable_refs
+    )
+
+
+def compatible_premise_dependency(
+    goal: VerificationGoal, premise: AssessmentPremise, dependency: AssessmentPremise,
+) -> bool:
+    return (
+        dependency.alternative_group in {None, premise.alternative_group}
+        and (
+            premise.conclusion_scope == dependency.conclusion_scope
+            or dependency.conclusion_scope == goal.assessment_scope
+            or bool(set(premise.addresses_refs) & set(dependency.addresses_refs))
+        )
+    )
 
 
 def direct_assessment_scope(goal: VerificationGoal) -> str | None:
@@ -254,17 +280,10 @@ def aggregate_assessment(
     causal_scope = goal.causal_scope
     scope = goal.assessment_scope
     scoped = {
-        ref for ref, row in plan.items()
-        if scope is None or scope == row.proposal.conclusion_scope
+        ref for ref, row in plan.items() if premise_addresses_scope(goal, row.proposal)
     }
     if scoped != plan.keys():
         reasons.add("PREMISE_SCOPE_MISMATCH")
-    if goal.assessment_tier is not None and any(
-        (row.proposal.tier, row.proposal.causal_scope) != (goal.assessment_tier, goal.causal_scope)
-        for row in plan.values()
-    ):
-        reasons.add("ASSESSMENT_PLAN_CLASS_MISMATCH")
-
     findings = {finding.finding_id: (claim, finding) for claim, finding in context.findings}
     formal_basis = {}
     states: dict[str, LocalAssessmentJudgment] = {}
@@ -297,8 +316,7 @@ def aggregate_assessment(
         dependencies[ref] = deps
         invalid_dependencies = any(
             dep not in states or dep not in scoped
-            or (plan[dep].proposal.alternative_group is not None
-                and plan[dep].proposal.alternative_group != item.alternative_group)
+            or not compatible_premise_dependency(goal, item, plan[dep].proposal)
             for dep in deps
         )
         if invalid_dependencies:
@@ -440,7 +458,9 @@ def aggregate_assessment(
                 gaps.add("GROUNDED_FACTUAL_PREMISE_REQUIRED")
         if tier in {1, 2} and not target_clauses <= {
             plan[ref].proposal.statement for ref in supporting
-            if plan[ref].proposal.premise_role == (
+            if plan[ref].proposal.conclusion_scope == scope
+            and plan[ref].proposal.tier in {None, tier}
+            and plan[ref].proposal.premise_role == (
                 "FACTUAL" if tier == 1 else "STRUCTURAL"
             )
             and (
@@ -472,6 +492,8 @@ def aggregate_assessment(
             for ref in supporting:
                 if (
                     plan[ref].proposal.premise_role != "MECHANISM_WITNESS"
+                    or plan[ref].proposal.tier not in {None, 3}
+                    or plan[ref].proposal.causal_scope != causal_scope
                     or plan[ref].proposal.alternative_group != branch
                 ):
                     continue
@@ -565,6 +587,9 @@ def aggregate_assessment(
     direct_refutation = {
         ref for ref in required & scoped
         if states[ref] == "REFUTED" and plan[ref].proposal.statement in target_clauses
+        and plan[ref].proposal.conclusion_scope == scope
+        and plan[ref].proposal.tier in {None, tier}
+        and (tier != 3 or plan[ref].proposal.causal_scope == causal_scope)
         and plan[ref].proposal.premise_role in {"FACTUAL", "STRUCTURAL", "MECHANISM_CONDITION"}
     }
     required_result = {
@@ -642,6 +667,7 @@ def aggregate_assessment(
     } if not complete else set()
     return GoalAssessment(
         case_id=goal.case_id, goal_id=goal.goal_id, assignment_ref=assignment.assignment_ref,
+        rule_version=ASSESSMENT_RULE_VERSION,
         parent_goal_ref=goal.parent_goal_ref, diagnosis_revision=goal.diagnosis_revision,
         scope_revision=context.scope_revision, statement=goal.question,
         tier=tier, scope=scope, causal_scope=causal_scope,

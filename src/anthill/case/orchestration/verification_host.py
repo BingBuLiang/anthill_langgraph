@@ -7,6 +7,8 @@ from hashlib import sha256
 from typing import Protocol
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
@@ -47,8 +49,8 @@ from anthill.contracts.goals import (
     ClaimProposal,
     DiscoverBindingAction,
     EvaluateAction,
-    GoalAssessment,
     GoalAnalysis,
+    GoalAssessment,
     GoalResolutionStatus,
     ObligationStatus,
     ObligationTransition,
@@ -56,6 +58,7 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     RetryObligationAction,
     VerificationAssignment,
+    VerificationGoal,
     VerificationObligation,
     VerificationReferenceIssue,
     VerificationReport,
@@ -185,7 +188,7 @@ class VerificationHost:
         self._obligations: dict[str, dict[str, VerificationObligation]] = {}
         self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
         self._assessments: dict[str, dict[str, AssessmentRecord]] = {}
-        self._goal_analyses: dict[str, GoalAnalysis] = {}
+        self._goal_analyses: dict[str, list[GoalAnalysis]] = {}
         self._initial_investigations: dict[str, int] = {}
         self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
@@ -211,7 +214,7 @@ class VerificationHost:
         self._assessment_span_basis: Callable[[str], bool] | None = None
         self._assessment_window: Callable[[str], str] | None = None
         self._delivered_evidence_refs: Callable[[], Collection[str]] | None = None
-        self._delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {}
+        self._delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] | None = None
         self._assessment_context: Callable[
             [tuple[AssessmentRecord, ...], datetime], AssessmentContext
         ] | None = None
@@ -428,7 +431,7 @@ class VerificationHost:
         span_basis: Callable[[str], bool] | None = None,
         assessment_window: Callable[[str], str] | None = None,
         delivered_evidence_refs: Callable[[], Collection[str]] | None = None,
-        delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] = lambda: {},
+        delivered_finding_claims: Callable[[], Mapping[str, AtomicClaim]] | None = None,
         interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None,
         interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None,
         aggregation_context: Callable[
@@ -457,33 +460,52 @@ class VerificationHost:
             self._available_knowledge_refs = available_knowledge_refs
 
     def goal_analysis(self, assignment: VerificationAssignment) -> GoalAnalysis | None:
-        analysis = self._goal_analyses.get(assignment.assignment_ref)
-        return analysis.model_copy(deep=True) if analysis else None
+        history = self._goal_analyses.get(assignment.assignment_ref, ())
+        return history[-1].model_copy(deep=True) if history else None
+
+    def goal_analysis_history(self, assignment: VerificationAssignment) -> tuple[GoalAnalysis, ...]:
+        return tuple(
+            row.model_copy(deep=True)
+            for row in self._goal_analyses.get(assignment.assignment_ref, ())
+        )
 
     def admit_goal_analysis(self, assignment: VerificationAssignment, analysis: GoalAnalysis) -> None:
         self.authorize_turn(assignment)
-        previous = self.goal_analysis(assignment)
-        if previous is not None:
-            if previous != analysis:
-                raise ContractViolation("GOAL_ANALYSIS_ALREADY_LOCKED")
-            return
         original = assignment.goal
-        fields = analysis.model_dump(exclude={"rationale"})
+        previous = self.goal_analysis(assignment)
+        submitted = analysis.model_dump(exclude={"rationale"}, exclude_unset=True)
+        fields = (previous or original).model_dump(
+            include={"assessment_tier", "assessment_scope", "causal_scope", "assessment_conjuncts"},
+        )
+        fields.update(submitted)
+        if submitted.get("assessment_tier") in {1, 2} and "causal_scope" not in submitted:
+            fields["causal_scope"] = None
         for key, value in fields.items():
             assigned = getattr(original, key)
-            # An empty conjunction is also authoritative once the goal is classified.
-            locked = assigned is not None and (
+            fixed = assigned is not None and (
                 key != "assessment_conjuncts" or bool(assigned)
                 or original.assessment_tier is not None
             )
-            if locked and assigned != value:
-                raise ContractViolation("GOAL_ANALYSIS_CONFLICTS_WITH_ASSIGNED_GOAL")
-        candidate = original.model_copy(update=fields)
-        if issue := goal_classification_issue(candidate):
+            if fixed and assigned != value:
+                raise ContractViolation(
+                    "GOAL_ANALYSIS_CONFLICTS_WITH_ASSIGNED_GOAL: "
+                    f"{key}={value!r}; assigned {key}={assigned!r}. "
+                    "Omit assigned fields when revising the rationale."
+                )
+        candidate = original.model_dump()
+        candidate.update(fields)
+        try:
+            effective = VerificationGoal.model_validate(candidate)
+        except ValidationError as exc:
+            raise ContractViolation(
+                "GOAL_ANALYSIS_INVALID_CLASSIFICATION: supply a tier and scope together, "
+                "with causal_scope only for Tier 3 and conjuncts only for Tier 1 or 2."
+            ) from exc
+        if issue := goal_classification_issue(effective):
             raise ContractViolation(issue)
-        if self.assessments(assignment):
-            raise ContractViolation("GOAL_ANALYSIS_AFTER_ASSESSMENTS")
-        self._goal_analyses[assignment.assignment_ref] = analysis.model_copy(deep=True)
+        normalized = GoalAnalysis(rationale=analysis.rationale, **fields)
+        if normalized != previous:
+            self._goal_analyses.setdefault(assignment.assignment_ref, []).append(normalized)
 
     def assessments(self, assignment: VerificationAssignment) -> tuple[AssessmentRecord, ...]:
         """Return Host-admitted assessments for the given assignment."""
@@ -594,7 +616,9 @@ class VerificationHost:
             delivered_evidence_refs=(
                 self._delivered_evidence_refs() if self._delivered_evidence_refs else None
             ),
-            delivered_finding_claims=self._delivered_finding_claims(),
+            delivered_finding_claims=(
+                self._delivered_finding_claims() if self._delivered_finding_claims else None
+            ),
             interpretation_span_refs=(
                 self._interpretation_span_refs() if self._interpretation_span_refs else None
             ),
@@ -1263,6 +1287,9 @@ class VerificationHost:
         再也不会被检查——报告看起来是 `ANSWERED`，实际只回答了一部分。
         """
         self._check(assignment)
+        analysis = self.goal_analysis(assignment)
+        if assignment.goal.assessment_tier == 3 or (analysis and analysis.assessment_tier == 3):
+            return False
         candidates = tuple(
             (claim, finding) for finding in findings
             if (claim := self._finding_claims.get(finding.finding_id)) is not None
@@ -1365,14 +1392,14 @@ class VerificationHost:
             or report.obligations != self.obligations(assignment)
             or report.accepted_assessments != self.assessments(assignment)
             or report.span_refs != self.report_spans(assignment)
-            or report.current_assessment_refs != tuple(
+            or (not replay and report.current_assessment_refs != tuple(
                 row.assessment_id for row in self.current_assessments(assignment)
-            )
+            ))
             or report.conflicting_premise_refs != self.conflicting_premises(assignment)
             or any(ref not in self._finding_claims for ref in report.finding_refs)
             or not set(report.current_finding_refs) <= set(report.finding_refs)
             or (report.agent_assessment is not None and not replay)
-            or (report.goal_analysis is not None and not replay)
+            or ((report.goal_analysis is not None or report.goal_analysis_history) and not replay)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.status is GoalResolutionStatus.ANSWERED:
@@ -1403,7 +1430,13 @@ class VerificationHost:
         ), None)
         result = report.model_copy(
             update={
+                "goal_question": assignment.goal.question,
                 "goal_analysis": self.goal_analysis(assignment),
+                "goal_analysis_history": self.goal_analysis_history(assignment),
+                "current_assessment_refs": tuple(
+                    ref for ref in report.current_assessment_refs
+                    if aggregate is not None and ref in aggregate.applicable_assessment_refs
+                ),
                 "agent_assessment": aggregate, "investigation": investigation,
                 "answer": direct_answer or report.answer,
             },

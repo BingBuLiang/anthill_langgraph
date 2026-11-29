@@ -813,19 +813,17 @@ def build_explanation_graph(
         for ref in row.get("hypothesis_refs", ()):
             if ref in all_hypothesis_refs:
                 candidate_edge(
-                    "goal_assessment", goal_ref, "hypothesis", ref,
+                    "hypothesis", ref, "goal_assessment", goal_ref,
                     producer=assessment["assignment_ref"],
                     produced=assessment["diagnosis_revision"],
-                    current=bool(row.get("binding_current", True)) and (
-                        assessment["status"] in {"SUPPORTED", "REFUTED", "PROVISIONAL"}
-                    ),
-                    kind=ExplanationEdgeKind.INDICATES,
+                    current=bool(row.get("binding_current", False)),
+                    kind=ExplanationEdgeKind.INFORMED_BY,
                 )
     for record in assessment_records:
         ref = record.assessment_id
         goal_row = projected_assessments.get(record.goal_id)
-        basis = goal_row["assessment"]["basis_assessment_refs"] if goal_row else ()
-        current = ref in basis
+        applicable = goal_row["assessment"]["applicable_assessment_refs"] if goal_row else ()
+        current = ref in applicable
         nodes.append(ExplanationNode(
             kind="assessment_record", id=ref, label=record.proposal.statement,
             status=record.proposal.assessment,

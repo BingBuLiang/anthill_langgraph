@@ -14,7 +14,7 @@ def test_debug_run_limits_case_isolation_and_unsafe_paths(tmp_path, monkeypatch)
     root = tmp_path / "case.model_debug"
 
     def write(archive, raw=RAW):
-        return archive.write_failure({"call_id": "llm:fixture"}, "system", b"{}", SCHEMA, raw, ())
+        return archive.write_call({"call_id": "llm:fixture"}, "system", b"{}", SCHEMA, raw, ())
 
     first = LocalModelDebugArchive(root, "case:one", None)
     info = write(first)
@@ -41,7 +41,7 @@ def test_debug_run_limits_case_isolation_and_unsafe_paths(tmp_path, monkeypatch)
 
 def test_debug_unparseable_output_records_only_safe_metadata(tmp_path):
     archive = LocalModelDebugArchive(tmp_path / "debug", "case:fixture", "fake-key")
-    result = archive.write_failure(
+    result = archive.write_call(
         {"call_id": "llm:fixture"}, "system", b"{}", SCHEMA,
         'malformed device output fake-key', (),
     )

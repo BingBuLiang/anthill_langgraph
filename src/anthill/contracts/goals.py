@@ -7,7 +7,7 @@ Case budget ledger, and Gateway. A deserialized assignment is never proof of aut
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, Field, PrivateAttr, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
@@ -647,16 +647,20 @@ VerificationAction = Annotated[
 ]
 
 
-class GoalAnalysis(_AssessmentGoal):
+class GoalAnalysis(StrictModel):
     """Verifier's explicit interpretation of the unchanged assigned proposition."""
 
-    assessment_tier: AssessmentTier
-    assessment_scope: Ref
+    assessment_tier: AssessmentTier | None = None
+    assessment_scope: Ref | None = None
+    causal_scope: CausalScope | None = None
+    assessment_conjuncts: tuple[Ref, ...] = Field(default=(), max_length=8)
     rationale: Ref
 
 
 class VerificationTurnProposal(StrictModel):
     """One action and optional explicit analysis of the assigned proposition."""
+
+    _model_call_id: str | None = PrivateAttr(default=None)
 
     action: VerificationAction
     goal_analysis: GoalAnalysis | None = None
@@ -741,6 +745,7 @@ class VerificationReport(VerificationGoalResult):
     """Goal-level summary of committed findings, gaps and acquisition outcomes."""
 
     stop_reason: Ref
+    goal_question: Ref | None = None
     rounds: int = Field(ge=0)
     unresolved_conditions: tuple[Ref, ...] = ()
     evidence_reason_codes: tuple[Ref, ...] = ()
@@ -759,6 +764,7 @@ class VerificationReport(VerificationGoalResult):
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
     open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"
     goal_analysis: GoalAnalysis | None = None
+    goal_analysis_history: tuple[GoalAnalysis, ...] = ()
     agent_assessment: GoalAssessment | None = None
     formal_stop_reason: Ref | None = None
     investigation: InvestigationProgress | None = None

@@ -258,8 +258,20 @@ class EvidenceAccess:
         receipts = self.delivered_answer_receipts(reference)
         if len(receipts) != 1:
             if receipts:
-                raise ContractViolation("AMBIGUOUS_DELIVERED_WINDOW: use an exact receipt_id")
-            raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+                raise ContractViolation(
+                    "AMBIGUOUS_DELIVERED_WINDOW: cite one exact receipt_id from "
+                    + ", ".join(receipts)
+                )
+            examples = [
+                receipt for row in self.delivered_windows()
+                if isinstance(receipt := row.get("receipt_id"), str)
+                and self.delivered_answer_receipts(receipt)
+            ]
+            raise ContractViolation(
+                "ASSESSMENT_WINDOW_NOT_DELIVERED: cite delivered receipt_id values "
+                f"({', '.join(examples[:5]) or 'none currently available'}) for raw windows, "
+                "or cite a delivered Evidence ID for a normalized fact."
+            )
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
         identity = receipts[0].removeprefix("receipt:")

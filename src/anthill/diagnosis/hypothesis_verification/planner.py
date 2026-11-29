@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from json import dumps
 from typing import Protocol
 from uuid import uuid4
 
@@ -18,6 +17,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
     EvaluateAction,
+    GoalAnalysis,
     GoalAssessment,
     InspectEvidenceAction,
     InvestigationProgress,
@@ -59,6 +59,7 @@ class VerificationProgress:
     investigation: InvestigationProgress | None = None
     formal_answered: bool = False
     remaining_seconds: float | None = None
+    goal_analysis: GoalAnalysis | None = None
 
 
 def _compact_capability_schema(value: object, *, named_members: bool = False) -> object:
@@ -97,27 +98,12 @@ def _compact_context_capabilities(context: dict[str, object]) -> dict[str, objec
 
 
 def _compact_assessment_records(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Factor identical outer fields without dropping individual assessment records."""
-    if len(rows) < 2 or any(not isinstance(row, dict) for row in rows):
-        return rows
-    first = rows[0]
-    common = {
-        key: value for key, value in first.items()
-        if all(key in row and row[key] == value for row in rows[1:])
+    """Keep each premise and its basis together, with assignment metadata supplied once."""
+    fields = {
+        "assessment_id", "premise_id", "plan_revision", "previous_assessment_ref",
+        "proposal", "direct_goal_answer", "grounding_span_refs",
     }
-    if not common:
-        return rows
-    group = {
-        "group_type": "shared_assessment_fields",
-        "common": common,
-        "assessments": [{key: value for key, value in row.items() if key not in common}
-                        for row in rows],
-    }
-    if len(dumps(group, default=str, ensure_ascii=False)) >= len(
-        dumps(rows, default=str, ensure_ascii=False)
-    ):
-        return rows
-    return [group]
+    return [{key: value for key, value in row.items() if key in fields} for row in rows]
 
 
 class PlannerExhausted(Exception):
@@ -352,6 +338,7 @@ class ModelVerificationPlanner:
                     **binding, "call_id": call.call_id, "attempt": attempt,
                     "action": self._trace_action(proposal),
                 })
+                proposal._model_call_id = call.call_id
                 return proposal
             raise PlannerExhausted  # pragma: no cover
         finally:
@@ -363,10 +350,13 @@ class ModelVerificationPlanner:
         return self._remaining_assignment_resources()
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
+        effective_goal = goal if progress.goal_analysis is None else goal.model_copy(
+            update=progress.goal_analysis.model_dump(exclude={"rationale"}),
+        )
         payload: dict[str, object] = {
             "goal": goal,
             "open_assessment_form": (
-                "DIRECT_GOAL" if direct_assessment_scope(goal) else "SCOPED_PREMISES"
+                "DIRECT_GOAL" if direct_assessment_scope(effective_goal) else "SCOPED_PREMISES"
             ),
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),

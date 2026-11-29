@@ -200,7 +200,7 @@ async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo
     result, report, store = await run(tmp_path, model)
     assert_fact_observation(model)
     assert_goal(model, tier=1, scope=FACT_SCOPE)
-    assert model.echo_hypothesis["evidence_assessment"] == "SUPPORTED"
+    assert not model.echo_hypothesis.get("evidence_assessment")
     assert isinstance(model.gda_report, VerificationReport)
     assert model.gda_report.agent_assessment is not None
     assert model.gda_report.agent_assessment.status == "SUPPORTED"
@@ -214,7 +214,7 @@ async def test_tier_one_without_checker_and_hypothesis_projection(tmp_path, echo
     assert not result.partial_diagnosis["verified_claims"]
     assert result.context_pack is not None
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
-    assert hypothesis.evidence_assessment == ("SUPPORTED" if echo == "exact" else None)
+    assert hypothesis.evidence_assessment is None
     with store.transaction(write=False) as tx:
         assert not tx.findings(result.case_id)
 
@@ -704,7 +704,7 @@ async def test_supported_assessment_cannot_bypass_formal_gates(tmp_path, attack)
 
 
 @pytest.mark.asyncio
-async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
+async def test_tier_three_target_admits_narrow_fact_without_downgrading_goal(tmp_path):
     class Cause(ScopedInvestigation):
         tier = 3
         assessment_scope = CAUSAL_SCOPE
@@ -712,11 +712,15 @@ async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
 
     model = Cause(
         [
-            {"action": {"kind": "EVALUATE", "assessments": [fact(CE_MTU)]}},
+            {"action": {"kind": "EVALUATE", "assessments": [
+                fact(CE_MTU, addresses_refs=["h1"]),
+                fact("Peer MTU matches CE", requires_premise_refs=["assessments[0]"],
+                     addresses_refs=["h1"]),
+            ]}},
             {
                 "action": {
                     "kind": "STOP",
-                    "reason": "No valid assignment-level classification was supplied.",
+                    "reason": "The local conditions still need field evidence.",
                 }
             },
         ],
@@ -726,4 +730,9 @@ async def test_first_tier_downgrade_of_original_cause_is_rejected(tmp_path):
     _, report, _ = await run(tmp_path, model)
     assert_goal(model, tier=3, scope=CAUSAL_SCOPE, causal="ACTUAL_FAULT_CONTRIBUTION")
     assert report["agent_assessment"]["status"] == "UNDETERMINED"
-    assert [row["code"] for row in report["rejected_assessments"]] == ["ASSESSMENT_PLAN_CLASS_MISMATCH"]
+    assert not report["rejected_assessments"]
+    first, second = report["accepted_assessments"]
+    assert first["proposal"]["tier"] == second["proposal"]["tier"] == 1
+    assert second["proposal"]["requires_premise_refs"] == [first["premise_id"]]
+    assert report["agent_assessment"]["tier"] == 3
+    assert "ACTUAL_MECHANISM_WITNESS_REQUIRED" in report["agent_assessment"]["reason_codes"]

@@ -149,7 +149,7 @@ def _union_branch_label(loc: tuple[int | str, ...], schema: JsonValue) -> str | 
     return None
 
 
-def _safe_value_error_message(issue: Mapping[str, JsonValue] if False else dict, path: str) -> str:
+def _safe_value_error_message(issue: dict, path: str) -> str:
     context = issue.get("ctx") or {}
     err = context.get("error")
     err_text = str(err) if err is not None else str(issue.get("msg", ""))

@@ -76,7 +76,7 @@ class HypothesisVerificationAgent:
         no_progress_limit: int = 3,
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
-        assessments_admitted: Callable[[], None] = lambda: None,
+        commit_verification_progress: Callable[[], None] = lambda: None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
@@ -89,7 +89,7 @@ class HypothesisVerificationAgent:
         self._no_progress_limit = no_progress_limit
         self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
-        self._assessments_admitted = assessments_admitted
+        self._commit_verification_progress = commit_verification_progress
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
@@ -324,6 +324,7 @@ class HypothesisVerificationAgent:
                     evaluations[key] = finding
                 findings[finding.finding_id] = finding
                 latest[finding.claim_id] = (item.proposal.claim, finding)
+                self._commit_verification_progress()
 
         def annotate_acquisition_failure(
             status: ObservationStatus | None,
@@ -368,23 +369,18 @@ class HypothesisVerificationAgent:
                         "unresolved_reason": f"{base}; {reason}" if base else reason
                     }
                 )
-                # 同步三处，保证注解在报告、缓存与持久化三个消费面都可被看到：
-                # 1. `latest` —— current_findings()/report 的对象级 Finding；
-                # 2. `findings` —— 去重表；
-                # 3. `evaluations` —— 后续同 Claim 复用缓存时不会退回未注解版本；
-                # 4. store —— 下游 ContextPack/L4 从 store 读取时也能看到原因。
+                try:
+                    updated = self._host.annotate_finding(updated)
+                except ContractViolation:
+                    acquisition_gaps.add("FINDING_ANNOTATION_REJECTED")
+                    continue
                 latest[claim_id] = (claim, updated)
                 findings[updated.finding_id] = updated
                 annotated_events.add(event_key)
                 for key, cached in tuple(evaluations.items()):
                     if cached.claim_id == claim_id and cached.finding_id == updated.finding_id:
                         evaluations[key] = updated
-                try:
-                    self._host.annotate_finding(updated)
-                except ContractViolation:
-                    # 注解归口只允许更新已提交的 Finding；若被并发/重试移除（不应发生），
-                    # 保持内存态一致即可，不让取证原因注解放大为一次失败。
-                    pass
+                self._commit_verification_progress()
 
         async def acquire_formal_read(request: ReadRequest) -> tuple[bool, str | None]:
             async with timeout(self._host.remaining_seconds(assignment)):
@@ -493,6 +489,7 @@ class HypothesisVerificationAgent:
                 tracker.snapshot(assessment, {}, seconds=aggregate_seconds) if assessment else None,
                 formal_answered,
                 seconds,
+                self._host.goal_analysis(assignment),
             )
 
         async def investigate_turn(
@@ -564,8 +561,10 @@ class HypothesisVerificationAgent:
 
         def material_progress() -> tuple[frozenset[str], frozenset[tuple[str, str]], int]:
             return (
-                frozenset(item.evidence_id for item in ledger.active_for_case(goal.case_id))
-                | frozenset(collected_ids),
+                frozenset(
+                    self._material_identity(item.evidence_id, item.observation_id)
+                    for item in ledger.active_for_case(goal.case_id)
+                ),
                 frozenset((item.claim_id, item.assertion_truth.value) for item in current_findings()),
                 tracker.snapshot(assessment, {}).material_progress_cycles if assessment else 0,
             )
@@ -610,6 +609,11 @@ class HypothesisVerificationAgent:
                 acquisition_status = None
                 action_codes: set[str] = set()
                 material_before = material_progress()
+                rejects_before = rejected_evaluations
+                admission = PlanAdmissionResult(goal_id=goal.goal_id)
+                analysis_before = self._host.goal_analysis(assignment)
+                analysis_outcome = None
+                analysis_error = None
                 prior_gaps = set(gaps)
                 prior_refs = action_refs() if self._record_action is not None else {}
                 prior_obligations = (
@@ -623,12 +627,20 @@ class HypothesisVerificationAgent:
                         try:
                             self._host.admit_goal_analysis(assignment, proposal.goal_analysis)
                         except ContractViolation as exc:
-                            gaps.add(str(exc))
-                            action_codes.add(str(exc))
-                            outcome = "REJECTED"
-                            continue
-                        self._assessments_admitted()
-                        checkpoint()
+                            analysis_outcome = "REJECTED"
+                            analysis_error = str(exc)
+                            gaps.add(analysis_error)
+                            action_codes.add(analysis_error)
+                            if not isinstance(action, EvaluateAction):
+                                outcome = "REJECTED"
+                                continue
+                        else:
+                            analysis_outcome = (
+                                "REPLAY" if analysis_before == self._host.goal_analysis(assignment)
+                                else "ADMITTED"
+                            )
+                            self._commit_verification_progress()
+                            checkpoint()
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
@@ -677,12 +689,11 @@ class HypothesisVerificationAgent:
                         checkpoint()
                         continue
 
-                    admission = PlanAdmissionResult(goal_id=goal.goal_id)
                     retry_refs = None
                     adjudicated = False
                     if isinstance(action, EvaluateAction):
                         admission = self._host.admit(assignment, action)
-                        self._assessments_admitted()
+                        self._commit_verification_progress()
                         if admission.plan_error is not None:
                             action_codes.add(admission.plan_error.code)
                             outcome = "REJECTED"
@@ -690,6 +701,8 @@ class HypothesisVerificationAgent:
                             stop = admission.plan_error.code
                             break
                         gaps.clear()
+                        if analysis_error:
+                            gaps.add(analysis_error)
                         if admission.accepted:
                             formal_boundary = None
                         elif admission.blocked and not self._host.obligations(assignment):
@@ -699,7 +712,8 @@ class HypothesisVerificationAgent:
                         )
                         action_codes.update(item.code for item in issues)
                         accepted = bool(admission.accepted or admission.accepted_assessments)
-                        outcome = "PARTIALLY_ADMITTED" if accepted and issues else (
+                        had_rejection = bool(issues or analysis_error)
+                        outcome = "PARTIALLY_ADMITTED" if accepted and had_rejection else (
                             "ADMITTED" if accepted else "REJECTED"
                         )
                         evaluate(admission)
@@ -738,6 +752,7 @@ class HypothesisVerificationAgent:
                             stop = "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
                             break
 
+                    ready = admission.accepted
                     # The planner may omit previously admitted responsibilities from a revision.
                     # Recompute their executable plans through the same authority boundary.
                     if self._host.obligations(assignment):
@@ -747,7 +762,7 @@ class HypothesisVerificationAgent:
                             gaps.add(refreshed.plan_error.reason)
                             break
                         evaluate(refreshed, internal=True)
-                        admission = refreshed if refreshed.accepted else admission
+                        ready = refreshed.accepted or ready
                         formal_answered = self._host.goal_answered(assignment, current_findings())
                         checkpoint()
                         if end := termination():
@@ -756,7 +771,7 @@ class HypothesisVerificationAgent:
 
                     try:
                         request, reason = self._host.next_authorized_read(
-                            assignment, admission.accepted, retry_refs=retry_refs,
+                            assignment, ready, retry_refs=retry_refs,
                         )
                     except BudgetExceeded as exc:
                         if assessment is None:
@@ -813,7 +828,7 @@ class HypothesisVerificationAgent:
                         stop = error
                         break
                     checkpoint()
-                    if new_evidence and admission.accepted:
+                    if new_evidence and ready:
                         # Readmission refreshes authority and requirements against the new evidence.
                         refreshed = self._host.refresh(assignment, obligation_refs=retry_refs)
                         if refreshed.plan_error is not None:
@@ -842,7 +857,9 @@ class HypothesisVerificationAgent:
                     )
                     if advanced:
                         rejected_evaluations = 0
-                    if isinstance(action, EvaluateAction) and outcome == "REJECTED":
+                    if isinstance(action, EvaluateAction) and outcome in {
+                        "REJECTED", "PARTIALLY_ADMITTED",
+                    }:
                         if not advanced:
                             rejected_evaluations += 1
                         evaluation_rejection_gaps.update(gaps - prior_gaps)
@@ -862,9 +879,44 @@ class HypothesisVerificationAgent:
                             "goal_id": goal.goal_id,
                             "assignment_ref": assignment.assignment_ref,
                             "round": rounds,
+                            "call_id": proposal._model_call_id,
                             "action_kind": action.kind,
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,
+                            "goal_analysis_outcome": analysis_outcome,
+                            "goal_analysis_revision": len(
+                                self._host.goal_analysis_history(assignment)
+                            ),
+                            "plan_revision": assessment.plan_revision if assessment else 0,
+                            "aggregation_status": assessment.status if assessment else None,
+                            "aggregation_gaps": list(assessment.reason_codes) if assessment else [],
+                            "material_progress": advanced,
+                            "rejections_before": rejects_before,
+                            "rejections_after": rejected_evaluations,
+                            "claim_admission": [
+                                {"index": item.index, "code": "ADMITTED", "ref": item.claim_id}
+                                for item in admission.accepted
+                            ] + [
+                                {"index": item.index, "code": item.code, "ref": item.claim_id}
+                                for item in admission.deduplicated
+                            ] + [
+                                {"index": item.index, "code": item.code,
+                                 "field": item.reference_issue.field if item.reference_issue else None}
+                                for item in (*admission.rejected, *admission.blocked)
+                            ],
+                            "assessment_admission": [
+                                {"index": index, "ref": item.assessment_id,
+                                 "code": "REPLAY" if item.assessment_id in prior_refs["assessment_refs"]
+                                 else "ADMITTED"}
+                                for index, item in zip(
+                                    admission.accepted_assessment_indices,
+                                    admission.accepted_assessments, strict=True,
+                                )
+                            ] + [
+                                {"index": item.index, "code": item.code,
+                                 "field": item.reference_issue.field if item.reference_issue else None}
+                                for item in admission.rejected_assessments
+                            ],
                             "reason_codes": reason_codes,
                             "resources": {
                                 name: value - usage_before.get(name, 0)

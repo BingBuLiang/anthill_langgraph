@@ -17,12 +17,15 @@ from anthill.contracts.goals import (
     AssessmentRecord,
     GoalAnalysis,
     VerificationAssignment,
+    VerificationObligation,
     VerificationReport,
 )
 from anthill.knowledge.skills import SkillSessionState
 
-_EPISTEMIC_EVENT_KINDS = {"verification_assessment_committed", "verification_report",
-                          "verification_interrupted"}
+_EPISTEMIC_EVENT_KINDS = {
+    "verification_assessment_committed", "verification_finding_committed",
+    "verification_report", "verification_interrupted",
+}
 
 
 class KnowledgeProjection(StrictModel):
@@ -56,7 +59,9 @@ class EpistemicCommit(StrictModel):
     context: AssessmentContext
     records: tuple[AssessmentRecord, ...] = ()
     goal_analysis: GoalAnalysis | None = None
+    goal_analysis_history: tuple[GoalAnalysis, ...] = ()
     finding_claims: dict[str, AtomicClaim]
+    obligations: tuple[VerificationObligation, ...] = ()
     knowledge: tuple[KnowledgeProjection, ...] = ()
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
     visible_observation_refs: tuple[str, ...] = ()
@@ -75,6 +80,7 @@ class EpistemicCommit(StrictModel):
             (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
             != (case_id, assignment.goal.goal_id, assignment.assignment_ref, self.records)
             or report.goal_analysis != self.goal_analysis
+            or report.goal_analysis_history != self.goal_analysis_history
         ):
             raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
         record_ids = {row.assessment_id for row in self.records}

@@ -26,6 +26,10 @@ from anthill.diagnosis.agents.structured import (
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    _compact_diagnosis_view,
+    _compact_verification_feedback,
+)
 from anthill.diagnosis.hypothesis_verification.planner import (
     VerificationProgress,
     _compact_assessment_records,
@@ -193,6 +197,7 @@ class OpenAIStructuredModel:
         dispatched = False
         started = monotonic()
         raw = None
+        parsed_proposal = None
         json_repaired = False
         system = schema_json = ""
         content = b""
@@ -216,6 +221,14 @@ class OpenAIStructuredModel:
                         progress_view["admitted_assessments"],
                     )
                     payload = {**payload, "progress": progress_view}
+                if role == "diagnosis.general" and isinstance(payload, dict):
+                    context = payload.get("context_pack")
+                    if isinstance(context, dict):
+                        payload = {
+                            **payload,
+                            "context_pack": _compact_diagnosis_view(context),
+                            "feedback": _compact_verification_feedback(payload.get("feedback")),
+                        }
                 content = to_json(payload)
                 wire_schema = _compact_schema(schema.model_json_schema())
                 schema_json = json.dumps(wire_schema, separators=(",", ":"))
@@ -258,6 +271,8 @@ class OpenAIStructuredModel:
                     "input_component_bytes": sizes,
                     "precharged": precharged,
                     "max_output_tokens": MAX_OUTPUT_TOKENS,
+                    "response_format": "json_object", "temperature": 0,
+                    "thinking_disabled": urlsplit(self._base_url or "").hostname == "api.deepseek.com",
                     "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
                     "timeout_seconds": round(seconds, 3),
                 })
@@ -317,6 +332,7 @@ class OpenAIStructuredModel:
                     ),)) from None
             if isinstance(result, VerificationTurnProposal):
                 action_kind = result.action.kind
+                parsed_proposal = result.model_dump(mode="json", exclude_unset=True)
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:
@@ -354,12 +370,10 @@ class OpenAIStructuredModel:
         finally:
             if dispatched:
                 debug: dict[str, JsonValue] = {}
-                if (
-                    self._debug is not None and role == "diagnosis.verifier"
-                    and failure is not None and raw is not None
-                ):
-                    debug = {"local_debug": self._debug.write_failure(
-                        binding, system, content, schema_json, raw, failure.detail,
+                if self._debug is not None and role == "diagnosis.verifier":
+                    debug = {"local_debug": self._debug.write_call(
+                        binding, system, content, schema_json, raw,
+                        failure.detail if failure is not None else (), parsed_proposal,
                     )}
                 self._trace.append("llm_finished", {
                     **binding,

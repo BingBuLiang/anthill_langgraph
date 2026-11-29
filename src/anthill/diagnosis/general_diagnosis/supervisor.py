@@ -63,28 +63,6 @@ def _compact_diagnosis_view(pack_view: dict) -> dict:
     _compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict):
-        hypotheses = state.get("hypotheses")
-        if isinstance(hypotheses, list):
-            model_fields = set(HypothesisUpdate.model_fields)
-            host_state = []
-            projected = []
-            for item in hypotheses:
-                if not isinstance(item, dict):
-                    projected.append(item)
-                    continue
-                row = {key: value for key, value in item.items() if key in model_fields}
-                if "unresolved_preconditions" in item:
-                    row["unknowns"] = item["unresolved_preconditions"]
-                if "alternative_to" in item:
-                    row["rivals"] = item["alternative_to"]
-                projected.append(row)
-                host_state.append({
-                    "ref": item.get("ref"),
-                    **{key: value for key, value in item.items()
-                       if key not in model_fields | {"unresolved_preconditions", "alternative_to"}},
-                })
-            state["hypotheses"] = projected
-            state["hypothesis_host_state"] = host_state
         unknowns = state.get("critical_unknowns")
         if isinstance(unknowns, list):
             state["critical_unknowns"] = [
@@ -696,11 +674,12 @@ class GeneralDiagnosisAgent:
         def reject(
             revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
             stop_code: str | None, *, action_kind: str | None = None,
+            candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback
             consecutive_rejections += 1
             signature = frozenset(
-                dumps([action_kind, *(item.get(key) for key in (
+                dumps([action_kind, candidate_key, *(item.get(key) for key in (
                     "stage", "error_type", "field_path", "constraint",
                     "hypothesis_ref", "value", "invalid_fields", "message",
                 ))], sort_keys=True)
@@ -751,9 +730,9 @@ class GeneralDiagnosisAgent:
                         "action_outcome": outcome_label,
                         "blocked_action": action_kind,
                         "next_step_guidance": (
-                            f"{action_kind} failed repeatedly ({code}) on the current unchanged state. "
-                            "Switch to another legal action (VERIFY_FORMAL, VERIFY_OPEN, "
-                            "INSPECT_EVIDENCE, READ_NETWORK, DELEGATE_SCOPING) or choose ABSTAIN."
+                            f"The submitted {action_kind} failed repeatedly ({code}). "
+                            "Change the candidate or obtain the missing support. "
+                            "Choose another available action or ABSTAIN if needed."
                         ),
                     }
             correction_history.append(correction)
@@ -802,17 +781,15 @@ class GeneralDiagnosisAgent:
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,
-                        "context_pack": _compact_diagnosis_view(pack.model_dump(
+                        "context_pack": pack.model_dump(
                             mode="json", exclude_defaults=True,
                             exclude={
                                 "epistemic_state": {
                                     "critical_unknowns": {"__all__": {"questions", "resolutions"}},
-                                    "hypotheses": {
-                                        "__all__": {"assessment", "audits", "revisions"},
-                                    },
+                                    "hypotheses": {"__all__": {"audits", "revisions"}},
                                 },
                             },
-                        )),
+                        ),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
@@ -823,7 +800,7 @@ class GeneralDiagnosisAgent:
                             exclude={"critical_unknowns", "question_dispositions", "hypotheses"},
                         ) if previous else None,
                         "unavailable_hypothesis_findings": unavailable,
-                        "feedback": _compact_verification_feedback(feedback),
+                        "feedback": feedback,
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
                         "admission_correction_history": list(correction_history),
@@ -864,7 +841,32 @@ class GeneralDiagnosisAgent:
                     ),
                     "value": issue.get("value", issue.get("rejected_fault_targets", issue.get("invalid_refs"))),
                 }
-                if stop := reject(revision, (detail,), reason, stop_code, action_kind=turn.action.kind):
+                candidate_key = None
+                if isinstance(turn.action, ConcludeAction):
+                    candidate = turn.action
+                    candidate_key = dumps({
+                        "hypotheses": sorted(candidate.selected_hypotheses),
+                        "anchors": sorted(
+                            (anchor.hypothesis_ref, anchor.kind, anchor.device, anchor.subject_key,
+                             anchor.evidence_ref, anchor.destination or "", sorted(anchor.finding_refs))
+                            for anchor in candidate.anchors
+                        ),
+                        "basis": sorted(candidate.causal_adequacy.finding_refs),
+                        "symptoms": sorted(candidate.explained_symptoms),
+                        "alternatives": sorted(
+                            (row.hypothesis_ref, row.disposition, row.anchor_evidence_ref or "",
+                             sorted(row.finding_refs))
+                            for row in candidate.alternatives
+                        ),
+                        "contradictions": sorted(
+                            (row.finding_ref, row.disposition, sorted(row.finding_refs))
+                            for row in candidate.contradictions
+                        ),
+                    }, sort_keys=True)
+                if stop := reject(
+                    revision, (detail,), reason, stop_code, action_kind=turn.action.kind,
+                    candidate_key=candidate_key,
+                ):
                     return stop
                 continue
             if consecutive_rejections:

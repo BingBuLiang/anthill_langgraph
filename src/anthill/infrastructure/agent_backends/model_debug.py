@@ -1,4 +1,4 @@
-"""Private, best-effort diagnostics for failed local Verifier model invocations."""
+"""Private, best-effort diagnostics for local Verifier model invocations."""
 
 import json
 import os
@@ -20,7 +20,7 @@ _PAYLOAD_KEYS = {
     "goal", "allowed_addresses_refs", "allowed_operations", "observation_operations",
     "allow_decisive_claims", "exact_targets", "context", "progress", "remaining_case_resources",
     "candidate_interpretations", "verification_capabilities", "binding_discovery",
-    "evidence_access_feedback",
+    "evidence_access_feedback", "previously_delivered_windows", "open_assessment_form",
 }
 _REDACTED = "<redacted>"
 
@@ -87,9 +87,10 @@ class LocalModelDebugArchive:
         self._used = 0
         self._records = 0
 
-    def write_failure(
+    def write_call(
         self, binding: dict[str, JsonValue], system: str, payload: bytes,
-        schema: str, raw: str, detail: tuple[dict[str, JsonValue], ...],
+        schema: str, raw: str | None, detail: tuple[dict[str, JsonValue], ...],
+        proposal: dict[str, JsonValue] | None = None,
     ) -> dict[str, JsonValue]:
         try:
             if self._records >= 32 or self._used >= MAX_RUN_BYTES:
@@ -97,9 +98,10 @@ class LocalModelDebugArchive:
             names, literals = schema_vocabulary(json.loads(schema))
             projected = _safe_structure(json.loads(payload), names | _PAYLOAD_KEYS, literals)
             output: dict[str, JsonValue] = {
-                "sha256": _digest(raw.encode()), "status": "UNSAFE_OR_UNPARSEABLE",
+                "sha256": _digest(raw.encode()) if raw is not None else None,
+                "status": "UNSAFE_OR_UNPARSEABLE" if raw is not None else "NO_OUTPUT",
             }
-            if len(raw.encode()) <= _MAX_CANDIDATE_BYTES:
+            if raw is not None and len(raw.encode()) <= _MAX_CANDIDATE_BYTES:
                 try:
                     parsed = json.loads(
                         raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant,
@@ -112,16 +114,19 @@ class LocalModelDebugArchive:
                         output.update(status="COMPLETE", content=raw)
                     else:
                         output.update(status="REDACTED", projection=safe)
-            else:
+            elif raw is not None:
                 output["status"] = "OUTPUT_SIZE_LIMIT"
             record = {
                 "binding": binding,
-                "system": system, "system_sha256": _digest(system.encode()),
+                "replayable": False,
+                "system_status": "OMITTED", "system_sha256": _digest(system.encode()),
                 "schema": schema, "schema_sha256": _digest(schema.encode()),
                 "payload": {
                     "status": "REDACTED", "sha256": _digest(payload), "projection": projected,
                 },
                 "output": output, "detail": detail,
+                "proposal": _safe_structure(proposal, names, literals)
+                if proposal is not None else None,
             }
             data = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
             if self._secret and self._secret.encode() in data:

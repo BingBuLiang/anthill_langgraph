@@ -31,7 +31,7 @@ from anthill.contracts.context_pack import ContextEpochs, QuestionInvestigationR
 from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import AssessmentRecord, VerificationReport
+from anthill.contracts.goals import AssessmentRecord, ObligationStatus, VerificationReport
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.raw_outputs import RawOutputError
@@ -169,17 +169,30 @@ def recover_epistemic_projection(
             if report is not None and (
                 (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
                 != (case_id, assignment.goal.goal_id, assignment.assignment_ref, checkpoint.records)
+                or report.goal_question not in {None, assignment.goal.question}
                 or report.goal_analysis != checkpoint.goal_analysis
+                or report.goal_analysis_history != checkpoint.goal_analysis_history
             ):
                 raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
+            analyses = checkpoint.goal_analysis_history
+            if analyses and (
+                analyses[-1] != checkpoint.goal_analysis
+                or any(before == after for before, after in zip(analyses, analyses[1:]))
+            ):
+                raise ContractViolation("EPISTEMIC_GOAL_ANALYSIS_HISTORY_MISMATCH")
+            current_analyses = analyses or (
+                (checkpoint.goal_analysis,) if checkpoint.goal_analysis is not None else ()
+            )
             prior_commit = history.get(assignment.assignment_ref)
             if prior_commit is not None and prior_commit != (checkpoint, report):
                 previous, _ = prior_commit
+                previous_analyses = previous.goal_analysis_history or (
+                    (previous.goal_analysis,) if previous.goal_analysis is not None else ()
+                )
                 if (
                     previous.termination != "CHECKPOINT" or previous.assignment != assignment
                     or previous.task != checkpoint.task
-                    or (previous.goal_analysis is not None
-                        and previous.goal_analysis != checkpoint.goal_analysis)
+                    or previous_analyses != current_analyses[:len(previous_analyses)]
                     or not set(row.assessment_id for row in previous.records)
                     <= {row.assessment_id for row in checkpoint.records}
                 ):
@@ -268,15 +281,30 @@ def recover_epistemic_projection(
         if (
             not history_valid or epochs is None or checkpoint.task != case.task
             or assignment.granted_scope.revision != scope.revision
-            or report is None
         ):
             continue
         horizon = min(freshness_seconds, checkpoint.freshness_seconds)
+        rows = report.obligations if report is not None else checkpoint.obligations
+        obligations = {
+            row.claim_id: row for row in rows
+            if row.assignment_ref == assignment.assignment_ref
+            and row.goal_id == assignment.goal.goal_id
+        }
+        refs = report.current_finding_refs if report is not None else tuple(
+            row.finding_ref for row in obligations.values()
+            if row.status == ObligationStatus.DISCHARGED and row.finding_ref is not None
+        )
         candidates = {}
-        for ref in report.current_finding_refs:
+        for ref in refs:
             claim, finding = checkpoint.finding_claims.get(ref), findings.get(ref)
             if claim is None or finding is None or not finding.evidence_refs or any(
                 evidence_issue(item, horizon) for item in finding.evidence_refs
+            ):
+                continue
+            if report is None and (
+                (obligation := obligations.get(finding.claim_id)) is None
+                or obligation.finding_ref != ref or obligation.evaluation != finding.evaluation
+                or finding.assertion_truth not in {TruthValue.TRUE, TruthValue.FALSE}
             ):
                 continue
             try:
@@ -284,8 +312,7 @@ def recover_epistemic_projection(
                     candidates[finding.claim_id] = (claim, finding)
             except (ContractViolation, PermissionDenied, UnsupportedCapability, ValueError):
                 continue
-        obligations = {row.claim_id: row for row in report.obligations}
-        claim_by_obligation = {row.obligation_id: row.claim_id for row in report.obligations}
+        claim_by_obligation = {row.obligation_id: row.claim_id for row in obligations.values()}
         while True:
             unresolved = {
                 claim_id for claim_id in candidates
@@ -465,6 +492,10 @@ def recover_epistemic_projection(
                     reasons.append("ASSESSMENT_MATERIAL_CHANGED")
         projected.append({
             "assessment": result.model_dump(mode="json"),
+            "goal_analysis_history": [row.model_dump(mode="json") for row in (
+                checkpoint.goal_analysis_history
+                or ((checkpoint.goal_analysis,) if checkpoint.goal_analysis else ())
+            )],
             "historical_status": historical_result.status if historical_result else None,
             "historical_rule_version": (
                 historical_result.rule_version if historical_result else None

@@ -241,12 +241,44 @@ def test_assessment_proposal_forbids_authority_fields() -> None:
 # --------------------------------------------------------------------------- #
 
 
+def test_current_finding_must_also_be_delivered_to_the_verifier():
+    case, scope = _case_and_scope()
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
+    )
+    host.set_assessment_context(
+        available_finding_ids=lambda: {"finding:current"},
+        delivered_finding_claims=dict,
+    )
+    host.begin(assignment)
+    try:
+        admission = host.admit(assignment, EvaluateAction.model_validate({
+            "kind": "EVALUATE",
+            "assessments": [{
+                "statement": "CE eth0 has MTU 1500.",
+                "assessment": "SUPPORTED",
+                "finding_refs": ["finding:current"],
+                "explanation": "The assertion would need a delivered Finding.",
+            }],
+        }))
+        assert not admission.accepted_assessments
+        [issue] = admission.rejected_assessments
+        assert issue.code == "FINDING_NOT_DELIVERED"
+        assert issue.reference_issue.invalid_refs == ("finding:current",)
+    finally:
+        host.close(assignment)
+
+
 @pytest.mark.parametrize("causal", [False, True])
 def test_compact_answer_uses_bound_proposition_and_keeps_causal_gate(causal):
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
     if not causal:
-        goal = goal.model_copy(update={"question": "Do the two interface values match?"})
+        goal = goal.model_copy(update={
+            "question": "Do the two interface values match?",
+            "assessment_tier": 1,
+            "assessment_scope": "The two interfaces under investigation",
+        })
     host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
     host.set_assessment_context(assessment_window=lambda _: "span:verified")
     host.begin(assignment)

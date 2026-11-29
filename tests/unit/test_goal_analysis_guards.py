@@ -28,7 +28,7 @@ def test_goal_analysis_preserves_each_assigned_constraint(assigned, analysis):
     assert host.goal_analysis(assignment) is None
 
 
-def test_goal_analysis_can_fill_missing_fields_and_is_locked():
+def test_goal_analysis_can_fill_missing_fields_and_revise_rationale():
     case, scope = _case_and_scope()
     host, assignment, _, _ = _host_env(case=case, scope=scope, goal=_open_goal())
     host.authorize_turn = lambda _: None
@@ -37,5 +37,8 @@ def test_goal_analysis_can_fill_missing_fields_and_is_locked():
     host.admit_goal_analysis(assignment, analysis)
     host.admit_goal_analysis(assignment, analysis)
     assert host.goal_analysis(assignment) == analysis
-    with pytest.raises(ContractViolation, match="GOAL_ANALYSIS_ALREADY_LOCKED"):
-        host.admit_goal_analysis(assignment, analysis.model_copy(update={"rationale": "Changed"}))
+    assert host.goal_analysis_history(assignment) == (analysis,)
+    host.admit_goal_analysis(assignment, GoalAnalysis(rationale="Changed"))
+    revised = analysis.model_copy(update={"rationale": "Changed"})
+    assert host.goal_analysis(assignment) == revised
+    assert host.goal_analysis_history(assignment) == (analysis, revised)

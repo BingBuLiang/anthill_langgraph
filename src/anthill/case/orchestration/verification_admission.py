@@ -18,8 +18,9 @@ from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.assessment_aggregation import (
+    compatible_premise_dependency,
     direct_assessment_scope,
-    goal_classification_issue,
+    premise_addresses_scope,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
@@ -208,6 +209,7 @@ class PlanAdmissionResult:
     blocked: tuple[AdmissionIssue, ...] = ()
     deduplicated: tuple[DuplicateClaim, ...] = ()
     accepted_assessments: tuple[AssessmentRecord, ...] = ()
+    accepted_assessment_indices: tuple[int, ...] = ()
     rejected_assessments: tuple[AdmissionIssue, ...] = ()
     plan_error: AdmissionIssue | None = None
 
@@ -336,7 +338,9 @@ def admit_verification_plan(
                     "claim": claim,
                     "role": (
                         "AUXILIARY" if proposal.role == "DECISIVE"
-                        and not assignment.allow_decisive_claims else proposal.role
+                        and (
+                            not assignment.allow_decisive_claims or goal.assessment_tier == 3
+                        ) else proposal.role
                     ),
                     "relevance": proposal.relevance,
                     "addresses_refs": proposal.addresses_refs,
@@ -358,7 +362,7 @@ def admit_verification_plan(
             rejected.append(
                 AdmissionIssue(
                     "INVALID_GOAL_REFERENCE",
-                    "Use only assigned hypothesis, critical unknown, or causal link references.",
+                    "Use an assigned hypothesis, critical unknown, or causal link in allowed_addresses_refs.",
                     index,
                     reference_issue=VerificationReferenceIssue(
                         field=f"action.claims[{index}].addresses_refs",
@@ -510,7 +514,7 @@ def admit_verification_plan(
             pending_budget.append(admitted)
         seen[key] = admitted
 
-    accepted_assessments, rejected_assessments = _admit_assessments(
+    accepted_items, rejected_assessments = _admit_assessments(
         action.assessments,
         history=assessment_history,
         evidence_refs=assessment_evidence_refs,
@@ -518,7 +522,7 @@ def admit_verification_plan(
         span_basis=assessment_span_basis,
         assessment_window=assessment_window,
         delivered_evidence_refs=delivered_evidence_refs,
-        delivered_finding_claims=delivered_finding_claims or {},
+        delivered_finding_claims=delivered_finding_claims,
         interpretation_span_refs=interpretation_span_refs,
         interpretation_basis_digests=interpretation_basis_digests or {},
         assignment=assignment,
@@ -541,7 +545,8 @@ def admit_verification_plan(
         rejected=tuple(rejected),
         blocked=tuple(blocked),
         deduplicated=tuple(duplicates),
-        accepted_assessments=accepted_assessments,
+        accepted_assessments=tuple(row for _, row in accepted_items),
+        accepted_assessment_indices=tuple(index for index, _ in accepted_items),
         rejected_assessments=rejected_assessments,
     )
 
@@ -555,7 +560,7 @@ def _admit_assessments(
     span_basis: Callable[[str], bool] | None,
     assessment_window: Callable[[str], str] | None,
     delivered_evidence_refs: Collection[str] | None,
-    delivered_finding_claims: Mapping[str, AtomicClaim],
+    delivered_finding_claims: Mapping[str, AtomicClaim] | None,
     interpretation_span_refs: Mapping[str, Collection[str]] | None,
     interpretation_basis_digests: Mapping[str, str],
     assignment: VerificationAssignment,
@@ -570,7 +575,7 @@ def _admit_assessments(
     available_interpretation_refs: Collection[str] | None,
     grounded_interpretation_refs: Collection[str] | None,
     available_knowledge_refs: Collection[str] | None,
-) -> tuple[tuple[AssessmentRecord, ...], tuple[AdmissionIssue, ...]]:
+) -> tuple[tuple[tuple[int, AssessmentRecord], ...], tuple[AdmissionIssue, ...]]:
     """Admit open AssessmentProposal items under Host authority and epistemic isolation."""
     if not candidates:
         return (), ()
@@ -585,12 +590,9 @@ def _admit_assessments(
     if evidence_refs is not None:
         case_evidence_ids = case_evidence_ids & set(evidence_refs)
     delivered_evidence_ids = set(delivered_evidence_refs or ())
+    delivered_claims = delivered_finding_claims or {}
     previous = {row.premise_id: row for row in history if row.premise_id is not None}
     known_assessments = {row.assessment_id: row for row in history}
-    plan_class = next(
-        ((row.proposal.tier, row.proposal.causal_scope) for row in history
-         if row.proposal.tier is not None), None,
-    )
     revision = max((row.plan_revision for row in history), default=0)
     finding_ids = set(available_finding_ids or ())
     interp_ids = set(available_interpretation_refs or ())
@@ -605,9 +607,10 @@ def _admit_assessments(
             return ref in available_span_refs
         return False
 
-    accepted: list[AssessmentRecord] = []
+    accepted: list[tuple[int, AssessmentRecord]] = []
     rejected: list[AdmissionIssue] = []
 
+    batch_premises: dict[str, str] = {}
     for index, candidate in enumerate(candidates):
         direct = isinstance(candidate, DirectAssessment)
         if isinstance(candidate, DirectAssessment):
@@ -626,12 +629,13 @@ def _admit_assessments(
             )
         else:
             item = AssessmentProposal.model_validate(candidate.model_dump())
-            if goal.assessment_tier is not None and item.tier is None:
-                item = item.model_copy(update={
-                    "tier": goal.assessment_tier, "causal_scope": goal.causal_scope,
-                })
             if item.conclusion_scope is None and goal.assessment_scope is not None:
                 item = item.model_copy(update={"conclusion_scope": goal.assessment_scope})
+            item = item.model_copy(update={
+                "requires_premise_refs": tuple(dict.fromkeys(
+                    batch_premises.get(ref, ref) for ref in item.requires_premise_refs
+                )),
+            })
         if item.goal_id is not None and item.goal_id != goal.goal_id:
             rejected.append(
                 AdmissionIssue(
@@ -648,12 +652,19 @@ def _admit_assessments(
             )
             continue
 
+        if item.finding_claim is None and item.finding_refs and all(
+            ref in delivered_claims for ref in item.finding_refs
+        ):
+            assertion = delivered_claims[item.finding_refs[0]]
+            if all(delivered_claims[ref] == assertion for ref in item.finding_refs):
+                item = item.model_copy(update={"finding_claim": assertion})
+
         refs = item.basis_refs
         if refs:
             cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_ids)
-            cited_findings = tuple(ref for ref in refs if ref in delivered_finding_claims)
+            cited_findings = tuple(ref for ref in refs if ref in delivered_claims)
             cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
-            claims = tuple(delivered_finding_claims[ref] for ref in cited_findings)
+            claims = tuple(delivered_claims[ref] for ref in cited_findings)
             finding_claim = item.finding_claim or (claims[0] if direct and claims else None)
             item = item.model_copy(update={
                 "evidence_refs": tuple(dict.fromkeys((*item.evidence_refs, *cited_evidence))),
@@ -666,32 +677,6 @@ def _admit_assessments(
 
         premise_id = stable_premise_id(assignment, item)
         prior = previous.get(premise_id)
-        premise_class = (item.tier, item.causal_scope)
-        declared_class = (goal.assessment_tier, goal.causal_scope)
-        if (
-            plan_class is not None and premise_class != plan_class
-            or goal.assessment_tier is not None and premise_class != declared_class
-        ):
-            rejected.append(AdmissionIssue(
-                "ASSESSMENT_PLAN_CLASS_MISMATCH", "Preserve assigned plan tier and causal scope.",
-                index,
-            ))
-            continue
-        if item.tier is not None:
-            classified = goal.model_copy(update={
-                "assessment_tier": item.tier, "causal_scope": item.causal_scope,
-            })
-            if issue := goal_classification_issue(classified):
-                rejected.append(AdmissionIssue(
-                    issue, "Preserve the causal strength of the original goal.", index,
-                ))
-                continue
-        if goal.assessment_scope is not None and item.conclusion_scope != goal.assessment_scope:
-            rejected.append(AdmissionIssue(
-                "PREMISE_SCOPE_MISMATCH", "Bind the premise to the assigned assessment scope.",
-                index,
-            ))
-            continue
         if any(
             row.proposal.statement == item.statement
             and row.proposal.conclusion_scope == item.conclusion_scope
@@ -721,14 +706,13 @@ def _admit_assessments(
             set(item.requires_premise_refs) - previous.keys()
             or cyclic
             or any(
-                previous[ref].proposal.alternative_group not in {None, item.alternative_group}
-                or previous[ref].proposal.conclusion_scope != item.conclusion_scope
+                not compatible_premise_dependency(goal, item, previous[ref].proposal)
                 for ref in item.requires_premise_refs
             )
         ):
             rejected.append(AdmissionIssue(
                 "INVALID_PREMISE_DEPENDENCY",
-                "Reference existing compatible premises in this assignment without cycles.",
+                "Use a compatible admitted premise ID or assessments[n] for an earlier admitted item in this batch. Dependencies must be acyclic.",
                 index,
             ))
             continue
@@ -746,7 +730,7 @@ def _admit_assessments(
             rejected.append(
                 AdmissionIssue(
                     "INVALID_GOAL_REFERENCE",
-                    "Use only assigned hypothesis, critical unknown, or causal link references.",
+                    "Use an assigned hypothesis, critical unknown, or causal link in allowed_addresses_refs.",
                     index,
                     reference_issue=VerificationReferenceIssue(
                         field=f"action.assessments[{index}].addresses_refs",
@@ -758,6 +742,13 @@ def _admit_assessments(
             )
             continue
 
+        if not premise_addresses_scope(goal, item):
+            rejected.append(AdmissionIssue(
+                "PREMISE_SCOPE_MISMATCH",
+                "For a narrower scope, identify the assigned obligation in addresses_refs.",
+                index,
+            ))
+            continue
         if invalid_spans := tuple(sorted(ref for ref in item.span_refs if not _span_valid(ref))):
             rejected.append(
                 AdmissionIssue(
@@ -820,6 +811,21 @@ def _admit_assessments(
             )
             continue
 
+        if delivered_finding_claims is not None and (
+            undelivered := tuple(sorted(set(item.finding_refs) - delivered_claims.keys()))
+        ):
+            rejected.append(AdmissionIssue(
+                "FINDING_NOT_DELIVERED",
+                "Cite a current Finding delivered in context.finding_summary or progress.findings.",
+                index,
+                reference_issue=VerificationReferenceIssue(
+                    field=f"action.assessments[{index}].finding_refs",
+                    code="FINDING_NOT_DELIVERED", invalid_refs=undelivered,
+                    reference_source="delivered context.finding_summary or progress.findings",
+                ),
+            ))
+            continue
+
         if invalid_interps := tuple(sorted(set(item.interpretation_refs) - interp_ids)):
             rejected.append(
                 AdmissionIssue(
@@ -855,7 +861,8 @@ def _admit_assessments(
         if item.finding_refs and finding_check is not None and not finding_check(item):
             rejected.append(AdmissionIssue(
                 "FINDING_PREMISE_MISMATCH",
-                "Bind current findings to the exact registered assertion and applicable judgment.",
+                "Use a current Finding that decides this exact factual or structural assertion. "
+                "An UNKNOWN Finding can only leave the premise unresolved.",
                 index,
             ))
             continue
@@ -892,17 +899,21 @@ def _admit_assessments(
                 ))
                 continue
         if item.basis_refs:
+            invalid_window = item.basis_refs[0]
             try:
                 if assessment_window is None:
                     raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
-                windows = tuple(assessment_window(ref) for ref in item.basis_refs)
+                mapped_windows = []
+                for invalid_window in item.basis_refs:
+                    mapped_windows.append(assessment_window(invalid_window))
+                windows = tuple(mapped_windows)
             except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                 code = str(exc).partition(":")[0]
                 rejected.append(AdmissionIssue(
                     code, str(exc), index,
                     reference_issue=VerificationReferenceIssue(
                         field=f"action.assessments[{index}].basis_refs", code=code,
-                        invalid_refs=item.basis_refs,
+                        invalid_refs=(invalid_window,),
                         reference_source="Use exact receipt_id values from delivered_windows.",
                     ),
                 ))
@@ -969,7 +980,8 @@ def _admit_assessments(
             direct_goal_answer=direct,
         )
         if prior is not None and prior.proposal == item and prior.direct_goal_answer == direct:
-            accepted.append(prior)
+            accepted.append((index, prior))
+            batch_premises[f"assessments[{index}]"] = premise_id
             continue
         if assessment_id in known_assessments:
             # Revisiting an older proposal is a new revision, not a replay of history.
@@ -977,7 +989,6 @@ def _admit_assessments(
                 f"{assessment_id}:{prior.assessment_id if prior else revision}".encode()
             ).hexdigest()
         revision += 1
-        plan_class = premise_class if item.tier is not None else plan_class
         record = AssessmentRecord(
             assessment_id=assessment_id,
             case_id=case.case_id,
@@ -1005,7 +1016,8 @@ def _admit_assessments(
             },
         )
         known_assessments[assessment_id] = previous[premise_id] = record
-        accepted.append(record)
+        accepted.append((index, record))
+        batch_premises[f"assessments[{index}]"] = premise_id
 
     return tuple(accepted), tuple(rejected)
 

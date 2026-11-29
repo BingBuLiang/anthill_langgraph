@@ -21,6 +21,7 @@ from anthill.infrastructure.agent_backends.structured_openai import (
 from anthill.network.capabilities import READ_BGP_PEER
 from anthill.verification.predicates import build_first_registry
 
+
 @pytest.mark.parametrize("path", ["analysis", "admission"])
 async def test_evaluate_rejection_circuit_preserves_results_and_budget(tmp_path, path):
     from test_p4_a_2_vertical_slices import CE_MTU, Investigation, event_rows, premise, run
@@ -36,7 +37,7 @@ async def test_evaluate_rejection_circuit_preserves_results_and_budget(tmp_path,
         "Unsupported claim", assessment="SUPPORTED", span_refs=["missing-span"],
     )]}}
     if path == "analysis":
-        rejected["goal_analysis"] = {**analysis, "rationale": "Changed analysis."}
+        rejected["goal_analysis"] = {"assessment_tier": 1, "rationale": "Downclassify cause."}
     model = Investigation([initial, rejected, rejected, rejected], targets=[{"device": "CE"}])
     result, report, store = await run(tmp_path, model)
     assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
@@ -44,7 +45,7 @@ async def test_evaluate_rejection_circuit_preserves_results_and_budget(tmp_path,
     assert report["accepted_assessments"]
     outcomes = event_rows(result, "verification_action_result")
     assert [row["outcome"] for row in outcomes[-3:]] == ["REJECTED"] * 3
-    expected = "GOAL_ANALYSIS_ALREADY_LOCKED" if path == "analysis" else "INVALID_SPAN_REFERENCE"
+    expected = "TARGET_TIER_MISMATCH" if path == "analysis" else "INVALID_SPAN_REFERENCE"
     assert expected in str(report["unresolved_conditions"])
     assert report["investigation"]["resource_usage"]["LLM_CALL"] == 4
     with store.transaction(write=False) as tx:
@@ -53,7 +54,15 @@ async def test_evaluate_rejection_circuit_preserves_results_and_budget(tmp_path,
 
 
 async def test_evaluate_rejections_reset_after_new_evidence(tmp_path):
-    from test_p4_a_2_vertical_slices import CE_MTU, ROUTE, Investigation, event_rows, premise, ref, run
+    from test_p4_a_2_vertical_slices import (
+        CE_MTU,
+        ROUTE,
+        Investigation,
+        event_rows,
+        premise,
+        ref,
+        run,
+    )
 
     analysis = {
         "assessment_tier": 3, "assessment_scope": "Current CE–ISP eth0 OSPF adjacency",
@@ -62,8 +71,10 @@ async def test_evaluate_rejections_reset_after_new_evidence(tmp_path):
     initial = {"goal_analysis": analysis, "action": {
         "kind": "EVALUATE", "assessments": [premise(CE_MTU)],
     }}
-    rejected = {"goal_analysis": {**analysis, "rationale": "Changed analysis."},
-                "action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}}
+    rejected = {"goal_analysis": {"rationale": "Changed analysis."},
+                "action": {"kind": "EVALUATE", "assessments": [premise(
+                    "Unsupported claim", assessment="SUPPORTED", span_refs=["missing-span"],
+                )]}}
     def read(payload, _):
         return {"action": {"kind": "READ_NETWORK", "request": {
             "device": "CE", "operation": "READ_BGP_ROUTE",
@@ -89,14 +100,19 @@ async def test_rejected_read_does_not_reset_evaluate_rejections(tmp_path):
     initial = {"goal_analysis": analysis, "action": {
         "kind": "EVALUATE", "assessments": [premise(CE_MTU)],
     }}
-    rejected = {"goal_analysis": {**analysis, "rationale": "Changed analysis."},
-                "action": {"kind": "EVALUATE", "assessments": [premise(CE_MTU)]}}
+    rejected = {"goal_analysis": {"rationale": "Changed analysis."},
+                "action": {"kind": "EVALUATE", "assessments": [premise(
+                    "Unsupported claim", assessment="SUPPORTED", span_refs=["missing-span"],
+                )]}}
     read = {"action": {"kind": "READ_CLI", "request": cli()}}
     model = Investigation([initial, rejected, rejected, read, rejected], targets=[{"device": "CE"}])
-    _, report, _ = await run(tmp_path, model)
+    result, report, _ = await run(tmp_path, model)
     assert len(model.actor_inputs) == 5
     assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
-    assert "INVALID_INVESTIGATION_PREMISE_REF" in report["unresolved_conditions"]
+    [read_result] = [row for row in event_rows(result, "verification_action_result")
+                     if row["action_kind"] == "READ_CLI"]
+    assert read_result["outcome"] == "REJECTED"
+    assert read_result["rejections_before"] == read_result["rejections_after"] == 2
     assert not report["observation_refs"]
 
 
@@ -236,11 +252,12 @@ async def test_verifier_wire_compacts_assessments_without_mutating_typed_progres
     finally:
         verification_model_call.reset(token)
 
-    [group] = captured[0]["progress"]["admitted_assessments"]
-    assert group["group_type"] == "shared_assessment_fields"
-    assert [{**group["common"], **entry} for entry in group["assessments"]] == [
-        row.model_dump(mode="json") for row in records
+    assessment_rows = captured[0]["progress"]["admitted_assessments"]
+    assert [row["assessment_id"] for row in assessment_rows] == [row.assessment_id for row in records]
+    assert [row["proposal"] for row in assessment_rows] == [
+        row.proposal.model_dump(mode="json") for row in records
     ]
+    assert all("assignment_ref" not in row for row in assessment_rows)
     assert progress.admitted_assessments == records
     assert all(isinstance(row, AssessmentRecord) for row in progress.admitted_assessments)
 
@@ -265,7 +282,8 @@ def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
 def assert_wire_schema(schema):
     assert schema["required"] == ["action"]
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"]) == {"action"}
+    assert set(schema["properties"]) == {"action", "goal_analysis"}
+    assert schema["$defs"]["GoalAnalysis"]["required"] == ["rationale"]
     action = schema["properties"]["action"]
     assert action["discriminator"]["propertyName"] == "kind"
     branches = action["discriminator"]["mapping"]
@@ -576,6 +594,7 @@ async def test_actual_verifier_wire_schema_and_execution(
             start = verifier_starts[index]
             assert record["binding"]["call_id"] == start["call_id"]
             assert record["system_sha256"] == start["prompt_sha256"]
+            assert record["system_status"] == "OMITTED" and record["replayable"] is False
             assert record["schema_sha256"] == start["schema_sha256"]
             assert record["payload"]["sha256"] == start["payload_sha256"]
             assert record["payload"]["status"] == "REDACTED"
@@ -608,7 +627,7 @@ async def test_actual_verifier_wire_schema_and_execution(
             assert row["goal_id"] == report["goal_id"]
             assert row["assignment_ref"] == report["assignment_ref"]
         assert plan["action"]["kind"] == outcome["action_kind"] == "EVALUATE"
-        assert plan["call_id"] == verifier_starts[-1]["call_id"]
+        assert plan["call_id"] == outcome["call_id"] == verifier_starts[-1]["call_id"]
         assert outcome["finding_refs"] and outcome["obligation_refs"]
     else:
         assert attempts == len(failures) == 2

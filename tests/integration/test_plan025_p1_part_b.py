@@ -492,12 +492,8 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
             if rev == 1 and not payload.get("admission_feedback"):
                 read_feedback = ctx["read_feedback"]
                 obs_id = read_feedback["observation_id"]
-                groups = [row for row in ctx["evidence_summary"]
-                          if row.get("group_type") == "shared_config_evidence"
-                          and row["common"]["observation_id"] == obs_id]
-                assert groups, "Expected the real config read to be shown as a group"
-                evidence_ids = [entry["evidence_id"] for group in groups
-                                for entry in group["evidence"]]
+                evidence_ids = [row["evidence_id"] for row in ctx["evidence_summary"]
+                                if row.get("observation_id") == obs_id]
                 assert len(evidence_ids) > 1
                 return validate_scripted_turn(schema, payload, {
                     "question_dispositions": [{
@@ -513,10 +509,8 @@ async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
             assert fb["code"] == "INVALID_QUESTION_ANSWER_BASIS"
             assert "multiple delivered current references" in fb["reason"]
             obs_id = ctx["read_feedback"]["observation_id"]
-            evidence_ids = [entry["evidence_id"] for row in ctx["evidence_summary"]
-                            if row.get("group_type") == "shared_config_evidence"
-                            and row["common"]["observation_id"] == obs_id
-                            for entry in row["evidence"]]
+            evidence_ids = [row["evidence_id"] for row in ctx["evidence_summary"]
+                            if row.get("observation_id") == obs_id]
             assert len(evidence_ids) > 1
             assert any(evidence_id in fb["reason"] for evidence_id in evidence_ids)
             seen_candidates.append(fb["reason"])

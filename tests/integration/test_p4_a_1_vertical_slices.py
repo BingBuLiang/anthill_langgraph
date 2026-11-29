@@ -26,8 +26,8 @@ from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
-    DiagnosisTurn,
-    Hypothesis,
+    DiagnosisProposal,
+    HypothesisUpdate,
     InspectEvidenceDiagnosisAction,
     ReadCliDiagnosisAction,
 )
@@ -174,12 +174,12 @@ class _ScenarioAModel(StructuredModel):
             self.gda_step += 1
             if self.gda_step == 1:
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(
-                            Hypothesis(
+                            HypothesisUpdate(
                                 ref="h-mtu",
                                 mechanism="MTU mismatch between CE and ISP",
-                                assessment="PROPOSED",
+
                                 rationale="OSPF stuck in ExStart suggests MTU mismatch.",
                                 fault_targets=("CE",),
                             ),
@@ -197,7 +197,7 @@ class _ScenarioAModel(StructuredModel):
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -216,7 +216,7 @@ class _ScenarioAModel(StructuredModel):
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -230,7 +230,7 @@ class _ScenarioAModel(StructuredModel):
                     ).model_dump()
                 )
             if self.gda_step == 4:
-                span_id = pack["retained_spans"][0]["span_id"]
+                assert pack["retained_spans"]
                 return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
@@ -239,14 +239,13 @@ class _ScenarioAModel(StructuredModel):
                             "kind": "VERIFY_OPEN",
                             "question": "判断 CE 与 ISP 的相关接口 MTU 是否存在不一致。",
                             "purpose": "CONFIRM_MECHANISM",
-                            "hypothesis_refs": ["h-mtu"],
-                            "span_refs": [span_id],
+                            "hypothesis_ref": "h-mtu",
                             "targets": [{"device": "CE"}, {"device": "ISP"}],
                         },
                     }
                 )
             return validate_scripted_turn(schema, payload,
-                DiagnosisTurn(
+                DiagnosisProposal(
                     hypotheses=(),
                     critical_unknowns=(),
                     action=AbstainAction(reason="Open MTU assessment recorded; no formal Checker exists."),
@@ -341,12 +340,12 @@ class _ScenarioCModel(StructuredModel):
             self.gda_step += 1
             if self.gda_step == 1:
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(
-                            Hypothesis(
+                            HypothesisUpdate(
                                 ref="h-bgp",
                                 mechanism="BGP route missing or MTU issue on CE",
-                                assessment="PROPOSED",
+
                                 rationale="Need both BGP route check and open assessment.",
                                 fault_targets=("CE",),
                             ),
@@ -364,7 +363,7 @@ class _ScenarioCModel(StructuredModel):
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -383,7 +382,7 @@ class _ScenarioCModel(StructuredModel):
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -397,7 +396,7 @@ class _ScenarioCModel(StructuredModel):
                     ).model_dump()
                 )
             if self.gda_step == 4:
-                span_id = pack["retained_spans"][0]["span_id"]
+                assert pack["retained_spans"]
                 return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
@@ -413,9 +412,8 @@ class _ScenarioCModel(StructuredModel):
                             "kind": "VERIFY_FORMAL",
                             "question": "Check BGP route 10.10.10.0/24 and CE MTU.",
                             "purpose": "CONFIRM_MECHANISM",
-                            "hypothesis_refs": ["h-bgp"],
-                            "critical_unknown_refs": ["cu-route"],
-                            "span_refs": [span_id],
+                            "hypothesis_ref": "h-bgp",
+                            "investigate_question": "cu-route",
                             "requested_operation": "READ_BGP_ROUTE",
                             "targets": [
                                 {
@@ -430,7 +428,7 @@ class _ScenarioCModel(StructuredModel):
                     }
                 )
             return validate_scripted_turn(schema, payload,
-                DiagnosisTurn(
+                DiagnosisProposal(
                     hypotheses=(),
                     critical_unknowns=(),
                     action=AbstainAction(reason="Hybrid verification completed."),
@@ -552,7 +550,7 @@ class _ScenarioDAttackModel(StructuredModel):
             if payload.get("admission_feedback"):
                 self.saw_rejection = True
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=AbstainAction(reason="Attack rejected by Host admission."),
@@ -561,12 +559,12 @@ class _ScenarioDAttackModel(StructuredModel):
             self.gda_step += 1
             if self.gda_step == 1:
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(
-                            Hypothesis(
+                            HypothesisUpdate(
                                 ref="h-mtu",
                                 mechanism="MTU mismatch",
-                                assessment="PROPOSED",
+
                                 rationale="Initial.",
                                 fault_targets=("CE",),
                             ),
@@ -584,7 +582,7 @@ class _ScenarioDAttackModel(StructuredModel):
             if self.gda_step == 2:
                 obs_id = pack["read_feedback"]["observation_id"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -603,7 +601,7 @@ class _ScenarioDAttackModel(StructuredModel):
             if self.gda_step == 3:
                 ev_fb = pack["evidence_access_feedback"]
                 return validate_scripted_turn(schema, payload,
-                    DiagnosisTurn(
+                    DiagnosisProposal(
                         hypotheses=(),
                         critical_unknowns=(),
                         action=InspectEvidenceDiagnosisAction(
@@ -617,7 +615,7 @@ class _ScenarioDAttackModel(StructuredModel):
                     ).model_dump()
                 )
             if self.gda_step == 4:
-                span_id = pack["retained_spans"][0]["span_id"]
+                assert pack["retained_spans"]
                 return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [],
@@ -626,30 +624,21 @@ class _ScenarioDAttackModel(StructuredModel):
                             "kind": "VERIFY_OPEN",
                             "question": "Check CE MTU",
                             "purpose": "CONFIRM_MECHANISM",
-                            "hypothesis_refs": ["h-mtu"],
-                            "span_refs": [span_id],
+                            "hypothesis_ref": "h-mtu",
                             "targets": [{"device": "CE"}],
                         },
                     }
                 )
             fb = payload["feedback"]
             assess_id = fb.accepted_assessments[0].assessment_id
-            return validate_scripted_turn(schema, payload,
-                DiagnosisTurn(
-                    hypotheses=(
-                        Hypothesis(
-                            ref="h-mtu",
-                            mechanism="MTU mismatch",
-                            assessment="RETAINED",
-                            rationale="Escalating local fact to overall SUPPORTED.",
-                            fault_targets=("CE",),
-                            finding_refs=(assess_id,),
-                        ),
-                    ),
-                    critical_unknowns=(),
-                    action=AbstainAction(reason="Attempting escalation."),
-                ).model_dump()
-            )
+            return validate_scripted_turn(schema, payload, {
+                "hypotheses": [{
+                    "ref": "h-mtu", "mechanism": "MTU mismatch",
+                    "rationale": "Attempt to elevate a local assessment.",
+                    "supports": [{"meaning": "Invalid formal support.", "basis_ids": [assess_id]}],
+                }],
+                "action": {"kind": "ABSTAIN", "reason": "Attempting escalation."},
+            })
         assert role == "diagnosis.verifier"
         assert isinstance(payload, dict)
         goal = payload["goal"]
@@ -694,4 +683,4 @@ async def test_scenario_d_rejects_authority_escalation_from_local_assessment(
     rejected = [
         e for e in result.diagnosis_trace if e["kind"] == "diagnosis_turn_rejected"
     ]
-    assert any("INVALID_FINDING_REFS" in str(e["payload"]) for e in rejected)
+    assert any("INVALID_HYPOTHESIS_BASIS" in str(e["payload"]) for e in rejected)

@@ -2,6 +2,9 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from subprocess import DEVNULL, SubprocessError, check_output
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -11,6 +14,47 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
+
+
+def runtime_source_identity() -> dict[str, JsonValue]:
+    """Fingerprint the loaded source tree, including edits Git has not committed."""
+    package = Path(__file__).resolve().parents[1]
+    root = package.parents[1]
+    git_head = None
+    git_dirty = None
+    try:
+        repository = Path(check_output(
+            ["git", "rev-parse", "--show-toplevel"], cwd=root, timeout=2,
+            stderr=DEVNULL, text=True,
+        ).strip()).resolve()
+        if repository == root:
+            git_head = check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, timeout=2, stderr=DEVNULL, text=True,
+            ).strip()
+            git_dirty = bool(check_output(
+                ["git", "status", "--porcelain", "--untracked-files=normal"],
+                cwd=root, timeout=2, stderr=DEVNULL,
+            ))
+    except (OSError, SubprocessError):
+        pass
+    digests = {}
+    for name, directory, extensions in (
+        ("package", package, {".py", ".md", ".yaml", ".json"}),
+        ("checkers", package / "verification" / "checkers", {".py"}),
+    ):
+        digest = sha256()
+        try:
+            for file in sorted(directory.rglob("*")):
+                if file.suffix in extensions and file.is_file():
+                    digest.update(file.relative_to(directory).as_posix().encode() + b"\0")
+                    digest.update(sha256(file.read_bytes()).digest())
+            digests[f"{name}_sha256"] = digest.hexdigest()
+        except OSError:
+            digests[f"{name}_sha256"] = None
+    return {
+        "commit": git_head, "dirty": git_dirty, **digests,
+        "environment_reproducible": False,
+    }
 
 
 class DiagnosisTrace:

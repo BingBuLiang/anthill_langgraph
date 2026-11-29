@@ -658,8 +658,22 @@ class DomainTransaction:
             case_id,
             finding.finding_id,
         )
-        if VerificationFinding.model_validate_json(row["payload"]) != finding:
+        saved = VerificationFinding.model_validate_json(row["payload"])
+        if saved == finding:
+            return
+        reason = finding.unresolved_reason or ""
+        previous_reason = saved.unresolved_reason
+        if (
+            saved.assertion_truth.value != "UNKNOWN"
+            or saved.model_copy(update={"unresolved_reason": finding.unresolved_reason}) != finding
+            or not reason.startswith(f"{previous_reason}; ACQUISITION_FAILED[" if previous_reason
+                                     else "ACQUISITION_FAILED[")
+        ):
             raise ContractViolation(f"conflicting finding ID: {finding.finding_id}")
+        self._db.execute(
+            "UPDATE findings SET payload = ? WHERE case_id = ? AND finding_id = ?",
+            (finding.model_dump_json(), case_id, finding.finding_id),
+        )
 
     def append_diagnosis_event(
         self, case_id: str, sequence: int, event: dict[str, JsonValue]

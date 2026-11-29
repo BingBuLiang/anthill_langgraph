@@ -73,7 +73,11 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
-from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
+from anthill.case.diagnosis_trace import (
+    DiagnosisTrace,
+    recover_diagnosis_trace,
+    runtime_source_identity,
+)
 from anthill.case.discovery import DiscoveryPass, run_context_discovery
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_progress import DiscoveryAttempt
@@ -404,7 +408,15 @@ class VerificationCaseApplication:
                 session.topology.lab_name
                 if self._probe_capabilities or self._initial_scoping is not None else None,
             )
-            trace.append("diagnosis_started", {"scenario_id": command.scenario_id})
+            trace.append("diagnosis_started", {
+                "case_id": command.case_id,
+                "scenario_id": command.scenario_id,
+                "runtime": runtime_source_identity(),
+                "semantics_profiles": {
+                    profile.profile_id: profile.digest
+                    for profile in self._semantics_profiles.all_profiles()
+                },
+            })
 
         # 4-5. Host 按确定性用户约束核定授权，Scoping Agent 补齐调查线索。
         policy, interpretation, notes, scope_prior = await self._interpret(

@@ -199,7 +199,8 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
         ):
             assert internal_field not in props
     assert "requested_operation" not in schema["$defs"]["VerifyOpenAction"]["properties"]
-    assert "assessment_tier" not in schema["$defs"]["VerifyFormalAction"]["properties"]
+    assert "assessment_tier" in schema["$defs"]["VerifyFormalAction"]["properties"]
+    assert "assessment_tier" not in schema["$defs"]["VerifyFormalAction"]["required"]
 
     with pytest.raises(ValidationError) as exc_info:
         DiagnosisProposal.model_validate({
@@ -219,8 +220,8 @@ def test_replay_f1_normal_001_goal_schema_simplification_and_extra_field_detail(
                 "targets": [{"device": "CE"}],
                 "question": "Check CE import policy.",
                 "purpose": "CONFIRM_MECHANISM",
-                "hypothesis_refs": ["H1"],
-                "critical_unknown_refs": ["CU1"],
+                "hypothesis_ref": "H1",
+                "investigate_question": "CU1",
                 "causal_link_refs": ["CU1"],
             },
         })
@@ -484,7 +485,7 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                         "mechanism": "Route missing on CE.",
                         "investigation_priority": "PRIMARY",
                         "rationale": "Evidence shows route absent; verifying formally.",
-                        "evidence_refs": [ev_id],
+                        "supports": [{"meaning": "Observed route lookup.", "basis_ids": [ev_id]}],
                     }],
                     "critical_unknowns": [],
                     "action": {
@@ -496,8 +497,8 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                         }],
                         "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
                         "purpose": "CONFIRM_MECHANISM",
-                        "hypothesis_refs": ["H1"],
-                        "critical_unknown_refs": ["CU1"],
+                        "hypothesis_ref": "H1",
+                        "investigate_question": "CU1",
                     },
                 })
             assert payload["feedback"].finding_refs, f"No findings: {payload['feedback']}"
@@ -507,7 +508,7 @@ async def test_vertical_ordinary_revision_continues_into_host_bound_verification
                     "ref": "H1",
                     "mechanism": "Route missing on CE.",
                     "rationale": "Finding confirms route is absent.",
-                    "finding_refs": [fid],
+                    "supports": [{"meaning": "Formal route lookup.", "basis_ids": [fid]}],
                 }],
                 "critical_unknowns": [],
                 "action": {

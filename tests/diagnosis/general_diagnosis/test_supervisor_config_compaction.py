@@ -132,12 +132,12 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     assert before["epistemic_state"]["hypotheses"][0]["audits"]
     [hypothesis] = payloads[0]["context_pack"]["epistemic_state"]["hypotheses"]
     assert hypothesis["ref"] == "H1" and hypothesis["mechanism"] == "route filtering"
-    assert "assessment" not in hypothesis and "audits" not in hypothesis
+    assert hypothesis["assessment"] == "SUPPORTED" and "audits" not in hypothesis
     assert "revisions" not in hypothesis
-    assert hypothesis["unknowns"] == ["check route"] and hypothesis["rivals"] == ["H2"]
-    assert "unresolved_preconditions" not in hypothesis
-    [host_state] = payloads[0]["context_pack"]["epistemic_state"]["hypothesis_host_state"]
-    assert host_state["evidence_refs"] == ["ev:state"]
-    assert host_state["explanation_status"] == "INCOMPLETE"
+    assert hypothesis["unresolved_preconditions"] == ["check route"]
+    assert hypothesis["alternative_to"] == ["H2"]
+    assert hypothesis["evidence_refs"] == ["ev:state"]
+    assert hypothesis["explanation_status"] == "INCOMPLETE"
+    view = _compact_diagnosis_view(payloads[0]["context_pack"])
     assert any(row.get("group_type") == "shared_config_evidence"
-               for row in payloads[0]["context_pack"]["evidence_summary"])
+               for row in view["evidence_summary"])

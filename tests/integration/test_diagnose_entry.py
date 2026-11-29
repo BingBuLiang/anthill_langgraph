@@ -3461,24 +3461,48 @@ async def test_p0a_direct_read_guards_and_feedback(
                     for ref in context.read_feedback.evidence_refs:
                         ledger.mark_invalid(ref, "source version superseded")
                 return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
-            if mode == "question-ack" and rev < 4:
-                result = context.question_result
-                assert result is not None and result.requires_disposition
-                assert result.link.question_ref == "q-route"
-                action_payload = {"kind": "READ_NETWORK", "request": read, "investigate_question": "q-route"}
+            if mode == "question-ack":
                 if rev == 1:
-                    turn["question_dispositions"] = []
-                    return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
-                assert payload["admission_feedback"]["code"] == (
-                    "QUESTION_RESULT_DISPOSITION_REQUIRED" if rev == 2
-                    else "INVALID_QUESTION_ANSWER_BASIS"
-                )
-                turn["question_dispositions"] = [{
-                    "outcome": "ANSWERED", "answer": "The route was returned.",
-                    "reason": "The exact route query found the selected route.",
-                    "basis_refs": ["ev:future"] if rev == 2 else list(result.evidence_refs),
-                }]
-                return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
+                    assert context.question_result.requires_disposition
+                    return validate_scripted_turn(schema, payload, turn | {
+                        "question_dispositions": [],
+                        "action": {"kind": "LOAD_SKILL", "request": {
+                            "skill_id": "diagnostic.ospf", "purpose": "Review a competing mechanism.",
+                        }},
+                    })
+                pending = payload["decision_input"]["investigation_focus"]["pending_question_results"]
+                assert [row["question_ref"] for row in pending] == ["q-route"]
+                if rev == 2:
+                    return validate_scripted_turn(schema, payload, turn | {
+                        "question_dispositions": [],
+                        "action": {
+                            "kind": "CONCLUDE", "selected_hypotheses": ["missing"],
+                            "explained_symptoms": ["symptom:1"],
+                            "causal_adequacy": {"rationale": "No grounded basis.", "finding_refs": ["f"]},
+                            "anchors": [{
+                                "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
+                                "evidence_ref": "e", "kind": "NON_CONFIGURATION",
+                                "finding_refs": ["f"], "contribution": "Unproven.",
+                            }],
+                        },
+                    })
+                if rev == 3:
+                    assert payload["admission_feedback"]["code"] == "QUESTION_RESULT_DISPOSITION_REQUIRED"
+                    return validate_scripted_turn(schema, payload, turn | {
+                        "action": {"kind": "READ_NETWORK", "request": read},
+                        "question_dispositions": [{
+                            "question_ref": "q-route", "outcome": "ANSWERED", "answer": "Present.",
+                            "reason": "Test missing basis.", "basis_refs": ["ev:future"],
+                        }],
+                    })
+                assert payload["admission_feedback"]["code"] == "INVALID_QUESTION_ANSWER_BASIS"
+                return validate_scripted_turn(schema, payload, turn | {
+                    "action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."},
+                    "question_dispositions": [{
+                        "question_ref": "q-route", "outcome": "NO_CHANGE",
+                        "reason": "Keep the question open until the evidence is sufficient.",
+                    }],
+                })
             if mode == "invalidated-resample":
                 assert context.epistemic_state.hypotheses[0].ref == "H1"
                 assert context.read_feedback is not None
@@ -3617,9 +3641,8 @@ async def test_p0a_direct_read_guards_and_feedback(
         ]
         assert [code for _, code in rejections] == [
             "QUESTION_RESULT_DISPOSITION_REQUIRED", "INVALID_QUESTION_ANSWER_BASIS",
-            "DIAGNOSIS_READ_ALREADY_OBSERVED",
         ]
-        assert rejections[1][0] < rejections[2][0]
+        assert rejections[0][0] < rejections[1][0]
 
 
 @pytest.mark.parametrize("mode", ["unsupported", "parser-crash", "archive-failure", "ephemeral"])
