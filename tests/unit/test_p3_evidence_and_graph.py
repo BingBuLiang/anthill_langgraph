@@ -15,11 +15,6 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, T
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import CandidateInterpretation
 from anthill.contracts.enums import BudgetResource, ObservationStatus
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    ReadEvidenceAction,
-    RetainEvidenceAction,
-)
 from anthill.contracts.explanation import ExplanationEdgeKind
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -91,117 +86,6 @@ def _setup_access(tmp_path: Path, raw_bytes: bytes) -> tuple[EvidenceAccess, str
         persist_budget=lambda _tx: None,
     )
     return access, obs.observation_id
-
-
-def test_structure_aware_config_block_with_crlf_and_utf8(tmp_path: Path) -> None:
-    cfg = (
-        "hostname CE\r\n"
-        "!\r\n"
-        "interface eth0\r\n"
-        " description 链路-OSPF\r\n"
-        " ip ospf mtu-ignore\r\n"
-        "!\r\n"
-        "router ospf\r\n"
-        " network 10.0.0.0/24 area 0\r\n"
-        "!\r\n"
-    ).encode()
-    access, obs_id = _setup_access(tmp_path, cfg)
-
-    # Line 5 is " ip ospf mtu-ignore" inside interface eth0 block
-    assert access.execute(
-        EvidenceAction(
-            ReadEvidenceAction(
-                operation="read",
-                observation_ids=(obs_id,),
-                stream="stdout",
-                line=5,
-                structure_mode="config_block",
-            )
-        )
-    ) is True
-    fb = access.take_feedback()
-    assert fb is not None
-    windows = fb["windows"]
-    assert isinstance(windows, list) and isinstance(windows[0], dict)
-    win = windows[0]
-    assert win["structure_mode"] == "config_block"
-    assert win["structure_fallback"] is False
-    text = win["text"]
-    assert isinstance(text, str)
-    assert "interface eth0" in text
-    assert "ip ospf mtu-ignore" in text
-    assert "router ospf" not in text
-
-    # Coordinates match raw archive bytes exactly
-    start = win["start_byte"]
-    end = win["end_byte"]
-    assert isinstance(start, int) and isinstance(end, int)
-    assert cfg[start:end].decode("utf-8") == text
-
-    access.delivered(fb, "diagnosis:0")
-    receipt_id = win["receipt_id"]
-    assert isinstance(receipt_id, str)
-    assert access.execute(
-        EvidenceAction(RetainEvidenceAction(operation="retain", receipt_id=receipt_id))
-    ) is True
-    assert len(access.spans()) == 1
-
-
-def test_structure_aware_json_object_and_fallback(tmp_path: Path) -> None:
-    raw = (
-        b'{\n'
-        b'  "interfaces": {\n'
-        b'    "eth0": {\n'
-        b'      "mtu": 1500,\n'
-        b'      "ospfEnabled": true\n'
-        b'    }\n'
-        b'  }\n'
-        b'}\n'
-    )
-    access, obs_id = _setup_access(tmp_path, raw)
-
-    # Line 4 is '"mtu": 1500,' inside "eth0": { ... }
-    assert access.execute(
-        EvidenceAction(
-            ReadEvidenceAction(
-                operation="read",
-                observation_ids=(obs_id,),
-                stream="stdout",
-                line=4,
-                structure_mode="json_object",
-            )
-        )
-    ) is True
-    fb = access.take_feedback()
-    assert fb is not None
-    windows = fb["windows"]
-    assert isinstance(windows, list) and isinstance(windows[0], dict)
-    win = windows[0]
-    assert win["structure_mode"] == "json_object"
-    assert win["structure_fallback"] is False
-    start, end = win["start_byte"], win["end_byte"]
-    assert isinstance(start, int) and isinstance(end, int)
-    assert raw[start:end].decode("utf-8") == win["text"]
-    assert '"mtu": 1500' in str(win["text"])
-
-    # Fallback when json_object is requested on unbalanced/plain text
-    access_plain, obs_plain = _setup_access(tmp_path / "plain", b"plain line without braces\n")
-    assert access_plain.execute(
-        EvidenceAction(
-            ReadEvidenceAction(
-                operation="read",
-                observation_ids=(obs_plain,),
-                stream="stdout",
-                line=1,
-                structure_mode="json_object",
-            )
-        )
-    ) is True
-    fb2 = access_plain.take_feedback()
-    assert fb2 is not None
-    w2 = fb2["windows"]
-    assert isinstance(w2, list) and isinstance(w2[0], dict)
-    assert w2[0]["structure_fallback"] is True
 
 
 def test_epistemic_state_and_explanation_graph_candidate_isolation() -> None:

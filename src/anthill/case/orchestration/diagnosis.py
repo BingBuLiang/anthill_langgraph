@@ -37,7 +37,6 @@ from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
-    known_peer_ips_from_summary,
 )
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
@@ -135,7 +134,7 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
@@ -179,7 +178,6 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, SkillSessionState
 from anthill.network.capabilities import (
     READ_BGP_PEER,
-    READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
     READ_IP_ROUTE,
@@ -228,6 +226,20 @@ class _AdmissionVerdict:
     rejected_hypothesis_refs: tuple[str, ...] = ()
     rejected_fault_targets: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
+
+
+def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
+    if (
+        observation.raw_archive_status != "AVAILABLE"
+        or observation.status is not ObservationStatus.SUCCEEDED
+        or observation.truncated
+    ):
+        return None
+    return next(
+        (ref.digest for ref in observation.raw_output_refs
+         if ref.stream == "stdout" and ref.capture_complete and ref.captured_bytes),
+        None,
+    )
 
 
 def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
@@ -1178,6 +1190,12 @@ async def run_diagnosis(
             scoping_history.extend(tx.scoping_results(case.case_id))
         if scoping_history:
             scoping_result = scoping_history[-1]
+    for observation in committed_observations:
+        if observation.request is not None and (
+            observation.payload.get("config_epoch"), observation.payload.get("state_epoch")
+        ) == (epochs.config_epoch, epochs.state_epoch):
+            if digest := _complete_stdout_digest(observation):
+                raw_reads[diagnosis_read_key(observation.request, epochs)] = digest
     archive_failed = any(o.raw_archive_status == "FAILED" for o in committed_observations)
     uncommitted_read: ReadFeedback | None = None
     read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]] = {}
@@ -1194,6 +1212,7 @@ async def run_diagnosis(
                 refs = tuple(
                     row.evidence_id for row in ledger.active_for_case(case.case_id)
                     if row.observation_id == observation.observation_id
+                    and row.fact.get("kind") != "raw_cli"
                 )
                 if refs:
                     read_evidence[diagnosis_read_key(observation.request, epochs)] = refs
@@ -1752,7 +1771,7 @@ async def run_diagnosis(
                 raise ContractViolation(f"{exc}: {fields}") from exc
             raise
         key = diagnosis_read_key(admitted.request, epochs)
-        if allow_model_raw_output and not proposal.refresh_reason and key in raw_reads:
+        if not proposal.refresh_reason and key in raw_reads:
             raise RawObservationAlreadyAvailable(admitted.request)
         prior = read_results.get(key)
         if not proposal.refresh_reason and prior is not None and (
@@ -2721,72 +2740,22 @@ async def run_diagnosis(
         case, network_context, read_feedback = successor, registered.view, feedback
         if question_result is not None:
             record_question_result(question_result)
-        if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
-            read_evidence[diagnosis_read_key(admitted.request, epochs)] = feedback.evidence_refs
         raw_key = diagnosis_read_key(admitted.request, epochs)
+        if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
+            semantic_refs = tuple(
+                row.evidence_id for row in result.records if row.fact.get("kind") != "raw_cli"
+            )
+            if semantic_refs:
+                read_evidence[raw_key] = semantic_refs
         read_results[raw_key] = feedback
         stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
-        digest = (
-            stdout.digest if stdout and stdout.capture_complete
-            and observation.raw_archive_status == "AVAILABLE"
-            and observation.status.value == "SUCCEEDED" and not observation.truncated else None
-        )
+        digest = _complete_stdout_digest(observation)
         fresh_raw = digest is not None and digest != raw_reads.get(raw_key)
         if digest is not None:
             raw_reads[raw_key] = digest
         else:
             raw_reads.pop(raw_key, None)
 
-        # A summary is a separate authorized, budgeted and archived read.  Keep the
-        # original failure as the feedback even if this optional lookup fails.
-        if (
-            feedback.error_code == "PEER_NOT_FOUND"
-            and role == "diagnosis.general"
-            and assignment is None
-            and budget.available(BudgetResource.NETWORK_READ) > 0
-            and read_seconds() > 0
-        ):
-            summary_observations = InMemoryObservationStore()
-            summary_request = ReadRequest(
-                request_id=f"{admitted.request.request_id}:known-peers",
-                case_id=case.case_id, device=admitted.request.device,
-                operation=READ_BGP_PEER_STATUS,
-                scope=ReadScope(vrf=admitted.request.scope.vrf,
-                                afi_safi=admitted.request.scope.afi_safi),
-                task_ref=admitted.request.task_ref,
-            )
-            summary_gateway = read_gateway(case, summary_observations, role)
-            try:
-                summary_gateway.validate_request(summary_request)
-            except (ContractViolation, PermissionDenied, UnsupportedCapability):
-                pass
-            else:
-                summary_read = AdmittedDiagnosisRead(
-                    summary_request, summary_gateway, summary_observations,
-                )
-                before = deepcopy(budget)
-                previous_budget_revision = budget_revision
-                try:
-                    budget.reserve(summary_read.lease, {BudgetResource.NETWORK_READ: 1})
-                    trace.append(
-                        "known_peers_read_reserved",
-                        {"request_id": summary_request.request_id}, commit=persist_budget,
-                    )
-                except Exception:
-                    budget.__dict__.update(deepcopy(before.__dict__))
-                    budget_revision = previous_budget_revision
-                    raise
-                await commit_read(summary_read, "diagnosis.peer_summary", read_seconds())
-                (summary_observation,) = summary_observations.all_for_case(case.case_id)
-                peers = known_peer_ips_from_summary(summary_observation, summary_request)
-                read_feedback = feedback.model_copy(update={
-                    "known_peer_ips": peers,
-                    "known_peer_observation_id": (
-                        summary_observation.observation_id if peers is not None else None
-                    ),
-                })
-                read_results[raw_key] = read_feedback
-                trace.append("known_peers_feedback", read_feedback.model_dump(mode="json"))
         return fresh_raw and allow_model_raw_output and bool(stdout and stdout.captured_bytes)
 
     async def delegate_scoping(proposal: ScopingProposal) -> None:

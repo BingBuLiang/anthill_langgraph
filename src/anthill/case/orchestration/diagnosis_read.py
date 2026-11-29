@@ -2,7 +2,6 @@
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from ipaddress import ip_address
 
 from anthill.case.admission import reservation_key
 from anthill.case.budget import BudgetLedger
@@ -54,39 +53,6 @@ class AdmittedDiagnosisRead:
                 if observation.query_dispatched is not None else None if adapter_calls else 0
             ),
         ), result
-
-
-def known_peer_ips_from_summary(observation, request: ReadRequest) -> tuple[str, ...] | None:
-    """Extract only a fully parsed, complete, same-scope summary; None means unavailable."""
-    if (
-        not observation.matches_request(request)
-        or observation.status.value != "SUCCEEDED"
-        or observation.normalization_status != "READY"
-        or observation.raw_archive_status == "FAILED"
-        or observation.truncated
-    ):
-        return None
-    payload = observation.payload
-    if (
-        payload.get("vrf") != request.scope.vrf
-        or payload.get("afi_safi") != f"{request.scope.afi_safi}-unicast"
-        or payload.get("completeness") != "COMPLETE"
-        or not isinstance(payload.get("peers"), list)
-    ):
-        return None
-    peers = []
-    for row in payload["peers"]:
-        if not isinstance(row, dict) or not isinstance(row.get("peer"), str):
-            return None
-        try:
-            address = ip_address(row["peer"])
-        except ValueError:
-            return None
-        expected = {"ipv4": 4, "ipv6": 6}.get(request.scope.afi_safi)
-        if address.version != expected or str(address) != row["peer"]:
-            return None
-        peers.append(row["peer"])
-    return tuple(sorted(set(peers)))
 
 
 class RawObservationAlreadyAvailable(ContractViolation):

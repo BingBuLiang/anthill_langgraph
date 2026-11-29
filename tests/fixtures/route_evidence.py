@@ -26,7 +26,6 @@ warning / 反例形状（同一次实测）：
 
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_IP_ROUTE
-from anthill.network.frr import compile_read, parse_read
 
 # --------------------------------------------------------------------------- #
 # 逐 Peer BGP 路由视图
@@ -244,8 +243,3 @@ def ip_route_request(
         scope=ReadScope(vrf=vrf, afi_safi=afi_safi, table=table),
         args={"prefix": prefix, "semantics": semantics},
     )
-
-
-def parse_route_fixture(request: ReadRequest, raw: bytes) -> dict:
-    r"""真实生产解析器：编译请求 → 解释回显载荷（不手造事实）。"""
-    return parse_read(compile_read(request), raw)

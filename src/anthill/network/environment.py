@@ -125,7 +125,6 @@ class LabEnvironment:
     engine_id: str | None = None
     timeout: float = 20.0
     docker_cli: str | None = None
-    raw_only_operations: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(
@@ -169,10 +168,6 @@ class LabEnvironment:
             docker_endpoint=validate_docker_endpoint(resolved["ANTHILL_DOCKER_ENDPOINT"]),
             engine_id=engine_id,
             docker_cli=docker_cli,
-            raw_only_operations=frozenset(
-                name.strip() for name in resolved.get("ANTHILL_RAW_ONLY_OPERATIONS", "").split(",")
-                if name.strip()
-            ),
         )
 
     def transport(self) -> DockerExecTransport:
@@ -199,7 +194,6 @@ class LabEnvironment:
             topology=ContainerlabTopology(self.lab_name, devices),
             transport=transport,
             engine_id=engine_id,
-            raw_only_operations=self.raw_only_operations,
             snapshot=LabSnapshot.at_attach(
                 self.lab_name, engine_id or self.docker_endpoint, datetime.now(UTC)
             ),
@@ -222,7 +216,6 @@ class ContainerlabSession:
     engine_id: str | None = None
     snapshot: LabSnapshot | None = None
     raw_outputs: RawOutputStore | None = None
-    raw_only_operations: frozenset[str] = frozenset()
     capability_probe_issues: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -236,7 +229,6 @@ class ContainerlabSession:
         r"""构造只读网关适配器。"""
         return ContainerlabReadGateway(
             self.topology, self.transport, self.snapshot, raw_outputs=self.raw_outputs,
-            raw_only_operations=self.raw_only_operations,
         )
 
     async def probe_device_capabilities(
@@ -246,10 +238,8 @@ class ContainerlabSession:
         """Non-intrusive read-only precheck of FRR BGP daemon availability per node.
 
         Only probes devices in ``devices`` (when provided) so Case authorization
-        boundaries are respected. Only marks probe operations as UNSUPPORTED when the
-        container explicitly reports that bgpd/vtysh is absent or not running;
-        timeouts or unprobed errors stay UNKNOWN. The BGP summary does not attest
-        zebra or kernel route capabilities.
+        boundaries are respected. The probe uses transport status and exit code.
+        The BGP summary probe covers BGP daemon availability.
         """
         probe_ops = (
             "READ_BGP_PEER_STATUS",
@@ -297,21 +287,9 @@ class ContainerlabSession:
             except (OSError, LabConfigurationError) as exc:
                 issues[device] = type(exc).__name__
                 continue
-            text = (
-                (capture.stdout + b"\n" + capture.stderr)
-                .decode("utf-8", errors="replace")
-                .lower()
-            )
             if capture.status == "SUCCESS" and capture.exit_code == 0:
                 caps.setdefault(device, {}).update({op: "SUPPORTED" for op in probe_ops})
                 issues.pop(device, None)
-            elif (
-                "failed to connect to any daemons" in text
-                or "bgpd is not running" in text
-                or "executable file not found" in text
-            ):
-                caps.setdefault(device, {}).update({op: "UNSUPPORTED" for op in probe_ops})
-                issues[device] = "FRR_BGP_PROBE_UNSUPPORTED"
             else:
                 issues[device] = f"PROBE_{capture.status}_EXIT_{capture.exit_code}"
         return replace(

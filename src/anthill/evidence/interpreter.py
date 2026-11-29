@@ -22,7 +22,6 @@ Step 2 / 2-c：一次观测可以派生**多条**事实草稿（配置语义切�
 
 import hashlib
 import json
-import logging
 
 from pydantic import ValidationError
 
@@ -155,13 +154,19 @@ class ObservationInterpreter:
             return InterpretationResult(
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
             )
-        if request.operation == READ_CLI or observation.operation == READ_CLI:
+        unparsed = (
+            request.operation == READ_CLI
+            or observation.normalization_status == "NOT_ATTEMPTED"
+        )
+        if unparsed:
             if observation.status is not ObservationStatus.SUCCEEDED:
                 status = {
                     ObservationStatus.PERMISSION_DENIED: EvidenceReadStatus.BLOCKED,
                     ObservationStatus.UNSUPPORTED: EvidenceReadStatus.UNSUPPORTED,
                 }.get(observation.status, EvidenceReadStatus.ERROR)
                 return InterpretationResult(status=status, error_code=observation.error_code)
+            if request.operation != READ_CLI and not observation.raw_output_refs:
+                return InterpretationResult(status=EvidenceReadStatus.INCOMPLETE)
             coverage = Coverage(
                 domain=f"cli:{observation.device}:{observation.observation_id}",
                 completeness=(CoverageCompleteness.PARTIAL if observation.truncated
@@ -174,7 +179,9 @@ class ObservationInterpreter:
                 case_id=observation.case_id,
                 subject_key=f"cli:{observation.device}:{observation.observation_id}",
                 fact={"kind": "raw_cli", "device": observation.device,
-                      "command": request.args.get("command"),
+                      "command": request.args.get("command") or observation.payload.get("command"),
+                      **({"source_operation": request.operation}
+                         if request.operation != READ_CLI else {}),
                       "raw_output_refs": [ref.model_dump(mode="json")
                                           for ref in observation.raw_output_refs]},
                 coverage=coverage,
@@ -192,31 +199,9 @@ class ObservationInterpreter:
                 initiator=observation.initiator, executor=observation.executor,
                 task_ref=observation.task_ref,
             )
-            # A registered CLI interpreter may enrich the raw evidence, but parser
-            # absence or malformed output must never suppress the observation itself.
-            enriched = ()
-            if observation.normalization_status in {"READY", "PARTIAL"}:
-                try:
-                    capability = self._capabilities.get(READ_CLI)
-                    result = capability.interpret_payload(request, observation.payload)
-                    if not observation.truncated or all(
-                        item.completeness is not CoverageCompleteness.COMPLETE
-                        for item in (result.coverage, *(draft.coverage for draft in result.evidence))
-                        if item is not None
-                    ):
-                        enriched = tuple(
-                            self._bind_record(observation, capability, draft)
-                            for draft in result.evidence
-                        )
-                except UnsupportedCapability:
-                    pass
-                except Exception:
-                    logging.getLogger(__name__).warning(
-                        "Optional CLI parser failed for observation %s", observation.observation_id,
-                        exc_info=True,
-                    )
-            return InterpretationResult(status=EvidenceReadStatus.ACQUIRED,
-                                        coverage=coverage, records=(record, *enriched))
+            return InterpretationResult(
+                status=EvidenceReadStatus.ACQUIRED, coverage=coverage, records=(record,),
+            )
         if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
             return InterpretationResult(
                 status=(EvidenceReadStatus.UNSUPPORTED
@@ -236,10 +221,6 @@ class ObservationInterpreter:
             return InterpretationResult(
                 status=status,
                 error_code=observation.error_code,
-            )
-        if observation.normalization_status == "NOT_ATTEMPTED":
-            return InterpretationResult(
-                status=EvidenceReadStatus.INCOMPLETE, error_code=observation.normalization_error,
             )
         if observation.error_code is not None and not partial:
             raise ObservationProcessingError(observation.observation_id, "unexpected tool error")

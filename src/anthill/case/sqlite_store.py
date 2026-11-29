@@ -153,16 +153,6 @@ class SQLiteDomainStore:
             raise RawOutputError("RAW_OUTPUT_SELECT_BYTE_RANGE_OR_LINE")
         return replace(window, observation_id=observation_id, ref=ref)
 
-    def read_raw_line_windows(
-        self, case: CaseRecord, observation_id: str, stream: OutputStream, *,
-        line: int, contexts: tuple[tuple[int, int], ...], account: Callable[[int], None],
-    ) -> tuple[RawOutputWindow, ...]:
-        _, ref = self.authorized_raw_ref(case, observation_id, stream)
-        windows = self.raw_outputs(case.case_id).read_line_windows(
-            ref.digest, ref.captured_bytes, line, contexts, account=account,
-        )
-        return tuple(replace(window, observation_id=observation_id, ref=ref) for window in windows)
-
     def search_raw_output(
         self, case: CaseRecord, observation_id: str, stream: OutputStream,
         needle: bytes, start: int, end: int, *, account: Callable[[int], None],

@@ -200,11 +200,9 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     def finish(payload):
         pack = payload["context_pack"]
         (evidence,) = pack["evidence_summary"]
-        (relation,) = pack["network_context"]["relevant_relations"]
         return {
             "return_result": {
                 "summary": "CE's BGP summary identifies a peer at 192.0.2.2.",
-                "relation_refs": [relation["relation"]["relation_id"]],
                 "evidence_refs": [evidence["evidence_id"]],
                 "observation_refs": [evidence["observation_id"]],
                 "unresolved": ["Whether the peer exchanged a route covering 203.0.113.78."],
@@ -216,7 +214,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
         return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
     def reused(payload):
-        assert "DIAGNOSIS_READ_ALREADY_OBSERVED" in dumps(payload["admission_feedback"])
+        assert "RAW_OBSERVATION_ALREADY_AVAILABLE" in dumps(payload["admission_feedback"])
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The existing sample already covers the peer inventory."}}
 
     model = Model([{"read_network": BGP_READ}, finish], [first_gda, reused])
@@ -235,10 +233,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["device_capabilities"]["CE"][READ_BGP_PEER_STATUS] == "SUPPORTED"
     assert pack["remaining_budget"]["NETWORK_READ"] == 6  # One probe, one observation.
     assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 13
-    assert "192.0.2.2" in dumps(pack["evidence_summary"])
-    assert pack["network_context"]["relevant_relations"][0]["relation"]["origin"] == (
-        "OBSERVATION_DERIVED"
-    )
+    assert pack["evidence_summary"][0]["fact"]["kind"] == "raw_cli"
+    assert not pack["network_context"]["relevant_relations"]
     assert pack["scoping_result"]["findings"]["summary"].startswith("CE's BGP summary")
     assert pack["scoping_result"]["unresolved"]
     assert event_rows(result, "scoping_started")[0]["parent_action_id"] is None
@@ -533,7 +529,7 @@ async def test_deterministic_discovery_cost_and_material_carry_forward(
     fake_docker,
 ):
     def finish(payload):
-        assert "DIAGNOSIS_READ_ALREADY_OBSERVED" in payload["admission_feedback"]
+        assert "RAW_OBSERVATION_ALREADY_AVAILABLE" in payload["admission_feedback"]
         assert payload["context_pack"]["evidence_summary"]
         return {"return_result": {"summary": "Use current peer evidence.", "unresolved": ["RIB"]}}
 

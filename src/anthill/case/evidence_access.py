@@ -3,8 +3,7 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from json import dumps, loads
-from typing import Literal
+from json import dumps
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -705,7 +704,9 @@ class EvidenceAccess:
             filters["device"] = filters["device"].upper()
         with self.store.transaction(write=False) as tx:
             page = tx.observation_page(case.case_id, offset, filters)
-            evidence = tx.evidence(case.case_id)[:12]
+            evidence = tuple(
+                row for row in tx.evidence(case.case_id) if row.fact.get("kind") != "raw_cli"
+            )[:12]
             findings = tx.findings(case.case_id)[-12:]
         policy = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations),
@@ -745,7 +746,7 @@ class EvidenceAccess:
                 (item for item in tx.evidence(case.case_id, include_invalid=True)
                  if item.evidence_id == evidence_id), None,
             )
-            if row is None:
+            if row is None or row.fact.get("kind") == "raw_cli":
                 raise ContractViolation("NORMALIZED_EVIDENCE_NOT_FOUND")
             origin = tx.observation(case.case_id, row.observation_id)
             active = not tx.invalidations(case.case_id, row.evidence_id)
@@ -1124,7 +1125,6 @@ class EvidenceAccess:
                 details["retained_text_omitted"] = True
             return details, 0, candidate
 
-        structure_meta: dict[str, JsonValue] = {}
         if span:
             window = read(byte_range=(span.start_byte, span.end_byte))
             if sha256(window.data).hexdigest() != span.slice_digest:
@@ -1133,146 +1133,14 @@ class EvidenceAccess:
             window = read(byte_range=inner.byte_range)
         else:
             assert isinstance(inner, ReadEvidenceAction)
-            if (mode := inner.structure_mode) == "config_block" or mode == "json_object":
-                assert inner.line is not None
-                probe, target, plain = self.store.read_raw_line_windows(
-                    self.case(), row.observation_id, ref.stream, line=inner.line,
-                    contexts=((max(inner.before, 20), max(inner.after, 40)),
-                              (0, 0), (inner.before, inner.after)),
-                    account=account,
-                )
-                window, fallback = self._structured_window(
-                    probe, target, plain, mode=mode, capacity=capacity,
-                )
-                structure_meta = {
-                    "structure_mode": inner.structure_mode,
-                    "structure_fallback": fallback,
-                }
-            else:
-                window = read(line=inner.line, before=inner.before, after=inner.after)
+            window = read(line=inner.line, before=inner.before, after=inner.after)
         result, used = self._window(row, ref, window, capacity)
-        if structure_meta:
-            result.update(structure_meta)
         return {"windows": [result], "span_id": getattr(inner, "span_id", None),
                 "verified_bytes": ref.captured_bytes}, used, None
 
-    @staticmethod
-    def _structured_window(
-        probe: RawOutputWindow,
-        target: RawOutputWindow,
-        plain: RawOutputWindow,
-        *,
-        mode: Literal["config_block", "json_object"],
-        capacity: int,
-    ) -> tuple[RawOutputWindow, bool]:
-        """Expand a bounded structural window while preserving exact raw archive coordinates."""
-        rel_target = target.start_byte - probe.start_byte
-        assert probe.start_line is not None
-        raw = probe.data
-        if not (0 <= rel_target < len(raw)):
-            return plain, True
-
-        if mode == "config_block":
-            lines = raw.splitlines(keepends=True)
-            offsets: list[tuple[int, int, bytes]] = []
-            pos = 0
-            for ln in lines:
-                offsets.append((pos, pos + len(ln), ln))
-                pos += len(ln)
-            target_idx = next(
-                (i for i, (s, e, _) in enumerate(offsets) if s <= rel_target < e), None
-            )
-            if target_idx is None:
-                return plain, True
-
-            def _is_top_header(ln: bytes) -> bool:
-                stripped = ln.rstrip(b"\r\n")
-                return bool(stripped) and stripped != b"!" and not stripped[:1].isspace()
-
-            start_idx = target_idx
-            while start_idx > 0 and not _is_top_header(offsets[start_idx][2]):
-                if offsets[start_idx][2].strip() == b"!":
-                    break
-                start_idx -= 1
-            if not _is_top_header(offsets[start_idx][2]):
-                return plain, True
-
-            end_idx = target_idx + 1
-            while end_idx < len(offsets):
-                ln = offsets[end_idx][2]
-                if ln.strip() == b"!" or _is_top_header(ln):
-                    break
-                end_idx += 1
-            s_byte = offsets[start_idx][0]
-            e_byte = offsets[end_idx - 1][1]
-            if 0 < e_byte - s_byte <= capacity:
-                return replace(
-                    probe,
-                    start_byte=probe.start_byte + s_byte,
-                    start_line=probe.start_line + start_idx,
-                    data=raw[s_byte:e_byte],
-                ), False
-            return plain, True
-
-        # mode == "json_object"
-        open_pos = rel_target
-        while open_pos >= 0 and raw[open_pos : open_pos + 1] not in {b"{", b"["}:
-            open_pos -= 1
-        if open_pos < 0:
-            return plain, True
-        open_ch = raw[open_pos : open_pos + 1]
-        close_ch = b"}" if open_ch == b"{" else b"]"
-        depth = 0
-        in_str = False
-        escaped = False
-        end_pos = None
-        for idx in range(open_pos, len(raw)):
-            ch = raw[idx : idx + 1]
-            if escaped:
-                escaped = False
-                continue
-            if ch == b"\\" and in_str:
-                escaped = True
-                continue
-            if ch == b'"':
-                in_str = not in_str
-                continue
-            if in_str:
-                continue
-            if ch == open_ch:
-                depth += 1
-            elif ch == close_ch:
-                depth -= 1
-                if depth == 0:
-                    end_pos = idx + 1
-                    break
-        if end_pos is not None and 0 < end_pos - open_pos <= capacity:
-            prefix_lines = raw[:open_pos].count(b"\n")
-            return replace(
-                probe,
-                start_byte=probe.start_byte + open_pos,
-                start_line=probe.start_line + prefix_lines,
-                data=raw[open_pos:end_pos],
-            ), False
-        return plain, True
-
 
 def _substantive_text(text: str) -> bool:
-    try:
-        pending = [loads(text)]
-    except RecursionError:
-        return False
-    except ValueError:
-        return any(not char.isspace() and char not in '[]{},:"' for char in text)
-    while pending:
-        value = pending.pop()
-        if isinstance(value, dict):
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
-        elif value not in ("", None):
-            return True
-    return False
+    return any(not char.isspace() and char not in '[]{},:"' for char in text)
 
 
 def _access_code(exc: Exception) -> str:

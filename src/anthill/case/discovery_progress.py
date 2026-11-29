@@ -85,6 +85,13 @@ def record_attempt(
         ObservationStatus.UNSUPPORTED: ContextBlockReason.NO_SUPPORTED_CAPABILITY,
     }.get(observation.status)
     if (
+        observation.status is ObservationStatus.SUCCEEDED
+        and observation.normalization_status == "NOT_ATTEMPTED"
+        and observation.raw_output_refs
+    ):
+        # Repeating this query cannot turn an archived capture into a semantic fact.
+        stop_reason = ContextBlockReason.NO_PROGRESS
+    if (
         stop_reason is None
         and not gained_context
         and previous is not None

@@ -279,9 +279,9 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     assert all(obs.raw_archive_status == "AVAILABLE" for obs in cli_observations)
     assert all(obs.normalization_status == "UNSUPPORTED" for obs in cli_observations)
 
-    # Both raw CLI reads are directly citable alongside structured evidence.
-    cli_ids = {obs.observation_id for obs in cli_observations}
-    assert {row.observation_id for row in evidence if row.capability == READ_CLI} == cli_ids
+    assert {row.observation_id for row in evidence if row.fact["kind"] == "raw_cli"} == {
+        obs.observation_id for obs in observations
+    }
     assert len(spans) == 1
     linked_accesses = [e["payload"]["question_result"] for e in result.diagnosis_trace
                        if e["kind"] == "evidence_access" and "question_result" in e["payload"]]

@@ -20,19 +20,14 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
-    EvidenceReadStatus,
-    NegativeProofStatus,
     ObservationStatus,
 )
 from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
-    BgpRouteCapability,
-    CapabilityRegistry,
     containerlab_capabilities,
 )
 from anthill.network.containerlab import DockerExecTransport, LabConfigurationError
@@ -192,89 +187,15 @@ async def test_connect_checks_engine_and_discovers_lab_nodes(
     assert calls[1][8] == "--format"
 
 
-async def test_route_read_reaches_existing_evidence_pipeline(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    fake_docker.configure(scenario(stdout=route_json()))
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    )
-    session = await environment.connect()
-
-    capabilities = CapabilityRegistry(
-        [
-            BgpRouteCapability(
-                parser_version="containerlab-frr-v1",
-                semantic_model_version="bgp-1",
-                negative_proof=NegativeProofStatus.CLOSED_WORLD,
-            )
-        ]
-    )
-    case = CaseRecord(
-        case_id="case-1",
-        task=TaskContract(
-            question="is 10.10.10.0/24 reachable?",
-            goal=DiagnosisGoal.single_symptom("10.10.10.0/24 unreachable"),
-            readable_devices=frozenset({"CE"}),
-        ),
-    )
-    observations = InMemoryObservationStore()
-    gateway = session.gateway(
-        case=case,
-        capabilities=capabilities,
-        observations=observations,
-        # 显式的测试策略：本用例只验证"路由读取能进入既有证据管道"，
-        # 所以把已注册能力整集作为可读集合（生产装配传任务契约白名单，
-        # 见 SDO-P0.4 / 审计 R-10：权限策略不再有"漏传即全量"的默认值）。
-        permissions=ReadPermissionPolicy(set(capabilities.operations)),
-    )
-    request = route_request()
-
-    observation = await gateway.read(request)
-
-    assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
-    assert observation.device == "CE"
-    assert observations.get(observation.observation_id) == observation
-
-    # Docker argv：exec 使用 inspect 核对的容器 ID，命令为固定模板。
-    calls = fake_docker.calls()
-    assert calls[2][2:5] == ["inspect", "--type", "container"]
-    assert calls[2][-1] == f"clab-{LAB}-ce"
-    assert calls[3] == [
-        "--host",
-        ENDPOINT,
-        "exec",
-        CONTAINER_ID,
-        "vtysh",
-        "-d",
-        "bgpd",
-        "-c",
-        "show bgp vrf default ipv4 unicast 10.10.10.0/24 longer-prefixes json",
-    ]
-
-    result = ObservationInterpreter(capabilities).interpret_result(request, observation)
-    assert result.status is EvidenceReadStatus.ACQUIRED
-    assert len(result.records) == 1
-    # /24 是真实网络前缀 → EXACT_PREFIX 证明域（身份域 + 查询语义段）。
-    assert result.records[0].subject_key == json.dumps(
-        ["BGP_ROUTE", "CE", "default", "ipv4", "loc_rib", "10.10.10.0/24", "exact_prefix"],
-        separators=(",", ":"),
-    )
-    assert result.records[0].fact == {
-        "prefix": "10.10.10.0/24", "present": True, "observed_prefixes": ["10.10.10.0/24"],
-    }
-    # 接入快照标签必须进入证据版本锚点，否则 L2 适用性检查会判为“版本未知”。
-    assert session.snapshot is not None
-    assert result.records[0].version.config_epoch == session.snapshot.config_epoch
-    assert result.records[0].version.state_epoch == session.snapshot.state_epoch
-
-
 async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monkeypatch) -> None:
     fake_docker.configure(scenario(stdout=summary_json()))
     environment = LabEnvironment.from_env(
         dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     )
-    session = await environment.connect()
+    from anthill.network.raw_outputs import RawOutputStore
+
+    archive = RawOutputStore(tmp_path / "raw", "case-1")
+    session = (await environment.connect()).with_raw_outputs(archive)
     request = ReadRequest(
         request_id="summary-1",
         case_id="case-1",
@@ -286,11 +207,11 @@ async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monke
     observation = await session.adapter().read(request)
 
     assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
-    assert observation.payload["peers"] == [
-        {"peer": "192.0.2.2", "remote_as": 65001, "state": "Established"},
-        {"peer": "192.0.2.6", "remote_as": 65002, "state": "Active"},
-    ]
-    assert observation.payload["completeness"] == "COMPLETE"
+    assert observation.normalization_status == "NOT_ATTEMPTED"
+    stdout = next(ref for ref in observation.raw_output_refs if ref.stream == "stdout")
+    assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes).data == (
+        summary_json().encode()
+    )
     assert fake_docker.calls()[-1][-2:] == [
         "-c",
         "show bgp vrf default ipv4 unicast summary json",
@@ -304,7 +225,10 @@ async def test_peer_detail_reads_one_container_frr_session(
     environment = LabEnvironment.from_env(
         dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     )
-    session = await environment.connect()
+    from anthill.network.raw_outputs import RawOutputStore
+
+    archive = RawOutputStore(tmp_path / "raw", "case-1")
+    session = (await environment.connect()).with_raw_outputs(archive)
     request = ReadRequest(
         request_id="peer-1",
         case_id="case-1",
@@ -317,38 +241,12 @@ async def test_peer_detail_reads_one_container_frr_session(
     observation = await session.adapter().read(request)
 
     assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
-    assert observation.payload["peer"] == "192.0.2.2"
-    assert observation.payload["bgp_state"] == "Established"
-    assert observation.payload["completeness"] == "COMPLETE"
-    # 精确查询必须只查一个邻居：命令里带着被请求的地址，而不是先枚举再挑。
+    assert observation.normalization_status == "NOT_ATTEMPTED"
+    stdout = next(ref for ref in observation.raw_output_refs if ref.stream == "stdout")
+    assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes).data == (
+        peer_detail_json().encode()
+    )
     assert fake_docker.calls()[-1][-2:] == ["-c", "show bgp neighbors 192.0.2.2 json"]
-
-
-async def test_peer_detail_for_another_peer_is_not_normalized(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    fake_docker.configure(scenario(stdout=peer_detail_json("192.0.2.9")))
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    )
-    session = await environment.connect()
-    request = ReadRequest(
-        request_id="peer-1",
-        case_id="case-1",
-        device="ce",
-        operation=READ_BGP_PEER,
-        scope=ReadScope(vrf="default", afi_safi="ipv4"),
-        args={"peer": "192.0.2.2"},
-    )
-
-    observation = await session.adapter().read(request)
-
-    # 回显讲的是另一个邻居：记为回显不可识别，绝不把它当成目标 Peer 的状态。
-    assert observation.status is ObservationStatus.SUCCEEDED
-    assert observation.error_code is None
-    assert observation.normalization_status == "FAILED"
-    assert observation.normalization_error == "DEVICE_OUTPUT_UNRECOGNISED"
-    assert "peer" not in observation.payload
 
 
 async def test_missing_container_is_an_execution_failure(
@@ -516,21 +414,22 @@ async def test_default_lab_gateway_distinguishes_access_capability_and_parameter
 
 
 @pytest.mark.parametrize(
-    "mode", ["timeout", "truncated", "command-failed", "not-captured", "empty"],
+    "mode", ["timeout", "truncated", "command-failed", "not-captured", "opaque", "empty"],
 )
-async def test_transport_archives_actual_capture_before_normalization(
+async def test_transport_archives_actual_capture(
     tmp_path, fake_docker, monkeypatch, mode,
 ) -> None:
     from anthill.network.adapters.containerlab import ContainerlabReadGateway
     from anthill.network.raw_outputs import RawOutputStore
 
-    prefix = b"\x1b[0m\r\n\xff"
+    prefix = b"% warning\r\n\x1b[0m\r\n\xff"
     raw = prefix * 512 if mode == "truncated" else prefix
     options = {
         "timeout": {"stdout_hex": raw.hex(), "post_delay": 5},
         "truncated": {"stdout_hex": raw.hex()},
         "command-failed": {"stderr_hex": raw.hex(), "code": 1},
         "not-captured": {},
+        "opaque": {"stdout_hex": raw.hex()},
         "empty": {},
     }[mode]
     fake_docker.configure(scenario() | {"exec": options})
@@ -553,7 +452,7 @@ async def test_transport_archives_actual_capture_before_normalization(
         monkeypatch.setattr(DockerExecTransport, "exec_read_only", not_started)
     gateway = ContainerlabReadGateway(
         session.topology, transport, session.snapshot,
-        raw_outputs=output_store, raw_only_operations=frozenset({"READ_BGP_ROUTE"}),
+        raw_outputs=output_store,
     )
     observation = await gateway.read(route_request())
     assert observation.normalization_status in {"NOT_ATTEMPTED", "UNSUPPORTED"}
@@ -579,7 +478,7 @@ async def test_transport_archives_actual_capture_before_normalization(
     else:
         assert observation.status is ObservationStatus.SUCCEEDED
         assert {name: window.data for name, window in streams.items()} == {
-            "stdout": b"", "stderr": b"",
+            "stdout": raw if mode == "opaque" else b"", "stderr": b"",
         }
         assert all(ref.capture_complete is True for ref in observation.raw_output_refs)
-        assert len(output_store.digests()) == 1
+        assert len(output_store.digests()) == (2 if mode == "opaque" else 1)

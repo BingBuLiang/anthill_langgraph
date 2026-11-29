@@ -73,7 +73,7 @@ Distinguish observed facts, inferred relationships, configuration conditions, mo
 
 Interpret evidence within its observation scope, semantics, coverage, and validity.
 
-Ground candidate interpretations in available evidence. A successful READ_CLI produces raw CLI Evidence that can be cited directly, even without a parser; use evidence access when you need to inspect its text. Parsers and deterministic verification are optional enhancements, not prerequisites for CONCLUDE.
+Ground candidate interpretations in available evidence. Device reads return raw observations. Use evidence access to inspect the archived text and cite the relevant receipts or retained spans. A successful command confirms collection; establish what its output supports before committing a finding.
 
 Use unverified observations as investigative leads without treating them as authoritative facts.
 

@@ -34,13 +34,10 @@ from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceReco
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
-    DeviceConfigCapability,
 )
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,
-    compile_read,
-    parse_read,
 )
 from anthill.verification.args import PolicyEvaluatesToArgs
 from anthill.verification.checkers.core import EvidenceBundle
@@ -117,41 +114,6 @@ _RAW_WITHOUT_OBJECTS = (
 # --------------------------------------------------------------------------- #
 # 1. 无生产者：DeviceConfigCapability 只签发 EXPLICIT_CONFIG
 # --------------------------------------------------------------------------- #
-
-
-def test_device_config_never_emits_default_derived() -> None:
-    """有语义对象时全部草稿 origin 恒为 EXPLICIT_CONFIG，绝不混入 DEFAULT_DERIVED。"""
-    cap = DeviceConfigCapability(
-        parser_version=CONFIG_PARSER_VERSION,
-        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-    )
-    payload = parse_read(compile_read(_config_request()), _RAW_WITH_OBJECTS)
-
-    result = cap.interpret_payload(_config_request(), payload)
-
-    assert result.evidence, "fixture must produce at least one config evidence draft"
-    assert all(draft.origin is EvidenceOrigin.EXPLICIT_CONFIG for draft in result.evidence)
-    assert all(
-        draft.origin is not EvidenceOrigin.DEFAULT_DERIVED for draft in result.evidence
-    )
-
-
-def test_absent_semantic_object_yields_no_evidence_not_a_default() -> None:
-    """配置里没有可识别语义对象时产出**零证据**：缺席不会凭空造 DEFAULT_DERIVED。"""
-    cap = DeviceConfigCapability(
-        parser_version=CONFIG_PARSER_VERSION,
-        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-    )
-    payload = parse_read(compile_read(_config_request()), _RAW_WITHOUT_OBJECTS)
-
-    result = cap.interpret_payload(_config_request(), payload)
-
-    # status/coverage 保留（观测本身成功），但没有任何“默认值”证据草稿。
-    assert result.evidence == ()
-    assert result.coverage is not None
-    assert not any(
-        draft.origin is EvidenceOrigin.DEFAULT_DERIVED for draft in result.evidence
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -235,44 +197,3 @@ def test_absent_explicit_config_stays_unknown_not_false() -> None:
 # --------------------------------------------------------------------------- #
 # 3. Phase 5 决策记录：真实 FRR 缺省（route-map 隐式拒绝）的切片显式 DEFERRED
 # --------------------------------------------------------------------------- #
-def test_default_derived_slice_is_explicitly_deferred_closed_world_unmet() -> None:
-    """真实 FRR 缺省候选不能签发 DEFAULT_DERIVED——第 5 条前置结构性不可证。
-
-    候选缺省：FRR/BGP 的 **route-map 隐式拒绝**（某条 route-map 的所有 sequence
-    都不匹配输入时，按受信语义模型落到 `default_action=DENY`，见
-    `frr_bgp_import_prefix_exact_v1.yaml` 与 `policy._evaluate`）。
-
-    六条前置中拦路的正是**第 5 条（负向前提闭合）**：`DeviceConfigCapability` 的
-    `negative_proof` 是 ClassVar 恒为 `OPEN_WORLD`（结构性不可配，见 Step 2-a 设计
-    “不为配置读取声明 CLOSED_WORLD”），因此即便一次 `COMPLETE` 的全量配置读，产出
-    的每条证据草稿与整体覆盖的负向证明仍是 `OPEN_WORLD`——“没匹配到某条 sequence”
-    **不能**证明“不存在那条 sequence”，也就不能据此触发缺省推导。
-
-    故 Phase 5 结论为**显式 DEFERRED**：不新增任何 `DEFAULT_DERIVED` 生产者；
-    真实缺省由消费侧受信语义模型兑现（不需要也不允许把“配置缺失”误写成缺省证据），
-    直到有可信缺省行为模型 + 确定性规则 + `COMPLETE∧CLOSED_WORLD` 全部同时成立。
-    本用例机器钉住其中结构性的一条，防止未来靠“完整性替换闭域”静默降级。
-    """
-    cap = DeviceConfigCapability(
-        parser_version=CONFIG_PARSER_VERSION,
-        semantic_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
-    )
-    # 结构性拦路虎：负向证明恒为 OPEN_WORLD，且是不可配置的 ClassVar。
-    assert cap.negative_proof is NegativeProofStatus.OPEN_WORLD
-
-    payload = parse_read(compile_read(_config_request()), _RAW_WITH_OBJECTS)
-    result = cap.interpret_payload(_config_request(), payload)
-
-    # 即便全量 COMPLETE 读，证据草稿与整体覆盖的负向证明仍是 OPEN_WORLD
-    # （完整性 ≠ 闭域；“完整看到配置”不赋予“证明不存在”的能力）。
-    assert result.coverage.completeness is CoverageCompleteness.COMPLETE
-    assert result.coverage.negative_proof is NegativeProofStatus.OPEN_WORLD
-    assert all(
-        draft.coverage.negative_proof is NegativeProofStatus.OPEN_WORLD
-        for draft in result.evidence
-    )
-    assert result.evidence, "fixture must produce at least one config evidence draft"
-    assert all(draft.origin is EvidenceOrigin.EXPLICIT_CONFIG for draft in result.evidence)
-    assert not any(
-        draft.origin is EvidenceOrigin.DEFAULT_DERIVED for draft in result.evidence
-    )

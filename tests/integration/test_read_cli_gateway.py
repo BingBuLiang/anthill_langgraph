@@ -20,14 +20,10 @@ from anthill.contracts.evidence_access import (
     ReadEvidenceAction,
     RetainEvidenceAction,
 )
-from anthill.contracts.evidence import Coverage
-from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
-    CapabilityEvidenceDraft,
-    CapabilityReadResult,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
     containerlab_capabilities,
@@ -183,39 +179,7 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     assert forged_result.status is EvidenceReadStatus.ACQUIRED
     assert forged_result.records[0].fact["kind"] == "raw_cli"
 
-    class Parser:
-        operation = READ_CLI
-        evidence_kind = "ospf-neighbor"
-        parser_version = "test-parser"
-        semantic_model_version = None
-
-        def interpret_payload(self, request, payload):
-            coverage = Coverage(domain="ospf", completeness="UNKNOWN", negative_proof="OPEN_WORLD")
-            return CapabilityReadResult(status=EvidenceReadStatus.ACQUIRED, coverage=coverage, evidence=(
-                CapabilityEvidenceDraft(subject_key="CE/ospf", fact={"state": "Full"},
-                    coverage=coverage, origin="OBSERVED_STATE", config_epoch="cfg:1"),
-            ))
-
-    class Registry:
-        def get(self, operation):
-            assert operation == READ_CLI
-            return Parser()
-
-    enhanced = ObservationInterpreter(Registry()).interpret_result(obs.request, forged)
-    assert [row.fact for row in enhanced.records][1] == {"state": "Full"}
-    assert enhanced.records[0].fact["kind"] == "raw_cli"
-    assert enhanced.records[1].parser_version == "test-parser"
-
-    class BrokenParser(Parser):
-        def interpret_payload(self, request, payload):
-            raise ContractViolation("bad parser input")
-
-    class BrokenRegistry(Registry):
-        def get(self, operation):
-            return BrokenParser()
-
-    fallback = ObservationInterpreter(BrokenRegistry()).interpret_result(obs.request, forged)
-    assert len(fallback.records) == 1 and fallback.records[0].fact["kind"] == "raw_cli"
+    assert len(forged_result.records) == 1
     assert "routes" not in forged_result.records[0].fact
 
     # Commit observation and verify EvidenceAccess works with full P0-C protections

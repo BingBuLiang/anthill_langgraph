@@ -175,7 +175,6 @@ class _P3OspfScriptedModel(StructuredModel):
                             observation_ids=(obs_id,),
                             stream="stdout",
                             line=1,
-                            structure_mode="json_object",
                         )
                     ),
                 ),
@@ -258,7 +257,6 @@ class _P3OspfScriptedModel(StructuredModel):
                             observation_ids=(obs_id,),
                             stream="stdout",
                             line=1,
-                            structure_mode="json_object",
                         )
                     ),
                 ),
@@ -301,7 +299,6 @@ class _P3OspfScriptedModel(StructuredModel):
                             observation_ids=(obs_id,),
                             stream="stdout",
                             line=1,
-                            structure_mode="json_object",
                         )
                     ),
                 ),

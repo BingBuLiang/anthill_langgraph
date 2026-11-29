@@ -1,4 +1,4 @@
-"""The native CTBench gateway keeps replay provenance and scopes model-visible config."""
+"""The native CTBench gateway archives the exact output of a scoped command."""
 import json
 
 import pytest
@@ -29,16 +29,14 @@ class ReplayClient(CTBenchClient):
         else:
             assert payload == {
                 "question_number": 1, "device_name": "Core_SW_01",
-                "command": "display current-configuration",
+                "command": SCOPED_CONFIG,
             }
             body = {
-                "status": "success", "command_executed": "display current-configuration",
+                "status": "success", "command_executed": SCOPED_CONFIG,
                 "device_name": "Core_SW_02" if self.mismatched else "Core_SW_01",
                 "result": (
                     "interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n"
                     " vrrp vrid 1 virtual-ip 192.0.2.254\n"
-                    " vrrp vrid 1 authentication-mode simple private\n"
-                    "#\ninterface Vlanif121\n ip address 198.51.100.1 255.255.255.0\n"
                 ),
             }
         return HTTPReply(200, json.dumps(body).encode())

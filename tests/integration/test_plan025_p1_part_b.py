@@ -3,22 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import json
-from pathlib import Path
-from typing import Any
 
-from gda_fixtures import validate_scripted_turn
 import pytest
-from test_diagnose_entry import PREFIX, inspect_row, scenario, write_dotenv
 
-from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.decision_admission import admit_conclusion
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.explanation_graph import build_decision_input
-from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
@@ -38,9 +30,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal, DiagnosisTurn
-from anthill.network.environment import LabEnvironment
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
 
 def _admission_fixture() -> tuple[
@@ -323,189 +313,3 @@ def test_necessary_superseded_question_is_separate_from_structural_admission() -
     assert ready.conclude_eligible is False
     result = admit_conclusion(case, resolved_turn, ctx, projected, ready, evidence, _observations(evidence))
     assert result.proposal.selected_hypotheses == ("H1",)
-
-
-@pytest.mark.asyncio
-async def test_obs_basis_resolves_unique_and_duplicate_read_reports_existing_evidence(
-    tmp_path: Path, fake_docker, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A unique observation resolves to evidence and duplicate reads report their existing data."""
-    peer = "192.0.2.6"
-    fake_docker.configure(scenario(present=False) | {
-        "exec": {"stdout": json.dumps({peer: {"bgpState": "Active"}})},
-    })
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
-    )
-    store = SQLiteDomainStore(tmp_path / "partb.sqlite")
-    case_id = "case:partb-obs"
-
-    class Model:
-        async def propose(self, role: str, instructions: str, payload: object, schema: type[Any]) -> Any:
-            assert isinstance(payload, dict)
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            rev = payload["diagnosis_revision"]
-            ctx = payload["context_pack"]
-            if rev == 0:
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1", "mechanism": "Peer session down.",
-                        "rationale": "Check peer.", "fault_targets": ["CE"],
-                    }],
-                    "critical_unknowns": [{
-                        "ref": "Q-peer",
-                        "question": "Is CE BGP peer 192.0.2.6 in Established state?",
-                        "hypothesis_refs": ["H1"],
-                    }],
-                    "action": {
-                        "kind": "READ_NETWORK",
-                        "investigate_question": "Q-peer",
-                        "request": {
-                            "device": "CE", "operation": "READ_BGP_PEER",
-                            "scope": {"vrf": "default", "afi_safi": "ipv4"},
-                            "args": {"peer": peer},
-                            "purpose": "Inspect CE peer state.",
-                        },
-                    },
-                })
-            if rev == 1:
-                assert ctx.get("read_feedback") is not None
-                obs_id = ctx["read_feedback"]["observation_id"]
-                # Cite obs:... (unique delivered Evidence) AND duplicate read to inspect enriched feedback!
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [],
-                    "question_dispositions": [{
-                        "question_ref": "Q-peer",
-                        "outcome": "ANSWERED",
-                        "answer": "Peer is in Active state.",
-                        "reason": "Observed peer state.",
-                        "basis_refs": [obs_id],
-                    }],
-                    "action": {
-                        "kind": "READ_NETWORK",
-                        "request": {
-                            "device": "CE", "operation": "READ_BGP_PEER",
-                            "scope": {"vrf": "default", "afi_safi": "ipv4"},
-                            "args": {"peer": peer},
-                            "purpose": "Duplicate check.",
-                        },
-                    },
-                })
-            if rev == 2 and payload.get("admission_feedback"):
-                fb = payload["admission_feedback"]
-                assert fb["code"] == "DIAGNOSIS_READ_ALREADY_OBSERVED"
-                assert fb["new_observation"] is False
-                assert fb["existing_observation_id"].startswith("obs:")
-                assert fb["existing_evidence"]
-                evidence = ctx["evidence_summary"][0]
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1", "mechanism": "Peer session down.",
-                        "rationale": "Peer is observed in Active state.", "fault_targets": ["CE"],
-                        "supports": [{"meaning": "Peer is Active.", "basis_ids": [evidence["evidence_id"]]}],
-                    }],
-                    "action": {
-                        "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
-                        "explained_symptoms": [s["symptom_id"] for s in ctx["diagnosis_goal"]["symptoms"]],
-                        "causal_adequacy": {"evidence_refs": [evidence["evidence_id"]], "rationale": "Peer is Active."},
-                        "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
-                                     "subject_key": evidence["subject_key"], "evidence_ref": evidence["evidence_id"],
-                                     "contribution": "Peer is Active."}],
-                    },
-                })
-            raise AssertionError(f"Unexpected diagnosis turn: {rev}, {payload.get('admission_feedback')}")
-
-    outcome = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
-        discovery_reads=0,
-    ).start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id="partb-obs",
-        question=f"Destination {PREFIX} is unreachable from CE.",
-        requested_read_devices={"CE"},
-    ))
-    assert outcome.status is CaseStatus.COMPLETED, outcome.rendered_answer
-
-
-@pytest.mark.asyncio
-async def test_obs_basis_rejects_ambiguous_config_and_lists_candidates(
-    tmp_path: Path, fake_docker, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When one observation produces multiple delivered Evidence IDs, obs: rejects with candidate list."""
-    from fixtures.config_evidence import SAMPLE_BGP_RAW
-
-    raw = SAMPLE_BGP_RAW.decode().split("\n", 1)[1]
-    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": raw}})
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
-    )
-    store = SQLiteDomainStore(tmp_path / "partb-ambig.sqlite")
-    case_id = "case:partb-ambig"
-    seen_candidates: list[str] = []
-
-    class Model:
-        async def propose(self, role: str, instructions: str, payload: object, schema: type[Any]) -> Any:
-            assert isinstance(payload, dict)
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            rev = payload["diagnosis_revision"]
-            ctx = payload["context_pack"]
-            if rev == 0:
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{"ref": "H1", "mechanism": "Import filter drops route.", "rationale": "Check config.", "fault_targets": ["CE"]}],
-                    "critical_unknowns": [{"ref": "Q-cfg", "question": "Does CE bind an import policy?", "hypothesis_refs": ["H1"]}],
-                    "action": {
-                        "kind": "READ_NETWORK",
-                        "investigate_question": "Q-cfg",
-                        "request": {
-                            "device": "CE", "operation": "READ_DEVICE_CONFIG",
-                            "args": {"section": "bgp"}, "purpose": "Inspect BGP config.",
-                        },
-                    },
-                })
-            if rev == 1 and not payload.get("admission_feedback"):
-                read_feedback = ctx["read_feedback"]
-                obs_id = read_feedback["observation_id"]
-                evidence_ids = [row["evidence_id"] for row in ctx["evidence_summary"]
-                                if row.get("observation_id") == obs_id]
-                assert len(evidence_ids) > 1
-                return validate_scripted_turn(schema, payload, {
-                    "question_dispositions": [{
-                        "question_ref": "Q-cfg",
-                        "outcome": "ANSWERED",
-                        "answer": "Policy bound.",
-                        "reason": "Config read shows multiple rules.",
-                        "basis_refs": [obs_id],
-                    }],
-                    "action": {"kind": "ABSTAIN", "reason": "Test ambiguous obs."},
-                })
-            fb = payload["admission_feedback"]
-            assert fb["code"] == "INVALID_QUESTION_ANSWER_BASIS"
-            assert "multiple delivered current references" in fb["reason"]
-            obs_id = ctx["read_feedback"]["observation_id"]
-            evidence_ids = [row["evidence_id"] for row in ctx["evidence_summary"]
-                            if row.get("observation_id") == obs_id]
-            assert len(evidence_ids) > 1
-            assert any(evidence_id in fb["reason"] for evidence_id in evidence_ids)
-            seen_candidates.append(fb["reason"])
-            return validate_scripted_turn(schema, payload, {
-                "question_dispositions": [{
-                    "question_ref": "Q-cfg",
-                    "outcome": "ANSWERED",
-                    "answer": "Policy bound.",
-                    "reason": "Cited specific Evidence ID.",
-                    "basis_refs": [evidence_ids[0]],
-                }],
-                "action": {"kind": "ABSTAIN", "reason": "Finished after resolving exact ref."},
-            })
-
-    outcome = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
-        discovery_reads=0,
-    ).start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id="partb-ambig",
-        question=f"Destination {PREFIX} is unreachable from CE.",
-        requested_read_devices={"CE"},
-    ))
-    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
-    assert len(seen_candidates) == 1

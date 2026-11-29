@@ -1,6 +1,5 @@
 """Source-backed proofs and fail-closed edges for the P3 predicate additions."""
 
-import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -24,8 +23,6 @@ from anthill.network.frr import (
     PEER_SESSION_SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
     VRRP_SEMANTIC_MODEL_VERSION,
-    compile_read,
-    parse_read,
 )
 from anthill.verification.args import CompareArgs
 from anthill.verification.checkers.core import CheckerOutcome
@@ -103,14 +100,13 @@ def verify(runtime, claim, context):
     return result
 
 
-def interpreted(operation, raw, *, label, at=AT, state_epoch="S1"):
+def interpreted(operation, payload, *, label, at=AT, state_epoch="S1"):
     args, scope = (
         ({"peer": PEER}, ReadScope(vrf="default", afi_safi="ipv4"))
         if operation == READ_BGP_PEER else ({}, ReadScope())
     )
     request = ReadRequest(request_id=label, case_id=CASE, device="CE", operation=operation,
                           scope=scope, args=args)
-    payload = parse_read(compile_read(request), json.dumps(raw).encode())
     observation = ObservationRecord(
         observation_id=f"obs:{label}", request_id=label, case_id=CASE, device="CE",
         operation=operation, status=ObservationStatus.SUCCEEDED, collected_at=at,
@@ -121,14 +117,19 @@ def interpreted(operation, raw, *, label, at=AT, state_epoch="S1"):
 
 
 def peer_fact(state, **kwargs):
-    return interpreted(READ_BGP_PEER, {PEER: {"bgpState": state}}, label=state, **kwargs)
+    return interpreted(READ_BGP_PEER, {
+        "vrf": "default", "afi_safi": "ipv4-unicast", "peer": PEER,
+        "bgp_state": state, "completeness": "COMPLETE",
+    }, label=state, **kwargs)
 
 
 def priority_fact(priority, **kwargs):
-    return interpreted(READ_VRRP_STATUS, [{
-        "interface": "eth1", "vrid": 42,
-        "v4": {"status": "Backup", "effectivePriority": priority},
-    }], label=str(priority), **kwargs)
+    return interpreted(READ_VRRP_STATUS, {
+        "device": "CE", "completeness": "COMPLETE", "instances": [{
+            "interface": "eth1", "vrid": 42, "family": "ipv4", "status": "Backup",
+            "effective_priority": priority, "primary_address": None, "addresses": (),
+        }],
+    }, label=str(priority), **kwargs)
 
 
 @pytest.mark.parametrize(("selector", "truth"), [

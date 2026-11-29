@@ -20,7 +20,6 @@ r"""P1：Query Scope 泛化的作用域契约与隔离。
 
 from __future__ import annotations
 
-import json
 
 import pytest
 
@@ -31,8 +30,6 @@ from anthill.network.frr import (
     READ_BGP_PEER_STATUS,
     READ_BGP_ROUTE,
     compile_read,
-    parse_read,
-    salvage_truncated_read,
 )
 
 _PREFIX = "192.0.2.0/24"
@@ -116,37 +113,6 @@ def test_prefix_family_must_match_the_declared_afi() -> None:
 # ---------------------------------------------------------- 回显作用域复核纪律
 
 
-def test_parse_rejects_an_echo_that_contradicts_the_requested_vrf() -> None:
-    command = compile_read(_peer_status_request(vrf="blue"))
-    raw = json.dumps(
-        {
-            "vrfId": 10,
-            "vrfName": "red",  # 回显矛盾 → 整段回显不能形成该作用域的证据
-            "peers": {
-                "192.0.2.2": {"remoteAs": 65001, "state": "Established"},
-            },
-            "totalPeers": 1,
-            "displayedPeers": 1,
-        }
-    ).encode()
-    with pytest.raises(ValueError, match="different VRF"):
-        parse_read(command, raw)
-
-
-def test_parse_fails_rather_than_cross_family_reuse() -> None:
-    command = compile_read(_route_request(vrf="blue", afi_safi="ipv6", prefix="2001:db8::/32"))
-    # 回显返回 IPv4 路由键：与 2001:db8::/32 不同族，整段拒绝而不是当“空路由”。
-    raw = json.dumps(
-        {
-            "vrfId": 30,
-            "vrfName": "blue",
-            "routes": {"192.0.2.0/24": [{"network": "192.0.2.0", "prefixLen": 24}]},
-        }
-    ).encode()
-    with pytest.raises(ValueError, match="different address family"):
-        parse_read(command, raw)
-
-
 # ---------------------------------------------------------- 作用域身份隔离
 
 
@@ -174,40 +140,3 @@ def test_route_scope_domain_isolates_vrf_and_afi() -> None:
 
 
 # ---------------------------------------------------------- 截断打捞的 VRF 复核
-
-
-def test_salvage_requires_the_truncated_header_to_match_a_non_default_vrf() -> None:
-    command = compile_read(_route_request(vrf="blue"))
-    # 截断文本：/24 的路径完整闭合，/25 的对象被切断，整体 JSON 未闭合。
-    text = (
-        '{"vrfId": 30, "vrfName": "blue", "tableVersion": 12, "routerId": "192.0.2.1", '
-        '"routes": {"192.0.2.0/24": [{"network": "192.0.2.0", "prefixLen": 24, '
-        '"bestpath": true, "valid": true}], '
-        '"192.0.2.0/25": [{"network": "192.0.2.0", "prefixLen": 25, "bestpath": true, "valid": true}'
-    ).encode()
-
-    salvaged = salvage_truncated_read(command, text)
-
-    # 只回收完整闭合且与请求精确匹配的 bestpath 路径；作用域反映请求的 VRF。
-    assert salvaged is not None
-    assert salvaged["scope"]["vrf"] == "blue"
-    assert salvaged["scope"]["afi_safi"] == "ipv4"
-    assert salvaged["routes"] == [{"prefix": "192.0.2.0/24"}]
-    assert salvaged["completeness"] == "PARTIAL"
-
-
-def test_salvage_rejects_a_truncated_header_of_the_wrong_vrf() -> None:
-    command = compile_read(_route_request(vrf="blue"))
-    # 保留文本里 VRF 头是 default，与请求 VRF 不符：无法证明这段回显来自 blue 的表。
-    text = json.dumps(
-        {
-            "vrfId": 0,
-            "vrfName": "default",
-            "routes": {
-                "192.0.2.0/24": [
-                    {"network": "192.0.2.0", "prefixLen": 24, "bestpath": True, "valid": True}
-                ]
-            },
-        }
-    ).encode()[: 80]
-    assert salvage_truncated_read(command, text) is None

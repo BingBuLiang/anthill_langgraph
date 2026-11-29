@@ -13,7 +13,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.output_session import OutputSession
-from anthill.network.raw_outputs import RawOutputStore
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 
 class Policy(CommandSafetyPolicy):
@@ -86,6 +86,38 @@ async def test_incomplete_reservation_never_reexecutes(tmp_path):
     session = OutputSession(adapter, case=case, capabilities=CapabilityRegistry([]),
         observations=InMemoryObservationStore(), permissions=ReadPermissionPolicy({READ_CLI}),
         cli_policy=Policy(), raw_outputs=archive)
-    with pytest.raises(ContractViolation, match="request outcome unavailable"):
-        await session.read(request)
+    result = await session.read(request)
+    assert result.status is ObservationStatus.FAILED
+    assert result.error_code == "RECONCILE_REQUIRED"
+    assert result.executor is None
     assert adapter.calls == 0
+
+
+async def test_receipt_commit_failure_preserves_capture_without_repeat_dispatch(tmp_path, monkeypatch):
+    archive = RawOutputStore(tmp_path / "raw", "case-1")
+    adapter = Adapter(archive, b"output")
+    case = CaseRecord(case_id="case-1", task=TaskContract(
+        question="test", goal=DiagnosisGoal.single_symptom("test"),
+        readable_devices=frozenset({"CE"})))
+    request = ReadRequest(request_id="req:receipt", case_id="case-1", device="CE",
+                          operation=READ_CLI, args={"command": "show test"})
+
+    def new_session():
+        return OutputSession(
+            adapter, case=case, capabilities=CapabilityRegistry([]),
+            observations=InMemoryObservationStore(), permissions=ReadPermissionPolicy({READ_CLI}),
+            cli_policy=Policy(), raw_outputs=archive,
+        )
+
+    def fail(*_):
+        raise RawOutputError("REQUEST_STORE_UNAVAILABLE")
+
+    monkeypatch.setattr(archive, "complete_request", fail)
+    session = new_session()
+    observation = await session.read(request)
+    assert observation.status is ObservationStatus.FAILED
+    assert observation.error_code == "RECONCILE_REQUIRED"
+    assert observation.raw_output_refs
+    assert await session.read(request) == observation
+    assert (await new_session().read(request)).error_code == "RECONCILE_REQUIRED"
+    assert adapter.calls == 1

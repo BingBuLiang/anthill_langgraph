@@ -712,6 +712,8 @@ def _evidence_matches(
     """
     if hints & _normalized(_subject_parts(record.subject_key)):
         return True
+    if record.fact.get("kind") == "raw_cli":
+        return bool(hints & _normalized((record.fact.get("device"),)))
     capability = _capability_for(record, capabilities)
     if capability is None:
         return False
@@ -767,6 +769,9 @@ def _summarize_evidence(
         )
         fact = dict(summary.fields)
         omitted = summary.omitted
+    elif record.fact.get("kind") == "raw_cli":
+        fact = {key: value for key, value in record.fact.items() if key != "raw_output_refs"}
+        omitted -= len(fact)
     return EvidenceSummary(
         evidence_id=record.evidence_id,
         observation_id=record.observation_id,

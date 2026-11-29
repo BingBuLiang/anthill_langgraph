@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+from time import monotonic
 
+from pydantic import ValidationError
+
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -34,7 +38,10 @@ class OutputSession(GatekeepingReadGateway):
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return await super().read(request, timeout_seconds=timeout_seconds)
         key = (request.case_id, request.request_id)
+        deadline = None if timeout_seconds is None else monotonic() + timeout_seconds
         async with self._request_lock:
+            if deadline is not None and monotonic() >= deadline:
+                return await super().read(request, timeout_seconds=0)
             previous = self._requests.get(key)
             if previous is not None:
                 if previous[0] != request:
@@ -45,27 +52,62 @@ class OutputSession(GatekeepingReadGateway):
             )
             persistent = self._output_store is not None and self._output_store.persistent
             if persistent:
-                reserved, saved = self._output_store.reserve_request(request.request_id, serialized)
+                try:
+                    reserved, saved = self._output_store.reserve_request(
+                        request.request_id, serialized,
+                    )
+                except RawOutputError:
+                    return self._ledger_failure(request, "REQUEST_STORE_UNAVAILABLE")
                 if not reserved:
                     if saved is None:
-                        raise ContractViolation(
-                            f"request outcome unavailable: {request.request_id}"
+                        return self._ledger_failure(request, "RECONCILE_REQUIRED")
+                    try:
+                        record = ObservationRecord.model_validate_json(saved)
+                    except ValidationError:
+                        return self._ledger_failure(request, "RECONCILE_REQUIRED")
+                    if record.initiator != self._initiator or (
+                        record.executor is not None and record.executor != self._executor
+                    ):
+                        return self._ledger_failure(
+                            request, "REPLAY_AUTHORITY_MISMATCH", ObservationStatus.PERMISSION_DENIED,
                         )
-                    record = ObservationRecord.model_validate_json(saved)
                     self._observations.append_once(record)
                     self._requests[key] = (request, record.model_copy(deep=True))
                     return record
-            record = await super().read(request, timeout_seconds=timeout_seconds)
+            remaining = None if deadline is None else deadline - monotonic()
+            record = await self._execute_read(request, timeout_seconds=remaining)
             if persistent:
-                self._output_store.complete_request(
-                    request.request_id, serialized, record.model_dump_json(),
-                )
+                try:
+                    self._output_store.complete_request(
+                        request.request_id, serialized, record.model_dump_json(),
+                    )
+                except RawOutputError:
+                    # The capture is known in this process. Keep its provenance and
+                    # report the missing durable receipt without repeating the read.
+                    reconciled = record.model_copy(update={
+                        "status": ObservationStatus.FAILED,
+                        "error_code": "RECONCILE_REQUIRED",
+                    })
+                    self._observations.append_once(reconciled)
+                    self._requests[key] = (request, reconciled.model_copy(deep=True))
+                    return reconciled
+            self._observations.append_once(record)
             self._requests[key] = (request, record.model_copy(deep=True))
             return record
 
+    def _ledger_failure(
+        self, request: ReadRequest, error_code: str,
+        status: ObservationStatus = ObservationStatus.FAILED,
+    ) -> ObservationRecord:
+        record = self._failure(request, status, error_code).model_copy(
+            update={"initiator": self._initiator, "task_ref": request.task_ref},
+        )
+        self._observations.append_once(record)
+        return record
+
     async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
         record = await super()._read_adapter(request)
-        if request.operation == READ_CLI and record.raw_output_refs:
+        if record.raw_output_refs:
             payload = {**record.payload, "output": self.describe_output(record)}
             record = record.model_copy(deep=True, update={"payload": payload})
         return record

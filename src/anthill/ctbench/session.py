@@ -26,10 +26,6 @@ Q1_COMMANDS = (
     "display vrrp verbose", "display ip interface brief", "display interface brief",
     "display vlan", "display ospf peer", "display ospf lsdb", SCOPED_CONFIG,
 )
-_CONFIG_LINE = re.compile(
-    r"^[ \t]+(?:ip address [0-9. /]+|vrrp vrid [0-9]+ "
-    r"(?:virtual-ip [0-9.]+|priority [0-9]+|preempt-mode(?: timer delay [0-9]+)?))\s*$"
-)
 
 
 class CTBenchReadPolicy(CommandSafetyPolicy):
@@ -49,21 +45,6 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
             True, platform, "ctbench-q1-v1", command, normalized_command=normalized,
             output_format="text", command_family="ctbench_static_replay",
         )
-
-
-def _config_projection(text: str) -> str | None:
-    """Release only relevant addressing and VRRP fields from the public interface scope."""
-    lines = text.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == "interface Vlanif120"), None)
-    if start is None:
-        return None
-    selected = [lines[start]]
-    for line in lines[start + 1:]:
-        if not line.startswith((" ", "\t")):
-            break
-        if _CONFIG_LINE.fullmatch(line):
-            selected.append(line.rstrip())
-    return "\n".join(selected) + "\n"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,13 +99,12 @@ class CTBenchSession:
         ):
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
         api_device = self.api_devices[request.device]
-        source_command = "display current-configuration" if command == SCOPED_CONFIG else command
         reply = await self.client.request("/ip/api/agent/execute", {
-            "question_number": 1, "device_name": api_device, "command": source_command,
+            "question_number": 1, "device_name": api_device, "command": command,
         })
         payload = {
             **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
-            "platform": PLATFORM, "executed_command": command, "source_command": source_command,
+            "platform": PLATFORM, "executed_command": command,
             "http_status": reply.status,
         }
         error = reply.error or ("OUTPUT_TRUNCATED" if reply.truncated else None)
@@ -135,7 +115,7 @@ class CTBenchSession:
             except (ValueError, RecursionError):
                 body = None
             if isinstance(body, dict) and body.get("device_name") == api_device and (
-                body.get("command_executed") == source_command
+                body.get("command_executed") == command
             ) and isinstance(body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
                     text = body["result"]
@@ -149,11 +129,6 @@ class CTBenchSession:
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
         refs = ()
-        if text is not None and command == SCOPED_CONFIG:
-            text = _config_projection(text)
-            payload["projection"] = "Vlanif120 addressing and reviewed VRRP lines"
-            if text is None:
-                error = "CTBENCH_INTERFACE_SECTION_MISSING"
         if self.raw_outputs is not None:
             try:
                 if reply.body:
