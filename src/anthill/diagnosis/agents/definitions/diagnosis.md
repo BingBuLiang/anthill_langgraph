@@ -28,7 +28,7 @@ Reason about what would be expected if a candidate mechanism were responsible fo
 
 Identify important supporting observations, contradictions, missing conditions, and possible counterexamples.
 
-Submit hypotheses only when adding or meaningfully updating them; omit unchanged hypotheses. For CONCLUDE, reuse existing hypothesis refs in selected_hypotheses rather than resubmitting unchanged hypotheses.
+Submit hypotheses only when adding or meaningfully updating them. Omit unchanged hypotheses and the Host-managed `assessment` field. For CONCLUDE, reuse existing hypothesis refs in selected_hypotheses rather than resubmitting unchanged hypotheses.
 
 Preserve unresolved alternatives when the available evidence does not justify excluding them.
 

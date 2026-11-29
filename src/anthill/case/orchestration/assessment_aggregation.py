@@ -21,10 +21,11 @@ from anthill.contracts.goals import (
     VerificationPurpose,
 )
 
-ASSESSMENT_RULE_VERSION = "SEA-A3.2"
+ASSESSMENT_RULE_VERSION = "SEA-A3.3"
 
 _CAUSAL = re.compile(
     r"\b(?:root cause|cause[ds]?|causal|contribut\w*|due to|resulted in|responsible for)\b"
+    r"|\bconfirm(?:s|ing)?\b[^?;]{0,160}\b(?:drop(?:ped|s)?|den(?:y|ied|ies)|reject(?:ed|s)?|block(?:ed|s)?) by\b"
     r"|\bwhy\b|\bexplain\b.{0,40}\b(?:issue|fault|failure|outage)\b"
     r"|根因|导致|因果|归因|故障贡献|引发|为什么", re.I,
 )
@@ -162,6 +163,13 @@ def _compatible_epochs(observations: set[str], context: AssessmentContext) -> bo
     return all(len(values) == 1 for values in by_device.values())
 
 
+
+def assessment_requires_absence(item: AssessmentPremise) -> bool:
+    return item.absence_domain is not None or (
+        item.assessment == "SUPPORTED" and bool(_ABSENCE.search(item.statement))
+    )
+
+
 def _material(
     row: AssessmentRecord, context: AssessmentContext,
     findings: Mapping[str, tuple[AtomicClaim, VerificationFinding]],
@@ -215,13 +223,15 @@ def _material(
     if expected is not None or item.rival_disposition in {"WEAKENED", "MAY_COEXIST"}:
         if not observations and not exact_proof:
             issues.add("FIELD_BASIS_REQUIRED")
-        if (item.absence_domain or item.assessment == "SUPPORTED"
-            and _ABSENCE.search(item.statement)) and not (
-            exact_proof or item.absence_domain is not None
-            and any(context.absence_domains.get(ref) == item.absence_domain
-                    for ref in item.evidence_refs)
-        ):
-            issues.add("ABSENCE_COVERAGE_REQUIRED")
+        if assessment_requires_absence(item) and not exact_proof:
+            domains = {
+                context.absence_domains[ref] for ref in item.evidence_refs
+                if ref in context.evidence and ref in context.absence_domains
+            }
+            if item.absence_domain not in domains and (
+                item.absence_domain is not None or len(domains) != 1
+            ):
+                issues.add("ABSENCE_COVERAGE_REQUIRED")
         if item.assessment == "REFUTED" and not (item.coverage_explanation or exact_proof):
             issues.add("REFUTATION_COVERAGE_REQUIRED")
         if item.assessment == "SUPPORTED" and _CONTINUOUS.search(item.statement) and not (

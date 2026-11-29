@@ -528,7 +528,8 @@ def per_peer_view_claim(view: str = "adj_rib_in_post_policy") -> AtomicClaim:
 @pytest.mark.parametrize(
     "view", ["adj_rib_out", "adj_rib_in_pre_policy", "adj_rib_in_post_policy"]
 )
-def test_per_peer_views_are_verifiable_with_exact_membership(view) -> None:
+@pytest.mark.parametrize("specify_selection", [True, False])
+def test_per_peer_views_are_verifiable_with_exact_membership(view, specify_selection) -> None:
     r"""Pilot-B：`READ_BGP_ROUTE` 现在能读三种逐 Peer 视图。
 
     身份合法 + 提供 Peer 时，需求层生成指向 `READ_BGP_ROUTE` 的查询候选：
@@ -536,8 +537,11 @@ def test_per_peer_views_are_verifiable_with_exact_membership(view) -> None:
     而不是像 Pilot-A 那样标 `unimplemented`。三种视图的 `negative_proof`
     契约（CLOSED_WORLD）都吃下 `absence` 需求。
     """
+    claim = per_peer_view_claim(view)
+    if not specify_selection:
+        claim = claim.model_copy(update={"args": {}})
     plan = EvidenceRequirementResolver(capabilities()).resolve(
-        per_peer_view_claim(view), EVALUATION, case_id=CASE_ID, evidence=[]
+        claim, EVALUATION, case_id=CASE_ID, evidence=[],
     )
 
     assert plan.unimplemented is False

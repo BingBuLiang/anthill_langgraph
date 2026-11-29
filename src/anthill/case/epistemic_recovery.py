@@ -33,6 +33,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied, Unsupp
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import AssessmentRecord, ObligationStatus, VerificationReport
 from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.raw_outputs import RawOutputError
 
@@ -442,6 +443,10 @@ def recover_epistemic_projection(
             context, scope_revision=scope.revision,
             assignment_applicable=same_binding and context.assignment_applicable,
             spans=spans, evidence=scoped_evidence, interpretations=interpretations,
+            absence_domains={
+                ref: domain for ref in scoped_evidence
+                if (domain := observed_absence_domain(evidence[ref])) is not None
+            },
             findings=tuple((claim, finding) for claim, finding in scoped_findings
                            if set(finding.evidence_refs) <= scoped_evidence.keys()),
             observation_times={ref: observations[ref].collected_at for ref in origins},

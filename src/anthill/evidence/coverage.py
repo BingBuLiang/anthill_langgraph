@@ -4,7 +4,8 @@ This module implements coverage-based reasoning rules, determining whether an
 observation's coverage is sufficient to prove negative claims (absence of entities).
 """
 
-from anthill.contracts.evidence import Coverage
+from anthill.contracts.enums import EvidenceOrigin
+from anthill.contracts.evidence import Coverage, EvidenceRecord
 
 
 def can_prove_absence(coverage: Coverage, requested_domain: str) -> bool:
@@ -54,3 +55,13 @@ def can_prove_absence(coverage: Coverage, requested_domain: str) -> bool:
         否则返回 `False`（此时未观察到对象只能得出 `TruthValue.UNKNOWN`）。
     """
     return coverage.can_prove_absence(requested_domain)
+
+
+def observed_absence_domain(record: EvidenceRecord) -> str | None:
+    """Return the closed domain of an explicit negative field observation."""
+    domain = record.coverage.domain
+    if (record.origin is EvidenceOrigin.OBSERVED_STATE
+            and record.fact.get("present") is False
+            and record.coverage.can_prove_absence(domain)):
+        return domain
+    return None

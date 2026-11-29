@@ -364,6 +364,35 @@ def test_cross_context_rows_are_excluded(field):
     )
 
 
+
+def test_factual_goal_cannot_treat_view_absence_as_proof_of_filtering():
+    grant = assignment(
+        tier=1,
+        statement="Is the route absent from the post-policy view, confirming it was dropped by import policy?",
+    )
+    assert direct_assessment_scope(grant.goal) is None
+    assert "TARGET_TIER_MISMATCH" in aggregate_assessment(
+        grant, (), AssessmentContext(0, True),
+    ).reason_codes
+
+
+def test_legacy_absence_without_domain_uses_only_one_current_closed_domain():
+    grant = assignment(tier=1, statement="The route is absent.")
+    row = record(
+        grant, "absence", 1, statement=grant.goal.question, span_refs=(),
+        evidence_refs=("ev:one", "ev:two"),
+    )
+    evidence = {"ev:one": "obs:one", "ev:two": "obs:two"}
+    context = AssessmentContext(0, True, evidence=evidence, absence_domains={"ev:one": "view:one"})
+    assert aggregate_assessment(grant, (row,), context).status == "SUPPORTED"
+    ambiguous = replace(context, absence_domains={"ev:one": "view:one", "ev:two": "view:two"})
+    result = aggregate_assessment(grant, (row,), ambiguous)
+    assert result.status != "SUPPORTED"
+    assert "ABSENCE_COVERAGE_REQUIRED" in result.excluded_assessments[row.assessment_id]
+    stale = replace(context, evidence={"ev:two": "obs:two"})
+    assert aggregate_assessment(grant, (row,), stale).status != "SUPPORTED"
+
+
 def test_absence_empty_plan_and_auxiliary_only_require_more():
     grant = assignment(tier=1, statement="The route is absent.")
     row = record(grant, "absence", 1, statement=grant.goal.question)

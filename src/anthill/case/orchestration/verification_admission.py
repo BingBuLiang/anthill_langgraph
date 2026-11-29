@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.assessment_aggregation import (
+    assessment_requires_absence,
     compatible_premise_dependency,
     direct_assessment_scope,
     premise_addresses_scope,
@@ -28,7 +29,6 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
-    EvidenceOrigin,
     ObjectType,
     PredicateName,
     PrefixQuerySemantics,
@@ -53,15 +53,17 @@ from anthill.contracts.goals import (
     VerificationGoal,
     VerificationReferenceIssue,
 )
-from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
+from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope, bgp_route_selection
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.evidence.coverage import observed_absence_domain
 from anthill.network.capabilities import READ_DEVICE_CONFIG, READ_VRRP_STATUS
 from anthill.network.derivation import policy_binding_relation
-from anthill.verification.args import PredicateArgs, RelationExistsArgs
+from anthill.verification.args import ExistsArgs, PredicateArgs, RelationExistsArgs
 from anthill.verification.checkers.runtime import resolve_policy_profile
 from anthill.verification.extended_support import binding_support
 from anthill.verification.objects import (
     BgpPeerIdentity,
+    BgpRouteIdentity,
     IncompleteObjectIdentity,
     ObjectIdentity,
     ObjectSchemaRegistry,
@@ -389,6 +391,23 @@ def admit_verification_plan(
             )
             continue
         assert target is not None
+
+        if isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs):
+            selection = bgp_route_selection(subject.table)
+            if args.selection != selection:
+                reason = (
+                    f"{subject.table} supports selection={selection}, "
+                    f"but the claim requested selection={args.selection}."
+                )
+                rejected.append(AdmissionIssue(
+                    "ROUTE_SELECTION_UNSUPPORTED", reason, index,
+                    reference_issue=VerificationReferenceIssue(
+                        field=f"action.claims[{index}].claim.args.selection",
+                        code="ROUTE_SELECTION_UNSUPPORTED", invalid_refs=(args.selection,),
+                        reference_source=reason,
+                    ),
+                ))
+                continue
 
         previous = seen.get(key)
         if previous is not None:
@@ -873,28 +892,21 @@ def _admit_assessments(
                 index,
             ))
             continue
-        if not direct and item.absence_domain is None and item.assessment == "SUPPORTED":
-            # A scoped assessment can reuse the domain of its sole delivered
-            # negative observation without copying the serialized selector.
+        if (
+            assessment_requires_absence(item)
+            and (item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED")
+        ):
             domains = {
-                record.coverage.domain
-                for ref in set(item.evidence_refs) & delivered_evidence_ids
-                if (record := case_evidence[ref]).origin is EvidenceOrigin.OBSERVED_STATE
-                and record.fact.get("present") is False
-                and record.coverage.can_prove_absence(record.coverage.domain)
+                domain for ref in item.evidence_refs
+                if (domain := observed_absence_domain(case_evidence[ref])) is not None
             }
-            if len(domains) == 1:
+            if item.absence_domain is None and len(domains) == 1:
                 item = item.model_copy(update={"absence_domain": next(iter(domains))})
-        if item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED":
-            if item.absence_domain is not None and not (
-                item.finding_refs or any(
-                    case_evidence[ref].coverage.can_prove_absence(item.absence_domain)
-                    for ref in item.evidence_refs
-                )
-            ):
+            if not item.finding_refs and item.absence_domain not in domains:
                 rejected.append(AdmissionIssue(
                     "ASSESSMENT_ABSENCE_NOT_COVERED",
-                    "An absence judgment requires an exact Finding or closed-domain evidence.",
+                    "Cite an exact Finding or one complete negative observation for the "
+                    "matching target. If citing multiple closed domains, select the relevant one.",
                     index,
                 ))
                 continue

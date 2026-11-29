@@ -901,7 +901,11 @@ class HypothesisVerificationAgent:
                                 for item in admission.deduplicated
                             ] + [
                                 {"index": item.index, "code": item.code,
-                                 "field": item.reference_issue.field if item.reference_issue else None}
+                                 "field": item.reference_issue.field if item.reference_issue else None,
+                                 "reason": item.reason if item.code in {
+                                     "CAPABILITY_UNAVAILABLE", "ROUTE_SELECTION_UNSUPPORTED",
+                                     "CHECKER_UNAVAILABLE",
+                                 } else None}
                                 for item in (*admission.rejected, *admission.blocked)
                             ],
                             "assessment_admission": [

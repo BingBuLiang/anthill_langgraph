@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from asyncio import sleep, timeout
 from hashlib import sha256
 from pathlib import Path
@@ -98,6 +99,63 @@ def _remove_json_trailing_commas(raw: str) -> str:
         else:
             result.append(char)
     return "".join(result)
+
+
+_OBJECT_MEMBER = re.compile(r'"(?:[^"\\]|\\.)*"\s*:')
+
+
+def _escape_json_string_controls(raw: str) -> str:
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif char == "\\" and in_string:
+            escaped = True
+        elif char == '"':
+            in_string = not in_string
+        elif in_string and ord(char) < 32:
+            char = json.dumps(char)[1:-1]
+        result.append(char)
+    return "".join(result)
+
+
+def _parse_model_json(raw: str) -> tuple[str, str | None]:
+    """Accept complete JSON or repair an unambiguous syntax issue without changing values."""
+    try:
+        json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant)
+        return raw, None
+    except RecursionError:
+        raise invalid_output((schema_issue("json_invalid", "$", "JSON nesting is too deep."),)) from None
+    except json.JSONDecodeError as original:
+        candidates = []
+        repaired = _remove_json_trailing_commas(raw)
+        if repaired != raw:
+            candidates.append((repaired, "TRAILING_COMMA"))
+        if original.msg == "Expecting ',' delimiter" and _OBJECT_MEMBER.match(raw, original.pos):
+            candidates.append((raw[:original.pos] + "," + raw[original.pos:], "MISSING_MEMBER_COMMA"))
+        if original.msg.startswith("Invalid control character"):
+            candidates.append((_escape_json_string_controls(raw), "UNESCAPED_STRING_CONTROL"))
+        for candidate, kind in candidates:
+            try:
+                json.loads(
+                    candidate, object_pairs_hook=_unique_json_object,
+                    parse_constant=_invalid_json_constant,
+                )
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            return candidate, kind
+        detail = schema_issue(
+            "json_invalid", "$",
+            "Return one complete JSON object with closed strings, arrays and objects.",
+        )
+        detail.update(
+            syntax_line=original.lineno, syntax_column=original.colno,
+            syntax_at_end=original.pos >= len(raw.rstrip()),
+            syntax_category=original.msg.partition(":")[0],
+        )
+        raise invalid_output((detail,)) from None
 
 
 class OpenAIStructuredModel:
@@ -198,7 +256,7 @@ class OpenAIStructuredModel:
         started = monotonic()
         raw = None
         parsed_proposal = None
-        json_repaired = False
+        json_repair_kind = None
         system = schema_json = ""
         content = b""
         try:
@@ -307,29 +365,8 @@ class OpenAIStructuredModel:
                     "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
                     retryable=finish_reason in {None, "stop"},
                 )
-            parsed_raw = raw
-            try:
-                json.loads(raw)
-            except (json.JSONDecodeError, RecursionError):
-                repaired = _remove_json_trailing_commas(raw)
-                try:
-                    json.loads(repaired)
-                except (json.JSONDecodeError, RecursionError):
-                    pass
-                else:
-                    parsed_raw = repaired
-                    json_repaired = repaired != raw
+            parsed_raw, json_repair_kind = _parse_model_json(raw)
             result = schema.model_validate_json(parsed_raw)
-            if role == "diagnosis.verifier":
-                try:
-                    json.loads(
-                        parsed_raw, object_pairs_hook=_unique_json_object,
-                        parse_constant=_invalid_json_constant,
-                    )
-                except (json.JSONDecodeError, RecursionError):
-                    raise invalid_output((schema_issue(
-                        "json_invalid", "$", "Return one valid JSON object.",
-                    ),)) from None
             if isinstance(result, VerificationTurnProposal):
                 action_kind = result.action.kind
                 parsed_proposal = result.model_dump(mode="json", exclude_unset=True)
@@ -384,7 +421,8 @@ class OpenAIStructuredModel:
                     "request_id_sha256": request_id,
                     "response_id_sha256": response_id,
                     "action_kind": action_kind,
-                    "json_repaired": json_repaired,
+                    "json_repaired": json_repair_kind is not None,
+                    "json_repair_kind": json_repair_kind,
                     "finish_reason": finish_reason if finish_reason in {
                         "stop", "length", "content_filter", "tool_calls", "function_call",
                     } else None,

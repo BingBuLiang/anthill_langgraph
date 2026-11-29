@@ -17,12 +17,16 @@ from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
+    PrefixQuerySemantics,
 )
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.goals import EvaluateAction, VerificationGoal
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.verification.checkers.policy import FRR_PREFIX_MODEL
+from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
+from anthill.verification.objects import BgpRouteIdentity
 from anthill.verification.requirements import EvidenceRequirementResolver, RequirementRuleRegistry
 
 NOW = datetime(2026, 11, 21, tzinfo=UTC)
@@ -187,17 +191,19 @@ def evaluation(*claims) -> EvaluateAction:
     return EvaluateAction.model_validate({"kind": "EVALUATE", "claims": list(claims)})
 
 
-@pytest.mark.parametrize(("delivered", "completeness", "expected_domain"), [
-    (True, CoverageCompleteness.COMPLETE, "route-domain"),
-    (False, CoverageCompleteness.COMPLETE, None),
-    (True, CoverageCompleteness.PARTIAL, None),
+@pytest.mark.parametrize(("delivered", "completeness", "direct", "present", "expected"), [
+    (True, CoverageCompleteness.COMPLETE, False, False, None),
+    (True, CoverageCompleteness.COMPLETE, True, False, None),
+    (False, CoverageCompleteness.COMPLETE, True, False, "EVIDENCE_NOT_DELIVERED"),
+    (True, CoverageCompleteness.PARTIAL, True, False, "ASSESSMENT_ABSENCE_NOT_COVERED"),
+    (True, CoverageCompleteness.COMPLETE, True, True, "ASSESSMENT_ABSENCE_NOT_COVERED"),
 ])
-def test_scoped_absence_reuses_only_a_delivered_closed_domain(
-    host, delivered, completeness, expected_domain,
+def test_absence_reuses_only_a_delivered_closed_domain(
+    host, delivered, completeness, direct, present, expected,
 ) -> None:
     evidence = EvidenceRecord(
         evidence_id="ev:route", observation_id="obs:route", case_id=host["case"].case_id,
-        subject_key="route-domain", fact={"present": False, "prefix": PREFIX},
+        subject_key="route-domain", fact={"present": present, "prefix": PREFIX},
         coverage=Coverage(
             domain="route-domain", completeness=completeness,
             negative_proof=NegativeProofStatus.CLOSED_WORLD,
@@ -206,24 +212,89 @@ def test_scoped_absence_reuses_only_a_delivered_closed_domain(
         origin=EvidenceOrigin.OBSERVED_STATE, parser_version="frr",
         semantic_model_version="bgp-v1",
     )
-    proposal = EvaluateAction.model_validate({
-        "kind": "EVALUATE", "assessments": [{
-            "statement": "The target prefix is absent from the observed route view.",
-            "assessment": "SUPPORTED", "tier": 2, "conclusion_scope": "CE target route",
-            "evidence_refs": [evidence.evidence_id],
+    statement = "The target prefix is absent from the observed route view."
+    judgment = {"assessment": "SUPPORTED", "explanation": "Test the scoped observation."}
+    if direct:
+        assignment = host["assignments"]["assignment"]
+        goal = assignment.goal.model_copy(update={
+            "question": statement, "assessment_tier": 1, "assessment_scope": "CE target route",
+        })
+        host["assignments"] = {"assignment": assignment.model_copy(update={"goal": goal})}
+        judgment["basis_refs"] = [evidence.evidence_id]
+    else:
+        judgment.update(statement=statement, tier=2, conclusion_scope="CE target route",
+                        evidence_refs=[evidence.evidence_id])
+    # Use the typed evidence field in the undelivered case to test that admission boundary.
+    if not delivered:
+        judgment = {
+            "statement": statement, "assessment": "SUPPORTED", "tier": 1,
+            "conclusion_scope": "CE target route", "evidence_refs": [evidence.evidence_id],
             "explanation": "The scoped route observation reports absence.",
-        }],
-    })
+        }
+    proposal = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [judgment]})
     result = admit_verification_plan(
         proposal, **host, available_evidence=(evidence,),
         delivered_evidence_refs=(evidence.evidence_id,) if delivered else (),
     )
-    if not delivered:
+    if expected:
         assert not result.accepted_assessments
-        assert [issue.code for issue in result.rejected_assessments] == ["EVIDENCE_NOT_DELIVERED"]
-        return
-    (accepted,) = result.accepted_assessments
-    assert accepted.proposal.absence_domain == expected_domain
+        assert [issue.code for issue in result.rejected_assessments] == [expected]
+    else:
+        (accepted,) = result.accepted_assessments
+        assert accepted.direct_goal_answer is direct
+        assert accepted.proposal.absence_domain == "route-domain"
+
+
+
+def test_post_policy_formal_absence_reuses_evidence_and_rejects_wrong_selection(host):
+    target = CE.model_copy(update={"table": "adj_rib_in_post_policy", "peer": "192.0.2.6"})
+    active_scope = host["active_scope"].model_copy(update={"targets": (target,)})
+    assignment = host["assignments"]["assignment"].model_copy(
+        update={"granted_scope": active_scope},
+    )
+    host.update(active_scope=active_scope, assignments={"assignment": assignment})
+    proposal = route()
+    proposal["claim"]["subject"]["identity"] = target.model_dump(mode="json", exclude_none=True)
+    proposal["claim"]["polarity"] = "NEGATIVE"
+    identity = BgpRouteIdentity.model_validate(proposal["claim"]["subject"]["identity"])
+    domain = identity.proof_domain(PrefixQuerySemantics.EXACT_PREFIX)
+    evidence = EvidenceRecord(
+        evidence_id="ev:post-policy", observation_id="obs:post-policy", case_id=host["case"].case_id,
+        subject_key=domain, fact={"present": False, "prefix": PREFIX},
+        coverage=Coverage(
+            domain=domain, completeness=CoverageCompleteness.COMPLETE,
+            negative_proof=NegativeProofStatus.CLOSED_WORLD,
+        ),
+        version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
+        origin=EvidenceOrigin.OBSERVED_STATE, parser_version="route-parser",
+        semantic_model_version="bgp-v1", capability=READ_BGP_ROUTE,
+    )
+    wrong = {**proposal, "claim": {**proposal["claim"], "args": {"selection": "any"}}}
+    result = admit_verification_plan(
+        evaluation(wrong, proposal), **host, available_evidence=(evidence,),
+    )
+    (issue,) = result.rejected
+    assert issue.code == "ROUTE_SELECTION_UNSUPPORTED"
+    assert issue.reference_issue.field == "action.claims[0].claim.args.selection"
+    (admitted,) = result.accepted
+    assert admitted.proposal.claim.args == {"selection": "selected"}
+    assert admitted.evidence_plan.has_proof_inputs
+    assert not admitted.evidence_plan.query_options
+
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(evidence)
+    runtime = VerificationRuntime(
+        resolver=host["resolver"], ledger=ledger, store=MemoryFindingStore(),
+        parser_versions=frozenset({"route-parser"}),
+    )
+    finding = runtime.verify(
+        admitted.proposal.claim, admitted.evaluation, case_id=evidence.case_id,
+        claim_id=admitted.claim_id, requirements=admitted.evidence_plan,
+    )
+    assert finding.checker_id == "core.exists.v1"
+    assert finding.predicate_truth == "FALSE"
+    assert finding.assertion_truth == "TRUE"
+    assert finding.evidence_refs == [evidence.evidence_id]
 
 
 def test_f1_semantic_candidates_are_admitted_independently(host) -> None:

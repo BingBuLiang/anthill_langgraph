@@ -16,6 +16,7 @@ from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,
+    _parse_model_json,
     _remove_json_trailing_commas,
 )
 from anthill.network.capabilities import READ_BGP_PEER
@@ -272,6 +273,37 @@ def test_trailing_comma_repair_preserves_strings():
             json.loads(_remove_json_trailing_commas(invalid))
 
 
+
+def test_missing_object_comma_repair_preserves_values_and_validates_schema():
+    from anthill.contracts.goals import VerificationTurnProposal
+
+    repaired, kind = _parse_model_json(
+        '{"action":{"kind":"STOP" "reason":"Retain the literal ,} and the exact value."}}'
+    )
+    assert kind == "MISSING_MEMBER_COMMA"
+    parsed = VerificationTurnProposal.model_validate_json(repaired)
+    assert parsed.action.reason == "Retain the literal ,} and the exact value."
+
+
+def test_json_repair_escapes_literal_control_characters_inside_values():
+    raw = '{"action":{"kind":"STOP","reason":"first\nsecond\tthird"}}'
+    repaired, kind = _parse_model_json(raw)
+    assert kind == "UNESCAPED_STRING_CONTROL"
+    assert json.loads(repaired)["action"]["reason"] == "first\nsecond\tthird"
+
+
+@pytest.mark.parametrize("raw,code", [
+    ('{"action":{"kind":"STOP"', "json_invalid"),
+    ('{"action":{"kind":"STOP" "kind":"EVALUATE"}}', "duplicate_json_key"),
+    ('{"action":{"kind":"STOP","reason":"an unescaped "quote" here"}}', "json_invalid"),
+])
+def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    with pytest.raises(ModelCallFailed, match=code):
+        _parse_model_json(raw)
+
+
 def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
     return [
         cast("dict[str, Any]", event["payload"])
@@ -317,6 +349,7 @@ def assert_wire_schema(schema):
     [
         (json.dumps(EVALUATE), None),
         (json.dumps(EVALUATE)[:-1] + ",}", None),
+        (json.dumps(EVALUATE).replace('"EVALUATE", "claims"', '"EVALUATE" "claims"'), None),
         ('{"action":{"kind":"STOP","reason":"truncated"', "json_invalid"),
         ('{"action":{"kind":"STOP","reason":"a",},"action":'
          + json.dumps(EVALUATE["action"]) + ',}', "duplicate_json_key"),

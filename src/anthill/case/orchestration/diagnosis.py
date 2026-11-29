@@ -176,6 +176,7 @@ from anthill.diagnosis.hypothesis_verification.tool import (
     VerifyHypothesisTool,
 )
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
@@ -3744,8 +3745,8 @@ async def run_diagnosis(
                     continue
                 if usable(row.evidence_id, source):
                     evidence[row.evidence_id] = source.observation_id
-                    if row.coverage.can_prove_absence(row.coverage.domain):
-                        absence_domains[row.evidence_id] = row.coverage.domain
+                    if domain := observed_absence_domain(row):
+                        absence_domains[row.evidence_id] = domain
 
             interpretations = grounded_interpretations()
             return AssessmentContext(

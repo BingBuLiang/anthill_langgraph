@@ -1692,6 +1692,11 @@ class EvidenceRequirementResolver:
     ) -> tuple[ObjectIdentity, PredicateSpec, PredicateArgs]:
         subject = self._objects.validate_claim(claim)
         spec, args = self._predicates.validate(claim)
+        if (
+            isinstance(subject, BgpRouteIdentity) and isinstance(args, ExistsArgs)
+            and "selection" not in claim.args
+        ):
+            args = args.model_copy(update={"selection": bgp_route_selection(subject.table)})
         return subject, spec, cast(PredicateArgs, args)
 
     def preview(self, request: RequirementResolution) -> EvidenceRequirementPlan:

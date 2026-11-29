@@ -625,7 +625,7 @@ async def test_legacy_rule_and_cross_case_history(tmp_path, change):
     if change == "rule-version":
         [goal] = current["open_assessments"]
         assert goal["historical_rule_version"] == "SEA-previous"
-        assert goal["assessment"]["rule_version"] == "SEA-A3.2"
+        assert goal["assessment"]["rule_version"] == "SEA-A3.3"
         assert not goal["feedback_reusable"]
     elif change == "legacy":
         assert not current["open_assessments"]
