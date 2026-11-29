@@ -95,3 +95,13 @@ temp/
 /.anthill/
 configs/containerlab/**/clab-*/
 .build/
+
+.workbuddy
+.pytest_tmp/
+.anthill
+# Case-scoped archives beside explicitly configured SQLite files
+*.raw_outputs/
+experiments/
+.tmp_pytest
+.f1probe
+*.code-workspace
