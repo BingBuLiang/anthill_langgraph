@@ -25,6 +25,24 @@ def test_packaged_role_uses_full_prompt(role_id: str, prompt_name: str) -> None:
     assert registry.blueprint(role_id) is definition
 
 
+def test_scoping_prompt_lists_only_candidate_domain_enum_values() -> None:
+    instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
+
+    expected = {
+        "CONNECTIVITY",
+        "L2_CONNECTIVITY",
+        "INTERFACE_STATE",
+        "FIRST_HOP_REDUNDANCY",
+        "ROUTE_PROPAGATION",
+        "ROUTING_POLICY",
+        "ROUTE_SELECTION_INSTALLATION",
+        "FORWARDING",
+    }
+    for domain in expected:
+        assert domain in instructions
+    assert "omit the field when no listed mechanism fits" in instructions
+
+
 def test_nested_roles_load_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     definitions = tmp_path / "definitions"
     repair = definitions / "proposed_repair"

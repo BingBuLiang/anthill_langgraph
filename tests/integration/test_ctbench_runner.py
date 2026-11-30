@@ -1,6 +1,7 @@
 """Stage selection and repair-only preflight for the CTBench Q1 command."""
 
 import json
+from argparse import Namespace
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from xml.etree.ElementTree import parse
@@ -14,13 +15,128 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.scoping import ScopingTurn
 from anthill.ctbench import CTBenchCase
+from anthill.ctbench.client import HTTPReply
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = spec_from_file_location("ctbench_runner", ROOT / "scripts/run_ctbench.py")
 assert SPEC is not None and SPEC.loader is not None
 runner = module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+
+
+def test_q37_default_directory_and_replay_use_the_same_question(tmp_path, monkeypatch):
+    source = ROOT / "CTBench_question/q37_full_question_information.json"
+    run_in_directory = runner._run_in_directory
+
+    def use_test_root(args, _root, config, **options):
+        assert args.input == source
+        return run_in_directory(args, tmp_path, config, **options)
+
+    async def capture(args, case, directory, config, **stages):
+        assert case.question_number == 37
+        assert directory.parent == tmp_path / ".anthill/ctbench"
+        assert directory.name.endswith("-Q37")
+        replay = runner._replay_environment(args, case)
+        assert replay.question_number == 37
+        assert "ip route" in replay.command_catalog["EMPLOYEE_WIFI_CLIENT02"]
+        assert "show ip route" in replay.command_catalog["BJHQ_CSR1000V_GW_01"]
+        assert stages == {"diagnose": True, "repair": False}
+        return 0
+
+    monkeypatch.setattr(runner, "_run_in_directory", use_test_root)
+    monkeypatch.setattr(runner, "run", capture)
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
+    monkeypatch.setenv("ANTHILL_REPAIR", "false")
+    assert runner.main(["--question", "37"]) == 0
+    assert runner.main(["--question", "37"]) == 0
+    assert len(list((tmp_path / ".anthill/ctbench").glob("*-Q37"))) == 2
+
+
+async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_path, monkeypatch):
+    source = ROOT / "CTBench_question/q37_full_question_information.json"
+    captures = source.parent / "37"
+    case = CTBenchCase.load(source)
+    client = "EMPLOYEE_WIFI_CLIENT02"
+    server = "GOOGLEWEBSERVER01"
+    dispatched = []
+    turns = []
+
+    async def replay(self, path, payload=None):
+        if path == "/ip/health":
+            body = {"status": "ok"}
+        elif path.endswith("get_devices_list"):
+            devices = sorted(p.name for p in captures.iterdir() if p.is_dir())
+            body = {
+                "status": "success", "question_id": "37", "devices": devices,
+                "device_count": len(devices),
+            }
+        else:
+            name, command = payload["device_name"], payload["command"]
+            dispatched.append((name.upper(), command))
+            body = {"device_name": name, "command_executed": command, "result": ""}
+            if name.upper() == server and command == "ip route":
+                return HTTPReply(403, json.dumps({**body, "status": "execution_failed"}).encode())
+            output = captures / name / f"{command.replace(' ', '_')}.txt"
+            body.update(status="success", result=output.read_text())
+        return HTTPReply(200, json.dumps(body).encode())
+
+    def read(device, command):
+        return {"kind": "READ_CLI", "request": {
+            "device": device, "command": command, "purpose": "Inspect forwarding",
+        }}
+
+    async def propose(self, role, _instructions, payload, schema):
+        if role == "diagnosis.scoping":
+            if schema is ScopingTurn:
+                assert any(row["skill_id"] == "diagnostic.l3_reachability"
+                           for row in payload["context_pack"]["knowledge_slices"])
+                return schema.model_validate({
+                    "kind": "RETURN_RESULT", "summary": "Path needs investigation.",
+                    "unresolved": ["Next-hop forwarding"],
+                })
+            return schema.model_validate({})
+        turns.append(payload)
+        step = len(turns)
+        pack = payload["context_pack"]
+        assert any("0.0.0.0/0" in row["content"] for row in pack["knowledge_slices"])
+        if step == 2:
+            observation = pack["read_feedback"]["observation_id"]
+            search = {"kind": "INSPECT_EVIDENCE", "request": {
+                "operation": "search", "query": "NO_SUCH_ENTRY",
+                "stream": "stdout", "observation_ids": [observation],
+            }}
+            turns[0]["scripted_search"] = search
+        action = {
+            1: read(client, "ip route"),
+            2: turns[0].get("scripted_search"),
+            3: turns[0].get("scripted_search"),
+            4: read(client, "ip addr"),
+            5: read(server, "ip addr"),
+            6: read(server, "configure terminal"),
+            7: read(server, "ip route"),
+            8: read(server, "ip route"),
+            9: {"kind": "ABSTAIN", "reason": "Further path evidence is required."},
+        }[step]
+        return schema.model_validate({"action": action})
+
+    monkeypatch.setattr(runner.CTBenchClient, "request", replay)
+    monkeypatch.setattr(runner.CTBenchModel, "propose", propose)
+    args = Namespace(input=source, server="http://127.0.0.1:8037", timeout=10,
+                     probe=None, model=None, state_db=None)
+    assert await runner.run(
+        args, case, tmp_path, {"OPENAI_API_KEY": "test"}, diagnose=True, repair=False,
+    ) == 0
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "ABSTAINED"
+    assert dispatched == [(client, "ip route"), (server, "ip addr"), (server, "ip route")]
+    corrections = [t["admission_feedback"] for t in turns if t["admission_feedback"]]
+    assert "INVESTIGATION_SWITCH_DEVICE_REQUIRED" in [row["code"] for row in corrections]
+    records = turns[-1]["decision_input"]["stalled_investigations"]["actions"]
+    assert {row["reason"] for row in records} == {
+        "EMPTY_ARCHIVE_SEARCH", "READ_NOT_AUTHORIZED", "PERMISSION_DENIED",
+    }
 
 
 @pytest.mark.parametrize(("diagnose", "repair"), [(True, True), (True, False), (False, True)])
@@ -33,7 +149,8 @@ def test_runner_selects_stages_from_dotenv(tmp_path, monkeypatch, diagnose, repa
     monkeypatch.delenv("ANTHILL_REPAIR", raising=False)
     received = []
 
-    def capture(args, _root, _config, **stages):
+    def capture(args, _root, _config, *, case, **stages):
+        assert case.question_number == 1
         received.append((args.state_db, stages))
         return 0
 
@@ -60,7 +177,7 @@ def test_repair_only_stops_before_model_setup_without_completed_rca(
 ):
     db = tmp_path / "archived.sqlite3"
     case = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
-    case_id = runner.Q1_CASE_PREFIX + "incomplete"
+    case_id = "case:ctbench-q1:incomplete"
     with SQLiteDomainStore(db).transaction() as tx:
         tx.create(CaseRecord(case_id=case_id, task=TaskContract(
             question=case.question, goal=DiagnosisGoal.single_symptom("VRRP dual-master"),

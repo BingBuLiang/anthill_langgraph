@@ -1,8 +1,9 @@
-"""Adapt CTBench Q1 static HTTP captures to the Case read gateway."""
+"""Adapt CTBench static HTTP captures to the Case read gateway."""
 import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -30,23 +31,58 @@ Q1_COMMANDS = (
     "display vrrp verbose", "display ip interface brief", "display interface brief",
     "display vlan", "display ospf peer", "display ospf lsdb", SCOPED_CONFIG,
 )
+LINUX_READS = ("ip addr", "ip route", "ip neigh show dev eth0")
+
+
+def capture_commands(directory: Path) -> dict[str, tuple[str, ...]]:
+    """Build a read-only command catalog from capture names, without reading their contents."""
+    catalog = {}
+    for device in directory.iterdir():
+        if not device.is_dir() or not re.fullmatch(r"[A-Za-z0-9_-]+", device.name):
+            continue
+        commands = []
+        for capture in sorted(device.glob("*.txt")):
+            command = capture.stem.replace("___", " | ").replace("_", " ")
+            if command in LINUX_READS or re.fullmatch(
+                r"(?:display|show)(?: [a-zA-Z0-9-]+)+(?: \| include(?: [a-zA-Z0-9-]+)+)?",
+                command,
+            ):
+                commands.append(command)
+        if commands:
+            key = device.name.upper()
+            if key in catalog:
+                raise ValueError(f"Ambiguous CTBench capture device: {device.name}")
+            catalog[key] = tuple(commands)
+    if not catalog:
+        raise ValueError(f"No read-only CTBench captures found: {directory}")
+    return catalog
+
+
+def _command_examples(catalog: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    return tuple(sorted({command for commands in catalog.values() for command in commands}))
 
 
 class CTBenchReadPolicy(CommandSafetyPolicy):
-    """Allow only reviewed Q1 replay commands through the case's CLI gate."""
+    """Allow only cataloged replay commands through the Case CLI gate."""
+
+    def __init__(self, commands: tuple[str, ...], question_number: int) -> None:
+        self.commands = commands
+        self.policy_version = f"ctbench-q{question_number}-v1"
 
     def admit(self, *, platform: str | None, command: str) -> CliAdmissionDecision:
         normalized = next(
-            (item for item in Q1_COMMANDS if command.casefold() == item.casefold()), None,
+            (item for item in self.commands if command.casefold() == item.casefold()), None,
         )
-        if platform != PLATFORM or normalized is None:
+        if normalized is None or (
+            platform != PLATFORM and platform != f"ctbench-{normalized.split()[0]}"
+        ):
             return CliAdmissionDecision(
-                False, platform, "ctbench-q1-v1", command,
+                False, platform, self.policy_version, command,
                 reason_code="COMMAND_FAMILY_DENIED",
-                reason="Choose a command from the CTBench Q1 replay command list.",
+                reason="Choose a command from the selected CTBench replay command list.",
             )
         return CliAdmissionDecision(
-            True, platform, "ctbench-q1-v1", command, normalized_command=normalized,
+            True, platform, self.policy_version, command, normalized_command=normalized,
             output_format="text", command_family="ctbench_static_replay",
         )
 
@@ -82,12 +118,14 @@ class CTBenchSession:
     topology: CTBenchTopology
     api_devices: dict[str, str]
     snapshot: LabSnapshot
+    question_number: int
+    command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
     capability_probe_issues: dict[str, str] = field(default_factory=dict)
 
     @property
     def identity(self) -> str:
-        return "ctbench-static-replay:q1"
+        return f"ctbench-static-replay:q{self.question_number}"
 
     @property
     def inventory_source_ref(self) -> str:
@@ -95,7 +133,10 @@ class CTBenchSession:
 
     @property
     def device_platforms(self) -> dict[str, str]:
-        return {key: PLATFORM for key in Q1_DEVICES & self.topology.devices}
+        return {
+            device: PLATFORM if self.question_number == 1 else f"ctbench-{commands[0].split()[0]}"
+            for device, commands in self.command_catalog.items()
+        }
 
     def with_raw_outputs(self, raw_outputs: RawOutputStore) -> "CTBenchSession":
         return replace(self, raw_outputs=raw_outputs)
@@ -110,24 +151,29 @@ class CTBenchSession:
     ) -> OutputSession:
         return OutputSession(
             self, case=case, capabilities=capabilities, observations=observations,
-            permissions=permissions, initiator=initiator, cli_policy=CTBenchReadPolicy(),
+            permissions=permissions, initiator=initiator,
+            cli_policy=CTBenchReadPolicy(
+                _command_examples(self.command_catalog), self.question_number,
+            ),
             raw_outputs=self.raw_outputs,
         )
 
     async def read(self, request: ReadRequest) -> ObservationRecord:
         command = request.args.get("command")
-        if request.operation != READ_CLI or request.device not in self.device_platforms or (
-            not isinstance(command, str) or command not in Q1_COMMANDS
+        if request.operation != READ_CLI or (
+            not isinstance(command, str)
+            or command not in self.command_catalog.get(request.device, ())
         ):
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
         api_device = self.api_devices[request.device]
         source_command = CONFIG_CAPTURE if command == SCOPED_CONFIG else command
         reply = await self.client.request("/ip/api/agent/execute", {
-            "question_number": 1, "device_name": api_device, "command": source_command,
+            "question_number": self.question_number, "device_name": api_device,
+            "command": source_command,
         })
         payload: dict[str, JsonValue] = {
             **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
-            "platform": PLATFORM, "executed_command": command,
+            "platform": self.device_platforms[request.device], "executed_command": command,
             "http_status": reply.status,
         }
         if command == SCOPED_CONFIG:
@@ -219,31 +265,43 @@ class CTBenchSession:
 @dataclass(frozen=True, slots=True)
 class CTBenchEnvironment:
     client: CTBenchClient
+    question_number: int = 1
+    command_catalog: dict[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict.fromkeys(Q1_DEVICES, Q1_COMMANDS),
+    )
+
+    @property
+    def command_examples(self) -> tuple[str, ...]:
+        return _command_examples(self.command_catalog)
 
     async def connect(self) -> CTBenchSession:
         health = await self.client.request("/ip/health")
-        listing = await self.client.request("/ip/api/agent/get_devices_list", {"question_id": 1})
+        number = self.question_number
+        listing = await self.client.request(
+            "/ip/api/agent/get_devices_list", {"question_id": number},
+        )
         if any(
             reply.status != 200 or reply.truncated or reply.error for reply in (health, listing)
         ):
-            raise ValueError("CTBench Q1 replay endpoint is unavailable")
+            raise ValueError(f"CTBench Q{number} replay endpoint is unavailable")
         inventory = json.loads(listing.body)
         devices = inventory.get("devices")
         if (
             json.loads(health.body) != {"status": "ok"}
-            or inventory.get("status") != "success" or str(inventory.get("question_id")) != "1"
+            or inventory.get("status") != "success"
+            or str(inventory.get("question_id")) != str(number)
             or not isinstance(devices, list) or inventory.get("device_count") != len(devices)
             or not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+", name)
                        for name in devices)
         ):
-            raise ValueError("Invalid CTBench Q1 inventory")
+            raise ValueError(f"Invalid CTBench Q{number} inventory")
         names = {name.upper(): name for name in devices}
-        if len(names) != len(devices) or not Q1_DEVICES <= names.keys():
-            raise ValueError("CTBench Q1 inventory has missing or ambiguous devices")
-        source = f"ctbench-static:q1:{uuid4()}"
+        if len(names) != len(devices) or not self.command_catalog.keys() <= names.keys():
+            raise ValueError(f"CTBench Q{number} inventory has missing or ambiguous devices")
+        source = f"ctbench-static:q{number}:{uuid4()}"
         return CTBenchSession(
             self.client, CTBenchTopology(
-                "ctbench-q1", frozenset(names),
-                {name: {READ_CLI: "SUPPORTED"} for name in Q1_DEVICES},
-            ), names, LabSnapshot(source, source),
+                f"ctbench-q{number}", frozenset(names),
+                {name: {READ_CLI: "SUPPORTED"} for name in self.command_catalog},
+            ), names, LabSnapshot(source, source), number, self.command_catalog,
         )

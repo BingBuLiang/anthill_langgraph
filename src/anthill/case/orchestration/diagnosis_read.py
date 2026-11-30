@@ -58,7 +58,8 @@ class AdmittedDiagnosisRead:
 class RawObservationAlreadyAvailable(ContractViolation):
     def __init__(self, request: ReadRequest) -> None:
         super().__init__(
-            "RAW_OBSERVATION_ALREADY_AVAILABLE: use current observation or explain the resample"
+            "RAW_OBSERVATION_ALREADY_AVAILABLE: the same read is already in evidence_summary; "
+            "do not resubmit it without refresh_reason"
         )
         self.request = request
 

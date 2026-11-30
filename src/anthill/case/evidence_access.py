@@ -485,6 +485,14 @@ class EvidenceAccess:
         code = feedback.get("code")
         return code if feedback.get("status") == "REJECTED" and isinstance(code, str) else None
 
+    @property
+    def exhausted_empty_search(self) -> bool:
+        feedback = self._feedback or {}
+        return (
+            feedback.get("operation") == "search" and feedback.get("status") == "OK"
+            and feedback.get("windows") == [] and feedback.get("next_cursor") is None
+        )
+
     def take_feedback(self) -> dict[str, JsonValue] | None:
         feedback, self._feedback = self._feedback, None
         return feedback

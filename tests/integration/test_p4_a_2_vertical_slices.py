@@ -77,8 +77,18 @@ async def test_duplicate_direct_cli_read_is_rejected_without_another_read(tmp_pa
                 return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
             if self.calls == 2:
                 return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
-            assert payload["admission_feedback"]["code"] == "RAW_OBSERVATION_ALREADY_AVAILABLE"
-            return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Already observed."}})
+            feedback = payload["admission_feedback"]
+            assert feedback["code"] == "RAW_OBSERVATION_ALREADY_AVAILABLE"
+            assert feedback["already_available_read"] == {
+                "device": "CE",
+                "operation": "READ_CLI",
+                "args": {"command": OSPF_COMMAND},
+                "command": OSPF_COMMAND,
+            }
+            assert "Do not resubmit already_available_read" in feedback["next_step"]
+            return schema.model_validate({
+                "action": {"kind": "ABSTAIN", "reason": "Already observed."},
+            })
 
     model = Model()
     app, store = _app(tmp_path, model, quota_overrides={BudgetResource.NETWORK_READ: 1})

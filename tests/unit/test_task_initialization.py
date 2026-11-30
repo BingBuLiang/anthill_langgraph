@@ -106,6 +106,22 @@ def test_ctbench_output_examples_are_not_symptoms() -> None:
     assert interpretation.question == text
 
 
+def test_ctbench_q37_extracts_reported_access_failure() -> None:
+    path = _EXAMPLES.parent / "CTBench_question/q37_full_question_information.json"
+    text = json.loads(path.read_text(encoding="utf-8"))["question"]["text"]
+    interpretation = interpret_task(text)
+
+    [symptom] = interpretation.goal.symptoms
+    assert symptom.description.startswith(
+        "Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails,"
+    )
+    assert symptom.symptom_type.value == "REACHABILITY_FAILURE"
+    assert {"EMPLOYEE_WIFI_CLIENT02", "GoogleWebServer01", "114.114.114.114"} <= set(
+        symptom.object_hints
+    )
+    assert interpretation.question == text
+
+
 def test_output_examples_do_not_mask_following_real_symptom() -> None:
     text = (
         "Fault root causes include: (1) missing static route; (2) interface IP error.\n"

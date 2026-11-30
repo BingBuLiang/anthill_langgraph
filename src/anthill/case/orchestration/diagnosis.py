@@ -74,7 +74,7 @@ from anthill.case.presentation import render_diagnosis_result, render_diagnosis_
 from anthill.case.scoping import revise_scope
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord, SymptomType, TaskContract
 from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
@@ -117,7 +117,12 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceAction, GetEvidenceAction, ReadEvidenceAction
+from anthill.contracts.evidence_access import (
+    EvidenceAction,
+    GetEvidenceAction,
+    ReadEvidenceAction,
+    SearchEvidenceAction,
+)
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -1177,6 +1182,10 @@ async def run_diagnosis(
         allowed_operations=frozenset(case.task.allowed_operations),
     )
     case_skill_loads = 0
+    symptom_types = {symptom.symptom_type for symptom in case.task.goal.symptoms}
+    stalled_actions: dict[tuple[str, str], dict[str, JsonValue]] = {}
+    stalled_devices: tuple[str, ...] = ()
+    consecutive_stalls = 0
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = []
     delivered_scoping_id: str | None = None
@@ -1996,6 +2005,64 @@ async def run_diagnosis(
             )
         return [*dispositions, *pending_dispositions], relevant_results
 
+    def read_identity(
+        request: DiagnosisReadProposal | CliReadProposal,
+    ) -> dict[str, JsonValue]:
+        device = request.device.upper()
+        if isinstance(request, CliReadProposal):
+            return {"device": device, "command": request.command.strip()}
+        return {
+            "device": device, "operation": request.operation,
+            "scope": request.scope.model_dump(mode="json"), "args": request.args,
+        }
+
+    def stall_scope() -> str:
+        return dumps([case.task.revision, epochs.config_epoch, epochs.state_epoch])
+
+    def stall_key(identity: dict[str, JsonValue]) -> tuple[str, str]:
+        return stall_scope(), dumps(identity, sort_keys=True)
+
+    def activity_devices(identity: dict[str, JsonValue]) -> tuple[str, ...]:
+        ids = identity.get("observation_ids")
+        device = identity.get("device")
+        return (device,) if isinstance(device, str) else tuple(sorted({
+            obs.device for obs in committed_observations if isinstance(ids, list)
+            and obs.observation_id in ids
+        }))
+
+    def note_stall(identity: dict[str, JsonValue], reason: str) -> dict[str, JsonValue]:
+        nonlocal stalled_devices, consecutive_stalls
+        devices = activity_devices(identity)
+        consecutive_stalls = consecutive_stalls + 1 if devices == stalled_devices else 1
+        stalled_devices = devices
+        record = stalled_actions.setdefault(
+            stall_key(identity), {"request": identity, "reason": reason},
+        )
+        trace.append("diagnosis_investigation_stalled", {
+            **record, "devices": list(devices), "consecutive_stalls": consecutive_stalls,
+        })
+        return record
+
+    def stall_alternatives() -> list[str]:
+        if consecutive_stalls < 2 or not stalled_devices:
+            return []
+        return sorted(
+            (case.task.readable_devices & scope.observation_targets) - set(stalled_devices),
+        )
+
+    def stall_guidance() -> str:
+        if stall_alternatives():
+            return (
+                "Stop retrying these devices. Switch to an authorized alternative on the "
+                "investigated path, such as an evidence-backed next hop. If none is relevant, "
+                "report the gap and use ABSTAIN when it blocks the diagnosis."
+            )
+        return (
+            "Do not retry the listed actions. Use a different authorized device or a new read, "
+            "search term, or archive window that can answer the remaining question. "
+            "If evidence identifies a next hop outside the current scope, propose a scope revision."
+        )
+
     def review_turn(
         turn: DiagnosisProposal, revision: int, required_stop: str | None
     ) -> JsonValue | None:
@@ -2156,6 +2223,13 @@ async def run_diagnosis(
                     reason = "CYCLIC_INTERPRETATION_DEPENDENCY"
                     verdict = _AdmissionVerdict(reason=reason, feedback=reason)
         action = turn.action
+        activity = None
+        if isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
+            activity = read_identity(action.request)
+        elif isinstance(action, InspectEvidenceDiagnosisAction) and isinstance(
+            action.request.root, SearchEvidenceAction,
+        ):
+            activity = action.request.root.model_dump(mode="json", exclude_none=True)
         if verdict is None and isinstance(action, InspectEvidenceDiagnosisAction) and access is None:
             reason = "EVIDENCE_ACCESS_UNAVAILABLE"
             verdict = _AdmissionVerdict(reason=reason, feedback=reason)
@@ -2185,8 +2259,15 @@ async def run_diagnosis(
         candidate_result = None
         admitted_read = None
         link = None
+        open_path_questions: list[dict[str, JsonValue]] = []
         if verdict is None:
             try:
+                if activity is not None and stall_key(activity) in stalled_actions:
+                    raise ContractViolation("INVESTIGATION_ACTION_ALREADY_STALLED")
+                if activity is not None and stall_alternatives():
+                    targets = activity_devices(activity)
+                    if targets and set(targets) <= set(stalled_devices):
+                        raise ContractViolation("INVESTIGATION_SWITCH_DEVICE_REQUIRED")
                 projected.record_turn(turn.model_copy(update={
                     "hypotheses": tuple(hyp.model_copy(update={
                         "evidence_assessment": None, "assessment_basis_refs": (),
@@ -2290,6 +2371,24 @@ async def run_diagnosis(
                     }:
                         raise ContractViolation("UNKNOWN_BLOCKING_PRECONDITION")
                 if turn.decision is DiagnosisDecision.CONCLUDE:
+                    assert proposal is not None
+                    if SymptomType.REACHABILITY_FAILURE in symptom_types:
+                        selected = set(proposal.selected_hypotheses)
+                        other_devices = set(context.inventory_devices) - {
+                            anchor.device.upper() for anchor in proposal.anchors
+                        }
+                        open_path_questions = [
+                            {
+                                "ref": row.ref, "question": row.question,
+                                "target_objects": list[JsonValue](row.target_objects),
+                            }
+                            for row in state.critical_unknowns
+                            if row.disposition == "OPEN" and row.status != "RESOLVED"
+                            and selected.intersection(row.hypothesis_refs)
+                            and other_devices.intersection(obj.upper() for obj in row.target_objects)
+                        ]
+                        if open_path_questions:
+                            raise ContractViolation("REACHABILITY_PATH_QUESTIONS_OPEN")
                     ready = decision_input(
                         context, category=turn.decision, state=state, turn=turn,
                     )
@@ -2385,6 +2484,24 @@ async def run_diagnosis(
                         "reason": reason,
                         "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
                     }
+                    if activity is not None and feedback["code"] in {
+                        "READ_NOT_AUTHORIZED", "PERMISSION_DENIED",
+                        "INVESTIGATION_ACTION_ALREADY_STALLED",
+                    }:
+                        feedback["stalled_action"] = note_stall(
+                            activity, reason.partition(":")[0],
+                        )
+                        feedback["next_step"] = stall_guidance()
+                    if feedback["code"] == "INVESTIGATION_SWITCH_DEVICE_REQUIRED":
+                        feedback["alternative_targets"] = list[JsonValue](stall_alternatives())
+                        feedback["next_step"] = stall_guidance()
+                    if feedback["code"] == "REACHABILITY_PATH_QUESTIONS_OPEN":
+                        feedback["open_path_questions"] = list[JsonValue](open_path_questions)
+                        feedback["next_step"] = (
+                            "Investigate the listed path targets and resolve the questions with "
+                            "current evidence. If a target is outside the material path, explain "
+                            "its disposition. Use ABSTAIN if a material path gap remains."
+                        )
                     if isinstance(action, ConcludeAction) and proposal is not None:
                         feedback["current_support"] = {
                             item.ref: list(item.supported_findings) for item in turn.hypotheses
@@ -2454,6 +2571,14 @@ async def run_diagnosis(
                                 and item.claim.scope.device in local_devices
                             ][:8]
                     if isinstance(exc, RawObservationAlreadyAvailable):
+                        blocked_read = {
+                            "device": exc.request.device,
+                            "operation": exc.request.operation,
+                            "args": exc.request.args,
+                        }
+                        if exc.request.operation == READ_CLI:
+                            blocked_read["command"] = str(exc.request.args.get("command", ""))
+                        feedback["already_available_read"] = blocked_read
                         cached = read_results.get(diagnosis_read_key(exc.request, epochs))
                         if cached is not None:
                             feedback["existing_observation_id"] = cached.observation_id
@@ -2461,9 +2586,12 @@ async def run_diagnosis(
                                 if (hint := access.archived_stdout_hint(cached.observation_id)) is not None:
                                     feedback["existing_archive"] = hint
                                     feedback["allowed_corrections"] = [
-                                        "Use INSPECT_EVIDENCE search with existing_archive observation_ids "
-                                        "and stream to locate the relevant text, or read with a line or "
-                                        "byte_range. Supply refresh_reason only when a new sample is needed.",
+                                        "Do not submit READ_CLI again for already_available_read. Its "
+                                        "output is already available through evidence_summary and "
+                                        "existing_archive. Use INSPECT_EVIDENCE with that observation_id "
+                                        "to inspect the archived output, or choose a different unread "
+                                        "command or authorized next-hop device. Supply refresh_reason only "
+                                        "when a new sample is required.",
                                     ]
                                 windows = [
                                     row for row in access.delivered_windows()
@@ -2517,8 +2645,10 @@ async def run_diagnosis(
                                 "limitation": question.disposition_reason,
                             }
                         feedback["next_step"] = (
-                            "Reuse the available material. For a comparison, investigate a relevant "
-                            "object whose material is still missing, or use another authorized method."
+                            "Do not resubmit already_available_read: its output is already in "
+                            "evidence_summary. Inspect its archived material directly, or read a "
+                            "different uncollected command (for example, ip neigh) or an authorized "
+                            "next-hop device."
                         )
                     verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
@@ -2635,23 +2765,31 @@ async def run_diagnosis(
         )
 
     async def execute_read(proposal: DiagnosisReadProposal) -> None:
-        nonlocal pending_read
+        nonlocal pending_read, consecutive_stalls
         pending, pending_read = pending_read, None
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
         fresh_raw = await commit_read(pending[1], "diagnosis.general", read_seconds())
         assert read_feedback is not None
+        if read_feedback.status is ObservationStatus.PERMISSION_DENIED:
+            note_stall(read_identity(proposal), "PERMISSION_DENIED")
+        else:
+            consecutive_stalls = 0
         record_progress(
             outcome=f"DIAGNOSIS_READ_{read_feedback.evidence_status.value}", new_material=fresh_raw,
         )
 
     async def execute_cli_read(proposal: CliReadProposal) -> None:
-        nonlocal pending_cli_read
+        nonlocal pending_cli_read, consecutive_stalls
         pending, pending_cli_read = pending_cli_read, None
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
         fresh_raw = await commit_read(pending[1], "diagnosis.general", read_seconds())
         assert read_feedback is not None
+        if read_feedback.status is ObservationStatus.PERMISSION_DENIED:
+            note_stall(read_identity(proposal), "PERMISSION_DENIED")
+        else:
+            consecutive_stalls = 0
         record_progress(
             outcome=f"DIAGNOSIS_CLI_{read_feedback.status.value}", new_material=fresh_raw,
         )
@@ -2833,6 +2971,7 @@ async def run_diagnosis(
             capabilities=capabilities,
             allowed_operations=case.task.allowed_operations - case.task.denied_operations,
         )
+        preload_skills(child_skills, f"host:{delegation_id}")
         read_limitations: list[str] = []
 
         def audit(kind: str, details: dict[str, JsonValue]) -> None:
@@ -3058,13 +3197,19 @@ async def run_diagnosis(
         )
 
     def inspect_evidence(action: EvidenceAction) -> None:
-        nonlocal pending_access
+        nonlocal pending_access, consecutive_stalls
         approved, pending_access = pending_access, None
         if access is None or approved != action:
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
-        record_progress(outcome="EVIDENCE_ACCESS", new_material=access.execute(
+        new_material = access.execute(
             action, question=question_action, record_question_result=record_question_result,
-        ))
+        )
+        if isinstance(action.root, SearchEvidenceAction) and access.exhausted_empty_search:
+            note_stall(action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH")
+            new_material = False
+        elif new_material:
+            consecutive_stalls = 0
+        record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)
 
     def execute_load_skill(proposal: SkillLoadProposal) -> None:
         nonlocal pending_skill_load
@@ -3114,6 +3259,17 @@ async def run_diagnosis(
                 **state.metrics,
             })
         return fb.status
+
+    def preload_skills(state: SkillSessionState, actor: str) -> None:
+        domains = state.protocol_domains
+        for skill_id, applicable in (
+            ("diagnostic.l3_reachability", SymptomType.REACHABILITY_FAILURE in symptom_types
+             or bool(domains & {"routing", "nat"})),
+            ("diagnostic.vrrp", SymptomType.VRRP_DUAL_MASTER in symptom_types or "vrrp" in domains),
+            ("diagnostic.ospf", "ospf" in domains),
+        ):
+            if applicable and state.registry.get(skill_id) is not None:
+                load_skill(SkillLoadProposal(skill_id=skill_id), state, (), actor)
 
     async def review_scope(proposal: ReviseScopeAction | ScopeExpansionRequest) -> str:
         nonlocal scope
@@ -4461,6 +4617,17 @@ async def run_diagnosis(
                 and question_report.agent_assessment.status in {"SUPPORTED", "REFUTED"}
             ) else [],
         }
+        current_stalls = [
+            record for (scope_key, _), record in stalled_actions.items()
+            if scope_key == stall_scope()
+        ]
+        if current_stalls:
+            decision["stalled_investigations"] = {
+                "actions": list[JsonValue](current_stalls[-8:]),
+                "devices": list(stalled_devices),
+                "alternative_targets": list[JsonValue](stall_alternatives()),
+                "next_step": stall_guidance(),
+            }
         allowed_reads = sorted(
             case.task.allowed_operations & capabilities.operations - case.task.denied_operations
         )
@@ -4527,6 +4694,7 @@ async def run_diagnosis(
                 return
 
     try:
+        preload_skills(skill_state, "host:diagnosis.general")
         await initialize_scoping()
         stop = await GeneralDiagnosisAgent(model).run(
             context_pack=pack,

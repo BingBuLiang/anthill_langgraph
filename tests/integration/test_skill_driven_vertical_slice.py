@@ -108,22 +108,29 @@ class _SkillDrivenScriptedModel(StructuredModel):
         step = len(self.general_calls)
 
         if step == 1:
-            # Stage K1 catalog must be present, without bodies yet
-            assert any(e["skill_id"] == "diagnostic.ospf" for e in pack["skill_catalog"])
-            assert pack.get("knowledge_slices", []) == []
+            assert any(
+                e["skill_id"] == "diagnostic.ospf" and e["loaded_sections"] == ["SKILL"]
+                for e in pack["skill_catalog"]
+            )
+            assert [(row["skill_id"], row["section_id"]) for row in pack["knowledge_slices"]] == [
+                ("diagnostic.ospf", "SKILL"),
+            ]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
                 action=LoadSkillDiagnosisAction(
                     request=SkillLoadProposal(
                         skill_id="diagnostic.ospf",
+                        section="adjacency",
                         purpose="Understand OSPF adjacency states before reading device",
                     ),
                 ),
             )
         elif step == 2:
-            # Stage K2 body must now be in actual model input
-            assert any(s["skill_id"] == "diagnostic.ospf" for s in pack["knowledge_slices"])
+            assert any(
+                s["skill_id"] == "diagnostic.ospf" and s["section_id"] == "adjacency"
+                for s in pack["knowledge_slices"]
+            )
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),

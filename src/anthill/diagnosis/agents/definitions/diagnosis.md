@@ -57,7 +57,7 @@ Prefer actions that:
 - Resolve important contradictions.
 - Refine fault localization.
 
-Reuse applicable existing observations and evidence.
+Reuse applicable existing observations and evidence. A rejected duplicate read means the exact device and command or operation in `admission_feedback.already_available_read` is already represented in `evidence_summary`; do not submit that `READ_CLI` or `READ_NETWORK` again. Inspect its archived material directly, or choose a different uncollected command or authorized next-hop device. Only use `refresh_reason` when a fresh sample is genuinely required.
 
 Avoid redundant investigations unless changes in scope, freshness, or relevant conditions justify them.
 

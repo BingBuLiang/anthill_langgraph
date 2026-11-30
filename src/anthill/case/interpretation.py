@@ -298,6 +298,12 @@ _REACHABILITY_CUES = re.compile(
     r"|不可达|无法访问|不能访问|访问不了|不通",
     re.IGNORECASE,
 )
+_ACCESS_PATH_FAILURE = re.compile(
+    r"^(?:the\s+)?(?:access|connection|connectivity)\s+from\s+"
+    r"([A-Za-z0-9_.:-]+)\s+to\s+([A-Za-z0-9_.:-]+)"
+    r"(?:\s*\([^()\n]+\))?\s+(?:fails?|failed|is\s+failing)\b",
+    re.IGNORECASE,
+)
 
 _SYMPTOM_MARKERS: tuple[tuple[str, str], ...] = (
     ("dual-master", "VRRP dual-master"),
@@ -620,6 +626,8 @@ def _symptoms(sentences: Iterable[str]) -> list[ReportedSymptom]:
 
 
 def _symptom_label(sentence: str) -> str | None:
+    if _ACCESS_PATH_FAILURE.search(sentence):
+        return "destination unreachable"
     lowered = sentence.casefold()
     for needle, label in _SYMPTOM_MARKERS:
         if needle in lowered:
@@ -655,7 +663,7 @@ def classify_symptom_type(description: str) -> SymptomType:
         return SymptomType.NEIGHBORSHIP_FAILURE
     if _DOWN_CUES.search(description) and _INTERFACE_TOKEN.search(description):
         return SymptomType.INTERFACE_DOWN
-    if _REACHABILITY_CUES.search(description):
+    if _REACHABILITY_CUES.search(description) or _ACCESS_PATH_FAILURE.search(description):
         return SymptomType.REACHABILITY_FAILURE
     return SymptomType.UNCLASSIFIED
 
@@ -694,6 +702,8 @@ def object_hints(text: str) -> tuple[str, ...]:
     hints: list[str] = []
     for match in _IPV4.finditer(text):
         hints.append(match.group(0))
+    if path := _ACCESS_PATH_FAILURE.search(text):
+        hints.extend(path.groups())
     for pattern in (_INTERFACE, _COMPOUND_NAME, _NAMED_OBJECT, _LEADING_OBJECT, _ACRONYM):
         for match in pattern.finditer(text):
             token = match.group(1) if match.groups() else match.group(0)

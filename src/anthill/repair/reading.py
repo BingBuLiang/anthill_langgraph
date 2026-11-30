@@ -102,12 +102,14 @@ class RepairReader:
                     session = await self.connect()
                 baseline = self.handoff.result.config_epoch or ""
                 snapshot = session.snapshot
+                lab_name = session.topology.lab_name
+                replay_prefix = f"ctbench-static:{lab_name.removeprefix('ctbench-')}:"
                 if snapshot is None or (
                     snapshot.config_epoch != baseline
                     and not (
-                        baseline.startswith("ctbench-static:q1:")
-                        and snapshot.config_epoch.startswith("ctbench-static:q1:")
-                        and session.topology.lab_name == "ctbench-q1"
+                        lab_name.startswith("ctbench-q")
+                        and baseline.startswith(replay_prefix)
+                        and snapshot.config_epoch.startswith(replay_prefix)
                     )
                 ):
                     return RepairRead("REPAIR_READ_BASELINE_MISMATCH")

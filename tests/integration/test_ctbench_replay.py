@@ -44,6 +44,38 @@ class ReplayClient(CTBenchClient):
         return HTTPReply(200, json.dumps(body).encode())
 
 
+async def test_q37_replay_uses_selected_question_for_inventory_and_capture():
+    class Replay37(CTBenchClient):
+        async def request(self, path, payload=None):
+            if path == "/ip/health":
+                body = {"status": "ok"}
+            elif path.endswith("get_devices_list"):
+                assert payload == {"question_id": 37}
+                body = {
+                    "status": "success", "question_id": "37", "device_count": 1,
+                    "devices": ["TestClient"],
+                }
+            else:
+                assert payload == {
+                    "question_number": 37, "device_name": "TestClient", "command": "ip route",
+                }
+                body = {
+                    "status": "success", "command_executed": "ip route",
+                    "device_name": "TestClient", "result": "default via 192.0.2.1",
+                }
+            return HTTPReply(200, json.dumps(body).encode())
+
+    session = await CTBenchEnvironment(Replay37(), 37, {"TESTCLIENT": ("ip route",)}).connect()
+    assert session.topology.lab_name == "ctbench-q37"
+    assert session.snapshot.config_epoch.startswith("ctbench-static:q37:")
+    observation = await session.read(ReadRequest(
+        request_id="request:q37", case_id="case:ctbench-q37:fixture", device="TESTCLIENT",
+        operation=READ_CLI, args={"command": "ip route"},
+    ))
+    assert observation.status == ObservationStatus.SUCCEEDED
+    assert observation.payload["platform"] == "ctbench-ip"
+
+
 @pytest.mark.parametrize("mismatched", [False, True])
 async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_path, mismatched):
     client = ReplayClient(mismatched=mismatched)

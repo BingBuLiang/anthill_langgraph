@@ -335,7 +335,9 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert window["text"] == RAW
     assert pack["evidence_summary"]
     assert not pack["finding_summary"]
-    assert not pack.get("knowledge_slices")
+    assert [(row["skill_id"], row["section_id"]) for row in pack["knowledge_slices"]] == [
+        ("diagnostic.ospf", "SKILL"),
+    ]
     assert not pack["network_context"]["relevant_relations"]
     assert "OSPF_PEER_LEAD" in dumps(pack["network_context"]["relation_groups"])
     assert pack["scoping_result"]["findings"]["unresolved"]

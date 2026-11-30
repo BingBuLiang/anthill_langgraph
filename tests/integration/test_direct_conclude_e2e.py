@@ -162,3 +162,60 @@ async def test_selected_refuted_hypothesis_cannot_complete_case(tmp_path):
     assert result.diagnosis_result is None
     with store.transaction(write=False) as tx:
         assert tx.get(case_id).diagnosis_result is None
+
+
+async def test_reachability_conclusion_keeps_open_downstream_question(tmp_path):
+    class PrematureConclusion(DirectConclusionModel):
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                return schema.model_validate({})
+            if self.calls == 2:
+                feedback = payload["admission_feedback"]
+                assert feedback["code"] == "REACHABILITY_PATH_QUESTIONS_OPEN"
+                assert feedback["open_path_questions"][0]["target_objects"] == ["ISP"]
+                return schema.model_validate({"action": {
+                    "kind": "ABSTAIN", "reason": "The downstream forwarding state is unknown.",
+                }})
+            turn = await super().propose(role, instructions, payload, schema)
+            if self.calls == 2:
+                data = turn.model_dump(mode="json")
+                data["action"]["explained_symptoms"] = ["symptom-1"]
+                data["critical_unknowns"] = [{
+                    "ref": "path", "hypothesis_refs": ["H"], "target_objects": ["ISP"],
+                    "question": "Does the downstream ISP carry traffic to the destination?",
+                }]
+                return schema.model_validate(data)
+            return turn
+
+    app, _ = _app(tmp_path, PrematureConclusion())
+    result = await app.start(StartDiagnosisCommand(
+        case_id="case:open-path", scenario_id="scenario:direct",
+        question="Destination 10.10.10.10 is unreachable from CE.",
+        requested_read_devices=("CE", "ISP"),
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert any(row["reason"] == "REACHABILITY_PATH_QUESTIONS_OPEN"
+               for row in event_rows(result, "diagnosis_turn_rejected"))
+
+
+async def test_vrrp_checklist_is_in_first_gda_context(tmp_path):
+    class VrrpModel:
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                return schema.model_validate({})
+            [skill] = payload["context_pack"]["knowledge_slices"]
+            assert skill["skill_id"] == "diagnostic.vrrp"
+            assert "real interface address" in skill["content"]
+            return schema.model_validate({"action": {
+                "kind": "ABSTAIN", "reason": "Peer observations have not been collected.",
+            }})
+
+    app, _ = _app(tmp_path, VrrpModel())
+    result = await app.start(StartDiagnosisCommand(
+        case_id="case:vrrp-checklist", scenario_id="scenario:vrrp",
+        question="CE and ISP report VRRP dual-master.",
+        requested_read_devices=("CE", "ISP"),
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    deliveries = event_rows(result, "diagnosis_knowledge_delivered")
+    assert any(ref.startswith("diagnostic.vrrp:SKILL@") for ref in deliveries[0]["knowledge_refs"])
