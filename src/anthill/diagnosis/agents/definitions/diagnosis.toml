@@ -1,7 +1,7 @@
 id = "diagnosis.general"
-version = 29
+version = 30
 name = "General Diagnosis Agent"
-description = "Explain reported network symptoms through evidence-grounded causal reasoning"
+description = "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization"
 model = "deepseek-flash"
 capabilities = ["general_diagnosis"]
 tool_tags = []

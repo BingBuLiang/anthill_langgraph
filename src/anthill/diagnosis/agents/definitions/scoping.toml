@@ -1,7 +1,7 @@
 id = "diagnosis.scoping"
-version = 9
+version = 10
 name = "Diagnosis Scoping Agent"
-description = "Establish the network context needed to start diagnosis"
+description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"
 capabilities = ["scenario_analysis", "task_planning"]
 tool_tags = []
