@@ -16,6 +16,7 @@ from anthill.case.orchestration.assessment_aggregation import (
     goal_classification_issue,
 )
 from anthill.case.orchestration.assessment_stop import finish_assessment
+from anthill.case.orchestration.diagnosis_read import bind_unique_afi
 from anthill.case.orchestration.verification_admission import (
     AdmissionIssue,
     AdmittedClaim,
@@ -1190,6 +1191,20 @@ class VerificationHost:
         seen = self._attempted.setdefault(task, set())
         timeouts = self._timeouts.get(task, {})
         requested = self._retry_requested.get(task, {})
+        bound_options: list[tuple[EvidenceQueryOption, InvestigationTarget | None, str | None]] = []
+        for option, target, claim_id in options:
+            bound = bind_unique_afi(ReadRequest(
+                request_id="admission-preview",
+                case_id=self.case.case_id,
+                device=option.device,
+                operation=option.operation,
+                scope=option.scope,
+                args=option.args,
+            ))
+            if bound.scope != option.scope:
+                option = option.model_copy(update={"scope": bound.scope})
+            bound_options.append((option, target, claim_id))
+        options = bound_options
         repeated = False
         needs_verification_budget = False
         for option, target, claim_id in options:

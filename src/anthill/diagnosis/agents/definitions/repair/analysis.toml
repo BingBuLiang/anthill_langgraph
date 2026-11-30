@@ -1,5 +1,5 @@
 id = "repair.analysis"
-version = 2
+version = 3
 name = "Repair Analysis Agent"
 description = "Evaluate the impact of a fixed proposed configuration revision"
 model = "deepseek-flash"

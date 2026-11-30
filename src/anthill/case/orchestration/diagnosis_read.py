@@ -2,6 +2,7 @@
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
 
 from anthill.case.admission import reservation_key
 from anthill.case.budget import BudgetLedger
@@ -9,7 +10,7 @@ from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, EpochMatch, ReadFeedback
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
-from anthill.contracts.enums import BudgetResource, EvidenceReadStatus
+from anthill.contracts.enums import BudgetResource, EvidenceReadStatus, ObservationStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, ObservationProcessingError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
@@ -22,6 +23,7 @@ class AdmittedDiagnosisRead:
     request: ReadRequest
     gateway: GatekeepingReadGateway
     observations: InMemoryObservationStore
+    reused_from: ReadFeedback | None = None
 
     @property
     def lease(self) -> str:
@@ -57,17 +59,53 @@ class AdmittedDiagnosisRead:
 
 class RawObservationAlreadyAvailable(ContractViolation):
     def __init__(self, request: ReadRequest) -> None:
-        super().__init__(
-            "RAW_OBSERVATION_ALREADY_AVAILABLE: the same read is already in evidence_summary; "
-            "do not resubmit it without refresh_reason"
-        )
+        super().__init__("RAW_OBSERVATION_ALREADY_AVAILABLE: the same observation is already available")
         self.request = request
 
 
 class DiagnosisReadAlreadyObserved(ContractViolation):
     def __init__(self, evidence_refs: tuple[str, ...]) -> None:
-        super().__init__("DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or explain the resample")
+        super().__init__("DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or request a new sample")
         self.evidence_refs = evidence_refs
+
+
+def reusable_read_feedback(
+    cached: ReadFeedback | None, *, refresh_reason: str | None,
+) -> ReadFeedback | None:
+    """Return a prior capture that can satisfy the same read without a new sample."""
+    if refresh_reason or cached is None:
+        return None
+    if cached.status is not ObservationStatus.SUCCEEDED or cached.truncated:
+        return None
+    if cached.evidence_status is EvidenceReadStatus.UNSUPPORTED:
+        return None
+    if cached.error_code == "DEVICE_OUTPUT_UNRECOGNISED":
+        return None
+    return cached
+
+
+def unique_afi_from_prefix(value: object) -> str | None:
+    """Return ipv4/ipv6 only when a legal address or prefix uniquely determines it."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        version = ip_network(text, strict=False).version if "/" in text else ip_address(text).version
+    except ValueError:
+        return None
+    return f"ipv{version}"
+
+
+def bind_unique_afi(request: ReadRequest) -> ReadRequest:
+    """Fill missing AFI from a unique prefix; never guess VRF or overwrite a declared family."""
+    family = unique_afi_from_prefix(request.args.get("prefix"))
+    if family is None or request.scope.afi_safi is not None:
+        return request
+    return request.model_copy(update={
+        "scope": request.scope.model_copy(update={"afi_safi": family}),
+    })
 
 
 def admit_diagnosis_read(
@@ -93,7 +131,7 @@ def admit_diagnosis_read(
         if row.active and row.epoch_match is not EpochMatch.MISMATCH
     }:
         raise ContractViolation("DIAGNOSIS_READ_INVALID_EVIDENCE_REF")
-    request = ReadRequest(
+    request = bind_unique_afi(ReadRequest(
         case_id=case.case_id,
         request_id=f"diagnosis-read:{case.case_id}:{case.revision + 1}",
         device=proposal.device.upper(),
@@ -101,12 +139,8 @@ def admit_diagnosis_read(
         scope=proposal.scope,
         args=proposal.args,
         task_ref=task_ref,
-    )
+    ))
     gateway.validate_request(request)
-    key = diagnosis_read_key(request, context.target_epochs)
-    refs = read_evidence.get(key)
-    if refs is not None and not proposal.refresh_reason and set(refs) <= active_evidence_ids:
-        raise DiagnosisReadAlreadyObserved(refs)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)
@@ -145,9 +179,6 @@ def admit_cli_read(
         task_ref=task_ref,
     )
     request, _ = gateway.admit_cli_request(raw_request)
-    key = diagnosis_read_key(request, context.target_epochs)
-    if key in raw_reads and not proposal.refresh_reason:
-        raise RawObservationAlreadyAvailable(request)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations)

@@ -837,6 +837,7 @@ async def test_physical_read_can_repeat_after_trusted_epoch_change() -> None:
     admission = host.admit(assignment, evaluation(plan))
     request, reason = host.next_authorized_read(assignment, admission.accepted)
     assert request is not None, reason
+    assert request.scope.afi_safi == "ipv4"
     host.finish_read(assignment, request, await adapter.read(request))
     duplicate, reason = host.next_authorized_read(assignment, admission.accepted)
     assert duplicate is None and reason == "REPEATED_READ"

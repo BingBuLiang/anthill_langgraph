@@ -1,5 +1,5 @@
 id = "diagnosis.verifier"
-version = 17
+version = 18
 name = "Hypothesis Verification Subagent"
 description = "Select scoped network evidence for a parent hypothesis one verification round at a time"
 model = "deepseek-flash"

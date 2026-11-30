@@ -1,8 +1,8 @@
 ---
 skill_id: diagnostic.vrrp
-version: 1.0.0
+version: 1.1.0
 kind: diagnostic
-summary: Compare both participants before attributing a VRRP dual-master fault.
+summary: VRRP roles, address ownership, and advertisement semantics.
 applicability:
   protocols:
     - vrrp
@@ -12,14 +12,23 @@ topics:
 references: []
 ---
 
-# VRRP Dual-Master Checklist
+# VRRP Mechanism Semantics
 
-1. Confirm the interface, VRID, and reported state on both authorized peers. Read
-   each peer's real interface address and prefix from its own interface view.
-   Compare those addresses separately from the virtual IP and reported Master IP.
-   Keep duplicate or incorrect real interface addresses open until both are observed.
-2. Compare VRRP state, priority, and other relevant parameters on both peers. Check
-   evidence for the shared L2 segment and the conditions needed to receive adverts.
-   Local interface state or VLAN membership alone cannot establish end-to-end delivery.
-3. If a peer is outside the read scope or its capture is absent, document the missing
-   comparison. Attribute the fault only to a device and mechanism supported by evidence.
+VRRP elects a Master for a VRID on a shared L2 segment. The Master owns the
+virtual IP and answers for it. Each participant also has its own real interface
+address. Those three identities are distinct: real interface address, virtual IP,
+and the Master IP reported in advertisements.
+
+Priority, preemption, authentication, and advertisement reception determine role
+transitions. Local interface state or VLAN membership shows only that a device
+could participate; it does not establish that advertisements were delivered to
+the peer.
+
+Two Masters for the same VRID means each participant currently believes it is
+Master. That observation does not, by itself, identify the defective object.
+Possible contributing conditions include mismatched group parameters, duplicate
+or incorrect real addresses, advertisement loss, and independent local faults.
+
+Compare the relevant property on each involved participant before judging
+equality or conflict. Skill knowledge explains the protocol; it does not
+substitute for current-case evidence.

@@ -914,7 +914,8 @@ class HypothesisVerificationAgent:
                                  else "ADMITTED"}
                                 for index, item in zip(
                                     admission.accepted_assessment_indices,
-                                    admission.accepted_assessments, strict=True,
+                                    admission.accepted_assessments,
+                                    strict=False,
                                 )
                             ] + [
                                 {"index": item.index, "code": item.code,

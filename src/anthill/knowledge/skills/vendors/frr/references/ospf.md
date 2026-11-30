@@ -1,8 +1,8 @@
 ---
 skill_id: vendor.frr.ospf.ref
-version: 1.0.0
+version: 1.1.0
 kind: vendor
-summary: FRRouting OSPF CLI commands and JSON/text output field reference.
+summary: FRRouting OSPF command and JSON field meanings.
 applicability:
   vendor: frrouting
   os_family: frr
@@ -16,27 +16,21 @@ topics:
   - interface
 ---
 
-# FRRouting OSPF Command Reference
+# FRRouting OSPF Observation Fields
 
-## Reviewed Read-Only OSPF Commands
+Neighbor table (`show ip ospf neighbor json`, `detail`, or a specific neighbor):
+`neighbors.<peer_id>[].nbrState` records the sampled adjacency role
+(`Full/DR`, `ExStart/-`, `Init/DROther`, `2-Way/DROther`). `ifaceName`,
+`deadTimeMsecs`, and `stateChangeCounter` describe that neighbor view.
 
-1. **OSPF Neighbor Table**:
-   - `show ip ospf neighbor json`
-   - `show ip ospf neighbor detail json`
-   - `show ip ospf neighbor <neighbor-id-or-ip> json`
-   - **Key JSON fields**: `neighbors.<peer_id>[].nbrState` (e.g. `Full/DR`, `ExStart/-`, `Init/DROther`, `2-Way/DROther`), `ifaceName`, `deadTimeMsecs`, `stateChangeCounter`.
+Interface view (`show ip ospf interface json`): `ospfEnabled`, `state`, `area`,
+`networkType`, `helloInterval`, `deadInterval`, `ipAddress`, and MTU-related
+fields describe the local OSPF interface. They do not by themselves describe
+the peer.
 
-2. **OSPF Interface State**:
-   - `show ip ospf interface json`
-   - `show ip ospf interface <ifname> json`
-   - **Key JSON fields**: `interfaces.<ifname>.ospfEnabled`, `state` (`DR`, `Backup`, `DROther`, `PointToPoint`), `area`, `networkType`, `helloInterval`, `deadInterval`, `ipAddress`, `mtuMismatchDetection` / interface MTU.
+Process and LSDB views (`show ip ospf json`, `show ip ospf database ... json`,
+`show ip ospf route json`) describe router ID, areas, LSAs, and OSPF routes.
 
-3. **OSPF Process Summary & LSDB**:
-   - `show ip ospf json` (router ID, areas, ABR/ASBR flags)
-   - `show ip ospf database [router|network|summary|asbr-summary|external] json`
-   - `show ip ospf route json`
-
-## Platform Caveats
-
-- If `ospfd` is not running, `vtysh` returns `ospfd is not running` or `% OSPF instance not found`; this is a daemon/execution state, not proof that OSPF is misconfigured on the peer.
-- Raw CLI outputs from `read_cli` are unparsed (`RAW_CLI_UNPARSED`) and must be inspected via `inspect_evidence` before citing `EvidenceSpan`.
+If `ospfd` is not running, vtysh may return `ospfd is not running` or
+`% OSPF instance not found`. That is daemon or execution state, not proof of a
+peer configuration defect. Raw `read_cli` output is unparsed until inspected.

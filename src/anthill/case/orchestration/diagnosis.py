@@ -25,6 +25,7 @@ from anthill.case.orchestration.assessment_aggregation import (
     AssessmentContext,
     depends_on_hypothesis_revision,
     direct_assessment_scope,
+    goal_classification_issue,
 )
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
@@ -37,6 +38,7 @@ from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
+    reusable_read_feedback,
 )
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
@@ -140,7 +142,7 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
@@ -167,6 +169,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
     ScopingProposal,
+    VerifyFormalAction,
+    VerifyOpenAction,
     hypothesis_basis_sets,
     invalid_hypothesis_basis,
 )
@@ -175,6 +179,7 @@ from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationP
 from anthill.diagnosis.hypothesis_verification.tool import (
     VerificationCall,
     VerificationWork,
+    VerifyHypothesisTool,
 )
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.coverage import observed_absence_domain
@@ -299,6 +304,8 @@ def _span_reference_verdict(
         for name in ("hypotheses", "candidate_interpretations")
         for index, item in enumerate(getattr(turn, name))
     ]
+    if turn.verify_call is not None:
+        fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
     model_pack = model_context if model_context is not None else context
     model_evidence = {row.evidence_id: row for row in model_pack.evidence_summary}
     current_evidence = {row.evidence_id: row for row in context.evidence_summary}
@@ -1277,6 +1284,8 @@ async def run_diagnosis(
     decision_conflict = False
 
     def persist_failure(error: Exception) -> None:
+        import traceback
+        traceback.print_exception(error)
         details: dict[str, JsonValue] = {
             "status": CaseStatus.FAILED.value, "error_type": type(error).__name__,
             "reason": str(error),
@@ -1786,7 +1795,7 @@ async def run_diagnosis(
         try:
             admitted = admit_diagnosis_read(
                 case=case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
-                budget=budget, gateway=read_gateway(case, observations, role),
+                budget=None, gateway=read_gateway(case, observations, role),
                 observations=observations, remaining_seconds=seconds, read_evidence=read_evidence,
                 active_evidence_ids=active_evidence_ids(), task_ref=task_ref,
             )
@@ -1799,11 +1808,59 @@ async def run_diagnosis(
                 )
                 raise ContractViolation(f"{exc}: {fields}") from exc
             raise
+        return bind_reusable_read(admitted, proposal.refresh_reason)
+
+    def prepare_cli_read(
+        proposal: CliReadProposal, context: ContextPack, hypothesis_refs: set[str],
+        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
+    ) -> AdmittedDiagnosisRead:
+        observations = InMemoryObservationStore()
+        admitted = admit_cli_read(
+            case=case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
+            budget=None, gateway=read_gateway(case, observations, role),
+            observations=observations, remaining_seconds=seconds, raw_reads=raw_reads,
+            task_ref=task_ref,
+        )
+        return bind_reusable_read(admitted, proposal.refresh_reason)
+
+    def committed_read_feedback(request: ReadRequest) -> ReadFeedback | None:
+        key = diagnosis_read_key(request, epochs)
+        cached = reusable_read_feedback(read_results.get(key), refresh_reason=None)
+        if cached is not None:
+            return cached
+        source = next(
+            (
+                row for row in reversed(committed_observations)
+                if row.request is not None
+                and diagnosis_read_key(row.request, epochs) == key
+                and row.status is ObservationStatus.SUCCEEDED
+                and not row.truncated
+            ),
+            None,
+        )
+        if source is None or source.request is None:
+            return None
+        refs = read_evidence.get(key) or tuple(
+            row.evidence_id for row in ledger.active_for_case(case.case_id)
+            if row.observation_id == source.observation_id
+        )
+        return ReadFeedback(
+            request=source.request,
+            observation_id=source.observation_id,
+            status=source.status,
+            evidence_status=EvidenceReadStatus.ACQUIRED,
+            evidence_refs=refs,
+            truncated=False,
+            adapter_calls=0,
+            physical_reads=0,
+        )
+
+    def bind_reusable_read(
+        admitted: AdmittedDiagnosisRead, refresh_reason: str | None,
+    ) -> AdmittedDiagnosisRead:
         key = diagnosis_read_key(admitted.request, epochs)
-        if not proposal.refresh_reason and key in raw_reads:
-            raise RawObservationAlreadyAvailable(admitted.request)
         prior = read_results.get(key)
-        if not proposal.refresh_reason and prior is not None and (
+        if not refresh_reason and prior is not None and (
             prior.evidence_status is EvidenceReadStatus.UNSUPPORTED
             or prior.error_code == "DEVICE_OUTPUT_UNRECOGNISED"
         ):
@@ -1811,19 +1868,14 @@ async def run_diagnosis(
                 f"DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE: {prior.error_code or prior.evidence_status}; "
                 "choose a different authorized observation or explain why the capability changed"
             )
-        return admitted
-
-    def prepare_cli_read(
-        proposal: CliReadProposal, context: ContextPack, hypothesis_refs: set[str],
-        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
-    ) -> AdmittedDiagnosisRead:
-        observations = InMemoryObservationStore()
-        return admit_cli_read(
-            case=case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
-            budget=budget, gateway=read_gateway(case, observations, role),
-            observations=observations, remaining_seconds=seconds, raw_reads=raw_reads,
-            task_ref=task_ref,
+        reusable = reusable_read_feedback(
+            committed_read_feedback(admitted.request), refresh_reason=refresh_reason,
         )
+        if reusable is not None:
+            return replace(admitted, reused_from=reusable)
+        if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
+            raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
+        return admitted
 
     def scoping_snapshot(
         goal: PathGoal | None, path: PathResult | None = None,
@@ -2080,12 +2132,12 @@ async def run_diagnosis(
     def review_turn(
         turn: DiagnosisProposal, revision: int, required_stop: str | None
     ) -> JsonValue | None:
-        nonlocal approved_turn, case, epistemic, formal_result
+        nonlocal approved_turn, pending_verification, case, epistemic, formal_result
         nonlocal question_action, latest_question_result
         nonlocal decision_conflict, pending_read, pending_cli_read, pending_skill_load, pending_access, pending_scoping
         nonlocal budget_revision
         context = pack()
-        if isinstance(turn.action, (ConcludeAction, DelegateScopingAction)):
+        if isinstance(turn.action, (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
             if model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
             current = decision_input(context)
@@ -2136,6 +2188,66 @@ async def run_diagnosis(
             turn = _bind_hypothesis_updates(
                 turn, previous_snapshots, context, delivered_question_basis,
             )
+            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
+                action = turn.action
+                assert model_context is not None
+                proposal_context = model_context
+                known = {row.ref for row in proposal_context.epistemic_state.hypotheses} | {
+                    row.ref for row in turn.hypotheses
+                }
+                if action.hypothesis_ref and action.hypothesis_ref not in known:
+                    raise ContractViolation("UNKNOWN_VERIFICATION_HYPOTHESIS")
+                unknowns = {
+                    row.ref: row for row in proposal_context.epistemic_state.critical_unknowns
+                    if row.status == "OPEN" and row.disposition != "DROPPED"
+                }
+                unknowns.update({row.ref: row for row in turn.critical_unknowns})
+                if not action.investigate_question and not action.unknown_text:
+                    unknowns = {}
+                if action.investigate_question:
+                    unknowns = {ref: row for ref, row in unknowns.items()
+                                if ref == action.investigate_question}
+                    if not unknowns:
+                        raise ContractViolation("UNKNOWN_VERIFICATION_QUESTION")
+                if action.unknown_text:
+                    unknowns = {ref: row for ref, row in unknowns.items()
+                                if row.question == action.unknown_text}
+                    if not unknowns:
+                        raise ContractViolation("UNKNOWN_VERIFICATION_UNKNOWN_TEXT")
+                    if len(unknowns) > 1:
+                        raise ContractViolation("AMBIGUOUS_VERIFICATION_UNKNOWN_TEXT")
+                hypotheses = (action.hypothesis_ref,) if action.hypothesis_ref else ()
+                evidence = tuple(row.evidence_id for row in proposal_context.evidence_summary
+                                 if row.active and row.epoch_match is EpochMatch.MATCH)
+                call = VerificationCall(
+                    goal=VerificationGoalProposal(
+                        question=action.question, purpose=action.purpose,
+                        hypothesis_refs=hypotheses,
+                        assessment_tier=action.assessment_tier,
+                        assessment_scope=action.assessment_scope,
+                        causal_scope=action.causal_scope,
+                        assessment_conjuncts=action.assessment_conjuncts,
+                        parent_goal_ref=action.parent_goal_ref,
+                        critical_unknown_refs=tuple(unknowns),
+                        evidence_refs=evidence,
+                        finding_refs=tuple(
+                            row.finding.finding_id for row in proposal_context.finding_summary
+                        ),
+                        span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
+                    ),
+                    requested_operation=(
+                        action.requested_operation
+                        if isinstance(action, VerifyFormalAction) else None
+                    ),
+                    targets=action.targets,
+                )
+                if isinstance(action, VerifyFormalAction) and call.goal.assessment_tier is not None:
+                    if issue := goal_classification_issue(call.goal):
+                        raise ContractViolation(issue)
+                call = _bind_delivered_route_input(
+                    call, evidence, delivered_question_basis, case, scope, ledger, epochs,
+                )
+                turn = turn.model_copy(update={"bound_verification_call": call})
             if isinstance(turn.action, ConcludeAction):
                 assert model_snapshot is not None
                 turn = turn.model_copy(update={"decision_proposal": turn.action.to_decision_proposal(
@@ -2145,10 +2257,13 @@ async def run_diagnosis(
         except (ContractViolation, ValidationError) as exc:
             reason = (
                 str(exc) if isinstance(exc, ContractViolation)
-                else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
+                else ("INVALID_ACTION_CONTEXT: unable to bind the requested action"
+                      if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction))
+                      else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references")
             )
             feedback = {"stage": "HOST_ADMISSION", "code": reason.partition(":")[0],
-                        "field_path": "hypotheses", "reason": reason}
+                        "field_path": ("action.question" if reason.startswith("TARGET_")
+                                       else "hypotheses"), "reason": reason}
             trace.append("diagnosis_turn_rejected", {
                 "diagnosis_revision": revision, "next_action": turn.next_action.value,
                 "reason": reason, "admission_issue": feedback,
@@ -2313,7 +2428,8 @@ async def run_diagnosis(
                 if question_ref is not None:
                     if not isinstance(action, (
                         ReadNetworkDiagnosisAction, ReadCliDiagnosisAction,
-                        InspectEvidenceDiagnosisAction, DelegateScopingAction,
+                        InspectEvidenceDiagnosisAction, VerifyOpenAction, VerifyFormalAction,
+                        DelegateScopingAction,
                     )):
                         raise ContractViolation("QUESTION_ACTION_NOT_SUPPORTED")
                     link = projected.link_question(question_ref, revision, turn.next_action.value)
@@ -2442,7 +2558,8 @@ async def run_diagnosis(
                                 if isinstance(action, ReadNetworkDiagnosisAction) else ()
                             )
                             require_current_read_context(tx, evidence_refs)
-                            budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                            if admitted_read.reused_from is None:
+                                budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                         persist_budget(tx)
 
                     if admitted_read is not None:
@@ -2456,7 +2573,7 @@ async def run_diagnosis(
                     budget_before_commit = deepcopy(budget)
                     previous_budget_revision = budget_revision
                     try:
-                        if admitted_read is not None and store is None:
+                        if admitted_read is not None and admitted_read.reused_from is None and store is None:
                             budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                         trace.append("diagnosis_turn", payload, commit=commit_turn)
                     except Exception:
@@ -2528,25 +2645,23 @@ async def run_diagnosis(
                         }
                         obligation = {
                             "C1_INCOMPLETE_CAUSAL_BASIS": (
-                                "Associate current supporting Findings via the hypothesis finding_refs "
-                                "and account for the missing symptoms."
+                                "The selected explanation still lacks a complete causal basis "
+                                "for the reported symptoms."
                             ),
                             "C3_POLICY_EVALUATION_REQUIRED": (
-                                "Verify the applicable policy's action and specific match on the "
-                                "observed input. Reuse the current route Finding as input provenance."
+                                "The selected explanation still needs evidence of how the "
+                                "applicable policy treated the observed input."
                             ),
                             "C1_POLICY_INPUT_UNVERIFIED": (
-                                "Cite the applicable rule evaluation, peer-policy binding and "
-                                "matching actual input together. Keep contribution unresolved "
-                                "if any of these cannot be verified."
+                                "Policy contribution is still unverified: the applicable rule, "
+                                "its binding, and the actual input are not all established."
                             ),
                             "C1_NECESSARY_UNKNOWN_OPEN": (
-                                "Complete the named necessary formal verification before concluding."
+                                "A named necessary unknown for the selected explanation remains open."
                             ),
                             "DECISION_RELEVANCE_UNASSESSED": (
-                                "Resolve open questions attached to the selected hypothesis via "
-                                "question_dispositions (ANSWERED with basis / DROPPED with reason) "
-                                "or formal verification before concluding."
+                                "Open questions attached to the selected explanation still need "
+                                "a judgment before concluding."
                             ),
                         }.get(feedback["code"])
                         if obligation is not None:
@@ -2590,42 +2705,7 @@ async def run_diagnosis(
                                 and item.claim.scope.device in local_devices
                             ][:8]
                     if isinstance(exc, RawObservationAlreadyAvailable):
-                        blocked_read = {
-                            "device": exc.request.device,
-                            "operation": exc.request.operation,
-                            "args": exc.request.args,
-                        }
-                        if exc.request.operation == READ_CLI:
-                            blocked_read["command"] = str(exc.request.args.get("command", ""))
-                        feedback["already_available_read"] = blocked_read
-                        cached = read_results.get(diagnosis_read_key(exc.request, epochs))
-                        if cached is not None:
-                            feedback["existing_observation_id"] = cached.observation_id
-                            if access is not None:
-                                if (hint := access.archived_stdout_hint(cached.observation_id)) is not None:
-                                    feedback["existing_archive"] = hint
-                                    feedback["allowed_corrections"] = [
-                                        "Do not submit READ_CLI again for already_available_read. Its "
-                                        "output is already available through evidence_summary and "
-                                        "existing_archive. Use INSPECT_EVIDENCE with that observation_id "
-                                        "to inspect the archived output, or choose a different unread "
-                                        "command or authorized next-hop device. Supply refresh_reason only "
-                                        "when a new sample is required.",
-                                    ]
-                                windows = [
-                                    row for row in access.delivered_windows()
-                                    if row.get("observation_id") == cached.observation_id
-                                ]
-                                if windows:
-                                    feedback["delivered_windows"] = windows[:8]
-                                spans = [
-                                    {"span_id": s.span_id, "observation_id": s.observation_id,
-                                     "start_byte": s.start_byte, "end_byte": s.end_byte}
-                                    for s in access.spans()
-                                    if s.observation_id == cached.observation_id
-                                ]
-                                if spans:
-                                    feedback["delivered_spans"] = spans[:8]
+                        feedback["existing_observation_id"] = exc.request.request_id
                     if isinstance(exc, DiagnosisReadAlreadyObserved):
                         visible = {
                             row.evidence_id: row for row in context.evidence_summary
@@ -2635,39 +2715,18 @@ async def run_diagnosis(
                         if rows:
                             feedback["existing_observation_id"] = rows[0].observation_id
                         feedback["existing_evidence"] = [
-                            {"evidence_id": row.evidence_id, "observation_id": row.observation_id,
-                             "subject_key": row.subject_key, "fact": row.fact}
+                            {"evidence_id": row.evidence_id, "observation_id": row.observation_id}
                             for row in rows[:4]
                         ]
-                        ev_set = set(exc.evidence_refs)
-                        reusable_ids = decisive_finding_ids(context.finding_summary)
-                        related_findings = [
-                            {"finding_id": item.finding.finding_id,
-                             "predicate": item.claim.predicate.value,
-                             "truth": item.finding.predicate_truth.value}
-                            for item in context.finding_summary
-                            if item.finding.finding_id in reusable_ids
-                            and ev_set.intersection(item.finding.evidence_refs)
-                        ]
-                        if related_findings:
-                            feedback["reusable_findings"] = related_findings[:8]
                     if feedback["code"] in {
                         "RAW_OBSERVATION_ALREADY_AVAILABLE", "DIAGNOSIS_READ_ALREADY_OBSERVED",
                         "DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE",
                     }:
                         feedback["new_observation"] = False
-                        if link is not None:
-                            question = next(row for row in state.critical_unknowns if row.ref == link.question_ref)
-                            feedback["question_remaining"] = {
-                                "ref": question.ref, "question": question.question,
-                                "target_objects": list(question.target_objects),
-                                "limitation": question.disposition_reason,
-                            }
                         feedback["next_step"] = (
-                            "Do not resubmit already_available_read: its output is already in "
-                            "evidence_summary. Inspect its archived material directly, or read a "
-                            "different uncollected command (for example, ip neigh) or an authorized "
-                            "next-hop device."
+                            "This observation is already available. Use it, choose a different "
+                            "authorized observation, or request a new sample only when freshness "
+                            "or scope has changed."
                         )
                     verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
@@ -2703,6 +2762,7 @@ async def run_diagnosis(
         approved_turn = turn
         question_action = link
         latest_question_result = None
+        pending_verification = (turn, revision) if turn.verify_call is not None else None
         pending_access = action.request if isinstance(action, InspectEvidenceDiagnosisAction) else None
         pending_skill_load = action.request if isinstance(action, LoadSkillDiagnosisAction) else None
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
@@ -2820,6 +2880,64 @@ async def run_diagnosis(
     ) -> bool:
         nonlocal case, network_context, read_feedback, uncommitted_read, archive_failed
         nonlocal budget_revision
+        reused = admitted.reused_from
+        if reused is not None:
+            observation = next(
+                (
+                    row for row in reversed(committed_observations)
+                    if row.observation_id == reused.observation_id
+                ),
+                None,
+            )
+            if observation is None:
+                raise ContractViolation("REUSED_OBSERVATION_MISSING")
+            feedback = reused.model_copy(update={
+                "request": admitted.request,
+                "adapter_calls": 0,
+                "physical_reads": 0,
+                "reused": True,
+            })
+            uncommitted_read = None
+            event = (
+                "verification_observation_reused" if assignment is not None else
+                "scoping_read_reused" if role == SCOPING_ROLE else "diagnosis_read_reused"
+            )
+            question_result = None
+            if role == "diagnosis.general" and question_action is not None:
+                question_result = QuestionInvestigationResult(
+                    link=question_action, outcome="EXECUTED",
+                    status=feedback.evidence_status.value if admitted.request.operation != READ_CLI
+                    else feedback.status.value,
+                    error_code=feedback.error_code,
+                    observation_refs=(observation.observation_id,),
+                    evidence_refs=feedback.evidence_refs,
+                    requires_disposition=(
+                        admitted.request.operation != READ_CLI
+                        or feedback.status is not ObservationStatus.SUCCEEDED
+                    ),
+                )
+            trace.append(event, {
+                **feedback.model_dump(mode="json"),
+                "role": role,
+                "delegation_id": admitted.request.task_ref,
+                "source_observation_id": observation.observation_id,
+                "case_revision": case.revision,
+                "scope_revision": scope.revision,
+                "task_revision": case.task.revision,
+                "epochs": epochs.model_dump(mode="json"),
+                "remaining_network_reads": (
+                    host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
+                    if host is not None and assignment is not None
+                    else budget.available(BudgetResource.NETWORK_READ)
+                ),
+                **({"question_result": question_result.model_dump(mode="json")}
+                   if question_result else {}),
+            })
+            read_feedback = feedback
+            if question_result is not None:
+                record_question_result(question_result)
+            return False
+
         feedback, result = await admitted.execute(interpreter, remaining_seconds=seconds)
         uncommitted_read = feedback
         (observation,) = admitted.observations.all_for_case(case.case_id)
@@ -3050,16 +3168,25 @@ async def run_diagnosis(
             except (
                 BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
             ) as exc:
-                return False, _cli_admission_issue(exc) or str(exc)
+                issue = _cli_admission_issue(exc)
+                if issue is None:
+                    text = str(exc)
+                    issue = {
+                        "stage": "HOST_ADMISSION",
+                        "code": text.partition(":")[0],
+                        "reason": text,
+                    }
+                return False, issue
             successor = case.advance(CaseStatus.RUNNING)
 
             def reserve(tx: DomainTransaction) -> None:
                 tx.replace(successor, case.revision)
                 require_current_read_context(tx, evidence_refs)
-                budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
+                if admitted.reused_from is None:
+                    budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
                 persist_budget(tx)
 
-            if store is None:
+            if store is None and admitted.reused_from is None:
                 budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
             trace.append("scoping_read_admitted", {
                 "request": admitted.request.model_dump(mode="json"),
@@ -3072,12 +3199,33 @@ async def run_diagnosis(
             previously_known = trusted_context(context)
             fresh_raw = await commit_read(admitted, SCOPING_ROLE, seconds())
             if archive_failed:
-                return False, "RAW_OUTPUT_ARCHIVE_FAILED"
-            observation = committed_observations[-1]
+                return False, {
+                    "stage": "HOST_ADMISSION",
+                    "code": "RAW_OUTPUT_ARCHIVE_FAILED",
+                    "reason": "RAW_OUTPUT_ARCHIVE_FAILED",
+                }
+            assert read_feedback is not None
+            observation = next(
+                (
+                    row for row in reversed(committed_observations)
+                    if row.observation_id == read_feedback.observation_id
+                ),
+                None,
+            )
+            if observation is None:
+                return False, {
+                    "stage": "HOST_ADMISSION",
+                    "code": "REUSED_OBSERVATION_MISSING",
+                    "reason": "REUSED_OBSERVATION_MISSING",
+                }
             if observation.status is not ObservationStatus.SUCCEEDED:
                 reason = observation.error_code or observation.status.value
                 read_limitations.append(reason)
-                return False, reason
+                return False, {
+                    "stage": "HOST_ADMISSION",
+                    "code": reason.partition(":")[0],
+                    "reason": reason,
+                }
             if observation.operation == READ_CLI and not any(
                 ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
             ):
@@ -4715,8 +4863,44 @@ async def run_diagnosis(
     try:
         preload_skills(skill_state, "host:diagnosis.general")
         await initialize_scoping()
+        verifier_tool = VerifyHypothesisTool(authorize)
+
+        async def execute_verification(
+            action: VerifyOpenAction | VerifyFormalAction,
+        ) -> VerificationReport:
+            nonlocal question_report
+            if pending_verification is None or pending_verification[0].action != action:
+                raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
+            call = pending_verification[0].verify_call
+            assert call is not None
+            link = question_action
+            report = await verifier_tool(call)
+            question_report = None
+            if link is not None and link.action == "VERIFY":
+                question_report = report
+                related = QuestionInvestigationResult(
+                    link=link,
+                    outcome="EXECUTED" if report.rounds or report.reused_goal_ref else "REJECTED",
+                    status=report.status.value,
+                    error_code=report.stop_reason,
+                    observation_refs=report.observation_refs,
+                    evidence_refs=report.evidence_refs,
+                    span_refs=report.span_refs,
+                    finding_refs=report.current_finding_refs,
+                    assessment_refs=report.current_assessment_refs,
+                    requires_disposition=True,
+                )
+                trace.append("diagnosis_verification_feedback", {
+                    "goal_id": report.goal_id,
+                    "question_result": related.model_dump(mode="json"),
+                })
+                record_question_result(related)
+            return report
+
         stop = await GeneralDiagnosisAgent(model).run(
             context_pack=pack,
+            verify_hypothesis=execute_verification,
+            verification_operations=verification_operations,
             revise_scope=review_scope,
             read_network=execute_read,
             read_cli=execute_cli_read,

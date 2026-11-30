@@ -2388,13 +2388,8 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
 
             if rev in {0, 1, 2}:
                 if rev == 2:
-                    feedback = payload["admission_feedback"]
-                    assert feedback["code"] == "RAW_OBSERVATION_ALREADY_AVAILABLE"
-                    assert feedback["existing_archive"] == {
-                        "observation_ids": [ctx.read_feedback.observation_id],
-                        "stream": "stdout",
-                        "captured_bytes": len(raw.encode()),
-                    }
+                    assert payload.get("admission_feedback") is None
+                    assert ctx.read_feedback is not None and ctx.read_feedback.reused
                 return validate_scripted_turn(schema, payload, turn | {
                     "action": {
                         "kind": "READ_NETWORK",
@@ -2500,7 +2495,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     mode, tmp_path, monkeypatch, fake_docker,
 ) -> None:
     from anthill.case.application import DEFAULT_QUOTAS
-    from anthill.case.orchestration import diagnosis
     from anthill.contracts.scoping import ScopingTurn
 
     data = scenario(present=False)
@@ -2529,8 +2523,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
         goal["span_refs"] = ["span:from-other-case"]
     elif mode == "forbidden-boundary":
         goal["boundary_devices"] = ["OUTSIDE"]
-    elif mode == "deadline":
-        monkeypatch.setattr(diagnosis, "SCOPING_SECONDS", 0)
     calls = child_rounds = 0
 
     class Model:
@@ -2566,10 +2558,9 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     assert "windows" not in ctx.evidence_access_feedback
                 elif mode == "bad-relation":
                     if child_rounds == 2:
-                        assert payload["admission_feedback"].startswith(
-                            "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT: relation_refs contains"
-                        )
-                        assert "r:guessed" in payload["admission_feedback"]
+                        issue = payload["admission_feedback"]
+                        assert issue["code"] == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT"
+                        assert "r:guessed" in issue["invalid_refs"]
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "An uncommitted link.",
                         "relation_refs": ["r:guessed"], "answered": True, "unresolved": [],
@@ -2637,6 +2628,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
         quotas=dict(DEFAULT_QUOTAS) | {
             BudgetResource.NETWORK_READ: int(mode != "raw-disabled"),
         },
+        delegated_scoping_seconds=0 if mode == "deadline" else 60,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-bounds", requested_read_devices=("CE", "ISP"),
         question=f"Destination {PREFIX} is unreachable from CE.",

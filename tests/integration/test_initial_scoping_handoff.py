@@ -80,7 +80,7 @@ class Model:
                 }
             return validate_scripted_turn(schema, payload, proposal)
         if role == "diagnosis.scoping":
-            assert "INITIAL_SCOPE" in instructions
+            assert "Scoping Agent" in instructions
             self.structured_turns.append(payload)
             proposal = next(self.scoping)
         else:
@@ -215,7 +215,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
         return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
     def reused(payload):
-        assert "RAW_OBSERVATION_ALREADY_AVAILABLE" in dumps(payload["admission_feedback"])
+        assert payload["admission_feedback"] is None
+        assert payload["context_pack"]["read_feedback"]["reused"] is True
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The existing sample already covers the peer inventory."}}
 
     model = Model([{"read_network": BGP_READ}, finish], [first_gda, reused])
@@ -413,11 +414,11 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
 
 async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_docker):
     def bad_command(payload):
-        assert payload["admission_feedback"] == "SCOPING_READ_OUTSIDE_BOUNDARY"
+        assert payload["admission_feedback"]["code"] == "SCOPING_READ_OUTSIDE_BOUNDARY"
         return {"read_cli": {"device": "CE", "command": "configure terminal", "purpose": "Denied"}}
 
     def reject_summary(payload):
-        assert payload["admission_feedback"].startswith("MODE_SWITCH_OR_WRITE_DENIED")
+        assert payload["admission_feedback"]["code"] == "MODE_SWITCH_OR_WRITE_DENIED"
         return {
             "return_result": {
                 "summary": "Fabricated topology.",
@@ -533,7 +534,7 @@ async def test_deterministic_discovery_cost_and_material_carry_forward(
     fake_docker,
 ):
     def finish(payload):
-        assert "RAW_OBSERVATION_ALREADY_AVAILABLE" in payload["admission_feedback"]
+        assert payload["admission_feedback"] is None
         assert payload["context_pack"]["evidence_summary"]
         return {"return_result": {"summary": "Use current peer evidence.", "unresolved": ["RIB"]}}
 

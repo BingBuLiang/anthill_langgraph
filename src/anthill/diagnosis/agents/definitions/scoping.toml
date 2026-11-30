@@ -1,10 +1,10 @@
 id = "diagnosis.scoping"
-version = 7
+version = 8
 name = "Diagnosis Scoping Agent"
 description = "Interpret task scope and investigate delegated structure within trusted limits"
 model = "deepseek-flash"
 capabilities = ["scenario_analysis", "task_planning"]
 tool_tags = []
-max_turns = 8
+max_turns = 12
 max_seconds = 240
 prompt_file = "scoping.md"

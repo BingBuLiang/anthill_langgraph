@@ -1,5 +1,5 @@
 id = "repair.synthesis"
-version = 2
+version = 3
 name = "Repair Synthesis Agent"
 description = "Propose goal-driven configuration changes for an existing diagnosis"
 model = "deepseek-flash"

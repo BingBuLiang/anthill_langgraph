@@ -60,6 +60,8 @@ def test_builtin_skills_index_and_metadata() -> None:
     metas = {m.skill_id: m for m in DEFAULT_SKILL_REGISTRY.all_metadata()}
     assert "vendor.frr" in metas
     assert "diagnostic.ospf" in metas
+    assert "diagnostic.routing" in metas
+    assert "diagnostic.l2_adjacency" in metas
     assert metas["vendor.frr"].references == ("ospf",)
     assert metas["diagnostic.ospf"].references == ("adjacency",)
 
@@ -202,3 +204,25 @@ def test_progressive_disclosure_dedup_search_and_eviction(tmp_path: Path) -> Non
     slices_after, omitted_slices = state2.slices()
     assert omitted_slices >= 1
     assert sum(len(s.content) for s in slices_after) <= 2600
+
+
+def test_builtin_skills_are_mechanism_knowledge_not_case_recipes() -> None:
+    forbidden = (
+        "POLICY_EVALUATES_TO",
+        "RELATION_EXISTS",
+        "expected_action",
+        "finding_refs",
+        "CONCLUDE",
+        "ABSTAIN",
+        "critical_unknowns",
+        "question_dispositions",
+        "FROM-ISP",
+        "Core_SW",
+    )
+    for meta in DEFAULT_SKILL_REGISTRY.all_metadata():
+        document = DEFAULT_SKILL_REGISTRY.get(meta.skill_id)
+        assert document is not None
+        bodies = [document.body, *(body for _, _, body in document.reference_bodies.values())]
+        for body in bodies:
+            for phrase in forbidden:
+                assert phrase not in body

@@ -6,47 +6,81 @@ from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
 
-ROLES = {
-    "diagnosis.scoping": "scoping",
-    "diagnosis.general": "diagnosis",
+ROLE_VERSIONS = {
+    "diagnosis.scoping": 8,
+    "diagnosis.general": 27,
+    "diagnosis.verifier": 18,
 }
 
+REPAIR_ROLE_VERSIONS = {
+    "repair.synthesis": 3,
+    "repair.analysis": 3,
+}
 
-@pytest.mark.parametrize(("role_id", "prompt_name"), ROLES.items())
-def test_packaged_role_uses_full_prompt(role_id: str, prompt_name: str) -> None:
-    registry = AgentRoleRegistry.from_package()
+PROMPT_FILES = {
+    "diagnosis.scoping": "scoping.md",
+    "diagnosis.general": "diagnosis.md",
+    "diagnosis.verifier": "verifier.md",
+    "repair.synthesis": "repair/synthesis.md",
+    "repair.analysis": "repair/analysis.md",
+}
+
+HOST_LEAKS = (
+    "Production contracts",
+    "candidate_domains[].domain",
+    "protocol_domains",
+    "scope_prior",
+    "fault_port",
+    "fault_reason",
+    "line-record",
+    "question_dispositions",
+    "admission_correction_history",
+    "already_available_read",
+    "FormalClaim",
+    "allow_decisive_claims",
+    "finding_refs",
+    "verification_capabilities",
+    "POLICY_EVALUATES_TO",
+    "covering_prefixes",
+    "reconstruct_path",
+    "refresh_reason",
+    "raw_window",
+)
+
+
+def _registry(role_id: str) -> AgentRoleRegistry:
+    if role_id.startswith("repair."):
+        return AgentRoleRegistry.from_package(subdirectory="repair")
+    return AgentRoleRegistry.from_package()
+
+
+@pytest.mark.parametrize("role_id", tuple(ROLE_VERSIONS) + tuple(REPAIR_ROLE_VERSIONS))
+def test_packaged_role_uses_full_prompt(role_id: str) -> None:
+    registry = _registry(role_id)
     definition = registry.blueprint(role_id)
     prompts = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    expected = {**ROLE_VERSIONS, **REPAIR_ROLE_VERSIONS}[role_id]
 
-    assert definition.instructions == (prompts / f"{prompt_name}.md").read_text("utf-8")
+    assert definition.definition_version == expected
+    assert definition.instructions == (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
     override = registry.blueprint(role_id, model="custom-model")
     assert override.model == "custom-model"
     assert override.configuration_fingerprint != definition.configuration_fingerprint
     assert registry.blueprint(role_id) is definition
 
 
-def test_scoping_prompt_lists_only_candidate_domain_enum_values() -> None:
-    instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
-
-    expected = {
-        "CONNECTIVITY",
-        "L2_CONNECTIVITY",
-        "INTERFACE_STATE",
-        "FIRST_HOP_REDUNDANCY",
-        "ROUTE_PROPAGATION",
-        "ROUTING_POLICY",
-        "ROUTE_SELECTION_INSTALLATION",
-        "FORWARDING",
-    }
-    for domain in expected:
-        assert domain in instructions
-    assert "omit the field when no listed mechanism fits" in instructions
+@pytest.mark.parametrize("role_id", tuple(ROLE_VERSIONS) + tuple(REPAIR_ROLE_VERSIONS))
+def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
+    instructions = _registry(role_id).blueprint(role_id).instructions
+    for leaked_detail in HOST_LEAKS:
+        assert leaked_detail not in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "Do not infer an unobserved required property" in instructions
+    assert "what additional knowledge about the network environment" in instructions.lower()
+    assert "Do not complete it by conjecture" in instructions
     for leaked_detail in (
         "two peers",
         "peer's real interface address",
@@ -96,7 +130,7 @@ def test_factory_builds_all_registered_roles(monkeypatch: pytest.MonkeyPatch) ->
     registry = AgentRoleRegistry.from_package()
     factory = OpenAIAgentsFactory()
 
-    for role_id in ROLES:
+    for role_id in ROLE_VERSIONS:
         blueprint = registry.blueprint(role_id)
         agent = factory.build(blueprint)
         assert isinstance(agent, Agent)

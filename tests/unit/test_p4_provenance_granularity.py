@@ -399,6 +399,7 @@ async def test_host_issued_reads_stamp_task_ref_and_gateway_forward() -> None:
     assert request is not None, reason
     # 宿主把请求绑定到它服务的验证任务（Goal 身份 = 任务引用）。
     assert request.task_ref == "goal-1"
+    assert request.scope.afi_safi == "ipv4"
 
     # 穿过网关后任务维度进入观测。
     gateway = _gateway(

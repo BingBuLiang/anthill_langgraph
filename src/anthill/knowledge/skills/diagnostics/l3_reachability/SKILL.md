@@ -1,8 +1,8 @@
 ---
 skill_id: diagnostic.l3_reachability
-version: 1.0.0
+version: 1.1.0
 kind: diagnostic
-summary: Follow an affected flow through routed hops and applicable egress or HA branches.
+summary: Layer-3 forwarding semantics for hop lookup, covering routes, and path coverage.
 topics:
   - reachability
   - routing
@@ -11,29 +11,26 @@ topics:
 references: []
 ---
 
-# L3 Reachability Checklist
+# Layer-3 Reachability Semantics
 
-1. Identify the source, destination, and routing instance. At each L3 hop, inspect
-   the installed longest-prefix match, its next hop, and the outbound interface.
-   An installed, usable `0.0.0.0/0` can forward an off-subnet or public destination.
-   The absence of a more-specific static route alone does not establish a missing
-   static route. Follow the resolved next hop and look for an observed drop, invalid
-   next hop, blackhole, incorrect routing instance, or policy violation.
-2. If evidence identifies a switch as purely L2 for this flow, continue the L3
-   lookup at the actual gateway. Keep VLAN or trunk checks only if the observed
-   failure can involve that segment. A management address is not the flow gateway.
-3. Keep an open path-coverage question until the relevant forward path has been
-   checked through the destination or egress. At a firewall or NAT boundary check
-   routing, applicable policy, translation if required, and the return path when
-   relevant. Check an authorized HA peer if it can carry or preserve the flow.
-   A local blocker can hide independent downstream or failover blockers. Use
-   configuration and archived observations to investigate those devices even when
-   traffic cannot traverse the first blocker. Track each supported cause separately.
-4. Record an evidence-backed unexamined downstream or HA branch in
-   `critical_unknowns`. Put the exact device IDs in `target_objects` and link
-   the question to the relevant hypotheses. Before CONCLUDE,
-   account for every such branch material to the reported symptom.
-   If a relevant branch cannot be assessed
-   within authorization or budget, report the supported partial localization and
-   the remaining gap with ABSTAIN. Do not invent a next hop, HA peer, NAT requirement,
-   or end-to-end verification. Use this checklist as investigation guidance only.
+A routed hop forwards a packet by looking up the destination in a routing instance
+and selecting an installed, usable route. The selected route is typically the
+longest-prefix match. A less-specific or default route, including `0.0.0.0/0` or
+`::/0`, can still forward an off-subnet destination when it is installed and usable.
+
+Absence of a more-specific static route does not establish that forwarding is
+missing. The relevant question is which route, if any, is selected, and whether
+its next hop, outbound interface, and routing instance are valid for the flow.
+
+A covering-prefix observation can return routes that contain an address without
+being an exact prefix match. An exact-prefix observation answers a different
+question. Do not treat one as the other.
+
+A management address is not, by itself, the flow gateway. An L2 device on the
+path does not perform the L3 lookup; the lookup continues at the actual gateway.
+VLAN, trunk, policy, NAT, and return-path conditions matter only when they can
+affect the flow under investigation.
+
+A local drop can hide an independent downstream or failover blocker. An unexamined
+branch is a coverage gap, not proof that the branch is healthy. Skill knowledge
+explains possible mechanisms; it does not replace current-case observations.

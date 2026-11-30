@@ -36,6 +36,28 @@ SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 
 
+def _scoping_issue(
+    code: str, *, reason: str | None = None, **extra: JsonValue,
+) -> dict[str, JsonValue]:
+    """Host-owned Scoping admission feedback. Callers read `code`, not a prefix string."""
+    payload: dict[str, JsonValue] = {
+        "stage": "HOST_ADMISSION",
+        "code": code,
+        "reason": reason or code,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _issue_code(feedback: JsonValue | None) -> str | None:
+    if isinstance(feedback, dict):
+        code = feedback.get("code")
+        return str(code) if isinstance(code, str) else None
+    if isinstance(feedback, str) and feedback:
+        return feedback.partition(":")[0]
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class InitialScopingLimits:
     max_reads: int = MAX_READS
@@ -249,9 +271,11 @@ async def investigate_structure(
                 return None, "SCOPING_DEADLINE", calls
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                 return None, "SCOPING_MODEL_FAILED", calls
-            feedback = "SCOPING_INVALID_MODEL_OUTPUT"
-            if exc.detail:
-                feedback += ": " + dumps(exc.detail, ensure_ascii=False)
+            feedback = _scoping_issue(
+                "SCOPING_INVALID_MODEL_OUTPUT",
+                reason=str(exc),
+                detail=list(exc.detail) if exc.detail else [],
+            )
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
             no_progress += 1
             if no_progress >= max_no_progress:
@@ -304,8 +328,9 @@ async def investigate_structure(
                     prior_candidates,
                 )
             except ContractViolation as exc:
-                feedback = str(exc)
-                if feedback == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT":
+                code = str(exc)
+                extra: dict[str, JsonValue] = {}
+                if code == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT":
                     eligible = {
                         row.relation.relation_id
                         for row in context.network_context.relevant_relations
@@ -314,48 +339,50 @@ async def investigate_structure(
                             RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
                         )
                     }
-                    invalid = sorted(set(findings.relation_refs) - eligible)
-                    feedback += (
-                        f": relation_refs contains {invalid!r}; remove these IDs and use only "
-                        "current observation- or checker-derived relations from the context. "
-                        "Use evidence_refs or candidates for other sources."
-                    )
+                    extra["invalid_refs"] = sorted(set(findings.relation_refs) - eligible)
+                    extra["allowed_corrections"] = [
+                        "Remove these IDs and use only current observation- or checker-derived "
+                        "relations from the context. Use evidence_refs or candidates for other "
+                        "sources.",
+                    ]
+                feedback = _scoping_issue(code, **extra)
             else:
                 audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
                 return findings, "RETURN_RESULT", calls
         elif action == "INSPECT_EVIDENCE":
             if access is None:
-                feedback = "EVIDENCE_ACCESS_UNAVAILABLE"
+                feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
             elif accesses_left <= 0:
-                feedback = "SCOPING_EVIDENCE_ACCESS_LIMIT"
+                feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
             else:
                 accesses += 1
                 progress = access.execute(turn.root.request)
-                feedback = access.rejection_code
+                rejection = access.rejection_code
+                feedback = None if rejection is None else _scoping_issue(rejection)
         elif action == "LOAD_SKILL":
             proposal = SkillLoadProposal.model_validate(turn.root.model_dump(exclude={"kind"}))
             progress, feedback = load_skill(proposal)
+            if isinstance(feedback, str):
+                feedback = _scoping_issue(feedback)
         else:
             proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
             proposal = proposal_type.model_validate(turn.root.model_dump(exclude={"kind"}))
             if proposal.device.upper() not in devices:
-                feedback = "SCOPING_READ_OUTSIDE_BOUNDARY"
+                feedback = _scoping_issue("SCOPING_READ_OUTSIDE_BOUNDARY")
             elif reads_left <= 0:
-                feedback = "SCOPING_NETWORK_READ_LIMIT"
+                feedback = _scoping_issue("SCOPING_NETWORK_READ_LIMIT")
             else:
                 progress, feedback = await read(proposal)
-                if feedback == "RAW_OUTPUT_ARCHIVE_FAILED":
-                    return None, feedback, calls
+                if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
+                    return None, "RAW_OUTPUT_ARCHIVE_FAILED", calls
         audit("scoping_turn", {
             "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
             "reason": feedback, "progress": progress,
         })
         no_progress = 0 if progress else no_progress + 1
         if no_progress >= max_no_progress:
-            stop = feedback.get("code", "SCOPING_NO_PROGRESS") if isinstance(feedback, dict) else (
-                feedback or "SCOPING_NO_PROGRESS"
-            ).split(":", 1)[0]
-            return None, str(stop), calls
+            stop = _issue_code(feedback) or "SCOPING_NO_PROGRESS"
+            return None, stop, calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 

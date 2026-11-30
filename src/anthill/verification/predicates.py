@@ -268,9 +268,9 @@ def build_first_registry(objects: ObjectSchemaRegistry | None = None) -> Predica
             acquisition_operations=(READ_DEVICE_CONFIG,),
             evidence_model_version=CONFIG_SEMANTIC_MODEL_VERSION,
             proof_scope=(
-                "Omit expected_action to deterministically evaluate policy_action and "
-                "policy_sequence without guessing; supply expected_action only to test a "
-                "specific PERMIT/DENY assertion. Also verify peer binding with RELATION_EXISTS."
+                "Evaluate the effective policy action for the supplied route input. "
+                "Omit expected_action to obtain the computed action; supply PERMIT or DENY "
+                "only to test a specific assertion."
             ),
             checker_version="2",
             semantic_model=FRR_PREFIX_MODEL,

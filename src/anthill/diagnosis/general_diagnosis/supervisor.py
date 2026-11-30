@@ -30,7 +30,9 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import (
     EvidenceAssessment,
     ProposalText,
+    VerificationPurpose,
     VerificationReport,
+    _AssessmentGoal,
 )
 from anthill.contracts.scopes import (
     CandidateDomainProposal,
@@ -44,6 +46,7 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
     _compact_context_capabilities,
 )
+from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
 def _compact_verification_feedback(feedback: object) -> object:
@@ -358,6 +361,33 @@ class DelegateScopingAction(StrictModel):
     investigate_question: ProposalText | None = Field(default=None, max_length=64)
 
 
+class VerifyOpenAction(_AssessmentGoal):
+    """Delegate an open proposition to Hypothesis Verification."""
+
+    kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
+    question: ProposalText
+    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
+    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
+    unknown_text: ProposalText | None = Field(default=None, max_length=600)
+    investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+
+
+class VerifyFormalAction(_AssessmentGoal):
+    """Delegate a proposition that may use an authorized deterministic analysis."""
+
+    kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
+    requested_operation: ProposalText = Field(max_length=80)
+    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+    question: ProposalText
+    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
+    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
+    unknown_text: ProposalText | None = Field(default=None, max_length=600)
+    investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+
+
 class ReviseScopeAction(StrictModel):
     kind: Literal["REVISE_SCOPE"] = "REVISE_SCOPE"
     base_revision: int = Field(strict=True, ge=0)
@@ -444,12 +474,16 @@ DiagnosisAction = Annotated[
     | LoadSkillDiagnosisAction
     | DelegateScopingAction
     | ReviseScopeAction
+    | VerifyOpenAction
+    | VerifyFormalAction
     | ConcludeAction
     | AbstainAction,
     Field(discriminator="kind"),
 ]
 
 _NEXT_ACTION_BY_KIND = {
+    "VERIFY_OPEN": NextAction.VERIFY,
+    "VERIFY_FORMAL": NextAction.VERIFY,
     "REVISE_SCOPE": NextAction.REVISE_SCOPE,
     "READ_NETWORK": NextAction.READ_NETWORK,
     "READ_CLI": NextAction.READ_CLI,
@@ -487,6 +521,10 @@ class _DiagnosisTurnBase(StrictModel):
     def investigate_question(self) -> str | None:
         return getattr(self.action, "investigate_question", None)
 
+    @property
+    def verify_call(self) -> VerificationCall | None:
+        return None
+
 
     @model_validator(mode="after")
     def validate_refs(self) -> Self:
@@ -514,6 +552,11 @@ class DiagnosisTurn(_DiagnosisTurnBase):
 
     hypotheses: tuple[Hypothesis, ...] = Field(default=(), max_length=4)
     decision_proposal: DiagnosisDecisionProposal | None = None
+    bound_verification_call: VerificationCall | None = None
+
+    @property
+    def verify_call(self) -> VerificationCall | None:
+        return self.bound_verification_call
 
 
 class DiagnosisProposal(_DiagnosisTurnBase):
@@ -525,6 +568,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
     )
 
 
+VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ReviseScopeAction], Awaitable[str]]
 ReviewTurn = Callable[[DiagnosisProposal, int, str | None], JsonValue | None]
 
@@ -758,6 +802,7 @@ class GeneralDiagnosisAgent:
                         "admission_correction": correction,
                         "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
+                        "verification_operations": sorted(verification_operations),
                     },
                     DiagnosisProposal,
                 )
@@ -837,7 +882,11 @@ class GeneralDiagnosisAgent:
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
-            if isinstance(action, ReviseScopeAction):
+            if isinstance(action, (VerifyOpenAction, VerifyFormalAction)):
+                if verify_hypothesis is None:
+                    raise RuntimeError("Verification dispatcher is unavailable")
+                feedback = await verify_hypothesis(action)
+            elif isinstance(action, ReviseScopeAction):
                 feedback = await revise_scope(action)
             elif isinstance(action, ReadNetworkDiagnosisAction):
                 if read_network is None:

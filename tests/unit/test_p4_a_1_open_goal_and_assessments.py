@@ -623,13 +623,13 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
 
     assert seen_instructions
     prompt_text = seen_instructions[0]
-    assert "assessments" in prompt_text
-    assert "Never force-fit" in prompt_text
-    assert "Domain knowledge" in prompt_text
-    assert "span_refs" in prompt_text
+    assert "Hypothesis Assessment" in prompt_text
+    assert "Do not invent" in prompt_text
+    assert "Skill knowledge" in prompt_text
     assert seen_schemas[0] is VerificationTurnProposal
     schema = VerificationTurnProposal.model_json_schema()
     assert "assessments" in schema["$defs"]["EvaluateAction"]["properties"]
+    assert "span_refs" in schema["$defs"]["AssessmentPremise"]["properties"]
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1
     assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"

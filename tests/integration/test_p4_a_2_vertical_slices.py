@@ -62,7 +62,7 @@ async def test_invalid_evidence_cannot_close_case(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_duplicate_direct_cli_read_is_rejected_without_another_read(tmp_path):
+async def test_duplicate_direct_cli_read_reuses_existing_observation(tmp_path):
     class Model:
         calls = 0
 
@@ -77,15 +77,10 @@ async def test_duplicate_direct_cli_read_is_rejected_without_another_read(tmp_pa
                 return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
             if self.calls == 2:
                 return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
-            feedback = payload["admission_feedback"]
-            assert feedback["code"] == "RAW_OBSERVATION_ALREADY_AVAILABLE"
-            assert feedback["already_available_read"] == {
-                "device": "CE",
-                "operation": "READ_CLI",
-                "args": {"command": OSPF_COMMAND},
-                "command": OSPF_COMMAND,
-            }
-            assert "Do not resubmit already_available_read" in feedback["next_step"]
+            feedback = payload["context_pack"]["read_feedback"]
+            assert payload["admission_feedback"] is None
+            assert feedback["reused"] is True
+            assert feedback["physical_reads"] == 0
             return schema.model_validate({
                 "action": {"kind": "ABSTAIN", "reason": "Already observed."},
             })
@@ -97,6 +92,8 @@ async def test_duplicate_direct_cli_read_is_rejected_without_another_read(tmp_pa
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert len(event_rows(result, "diagnosis_read")) == 1
+    assert event_rows(result, "diagnosis_read_reused")
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         _, budget = tx.budget(result.case_id, "VERIFICATION")
