@@ -22,6 +22,7 @@ from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopePrior, ScopeReadiness
+from anthill.contracts.scoping import ScopingReturnResult, ScopingTurn
 from anthill.diagnosis.scoping import (
     InterpretationGap,
     ScopingAgentProposal,
@@ -35,6 +36,15 @@ _EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
 _VRRP_NODES = ("CORE_SW_01", "CORE_SW_02", "AGG_SW_01")
 _OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})
+
+
+def test_scoping_return_result_accepts_a_2000_character_summary():
+    payload = {"kind": "RETURN_RESULT", "summary": "证" * 2000, "unresolved": ["Peer state"]}
+    result = ScopingTurn.model_validate(payload).root
+    assert isinstance(result, ScopingReturnResult)
+    assert result.summary == payload["summary"]
+    with pytest.raises(ValidationError, match="2000 characters"):
+        ScopingTurn.model_validate({**payload, "summary": "证" * 2001})
 
 
 def question(name: str) -> str:

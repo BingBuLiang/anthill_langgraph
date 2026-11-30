@@ -184,7 +184,8 @@ async def test_advisory_persists_without_mutating_diagnosis(diagnosed):
     assert load_snapshot(store.path, CASE_ID).view("fault_causal") == graph_before
 
 
-async def test_investigate_then_revise_and_reject_stale_analysis(diagnosed):
+@pytest.mark.parametrize("same_commands", [False, True])
+async def test_investigate_then_revise_and_reject_stale_analysis(diagnosed, same_commands):
     store, rca = diagnosed
     [ref] = rca.evidence_ids
     with store.transaction(write=False) as tx:
@@ -213,6 +214,8 @@ async def test_investigate_then_revise_and_reject_stale_analysis(diagnosed):
 
     def revise(payload):
         assert payload["revision_feedback"]["issues"][0]["evidence_refs"] == [extra]
+        if same_commands:
+            return candidate(extra)
         return candidate(ref, command="route-map IMPORT permit 5")
 
     def analyze_revised(payload):
@@ -547,6 +550,7 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
         docker_cli=str(tmp_path / "fake_docker_p4a1.py"),
     ).connect
     allowed_read = {"device": "ISP", "command": "show ip ospf neighbor json"}
+    denied_read = {"device": "CE", "command": "configure terminal"}
     ra_read = {
         "device": "CE", "operation": READ_DEVICE_CONFIG, "args": {"section": "bgp"},
     }
@@ -562,18 +566,34 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
         return candidate(material["evidence_ref"])
 
     def analyze(payload):
-        assert payload["host_feedback"].startswith("REPAIR_READ_COMMAND_DENIED")
+        feedback = payload["host_feedback"]
+        assert feedback.startswith("REPAIR_READ_COMMAND_DENIED")
+        assert '"device": "CE"' in feedback and denied_read["command"] in feedback
+        assert "Do not retry this request" in feedback and "UNRESOLVED" in feedback
+        assert payload["device_reads"]["denied_requests"] == [denied_read]
         return {
             "assessment": "NEEDS_INVESTIGATION", "summary": "Confirm CE configuration",
             "read_request": ra_read,
         }
 
+    def repeat_read(payload):
+        assert payload["device_reads"]["denied_requests"] == [denied_read]
+        assert payload["additional_historical_evidence"][-1]["operation"] == READ_DEVICE_CONFIG
+        return {
+            "assessment": "NEEDS_INVESTIGATION", "summary": "Repeat the same read",
+            "read_request": ra_read,
+        }
+
     def accept(payload):
         assert payload["candidate_revision"] == 1
+        feedback = payload["host_feedback"]
+        assert feedback.startswith("REPAIR_READ_ALREADY_REQUESTED")
+        assert '"device": "CE"' in feedback and READ_DEVICE_CONFIG in feedback
         rsa, *raa = payload["additional_historical_evidence"]
         assert rsa["evidence_ref"] != ref
         material = next(item for item in raa if item["raw_window"]["text"] == CONFIG)
         assert material["operation"] == READ_DEVICE_CONFIG and material["evidence_ref"] != ref
+        assert material["evidence_ref"] in feedback
         return acceptable(material["evidence_ref"])
 
     model = ScriptedRepair(
@@ -583,9 +603,9 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
         (RSA, issue), (RSA, propose_candidate),
         (RAA, {
             "assessment": "NEEDS_INVESTIGATION", "summary": "Disallowed command",
-            "read_request": {"device": "CE", "command": "configure terminal"},
+            "read_request": denied_read,
         }),
-        (RAA, analyze), (RAA, accept),
+        (RAA, analyze), (RAA, repeat_read), (RAA, accept),
     )
     run = await run_repair(
         store, TASK, model.factory, connect_reader=connector,
@@ -594,7 +614,13 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
     readings = [event["payload"] for event in rows(run, "network_read")]
     assert [x["code"] for x in readings] == [
         "REPAIR_READ_PERMISSION_DENIED", "ACQUIRED", "REPAIR_READ_COMMAND_DENIED", "ACQUIRED",
+        "REPAIR_READ_ALREADY_REQUESTED",
     ]
+    assert readings[-1]["existing_evidence_refs"] == readings[3]["evidence_refs"]
+    assert any(
+        event["payload"].get("denied_request") == denied_read
+        for event in rows(run, "proposal_rejected")
+    )
     with store.transaction(write=False) as tx:
         assert tx.get(CASE_ID) == before_case
         assert tx.diagnosis_events(CASE_ID) == before_trace

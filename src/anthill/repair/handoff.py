@@ -251,17 +251,6 @@ def load_handoff(
     if not any(anchor.kind == "CONFIGURATION" for anchor in result.proposal.anchors):
         gaps.append({"code": "CONFIGURATION_ANCHOR_UNAVAILABLE"})
     graph = _graph_projection(store, result, materials, rca_refs, gaps)
-    unlocated = [
-        anchor.hypothesis_ref for anchor in result.proposal.anchors
-        if anchor.kind == "CONFIGURATION"
-        and anchor.hypothesis_ref not in result.configuration_sources
-    ]
-    if unlocated:
-        gaps.append({
-            "code": "CONFIGURATION_LINE_RANGE_UNAVAILABLE",
-            "hypotheses": list[JsonValue](unlocated),
-        })
-
     context = cast(dict[str, JsonValue], {
         "diagnosis": {
             "conclusion": result.localization,
@@ -306,6 +295,57 @@ def load_handoff(
         handoff.inspect(EvidenceQuery(evidence_ref=ref))[0] for ref in initial_refs
     ]
     context["relevant_evidence"] = list[JsonValue](initial)
+    delivered_config = {}
+    for anchor in result.proposal.anchors:
+        if anchor.kind != "CONFIGURATION":
+            continue
+        locator = (anchor.fault_port or anchor.subject_key).casefold()
+        for item in initial:
+            projection = item.get("capture_projection")
+            window = item.get("raw_window")
+            if (
+                str(item["device"]).casefold() == anchor.device.casefold()
+                and isinstance(projection, dict)
+                and str(projection.get("interface", "")).casefold() == locator
+                and isinstance(projection.get("start_line"), int)
+                and isinstance(projection.get("end_line"), int)
+                and isinstance(window, dict) and window["start_byte"] == 0
+                and window["end_byte"] == item["stdout_bytes"] and item["capture_complete"] is True
+            ):
+                delivered_config.setdefault(anchor.hypothesis_ref, []).append(item["evidence_ref"])
+    unlocated = [
+        anchor.hypothesis_ref for anchor in result.proposal.anchors
+        if anchor.kind == "CONFIGURATION"
+        and anchor.hypothesis_ref not in result.configuration_sources
+        and anchor.hypothesis_ref not in delivered_config
+    ]
+    if unlocated:
+        gaps.append({
+            "code": "CONFIGURATION_LINE_RANGE_UNAVAILABLE",
+            "hypotheses": list[JsonValue](unlocated),
+        })
+    # Historical prose can mix a request to inspect the block with real intent questions.
+    # Keep the text and point to the newly available basis without assuming semantic resolution.
+    historical: list[JsonValue] = []
+    for gap in gaps.copy():
+        if not isinstance(gap, dict) or gap.get("kind") != "unresolved_precondition":
+            continue
+        refs = gap.get("refs")
+        if not isinstance(refs, list):
+            continue
+        hypotheses = {
+            str(ref["id"]) for ref in refs
+            if isinstance(ref, dict) and ref.get("kind") == "hypothesis" and "id" in ref
+        }
+        if hypotheses and hypotheses <= delivered_config.keys():
+            basis_refs = {str(ref) for hyp in hypotheses for ref in delivered_config[hyp]}
+            historical.append({
+                **gap, "status": "REASSESS_WITH_DELIVERED_CONFIGURATION",
+                "evidence_refs": list[JsonValue](sorted(basis_refs)),
+            })
+            gaps.remove(gap)
+    if historical:
+        context["diagnosis_recorded_preconditions"] = historical
     for item in initial:
         if "raw_gap" in item:
             gaps.append({

@@ -93,7 +93,7 @@ Use authorized network capabilities to investigate the incident.
 
 Delegate structural questions to Scoping when missing environmental knowledge obstructs diagnosis. Provide the objective, known objects, structural unknowns and device boundary; the runtime binds the internal delegation context and checks authorization.
 
-Integrate the returned evidence, conclusions, and limitations into the overall diagnosis.
+Use Scoping's `findings.summary` only to locate relevant evidence and plan investigations. Before ruling out a fault mechanism or marking a hypothesis `REFUTED`, inspect and cite the underlying observation evidence (`ev:obs:*`) that supports the exclusion, including the relevant original output for CLI reads. Apply this requirement even when Scoping's summary already asserts the exclusion. For example, ruling out a duplicate real interface address between peers requires evidence of the real interface address on each relevant peer. If the original observations are missing or inconclusive, keep the alternative open and investigate within the authorized scope or report the gap.
 
 A critical question's ref is immutable: if its question, associated hypotheses or targets change, declare a new ref and optionally set supersedes_ref to the old ref. Use `question_dispositions` for changes that need your judgment. You can continue investigating while a delivered result awaits disposition. Address the pending results before CONCLUDE. Supply a reason for each disposition and cite delivered, current material when answering.
 

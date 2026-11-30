@@ -20,6 +20,79 @@ def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
             if event["kind"] == kind]
 
 
+@pytest.mark.parametrize(("role", "base_url", "config_value", "mode"), [
+    ("diagnosis.scoping", "https://api.deepseek.com", "true", "enabled"),
+    ("diagnosis.general", "https://api.deepseek.com/v1", None, "enabled"),
+    ("diagnosis.verifier", "https://api.deepseek.com", "true", "enabled"),
+    ("repair.synthesis", "https://api.deepseek.com", "true", "enabled"),
+    ("repair.analysis", "https://api.deepseek.com", "true", "enabled"),
+    ("diagnosis.scoping", "https://api.deepseek.com", "false", "disabled"),
+    ("repair.synthesis", "https://api.deepseek.com", "0", "disabled"),
+    ("diagnosis.general", "https://provider.invalid/v1", "true", None),
+])
+async def test_structured_model_thinking_request(monkeypatch, role, base_url, config_value, mode):
+    import httpx
+    from pydantic import BaseModel
+
+    from anthill.diagnosis.agents.registry import AgentRoleRegistry
+    from anthill.entrypoints.bootstrap import scoping_seconds_for_model
+    from anthill.entrypoints.pipeline import deepseek_thinking_enabled
+
+    openai = pytest.importorskip("openai")
+    sdk_client = openai.AsyncOpenAI
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "completion", "object": "chat.completion", "created": 1,
+            "model": "fixture", "choices": [{
+                "index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": '{"value":1}',
+                },
+            }],
+        })
+
+    def client(**kwargs):
+        return sdk_client(**kwargs, http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ))
+
+    class Proposal(BaseModel):
+        value: int
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
+    trace = DiagnosisTrace("case:thinking", None)
+    roles = (
+        AgentRoleRegistry.from_package(subdirectory="repair")
+        if role.startswith("repair.") else None
+    )
+    config = {} if config_value is None else {"ANTHILL_DEEPSEEK_THINKING": config_value}
+    thinking = deepseek_thinking_enabled(config)
+    backend = OpenAIStructuredModel(
+        trace, api_key="test", base_url=base_url, model="fixture", roles=roles,
+        deepseek_thinking=thinking,
+    )
+    assert (await backend.propose(role, "Return JSON.", {}, Proposal)).value == 1
+    [request] = requests
+    [started] = model_rows(trace, "llm_started")
+    assert request["response_format"] == {"type": "json_object"}
+    assert started["thinking_disabled"] == (mode == "disabled")
+    assert started["thinking_mode"] == mode
+    assert request["max_tokens"] == started["max_output_tokens"] == (
+        16000 if mode == "enabled" else 6000
+    )
+    assert scoping_seconds_for_model(base_url, thinking) == (180 if mode == "enabled" else 60)
+    if mode is None:
+        assert "thinking" not in request
+    else:
+        assert request["thinking"] == {"type": mode}
+    if mode == "enabled":
+        assert "temperature" not in request
+    else:
+        assert request["temperature"] == 0
+
+
 async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     import httpx
     from pydantic import BaseModel

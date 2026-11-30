@@ -61,7 +61,7 @@ class StructuralCandidate(StrictModel):
 
 
 class ScopingFindings(StrictModel):
-    summary: ProposalText = Field(max_length=1000)
+    summary: ProposalText = Field(max_length=2000)
     relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)

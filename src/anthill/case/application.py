@@ -96,7 +96,7 @@ from anthill.case.interpretation import (
 from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.assessment_aggregation import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import SCOPING_SECONDS, InitialScopingLimits
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -327,6 +327,7 @@ class VerificationCaseApplication:
         semantics_directory: Path | None = None,
         probe_capabilities: bool = False,
         initial_scoping: InitialScopingLimits | None = None,
+        delegated_scoping_seconds: float = SCOPING_SECONDS,
         trace_action_tags: bool = False,
         validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     ) -> None:
@@ -351,6 +352,7 @@ class VerificationCaseApplication:
         self._allow_model_raw_output = allow_model_raw_output
         self._probe_capabilities = probe_capabilities
         self._initial_scoping = initial_scoping
+        self._delegated_scoping_seconds = delegated_scoping_seconds
         self._trace_action_tags = trace_action_tags
         self._validate_conclusion = validate_conclusion
         directory = (
@@ -900,6 +902,7 @@ class VerificationCaseApplication:
                 inventory=inventory,
                 capability_probe_issues=session.capability_probe_issues,
                 initial_scoping=self._initial_scoping,
+                delegated_scoping_seconds=self._delegated_scoping_seconds,
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,

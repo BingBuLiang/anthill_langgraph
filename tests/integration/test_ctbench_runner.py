@@ -1,7 +1,9 @@
 """Stage selection and repair-only preflight for the CTBench Q1 command."""
 
+import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from xml.etree.ElementTree import parse
 
 import pytest
 from test_direct_conclude_e2e import DirectConclusionModel
@@ -125,3 +127,45 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
         runner._ctbench_answer(replace_anchor(fault_reason="blackhole route"), case.question)
     route = replace_anchor(fault_reason="BLACKHOLE ROUTE", destination="192.0.2.1", fault_port=None)
     assert runner._ctbench_answer(route, case.question) == "CE;192.0.2.1;blackhole route"
+
+
+def test_trajectory_keeps_diagnosis_and_repair_order(tmp_path):
+    diagnosis = (
+        {"kind": "llm_started", "payload": {"call_id": "llm:1", "role": "diagnosis.scoping"}},
+        {"kind": "evidence_inline_projection", "payload": {"private": "Unselected event"}},
+        {"kind": "llm_finished", "payload": {"call_id": "llm:1", "outcome": "VALIDATED"}},
+        {"kind": "diagnosis_stopped", "payload": {"status": "COMPLETED"}},
+    )
+    runner._export_trajectory(tmp_path, "case:ctbench", diagnosis, {
+        "run_id": "repair:test",
+        "events": [
+            {"kind": "candidate", "candidate_revision": 1, "payload": {"summary": "A & B"}},
+            {"kind": "analysis", "candidate_revision": 1, "payload": {"assessment": "ACCEPTABLE"}},
+            {"kind": "stopped", "payload": {"status": "ADVISORY"}},
+        ],
+    })
+    graph = json.loads((tmp_path / "multi_agent_trace.json").read_text())
+    events = graph["events"]
+    assert graph["repair_run_id"] == "repair:test"
+    assert [event["sequence"] for event in events] == list(range(1, 7))
+    assert events[1]["role"] == "diagnosis.scoping" and events[1]["source_sequence"] == 3
+    assert events[3]["stage"] == "repair" and events[3]["candidate_revision"] == 1
+    assert events[-1]["detail"] == "ADVISORY"
+    svg = parse(tmp_path / "multi_agent_trace.svg")
+    assert "A & B" in " ".join(svg.getroot().itertext())
+
+
+@pytest.mark.parametrize("setting", ["false", "true"])
+def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
+    diagnosis = (
+        {"kind": "scoping_started", "action_tag": "SCOPING.PLAN_SCOPE"},
+        {"kind": "diagnosis_turn", "payload": {"action": {"kind": "CONCLUDE"}}},
+    )
+    enabled = runner.trace_action_tags_enabled({"TRACE_ACTION_TAGS": setting})
+    runner._export_trajectory(tmp_path, "case:ctbench", diagnosis, show_action_tags=enabled)
+    graph = json.loads((tmp_path / "multi_agent_trace.json").read_text())
+    labels = [event.get("action_tag") for event in graph["events"]]
+    text = " ".join(parse(tmp_path / "multi_agent_trace.svg").getroot().itertext())
+    expected = ["SCOPING.PLAN_SCOPE", "DIAGNOSIS.CONCLUDE"]
+    assert labels == (expected if enabled else [None, None])
+    assert all((label in text) == enabled for label in expected)

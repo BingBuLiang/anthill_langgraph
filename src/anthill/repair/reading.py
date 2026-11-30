@@ -28,6 +28,7 @@ class RepairRead:
     code: str
     observation: ObservationRecord | None = None
     records: tuple[EvidenceRecord, ...] = ()
+    existing_refs: tuple[str, ...] = ()
 
     def persist(self, tx: DomainTransaction) -> None:
         if self.observation is not None:
@@ -47,7 +48,7 @@ class RepairReader:
         self.deadline = deadline
         self.run_id = run_id
         self.session: DiagnosisSession | None = None
-        self.attempted: set[str] = set()
+        self.attempted: dict[str, tuple[str, ...]] = {}
         case = handoff.case
         self.permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations),
@@ -80,12 +81,20 @@ class RepairReader:
             args={"command": proposal.command} if cli else proposal.args,
             task_ref=self.run_id,
         )
-        if self.budget.available(BudgetResource.NETWORK_READ) <= 0:
-            return RepairRead("REPAIR_READ_BUDGET_EXHAUSTED")
         try:
             self.permissions.check(case.task, request)
         except DomainError:
             return RepairRead("REPAIR_READ_PERMISSION_DENIED")
+
+        if cli and (self.handoff.result.config_epoch or "").startswith("ctbench-static:"):
+            replay_key = read_option_key(request).casefold()
+            existing = tuple(
+                ref for ref, (_, observation) in self.handoff.materials.items()
+                if ref in self.handoff.delivered_refs and observation.request is not None
+                and read_option_key(observation.request).casefold() == replay_key
+            )
+            if existing:
+                return RepairRead("REPAIR_READ_ALREADY_REQUESTED", existing_refs=existing)
 
         try:
             if self.session is None:
@@ -122,8 +131,10 @@ class RepairReader:
             return RepairRead("REPAIR_READ_COMMAND_DENIED")
         key = read_option_key(request)
         if key in self.attempted:
-            return RepairRead("REPAIR_READ_ALREADY_REQUESTED")
-        self.attempted.add(key)
+            return RepairRead("REPAIR_READ_ALREADY_REQUESTED", existing_refs=self.attempted[key])
+        if self.budget.available(BudgetResource.NETWORK_READ) <= 0:
+            return RepairRead("REPAIR_READ_BUDGET_EXHAUSTED")
+        self.attempted[key] = ()
         quota = {BudgetResource.NETWORK_READ: 1}
         self.budget.reserve(request.request_id, quota)
         self.budget.commit(request.request_id, quota)
@@ -132,6 +143,7 @@ class RepairReader:
             result = self.interpreter.interpret_result(request, observation)
         except ObservationProcessingError:
             return RepairRead("OBSERVATION_PROCESSING_ERROR", observation)
+        self.attempted[key] = tuple(record.evidence_id for record in result.records[:8])
         return RepairRead(
             observation.error_code or result.status.value, observation, result.records,
         )

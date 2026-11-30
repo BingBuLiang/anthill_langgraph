@@ -139,8 +139,9 @@ async def _run_loop(
     read_commands: tuple[str, ...],
 ) -> tuple[str, str, str]:
     candidate: Candidate | None = None
-    revisions: set[ChangeSignature] = set()
+    revision_refs: dict[ChangeSignature, set[str]] = {}
     history: list[dict[str, JsonValue]] = []
+    denied_requests: dict[str, JsonValue] = {}
     reviewer_feedback: dict[str, JsonValue] | None = None
     feedback: str | None = None
     no_progress = 0
@@ -167,6 +168,7 @@ async def _run_loop(
                 "readable_devices": sorted(handoff.case.task.readable_devices) if reader else [],
                 "command_examples": list(read_commands) if reader and READ_CLI in reader.operations
                 else [],
+                "denied_requests": list(denied_requests.values()),
                 "operations": sorted(reader.operations) if reader else [],
                 "config_sections": sorted(handoff.case.task.allowed_config_sections)
                 if reader else [],
@@ -207,11 +209,16 @@ async def _run_loop(
                 else:
                     feedback = _candidate_error(action, devices, handoff.delivered_refs)
                     signature = _change_signature(action)
-                    if feedback is None and signature in revisions:
-                        feedback = "REPEATED_CANDIDATE: revise the actual configuration changes"
+                    cited = set(action.evidence_refs)
+                    prior_refs = revision_refs.get(signature)
+                    if feedback is None and prior_refs is not None and not cited - prior_refs:
+                        feedback = (
+                            "REPEATED_CANDIDATE: revise the changes or cite additional evidence "
+                            "that addresses the review"
+                        )
                     if feedback is None:
                         audit.append("candidate", action.model_dump(mode="json"))
-                        revisions.add(signature)
+                        revision_refs.setdefault(signature, set()).update(cited)
                         candidate, role, no_progress = action, RAA, 0
                         continue
             else:
@@ -273,6 +280,8 @@ async def _run_loop(
                             origin.payload.get("config_epoch") if origin else None
                         ),
                         "evidence_refs": [record.evidence_id for record in acquisition.records],
+                        **({"existing_evidence_refs": list[JsonValue](acquisition.existing_refs)}
+                           if acquisition.code == "REPAIR_READ_ALREADY_REQUESTED" else {}),
                     }, persist=acquisition.persist)
                     delivered = False
                     if origin is not None:
@@ -295,10 +304,38 @@ async def _run_loop(
                         f"{acquisition.code}: no additional readable evidence was delivered; "
                         "use available evidence, try a different authorized read, or report the gap"
                     )
-                    if acquisition.code == "REPAIR_READ_COMMAND_DENIED":
-                        feedback += (
-                            ". Denial applies to this command. For an alternative use "
-                            "device_reads.command_examples and device_reads.readable_devices."
+                    request_identity = read_request.model_dump(mode="json")
+                    request_identity["device"] = read_request.device.upper()
+                    next_step = (
+                        "Submit a revised CANDIDATE if the evidence supports a change."
+                        if role == RSA else "Reassess the fixed candidate if evidence suffices."
+                    )
+                    if acquisition.code == "REPAIR_READ_ALREADY_REQUESTED":
+                        existing = [
+                            ref for ref in acquisition.existing_refs
+                            if ref in handoff.delivered_refs
+                        ]
+                        rejection_details = {
+                            "already_requested": request_identity,
+                            "existing_evidence_refs": list[JsonValue](existing),
+                        }
+                        feedback = (
+                            "REPAIR_READ_ALREADY_REQUESTED: Do not request this read again. "
+                            + dumps(rejection_details)
+                            + ". Use the listed evidence or request a different authorized read "
+                            "that resolves the missing fact. " + next_step
+                            + " Otherwise return UNRESOLVED."
+                        )
+                    elif acquisition.code == "REPAIR_READ_COMMAND_DENIED":
+                        denied_requests[dumps(request_identity, sort_keys=True)] = request_identity
+                        rejection_details = {"denied_request": request_identity}
+                        feedback = (
+                            "REPAIR_READ_COMMAND_DENIED: This read is unavailable for this run. "
+                            "Do not retry this request. " + dumps(rejection_details) + ". "
+                            "Use available evidence or a different authorized read from "
+                            "device_reads.command_examples and device_reads.readable_devices. "
+                            + next_step
+                            + " If required evidence remains unavailable, return UNRESOLVED."
                         )
 
             if query is not None:
@@ -367,6 +404,7 @@ async def run_repair(
         "known_requirements": list(task.known_requirements),
     }
     run_id = f"repair:{uuid4().hex}"
+    preconditions = handoff.context.get("diagnosis_recorded_preconditions")
     with store.transaction() as tx:
         tx.create_repair_run(run_id, task.case_id, handoff.case.revision, {
             "operator": operator,
@@ -374,6 +412,7 @@ async def run_repair(
             "limits": limits.model_dump(mode="json"),
             "baseline": handoff.context["baseline"],
             "knowledge_gaps": handoff.context["knowledge_gaps"],
+            **({"diagnosis_recorded_preconditions": preconditions} if preconditions else {}),
             "initial_evidence": [
                 evidence_record(row)
                 for row in cast(list[dict[str, JsonValue]], handoff.context["relevant_evidence"])

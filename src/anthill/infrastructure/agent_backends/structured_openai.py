@@ -41,10 +41,15 @@ if TYPE_CHECKING:
 
 MAX_CALLS = CASE_MODEL_CALL_LIMIT
 MAX_OUTPUT_TOKENS = 6000
+THINKING_MAX_OUTPUT_TOKENS = 16000
 MAX_INPUT_BYTES = 200_000
 MAX_CASE_SECONDS = CASE_MODEL_SECONDS
 CONNECT_TIMEOUT_SECONDS = 20.0
 TRANSPORT_RETRIES = 3
+
+
+def is_deepseek_endpoint(base_url: str | None) -> bool:
+    return urlsplit(base_url or "").hostname == "api.deepseek.com"
 
 
 def _compact_schema(value: object) -> object:
@@ -184,12 +189,14 @@ class OpenAIStructuredModel:
         api_key: str | None,
         base_url: str | None,
         model: str | None,
+        deepseek_thinking: bool = True,
         local_debug_dir: Path | None = None,
         roles: AgentRoleRegistry | None = None,
     ) -> None:
         self._trace = trace
         self._api_key = api_key
         self._base_url = base_url
+        self._deepseek_thinking = deepseek_thinking
         self._model = model
         self._debug = (
             LocalModelDebugArchive(local_debug_dir, trace.case_id, api_key)
@@ -241,6 +248,7 @@ class OpenAIStructuredModel:
         try:
             import httpx
             from openai import (
+                NOT_GIVEN,
                 APIConnectionError,
                 APIError,
                 APIStatusError,
@@ -251,6 +259,12 @@ class OpenAIStructuredModel:
             raise AgentBackendUnavailable("Install the 'agents' extra for live diagnosis") from exc
 
         definition = self._roles.blueprint(role, model=self._model)
+        thinking_mode = None
+        if is_deepseek_endpoint(self._base_url):
+            thinking_mode = "enabled" if self._deepseek_thinking else "disabled"
+        thinking = thinking_mode == "enabled"
+        temperature = None if thinking else 0
+        max_output_tokens = THINKING_MAX_OUTPUT_TOKENS if thinking else MAX_OUTPUT_TOKENS
         call = verification_model_call.get() if role == "diagnosis.verifier" else None
         seconds = min(definition.max_seconds, self.remaining_seconds())
         if seconds <= 0:
@@ -345,9 +359,10 @@ class OpenAIStructuredModel:
                     "payload_sha256": sha256(content).hexdigest(),
                     "input_component_bytes": sizes,
                     "precharged": precharged,
-                    "max_output_tokens": MAX_OUTPUT_TOKENS,
-                    "response_format": "json_object", "temperature": 0,
-                    "thinking_disabled": urlsplit(self._base_url or "").hostname == "api.deepseek.com",
+                    "max_output_tokens": max_output_tokens,
+                    "response_format": "json_object", "temperature": temperature,
+                    "thinking_disabled": thinking_mode == "disabled",
+                    "thinking_mode": thinking_mode,
                     "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
                     "timeout_seconds": round(seconds, 3),
                 })
@@ -362,13 +377,9 @@ class OpenAIStructuredModel:
                         {"role": "user", "content": content.decode()},
                     ],
                     response_format={"type": "json_object"},
-                    max_tokens=MAX_OUTPUT_TOKENS,
-                    temperature=0,
-                    extra_body=(
-                        {"thinking": {"type": "disabled"}}
-                        if urlsplit(self._base_url or "").hostname == "api.deepseek.com"
-                        else None
-                    ),
+                    max_tokens=max_output_tokens,
+                    temperature=NOT_GIVEN if temperature is None else temperature,
+                    extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,
                 )
             request_id = _provider_id_digest(completion._request_id)
             response_id = _provider_id_digest(completion.id)

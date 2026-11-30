@@ -1141,6 +1141,7 @@ async def run_diagnosis(
     ],
     skill_registry: SkillRegistry | None = None,
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
+    delegated_scoping_seconds: float = SCOPING_SECONDS,
 ) -> CaseRunResult:
     store = trace.store
     budget_revision = 0
@@ -2796,7 +2797,7 @@ async def run_diagnosis(
     ) -> None:
         nonlocal scoping_result, case
         delegation_id = f"scoping:{case.case_id}:{case.revision}"
-        deadline = monotonic() + (limits.seconds if limits else SCOPING_SECONDS)
+        deadline = monotonic() + (limits.seconds if limits else delegated_scoping_seconds)
 
         def seconds() -> float:
             return min(deadline - monotonic(), read_seconds())

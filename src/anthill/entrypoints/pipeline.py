@@ -15,18 +15,27 @@ def load_pipeline_config(dotenv_path: Path) -> dict[str, str | None]:
     return {**dotenv_values(dotenv_path), **environ}
 
 
-def pipeline_stages(config: Mapping[str, str | None]) -> tuple[bool, bool]:
-    def enabled(key: str, default: bool) -> bool:
-        if key not in config:
-            return default
-        value = (config[key] or "").strip().lower()
-        if value in {"true", "1"}:
-            return True
-        if value in {"false", "0"}:
-            return False
-        raise ValueError(f"{key} must be true or false")
+def trace_action_tags_enabled(config: Mapping[str, str | None]) -> bool:
+    return (config.get("TRACE_ACTION_TAGS") or "").strip().lower() in {"1", "true"}
 
-    return enabled("ANTHILL_DIAGNOSE", True), enabled("ANTHILL_REPAIR", False)
+
+def _enabled(config: Mapping[str, str | None], key: str, default: bool) -> bool:
+    if key not in config:
+        return default
+    value = (config[key] or "").strip().lower()
+    if value in {"true", "1"}:
+        return True
+    if value in {"false", "0"}:
+        return False
+    raise ValueError(f"{key} must be true or false")
+
+
+def deepseek_thinking_enabled(config: Mapping[str, str | None]) -> bool:
+    return _enabled(config, "ANTHILL_DEEPSEEK_THINKING", True)
+
+
+def pipeline_stages(config: Mapping[str, str | None]) -> tuple[bool, bool]:
+    return _enabled(config, "ANTHILL_DIAGNOSE", True), _enabled(config, "ANTHILL_REPAIR", False)
 
 
 def configured_repair_task(
