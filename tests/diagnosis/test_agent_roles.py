@@ -43,6 +43,19 @@ def test_scoping_prompt_lists_only_candidate_domain_enum_values() -> None:
     assert "omit the field when no listed mechanism fits" in instructions
 
 
+def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
+    instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
+
+    assert "Do not infer an unobserved required property" in instructions
+    for leaked_detail in (
+        "two peers",
+        "peer's real interface address",
+        "virtual address",
+        "address conflict",
+    ):
+        assert leaked_detail not in instructions
+
+
 def test_nested_roles_load_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     definitions = tmp_path / "definitions"
     repair = definitions / "proposed_repair"

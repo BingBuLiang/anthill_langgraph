@@ -54,6 +54,28 @@ def test_q37_default_directory_and_replay_use_the_same_question(tmp_path, monkey
     assert len(list((tmp_path / ".anthill/ctbench").glob("*-Q37"))) == 2
 
 
+def test_replay_guidance_describes_constraints_without_q1_solution_path() -> None:
+    guidance = runner._replay_guidance()
+
+    assert "static CTBench captures" in guidance
+    assert "authorized READ_CLI" in guidance
+    assert "captured configuration and runtime output directly support" in guidance
+    for leaked_detail in (
+        "Q1",
+        "CORE_SW_01",
+        "CORE_SW_02",
+        "display ip interface brief",
+        "Vlanif120",
+        "two-peer",
+        "dual-master",
+        "virtual address",
+        "fault_reason",
+        "fault_port",
+        "destination",
+    ):
+        assert leaked_detail not in guidance
+
+
 async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_path, monkeypatch):
     source = ROOT / "CTBench_question/q37_full_question_information.json"
     captures = source.parent / "37"

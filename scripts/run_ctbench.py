@@ -29,7 +29,7 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.ctbench.session import Q1_COMMANDS, CTBenchEnvironment, capture_commands
+from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.diagnosis.agents.structured import verification_model_call
 from anthill.entrypoints.bootstrap import build_repair_model, scoping_seconds_for_model
 from anthill.entrypoints.pipeline import (
@@ -47,44 +47,18 @@ from anthill.repair.workflow import run_repair
 # Explicit proposal scope of this benchmark runner, independent of model-selected fault targets.
 Q1_CHANGE_DEVICES = frozenset({"CORE_SW_01"})
 
-Q1_REPLAY_GUIDANCE = (
-    "\nCTBench Q1 returns static Huawei VRP captures over HTTP. "
-    "READ_CLI is the only observation operation. The permitted command strings are "
-    + ", ".join(Q1_COMMANDS)
-    + ". The interface configuration command projects one interface block from the captured "
-    "configuration. The full capture is not available as an agent command. "
-    "Reuse current observations through EvidenceAccess rather than reissuing a static replay. "
-    "For search use stdout, current observation_ids and a literal query. For read specify "
-    "stdout and exactly one of line (1-based) or byte_range ([start, end)). "
-    "For a long runtime capture, locate the named interface or instance with a literal search "
-    "and inspect the matching record. For an ordinary comparison, use delivered receipt IDs. "
-    "Use retain only when a persistent span is needed. "
-    "Use observation_targets and readable_devices for read scope; fault_search_targets "
-    "separately govern fault attribution. An excluded fault target may still be read for "
-    "comparison when the Host grants observation access. "
-    "Open verification is available through a delegated Goal without requested_operation "
-    "when the question can be assessed from permitted replay material. "
-    "For a reported two-peer disagreement, compare authorized runtime and interface "
-    "configuration observations on both peers, including their interface addresses, "
-    "before attributing a fault when these captures are available. For a dual-master VLANIF, "
-    "explicitly read display ip interface brief on both authorized peers and compare the real "
-    "interface addresses separately from the virtual address. A projection that omits "
-    "a feature cannot establish that it is absent; compare runtime values instead. "
-    "On CONCLUDE, fill each anchor with the observed fault_reason from the public question "
-    "and the corresponding destination or fault_port. The runner renders benchmark answers. "
-    "The replay establishes the recorded values and states. Keep actual causation pending if the "
-    "replay has no observation of the operating mechanism. A captured CLI output is not a "
-    "deterministic Finding or evidence of current live state."
+REPLAY_GUIDANCE = (
+    "These are static CTBench captures. Use only authorized READ_CLI requests selected from "
+    "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
+    "Revisit archived stdout through EvidenceAccess. Keep causal claims within what the "
+    "captured configuration and runtime output directly support. On CONCLUDE, fill each anchor "
+    "with the fields required by the public question."
 )
 
-REPLAY_GUIDANCE = (
-    "These are static CTBench captures. Use READ_CLI with the listed read-only commands. "
-    "Match the command family to the device: display for Huawei/H3C, show for Cisco, "
-    "and ip for Linux. A capture missing for a device leaves a knowledge gap. "
-    "Revisit archived stdout through EvidenceAccess. Keep causal claims within what the "
-    "captured configuration and runtime output support. On CONCLUDE, fill each anchor "
-    "with a fault_reason and the corresponding fault_port or destination required by the question."
-)
+
+def _replay_guidance() -> str:
+    """Describe replay constraints without exposing question-specific evidence paths."""
+    return "\n" + REPLAY_GUIDANCE
 
 
 class CTBenchModel(OpenAIStructuredModel):
@@ -231,10 +205,7 @@ async def _diagnose(
     thinking = deepseek_thinking_enabled(config)
     scoping_seconds = scoping_seconds_for_model(base_url, thinking)
     readable_devices = frozenset(environment.command_catalog)
-    guidance = Q1_REPLAY_GUIDANCE if case.question_number == 1 else (
-        "\n" + REPLAY_GUIDANCE + " Permitted replay commands: "
-        + ", ".join(environment.command_examples) + "."
-    )
+    guidance = _replay_guidance()
 
     def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
         return CTBenchModel(
