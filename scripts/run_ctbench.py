@@ -49,6 +49,11 @@ REPLAY_GUIDANCE = (
     "a feature cannot establish that it is absent; compare runtime values instead. "
     "Choose the fault reason from the category corresponding to the selected record shape "
     "and the observed fault, not an unrelated category. "
+    "A skill catalog of declarative knowledge extracted from public papers is available through "
+    "LOAD_SKILL: pass a short query to search it, or a skill_id to load an entry. Before CONCLUDE, "
+    "if the symptom involves a protocol, interface address or configuration mechanism, perform at "
+    "least one catalog search and record whether applicable knowledge exists. Loaded knowledge is "
+    "guidance only: it never establishes a fact about this network. "
     "The replay establishes the recorded values and states. Keep actual causation pending if the replay has no observation of the operating mechanism. A captured CLI output is not a deterministic Finding or evidence of current live state."
 )
 

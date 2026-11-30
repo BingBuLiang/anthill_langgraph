@@ -1174,6 +1174,34 @@ async def run_diagnosis(
         capabilities=capabilities,
         allowed_operations=frozenset(case.task.allowed_operations),
     )
+    # Host-side knowledge prefetch: deterministic retrieval over the declarative skill catalog.
+    # Rationale: the model does not reliably consult the catalog on its own, so the host seeds
+    # the most relevant slices before the first diagnosis turn. Retrieval only ranks skills by
+    # keyword and knowledge type; it never asserts a fact about the network.
+    _prefetch_terms = (
+        "vrrp", "bgp", "ospf", "isis", "mpls", "srv6", "vlan", "acl", "stp", "nat",
+        "policy", "route", "interface", "configuration",
+    )
+    _question_text = str(getattr(case.task, "question", "") or "").lower()
+    _prefetched = 0
+    for _term in _prefetch_terms:
+        if _prefetched >= 2 or _term not in _question_text:
+            continue
+        _feedback = skill_state.search(_term)
+        _hits = sorted(
+            _feedback.matching_skills or (),
+            key=lambda entry: next(
+                (rank for rank, kind in enumerate(("check", "mechanism", "method", "case"))
+                 if entry.skill_id.startswith(f"kb.{kind}.")),
+                9,
+            ),
+        )
+        for _entry in _hits[:3]:
+            if _prefetched and _entry.skill_id.startswith("kb.case."):
+                continue
+            if skill_state.load(_entry.skill_id).status in {"LOADED", "REUSED"}:
+                _prefetched += 1
+                break
     case_skill_loads = 0
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = []
