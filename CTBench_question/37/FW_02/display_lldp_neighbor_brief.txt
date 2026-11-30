@@ -1,0 +1,68 @@
+2026-04-28 12:54:53.350 
+Interface GigabitEthernet1/0/9 has 0 Neighbors: 	
+
+Interface GigabitEthernet1/0/8 has 0 Neighbors: 	
+
+Interface GigabitEthernet1/0/7 has 0 Neighbors: 	
+
+Interface GigabitEthernet1/0/6 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 0c60-609b-0000
+    PortIdSubtype: InterfaceName 
+    PortId: GigabitEthernet1/0/6
+    SysCapSupported: 
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/5 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 0c60-609b-0000
+    PortIdSubtype: InterfaceName 
+    PortId: GigabitEthernet1/0/5
+    SysCapSupported: 
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/4 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 381a-0011-1200
+    PortIdSubtype: InterfaceName 
+    PortId: GE1/0/2
+    SysCapSupported: 
+    SysCapEnabled: Bridge/Switch
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/3 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 001e-f624-de00
+    PortIdSubtype: InterfaceName 
+    PortId: Gi3
+    SysCapSupported: 
+    SysCapDisabled: Bridge/Switch
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/2 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 3819-0011-1200
+    PortIdSubtype: InterfaceName 
+    PortId: GE1/0/9
+    SysCapSupported: 
+    SysCapEnabled: Bridge/Switch
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/1 has 1 Neighbors: 	
+Neighbor 1:
+    ChassisIdSubtype: MacAddress 
+    ChasssisId: 3818-0011-1200
+    PortIdSubtype: InterfaceName 
+    PortId: GE1/0/9
+    SysCapSupported: 
+    SysCapEnabled: Bridge/Switch
+    SysCapEnabled: Router
+
+Interface GigabitEthernet1/0/0 has 0 Neighbors: 	
+
+Interface GigabitEthernet0/0/0 has 0 Neighbors: 	

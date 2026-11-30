@@ -1,0 +1,1101 @@
+{
+  "question_number": 37,
+  "scenario_id": "e4d10a56-a33f-4606-bcd7-cf5bb791f28f",
+  "question": {
+    "title": "CTBench fault-localization question #37",
+    "text": "The question involves two major fault categories: route faults and port faults. Output format requirements: each line represents one fault; there must be no blank lines between lines; there must be no extra whitespace before, after, or inside each line; all symbols must use English characters.\nRoute fault output format: fault node;destination IP;fault root cause. Fault root causes include: (1) blackhole route; (2) missing static route; (3) incorrect static route; (4) ARP configuration error; (5) Layer 3 loop; (6) BGP configuration error; (7) OSPF configuration error; (8) loopback IP configuration conflict; (9) VXLAN configuration error; (10) L3VPN configuration error; (11) L2VPN configuration error; (12) ISIS configuration error; (13) SRV6-Policy tunnel planning error; (14) NAT external interface attribute misconfiguration or missing configuration; (15) NAT internal interface attribute misconfiguration or missing configuration; (16) global STP not enabled; (17) IP prefix list missing the corresponding user source IP address; (18) global VRRP hot standby redundancy protocol not enabled; (19) security policy rule does not permit the corresponding user. If multiple fault root causes exist, output each additional cause on a new line.\nPort fault output format: fault node;fault port;fault root cause. Fault root causes include: (1) shutdown; (2) interface IP error; (3) traffic congestion occupying port bandwidth; (4) MAC address configuration error; (5) VPN configuration missing; (6) OSPF configuration error; (7) MTU value misconfiguration; (8) host information collection function missing; (9) interface VLAN configuration error; (10) NAT external interface attribute misconfiguration or missing configuration; (11) NAT internal interface attribute misconfiguration or missing configuration; (12) port STP not enabled. If multiple fault root causes exist, output each additional cause on a new line.\nBe sure to provide the most specific fault root cause. Do not consider deploying NAT functions on Huawei firewalls in this question.\nRoute fault examples:\nTest-Zone1-Spine-01;192.168.1.1;blackhole route\nCore-Zone-Core-Switch-02;192.168.1.2;missing static route\nCore-Zone-Core-Switch-02;192.168.1.2;ARP configuration error\nPort fault examples:\nTest-Zone1-Border-Leaf-01;GE1/0/1;shutdown\nTest-Zone1-Server-Leaf-01;GE1/0/2;traffic congestion occupying port bandwidth\nTest-Zone1-Server-Leaf-01;GE1/0/2;interface IP error\nAccess from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails, based on the current configuration framework, provide a minimal set of fault root causes. Constraint: focus only on route faults."
+  },
+  "standard_answer": {
+    "raw": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration\nFW_01;114.114.114.114;security policy rule does not permit the corresponding user\nFW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled",
+    "faults": [
+      {
+        "node": "BJHQ_CSR1000V_GW_01",
+        "object": "114.114.114.114",
+        "root_cause": "NAT external interface attribute misconfiguration or missing configuration",
+        "raw": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+      },
+      {
+        "node": "FW_01",
+        "object": "114.114.114.114",
+        "root_cause": "security policy rule does not permit the corresponding user",
+        "raw": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user"
+      },
+      {
+        "node": "FW_02",
+        "object": "114.114.114.114",
+        "root_cause": "global VRRP hot standby redundancy protocol not enabled",
+        "raw": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+      }
+    ]
+  },
+  "data_labels": {
+    "root_cause_count": 3,
+    "has_multiple_root_causes": true,
+    "root_cause_types": [
+      "NAT external interface attribute misconfiguration or missing configuration",
+      "global VRRP hot standby redundancy protocol not enabled",
+      "security policy rule does not permit the corresponding user"
+    ],
+    "rca_category_labels": [
+      "C2",
+      "C4"
+    ],
+    "rca_categories": [
+      {
+        "root_cause": "NAT external interface attribute misconfiguration or missing configuration",
+        "label": "C2",
+        "name": "Security, Network Address Translation (NAT), and Edge Access Control"
+      },
+      {
+        "root_cause": "security policy rule does not permit the corresponding user",
+        "label": "C2",
+        "name": "Security, Network Address Translation (NAT), and Edge Access Control"
+      },
+      {
+        "root_cause": "global VRRP hot standby redundancy protocol not enabled",
+        "label": "C4",
+        "name": "High Availability and Reliability Mechanisms"
+      }
+    ]
+  },
+  "evidence_observability": {
+    "requires_indirect_observation": true,
+    "score": 2,
+    "tier": "O2",
+    "observation_pairs": [
+      {
+        "target_attributes": [
+          "nat_external_interface_attribute",
+          "nat_policy_state",
+          "outside_route_state",
+          "security_policy_state",
+          "acl_policy_state"
+        ],
+        "direct_observation": {
+          "device": "BJHQ_CSR1000V_GW_01",
+          "command": "display nat policy",
+          "available": false
+        },
+        "degraded_indirect_observations": [
+          {
+            "device": "BaiduWebServer01",
+            "command": "ip addr",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BaiduWebServer01\\ip_addr.txt"
+          },
+          {
+            "device": "BaiduWebServer01",
+            "command": "ip route",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BaiduWebServer01\\ip_route.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show running-config",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_running-config.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show ip route",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_ip_route.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show ip arp",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_ip_arp.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display acl all",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_acl_all.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display ip routing-table",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_ip_routing-table.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display current-configuration",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_current-configuration.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display current-configuration",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_current-configuration.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display ip routing-table",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_ip_routing-table.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display arp",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_arp.txt"
+          }
+        ],
+        "target_attributes_available": false,
+        "target_attributes_source": "manual_repair_from_root_cause_and_observation_commands",
+        "target_attributes_repair_note": "Reconstructed from standard_answer root cause type and the retained direct/degraded observation commands for this O2 case."
+      },
+      {
+        "target_attributes": [
+          "hrp_state",
+          "vrrp_hot_standby_state",
+          "firewall_ha_redundancy_state"
+        ],
+        "direct_observation": {
+          "device": "FW_02",
+          "command": "display hrp state verbose",
+          "available": false
+        },
+        "degraded_indirect_observations": [
+          {
+            "device": "BaiduWebServer01",
+            "command": "ip addr",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BaiduWebServer01\\ip_addr.txt"
+          },
+          {
+            "device": "BaiduWebServer01",
+            "command": "ip route",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BaiduWebServer01\\ip_route.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show running-config",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_running-config.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show ip route",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_ip_route.txt"
+          },
+          {
+            "device": "BJHQ_CSR1000V_GW_01",
+            "command": "show ip arp",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\BJHQ_CSR1000V_GW_01\\show_ip_arp.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display acl all",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_acl_all.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display ip routing-table",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_ip_routing-table.txt"
+          },
+          {
+            "device": "FW_01",
+            "command": "display current-configuration",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_01\\display_current-configuration.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display current-configuration",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_current-configuration.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display ip routing-table",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_ip_routing-table.txt"
+          },
+          {
+            "device": "FW_02",
+            "command": "display arp",
+            "available": true,
+            "available_source": "devices_outputs_file_lookup",
+            "output_file": "devices_outputs\\37\\FW_02\\display_arp.txt"
+          }
+        ],
+        "target_attributes_available": false,
+        "target_attributes_source": "manual_repair_from_root_cause_and_observation_commands",
+        "target_attributes_repair_note": "Reconstructed from standard_answer root cause type and the retained direct/degraded observation commands for this O2 case."
+      }
+    ],
+    "tier_name": "Partial observability"
+  },
+  "golden_solution_path": {
+    "golden_solution_length": 10,
+    "path_steps": [
+      {
+        "step": 1,
+        "device_name": "BJHQ_CSR1000V_GW_01",
+        "command": "show ip route",
+        "step_category": "Routing/control-plane verification",
+        "key_evidence": [
+          "Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP",
+          "D - EIGRP, EX - EIGRP external, O - OSPF, IA - OSPF inter area",
+          "N1 - OSPF NSSA external type 1, N2 - OSPF NSSA external type 2"
+        ],
+        "support_faults": [
+          "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+        ],
+        "evidence_role": "differential",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+            "observation": "BJHQ_CSR1000V_GW_01 show ip route — 核查BJHQ_CSR1000V_GW_01/114.114.114.114的配置/运行异常及根因假设：NAT external interface attribute misconfiguration or missing configuration",
+            "role": "differential",
+            "confidence": "medium",
+            "basis": "This source constrains the traffic context or competing mechanism for the named root.",
+            "witness_ranges": [
+              [
+                13,
+                16
+              ],
+              [
+                21,
+                21
+              ],
+              [
+                27,
+                28
+              ],
+              [
+                53,
+                57
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "a5bc91748f5e990b",
+            "review_groups": [
+              "37-D01A"
+            ]
+          }
+        ]
+      },
+      {
+        "step": 2,
+        "device_name": "BJHQ_CSR1000V_GW_01",
+        "command": "show ip arp",
+        "step_category": "Adjacency/forwarding-table verification",
+        "key_evidence": [
+          "Protocol Address Age (min) Hardware Addr Type Interface",
+          "Internet 10.1.200.17 15 0c60.609b.0000 ARPA Port-channel1",
+          "Internet 10.1.200.18 - 001e.f624.dec0 ARPA Port-channel1"
+        ],
+        "support_faults": [
+          "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+        ],
+        "evidence_role": "differential",
+        "role_confidence": "low",
+        "evidence_facts": [
+          {
+            "target": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+            "observation": "BJHQ_CSR1000V_GW_01 show ip arp — Adjacency/forwarding-table verification",
+            "role": "differential",
+            "confidence": "low",
+            "basis": "This source constrains the traffic context or competing mechanism for the named root.",
+            "witness_ranges": [],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "166274001772d6ec",
+            "review_groups": []
+          }
+        ]
+      },
+      {
+        "step": 3,
+        "device_name": "BJHQ_CSR1000V_GW_01",
+        "command": "show ip ospf neighbor",
+        "step_category": "Routing/control-plane verification",
+        "key_evidence": [
+          "Neighbor ID Pri State Dead Time Address Interface",
+          "10.1.254.4 0 FULL/ - 00:00:37 10.1.200.21 Port-channel2",
+          "10.1.254.3 0 INIT/ - 00:00:34 10.1.200.17 Port-channel1"
+        ],
+        "support_faults": [
+          "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+        ],
+        "evidence_role": "confirmatory",
+        "role_confidence": "low",
+        "evidence_facts": [
+          {
+            "target": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+            "observation": "BJHQ_CSR1000V_GW_01 show ip ospf neighbor — Routing/control-plane verification",
+            "role": "confirmatory",
+            "confidence": "low",
+            "basis": "Proposed corroboration of topology, adjacency or event state; its necessity for this root needs review.",
+            "witness_ranges": [],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "2c91db53fef36876",
+            "review_groups": []
+          }
+        ]
+      },
+      {
+        "step": 4,
+        "device_name": "BJHQ_CSR1000V_GW_01",
+        "command": "show running-config",
+        "step_category": "Configuration/mechanism-state verification",
+        "key_evidence": [
+          "Building configuration...",
+          "Current configuration: 10042 bytes",
+          "!"
+        ],
+        "support_faults": [
+          "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+        ],
+        "evidence_role": "decisive",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+            "observation": "BJHQ_CSR1000V_GW_01 show running-config — 业务对象、选源/接口身份及局部诊断的适用前提 / 核查BJHQ_CSR1000V_GW_01/114.114.114.114的配置/运行异常及根因假设：NAT external interface attribute misconfiguration or missing configuration",
+            "role": "decisive",
+            "confidence": "medium",
+            "basis": "Configuration on the diagnosed device contributes to a required mechanism check in the reviewed base path.",
+            "witness_ranges": [
+              [
+                187,
+                212
+              ],
+              [
+                390,
+                394
+              ],
+              [
+                402,
+                404
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "6251f6355130d25e",
+            "review_groups": [
+              "37-D01A",
+              "37-D01B"
+            ]
+          }
+        ]
+      },
+      {
+        "step": 5,
+        "device_name": "FW_01",
+        "command": "display logbuffer",
+        "step_category": "HA state transition verification",
+        "key_evidence": [
+          "Apr 28 2026 12:52:57 FW_01 %%01HRPI/2/DOWN(l)[5]:HRP link changes to down due to peer notified.",
+          "Apr 28 2026 12:52:57 FW_01 %%01HRPI/4/CORE_STATE(l)[6]:The HRP core state changed due to \"Unknown\".(old_state=normal, new_state=abnormal(active), local_priority=45000, peer_priority=unknown)"
+        ],
+        "support_faults": [
+          "FW_01;114.114.114.114;security policy rule does not permit the corresponding user"
+        ],
+        "key_evidence_source": "archived_device_output",
+        "purpose": "Run `display logbuffer` on FW_01. Read the latest archived HRP events on this firewall to check its HA state history during fault isolation.",
+        "evidence_role": "confirmatory",
+        "role_confidence": "low",
+        "evidence_facts": [
+          {
+            "target": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user",
+            "observation": "FW_01 display logbuffer — Run `display logbuffer` on FW_01. Read the latest archived HRP events on this firewall to check its HA state history during fault isolation.",
+            "role": "confirmatory",
+            "confidence": "low",
+            "basis": "Proposed corroboration of topology, adjacency or event state; its necessity for this root needs review.",
+            "witness_ranges": [],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "ec3c365c60ae17d2",
+            "review_groups": []
+          }
+        ]
+      },
+      {
+        "step": 6,
+        "device_name": "FW_01",
+        "command": "display current-configuration",
+        "step_category": "Configuration/mechanism-state verification",
+        "key_evidence": [
+          "2026-04-28 12:54:26.600",
+          "!Software Version V500R005C00SPC100",
+          "#"
+        ],
+        "support_faults": [
+          "FW_01;114.114.114.114;security policy rule does not permit the corresponding user"
+        ],
+        "evidence_role": "decisive",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user",
+            "observation": "FW_01 display current-configuration — 业务对象、选源/接口身份及局部诊断的适用前提 / 核查FW_01/114.114.114.114的配置/运行异常及根因假设：security policy rule does not permit the corresponding user",
+            "role": "decisive",
+            "confidence": "medium",
+            "basis": "Configuration on the diagnosed device contributes to a required mechanism check in the reviewed base path.",
+            "witness_ranges": [
+              [
+                17,
+                22
+              ],
+              [
+                209,
+                229
+              ],
+              [
+                268,
+                357
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "02918ac3146579fa",
+            "review_groups": [
+              "37-D02A",
+              "37-D02B"
+            ]
+          }
+        ]
+      },
+      {
+        "step": 7,
+        "device_name": "FW_01",
+        "command": "display ip routing-table",
+        "step_category": "Routing/control-plane verification",
+        "key_evidence": [
+          "2026-04-28 12:54:29.930",
+          "Route Flags: R - relay, D - download to fib",
+          "------------------------------------------------------------------------------"
+        ],
+        "support_faults": [
+          "FW_01;114.114.114.114;security policy rule does not permit the corresponding user"
+        ],
+        "evidence_role": "differential",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user",
+            "observation": "FW_01 display ip routing-table — 核查FW_01/114.114.114.114的配置/运行异常及根因假设：security policy rule does not permit the corresponding user",
+            "role": "differential",
+            "confidence": "medium",
+            "basis": "This source constrains the traffic context or competing mechanism for the named root.",
+            "witness_ranges": [
+              [
+                9,
+                10
+              ],
+              [
+                27,
+                28
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "a5a494060eba8025",
+            "review_groups": [
+              "37-D02A"
+            ]
+          }
+        ]
+      },
+      {
+        "step": 8,
+        "device_name": "FW_02",
+        "command": "display logbuffer",
+        "step_category": "HA state transition verification",
+        "key_evidence": [
+          "Apr 28 2026 12:52:57 FW_02 %%01HRPI/2/DOWN(l)[0]:HRP link changes to down due to command disabled.",
+          "Apr 28 2026 12:52:57 FW_02 %%01HRPI/4/CORE_STATE(l)[1]:The HRP core state changed due to \"Unknown\".(old_state=normal, new_state=initial, local_priority=45000, peer_priority=unknown)"
+        ],
+        "support_faults": [
+          "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+        ],
+        "key_evidence_source": "archived_device_output",
+        "purpose": "Run `display logbuffer` on FW_02. Read the latest archived HRP events on this firewall to verify the recorded disable and state transition.",
+        "evidence_role": "confirmatory",
+        "role_confidence": "low",
+        "evidence_facts": [
+          {
+            "target": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled",
+            "observation": "FW_02 display logbuffer — Run `display logbuffer` on FW_02. Read the latest archived HRP events on this firewall to verify the recorded disable and state transition.",
+            "role": "confirmatory",
+            "confidence": "low",
+            "basis": "Proposed corroboration of topology, adjacency or event state; its necessity for this root needs review.",
+            "witness_ranges": [],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "dde4462da0a6efe1",
+            "review_groups": []
+          }
+        ]
+      },
+      {
+        "step": 9,
+        "device_name": "FW_02",
+        "command": "display current-configuration",
+        "step_category": "Configuration/mechanism-state verification",
+        "key_evidence": [
+          "2026-04-28 12:54:51.700",
+          "!Software Version V500R005C00SPC100",
+          "#"
+        ],
+        "support_faults": [
+          "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+        ],
+        "evidence_role": "decisive",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled",
+            "observation": "FW_02 display current-configuration — 核查FW_02/114.114.114.114的配置/运行异常及根因假设：global VRRP hot standby redundancy protocol not enabled / 业务对象、选源/接口身份及局部诊断的适用前提",
+            "role": "decisive",
+            "confidence": "medium",
+            "basis": "Configuration on the diagnosed device contributes to a required mechanism check in the reviewed base path.",
+            "witness_ranges": [
+              [
+                17,
+                22
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "b94534a936ecbdec",
+            "review_groups": [
+              "37-D03A",
+              "37-D03B"
+            ]
+          }
+        ]
+      },
+      {
+        "step": 10,
+        "device_name": "FW_02",
+        "command": "display ip routing-table",
+        "step_category": "Routing/control-plane verification",
+        "key_evidence": [
+          "2026-04-28 12:54:54.760",
+          "Route Flags: R - relay, D - download to fib",
+          "------------------------------------------------------------------------------"
+        ],
+        "support_faults": [
+          "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+        ],
+        "evidence_role": "differential",
+        "role_confidence": "medium",
+        "evidence_facts": [
+          {
+            "target": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled",
+            "observation": "FW_02 display ip routing-table — 核查FW_02/114.114.114.114的配置/运行异常及根因假设：global VRRP hot standby redundancy protocol not enabled",
+            "role": "differential",
+            "confidence": "medium",
+            "basis": "This source constrains the traffic context or competing mechanism for the named root.",
+            "witness_ranges": [
+              [
+                9,
+                9
+              ],
+              [
+                12,
+                43
+              ],
+              [
+                45,
+                51
+              ]
+            ],
+            "predicate": {
+              "type": "archive_excerpt"
+            },
+            "fact_id": "25a4082b5f2c9bb3",
+            "review_groups": [
+              "37-D03A"
+            ]
+          }
+        ]
+      }
+    ],
+    "conclusion": [
+      {
+        "node": "BJHQ_CSR1000V_GW_01",
+        "object": "114.114.114.114",
+        "root_cause": "NAT external interface attribute misconfiguration or missing configuration",
+        "answer_line": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration"
+      },
+      {
+        "node": "FW_01",
+        "object": "114.114.114.114",
+        "root_cause": "security policy rule does not permit the corresponding user",
+        "answer_line": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user"
+      },
+      {
+        "node": "FW_02",
+        "object": "114.114.114.114",
+        "root_cause": "global VRRP hot standby redundancy protocol not enabled",
+        "answer_line": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+      }
+    ],
+    "component_tier": "High (>=5 steps)",
+    "golden_evidence_step_count": 10,
+    "analysis_tier": "Long",
+    "analysis_rule": "RCA: golden_solution_length <= 4 -> Short; golden_solution_length > 4 -> Long"
+  },
+  "fault-propagation_chain": {
+    "root_cause_coverage": {
+      "standard_answer_root_cause_count": 3,
+      "propagation_chain_count": 3,
+      "one_chain_per_root_cause": true
+    },
+    "total_propagation_step_count": 15,
+    "component_tier": "FPC-High (>=13 steps)",
+    "topology_graph": {
+      "nodes": [
+        {
+          "id": "endpoint:EMPLOYEE_WIFI_CLIENT02",
+          "label": "EMPLOYEE_WIFI_CLIENT02",
+          "role": "source_endpoint",
+          "vendor": "Generic-Endpoint",
+          "type": "Client"
+        },
+        {
+          "id": "endpoint:GoogleWebServer01(114.114.114.114)",
+          "label": "GoogleWebServer01(114.114.114.114)",
+          "role": "destination_endpoint",
+          "vendor": "Generic-Endpoint",
+          "type": "Endpoint"
+        },
+        {
+          "id": "service_impact:observed_symptom",
+          "label": "Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails.",
+          "role": "observed_service_impact",
+          "vendor": "NotApplicable",
+          "type": "Service Impact",
+          "metadata_source": "rule:name:service_impact"
+        },
+        {
+          "id": "device:BJHQ_CSR1000V_GW_01",
+          "label": "BJHQ_CSR1000V_GW_01",
+          "role": "root_cause_device",
+          "vendor": "Cisco",
+          "type": "Router/Gateway",
+          "metadata_source": "rule:name:router"
+        },
+        {
+          "id": "device:FW_01",
+          "label": "FW_01",
+          "role": "root_cause_device",
+          "vendor": "Huawei",
+          "type": "Firewall",
+          "metadata_source": "metadata:new_report\\topo_data_64.json:image:huaweiusg"
+        },
+        {
+          "id": "device:FW_02",
+          "label": "FW_02",
+          "role": "root_cause_device",
+          "vendor": "Huawei",
+          "type": "Firewall",
+          "metadata_source": "metadata:new_report\\topo_data_64.json:image:huaweiusg"
+        }
+      ],
+      "edges": [
+        {
+          "source": "endpoint:EMPLOYEE_WIFI_CLIENT02",
+          "target": "device:BJHQ_CSR1000V_GW_01",
+          "relation": "traffic_enters_fault_domain",
+          "evidence_source": "question"
+        },
+        {
+          "source": "service_impact:observed_symptom",
+          "target": "endpoint:GoogleWebServer01(114.114.114.114)",
+          "relation": "observed_at_destination_service",
+          "evidence_source": "question"
+        },
+        {
+          "source": "device:BJHQ_CSR1000V_GW_01",
+          "target": "service_impact:observed_symptom",
+          "relation": "causal_propagation_order",
+          "evidence_source": "fault-propagation_chain"
+        },
+        {
+          "source": "device:FW_01",
+          "target": "service_impact:observed_symptom",
+          "relation": "causal_propagation_order",
+          "evidence_source": "fault-propagation_chain"
+        },
+        {
+          "source": "device:FW_02",
+          "target": "service_impact:observed_symptom",
+          "relation": "causal_propagation_order",
+          "evidence_source": "fault-propagation_chain"
+        }
+      ],
+      "topological_scale": {
+        "node_count": 6,
+        "edge_count": 5
+      }
+    },
+    "root_cause_answers": [
+      "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+      "FW_01;114.114.114.114;security policy rule does not permit the corresponding user",
+      "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled"
+    ],
+    "business_impact": "Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails.",
+    "propagation_chains": [
+      {
+        "chain_id": 1,
+        "root_kind": "nat_outside",
+        "root_cause": {
+          "node": "BJHQ_CSR1000V_GW_01",
+          "object": "114.114.114.114",
+          "root_cause": "NAT external interface attribute misconfiguration or missing configuration"
+        },
+        "root_cause_text": "BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration",
+        "arrow_summary": "Root Cause[BJHQ_CSR1000V_GW_01/114.114.114.114/nat_outside] -> E_nat_zone_classification -> E_nat_session_missing -> E_nat_forwarding_drop -> E_transport_session_failure -> Service Impact",
+        "causal_step_count": 6,
+        "intermediate_state_count": 4,
+        "primary_plane": "policy_plane",
+        "primary_layer": "nat_outside_classification",
+        "propagation_steps": [
+          {
+            "stage": "F_root",
+            "topology_node": "device:BJHQ_CSR1000V_GW_01",
+            "plane": "policy_plane",
+            "layer": "nat_outside_classification",
+            "fpc_role": "root_cause",
+            "description": "Root cause: BJHQ_CSR1000V_GW_01 has a misconfigured or missing NAT external-interface attribute on 114.114.114.114."
+          },
+          {
+            "stage": "E_nat_zone_classification",
+            "topology_node": "device:BJHQ_CSR1000V_GW_01",
+            "plane": "policy_plane",
+            "layer": "nat_outside_zone_attribute",
+            "fpc_role": "intermediate_state",
+            "description": "NAT direction or session state for 114.114.114.114 is incorrect, so translated return traffic cannot be matched."
+          },
+          {
+            "stage": "E_nat_session_missing",
+            "topology_node": "device:BJHQ_CSR1000V_GW_01",
+            "plane": "policy_plane",
+            "layer": "nat_session_translation",
+            "fpc_role": "intermediate_state",
+            "description": "NAT direction or session state for 114.114.114.114 is incorrect, so translated return traffic cannot be matched."
+          },
+          {
+            "stage": "E_nat_forwarding_drop",
+            "topology_node": "device:BJHQ_CSR1000V_GW_01",
+            "plane": "data_plane",
+            "layer": "nat_forwarding_behavior",
+            "fpc_role": "intermediate_state",
+            "description": "NAT direction or session state for 114.114.114.114 is incorrect, so translated return traffic cannot be matched."
+          },
+          {
+            "stage": "E_transport_session_failure",
+            "topology_node": "device:BJHQ_CSR1000V_GW_01",
+            "plane": "service_plane",
+            "layer": "session_continuity",
+            "fpc_role": "intermediate_state",
+            "description": "The session continuity state for 114.114.114.114 is abnormal and contributes to the observed reachability failure."
+          },
+          {
+            "stage": "S_impact",
+            "topology_node": "service_impact:observed_symptom",
+            "plane": "service_plane",
+            "layer": "service_reachability",
+            "fpc_role": "observed_impact",
+            "description": "Observed service impact: Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails."
+          }
+        ]
+      },
+      {
+        "chain_id": 2,
+        "root_kind": "security_policy",
+        "root_cause": {
+          "node": "FW_01",
+          "object": "114.114.114.114",
+          "root_cause": "security policy rule does not permit the corresponding user"
+        },
+        "root_cause_text": "FW_01;114.114.114.114;security policy rule does not permit the corresponding user",
+        "arrow_summary": "Root Cause[FW_01/114.114.114.114/security_policy] -> E_policy_lookup -> E_packet_filtering -> Service Impact",
+        "causal_step_count": 4,
+        "intermediate_state_count": 2,
+        "primary_plane": "policy_plane",
+        "primary_layer": "security_policy",
+        "propagation_steps": [
+          {
+            "stage": "F_root",
+            "topology_node": "device:FW_01",
+            "plane": "policy_plane",
+            "layer": "security_policy",
+            "fpc_role": "root_cause",
+            "description": "Root cause: FW_01 has a security policy that blocks the corresponding user traffic on 114.114.114.114."
+          },
+          {
+            "stage": "E_policy_lookup",
+            "topology_node": "device:FW_01",
+            "plane": "policy_plane",
+            "layer": "security_policy_match",
+            "fpc_role": "intermediate_state",
+            "description": "Policy lookup on FW_01 fails to find a permit rule for traffic associated with 114.114.114.114."
+          },
+          {
+            "stage": "E_packet_filtering",
+            "topology_node": "device:FW_01",
+            "plane": "data_plane",
+            "layer": "policy_enforced_forwarding",
+            "fpc_role": "intermediate_state",
+            "description": "The firewall enforcement point drops the matching traffic instead of forwarding it toward the destination."
+          },
+          {
+            "stage": "S_impact",
+            "topology_node": "service_impact:observed_symptom",
+            "plane": "service_plane",
+            "layer": "service_reachability",
+            "fpc_role": "observed_impact",
+            "description": "Observed service impact: Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails."
+          }
+        ]
+      },
+      {
+        "chain_id": 3,
+        "root_kind": "firewall_ha_session",
+        "root_cause": {
+          "node": "FW_02",
+          "object": "114.114.114.114",
+          "root_cause": "global VRRP hot standby redundancy protocol not enabled"
+        },
+        "root_cause_text": "FW_02;114.114.114.114;global VRRP hot standby redundancy protocol not enabled",
+        "arrow_summary": "Root Cause[FW_02/114.114.114.114/firewall_ha_session] -> E_ha_state_loss -> E_asymmetric_return_path -> E_return_packet_drop -> Service Impact",
+        "causal_step_count": 5,
+        "intermediate_state_count": 3,
+        "primary_plane": "stateful_security_plane",
+        "primary_layer": "firewall_ha_session_sync",
+        "propagation_steps": [
+          {
+            "stage": "F_root",
+            "topology_node": "device:FW_02",
+            "plane": "stateful_security_plane",
+            "layer": "firewall_ha_session_sync",
+            "fpc_role": "root_cause",
+            "description": "Root cause: FW_02 does not have the global VRRP hot-standby redundancy protocol enabled on 114.114.114.114."
+          },
+          {
+            "stage": "E_ha_state_loss",
+            "topology_node": "device:FW_02",
+            "plane": "stateful_security_plane",
+            "layer": "hrp_state",
+            "fpc_role": "intermediate_state",
+            "description": "The hrp state state for 114.114.114.114 is abnormal and contributes to the observed reachability failure."
+          },
+          {
+            "stage": "E_asymmetric_return_path",
+            "topology_node": "device:FW_02",
+            "plane": "stateful_security_plane",
+            "layer": "session_synchronization",
+            "fpc_role": "intermediate_state",
+            "description": "Return traffic cannot select a valid route back to the source subnet represented by 114.114.114.114."
+          },
+          {
+            "stage": "E_return_packet_drop",
+            "topology_node": "device:FW_02",
+            "plane": "data_plane",
+            "layer": "stateful_forwarding",
+            "fpc_role": "intermediate_state",
+            "description": "Packets for 114.114.114.114 cannot be forwarded on the expected data plane path and are dropped."
+          },
+          {
+            "stage": "S_impact",
+            "topology_node": "service_impact:observed_symptom",
+            "plane": "service_plane",
+            "layer": "service_reachability",
+            "fpc_role": "observed_impact",
+            "description": "Observed service impact: Access from EMPLOYEE_WIFI_CLIENT02 to GoogleWebServer01(114.114.114.114) fails."
+          }
+        ]
+      }
+    ]
+  },
+  "network_heterogeneity": {
+    "level": "H-Medium",
+    "heterogeneity_count": 2,
+    "vendor_count": 2,
+    "type_count": 2,
+    "device_count": 3,
+    "vendor_counts": {
+      "Cisco": 1,
+      "Huawei": 2
+    },
+    "type_counts": {
+      "Firewall": 2,
+      "Router/Gateway": 1
+    },
+    "key_devices": [
+      {
+        "device": "BJHQ_CSR1000V_GW_01",
+        "vendor": "Cisco",
+        "type": "Router/Gateway"
+      },
+      {
+        "device": "FW_01",
+        "vendor": "Huawei",
+        "type": "Firewall"
+      },
+      {
+        "device": "FW_02",
+        "vendor": "Huawei",
+        "type": "Firewall"
+      }
+    ],
+    "analysis_level": "H-High",
+    "analysis_rule": "RCA: heterogeneity_count = 1 -> H-Low; heterogeneity_count > 1 -> H-High"
+  },
+  "protocol_complexity": {
+    "mechanism_count": 9,
+    "representative_mechanisms": [
+      {
+        "name": "arp_neighbor",
+        "source_roles": [
+          "diagnostic",
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "bgp",
+        "source_roles": [
+          "propagation"
+        ]
+      },
+      {
+        "name": "configuration_semantics",
+        "source_roles": [
+          "diagnostic",
+          "observability"
+        ]
+      },
+      {
+        "name": "firewall_security",
+        "source_roles": [
+          "root_cause",
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "l2_forwarding",
+        "source_roles": [
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "l3_routing",
+        "source_roles": [
+          "diagnostic",
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "nat",
+        "source_roles": [
+          "root_cause",
+          "propagation",
+          "observability"
+        ]
+      },
+      {
+        "name": "ospf",
+        "source_roles": [
+          "diagnostic",
+          "propagation"
+        ]
+      },
+      {
+        "name": "vrrp",
+        "source_roles": [
+          "diagnostic",
+          "root_cause",
+          "propagation",
+          "observability"
+        ]
+      }
+    ],
+    "protocol_sources": {
+      "root_cause_protocols": [
+        "nat",
+        "firewall_security",
+        "vrrp"
+      ],
+      "diagnostic_protocols": [
+        "l3_routing",
+        "arp_neighbor",
+        "ospf",
+        "vrrp",
+        "configuration_semantics"
+      ],
+      "propagation_protocols": [
+        "arp_neighbor",
+        "bgp",
+        "firewall_security",
+        "l2_forwarding",
+        "l3_routing",
+        "nat",
+        "ospf",
+        "vrrp"
+      ],
+      "observability_protocols": [
+        "arp_neighbor",
+        "configuration_semantics",
+        "firewall_security",
+        "l2_forwarding",
+        "l3_routing",
+        "nat",
+        "vrrp"
+      ]
+    },
+    "analysis_tier": "High",
+    "analysis_rule": "RCA: mechanism_count <= 7 -> Low/Moderate; mechanism_count > 7 -> High"
+  }
+}

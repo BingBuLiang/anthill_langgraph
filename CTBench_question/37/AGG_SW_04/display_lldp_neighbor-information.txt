@@ -1,0 +1,20 @@
+LLDP neighbor-information of port 2[HundredGigE1/0/1]:
+LLDP agent nearest-bridge:
+ LLDP neighbor index : 1
+ ChassisID/subtype   : 3818-0011-1200/MAC address
+ PortID/subtype      : GE1/0/6/Interface name
+ Capabilities        : Bridge, Router
+
+LLDP neighbor-information of port 3[HundredGigE1/0/2]:
+LLDP agent nearest-bridge:
+ LLDP neighbor index : 1
+ ChassisID/subtype   : 3819-0011-1200/MAC address
+ PortID/subtype      : GE1/0/6/Interface name
+ Capabilities        : Bridge, Router
+
+LLDP neighbor-information of port 5[HundredGigE1/0/4]:
+LLDP agent nearest-bridge:
+ LLDP neighbor index : 1
+ ChassisID/subtype   : 3824-0011-1200/MAC address
+ PortID/subtype      : GE1/0/0/Interface name
+ Capabilities        : Bridge, Router

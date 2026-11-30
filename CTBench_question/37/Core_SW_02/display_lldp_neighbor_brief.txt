@@ -1,0 +1,10 @@
+Local Interface         Exptime(s) Neighbor Interface            Neighbor Device     
+-------------------------------------------------------------------------------------
+GE1/0/1                        97  GE1/0/1                       Core_SW_01
+GE1/0/2                       116  GE1/0/2                       Core_SW_01
+GE1/0/3                       100  HundredGigE1/0/2              AGG_SW_01
+GE1/0/4                       101  HundredGigE1/0/2              AGG_SW_02
+GE1/0/5                       101  HundredGigE1/0/2              AGG_SW_03
+GE1/0/6                       100  HundredGigE1/0/2              AGG_SW_04
+GE1/0/8                       115  GigabitEthernet1/0/2          FW_01
+GE1/0/9                       100  GigabitEthernet1/0/2          FW_02

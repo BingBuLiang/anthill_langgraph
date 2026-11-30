@@ -1,0 +1,5 @@
+Local Interface         Exptime(s) Neighbor Interface            Neighbor Device     
+-------------------------------------------------------------------------------------
+GE1/0/1                       105  GigabitEthernet1/0/4          FW_01
+GE1/0/2                        91  GigabitEthernet1/0/4          FW_02
+GE1/0/3                       107  Ethernet1/0/0                 HQ-DHCP-Server

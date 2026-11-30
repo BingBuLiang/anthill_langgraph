@@ -1,0 +1,33 @@
+Flags: * - Backup  
+BD   : bridge-domain   Age : dynamic MAC learned time in seconds
+-------------------------------------------------------------------------------
+MAC Address    VLAN/VSI/BD   Learned-From        Type                Age
+-------------------------------------------------------------------------------
+0c60-609b-0000 201/-/-       Eth-Trunk2          dynamic                  -
+0000-5e00-0103 30/-/-        Eth-Trunk1          dynamic                  -
+0000-5e00-0104 40/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 10/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 20/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 30/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 40/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 110/-/-       Eth-Trunk1          dynamic                  -
+3819-0011-1200 120/-/-       Eth-Trunk1          dynamic                  -
+6e74-f350-748a 110/-/-       GE1/0/6             dynamic                  -
+0cd2-62e3-0000 202/-/-       Eth-Trunk3          dynamic                  -
+72ce-8099-136b 110/-/-       GE1/0/5             dynamic                  -
+fe6d-a1b6-64ba 30/-/-        Eth-Trunk1          dynamic                  -
+0c60-609b-0000 201/-/-       Eth-Trunk2          dynamic                  -
+0000-5e00-0103 30/-/-        Eth-Trunk1          dynamic                  -
+0000-5e00-0104 40/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 10/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 20/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 30/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 40/-/-        Eth-Trunk1          dynamic                  -
+3819-0011-1200 110/-/-       Eth-Trunk1          dynamic                  -
+3819-0011-1200 120/-/-       Eth-Trunk1          dynamic                  -
+6e74-f350-748a 110/-/-       GE1/0/6             dynamic                  -
+0cd2-62e3-0000 202/-/-       Eth-Trunk3          dynamic                  -
+72ce-8099-136b 110/-/-       GE1/0/5             dynamic                  -
+fe6d-a1b6-64ba 30/-/-        Eth-Trunk1          dynamic                  -
+-------------------------------------------------------------------------------
+Total items: 26

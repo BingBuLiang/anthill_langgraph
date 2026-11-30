@@ -1,0 +1,3 @@
+Local Interface         Exptime(s) Neighbor Interface            Neighbor Device     
+-------------------------------------------------------------------------------------
+GE1/0/1                        96  Gi1                           BJHQ_CSR1000V_GW_01

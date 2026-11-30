@@ -1,0 +1,26 @@
+2026-04-28 12:54:54.420 
+*down: administratively down
+^down: standby
+(l): loopback
+(s): spoofing
+(d): Dampening Suppressed
+(E): E-Trunk down
+The number of interface that is UP in Physical is 8
+The number of interface that is DOWN in Physical is 5
+The number of interface that is UP in Protocol is 8
+The number of interface that is DOWN in Protocol is 5
+
+Interface                         IP Address/Mask      Physical   Protocol  
+Eth-Trunk1                        1.1.1.2/30           up         up        
+Eth-Trunk2                        10.1.200.13/30       up         up        
+Eth-Trunk3                        10.1.200.5/30        up         up        
+Eth-Trunk4                        10.1.200.29/30       up         up        
+Eth-Trunk5                        10.1.200.21/30       up         up        
+GigabitEthernet0/0/0(10G)         20.0.0.2/24          down       down      
+GigabitEthernet1/0/0              unassigned           down       down      
+GigabitEthernet1/0/7              unassigned           down       down      
+GigabitEthernet1/0/8              unassigned           down       down      
+GigabitEthernet1/0/9              unassigned           down       down      
+LoopBack0                         10.1.254.4/32        up         up(s)     
+NULL0                             unassigned           up         up(s)     
+Virtual-if0                       unassigned           up         up(s)     

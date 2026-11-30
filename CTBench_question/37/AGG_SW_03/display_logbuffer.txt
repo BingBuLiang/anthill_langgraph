@@ -1,0 +1,522 @@
+Log buffer: Enabled
+Max buffer size: 1024
+Actual buffer size: 512
+Dropped messages: 0
+Overwritten messages: 1004
+Current messages: 512
+%Apr 28 11:19:10:249 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 11:19:10:249 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:10:346 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 11:19:11:533 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:11:686 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 11:19:11:720 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:12:466 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 11:19:12:470 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:12:651 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 11:19:12:657 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:12:791 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 11:19:12:803 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:12:947 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 11:19:13:007 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:13:259 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 11:19:13:264 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:13:442 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 11:19:13:448 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:13:628 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 11:19:13:637 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:13:817 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 11:19:13:827 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:14:004 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 11:19:14:017 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:14:283 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 11:19:14:287 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:14:441 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 11:19:14:444 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:14:626 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 11:19:14:632 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:14:814 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 11:19:14:819 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:003 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 11:19:15:007 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:190 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 11:19:15:193 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:376 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 11:19:15:379 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:563 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 11:19:15:566 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:704 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 11:19:15:708 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:15:858 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 11:19:15:862 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:16:045 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 11:19:16:049 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:16:235 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 11:19:16:239 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:16:420 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 11:19:16:423 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 11:19:16:547 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 11:19:16:547 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 11:19:16:553 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 11:30:35:972 2026 AGG_SW_03 SIMMGR/4/SIMMGR_NOLIC: No license available. The packet forwarding function will be disabled in 213.0 hours.
+
+%Apr 28 11:36:48:595 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 11:36:49:855 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 11:36:49:856 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:49:966 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 11:36:49:966 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:50:062 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 11:36:51:242 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:51:382 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 11:36:51:424 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:52:148 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 11:36:52:152 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:52:338 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 11:36:52:345 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:52:526 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 11:36:52:536 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:52:667 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 11:36:52:730 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:52:980 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 11:36:52:984 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:53:166 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 11:36:53:171 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:53:356 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 11:36:53:361 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:53:543 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 11:36:53:549 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:53:684 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 11:36:53:697 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:53:995 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 11:36:53:999 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:182 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 11:36:54:186 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:368 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 11:36:54:376 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:509 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 11:36:54:515 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:665 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 11:36:54:669 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:852 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 11:36:54:855 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:54:995 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 11:36:54:998 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:103 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 11:36:55:106 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:260 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 11:36:55:264 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:445 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 11:36:55:449 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:586 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 11:36:55:589 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:740 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 11:36:55:743 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:881 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 11:36:55:884 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 11:36:55:975 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 11:36:55:975 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 11:36:55:981 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 11:55:27:981 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 11:55:29:243 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 11:55:29:243 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:29:351 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 11:55:29:351 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:29:448 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 11:55:30:634 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:30:774 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 11:55:30:815 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:31:505 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 11:55:31:510 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:31:614 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 11:55:31:618 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:31:772 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 11:55:31:779 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:31:956 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 11:55:32:016 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:32:271 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 11:55:32:275 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:32:455 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 11:55:32:460 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:32:593 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 11:55:32:598 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:32:750 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 11:55:32:756 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:32:935 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 11:55:32:947 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:33:258 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 11:55:33:261 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:33:441 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 11:55:33:444 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:33:627 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 11:55:33:634 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:33:811 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 11:55:33:815 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:33:999 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 11:55:34:002 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:34:141 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 11:55:34:144 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:34:295 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 11:55:34:299 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:34:484 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 11:55:34:487 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:34:672 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 11:55:34:675 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:34:857 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 11:55:34:860 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:35:045 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 11:55:35:049 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:35:232 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 11:55:35:236 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:35:419 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 11:55:35:422 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 11:55:35:532 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 11:55:35:532 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 11:55:35:538 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 12:00:35:972 2026 AGG_SW_03 SIMMGR/4/SIMMGR_NOLIC: No license available. The packet forwarding function will be disabled in 212.5 hours.
+
+%Apr 28 12:14:50:690 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 12:14:51:954 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:14:51:954 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:52:062 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:14:52:062 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:52:158 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 12:14:53:335 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:53:485 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 12:14:53:527 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:54:202 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 12:14:54:206 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:54:308 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 12:14:54:315 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:54:465 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 12:14:54:477 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:54:605 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 12:14:54:663 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:54:884 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 12:14:54:889 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:55:039 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 12:14:55:046 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:55:228 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 12:14:55:233 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:55:378 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 12:14:55:386 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:55:566 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 12:14:55:579 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:55:848 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 12:14:55:852 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:002 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 12:14:56:006 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:140 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 12:14:56:147 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:299 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 12:14:56:303 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:438 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 12:14:56:441 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:593 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 12:14:56:597 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:734 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 12:14:56:737 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:56:890 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 12:14:56:893 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:034 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 12:14:57:037 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:186 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 12:14:57:190 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:375 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 12:14:57:379 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:558 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 12:14:57:561 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:745 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 12:14:57:748 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 12:14:57:873 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 12:14:57:873 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 12:14:57:879 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 12:20:13:010 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 12:20:14:275 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:20:14:276 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:14:384 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:20:14:384 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:14:482 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 12:20:15:671 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:15:770 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 12:20:15:811 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:16:505 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 12:20:16:509 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:16:690 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 12:20:16:694 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:16:832 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 12:20:16:839 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:16:989 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 12:20:17:063 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:17:253 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 12:20:17:258 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:17:407 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 12:20:17:411 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:17:595 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 12:20:17:604 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:17:780 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 12:20:17:789 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:17:967 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 12:20:17:980 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:18:277 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 12:20:18:280 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:18:464 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 12:20:18:467 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:18:605 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 12:20:18:609 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:18:761 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 12:20:18:765 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:18:947 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 12:20:18:951 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:085 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 12:20:19:088 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:238 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 12:20:19:241 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:429 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 12:20:19:432 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:569 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 12:20:19:572 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:752 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 12:20:19:756 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:19:939 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 12:20:19:943 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:20:125 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 12:20:20:128 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:20:310 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 12:20:20:313 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 12:20:20:437 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 12:20:20:437 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 12:20:20:444 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 12:30:35:972 2026 AGG_SW_03 SIMMGR/4/SIMMGR_NOLIC: No license available. The packet forwarding function will be disabled in 212.0 hours.
+
+%Apr 28 12:31:16:444 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 12:31:17:710 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:31:17:711 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:17:817 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:31:17:817 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:17:913 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 12:31:19:096 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:19:236 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 12:31:19:274 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:016 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 12:31:20:020 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:156 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 12:31:20:159 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:315 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 12:31:20:324 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:454 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 12:31:20:514 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:768 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 12:31:20:773 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:20:953 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 12:31:20:958 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:095 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 12:31:21:100 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:251 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 12:31:21:259 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:440 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 12:31:21:453 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:718 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 12:31:21:722 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:828 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 12:31:21:831 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:21:984 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 12:31:21:993 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:170 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 12:31:22:174 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:310 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 12:31:22:313 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:419 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 12:31:22:422 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:574 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 12:31:22:578 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:763 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 12:31:22:767 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:22:953 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 12:31:22:956 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:23:093 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 12:31:23:097 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:23:247 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 12:31:23:250 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:23:433 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 12:31:23:437 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:23:570 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 12:31:23:573 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 12:31:23:666 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 12:31:23:666 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 12:31:23:672 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 12:53:21:881 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 12:53:23:157 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:53:23:157 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:23:264 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 12:53:23:264 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:23:361 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 12:53:24:555 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:24:704 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 12:53:24:752 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:25:491 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 12:53:25:496 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:25:676 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 12:53:25:681 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:25:864 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 12:53:25:875 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:051 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 12:53:26:123 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:332 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 12:53:26:337 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:486 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 12:53:26:491 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:675 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 12:53:26:679 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:816 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 12:53:26:826 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:26:975 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 12:53:26:990 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:27:258 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 12:53:27:263 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:27:414 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 12:53:27:419 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:27:603 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 12:53:27:608 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:27:789 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 12:53:27:796 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:27:975 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 12:53:27:979 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:28:162 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 12:53:28:165 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:28:347 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 12:53:28:350 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:28:532 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 12:53:28:535 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:28:723 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 12:53:28:726 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:28:906 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 12:53:28:910 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:29:090 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 12:53:29:094 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:29:274 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 12:53:29:278 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:29:461 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 12:53:29:465 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 12:53:29:590 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 12:53:29:590 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 12:53:29:596 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 13:00:35:972 2026 AGG_SW_03 SIMMGR/4/SIMMGR_NOLIC: No license available. The packet forwarding function will be disabled in 211.5 hours.
+
+%Apr 28 13:00:50:150 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 13:00:51:425 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:00:51:425 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:51:533 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:00:51:533 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:51:724 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 13:00:52:897 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:52:997 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 13:00:53:037 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:53:712 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 13:00:53:716 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:53:865 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 13:00:53:872 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:54:052 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 13:00:54:059 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:54:236 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 13:00:54:295 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:54:565 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 13:00:54:570 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:54:751 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 13:00:54:756 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:54:941 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 13:00:54:946 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:081 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 13:00:55:089 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:192 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 13:00:55:205 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:474 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 13:00:55:477 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:632 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 13:00:55:636 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:774 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 13:00:55:783 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:55:931 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 13:00:55:936 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:120 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 13:00:56:123 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:307 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 13:00:56:310 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:444 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 13:00:56:448 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:603 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 13:00:56:607 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:793 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 13:00:56:796 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:56:980 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 13:00:56:984 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:57:171 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 13:00:57:175 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:57:358 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 13:00:57:361 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:57:549 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 13:00:57:553 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 13:00:57:660 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 13:00:57:660 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 13:00:57:666 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 13:08:54:541 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 13:08:55:811 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:08:55:812 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:55:921 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:08:55:921 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:56:017 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 13:08:57:223 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:57:367 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display logbuffer
+%Apr 28 13:08:57:407 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display logbuffer in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:58:165 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display alarm
+%Apr 28 13:08:58:169 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display alarm in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:58:303 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display memory
+%Apr 28 13:08:58:309 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display memory in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:58:413 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display lldp neighbor-information
+%Apr 28 13:08:58:425 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display lldp neighbor-information in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:58:566 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display interface brief
+%Apr 28 13:08:58:623 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:58:893 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display link-aggregation summary
+%Apr 28 13:08:58:897 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display link-aggregation summary in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:59:077 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vlan
+%Apr 28 13:08:59:082 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vlan in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:59:265 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display mac-address
+%Apr 28 13:08:59:275 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display mac-address in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:59:452 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display stp brief
+%Apr 28 13:08:59:462 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display stp brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:59:638 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip interface brief
+%Apr 28 13:08:59:651 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip interface brief in view shell succeed to be executed. Result=Success.
+%Apr 28 13:08:59:920 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display arp all
+%Apr 28 13:08:59:924 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display arp all in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:076 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 neighbor all
+%Apr 28 13:09:00:080 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 neighbor all in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:262 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip routing-table
+%Apr 28 13:09:00:268 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ip routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:403 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ipv6 routing-table
+%Apr 28 13:09:00:409 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ipv6 routing-table in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:559 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf peer
+%Apr 28 13:09:00:563 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf peer in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:745 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf routing
+%Apr 28 13:09:00:748 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf routing in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:00:886 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ospf lsdb
+%Apr 28 13:09:00:889 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display ospf lsdb in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:045 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp l2vpn evpn
+%Apr 28 13:09:01:048 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp l2vpn evpn in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:232 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bgp routing-table vpnv4
+%Apr 28 13:09:01:236 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bgp routing-table vpnv4 in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:416 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vxlan tunnel
+%Apr 28 13:09:01:420 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vxlan tunnel in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:604 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display vrrp verbose
+%Apr 28 13:09:01:608 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display vrrp verbose in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:743 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display bfd session
+%Apr 28 13:09:01:747 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display bfd session in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:851 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display ip pool
+%Apr 28 13:09:01:854 2026 AGG_SW_03 SHELL/4/SHELL_CMD_EXECUTEFAIL: -Line=aux0-User=**-IPAddr=**; Command display ip pool in view shell failed to be executed. Result=Failed.
+%Apr 28 13:09:01:930 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is quit
+%Apr 28 13:09:01:930 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command quit in view shell succeed to be executed. Result=Success.
+%Apr 28 13:09:01:936 2026 AGG_SW_03 SHELL/5/SHELL_LOGOUT: TTY logged out from aux0.
+%Apr 28 13:20:51:197 2026 AGG_SW_03 SHELL/5/SHELL_LOGIN: TTY logged in from aux0.
+%Apr 28 13:20:52:468 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:20:52:469 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:20:52:576 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is screen-length disable
+%Apr 28 13:20:52:576 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command screen-length disable in view shell succeed to be executed. Result=Success.
+%Apr 28 13:20:52:671 2026 AGG_SW_03 SHELL/6/SHELL_CMD: -Line=aux0-IPAddr=**-User=**; Command is display current-configuration
+%Apr 28 13:20:53:860 2026 AGG_SW_03 SHELL/6/SHELL_CMD_EXECUTESUCCESS: -Line=aux0-User=**-IPAddr=**; Command display current-configuration in view shell succeed to be executed. Result=Success.

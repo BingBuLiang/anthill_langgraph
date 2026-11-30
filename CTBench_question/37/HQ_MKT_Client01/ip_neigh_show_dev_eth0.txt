@@ -1,0 +1,5 @@
+10.1.10.253 lladdr 38:18:00:11:12:00 used 0/0/0 probes 0 STALE
+10.1.10.254 lladdr 00:00:5e:00:01:01 used 0/0/0 probes 1 STALE
+/ # 
+
+[END] 2026/4/28 18:25:49

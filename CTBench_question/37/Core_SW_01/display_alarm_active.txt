@@ -1,0 +1,14 @@
+--------------------------------------------------------------------------------
+Sequence   AlarmId    Severity Date Time  Description                           
+--------------------------------------------------------------------------------
+2          0xF102EE   Minor    2026-04-23 The number of available VTY channels i
+                                01:38:20  s lower than the threshold. (currentLo
+                                          ginVTYs=0, totalVTYs=0)               
+1          0x10085    Major    2026-04-23 The storage usage exceeded the pre-set
+                                01:38:20   overload threshold. (TrapSeverity=4, 
+                                          ProbableCause=75265, EventType=3, Phys
+                                          icalIndex=17891329, PhysicalName=MPU s
+                                          lot 17, RelativeResource=cfcard, Usage
+                                          Type=5, SubIndex=1, UsageValue=99, Uni
+                                          t=1, UsageThreshold=85)               
+--------------------------------------------------------------------------------

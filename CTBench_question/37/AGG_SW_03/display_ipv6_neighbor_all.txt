@@ -1,0 +1,2 @@
+Type: S-Static    D-Dynamic    O-Openflow     R-Rule    IS-Invalid static
+IPv6 address              MAC address    VLAN/VSI   Interface     State T  Aging

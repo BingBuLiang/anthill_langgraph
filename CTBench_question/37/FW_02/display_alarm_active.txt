@@ -1,0 +1,14 @@
+2026-04-28 12:54:53.100 
+A/B/C/D/E/F/G/H/I/J
+A=Sequence, B=RootKindFlag(Independent|RootCause|nonRootCause)
+C=Generating time, D=Clearing time
+E=ID, F=Name, G=Level, H=State
+I=Description information for locating(Para info, Reason info)
+J=RootCause alarm sequence(Only for nonRootCause alarm)
+
+  3/Independent/2026-04-23 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 7 day(s) remaining.
+  4/Independent/2026-04-24 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 6 day(s) remaining.
+  5/Independent/2026-04-25 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 5 day(s) remaining.
+  6/Independent/2026-04-26 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 4 day(s) remaining.
+  7/Independent/2026-04-27 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 3 day(s) remaining.
+  8/Independent/2026-04-28 07:38:06/-/0xfd282009/hwLicenseVfwTrialWillExpired/Warning/Start/1.3.6.1.4.1.2011.6.122.16.5.14 The license trial will expire, 2 day(s) remaining.

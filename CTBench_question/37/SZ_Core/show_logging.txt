@@ -1,0 +1,27 @@
+
+Logging console:                enabled (Severity: critical)
+Logging monitor:                enabled (Severity: notifications)
+Logging linecard:               enabled (Severity: notifications)
+Logging timestamp:              Seconds
+Logging source-interface :      disabled
+Logging server:                 disabled
+Logging origin_id :             disabled
+Logging logflash:               disabled
+Logging rate-limit:             enabled
+Logging logfile:                enabled
+        Name - messages: Severity - notifications Size - 4194304
+
+Logging persistent :            disabled (Reason: Logflash CF card not online.)
+
+
+Syslog History Table: '1' maximum table entries
+saving level 'warnings' or higher
+278 messages ignored, 0 dropped, 47137 table entries flushed
+SNMP notifications disabled
+
+        entry number 47138: AUTHPRIV-3-SYSTEM_MSG
+         ttyS1: ioctl: Input/output error - getty[28670]
+        Timestamp: 47273625 
+
+
+^C

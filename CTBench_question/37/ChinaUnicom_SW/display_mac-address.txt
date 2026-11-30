@@ -1,0 +1,15 @@
+Flags: * - Backup  
+BD   : bridge-domain   Age : dynamic MAC learned time in seconds
+-------------------------------------------------------------------------------
+MAC Address    VLAN/VSI/BD   Learned-From        Type                Age
+-------------------------------------------------------------------------------
+fea7-121e-7454 8/-/-         GE1/0/5             dynamic                  -
+4e2c-4e6d-137f 114/-/-       GE1/0/4             dynamic                  -
+1e16-6663-adba 200/-/-       GE1/0/2             dynamic                  -
+0cea-47b6-0000 100/-/-       GE1/0/1             dynamic                  -
+fea7-121e-7454 8/-/-         GE1/0/5             dynamic                  -
+4e2c-4e6d-137f 114/-/-       GE1/0/4             dynamic                  -
+1e16-6663-adba 200/-/-       GE1/0/2             dynamic                  -
+0cea-47b6-0000 100/-/-       GE1/0/1             dynamic                  -
+-------------------------------------------------------------------------------
+Total items: 8

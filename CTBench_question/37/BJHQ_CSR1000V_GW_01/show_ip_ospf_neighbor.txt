@@ -1,0 +1,4 @@
+
+Neighbor ID     Pri   State           Dead Time   Address         Interface
+10.1.254.4        0   FULL/  -        00:00:37    10.1.200.21     Port-channel2
+10.1.254.3        0   INIT/  -        00:00:34    10.1.200.17     Port-channel1

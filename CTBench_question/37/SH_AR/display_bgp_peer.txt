@@ -1,0 +1,7 @@
+ 
+ BGP local router ID : 10.2.100.1
+ Local AS number : 65002
+ Total number of peers : 1                 Peers in established state : 1
+
+  Peer                             V          AS  MsgRcvd  MsgSent  OutQ  Up/Down       State  PrefRcv
+  10.10.100.5                      4       65000     7107     7104     0 0103h04m Established        8

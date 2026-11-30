@@ -1,0 +1,6 @@
+Memory statistics are measured in KB:
+Slot 1: 
+             Total      Used      Free    Shared   Buffers    Cached   FreeRatio
+Mem:       4012792    743068   3269724         0      2652    329984       81.7%
+-/+ Buffers/Cache:    410432   3602360
+Swap:            0         0         0

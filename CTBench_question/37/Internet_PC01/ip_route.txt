@@ -1,0 +1,2 @@
+default via 200.200.200.254 dev eth0 
+200.200.200.0/24 dev eth0 proto kernel scope link src 200.200.200.200 

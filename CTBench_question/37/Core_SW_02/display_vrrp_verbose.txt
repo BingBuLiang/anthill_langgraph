@@ -1,0 +1,107 @@
+Vlanif10 | Virtual Router 1
+State          : Backup
+Virtual IP     : 10.1.10.254
+Master IP      : 10.1.10.253
+PriorityRun    : 110
+PriorityConfig : 110
+MasterPriority : 120
+Preempt        : YES   Delay Time : 0s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0101
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-28 02:00:16
+
+Vlanif20 | Virtual Router 2
+State          : Backup
+Virtual IP     : 10.1.20.254
+Master IP      : 10.1.20.253
+PriorityRun    : 110
+PriorityConfig : 110
+MasterPriority : 120
+Preempt        : YES   Delay Time : 0s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0102
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-28 02:00:16
+
+Vlanif30 | Virtual Router 3
+State          : Master
+Virtual IP     : 10.1.30.254
+Master IP      : 10.1.30.252
+PriorityRun    : 120
+PriorityConfig : 120
+MasterPriority : 120
+Preempt        : YES   Delay Time : 20s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0103
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-23 02:32:17
+
+Vlanif40 | Virtual Router 4
+State          : Master
+Virtual IP     : 10.1.40.254
+Master IP      : 10.1.40.252
+PriorityRun    : 120
+PriorityConfig : 120
+MasterPriority : 120
+Preempt        : YES   Delay Time : 20s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0104
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-23 02:32:17
+
+Vlanif110 | Virtual Router 5
+State          : Backup
+Virtual IP     : 10.1.110.254
+Master IP      : 10.1.110.253
+PriorityRun    : 110
+PriorityConfig : 110
+MasterPriority : 120
+Preempt        : YES   Delay Time : 0s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0105
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-28 02:00:16
+
+Vlanif120 | Virtual Router 6
+State          : Backup
+Virtual IP     : 10.1.120.254
+Master IP      : 10.1.120.253
+PriorityRun    : 110
+PriorityConfig : 110
+MasterPriority : 120
+Preempt        : YES   Delay Time : 0s   Remain : --
+Hold Multiplier: 3
+TimerRun       : 1s
+TimerConfig    : 1s
+Auth Type      : NONE
+Virtual MAC    : 0000-5e00-0106
+Check TTL      : YES
+Config Type    : Normal
+Create Time       : 2026-04-23 02:32:11
+Last Change Time  : 2026-04-28 02:00:16

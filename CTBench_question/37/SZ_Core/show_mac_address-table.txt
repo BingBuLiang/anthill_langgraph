@@ -1,0 +1,14 @@
+ Note: MAC table entries displayed are getting read from software.
+ Use the 'hardware-age' keyword to get information related to 'Age' 
+
+ Legend: 
+        * - primary entry, G - Gateway MAC, (R) - Routed MAC, O - Overlay MAC
+        age - seconds since last seen,+ - primary entry using vPC Peer-Link, E - EVPN entry 
+        (T) - True, (F) - False ,  ~~~ - use 'hardware-age' keyword to retrieve age info 
+  VLAN/BD   MAC Address      Type      age     Secure NTFY Ports/SWID.SSID.LID
+---------+-----------------+--------+---------+------+----+------------------
+G     -    0cbb.728b.002f    static       -       F    F  sup-eth1(R)
+G 10       0cbb.728b.002f    static       -       F    F  sup-eth1(R)
+G 20       0cbb.728b.002f    static       -       F    F  sup-eth1(R)
+G 30       0cbb.728b.002f    static       -       F    F  sup-eth1(R)
+G 100      0cbb.728b.002f    static       -       F    F  sup-eth1(R)

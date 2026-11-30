@@ -1,0 +1,431 @@
+Building configuration...
+
+Current configuration : 10042 bytes
+!
+! Last configuration change at 12:53:21 UTC Tue Apr 28 2026
+!
+version 16.12
+service timestamps debug datetime msec
+service timestamps log datetime msec
+! Call-home is enabled by Smart-Licensing.
+service call-home
+platform qfp utilization monitor load 80
+platform punt-keepalive disable-kernel-core
+platform console serial
+!
+hostname BJHQ_CSR1000V_GW_01
+!
+boot-start-marker
+boot-end-marker
+!
+!
+no logging console
+!
+no aaa new-model
+call-home
+ ! If contact email address in call-home is configured as sch-smart-licensing@cisco.com
+ ! the email address configured in Cisco Smart License Portal will be used as contact email address to send SCH notifications.
+ contact-email-addr sch-smart-licensing@cisco.com
+ profile "CiscoTAC-1"
+  active
+  destination transport-method http
+  no destination transport-method email
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+login on-success log
+!
+!
+!
+!
+!
+!
+!
+subscriber templating
+! 
+! 
+! 
+! 
+!
+!
+multilink bundle-name authenticated
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+crypto pki trustpoint TP-self-signed-1590416503
+ enrollment selfsigned
+ subject-name cn=IOS-Self-Signed-Certificate-1590416503
+ revocation-check none
+ rsakeypair TP-self-signed-1590416503
+!
+crypto pki trustpoint SLA-TrustPoint
+ enrollment pkcs12
+ revocation-check crl
+!
+crypto pki trustpoint TP-self-signed-2778010088
+ enrollment selfsigned
+ subject-name cn=IOS-Self-Signed-Certificate-2778010088
+ revocation-check none
+ rsakeypair TP-self-signed-2778010088
+!
+!
+crypto pki certificate chain TP-self-signed-1590416503
+ certificate self-signed 01
+  30820330 30820218 A0030201 02020101 300D0609 2A864886 F70D0101 05050030 
+  31312F30 2D060355 04031326 494F532D 53656C66 2D536967 6E65642D 43657274 
+  69666963 6174652D 31353930 34313635 3033301E 170D3236 30343233 30323033 
+  31355A17 0D333030 31303130 30303030 305A3031 312F302D 06035504 03132649 
+  4F532D53 656C662D 5369676E 65642D43 65727469 66696361 74652D31 35393034 
+  31363530 33308201 22300D06 092A8648 86F70D01 01010500 0382010F 00308201 
+  0A028201 0100A699 3750EDBB 10964A86 2DEE906B C63965A9 A0CD9179 D8E2867C 
+  FAC87C16 F240F8E6 84DB992E 4B5F1451 1B49CB0C 67EF3F49 43330171 08760F59 
+  E5B7D3BB A3BFE743 ADBDDA21 B101C0CF DA838766 8C40A64C 72D46DA1 6E107248 
+  7A097455 6DFECB9A A1A79802 45AF5914 20C799DC 7934737D 838CA990 3F44FF80 
+  03FAF6AC 45D209EF A74D5AB5 C9F1D15C 5C0183A5 2A27429B AD66570C D96E44EA 
+  A77FD8F3 F2ED58CA 3FA4084D FAED5E7A 536F35AE 66265528 C1CB88CE 8642EBC9 
+  27462421 35CABD92 A3DDA6E9 74FF7FEB 2BA84E56 231D0D18 6C777E08 5B470A2B 
+  EF7053D0 39E2B04A E2941FD7 C702D53C 37EFA9A5 51BF8CCF DF031FEF 76DF25D1 
+  1F49F17B BC4D0203 010001A3 53305130 0F060355 1D130101 FF040530 030101FF 
+  301F0603 551D2304 18301680 149AA501 30549E41 C56399E3 9182FF29 04E000FE 
+  3A301D06 03551D0E 04160414 9AA50130 549E41C5 6399E391 82FF2904 E000FE3A 
+  300D0609 2A864886 F70D0101 05050003 82010100 52F9CAE9 1224D436 629F6385 
+  48BEF187 B58BAB29 6E0272E8 043E1E27 0930F15A 5AC45423 1A012528 4C9E0D0B 
+  CD613B52 D299522F 34E64070 7D4E5F89 9650B1A9 C70BE7A3 71911865 40DA7CE9 
+  57DDDF6B 9FF1FEF3 1DCD1A1A F957D57F 1F7732A7 31943670 9CDA1A38 805DC991 
+  A0ABA7FB D72FD28E CF4C0ADF 0F74A030 DB2A62FF 5A9D051B E7609B3E 3D8C46B0 
+  77FF5171 16032CB3 BBB97E2F 8CBCE78D 486E9814 0EBA1B64 0924F3A4 909A4926 
+  688F71FE 6617D4E7 25362188 0214AE1F 4E31FAC6 38BC31E7 439C6E8E 74E4F365 
+  DD7ABCDA 4EDA49AD 3AAFBD71 4A93A8B8 3BEAC356 691239D0 D04C198B 326F7E8D 
+  79FBC83D 6A447920 4A983773 9CE3DB43 39A56014
+  	quit
+crypto pki certificate chain SLA-TrustPoint
+ certificate ca 01
+  30820321 30820209 A0030201 02020101 300D0609 2A864886 F70D0101 0B050030 
+  32310E30 0C060355 040A1305 43697363 6F312030 1E060355 04031317 43697363 
+  6F204C69 63656E73 696E6720 526F6F74 20434130 1E170D31 33303533 30313934 
+  3834375A 170D3338 30353330 31393438 34375A30 32310E30 0C060355 040A1305 
+  43697363 6F312030 1E060355 04031317 43697363 6F204C69 63656E73 696E6720 
+  526F6F74 20434130 82012230 0D06092A 864886F7 0D010101 05000382 010F0030 
+  82010A02 82010100 A6BCBD96 131E05F7 145EA72C 2CD686E6 17222EA1 F1EFF64D 
+  CBB4C798 212AA147 C655D8D7 9471380D 8711441E 1AAF071A 9CAE6388 8A38E520 
+  1C394D78 462EF239 C659F715 B98C0A59 5BBB5CBD 0CFEBEA3 700A8BF7 D8F256EE 
+  4AA4E80D DB6FD1C9 60B1FD18 FFC69C96 6FA68957 A2617DE7 104FDC5F EA2956AC 
+  7390A3EB 2B5436AD C847A2C5 DAB553EB 69A9A535 58E9F3E3 C0BD23CF 58BD7188 
+  68E69491 20F320E7 948E71D7 AE3BCC84 F10684C7 4BC8E00F 539BA42B 42C68BB7 
+  C7479096 B4CB2D62 EA2F505D C7B062A4 6811D95B E8250FC4 5D5D5FB8 8F27D191 
+  C55F0D76 61F9A4CD 3D992327 A8BB03BD 4E6D7069 7CBADF8B DF5F4368 95135E44 
+  DFC7C6CF 04DD7FD1 02030100 01A34230 40300E06 03551D0F 0101FF04 04030201 
+  06300F06 03551D13 0101FF04 05300301 01FF301D 0603551D 0E041604 1449DC85 
+  4B3D31E5 1B3E6A17 606AF333 3D3B4C73 E8300D06 092A8648 86F70D01 010B0500 
+  03820101 00507F24 D3932A66 86025D9F E838AE5C 6D4DF6B0 49631C78 240DA905 
+  604EDCDE FF4FED2B 77FC460E CD636FDB DD44681E 3A5673AB 9093D3B1 6C9E3D8B 
+  D98987BF E40CBD9E 1AECA0C2 2189BB5C 8FA85686 CD98B646 5575B146 8DFC66A8 
+  467A3DF4 4D565700 6ADF0F0D CF835015 3C04FF7C 21E878AC 11BA9CD2 55A9232C 
+  7CA7B7E6 C1AF74F6 152E99B7 B1FCF9BB E973DE7F 5BDDEB86 C71E3B49 1765308B 
+  5FB0DA06 B92AFE7F 494E8A9E 07B85737 F3A58BE1 1A48A229 C37C1E69 39F08678 
+  80DDCD16 D6BACECA EEBC7CF9 8428787B 35202CDC 60E4616A B623CDBD 230E3AFB 
+  418616A9 4093E049 4D10AB75 27E86F73 932E35B5 8862FDAE 0275156F 719BB2F0 
+  D697DF7F 28
+  	quit
+crypto pki certificate chain TP-self-signed-2778010088
+!
+license udi pid CSR1000V sn 99VR20ABDMI
+diagnostic bootup level minimal
+memory free low-watermark processor 72329
+!
+!
+spanning-tree extend system-id
+!
+!
+redundancy
+!
+!
+!
+!
+!
+lldp run
+!
+! 
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+! 
+! 
+!
+!
+interface Loopback0
+ ip address 10.1.254.6 255.255.255.255
+!
+interface Port-channel1
+ ip address 10.1.200.18 255.255.255.252
+ ip nat outside
+ ip ospf network point-to-point
+ no negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface Port-channel2
+ description to_FW_01_Eth-Trunk5
+ ip address 10.1.200.22 255.255.255.252
+ ip nat inside
+ ip ospf network point-to-point
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet1
+ description to_ChinaUnicom_SW_GE1/0/1
+ ip address 100.100.100.201 255.255.255.0 secondary
+ ip address 100.100.100.253 255.255.255.0
+ ip nat inside
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet2
+ description to_FW_01_GigabitEthernet1/0/3
+ no ip address
+ negotiation auto
+ channel-group 1 mode active
+!
+interface GigabitEthernet3
+ description to_FW_02_GigabitEthernet1/0/3
+ no ip address
+ negotiation auto
+ channel-group 2 mode active
+!
+interface GigabitEthernet4
+ description to_PE1_Ethernet2/0/0
+ ip address 10.10.100.2 255.255.255.252
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet5
+ description to_PE1_Ethernet2/0/1
+ ip address 10.10.100.14 255.255.255.252
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet6
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet7
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet8
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet9
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet10
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet11
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet12
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet13
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet14
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet15
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet16
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet17
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet18
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet19
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet20
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet21
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet22
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet23
+ ip address 20.0.0.2 255.255.255.0
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+interface GigabitEthernet24
+ no ip address
+ shutdown
+ negotiation auto
+ no mop enabled
+ no mop sysid
+!
+router ospf 1
+ router-id 10.1.254.6
+ redistribute bgp 65001 metric-type 1
+ network 10.1.200.18 0.0.0.0 area 0
+ network 10.1.200.22 0.0.0.0 area 0
+ network 10.1.254.6 0.0.0.0 area 0
+ default-information originate always
+!
+router bgp 65001
+ bgp log-neighbor-changes
+ redistribute ospf 1 route-map O2B
+ neighbor 10.10.100.1 remote-as 65000
+ neighbor 10.10.100.13 remote-as 65000
+!
+ip forward-protocol nd
+ip http server
+ip http authentication local
+ip http secure-server
+!
+ip nat pool NAT_POOL 100.100.100.1 100.100.100.200 netmask 255.255.255.0
+ip nat inside source static tcp 10.1.60.2 21 100.100.100.201 21 extendable
+ip nat inside source list 2000 pool NAT_POOL overload
+ip route 0.0.0.0 0.0.0.0 100.100.100.254
+!
+!
+!
+ip prefix-list BJ seq 5 permit 10.1.10.0/24
+ip prefix-list BJ seq 10 permit 10.1.20.0/24
+ip prefix-list BJ seq 15 permit 10.1.30.0/24
+ip prefix-list BJ seq 20 permit 10.1.40.0/24
+ip prefix-list BJ seq 25 permit 10.1.110.0/24
+ip access-list extended 2000
+ 10 permit ip any any
+!
+!
+route-map O2B permit 10 
+ match ip address prefix-list BJ
+!
+route-map O2B deny 20 
+!
+!
+!
+!
+control-plane
+!
+!
+!
+!
+!
+!
+line con 0
+ stopbits 1
+line vty 0 4
+ login
+!
+!
+!
+!
+!
+!
+end

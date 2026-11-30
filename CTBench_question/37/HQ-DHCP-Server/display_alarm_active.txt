@@ -1,0 +1,15 @@
+1:Critical  2:Major  3:Minor  4:Warning
+--------------------------------------------------------------------------------
+Sequence   AlarmId    Level Date Time  Description                              
+--------------------------------------------------------------------------------
+2          0x10085    2     2026-04-23 The storage usage exceeded the pre-set ov
+                             01:38:27  erload threshold. (TrapSeverity=4, Probab
+                                       leCause=75265, EventType=3, PhysicalIndex
+                                       =17891329, PhysicalName=MPU slot 17, Rela
+                                       tiveResource=cfcard, UsageType=5, SubInde
+                                       x=1, UsageValue=99, Unit=1, UsageThreshol
+                                       d=85)                                    
+1          0xF102EE   3     2026-04-23 The number of available VTY channels is l
+                             01:39:18  ower than the threshold. (currentLoginVTY
+                                       s=0, totalVTYs=0)                        
+--------------------------------------------------------------------------------

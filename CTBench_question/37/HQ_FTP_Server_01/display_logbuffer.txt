@@ -1,0 +1,15 @@
+Logging buffer configuration and contents : enabled
+Allowed max buffer size : 10240
+Actual buffer size : 512
+Channel number : 4 , Channel name : logbuffer
+Dropped messages : 0
+Overwritten messages : 0
+Current messages : 7
+
+Apr 23 2026 02:32:41 HQ_FTP_Server_01 %%01CONFIGURATION/3/ROLLBACK_FAIL(l):CID=0x80cb000c;Configuration rollback finished, but some warnings occurred or there are still several differences.
+Apr 23 2026 02:32:40 HQ_FTP_Server_01 %%01RM/4/RM_ADD_DEFAULTRT(l):CID=0x80717537;The default route is added.(AddrFamily=IPv4, InstanceID=_public_, ProcessID=0, ProtocolID=STATIC, SubProtocolID=Static, ExitIf=Ethernet1/0/0, Nexthop=10.1.60.254, Neighbour=0.0.0.0, Preference=60, Metric=0, IndirectID=16777314)
+Apr 23 2026 01:39:51 HQ_FTP_Server_01 %%01SSHS/4/CALLHOME_RECORD(s):CID=0x8093045c;Callhome function maintenance information is collected. (Details =No active configuration present for callhome)
+Apr 23 2026 01:39:27 HQ_FTP_Server_01 %%01SNMP/4/SNMP_RESET(l):CID=0x80d50418;SNMP was switched to a new process.
+Apr 23 2026 01:39:18 HQ_FTP_Server_01 %%01PKI/4/IMP_CERT_LOCAL_ERR(s):CID=0x83dd0403;Importing local certificate file (Preset LocalCert) failed.
+Apr 23 2026 01:39:18 HQ_FTP_Server_01 %%01VTY/3/hwVtyExceed_active(l):CID=0x80c8045e-alarmID=0x00f102ee;The number of available VTY channels is lower than the threshold. (currentLoginVTYs=0, totalVTYs=0)
+Apr 23 2026 01:38:26 HQ_FTP_Server_01 %%01SYSTEM/2/hwStorageUtilizationRisingAlarm_active(l):CID=0x80020011-alarmID=0x00010085;The storage usage exceeded the pre-set overload threshold. (TrapSeverity=4, ProbableCause=75265, EventType=3, PhysicalIndex=17891329, PhysicalName=MPU slot 17, RelativeResource=cfcard, UsageType=5, SubIndex=1, UsageValue=99, Unit=1, UsageThreshold=85)

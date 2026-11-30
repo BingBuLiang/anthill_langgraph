@@ -1,0 +1,27 @@
+ARP Entry Types: D - Dynamic, S - Static, I - Interface, O - OpenFlow, RD - Redirect
+EXP: Expire-time VLAN: VLAN or Bridge Domain
+
+IP ADDRESS      MAC ADDRESS    EXP(M) TYPE/VLAN       INTERFACE        VPN-INSTANCE
+----------------------------------------------------------------------------------------
+10.1.10.252     3819-0011-1200        I               Vlanif10         
+10.1.10.253     3818-0011-1200   10   D/10            Eth-Trunk1       
+10.1.20.252     3819-0011-1200        I               Vlanif20         
+10.1.20.253     3818-0011-1200   10   D/20            Eth-Trunk1       
+10.1.30.252     3819-0011-1200        I               Vlanif30         
+10.1.30.225     fe6d-a1b6-64ba   18   D/30            GE1/0/5          
+10.1.30.253     3818-0011-1200   10   D/30            Eth-Trunk1       
+10.1.40.252     3819-0011-1200        I               Vlanif40         
+10.1.40.251     0e17-087e-f192    5   D/40            GE1/0/6          
+10.1.40.253     3818-0011-1200   10   D/40            Eth-Trunk1       
+10.1.110.252    3819-0011-1200        I               Vlanif110        
+10.1.110.253    3818-0011-1200   10   D/110           Eth-Trunk1       
+10.1.120.252    3819-0011-1200        I               Vlanif120        
+10.1.120.228    d682-16fa-b6de   12   D/120           Eth-Trunk1       
+10.1.120.253    3818-0011-1200   10   D/120           Eth-Trunk1       
+10.1.200.10     3819-0011-1200        I               Vlanif203        
+10.1.200.9      0c60-609b-0000   10   D/203           Eth-Trunk3       
+10.1.200.14     3819-0011-1200        I               Vlanif204        
+10.1.200.13     0cd2-62e3-0000   10   D/204           Eth-Trunk2       
+----------------------------------------------------------------------------------------
+Total:19         Dynamic:11       Static:0    Interface:8    OpenFlow:0
+Redirect:0

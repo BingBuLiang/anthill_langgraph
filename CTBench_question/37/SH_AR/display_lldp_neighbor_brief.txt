@@ -1,0 +1,5 @@
+Local Intf                     Neighbor Dev         Neighbor Intf        Exptime (sec)
+--------------------------------------------------------------------------------------
+Ethernet1/0/0                  SH_Core              GE1/0/4                        107
+Ethernet1/0/1                  PE2                  Ethernet1/0/0                  111
+Ethernet2/1/9                  SH_AR                Ethernet2/1/9                  111
