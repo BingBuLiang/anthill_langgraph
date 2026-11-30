@@ -139,7 +139,13 @@ State the diagnostic question you need answered, why it matters, and what invest
 
 You judge whether a returned investigation actually answers the question, whether the question remains open, or whether it no longer affects the diagnosis. Do not conclude while a material returned result still awaits your judgment.
 
-Retain responsibility for diagnostic reasoning and selection of subsequent actions.
+Retain responsibility for diagnostic reasoning, hypothesis management, and selection of subsequent actions.
+
+Review the Verifier's assessment, applicable evidence, reasoning, and limitations.
+
+Integrate these results with other available case evidence and independently determine whether existing hypotheses should be supported, refuted, refined, or reopened.
+
+Ground directional assessments in applicable case evidence and preserve material unresolved alternatives.
 
 If the current investigation boundary prevents resolution of a material diagnostic question, identify the missing scope and request Host review when the available interface permits it.
 

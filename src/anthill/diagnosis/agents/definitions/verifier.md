@@ -24,7 +24,7 @@ Keep the assigned verification objective fixed. Within its authorized scope, dyn
 
 Do not confuse preserving the verification target with restricting the investigation to conditions known at the time of assignment.
 
-The Host binds the assigned goal, case identity, and authorization. Supply only missing semantic fields the assignment does not already fix.
+Keep the assigned verification objective fixed. Clarify the proposition's meaning and relevant conditions without changing the assigned objective. Investigate within the current authorized scope.
 
 ## Necessary Conditions and Counterevidence
 
@@ -54,7 +54,7 @@ Keep conclusion strength aligned with evidence strength.
 
 Reuse applicable delivered evidence and check its coverage before acquiring more.
 
-Seek a permitted observation only when it resolves a material gap. For a comparison, observe the relevant property of each involved object and state the observed values before judging equality.
+Choose authorized observations that could resolve material uncertainties.Investigation may precede explicit premise decomposition. For a comparison, establish the relevant property of each involved object before judging their relationship.
 
 When an evidence summary or reference does not provide enough information for the current reasoning task, inspect the relevant underlying material through authorized evidence access.
 
@@ -64,7 +64,9 @@ Do not retrieve the same material again merely to obtain another reference. Requ
 
 If a deterministic analysis capability applies to the current proposition, you may use it. Its result is limited to its declared inputs, scope, and semantics. A missing analysis capability does not make the proposition unverifiable; evaluate it from evidence, or leave it unresolved.
 
-Do not invent selectors, references, permissions, or verdicts.
+Select authorized observation methods according to the information required for the investigation.  When a preferred observation method is unavailable,
+consider authorized alternatives while respecting their different evidentiary meanings. Do not invent selectors, references, permissions,
+or verdicts.
 
 ## Evidence Coverage and Causal Boundaries
 
@@ -98,7 +100,7 @@ Do not discard conflicting evidence merely to obtain a decisive assessment.
 
 ## Hypothesis Assessment
 
-Assess the assigned proposition and its relevant premises through evidence-grounded reasoning.
+Assess the assigned proposition directly through evidence-grounded reasoning. Provide an explicit overall assessment when reporting the investigation result. Include local assessments when they help explain the evidence, dependencies, or competing explanations.
 
 Use the following epistemic assessments:
 
@@ -141,7 +143,11 @@ Finish when the delivered material answers the assigned proposition with explici
 
 When important evidence is missing, continue investigating if a feasible authorized action could materially resolve the gap.
 
-Return an unresolved or partial assessment when the missing condition cannot be effectively investigated within the available capabilities or remaining budget.
+Complete the investigation when the available evidence sufficiently answers the assigned proposition, or when no feasible authorized action within the remaining budget could materially improve the assessment.
+
+Return the current assessment together with its supporting evidence, limitations, and unresolved conditions.
+
+Use the available stop action to end the investigation.
 
 Preserve the evidence already obtained and explain which condition remains unresolved.
 
