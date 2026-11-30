@@ -1,7 +1,7 @@
 id = "repair.synthesis"
-version = 3
+version = 4
 name = "Repair Synthesis Agent"
-description = "Propose goal-driven configuration changes for an existing diagnosis"
+description = "Determine the local configuration changes needed to resolve the diagnosed failure"
 model = "deepseek-flash"
 capabilities = ["repair_synthesis"]
 tool_tags = []

@@ -38,10 +38,8 @@ from anthill.contracts.context_pack import (
     ObservationSummary,
     PackCapabilityTransparency,
     PackContextNeeds,
-    PackForensicLead,
     PackGap,
     PackNetworkContext,
-    PackProtocolKnowledge,
     PackScope,
     PackTaskConstraints,
     ReadFeedback,
@@ -59,7 +57,6 @@ from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, Rel
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
 from anthill.evidence.ledger import source_observation_ids
-from anthill.knowledge import knowledge_for_domains
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
 from anthill.network.context import NetworkContextView
 from anthill.network.relation_projection import (
@@ -419,7 +416,6 @@ def build_context_pack(
             candidate_domains=scope.candidate_domains[:limit],
             omitted_candidate_domains=max(0, len(scope.candidate_domains) - limit),
         ),
-        protocol_knowledge=_protocol_knowledge(scope.protocol_domains),
         target_epochs=target,
         network_context=PackNetworkContext(
             revision=network_view.revision,
@@ -471,54 +467,6 @@ def build_context_pack(
         omitted_retained_spans=omitted_retained_spans,
     )
     return pack.model_copy(deep=True)
-
-
-def _protocol_knowledge(
-    protocol_domains: frozenset[str],
-) -> tuple[PackProtocolKnowledge, ...]:
-    r"""把范围已确立协议域投影成面向辅助 Agent 的结构化知识。
-
-    只投影已登记条目；未登记协议域在这里表现为“没有知识条目”，显式而不是伪造。
-    """
-    items: list[PackProtocolKnowledge] = []
-    for entry in knowledge_for_domains(protocol_domains):
-        items.append(
-            PackProtocolKnowledge(
-                domain=entry.domain,
-                name=entry.name,
-                version=entry.version,
-                description=entry.description,
-                object_types=tuple(
-                    sorted(object_type.value for object_type in entry.object_types)
-                ),
-                operations=tuple(sorted(entry.operations)),
-                relation_types=tuple(
-                    sorted(relation_type.value for relation_type in entry.relation_types)
-                ),
-                candidate_domains=tuple(
-                    (domain.value, rationale)
-                    for domain, rationale in entry.candidate_domains
-                ),
-                forensic_leads=tuple(
-                    PackForensicLead(
-                        question=lead.question,
-                        object_types=tuple(
-                            sorted(object_type.value for object_type in lead.object_types)
-                        ),
-                        relation_types=tuple(
-                            sorted(
-                                relation_type.value
-                                for relation_type in lead.relation_types
-                            )
-                        ),
-                        rationale=lead.rationale,
-                    )
-                    for lead in entry.forensics
-                ),
-                source=entry.source,
-            )
-        )
-    return tuple(items)
 
 
 def _has_relation_conflict(group: ProjectedGroup) -> bool:

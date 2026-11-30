@@ -29,7 +29,7 @@ from anthill.contracts.context_pack import (
 from anthill.network.capabilities import CapabilityRegistry
 
 MAX_SKILL_FILE_BYTES = 64_000
-DEFAULT_MAX_CATALOG_ENTRIES = 6
+DEFAULT_MAX_CATALOG_ENTRIES: int | None = None
 DEFAULT_MAX_SLICE_CHARS = 2400
 DEFAULT_MAX_SKILL_CHARS = 4000
 DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS = 6000
@@ -348,7 +348,7 @@ class SkillSessionState:
     protocol_domains: frozenset[str] = frozenset()
     capabilities: CapabilityRegistry | None = None
     allowed_operations: frozenset[str] = frozenset()
-    max_catalog_entries: int = DEFAULT_MAX_CATALOG_ENTRIES
+    max_catalog_entries: int | None = DEFAULT_MAX_CATALOG_ENTRIES
     max_slice_chars: int = DEFAULT_MAX_SLICE_CHARS
     max_skill_chars: int = DEFAULT_MAX_SKILL_CHARS
     max_total_chars: int = DEFAULT_MAX_TOTAL_KNOWLEDGE_CHARS
@@ -449,12 +449,7 @@ class SkillSessionState:
 
     def catalog(self) -> tuple[tuple[SkillCatalogEntry, ...], int]:
         metas = sorted(self.registry.all_metadata(), key=self._relevance_score)
-        relevant = [
-            self._catalog_entry(m)
-            for m in metas
-            if self._relevance_score(m)[0] < 10
-        ]
-        visible = tuple(relevant[: self.max_catalog_entries])
+        visible = tuple(self._catalog_entry(m) for m in metas[: self.max_catalog_entries])
         omitted = max(0, len(metas) - len(visible))
         return visible, omitted
 
@@ -488,7 +483,16 @@ class SkillSessionState:
                 matches.append(self._catalog_entry(meta))
         fb = SkillLoadFeedback(
             status="CATALOG_SEARCHED",
-            message=f"Found {len(matches)} skill(s) matching {query!r}.",
+            message=(
+                f"Found {len(matches)} skill(s) matching {query!r}."
+                + (
+                    f" Showing {self.max_catalog_entries}; use a more specific query "
+                    "such as a skill ID to see the remaining matches."
+                    if self.max_catalog_entries is not None
+                    and len(matches) > self.max_catalog_entries
+                    else ""
+                )
+            ),
             matching_skills=tuple(matches[: self.max_catalog_entries]),
         )
         self._last_feedback = fb
@@ -507,7 +511,8 @@ class SkillSessionState:
                 status="NOT_FOUND",
                 skill_id=skill_id,
                 section_id=section,
-                message=f"Invalid or unknown skill_id {skill_id!r}.",
+                message=(f"Invalid or unknown skill_id {skill_id!r}. "
+                         "Search the skill catalog for a valid skill ID."),
             )
             self._last_feedback = fb
             return fb
@@ -518,7 +523,8 @@ class SkillSessionState:
                 status="NOT_FOUND",
                 skill_id=skill_id,
                 section_id=section,
-                message=f"Skill {skill_id!r} is not registered.",
+                message=(f"Skill {skill_id!r} is not registered. "
+                         "Search the skill catalog for a valid skill ID."),
             )
             self._last_feedback = fb
             return fb
@@ -535,7 +541,8 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section,
                 applicability_status=app_status,
-                message=f"Skill {skill_id!r} does not apply to target device platform(s).",
+                message=(f"Skill {skill_id!r} does not apply to target device platform(s). "
+                         "Choose a skill for the target platform from the catalog."),
             )
             self._last_feedback = fb
             return fb
@@ -548,7 +555,11 @@ class SkillSessionState:
                     skill_id=skill_id,
                     section_id=section,
                     applicability_status=app_status,
-                    message=f"Section {section!r} is not declared in skill {skill_id!r}.",
+                    message=(
+                        f"Section {section!r} is not declared in skill {skill_id!r}. "
+                        f"Available sections: {', '.join(doc.metadata.references) or 'none'}; "
+                        "omit section to load the main skill."
+                    ),
                 )
                 self._last_feedback = fb
                 return fb
@@ -575,7 +586,83 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message=f"Reused active knowledge slice {skill_id}:{section_id}.",
+                message=f"Reused knowledge slice {skill_id}:{section_id}.\n{existing.content}",
+            )
+            self._last_feedback = fb
+            return fb
+
+        canonical = f"{skill_id}:{section_id}@{doc.metadata.version}#{digest[:12]}"
+        previous = self._historical_slices.get(canonical)
+        if previous is not None:
+            if previous.content_digest != digest:
+                fb = SkillLoadFeedback(
+                    status="IDENTITY_CONFLICT",
+                    skill_id=skill_id,
+                    section_id=section_id,
+                    message="Knowledge label already identifies a different historical projection.",
+                )
+                self._last_feedback = fb
+                return fb
+
+            if len(previous.content) > min(
+                self.max_slice_chars, self.max_skill_chars, self.max_total_chars
+            ):
+                fb = SkillLoadFeedback(
+                    status="BUDGET_EXHAUSTED", skill_id=skill_id, section_id=section_id,
+                    applicability_status=app_status,
+                    message="The cached knowledge slice exceeds the current projection budget.",
+                )
+                self._last_feedback = fb
+                return fb
+            # Restore the original projection, evicting other active slices as needed.
+            # Reprojection would change the content associated with its historical identity.
+            while True:
+                others = [(k, s) for k, s in self._active_slices.items() if k != key]
+                skill_over = (
+                    sum(len(s.content) for k, s in others if k[0] == skill_id)
+                    + len(previous.content) > self.max_skill_chars
+                )
+                total_over = (
+                    sum(len(s.content) for _, s in others) + len(previous.content)
+                    > self.max_total_chars
+                )
+                if not skill_over and not total_over:
+                    break
+                candidates = [
+                    k for k in self._lru_order
+                    if k != key and (not skill_over or k[0] == skill_id)
+                ]
+                if not candidates:
+                    fb = SkillLoadFeedback(
+                        status="BUDGET_EXHAUSTED", skill_id=skill_id, section_id=section_id,
+                        applicability_status=app_status,
+                        message="The cached knowledge slice exceeds the current projection budget.",
+                    )
+                    self._last_feedback = fb
+                    return fb
+                evict_key = next(
+                    (k for k in candidates if not self._hypothesis_refs_by_key.get(k)),
+                    candidates[0],
+                )
+                self._active_slices.pop(evict_key, None)
+                self._lru_order.remove(evict_key)
+                self._omitted_slices += 1
+            self._active_slices[key] = previous.model_copy(update={
+                "applicability_status": app_status, "version_verified": version_verified,
+            })
+            self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
+            if key in self._lru_order:
+                self._lru_order.remove(key)
+            self._lru_order.append(key)
+            self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
+            if section_id == "SKILL":
+                self._ref_aliases[skill_id] = canonical
+            self._reused_calls += 1
+            fb = SkillLoadFeedback(
+                status="REUSED", skill_id=skill_id, section_id=section_id,
+                applicability_status=app_status,
+                message=(f"Restored cached knowledge slice {skill_id}:{section_id}.\n"
+                         f"{previous.content}"),
             )
             self._last_feedback = fb
             return fb
@@ -588,7 +675,8 @@ class SkillSessionState:
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message="Skill load call budget exhausted for this Case.",
+                message=("Skill load call budget exhausted for this Case. "
+                         "Use already loaded knowledge or continue without a new load."),
             )
             self._last_feedback = fb
             return fb
@@ -599,14 +687,17 @@ class SkillSessionState:
             for (sid, _), s in self._active_slices.items()
             if sid == skill_id and (sid, _) != key
         )
-        allowed_chars = min(self.max_slice_chars, max(0, self.max_skill_chars - skill_used))
-        if allowed_chars == 0:
+        allowed_chars = min(
+            self.max_slice_chars, self.max_total_chars, max(0, self.max_skill_chars - skill_used)
+        )
+        if allowed_chars <= 0:
             fb = SkillLoadFeedback(
                 status="BUDGET_EXHAUSTED",
                 skill_id=skill_id,
                 section_id=section_id,
                 applicability_status=app_status,
-                message=f"Per-skill projection budget exhausted for {skill_id!r}.",
+                message=(f"Knowledge projection budget exhausted for {skill_id!r}. "
+                         "Use already loaded knowledge or continue without this section."),
             )
             self._last_feedback = fb
             return fb

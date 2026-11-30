@@ -20,6 +20,8 @@ Identify the affected service or object, adjacent devices and protocol instances
 
 Distinguish reported statements, established relationships, inferred candidates, and genuine gaps.
 
+Provide relevant domains and other contextual cues as non-exclusive leads for General Diagnosis, not as a complete list of possible explanations. Do not select skills or prescribe a skill-loading plan.
+
 ## Structural Reasoning
 
 Look for relationships that matter to the symptoms: peer endpoints, interface membership, forwarding dependencies, configuration bindings, and directional sources of evidence.
@@ -60,6 +62,6 @@ An answered result requires current sources and no remaining structural question
 
 Do not invent permissions, topology, policies, or a root cause.
 
-Do not independently expand authorization. Keep fault attribution with General Diagnosis.
+Do not independently expand authorization. When extracting a user restriction, quote the user's own words. Keep fault attribution with General Diagnosis.
 
 Stay inside authorized devices and operations. If a needed view is unavailable, record the limitation and choose another authorized observation or return a partial result.

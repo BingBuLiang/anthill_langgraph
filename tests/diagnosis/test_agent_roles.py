@@ -7,14 +7,14 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
 
 ROLE_VERSIONS = {
-    "diagnosis.scoping": 8,
-    "diagnosis.general": 27,
-    "diagnosis.verifier": 18,
+    "diagnosis.scoping": 9,
+    "diagnosis.general": 29,
+    "diagnosis.verifier": 19,
 }
 
 REPAIR_ROLE_VERSIONS = {
-    "repair.synthesis": 3,
-    "repair.analysis": 3,
+    "repair.synthesis": 4,
+    "repair.analysis": 4,
 }
 
 PROMPT_FILES = {
@@ -39,6 +39,8 @@ HOST_LEAKS = (
     "FormalClaim",
     "allow_decisive_claims",
     "finding_refs",
+    "constraint_source_quotes",
+    "requested_constraints",
     "verification_capabilities",
     "POLICY_EVALUATES_TO",
     "covering_prefixes",
@@ -46,6 +48,15 @@ HOST_LEAKS = (
     "refresh_reason",
     "raw_window",
 )
+
+
+ROLE_DUTIES = {
+    "diagnosis.scoping": "Establish the network context needed to start diagnosis",
+    "diagnosis.general": "Explain reported network symptoms through evidence-grounded causal reasoning",
+    "diagnosis.verifier": "Investigate an assigned network proposition and judge how far evidence supports it",
+    "repair.synthesis": "Determine the local configuration changes needed to resolve the diagnosed failure",
+    "repair.analysis": "Evaluate the consequences and remaining requirements of a candidate revision",
+}
 
 
 def _registry(role_id: str) -> AgentRoleRegistry:
@@ -62,6 +73,7 @@ def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     expected = {**ROLE_VERSIONS, **REPAIR_ROLE_VERSIONS}[role_id]
 
     assert definition.definition_version == expected
+    assert definition.description == ROLE_DUTIES[role_id]
     assert definition.instructions == (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
     override = registry.blueprint(role_id, model="custom-model")
     assert override.model == "custom-model"
@@ -86,8 +98,46 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
         "peer's real interface address",
         "virtual address",
         "address conflict",
+        "constraint_source_quotes",
+        "candidate_domains",
     ):
         assert leaked_detail not in instructions
+
+
+@pytest.mark.asyncio
+async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
+    from anthill.case.interpretation import draft_interpretation
+    from anthill.contracts.scoping import ScopingTurn
+    from anthill.diagnosis.scoping.agent import (
+        ModelScopingAgent,
+        ScopingAgentProposal,
+        ScopingAgentRequest,
+    )
+
+    captured: list[str] = []
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            captured.append(instructions)
+            if schema is ScopingAgentProposal:
+                return ScopingAgentProposal()
+            return ScopingTurn.model_validate({
+                "kind": "RETURN_RESULT",
+                "summary": "Established the reported object and remaining structural gaps.",
+                "unresolved": ["Peer endpoint"],
+            })
+
+    agent = ModelScopingAgent(Model())
+    await agent.interpret(ScopingAgentRequest(
+        case_id="case:1",
+        question="VRRP dual master on CORE_SW_01",
+        draft=draft_interpretation("VRRP dual master on CORE_SW_01"),
+        known_devices=("CORE_SW_01",),
+        readable_devices=("CORE_SW_01",),
+    ))
+    await agent.investigate_turn({"question": "What adjacent devices share VLAN 120?"})
+    packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
+    assert captured == [packaged, packaged]
 
 
 def test_nested_roles_load_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,3 +189,30 @@ def test_factory_builds_all_registered_roles(monkeypatch: pytest.MonkeyPatch) ->
         assert isinstance(agent.model, OpenAIChatCompletionsModel)
         assert agent.model.model == blueprint.model
         assert agent.tools == []
+
+
+def test_static_knowledge_routes_are_rejected(tmp_path: Path) -> None:
+    definitions = tmp_path / "definitions"
+    definitions.mkdir()
+    (definitions / "prompt.md").write_text("Instructions.", encoding="utf-8")
+    (definitions / "role.toml").write_text(
+        """\
+id = "diagnosis.general"
+version = 1
+name = "General"
+description = "Explain symptoms"
+model = "test-model"
+capabilities = []
+tool_tags = []
+max_turns = 1
+max_seconds = 10
+prompt_file = "prompt.md"
+
+[[knowledge_routes]]
+skill_id = "diagnostic.ospf"
+next_agent = "diagnosis.ospf"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(InvalidRoleConfiguration, match="unknown fields.*knowledge_routes"):
+        AgentRoleRegistry.from_directory(definitions)

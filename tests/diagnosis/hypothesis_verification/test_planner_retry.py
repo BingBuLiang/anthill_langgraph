@@ -183,12 +183,15 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
     proposal = await _propose_once(planner)
 
     assert proposal.action.kind == "EVALUATE"
-    # 两次模型调用；第二次指令携带纠正提示，第一次不带。
+    # Packaged system prompt stays stable; schema repair belongs in the payload.
     assert len(model.calls) == 2
-    first_instructions, second_instructions = model.calls[0][0], model.calls[1][0]
-    assert "CORRECTIONS REQUIRED FROM A PRIOR PROPOSAL" not in first_instructions
-    assert "CORRECTIONS REQUIRED FROM A PRIOR PROPOSAL" in second_instructions
-    assert "action.EVALUATE.claims[0].claim (missing): Supply the claim." in second_instructions
+    first_instructions, first_payload = model.calls[0]
+    second_instructions, second_payload = model.calls[1]
+    assert first_instructions == second_instructions
+    assert "schema_feedback" not in first_payload
+    assert "schema_feedback" in second_payload
+    assert "action.EVALUATE.claims[0].claim (missing): Supply the claim." in second_payload["schema_feedback"]
+    assert "Submit one schema-valid action" not in second_payload["schema_feedback"]
     (failure_event, failure), (plan_event, plan) = planner.events
     assert failure_event == "verification_model_failure"
     assert failure["decision"] == "CORRECT_SCHEMA"
@@ -205,8 +208,9 @@ async def test_retry_rebuilds_payload_without_widening_permissions() -> None:
 
     assert len(model.calls) == 2
     first_payload, second_payload = model.calls[0][1], model.calls[1][1]
-    assert first_payload == second_payload
-    assert isinstance(first_payload, dict)
+    assert isinstance(first_payload, dict) and isinstance(second_payload, dict)
+    stable = {key: value for key, value in second_payload.items() if key != "schema_feedback"}
+    assert first_payload == stable
     assert first_payload["allowed_operations"] == [READ_BGP_ROUTE]
     assert first_payload["exact_targets"] == [
         {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}

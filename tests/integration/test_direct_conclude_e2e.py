@@ -198,24 +198,45 @@ async def test_reachability_conclusion_keeps_open_downstream_question(tmp_path):
                for row in event_rows(result, "diagnosis_turn_rejected"))
 
 
-async def test_vrrp_checklist_is_in_first_gda_context(tmp_path):
+@pytest.mark.parametrize("load_skill", [False, True])
+async def test_vrrp_checklist_is_loaded_on_request(tmp_path, load_skill):
     class VrrpModel:
+        def __init__(self):
+            self.calls = 0
+
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return schema.model_validate({})
-            [skill] = payload["context_pack"]["knowledge_slices"]
-            assert skill["skill_id"] == "diagnostic.vrrp"
-            assert "real interface address" in skill["content"]
+            self.calls += 1
+            pack = payload["context_pack"]
+            if self.calls == 1:
+                assert not pack.get("knowledge_slices")
+                assert any(row["skill_id"] == "diagnostic.vrrp" and not row.get("loaded_sections")
+                           for row in pack["skill_catalog"])
+                if load_skill:
+                    return schema.model_validate({"action": {"kind": "LOAD_SKILL", "request": {
+                        "skill_id": "diagnostic.vrrp", "purpose": "Understand VRRP before investigation",
+                    }}})
+            else:
+                assert load_skill and self.calls == 2
+                assert pack["skill_feedback"]["status"] == "LOADED"
+                [skill] = pack["knowledge_slices"]
+                assert skill["skill_id"] == "diagnostic.vrrp"
+                assert "real interface address" in skill["content"]
             return schema.model_validate({"action": {
                 "kind": "ABSTAIN", "reason": "Peer observations have not been collected.",
             }})
 
-    app, _ = _app(tmp_path, VrrpModel())
+    model = VrrpModel()
+    app, _ = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id="case:vrrp-checklist", scenario_id="scenario:vrrp",
         question="CE and ISP report VRRP dual-master.",
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert model.calls == (2 if load_skill else 1)
     deliveries = event_rows(result, "diagnosis_knowledge_delivered")
-    assert any(ref.startswith("diagnostic.vrrp:SKILL@") for ref in deliveries[0]["knowledge_refs"])
+    vrrp_refs = [ref for delivery in deliveries for ref in delivery["knowledge_refs"]
+                 if ref.startswith("diagnostic.vrrp:SKILL@")]
+    assert bool(vrrp_refs) is load_skill

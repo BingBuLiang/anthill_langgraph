@@ -108,10 +108,23 @@ class _SkillDrivenScriptedModel(StructuredModel):
         step = len(self.general_calls)
 
         if step == 1:
+            assert not pack.get("knowledge_slices")
             assert any(
-                e["skill_id"] == "diagnostic.ospf" and e["loaded_sections"] == ["SKILL"]
+                e["skill_id"] == "diagnostic.ospf" and not e.get("loaded_sections")
                 for e in pack["skill_catalog"]
             )
+            turn = DiagnosisTurn(
+                hypotheses=(),
+                critical_unknowns=(),
+                action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(
+                        skill_id="diagnostic.ospf",
+                        purpose="Understand OSPF before investigating",
+                    ),
+                ),
+            )
+        elif step == 2:
+            assert pack["skill_feedback"]["status"] == "LOADED"
             assert [(row["skill_id"], row["section_id"]) for row in pack["knowledge_slices"]] == [
                 ("diagnostic.ospf", "SKILL"),
             ]
@@ -126,7 +139,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        elif step == 2:
+        elif step == 3:
             assert any(
                 s["skill_id"] == "diagnostic.ospf" and s["section_id"] == "adjacency"
                 for s in pack["knowledge_slices"]
@@ -142,7 +155,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        elif step == 3:
+        elif step == 4:
             # Stage K3 reference must now be in actual model input
             assert any(
                 s["skill_id"] == "vendor.frr" and s["section_id"] == "ospf"
@@ -159,7 +172,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        elif step == 4:
+        elif step == 5:
             obs_id = pack["read_feedback"]["observation_id"]
             turn = DiagnosisTurn(
                 hypotheses=(),
@@ -175,7 +188,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        elif step == 5:
+        elif step == 6:
             ev_fb = pack["evidence_access_feedback"]
             turn = DiagnosisTurn(
                 hypotheses=(),
@@ -189,7 +202,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                     ),
                 ),
             )
-        elif step == 6:
+        elif step == 7:
             # Adversarial isolation check: Skill ID cannot be cited as evidence_refs
             turn = DiagnosisTurn(
                 hypotheses=(

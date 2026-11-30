@@ -8,10 +8,10 @@ r"""P1：结构化协议知识模型及其四个消费点。
    的边界匹配语义（`nat` 不命中 `destination`，`vlanif120` 命中 `vlanif`）；
 3. **acronym 词汇表完整**：协议大写的并集仍是旧 `_PROTOCOL_ACRONYMS`，
    对象线索过滤行为不漂移；
-4. **四个消费点真的用上了**：
+4. **消费点边界**：
    - `interpretation.infer_protocol_domains` 由知识模型供给；
    - `scoping_seed` 在协议域已确立时用知识中的候选方向与发现模板；
-   - `context_pack` 把已确立协议域投影成辅助 Agent 可用的结构化知识；
+   - `context_pack` 不根据协议域自动投影诊断知识；
    - `capabilities.CapabilityRegistry` 校验能力声明的协议域词汇表。
 """
 
@@ -244,7 +244,7 @@ def test_neighborship_with_bgp_domain_seeds_a_peer_lead() -> None:
 # ------------------------------------------------------------ context pack 消费
 
 
-def test_context_pack_exposes_knowledge_for_established_domains() -> None:
+def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
     from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
     from anthill.case.budget import BudgetLedger
@@ -279,21 +279,9 @@ def test_context_pack_exposes_knowledge_for_established_domains() -> None:
         capabilities=CapabilityRegistry(()),
         budget_stage="DISCOVERY",
     )
-    assert len(pack.protocol_knowledge) == 1
-    knowledge = pack.protocol_knowledge[0]
-    assert knowledge.domain == "bgp"
-    assert knowledge.version == "v2"
-    assert "READ_BGP_PEER_STATUS" in knowledge.operations
-    guidance = " ".join(lead.rationale for lead in knowledge.forensic_leads)
-    assert "this device's peer status before querying its corresponding adj-rib" in guidance
-    assert "Each endpoint's peer address is the other endpoint's session interface IP" in guidance
-    assert "AS numbers, actual interface addresses and network evidence" in guidance
-    assert "router_id is only a clue, not necessarily an interface address" in guidance
-    assert "/30 is not a general requirement" in guidance
-    assert "If the pairing is uncertain, gather more evidence" in guidance
-    assert any(lead.question for lead in knowledge.forensic_leads)
-    # 未登记协议域不伪造条目。
-    assert all(p.domain != "not-a-protocol" for p in pack.protocol_knowledge)
+    assert pack.investigation_scope.protocol_domains == ("bgp",)
+    assert pack.protocol_knowledge == ()
+    assert pack.knowledge_slices == ()
 
 
 # ------------------------------------------------------------ capabilities 消费

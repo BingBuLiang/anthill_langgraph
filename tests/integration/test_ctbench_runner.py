@@ -76,7 +76,7 @@ def test_replay_guidance_describes_constraints_without_q1_solution_path() -> Non
         assert leaked_detail not in guidance
 
 
-async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_path, monkeypatch):
+async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(tmp_path, monkeypatch):
     source = ROOT / "CTBench_question/q37_full_question_information.json"
     captures = source.parent / "37"
     case = CTBenchCase.load(source)
@@ -112,8 +112,7 @@ async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_pa
     async def propose(self, role, _instructions, payload, schema):
         if role == "diagnosis.scoping":
             if schema is ScopingTurn:
-                assert any(row["skill_id"] == "diagnostic.l3_reachability"
-                           for row in payload["context_pack"]["knowledge_slices"])
+                assert not payload["context_pack"].get("knowledge_slices")
                 return schema.model_validate({
                     "kind": "RETURN_RESULT", "summary": "Path needs investigation.",
                     "unresolved": ["Next-hop forwarding"],
@@ -122,7 +121,7 @@ async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_pa
         turns.append(payload)
         step = len(turns)
         pack = payload["context_pack"]
-        assert any("0.0.0.0/0" in row["content"] for row in pack["knowledge_slices"])
+        assert not pack.get("knowledge_slices")
         if step == 2:
             observation = pack["read_feedback"]["observation_id"]
             search = {"kind": "INSPECT_EVIDENCE", "request": {
@@ -157,7 +156,7 @@ async def test_q37_preloads_reachability_and_blocks_stalled_investigation(tmp_pa
     assert "INVESTIGATION_SWITCH_DEVICE_REQUIRED" in [row["code"] for row in corrections]
     records = turns[-1]["decision_input"]["stalled_investigations"]["actions"]
     assert {row["reason"] for row in records} == {
-        "EMPTY_ARCHIVE_SEARCH", "READ_NOT_AUTHORIZED", "PERMISSION_DENIED",
+        "EMPTY_ARCHIVE_SEARCH", "PERMISSION_DENIED",
     }
 
 

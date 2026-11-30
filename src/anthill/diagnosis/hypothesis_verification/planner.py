@@ -198,6 +198,7 @@ class ModelVerificationPlanner:
             raise ValueError("Goal mismatch")
         goal = self._assignment.goal
         corrections: dict[str, str] = {}
+        correction = ""
         transport_retried = False
         actual_calls = 0
         feedback: dict[str, JsonValue] | None = None
@@ -211,7 +212,7 @@ class ModelVerificationPlanner:
             feedback = self._evidence_input()
 
             def prepare() -> object:
-                nonlocal feedback, prepared, carried
+                nonlocal feedback, prepared, carried, correction
                 self._authorize_model_call()
                 if self._refresh_context is not None:
                     refreshed = self._refresh_context()
@@ -234,6 +235,8 @@ class ModelVerificationPlanner:
                 carried = self._carried_windows(prepared)
                 if carried:
                     payload["previously_delivered_windows"] = carried
+                if correction:
+                    payload["schema_feedback"] = correction
                 return payload
 
             def dispatch() -> None:
@@ -249,7 +252,7 @@ class ModelVerificationPlanner:
                     call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, goal_id=goal.goal_id,
                     assignment_ref=self._assignment.assignment_ref, round=progress.rounds,
                     attempt=attempt, prepare=prepare, on_dispatch=dispatch,
-                    instructions=lambda correction=correction: self._instructions + correction,
+                    instructions=lambda: self._instructions,
                     correction_bytes=len(correction.encode()),
                 )
                 instructions = ""
@@ -409,12 +412,7 @@ class ModelVerificationPlanner:
     def _correction_text(corrections: dict[str, str]) -> str:
         if not corrections:
             return ""
-        return (
-            "\nCORRECTIONS REQUIRED FROM A PRIOR PROPOSAL:\n"
-            + "\n".join(corrections.values())
-            + "\nSubmit one schema-valid action. Reuse the currently supplied legal context, "
-            "evidence feedback, and allowed references."
-        )
+        return "\n".join(corrections.values())
 
     def _capabilities(self) -> list[dict[str, object]]:
         installed = self._runtime.checker_ids

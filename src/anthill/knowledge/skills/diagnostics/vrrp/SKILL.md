@@ -26,8 +26,8 @@ the peer.
 
 Two Masters for the same VRID means each participant currently believes it is
 Master. That observation does not, by itself, identify the defective object.
-Possible contributing conditions include mismatched group parameters, duplicate
-or incorrect real addresses, advertisement loss, and independent local faults.
+Role decisions depend on each participant's local state and the advertisements
+it receives.
 
 Compare the relevant property on each involved participant before judging
 equality or conflict. Skill knowledge explains the protocol; it does not

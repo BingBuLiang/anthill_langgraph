@@ -320,9 +320,14 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
             }
         }
 
+    def load_adjacency(payload):
+        pack = payload["context_pack"]
+        assert not pack.get("knowledge_slices")
+        return {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}}
+
     model = Model(
         [
-            {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}},
+            load_adjacency,
             read_cli,
             inspect,
             retain,
@@ -336,9 +341,11 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert window["text"] == RAW
     assert pack["evidence_summary"]
     assert not pack["finding_summary"]
-    assert [(row["skill_id"], row["section_id"]) for row in pack["knowledge_slices"]] == [
-        ("diagnostic.ospf", "SKILL"),
-    ]
+    assert not pack.get("knowledge_slices")
+    assert any(
+        row["skill_id"] == "diagnostic.ospf" and not row.get("loaded_sections")
+        for row in pack["skill_catalog"]
+    )
     assert not pack["network_context"]["relevant_relations"]
     assert "OSPF_PEER_LEAD" in dumps(pack["network_context"]["relation_groups"])
     assert pack["scoping_result"]["findings"]["unresolved"]
@@ -388,6 +395,32 @@ async def test_probe_runs_without_context_need_and_toggle(
     assert bool(event_rows(result, "scoping_result")) is enabled
     assert model.roles.count("diagnosis.scoping") == 1 + int(enabled)
     assert sum("exec" in call for call in fake_docker.calls()) == 1
+
+
+async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypatch, fake_docker):
+    def request_skill(payload):
+        pack = payload["context_pack"]
+        assert not pack.get("knowledge_slices")
+        return EMPTY_TURN | {"action": {"kind": "LOAD_SKILL", "request": {
+            "skill_id": "diagnostic.ospf", "purpose": "Compare another protocol mechanism",
+        }}}
+
+    def check_skill(payload):
+        pack = payload["context_pack"]
+        assert pack["skill_feedback"]["status"] == "LOADED"
+        assert pack["skill_feedback"]["applicability_status"] == "PROTOCOL_UNSCOPED"
+        assert any(row["skill_id"] == "diagnostic.ospf" for row in pack["knowledge_slices"])
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "No device evidence."}}
+
+    model = Model([], [request_skill, check_skill], interpret_domains=("bgp",))
+    _, store, _ = await run(
+        tmp_path, monkeypatch, fake_docker, model,
+        limits=None, discovery_reads=0, probe=False,
+    )
+    assert not any("exec" in call for call in fake_docker.calls())
+    with store.transaction(write=False) as tx:
+        assert not tx.observations("case:initial")
+        assert not tx.evidence("case:initial")
 
 
 async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypatch, fake_docker):

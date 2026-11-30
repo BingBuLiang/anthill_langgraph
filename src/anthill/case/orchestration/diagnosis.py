@@ -1200,7 +1200,7 @@ async def run_diagnosis(
         platforms=device_platforms,
         protocol_domains=frozenset(scope.protocol_domains),
         capabilities=capabilities,
-        allowed_operations=frozenset(case.task.allowed_operations),
+        allowed_operations=frozenset(case.task.allowed_operations - case.task.denied_operations),
     )
     case_skill_loads = 0
     symptom_types = {symptom.symptom_type for symptom in case.task.goal.symptoms}
@@ -3108,7 +3108,6 @@ async def run_diagnosis(
             capabilities=capabilities,
             allowed_operations=case.task.allowed_operations - case.task.denied_operations,
         )
-        preload_skills(child_skills, f"host:{delegation_id}")
         read_limitations: list[str] = []
 
         def audit(kind: str, details: dict[str, JsonValue]) -> None:
@@ -3235,10 +3234,12 @@ async def run_diagnosis(
         searched_skills: set[str] = set()
 
         def child_load(proposal: SkillLoadProposal) -> tuple[bool, str | None]:
+            before = {child_skills.canonical_ref(item) for item in child_skills.slices()[0]}
             status = load_skill(proposal, child_skills, child_hypotheses, child_access.actor
                                 if child_access else f"{SCOPING_ROLE}:{delegation_id}")
-            if status == "LOADED":
-                return True, None
+            if status in {"LOADED", "REUSED"}:
+                after = {child_skills.canonical_ref(item) for item in child_skills.slices()[0]}
+                return bool(after - before), None
             if status == "CATALOG_SEARCHED" and proposal.query is not None:
                 query = proposal.query.casefold().strip()
                 fresh = query not in searched_skills
@@ -3383,8 +3384,10 @@ async def run_diagnosis(
         approved, pending_skill_load = pending_skill_load, None
         if approved != proposal:
             raise ContractViolation("SKILL_LOAD_TURN_NOT_COMMITTED")
+        before = {skill_state.canonical_ref(item) for item in skill_state.slices()[0]}
         status = load_skill(proposal, skill_state, known_hypotheses, "diagnosis.general")
-        record_progress(outcome=f"SKILL_{status}", new_material=status == "LOADED")
+        after = {skill_state.canonical_ref(item) for item in skill_state.slices()[0]}
+        record_progress(outcome=f"SKILL_{status}", new_material=bool(after - before))
 
     def load_skill(
         proposal: SkillLoadProposal, state: SkillSessionState, hypotheses: Collection[str],
@@ -3426,17 +3429,6 @@ async def run_diagnosis(
                 **state.metrics,
             })
         return fb.status
-
-    def preload_skills(state: SkillSessionState, actor: str) -> None:
-        domains = state.protocol_domains
-        for skill_id, applicable in (
-            ("diagnostic.l3_reachability", SymptomType.REACHABILITY_FAILURE in symptom_types
-             or bool(domains & {"routing", "nat"})),
-            ("diagnostic.vrrp", SymptomType.VRRP_DUAL_MASTER in symptom_types or "vrrp" in domains),
-            ("diagnostic.ospf", "ospf" in domains),
-        ):
-            if applicable and state.registry.get(skill_id) is not None:
-                load_skill(SkillLoadProposal(skill_id=skill_id), state, (), actor)
 
     async def review_scope(proposal: ReviseScopeAction | ScopeExpansionRequest) -> str:
         nonlocal scope
@@ -4861,7 +4853,6 @@ async def run_diagnosis(
                 return
 
     try:
-        preload_skills(skill_state, "host:diagnosis.general")
         await initialize_scoping()
         verifier_tool = VerifyHypothesisTool(authorize)
 

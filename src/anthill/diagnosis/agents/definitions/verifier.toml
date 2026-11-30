@@ -1,7 +1,7 @@
 id = "diagnosis.verifier"
-version = 18
+version = 19
 name = "Hypothesis Verification Subagent"
-description = "Select scoped network evidence for a parent hypothesis one verification round at a time"
+description = "Investigate an assigned network proposition and judge how far evidence supports it"
 model = "deepseek-flash"
 capabilities = ["hypothesis_verification"]
 tool_tags = []

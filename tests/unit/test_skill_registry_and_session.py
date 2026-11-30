@@ -206,6 +206,226 @@ def test_progressive_disclosure_dedup_search_and_eviction(tmp_path: Path) -> Non
     assert sum(len(s.content) for s in slices_after) <= 2600
 
 
+def test_catalog_discovers_all_skills_and_explicit_limit_is_searchable(tmp_path: Path) -> None:
+    for i in range(8):
+        _write_skill(tmp_path, str(i), f"diagnostic.test{i}", kind="diagnostic")
+    registry = SkillRegistry.from_directory(tmp_path)
+    state = SkillSessionState(registry=registry, protocol_domains=frozenset({"bgp"}))
+    catalog, omitted = state.catalog()
+    expected_ids = {f"diagnostic.test{i}" for i in range(8)}
+    assert {meta.skill_id for meta in registry.all_metadata()} == expected_ids
+    assert {entry.skill_id for entry in catalog} == expected_ids
+    assert omitted == 0
+    matches = state.search("diagnostic.test").matching_skills
+    assert {entry.skill_id for entry in matches} == expected_ids
+    for skill_id in expected_ids:
+        assert state.search(skill_id).matching_skills[0].skill_id == skill_id
+        assert registry.get(skill_id) is not None
+
+    limited = SkillSessionState(registry=registry, max_catalog_entries=2)
+    assert limited.catalog()[1] == 6
+    feedback = limited.search("diagnostic.test")
+    assert len(feedback.matching_skills) == 2
+    assert "more specific query" in feedback.message
+    assert limited.search("diagnostic.test7").matching_skills[0].skill_id == "diagnostic.test7"
+
+
+def test_scoping_protocol_does_not_exclude_diagnostic_skills() -> None:
+    state = SkillSessionState(
+        registry=DEFAULT_SKILL_REGISTRY,
+        platforms=frozenset({"frr"}),
+        protocol_domains=frozenset({"bgp"}),
+    )
+    catalog, _ = state.catalog()
+    ospf = next(entry for entry in catalog if entry.skill_id == "diagnostic.ospf")
+    assert ospf.applicability_status == "PROTOCOL_UNSCOPED"
+    found = state.search("diagnostic.ospf")
+    assert found.matching_skills[0].applicability_status == "PROTOCOL_UNSCOPED"
+    assert state.load("diagnostic.ospf").status == "LOADED"
+    assert state.load("diagnostic.ospf", "adjacency").status == "LOADED"
+    assert {s.section_id for s in state.slices()[0]} == {"SKILL", "adjacency"}
+
+    other_platform = SkillSessionState(
+        registry=DEFAULT_SKILL_REGISTRY, platforms=frozenset({"cisco_ios"})
+    )
+    frr = next(e for e in other_platform.catalog()[0] if e.skill_id == "vendor.frr")
+    assert frr.applicability_status == "PLATFORM_MISMATCH"
+    assert other_platform.search("vendor.frr").matching_skills[0].skill_id == "vendor.frr"
+    assert other_platform.load("vendor.frr").status == "PLATFORM_INAPPLICABLE"
+    assert other_platform.slices()[0] == ()
+
+
+def test_shared_registry_keeps_role_sessions_and_rerequests_isolated(tmp_path: Path) -> None:
+    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", body="A" * 60)
+    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="B" * 60)
+    registry = SkillRegistry.from_directory(tmp_path)
+    diagnosis = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
+    scoping = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
+    verifier = SkillSessionState(registry=registry, max_total_chars=60, max_load_calls=2)
+
+    loaded = diagnosis.load("diagnostic.a", active_hypothesis_refs=("diagnosis-h1",))
+    assert loaded.status == "LOADED"
+    original = diagnosis.slices()[0][0]
+    ref = diagnosis.canonical_ref(original)
+    for role in (scoping, verifier):
+        assert role.registry is diagnosis.registry
+        assert role.slices()[0] == ()
+        assert role.knowledge_refs() == frozenset()
+        assert role.take_feedback() is None
+        assert role.metrics["skill_load_calls"] == 0
+        entry = next(e for e in role.catalog()[0] if e.skill_id == "diagnostic.a")
+        assert entry.loaded_sections == ()
+        assert role.load("diagnostic.a", remaining_case_loads=0).status == "BUDGET_EXHAUSTED"
+        assert role.slices()[0] == ()
+        assert role.load("diagnostic.a").status == "LOADED"
+        assert role.slices()[0][0].content == original.content
+        assert role.slices()[0][0].referenced_by_hypotheses == ()
+        assert role.metrics["skill_load_calls"] == 1
+
+    assert diagnosis.load("diagnostic.b").status == "LOADED"
+    assert [s.skill_id for s in diagnosis.slices()[0]] == ["diagnostic.b"]
+    assert ref in diagnosis.knowledge_refs()
+    diagnosis_entry = next(e for e in diagnosis.catalog()[0] if e.skill_id == "diagnostic.a")
+    scoping_entry = next(e for e in scoping.catalog()[0] if e.skill_id == "diagnostic.a")
+    assert diagnosis_entry.loaded_sections == ()
+    assert scoping_entry.loaded_sections == ("SKILL",)
+    restored = diagnosis.load("diagnostic.a", remaining_case_loads=0)
+    assert restored.status == "REUSED"
+    assert original.content in restored.message
+    assert diagnosis.slices()[0][0].content == original.content
+    assert diagnosis.metrics["skill_load_calls"] == 2
+    assert scoping.metrics["skill_reused_calls"] == 0
+    assert verifier.take_feedback().status == "LOADED"
+
+
+def test_load_feedback_enables_recovery_and_cached_content_is_visible() -> None:
+    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_load_calls=1)
+    assert "Search" in state.load("unknown").message
+    error = state.load("diagnostic.ospf", "missing")
+    assert error.status == "SECTION_NOT_FOUND"
+    assert "adjacency" in error.message and "omit section" in error.message
+    assert state.load("diagnostic.ospf").status == "LOADED"
+    content = state.slices()[0][0].content
+    reused = state.load("diagnostic.ospf", remaining_case_loads=0)
+    assert reused.status == "REUSED" and content in reused.message
+    assert state.take_feedback() == reused
+    assert state.take_feedback() == reused
+    assert state.slices()[0][0].content == content
+    assert state.metrics["skill_load_calls"] == 1
+    replacement = state.load("diagnostic.routing")
+    assert replacement.status == "BUDGET_EXHAUSTED"
+    assert state.take_feedback() == replacement
+    assert state.search("ospf").status == "CATALOG_SEARCHED"
+    assert state.take_feedback().status == "CATALOG_SEARCHED"
+
+
+def test_evicted_cached_slice_restores_with_exhausted_budget(tmp_path: Path) -> None:
+    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", body="a" * 60)
+    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="b" * 60)
+    state = SkillSessionState(
+        registry=SkillRegistry.from_directory(tmp_path), max_total_chars=60, max_load_calls=2,
+    )
+    assert state.load("diagnostic.a").status == "LOADED"
+    original = state.slices()[0][0]
+    assert state.load("diagnostic.b").status == "LOADED"
+    restored = state.load("diagnostic.a", remaining_case_loads=0, active_hypothesis_refs=("h1",))
+    assert restored.status == "REUSED"
+    assert state.slices()[0][0].content == original.content
+    assert state.slices()[0][0].referenced_by_hypotheses == ("h1",)
+    assert state.metrics["skill_load_calls"] == 2
+    assert original.content in restored.message
+    assert state.take_feedback() == restored
+    assert state.take_feedback() == restored
+
+
+def test_evicted_cached_projection_keeps_identity_when_skill_budget_changes(tmp_path: Path) -> None:
+    _write_skill(tmp_path, "a", "diagnostic.a", kind="diagnostic", refs=("part",), body="a" * 60)
+    ref = tmp_path / "a" / "references"
+    ref.mkdir()
+    (ref / "part.md").write_text("---\n---\n" + "p" * 50, encoding="utf-8")
+    _write_skill(tmp_path, "b", "diagnostic.b", kind="diagnostic", body="b" * 60)
+    state = SkillSessionState(
+        registry=SkillRegistry.from_directory(tmp_path), max_skill_chars=80, max_total_chars=80,
+    )
+    assert state.load("diagnostic.a").status == "LOADED"
+    original = state.slices()[0][0]
+    assert state.load("diagnostic.b").status == "LOADED"
+    assert state.load("diagnostic.a", "part").status == "LOADED"
+    assert state.load("diagnostic.a").status == "REUSED"
+    slices, _ = state.slices()
+    assert [(s.section_id, s.content) for s in slices] == [("SKILL", original.content)]
+    assert state.historical_slices()[0].content == original.content
+
+
+@pytest.mark.asyncio
+async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
+    from anthill.contracts.diagnosis import SkillLoadProposal
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.diagnosis.general_diagnosis.supervisor import (
+        AbstainAction,
+        DiagnosisProposal,
+        GeneralDiagnosisAgent,
+        LoadSkillDiagnosisAction,
+        ReviseScopeAction,
+    )
+
+    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_load_calls=1)
+    assert state.load("diagnostic.ospf").status == "LOADED"
+    content = state.slices()[0][0].content
+    payloads = []
+
+    class ProjectedPack:
+        case_id = "case:test"
+        finding_summary = ()
+        available_capabilities = ()
+
+        def __init__(self) -> None:
+            self.feedback = state.take_feedback()
+
+        def model_dump(self, **kwargs):
+            # Simulate a projection that drops the knowledge-slices field.
+            return {"skill_feedback": self.feedback.model_dump(mode="json")}
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            payloads.append(payload)
+            if len(payloads) == 2:
+                raise ModelCallFailed("INVALID_MODEL_OUTPUT: retry")
+            if len(payloads) in (1, 4):
+                return DiagnosisProposal(action=LoadSkillDiagnosisAction(
+                    request=SkillLoadProposal(skill_id="diagnostic.ospf", purpose="Reacquire"),
+                ))
+            if len(payloads) == 3:
+                return DiagnosisProposal(action=ReviseScopeAction.model_validate({
+                    "base_revision": 0, "proposed_targets": [{"device": "router-1"}],
+                    "rationale": "Continue",
+                }))
+            return DiagnosisProposal(action=AbstainAction(reason="Done"))
+
+    async def revise(action):
+        return "Scope revised"
+
+    result = await GeneralDiagnosisAgent(Model(), max_turns=6).run(
+        context_pack=ProjectedPack,
+        revise_scope=revise,
+        review_turn=lambda *_: None,
+        required_stop=lambda: None,
+        load_skill=lambda proposal: state.load(proposal.skill_id, remaining_case_loads=0),
+    )
+    assert result.code == "ABSTAIN"
+    for payload in payloads[1:]:
+        assert content in payload["context_pack"]["skill_feedback"]["message"]
+    assert state.metrics["skill_load_calls"] == 1
+
+
+def test_total_budget_applies_even_to_a_single_slice() -> None:
+    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_total_chars=40)
+    assert state.load("diagnostic.ospf").status == "LOADED"
+    slices, _ = state.slices()
+    assert len(slices[0].content) == 40
+    assert slices[0].truncated
+
+
 def test_builtin_skills_are_mechanism_knowledge_not_case_recipes() -> None:
     forbidden = (
         "POLICY_EVALUATES_TO",
