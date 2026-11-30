@@ -165,7 +165,7 @@ async def investigate_structure(
     delegation_id: str,
     goal: ScopingGoal,
     pack: Callable[[], ContextPack],
-    read: Callable[[DiagnosisReadProposal | CliReadProposal], Awaitable[tuple[bool, str | None]]],
+    read: Callable[[DiagnosisReadProposal | CliReadProposal], Awaitable[tuple[bool, JsonValue | None]]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     budget: BudgetLedger,
@@ -179,7 +179,7 @@ async def investigate_structure(
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
     devices = {name.upper() for name in goal.boundary_devices}
     no_progress = accesses = calls = 0
-    feedback: str | None = None
+    feedback: JsonValue | None = None
     observed = set(goal.observation_refs)
     retrieved: set[str] = set()
     prior_candidates: set[str] = set()
@@ -352,7 +352,10 @@ async def investigate_structure(
         })
         no_progress = 0 if progress else no_progress + 1
         if no_progress >= max_no_progress:
-            return None, (feedback or "SCOPING_NO_PROGRESS").split(":", 1)[0], calls
+            stop = feedback.get("code", "SCOPING_NO_PROGRESS") if isinstance(feedback, dict) else (
+                feedback or "SCOPING_NO_PROGRESS"
+            ).split(":", 1)[0]
+            return None, str(stop), calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 

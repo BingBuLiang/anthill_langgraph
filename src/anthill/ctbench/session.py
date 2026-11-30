@@ -65,26 +65,36 @@ def _command_examples(catalog: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
 class CTBenchReadPolicy(CommandSafetyPolicy):
     """Allow only cataloged replay commands through the Case CLI gate."""
 
-    def __init__(self, commands: tuple[str, ...], question_number: int) -> None:
-        self.commands = commands
+    def __init__(self, command_catalog: dict[str, tuple[str, ...]], question_number: int) -> None:
+        self.command_catalog = command_catalog
+        self.commands = _command_examples(command_catalog)
         self.policy_version = f"ctbench-q{question_number}-v1"
 
-    def admit(self, *, platform: str | None, command: str) -> CliAdmissionDecision:
+    def admit(
+        self, *, platform: str | None, command: str, device: str | None = None,
+    ) -> CliAdmissionDecision:
         normalized = next(
             (item for item in self.commands if command.casefold() == item.casefold()), None,
         )
         if normalized is None or (
             platform != PLATFORM and platform != f"ctbench-{normalized.split()[0]}"
         ):
+            allowed_commands = self.commands_for(device)
             return CliAdmissionDecision(
                 False, platform, self.policy_version, command,
                 reason_code="COMMAND_FAMILY_DENIED",
-                reason="Choose a command from the selected CTBench replay command list.",
+                reason=(
+                    "Choose an exact command from the CTBench replay list for "
+                    f"{device or 'this device'}: {list(allowed_commands)!r}"
+                ),
             )
         return CliAdmissionDecision(
             True, platform, self.policy_version, command, normalized_command=normalized,
             output_format="text", command_family="ctbench_static_replay",
         )
+
+    def commands_for(self, device: str | None) -> tuple[str, ...]:
+        return self.command_catalog.get((device or "").upper(), self.commands)
 
 
 def _interface_capture(text: str) -> tuple[str, int, int] | None:
@@ -152,9 +162,7 @@ class CTBenchSession:
         return OutputSession(
             self, case=case, capabilities=capabilities, observations=observations,
             permissions=permissions, initiator=initiator,
-            cli_policy=CTBenchReadPolicy(
-                _command_examples(self.command_catalog), self.question_number,
-            ),
+            cli_policy=CTBenchReadPolicy(self.command_catalog, self.question_number),
             raw_outputs=self.raw_outputs,
         )
 

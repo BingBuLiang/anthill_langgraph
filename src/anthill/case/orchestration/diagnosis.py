@@ -112,6 +112,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
+    CliCommandDenied,
     ContractViolation,
     PermissionDenied,
     UnsupportedCapability,
@@ -249,6 +250,19 @@ def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
 
 def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
     return [value for value in sorted(values)]
+
+
+def _cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
+    """Expose Host-owned CTBench command choices without weakening the gateway policy."""
+    if not isinstance(exc, CliCommandDenied):
+        return None
+    return {
+        "stage": "HOST_ADMISSION",
+        "code": exc.code,
+        "reason": exc.reason,
+        "device": exc.device,
+        "allowed_commands": list(exc.allowed_commands),
+    }
 
 
 def _bind_interpretation_evidence_refs(
@@ -2467,7 +2481,10 @@ async def run_diagnosis(
                     # A failure while journaling admission must never dispatch this read.
                     raise
                 reason = str(exc)
-                if isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)) and isinstance(
+                cli_issue = _cli_admission_issue(exc)
+                if cli_issue is not None:
+                    reason = str(cli_issue["reason"])
+                elif isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)) and isinstance(
                     exc, (PermissionDenied, UnsupportedCapability),
                 ):
                     code = ("UNSUPPORTED_OPERATION" if isinstance(exc, UnsupportedCapability)
@@ -2484,6 +2501,8 @@ async def run_diagnosis(
                         "reason": reason,
                         "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
                     }
+                    if cli_issue is not None:
+                        feedback.update(cli_issue)
                     if activity is not None and feedback["code"] in {
                         "READ_NOT_AUTHORIZED", "PERMISSION_DENIED",
                         "INVESTIGATION_ACTION_ALREADY_STALLED",
@@ -3011,7 +3030,7 @@ async def run_diagnosis(
 
         async def child_read(
             read: DiagnosisReadProposal | CliReadProposal,
-        ) -> tuple[bool, str | None]:
+        ) -> tuple[bool, JsonValue | None]:
             nonlocal case
             context = child_pack()
             evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
@@ -3031,7 +3050,7 @@ async def run_diagnosis(
             except (
                 BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability,
             ) as exc:
-                return False, str(exc)
+                return False, _cli_admission_issue(exc) or str(exc)
             successor = case.advance(CaseStatus.RUNNING)
 
             def reserve(tx: DomainTransaction) -> None:

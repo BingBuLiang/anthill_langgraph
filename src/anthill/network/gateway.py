@@ -7,7 +7,12 @@ from uuid import uuid4
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.errors import (
+    CliCommandDenied,
+    ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
+)
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
@@ -189,11 +194,22 @@ class GatekeepingReadGateway:
         ):
             raise ContractViolation("READ_CLI requires only a string 'command' argument")
         platform = self._device_platforms.get(request.device.upper())
-        decision = self._cli_policy.admit(platform=platform, command=request.args["command"])
+        decision = self._cli_policy.admit(
+            platform=platform, command=request.args["command"], device=request.device,
+        )
         if not decision.admitted:
             if decision.reason_code == "UNSUPPORTED_PLATFORM":
                 raise UnsupportedCapability(decision.reason)
-            raise PermissionDenied(f"{decision.reason_code}: {decision.reason}")
+            allowed_commands = ()
+            commands_for = getattr(self._cli_policy, "commands_for", None)
+            if decision.reason_code == "COMMAND_FAMILY_DENIED" and callable(commands_for):
+                allowed_commands = tuple(commands_for(request.device))
+            raise CliCommandDenied(
+                code=decision.reason_code,
+                reason=decision.reason,
+                device=request.device.upper(),
+                allowed_commands=allowed_commands,
+            )
         normalized = request.model_copy(
             deep=True, update={"args": {"command": decision.normalized_command}}
         )

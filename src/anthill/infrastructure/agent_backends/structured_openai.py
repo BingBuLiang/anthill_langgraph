@@ -27,6 +27,7 @@ from anthill.diagnosis.agents.structured import (
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    DiagnosisProposal,
     _compact_diagnosis_view,
     _compact_verification_feedback,
 )
@@ -46,6 +47,49 @@ MAX_INPUT_BYTES = 200_000
 MAX_CASE_SECONDS = CASE_MODEL_SECONDS
 CONNECT_TIMEOUT_SECONDS = 20.0
 TRANSPORT_RETRIES = 3
+MAX_HYPOTHESIS_FAULT_TARGETS = 10
+
+
+def _normalize_diagnosis_fault_targets(payload: object) -> tuple[object, tuple[dict[str, int | str], ...]]:
+    """Bound and deduplicate model-proposed attribution targets before contract validation."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("hypotheses"), list):
+        return payload, ()
+    hypotheses = payload["hypotheses"]
+    normalized_hypotheses = list(hypotheses)
+    changes: list[dict[str, int | str]] = []
+    for index, hypothesis in enumerate(hypotheses):
+        if not isinstance(hypothesis, dict) or not isinstance(
+            hypothesis.get("fault_targets"), list
+        ):
+            continue
+        original = hypothesis["fault_targets"]
+        targets: list[object] = []
+        seen: set[str] = set()
+        duplicates = 0
+        overflow = 0
+        for target in original:
+            # Preserve invalid values for schema validation; only repair the list shape.
+            if isinstance(target, str) and target in seen:
+                duplicates += 1
+                continue
+            if len(targets) >= MAX_HYPOTHESIS_FAULT_TARGETS:
+                overflow += 1
+                continue
+            targets.append(target)
+            if isinstance(target, str):
+                seen.add(target)
+        if duplicates or overflow:
+            normalized_hypotheses[index] = {**hypothesis, "fault_targets": targets}
+            changes.append({
+                "field": f"hypotheses[{index}].fault_targets",
+                "original_count": len(original),
+                "accepted_count": len(targets),
+                "dropped_duplicates": duplicates,
+                "dropped_overflow": overflow,
+            })
+    if not changes:
+        return payload, ()
+    return {**payload, "hypotheses": normalized_hypotheses}, tuple(changes)
 
 
 def is_deepseek_endpoint(base_url: str | None) -> bool:
@@ -394,7 +438,18 @@ class OpenAIStructuredModel:
                     retryable=finish_reason in {None, "stop"},
                 )
             parsed_raw, json_repair_kind = _parse_model_json(raw)
-            result = schema.model_validate_json(parsed_raw)
+            parsed_payload = json.loads(parsed_raw)
+            normalization = ()
+            if schema is DiagnosisProposal:
+                parsed_payload, normalization = _normalize_diagnosis_fault_targets(parsed_payload)
+            result = schema.model_validate(parsed_payload)
+            if normalization:
+                self._trace.append("model_output_normalized", {
+                    **binding,
+                    "role": role,
+                    "normalization": "HYPOTHESIS_FAULT_TARGETS",
+                    "changes": list(normalization),
+                })
             if isinstance(result, VerificationTurnProposal):
                 action_kind = result.action.kind
                 parsed_proposal = result.model_dump(mode="json", exclude_unset=True)

@@ -16,7 +16,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.orchestration.diagnosis import _review_turn
+from anthill.case.orchestration.diagnosis import _cli_admission_issue, _review_turn
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.context_pack import (
@@ -30,6 +30,7 @@ from anthill.contracts.context_pack import (
     PackTaskConstraints,
 )
 from anthill.contracts.enums import ObjectType, PredicateName, TruthValue
+from anthill.contracts.errors import CliCommandDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
@@ -235,6 +236,28 @@ def test_hypothesis_fault_targets_are_structured_and_unique() -> None:
         _hypothesis("H1", fault_targets=("ISP", "ISP"))
     # 空 fault_targets 合法：不是每一条假设都必须点名归因设备。
     assert _hypothesis("H2").fault_targets == ()
+
+
+def test_hypothesis_accepts_ten_fault_targets() -> None:
+    targets = tuple(f"DEVICE_{index}" for index in range(10))
+    assert _hypothesis("H1", fault_targets=targets).fault_targets == targets
+
+
+def test_cli_command_denial_exposes_exact_device_catalog() -> None:
+    issue = _cli_admission_issue(CliCommandDenied(
+        code="COMMAND_FAMILY_DENIED",
+        reason="Choose an exact command from the CTBench replay list.",
+        device="CORE_SW_01",
+        allowed_commands=("display ip routing-table", "display current-configuration"),
+    ))
+
+    assert issue == {
+        "stage": "HOST_ADMISSION",
+        "code": "COMMAND_FAMILY_DENIED",
+        "reason": "Choose an exact command from the CTBench replay list.",
+        "device": "CORE_SW_01",
+        "allowed_commands": ["display ip routing-table", "display current-configuration"],
+    }
 
 
 def test_issue_does_not_lose_rejected_objects_across_serialization() -> None:

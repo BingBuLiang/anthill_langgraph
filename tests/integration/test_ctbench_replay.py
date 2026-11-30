@@ -7,7 +7,12 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
-from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
+from anthill.ctbench.session import (
+    CONFIG_CAPTURE,
+    SCOPED_CONFIG,
+    CTBenchEnvironment,
+    CTBenchReadPolicy,
+)
 from anthill.network.raw_outputs import RawOutputStore
 
 
@@ -74,6 +79,29 @@ async def test_q37_replay_uses_selected_question_for_inventory_and_capture():
     ))
     assert observation.status == ObservationStatus.SUCCEEDED
     assert observation.payload["platform"] == "ctbench-ip"
+
+
+def test_ctbench_denial_returns_the_target_device_command_catalog() -> None:
+    policy = CTBenchReadPolicy(
+        {
+            "CORE_SW_01": ("display ip routing-table", "display current-configuration"),
+            "AGG_SW_01": ("display vlan",),
+        },
+        question_number=37,
+    )
+
+    decision = policy.admit(
+        platform="ctbench-display",
+        device="CORE_SW_01",
+        command="display ip routing-table 114.114.114.114",
+    )
+
+    assert decision.admitted is False
+    assert decision.reason_code == "COMMAND_FAMILY_DENIED"
+    assert "CORE_SW_01" in decision.reason
+    assert "display ip routing-table" in decision.reason
+    assert "display current-configuration" in decision.reason
+    assert "display vlan" not in decision.reason
 
 
 @pytest.mark.parametrize("mismatched", [False, True])

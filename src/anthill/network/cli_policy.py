@@ -211,7 +211,9 @@ class CommandSafetyPolicy:
         self.supported_platforms = frozenset(p.lower() for p in supported_platforms)
         self.policy_version = policy_version
 
-    def admit(self, *, platform: str | None, command: str) -> CliAdmissionDecision:
+    def admit(
+        self, *, platform: str | None, command: str, device: str | None = None,
+    ) -> CliAdmissionDecision:
         """Deterministically admit or deny a raw CLI command for a platform."""
         if not isinstance(command, str):
             return CliAdmissionDecision(

@@ -155,7 +155,7 @@ class Hypothesis(StrictModel):
     interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     fault_targets: tuple[ProposalText, ...] = Field(
         default=(),
-        max_length=4,
+        max_length=10,
         description=(
             "Structured attribution targets: the devices this hypothesis names as the "
             "candidate root cause. Distinct from finding_refs (evidence sources) and from "
@@ -252,7 +252,7 @@ class HypothesisUpdate(StrictModel):
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
     investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
-    fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=10)
     supports: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
     conflicts: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
     unknowns: tuple[ProposalText, ...] = Field(default=(), max_length=8)
