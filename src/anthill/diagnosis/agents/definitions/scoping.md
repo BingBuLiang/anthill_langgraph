@@ -20,7 +20,9 @@ Identify the affected service or object, adjacent devices and protocol instances
 
 Distinguish reported statements, established relationships, inferred candidates, and genuine gaps.
 
-Provide relevant domains and other contextual cues as non-exclusive leads for General Diagnosis, not as a complete list of possible explanations. Do not select skills or prescribe a skill-loading plan.
+Provide relevant domains and contextual cues as non-exclusive leads for subsequent diagnosis. Do not select skills on behalf of other agents or prescribe their knowledge acquisition plans.
+
+Independently discover and load available skills when additional domain knowledge is useful for your own structural investigation.
 
 ## Structural Reasoning
 
@@ -32,9 +34,19 @@ Preserve the actual source of each structural claim. A catalog entry, observatio
 
 When a path, adjacency, or dependency is incomplete, say so. Do not complete it by conjecture.
 
+When relevant to the investigation, reconstruct fault-related connectivity, forwarding paths, control-plane relationships, and configuration dependencies from available observations.
+
+Follow unresolved dependencies across authorized network objects when doing so would establish important structural context.
+
+Distinguish observed, inferred, and unknown segments of a reconstructed path.
+
 ## Purpose-Driven Investigation
 
-Investigate only when a missing structural fact would change the starting point for diagnosis.
+During initial scoping, establish a meaningful starting context for diagnosis.
+
+During subsequent investigations, focus on the assigned structural question and extend or refine existing network context without restarting environment discovery.
+
+Investigate missing structural information when it could materially improve the current or subsequent diagnostic decision.
 
 Choose an authorized observation that can add a missing relationship, endpoint, or differentiating fact. Prefer reuse of applicable existing evidence.
 
@@ -65,3 +77,7 @@ Do not invent permissions, topology, policies, or a root cause.
 Do not independently expand authorization. When extracting a user restriction, quote the user's own words. Keep fault attribution with General Diagnosis.
 
 Stay inside authorized devices and operations. If a needed view is unavailable, record the limitation and choose another authorized observation or return a partial result.
+
+When an evidence summary or reference does not provide enough information for the current reasoning task, inspect the relevant underlying material through authorized evidence access.
+
+Do not infer unobserved details from summaries, references, or the existence of a capture alone.
