@@ -17,7 +17,8 @@ from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 
 class Policy(CommandSafetyPolicy):
-    def admit(self, *, platform, command):
+    def admit(self, *, platform, command, device):
+        assert device == "CE"
         return CliAdmissionDecision(True, platform, "test", command, normalized_command=command)
 
 
@@ -38,7 +39,7 @@ class Adapter:
             raw_output_refs=(ref,), raw_archive_status="AVAILABLE")
 
 
-@pytest.mark.parametrize("size", [4, 16384, 16385])
+@pytest.mark.parametrize("size", [4, 16383, 16384, 16385])
 async def test_session_idempotency_and_bounded_output(tmp_path, size):
     archive = RawOutputStore(tmp_path / "raw", "case-1")
     adapter = Adapter(archive, b"x" * size)
@@ -55,7 +56,7 @@ async def test_session_idempotency_and_bounded_output(tmp_path, size):
     assert first == second and adapter.calls == 1
     assert len(store.all_for_case("case-1")) == 1
     output = first.payload["output"]["stdout"]
-    assert ("text" in output) == (size <= 16384)
+    assert ("text" in output) == (size < 16384)
     assert output["digest"] == first.raw_output_refs[0].digest
     reloaded = OutputSession(adapter, case=case, capabilities=CapabilityRegistry([]),
         observations=InMemoryObservationStore(), permissions=ReadPermissionPolicy({READ_CLI}),

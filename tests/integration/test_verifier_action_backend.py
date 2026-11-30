@@ -200,6 +200,7 @@ def test_extra_data_recovery_keeps_existing_json_validation(raw, code):
 
 def test_extra_data_recovery_keeps_schema_validation():
     from pydantic import ValidationError
+
     from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
     recovered, kind = _parse_model_json('[1, 2] {"action":{"kind":"ABSTAIN","reason":"done"}}')
@@ -225,3 +226,135 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
 
     with pytest.raises(ModelCallFailed, match=code):
         _parse_model_json(raw)
+
+
+async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch):
+    import httpx
+
+    from anthill.contracts.goals import VerificationTurnProposal
+    from anthill.diagnosis.agents.registry import AgentRoleRegistry
+
+    openai = pytest.importorskip("openai")
+    sdk_client = openai.AsyncOpenAI
+    requests = []
+    states = ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+    assessments = [
+        item
+        for state in states
+        for item in (
+            {"assessment": state, "explanation": "Whole proposition."},
+            {"assessment": state, "statement": "A premise.", "explanation": "Local judgment."},
+        )
+    ]
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "completion", "object": "chat.completion", "created": 1,
+            "model": "fixture", "choices": [{
+                "index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps({
+                        "action": {"kind": "EVALUATE", "assessments": assessments},
+                    }),
+                },
+            }],
+        })
+
+    def client(**kwargs):
+        return sdk_client(**kwargs, http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ))
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
+    roles = AgentRoleRegistry.from_package()
+    role = roles.blueprint("diagnosis.verifier")
+    model = OpenAIStructuredModel(
+        DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
+    )
+    parsed = await model.propose("diagnosis.verifier", role.instructions, {"goal": "A scoped proposition."}, VerificationTurnProposal)
+    assert [item.assessment for item in parsed.action.assessments] == [
+        item["assessment"] for item in assessments
+    ]
+    [request] = requests
+    system = request["messages"][0]["content"]
+    prompt, _, schema = system.partition("\nOutput JSON Schema:\n")
+    wire = json.loads(schema)["$defs"]
+    for form in ("AssessmentPremise", "DirectAssessment"):
+        assert wire[form]["properties"]["assessment"]["enum"] == states
+    assert all(f"**{state}**" in prompt for state in states)
+    assert "Submit a direct assessment for the assigned proposition" in prompt
+    for old_field in ("necessity", "alternative_group", "coverage_explanation"):
+        assert old_field not in wire["AssessmentPremise"]["properties"]
+
+
+async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_state(monkeypatch):
+    from anthill.contracts.goals import GoalAssessment, VerificationReport
+    from anthill.diagnosis.agents.registry import AgentRoleRegistry
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+
+    openai = pytest.importorskip("openai")
+    requests = []
+
+    class Client:
+        def __init__(self, **_):
+            self.chat = SimpleNamespace(completions=self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def create(self, **request):
+            requests.append(request)
+            content = json.dumps({
+                "hypotheses": [{"ref": "H1", "evidence_assessment": "UNDETERMINED"}],
+                "action": {"kind": "ABSTAIN", "reason": "The broader hypothesis remains open."},
+            })
+            return SimpleNamespace(
+                _request_id=None, id="response", usage=None,
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                    content=content, refusal=None,
+                ))],
+            )
+
+    assessment = GoalAssessment(
+        case_id="case:wire-gda", goal_id="goal:1", assignment_ref="assignment:1",
+        diagnosis_revision=1, scope_revision=0, statement="Does the local route exist?",
+        status="SUPPORTED", plan_revision=1, basis_assessment_refs=("assess:1",),
+        explanation="The captured table contains the route.", limitations=("CE only",),
+    )
+    feedback = VerificationReport(
+        case_id=assessment.case_id, goal_id=assessment.goal_id,
+        assignment_ref=assessment.assignment_ref, status="UNRESOLVED",
+        answer=assessment.explanation, decision_impact="Check another hop",
+        goal_question=assessment.statement, stop_reason="PLANNER_STOP_SUGGESTED", rounds=2,
+        evidence_refs=("ev:route",), agent_assessment=assessment,
+    )
+    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    role = AgentRoleRegistry.from_package().blueprint("diagnosis.general")
+    model = OpenAIStructuredModel(
+        DiagnosisTrace(assessment.case_id, None), api_key="test", base_url=None, model="fixture",
+    )
+    proposal = await model.propose("diagnosis.general", role.instructions, {
+        "context_pack": {
+            "epistemic_state": {"hypotheses": [
+                {"ref": "H1", "assessment": "RETAINED", "mechanism": "The broader fault."},
+            ]},
+        },
+        "decision_input": {"hypotheses": [{"ref": "H1", "assessment": "RETAINED"}]},
+        "feedback": feedback,
+    }, DiagnosisProposal)
+    assert proposal.hypotheses[0].evidence_assessment == "UNDETERMINED"
+    [request] = requests
+    system, user = request["messages"]
+    assert "Use your own judgment to update the hypothesis" in system["content"]
+    delivered = json.loads(user["content"])
+    [hypothesis] = delivered["context_pack"]["epistemic_state"]["hypotheses"]
+    assert "assessment" not in hypothesis
+    assert delivered["decision_input"]["hypotheses"] == [{"ref": "H1"}]
+    assert delivered["feedback"]["goal_question"] == assessment.statement
+    assert delivered["feedback"]["status"] == "UNRESOLVED"
+    assert delivered["feedback"]["evidence_refs"] == ["ev:route"]
+    assert delivered["feedback"]["agent_assessment"]["status"] == "SUPPORTED"
+    assert delivered["feedback"]["agent_assessment"]["limitations"] == ["CE only"]

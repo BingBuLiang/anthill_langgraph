@@ -1,9 +1,9 @@
 """Regression coverage for assignment-local premise dependency revisions."""
 
 from test_p4_a_1_open_goal_and_assessments import _case_and_scope, _host_env, _open_goal
-from test_p4_a_3_assessment_aggregation import assignment, record, snapshot
+from test_p4_a_3_assessment_projection import assignment, record, snapshot
 
-from anthill.case.orchestration.assessment_aggregation import aggregate_assessment
+from anthill.case.orchestration.assessment_projection import project_assessment
 from anthill.contracts.goals import EvaluateAction
 
 
@@ -15,7 +15,7 @@ def test_admission_revises_dependencies_and_rejects_cycles():
     def submit(statement, dependencies=()):
         return host.admit(grant, EvaluateAction.model_validate({
             "kind": "EVALUATE", "assessments": [{
-            "statement": statement, "assessment": "UNRESOLVED", "tier": 3,
+            "statement": statement, "assessment": "UNDETERMINED",
             "causal_scope": "ACTUAL_FAULT_CONTRIBUTION", "conclusion_scope": "link",
             "requires_premise_refs": list(dependencies), "explanation": "Pending evidence.",
         }]}))
@@ -37,37 +37,34 @@ def test_admission_revises_dependencies_and_rejects_cycles():
         host.close(grant)
 
 
-def test_dependency_revision_rechecks_composite_and_preserves_atomic_evidence():
-    grant = assignment(tier=1, statement="Target holds.")
+def test_unsettled_dependency_does_not_replace_an_agent_judgment():
+    grant = assignment(causal_scope=None, statement="Target holds.")
     atom = record(grant, "atom", 1)
     target = record(grant, "target", 2, statement=grant.goal.question)
-    condition = record(grant, "condition", 3, status="UNRESOLVED")
+    condition = record(grant, "condition", 3, status="UNDETERMINED")
     revised = record(grant, "target", 4, previous=target, statement=grant.goal.question,
                      requires_premise_refs=("condition",))
     rows = (atom, target, condition, revised)
-    result = aggregate_assessment(grant, rows, snapshot(rows))
-    assert result.premise_states["atom"] == "SUPPORTED"
-    assert result.premise_states["target"] == "UNRESOLVED"
-    assert result.status != "REFUTED"
+    result = project_assessment(grant, rows, snapshot(rows))
+    assert result.status is None
     assert target.assessment_id not in result.basis_assessment_refs
 
 
-def test_later_supported_dependency_is_evaluated_before_revised_premise():
-    grant = assignment(tier=1, statement="Target holds.")
+def test_supporting_dependency_does_not_promote_a_local_assessment_to_goal():
+    grant = assignment(causal_scope=None, statement="Target holds.")
     target = record(grant, "target", 1, statement=grant.goal.question)
     condition = record(grant, "condition", 2)
     revised = record(grant, "target", 3, previous=target, statement=grant.goal.question,
                      requires_premise_refs=("condition",))
     rows = (target, condition, revised)
-    result = aggregate_assessment(grant, rows, snapshot(rows))
-    assert result.premise_states["target"] == "SUPPORTED"
-    assert result.status == "SUPPORTED"
+    result = project_assessment(grant, rows, snapshot(rows))
+    assert result.status is None
     assert target.assessment_id not in result.basis_assessment_refs
-    assert revised.assessment_id in result.basis_assessment_refs
+    assert revised.assessment_id in result.applicable_assessment_refs
 
 
-def test_changed_dependency_does_not_inherit_old_composite_judgment():
-    grant = assignment(tier=1, statement="Target holds.")
+def test_changed_dependency_is_preserved_alongside_current_local_judgment():
+    grant = assignment(causal_scope=None, statement="Target holds.")
     condition = record(grant, "condition", 1)
     target = record(grant, "target", 2, statement=grant.goal.question,
                     requires_premise_refs=("condition",))
@@ -75,7 +72,5 @@ def test_changed_dependency_does_not_inherit_old_composite_judgment():
     revised = record(grant, "condition", 4, previous=condition,
                      requires_premise_refs=("extra",))
     rows = (condition, target, extra, revised)
-    result = aggregate_assessment(grant, rows, snapshot(rows))
-    assert result.premise_states["extra"] == "SUPPORTED"
-    assert result.premise_states["target"] == "UNRESOLVED"
+    result = project_assessment(grant, rows, snapshot(rows))
     assert target.assessment_id not in result.basis_assessment_refs

@@ -213,21 +213,24 @@ def test_absence_reuses_only_a_delivered_closed_domain(
         semantic_model_version="bgp-v1",
     )
     statement = "The target prefix is absent from the observed route view."
-    judgment = {"assessment": "SUPPORTED", "explanation": "Test the scoped observation."}
+    judgment = {
+        "assessment": "SUPPORTED", "explanation": "Test the scoped observation.",
+        "absence_domain": "route-domain",
+    }
     if direct:
         assignment = host["assignments"]["assignment"]
         goal = assignment.goal.model_copy(update={
-            "question": statement, "assessment_tier": 1, "assessment_scope": "CE target route",
+            "question": statement, "assessment_scope": "CE target route",
         })
         host["assignments"] = {"assignment": assignment.model_copy(update={"goal": goal})}
         judgment["basis_refs"] = [evidence.evidence_id]
     else:
-        judgment.update(statement=statement, tier=2, conclusion_scope="CE target route",
+        judgment.update(statement=statement, conclusion_scope="CE target route",
                         evidence_refs=[evidence.evidence_id])
     # Use the typed evidence field in the undelivered case to test that admission boundary.
     if not delivered:
         judgment = {
-            "statement": statement, "assessment": "SUPPORTED", "tier": 1,
+            "statement": statement, "assessment": "SUPPORTED",
             "conclusion_scope": "CE target route", "evidence_refs": [evidence.evidence_id],
             "explanation": "The scoped route observation reports absence.",
         }

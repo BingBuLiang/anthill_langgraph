@@ -59,9 +59,16 @@ def _compact_verification_feedback(feedback: object) -> object:
     return result
 
 
-def _compact_diagnosis_view(pack_view: dict) -> dict:
+def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
     _compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
+    for view in (state, decision_view):
+        if isinstance(view, dict) and isinstance(hypotheses := view.get("hypotheses"), list):
+            view["hypotheses"] = [
+                {key: value for key, value in item.items() if key != "assessment"}
+                if isinstance(item, dict) else item
+                for item in hypotheses
+            ]
     if isinstance(state, dict):
         unknowns = state.get("critical_unknowns")
         if isinstance(unknowns, list):
@@ -234,7 +241,6 @@ class Hypothesis(StrictModel):
     rationale: ProposalText = Field(max_length=800)
     assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = None
     evidence_assessment: EvidenceAssessment | None = None
-    assessment_basis_refs: tuple[ProposalText, ...] = ()
 
 
 class HypothesisBasis(StrictModel):
@@ -252,6 +258,10 @@ class HypothesisBasis(StrictModel):
 
 class HypothesisUpdate(StrictModel):
     ref: ProposalText = Field(max_length=64)
+    evidence_assessment: EvidenceAssessment | None = Field(
+        default=None,
+        description="Your own evidence assessment of this hypothesis. Cite its basis.",
+    )
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
     investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None

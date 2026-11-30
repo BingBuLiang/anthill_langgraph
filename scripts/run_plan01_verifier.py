@@ -38,7 +38,6 @@ class Experiment:
     operation: str | None = None
     stage_config: bool = False
     assessment_scope: str | None = None
-    assessment_tier: int = 2
 
 
 EXPERIMENTS = {
@@ -58,11 +57,10 @@ EXPERIMENTS = {
         "The literal line 'match ip address prefix-list P' occurs in the deny sequence "
         "of route-map FROM-ISP in CE's running configuration.",
         {"device": "CE"}, stage_config=True, assessment_scope="CE running configuration",
-        assessment_tier=1,
     ),
     "E4": Experiment(
         "CE's BGP peer 192.0.2.6 is Established.",
-        PEER, assessment_scope="CE default IPv4 peer 192.0.2.6", assessment_tier=1,
+        PEER, assessment_scope="CE default IPv4 peer 192.0.2.6",
     ),
     "E6": Experiment(
         "Determine whether CE rejected an UPDATE for 10.10.10.10 from ISP before the "
@@ -114,7 +112,6 @@ class ControlledDelegation(OpenAIStructuredModel):
             }
             if experiment.assessment_scope:
                 goal.update(
-                    assessment_tier=experiment.assessment_tier,
                     assessment_scope=experiment.assessment_scope,
                 )
             delegation: dict[str, object] = {"goal": goal, "targets": [experiment.target]}

@@ -819,7 +819,10 @@ def build_explanation_graph(
                     current=bool(row.get("binding_current", False)),
                     kind=ExplanationEdgeKind.INFORMED_BY,
                 )
-    for record in assessment_records:
+    assessment_records = tuple(assessment_records)
+    assessment_ids = {row.assessment_id for row in assessment_records}
+    prior_premises: dict[tuple[str, str], str] = {}
+    for record in sorted(assessment_records, key=lambda row: row.plan_revision):
         ref = record.assessment_id
         goal_row = projected_assessments.get(record.goal_id)
         applicable = goal_row["assessment"]["applicable_assessment_refs"] if goal_row else ()
@@ -827,13 +830,34 @@ def build_explanation_graph(
         nodes.append(ExplanationNode(
             kind="assessment_record", id=ref, label=record.proposal.statement,
             status=record.proposal.assessment,
-            payload={"authority": "agent", "applicability": "CURRENT" if current else "HISTORICAL"},
+            payload={
+                "authority": "agent",
+                "applicability": "CURRENT" if current else "HISTORICAL",
+                "direct_goal_answer": record.direct_goal_answer,
+                "plan_revision": record.plan_revision,
+                "proposal": record.proposal.model_dump(mode="json", exclude_none=True),
+            },
         ))
         if goal_row:
             candidate_edge(
                 "goal_assessment", record.goal_id, "assessment_record", ref,
                 producer=record.producer_ref, produced=record.case_revision, current=current,
             )
+        if (previous := record.previous_assessment_ref) and previous in assessment_ids:
+            candidate_edge(
+                "assessment_record", ref, "assessment_record", previous,
+                producer=record.producer_ref, produced=record.case_revision, current=current,
+                kind=ExplanationEdgeKind.REVISED_FROM,
+            )
+        for premise in record.proposal.requires_premise_refs:
+            if dependency := prior_premises.get((record.assignment_ref, premise)):
+                candidate_edge(
+                    "assessment_record", ref, "assessment_record", dependency,
+                    producer=record.producer_ref, produced=record.case_revision,
+                    current=current and dependency in applicable, kind=ExplanationEdgeKind.DEPENDS_ON,
+                )
+        if record.premise_id is not None:
+            prior_premises[record.assignment_ref, record.premise_id] = ref
         versions = (assessment_interpretation_revisions or {}).get(ref, {})
         for kind, refs in (
             ("evidence_span", record.grounding_span_refs),

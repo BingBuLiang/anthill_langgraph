@@ -8,7 +8,7 @@ from time import perf_counter
 
 from pydantic import JsonValue
 
-from anthill.case.orchestration.assessment_stop import assessment_stop, finish_assessment
+from anthill.case.orchestration.assessment_stop import finish_assessment
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
@@ -436,13 +436,13 @@ class HypothesisVerificationAgent:
         def checkpoint(*, adjudicated: bool = False) -> None:
             nonlocal assessment, aggregate_seconds, open_stop, assessed
             started = perf_counter()
-            assessment = self._host.aggregate(assignment)
+            assessment = self._host.assessment_projection(assignment)
             aggregate_seconds += perf_counter() - started
             if assessment is not None:
                 assessed = True
                 tracker.checkpoint(assessment, self._host.assessments(assignment),
                                    adjudicated=adjudicated)
-            open_stop = assessment_stop(assessment) or tracker.stop
+            open_stop = tracker.stop
 
         def formal_pending() -> bool:
             if formal_stalls >= self._no_progress_limit or formal_boundary:
@@ -459,9 +459,7 @@ class HypothesisVerificationAgent:
                 return "GOAL_ANSWERED" if formal_answered else None
             if open_stop is None or formal_pending():
                 return None
-            if formal_answered:
-                return "GOAL_ANSWERED"
-            return open_stop.reason_code
+            return "GOAL_ANSWERED" if formal_answered else open_stop.reason_code
 
         def progress(seconds: float) -> VerificationProgress:
             current = current_findings()
@@ -483,7 +481,6 @@ class HypothesisVerificationAgent:
                 self._host.planning_requirements(assignment),
                 projected,
                 tuple(rejected_assessment_issues[-16:]),
-                self._host.conflicting_premises(assignment),
                 len(assessments) - len(projected),
                 assessment.model_copy(deep=True) if assessment else None,
                 tracker.snapshot(assessment, {}, seconds=aggregate_seconds) if assessment else None,
@@ -1024,7 +1021,6 @@ class HypothesisVerificationAgent:
             current_assessment_refs=tuple(
                 row.assessment_id for row in self._host.current_assessments(assignment)
             ),
-            conflicting_premise_refs=self._host.conflicting_premises(assignment),
             rejected_assessments=tuple(rejected_assessment_issues),
             open_assessment_status=open_assessment_status,
             investigation=investigation,

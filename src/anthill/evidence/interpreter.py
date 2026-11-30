@@ -27,7 +27,11 @@ from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import (
-    CoverageCompleteness, EvidenceOrigin, EvidenceReadStatus, NegativeProofStatus, ObservationStatus,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    EvidenceReadStatus,
+    NegativeProofStatus,
+    ObservationStatus,
 )
 from anthill.contracts.errors import (
     ContractViolation,
@@ -52,6 +56,9 @@ __all__ = [
     "InterpretationResult",
     "ObservationInterpreter",
 ]
+
+
+RAW_CLI_PARSER_VERSION = "raw-cli-v1"
 
 
 class InterpretationResult(StrictModel):
@@ -195,7 +202,7 @@ class ObservationInterpreter:
                 ),
                 origin=EvidenceOrigin.OBSERVED_STATE,
                 capability=READ_CLI,
-                parser_version="raw-cli-v1",
+                parser_version=RAW_CLI_PARSER_VERSION,
                 initiator=observation.initiator, executor=observation.executor,
                 task_ref=observation.task_ref,
             )

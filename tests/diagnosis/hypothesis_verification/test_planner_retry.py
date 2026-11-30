@@ -459,7 +459,7 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
 
 
 async def test_verifier_fake_receives_typed_progress_and_compacted_context():
-    from anthill.contracts.goals import AssessmentProposal, AssessmentRecord
+    from anthill.contracts.goals import AssessmentPremise, AssessmentRecord
 
     assignment, runtime, context = harness()
     context.model_dump.return_value = {"available_capabilities": [{
@@ -473,7 +473,7 @@ async def test_verifier_fake_receives_typed_progress_and_compacted_context():
         assessment_id=f"assessment:{i}", case_id="case", goal_id="goal",
         assignment_ref="assignment", producer_ref="assignment", case_revision=1,
         scope_revision=1, admitted_at=NOW,
-        proposal=AssessmentProposal(
+        proposal=AssessmentPremise(
             statement=f"premise {i}", premise_role="FACTUAL", assessment="SUPPORTED",
             conclusion_scope="scope", explanation="Supported by evidence.",
         ),
@@ -502,13 +502,13 @@ async def test_verifier_fake_receives_typed_progress_and_compacted_context():
 
 
 def test_general_feedback_preserves_complete_assessment_records():
-    from anthill.contracts.goals import AssessmentProposal, AssessmentRecord, VerificationReport
+    from anthill.contracts.goals import AssessmentPremise, AssessmentRecord, VerificationReport
     from anthill.diagnosis.general_diagnosis.supervisor import _compact_verification_feedback
 
     records = tuple(AssessmentRecord(
         assessment_id=f"a{i}", case_id="case", goal_id="goal", assignment_ref="assignment",
         producer_ref="assignment", case_revision=1, scope_revision=1, admitted_at=NOW,
-        proposal=AssessmentProposal(
+        proposal=AssessmentPremise(
             statement=f"premise {i}", premise_role="FACTUAL", assessment="SUPPORTED",
             conclusion_scope="scope", explanation="Supported by evidence.",
         ),

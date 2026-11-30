@@ -20,6 +20,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.goals import EvidenceAssessment
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
@@ -432,8 +433,7 @@ class HypothesisStateSummary(StrictModel):
     necessary_unknown_refs: tuple[str, ...] = ()
     most_specific_localization: str | None = None
     alternative_to: tuple[str, ...] = ()
-    evidence_assessment: str | None = None
-    assessment_basis_refs: tuple[str, ...] = ()
+    evidence_assessment: EvidenceAssessment | None = None
     audits: tuple[HypothesisAssessmentAudit, ...] = ()
     first_revision: int = 0
     last_revision: int = 0

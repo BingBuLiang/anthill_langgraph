@@ -17,10 +17,8 @@ from typing import Literal
 from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.assessment_aggregation import (
-    assessment_requires_absence,
+from anthill.case.orchestration.assessment_projection import (
     compatible_premise_dependency,
-    direct_assessment_scope,
     premise_addresses_scope,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
@@ -42,7 +40,6 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord
 from anthill.contracts.goals import (
     AssessmentPremise,
-    AssessmentProposal,
     AssessmentRecord,
     ClaimProposal,
     DirectAssessment,
@@ -229,10 +226,10 @@ def stable_claim_id(case_id: str, claim: AtomicClaim) -> str:
 
 
 def stable_assessment_id(
-    case_id: str, goal_id: str, assignment_ref: str, proposal: AssessmentProposal,
+    case_id: str, goal_id: str, assignment_ref: str, proposal: AssessmentPremise,
     *, direct_goal_answer: bool = False,
 ) -> str:
-    """Derive a deterministic Host-owned identity for an admitted AssessmentProposal."""
+    """Derive a deterministic Host-owned identity for an admitted AssessmentPremise."""
     payload = json.dumps(
         [
             case_id, goal_id, assignment_ref,
@@ -247,12 +244,12 @@ def stable_assessment_id(
     return "assess:" + sha256(payload.encode("utf-8")).hexdigest()
 
 
-def stable_premise_id(assignment: VerificationAssignment, proposal: AssessmentProposal) -> str:
+def stable_premise_id(assignment: VerificationAssignment, proposal: AssessmentPremise) -> str:
     """Bind exact assertion identity independently of its changing evidence and judgment."""
     identity = (
         assignment.assignment_ref, assignment.goal.goal_id, proposal.statement,
-        proposal.conclusion_scope, proposal.premise_role, proposal.necessity,
-        proposal.alternative_group, proposal.tier, proposal.causal_scope, proposal.rival_relation,
+        proposal.conclusion_scope, proposal.premise_role,
+        proposal.causal_scope, proposal.rival_relation,
     )
     return "premise:" + sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
@@ -290,7 +287,7 @@ def admit_verification_plan(
     grounded_interpretation_refs: Collection[str] | None = None,
     assessment_history: tuple[AssessmentRecord, ...] = (),
     assessment_evidence_refs: Collection[str] | None = None,
-    assessment_finding_check: Callable[[AssessmentProposal], bool] | None = None,
+    assessment_finding_check: Callable[[AssessmentPremise], bool] | None = None,
     assessment_span_basis: Callable[[str], bool] | None = None,
     assessment_window: Callable[[str], str] | None = None,
     delivered_evidence_refs: Collection[str] | None = None,
@@ -341,7 +338,7 @@ def admit_verification_plan(
                     "role": (
                         "AUXILIARY" if proposal.role == "DECISIVE"
                         and (
-                            not assignment.allow_decisive_claims or goal.assessment_tier == 3
+                            not assignment.allow_decisive_claims or goal.causal_scope is not None
                         ) else proposal.role
                     ),
                     "relevance": proposal.relevance,
@@ -575,7 +572,7 @@ def _admit_assessments(
     *,
     history: tuple[AssessmentRecord, ...],
     evidence_refs: Collection[str] | None,
-    finding_check: Callable[[AssessmentProposal], bool] | None,
+    finding_check: Callable[[AssessmentPremise], bool] | None,
     span_basis: Callable[[str], bool] | None,
     assessment_window: Callable[[str], str] | None,
     delivered_evidence_refs: Collection[str] | None,
@@ -595,7 +592,7 @@ def _admit_assessments(
     grounded_interpretation_refs: Collection[str] | None,
     available_knowledge_refs: Collection[str] | None,
 ) -> tuple[tuple[tuple[int, AssessmentRecord], ...], tuple[AdmissionIssue, ...]]:
-    """Admit open AssessmentProposal items under Host authority and epistemic isolation."""
+    """Admit open AssessmentPremise items under Host authority and epistemic isolation."""
     if not candidates:
         return (), ()
 
@@ -633,45 +630,22 @@ def _admit_assessments(
     for index, candidate in enumerate(candidates):
         direct = isinstance(candidate, DirectAssessment)
         if isinstance(candidate, DirectAssessment):
-            if (scope := direct_assessment_scope(goal)) is None:
-                rejected.append(AdmissionIssue(
-                    "DIRECT_ASSESSMENT_REQUIRES_SIMPLE_GOAL",
-                    "Use a scoped premise assessment for this Goal's conditions and dependencies.",
-                    index,
-                ))
-                continue
-            item = AssessmentProposal(
-                statement=goal.question, tier=1, conclusion_scope=scope,
+            item = AssessmentPremise(
+                statement=goal.question,
+                conclusion_scope=goal.assessment_scope, causal_scope=goal.causal_scope,
                 addresses_refs=tuple(sorted(allowed_refs))[:8],
-                coverage_explanation=candidate.explanation,
                 **candidate.model_dump(),
             )
         else:
-            item = AssessmentProposal.model_validate(candidate.model_dump())
+            item = candidate
             if item.conclusion_scope is None and goal.assessment_scope is not None:
                 item = item.model_copy(update={"conclusion_scope": goal.assessment_scope})
-            item = item.model_copy(update={
-                "requires_premise_refs": tuple(dict.fromkeys(
-                    batch_premises.get(ref, ref) for ref in item.requires_premise_refs
-                )),
-            })
-        if item.goal_id is not None and item.goal_id != goal.goal_id:
-            rejected.append(
-                AdmissionIssue(
-                    "GOAL_MISMATCH",
-                    "Assessment goal_id does not match the assigned goal.",
-                    index,
-                    reference_issue=VerificationReferenceIssue(
-                        field=f"action.assessments[{index}].goal_id",
-                        code="GOAL_MISMATCH",
-                        invalid_refs=(item.goal_id,),
-                        reference_source="assigned goal.goal_id",
-                    ),
-                )
-            )
-            continue
-
-        if item.finding_claim is None and item.finding_refs and all(
+        item = item.model_copy(update={
+            "requires_premise_refs": tuple(dict.fromkeys(
+                batch_premises.get(ref, ref) for ref in item.requires_premise_refs
+            )),
+        })
+        if not direct and item.finding_claim is None and item.finding_refs and all(
             ref in delivered_claims for ref in item.finding_refs
         ):
             assertion = delivered_claims[item.finding_refs[0]]
@@ -683,29 +657,37 @@ def _admit_assessments(
             cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_ids)
             cited_findings = tuple(ref for ref in refs if ref in delivered_claims)
             cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
-            claims = tuple(delivered_claims[ref] for ref in cited_findings)
-            finding_claim = item.finding_claim or (claims[0] if direct and claims else None)
+            cited_interpretations = tuple(ref for ref in refs if ref in interp_ids)
+            resolved = {*cited_evidence, *cited_findings, *cited_spans, *cited_interpretations}
             item = item.model_copy(update={
                 "evidence_refs": tuple(dict.fromkeys((*item.evidence_refs, *cited_evidence))),
                 "finding_refs": tuple(dict.fromkeys((*item.finding_refs, *cited_findings))),
                 "span_refs": tuple(dict.fromkeys((*item.span_refs, *cited_spans))),
-                "finding_claim": finding_claim,
-                "basis_refs": tuple(ref for ref in refs
-                                    if ref not in cited_evidence + cited_findings + cited_spans),
+                "interpretation_refs": tuple(dict.fromkeys(
+                    (*item.interpretation_refs, *cited_interpretations)
+                )),
+                "basis_refs": tuple(ref for ref in refs if ref not in resolved),
             })
 
-        premise_id = stable_premise_id(assignment, item)
-        prior = previous.get(premise_id)
-        if any(
-            row.proposal.statement == item.statement
+        if direct:
+            prior = next((row for row in reversed(previous.values()) if row.direct_goal_answer),
+                         None)
+            premise_id = prior.premise_id if prior and prior.premise_id else (
+                "premise:" + sha256(f"{assignment.assignment_ref}:direct-goal".encode()).hexdigest()
+            )
+        else:
+            premise_id = stable_premise_id(assignment, item)
+            prior = previous.get(premise_id)
+        if not direct and any(
+            not row.direct_goal_answer
+            and row.proposal.statement == item.statement
             and row.proposal.conclusion_scope == item.conclusion_scope
             and row.premise_id != premise_id
             for row in previous.values()
-        ) or (prior is not None and prior.proposal.finding_claim is not None
-              and prior.proposal.finding_claim != item.finding_claim):
+        ):
             rejected.append(AdmissionIssue(
                 "PREMISE_IDENTITY_CHANGED",
-                "Preserve the premise role, necessity, branch, rival relation and formal binding.",
+                "Preserve the premise role and rival relation.",
                 index,
             ))
             continue
@@ -735,16 +717,6 @@ def _admit_assessments(
                 index,
             ))
             continue
-        if item.tier is not None and (
-            item.conclusion_scope is None
-            or (item.premise_role == "RIVAL_EXPLANATION" and item.rival_relation is None)
-        ):
-            rejected.append(AdmissionIssue(
-                "INCOMPLETE_PREMISE_SCOPE",
-                "Declare the premise scope and applicable rival relation.", index,
-            ))
-            continue
-
         if invalid_refs := tuple(sorted(set(item.addresses_refs) - allowed_refs)):
             rejected.append(
                 AdmissionIssue(
@@ -761,7 +733,7 @@ def _admit_assessments(
             )
             continue
 
-        if not premise_addresses_scope(goal, item):
+        if not direct and not premise_addresses_scope(goal, item):
             rejected.append(AdmissionIssue(
                 "PREMISE_SCOPE_MISMATCH",
                 "For a narrower scope, identify the assigned obligation in addresses_refs.",
@@ -880,8 +852,7 @@ def _admit_assessments(
         if item.finding_refs and finding_check is not None and not finding_check(item):
             rejected.append(AdmissionIssue(
                 "FINDING_PREMISE_MISMATCH",
-                "Use a current Finding that decides this exact factual or structural assertion. "
-                "An UNKNOWN Finding can only leave the premise unresolved.",
+                "Cite current Findings and keep any explicit formal assertion binding exact.",
                 index,
             ))
             continue
@@ -892,24 +863,15 @@ def _admit_assessments(
                 index,
             ))
             continue
-        if (
-            assessment_requires_absence(item)
-            and (item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED")
+        if item.absence_domain is not None and not any(
+            observed_absence_domain(case_evidence[ref]) == item.absence_domain
+            for ref in item.evidence_refs
         ):
-            domains = {
-                domain for ref in item.evidence_refs
-                if (domain := observed_absence_domain(case_evidence[ref])) is not None
-            }
-            if item.absence_domain is None and len(domains) == 1:
-                item = item.model_copy(update={"absence_domain": next(iter(domains))})
-            if not item.finding_refs and item.absence_domain not in domains:
-                rejected.append(AdmissionIssue(
-                    "ASSESSMENT_ABSENCE_NOT_COVERED",
-                    "Cite an exact Finding or one complete negative observation for the "
-                    "matching target. If citing multiple closed domains, select the relevant one.",
-                    index,
-                ))
-                continue
+            rejected.append(AdmissionIssue(
+                "ASSESSMENT_ABSENCE_NOT_COVERED",
+                "Cite material for the declared absence domain.", index,
+            ))
+            continue
         if item.basis_refs:
             invalid_window = item.basis_refs[0]
             try:
@@ -936,25 +898,20 @@ def _admit_assessments(
             })
         else:
             windows = ()
-        if len(item.span_refs) > 8 or len(item.finding_refs) > 8 or len(item.evidence_refs) > 12:
+        if (
+            len(item.span_refs) > 8 or len(item.finding_refs) > 8
+            or len(item.evidence_refs) > 12 or len(item.interpretation_refs) > 8
+        ):
             rejected.append(AdmissionIssue(
                 "ASSESSMENT_BASIS_LIMIT",
                 "Cite only the material needed for this judgment.",
                 index,
             ))
             continue
-        if item.assessment in {"SUPPORTED", "REFUTED"} or item.rival_disposition == "WEAKENED":
+        if item.assessment != "UNDETERMINED" or item.rival_disposition == "WEAKENED":
             direct_spans = bool(windows) or (bool(item.span_refs) if span_basis is None else any(
                 span_basis(ref) for ref in item.span_refs
             ))
-            if span_basis is not None and item.assessment == "REFUTED" and not (
-                item.coverage_explanation or item.finding_refs
-            ):
-                rejected.append(AdmissionIssue(
-                    "ASSESSMENT_COVERAGE_REQUIRED",
-                    "Explain the scope of the refuting observation.", index,
-                ))
-                continue
             has_field_basis = bool(
                 direct_spans
                 or item.evidence_refs
@@ -970,7 +927,7 @@ def _admit_assessments(
                 rejected.append(
                     AdmissionIssue(
                         code,
-                        "Local SUPPORTED or REFUTED assessment requires field evidence "
+                        "A directional assessment requires field evidence "
                         "(span_refs, evidence_refs, finding_refs, or grounded "
                         "interpretation_refs); "
                         "domain knowledge alone cannot support a field judgment.",

@@ -359,7 +359,9 @@ class OpenAIStructuredModel:
                     if isinstance(context, dict):
                         payload = {
                             **payload,
-                            "context_pack": _compact_diagnosis_view(context),
+                            "context_pack": _compact_diagnosis_view(
+                                context, payload.get("decision_input"),
+                            ),
                             "feedback": _compact_verification_feedback(payload.get("feedback")),
                         }
                 content = to_json(payload)

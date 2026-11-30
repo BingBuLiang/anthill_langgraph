@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.orchestration.assessment_aggregation import direct_assessment_scope
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
@@ -53,7 +52,6 @@ class VerificationProgress:
     requirements: tuple[dict[str, object], ...] = ()
     admitted_assessments: tuple[AssessmentRecord, ...] = ()
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
-    conflicting_premise_refs: tuple[str, ...] = ()
     omitted_assessments: int = 0
     agent_assessment: GoalAssessment | None = None
     investigation: InvestigationProgress | None = None
@@ -353,14 +351,8 @@ class ModelVerificationPlanner:
         return self._remaining_assignment_resources()
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
-        effective_goal = goal if progress.goal_analysis is None else goal.model_copy(
-            update=progress.goal_analysis.model_dump(exclude={"rationale"}),
-        )
         payload: dict[str, object] = {
             "goal": goal,
-            "open_assessment_form": (
-                "DIRECT_GOAL" if direct_assessment_scope(effective_goal) else "SCOPED_PREMISES"
-            ),
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
             "observation_operations": sorted(self._assignment.observation_operations),

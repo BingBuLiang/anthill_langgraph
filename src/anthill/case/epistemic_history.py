@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from anthill.case.orchestration.assessment_aggregation import AssessmentContext
+from anthill.case.orchestration.assessment_projection import AssessmentContext
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import TaskContract
@@ -21,6 +21,8 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.knowledge.skills import SkillSessionState
+
+EPISTEMIC_SCHEMA_VERSION = 3
 
 _EPISTEMIC_EVENT_KINDS = {
     "verification_assessment_committed", "verification_finding_committed",
@@ -49,7 +51,7 @@ class KnowledgeProjection(StrictModel):
 
 
 class EpistemicCommit(StrictModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[3] = EPISTEMIC_SCHEMA_VERSION
     assignment: VerificationAssignment
     task: TaskContract
     hypothesis_revisions: dict[str, int]

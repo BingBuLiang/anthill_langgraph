@@ -24,7 +24,7 @@ CLAIM = {
 }
 ASSESSMENT = {
     "statement": "Peer is established",
-    "assessment": "UNRESOLVED",
+    "assessment": "UNDETERMINED",
     "explanation": "Peer state is currently unobserved",
 }
 
@@ -93,3 +93,17 @@ def test_read_local_investigation_constraints(read) -> None:
     ):
         with pytest.raises(ValidationError):
             VerificationTurnProposal.model_validate({"action": action})
+
+
+@pytest.mark.parametrize("form", ["AssessmentPremise", "DirectAssessment"])
+def test_runtime_schema_exposes_exactly_the_four_assessment_states(form):
+    fields = VerificationTurnProposal.model_json_schema()["$defs"][form]["properties"]
+    assert fields["assessment"]["enum"] == ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+    assert "historical_assessment" not in fields
+    candidate = {**ASSESSMENT, "assessment": "UNRESOLVED"}
+    if form == "DirectAssessment":
+        del candidate["statement"]
+    with pytest.raises(ValidationError):
+        VerificationTurnProposal.model_validate({
+            "action": {"kind": "EVALUATE", "assessments": [candidate]},
+        })

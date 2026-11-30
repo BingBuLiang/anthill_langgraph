@@ -107,7 +107,8 @@ class OutputSession(GatekeepingReadGateway):
 
     async def _read_adapter(self, request: ReadRequest) -> ObservationRecord:
         record = await super()._read_adapter(request)
-        if record.raw_output_refs:
+        # Typed payloads are consumed by strict capability schemas.
+        if record.raw_output_refs and record.normalization_status not in {"READY", "PARTIAL"}:
             payload = {**record.payload, "output": self.describe_output(record)}
             record = record.model_copy(deep=True, update={"payload": payload})
         return record

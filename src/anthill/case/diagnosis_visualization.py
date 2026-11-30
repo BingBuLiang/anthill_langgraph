@@ -553,8 +553,7 @@ class DiagnosisGraphSnapshot:
                 continue
             assessment = record.payload.get("assessment") or {}
             if (
-                assessment.get("tier") != 3
-                or not assessment.get("causal_scope")
+                not assessment.get("causal_scope")
                 or record.status == "REFUTED"
                 or record.payload.get("binding_current") is False
                 or not roots.intersection(record.payload.get("hypothesis_refs", ()))

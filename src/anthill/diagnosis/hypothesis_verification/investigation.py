@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from time import perf_counter
 
-from anthill.case.orchestration.assessment_stop import assessment_stop
 from anthill.contracts.goals import (
     AssessmentRecord,
     AssessmentStop,
@@ -117,57 +116,34 @@ class InvestigationProgressTracker:
         changes: set[str] = set()
         updates: dict[tuple[str, str], set[str]] = {}
         applicable = set(assessment.applicable_assessment_refs)
-        relevant = set(assessment.relevant_premise_refs)
-        witness_refs = set(assessment.witness_refs)
         for row in records:
             premise = row.premise_id
-            if premise is None or premise not in relevant or row.assessment_id not in applicable:
+            if premise is None or row.assessment_id not in applicable:
                 continue
             item = row.proposal
-            labels = set()
-            state = assessment.premise_states[premise]
-            if state != "UNRESOLVED" and item.assessment == state:
-                labels.add(state)
-            if premise in assessment.blocking_conflict_refs and item.assessment != "UNRESOLVED":
-                labels.add(f"CONFLICT_{item.assessment}")
-            if row.assessment_id in witness_refs:
-                labels.add("MECHANISM_WITNESS")
-            rival = assessment.rival_status.get(premise)
-            if rival in {"REFUTED", "WEAKENED", "MAY_COEXIST"} and item.rival_disposition == rival:
-                labels.add(f"RIVAL_{rival}")
             material = {
                 self._material_identity(ref, assessment.material_observation_refs.get(ref, ref))
                 for ref in (*row.grounding_span_refs, *item.evidence_refs, *item.finding_refs)
             }
-            for label in labels:
-                updates.setdefault((premise, label), set()).update(material)
-                for basis in material:
-                    token = (premise, label, basis)
-                    shared = (label, basis)
-                    if (
-                        token not in self._seen_updates and (premise, label) not in self._previous
-                        and (premise in self._known_relevant or shared not in self._seen_material)
-                    ):
-                        changes.add(f"{label}:{premise}")
-                    self._seen_updates.add(token)
-                    self._seen_material.add(shared)
-
-        # Expiry may remove both sides of a conflict. Resolution requires a
-        # currently grounded judgment and an applicable assessment submission.
-        if adjudicated:
-            for premise in relevant - set(assessment.blocking_conflict_refs):
-                if any((premise, label) in self._previous for label in (
-                    "CONFLICT_SUPPORTED", "CONFLICT_REFUTED",
-                )) and any(
-                    f"{label}:{premise}" in changes for label in ("SUPPORTED", "REFUTED")
+            label = item.assessment
+            updates.setdefault((premise, label), set()).update(material)
+            for basis in material:
+                token = (premise, label, basis)
+                shared = (label, basis)
+                if (
+                    token not in self._seen_updates and (premise, label) not in self._previous
+                    and (premise in self._known_relevant or shared not in self._seen_material)
                 ):
-                    changes.add(f"CONFLICT_RESOLVED:{premise}")
+                    changes.add(f"{label}:{premise}")
+                self._seen_updates.add(token)
+                self._seen_material.add(shared)
+
         self._previous = {key: frozenset(value) for key, value in updates.items()}
         # An unresolved declaration alone cannot create a new credit bucket for
         # a basis already credited to another premise with the same judgment.
         initial_plan = adjudicated and not self._planned and bool(records)
         if initial_plan:
-            self._known_relevant.update(relevant)
+            self._known_relevant.update(row.premise_id for row in records if row.premise_id)
             self._planned = True
         if changes or adjudicated and (not initial_plan or self._steps):
             self._complete(changes)
@@ -177,9 +153,8 @@ class InvestigationProgressTracker:
         self, assessment: GoalAssessment, resources: dict[str, int], *, seconds: float = 0.0,
     ) -> InvestigationProgress:
         return InvestigationProgress(
-            gap_refs=assessment.investigation_premise_refs,
             gap_codes=assessment.reason_codes,
-            assessment_stop=assessment_stop(assessment) or self.stop,
+            assessment_stop=self.stop,
             recent_changes=self._recent,
             acquisition_directions=tuple(self._directions.values())[-8:],
             feedback=tuple(self._boundaries.values())[-16:],

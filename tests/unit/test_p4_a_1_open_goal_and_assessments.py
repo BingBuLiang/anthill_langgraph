@@ -26,7 +26,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
-    AssessmentProposal,
+    AssessmentPremise,
     EvaluateAction,
     GoalResolutionStatus,
     VerificationGoal,
@@ -215,7 +215,7 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_assessment_proposal_forbids_authority_fields() -> None:
+def test_assessment_premise_forbids_authority_fields() -> None:
     for forbidden in (
         {"authority": "runtime"},
         {"producer_ref": "checker:x"},
@@ -225,7 +225,7 @@ def test_assessment_proposal_forbids_authority_fields() -> None:
         {"conclude_eligible": True},
     ):
         with pytest.raises(ValidationError):
-            AssessmentProposal.model_validate(
+            AssessmentPremise.model_validate(
                 {
                     "statement": "CE eth0 MTU is 1500.",
                     "assessment": "SUPPORTED",
@@ -314,13 +314,13 @@ def test_current_finding_must_also_be_delivered_to_the_verifier():
 
 
 @pytest.mark.parametrize("causal", [False, True])
-def test_compact_answer_uses_bound_proposition_and_keeps_causal_gate(causal):
+@pytest.mark.parametrize("status", ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
+def test_compact_answer_uses_bound_proposition_for_simple_and_causal_goals(causal, status):
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
     if not causal:
         goal = goal.model_copy(update={
             "question": "Do the two interface values match?",
-            "assessment_tier": 1,
             "assessment_scope": "The two interfaces under investigation",
         })
     host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
@@ -330,24 +330,23 @@ def test_compact_answer_uses_bound_proposition_and_keeps_causal_gate(causal):
         result = host.admit(assignment, EvaluateAction.model_validate({
             "kind": "EVALUATE",
             "assessments": [{
-                "assessment": "SUPPORTED", "basis_refs": ["actual-receipt"],
+                "assessment": status, "basis_refs": ["actual-receipt"],
                 "explanation": "Both current windows show 1500.",
             }],
         }))
-        if causal:
-            assert not result.accepted_assessments
-            assert result.rejected_assessments[0].code == "DIRECT_ASSESSMENT_REQUIRES_SIMPLE_GOAL"
-        else:
-            [record] = result.accepted_assessments
-            assert record.direct_goal_answer
-            assert record.proposal.statement == goal.question
-            assert record.proposal.span_refs == ("span:verified",)
-            assert record.proposal.basis_refs == ()
+        [record] = result.accepted_assessments
+        assert record.direct_goal_answer
+        assert record.proposal.statement == goal.question
+        assert record.proposal.span_refs == ("span:verified",)
+        assert record.proposal.basis_refs == ()
+        assert record.proposal.assessment == status
+        assert record.proposal.causal_scope == goal.causal_scope
     finally:
         host.close(assignment)
 
 
-def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
+@pytest.mark.parametrize("status", ["SUPPORTED", "PROVISIONAL"])
+def test_assessment_admission_rejects_invalid_refs_and_skill_only(status) -> None:
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
     host, assignment, _, _ = _host_env(
@@ -361,7 +360,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
     )
     host.begin(assignment)
     try:
-        # 1. Skill-only SUPPORTED -> rejected (SKILL_ONLY_ASSESSMENT_REJECTED)
+        # 1. Skill-only directional judgment -> rejected (SKILL_ONLY_ASSESSMENT_REJECTED)
         res = host.admit(
             assignment,
             EvaluateAction.model_validate(
@@ -370,7 +369,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
                     "assessments": [
                         {
                             "statement": "OSPF ExStart is caused by MTU mismatch.",
-                            "assessment": "SUPPORTED",
+                            "assessment": status,
                             "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
                             "explanation": "Skill says ExStart means MTU mismatch.",
                         }
@@ -391,7 +390,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
-                            "assessment": "SUPPORTED",
+                            "assessment": status,
                             "span_refs": ["span:forged"],
                             "explanation": "Forged span.",
                         }
@@ -411,7 +410,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only() -> None:
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
-                            "assessment": "SUPPORTED",
+                            "assessment": status,
                             "span_refs": ["span:valid"],
                             "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
                             "addresses_refs": ["h-mtu"],
@@ -702,9 +701,10 @@ def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scop
             assignment, request.model_copy(update={"args": {"section": "unapproved"}}),
         )
         assert not assignment.granted_scope.contains_exact_target(InvestigationTarget(device="CE"))
-        host.admit_investigation(assignment, action)
-        host.admit_investigation(assignment, action)
-        with pytest.raises(ContractViolation, match="INITIAL_INVESTIGATION_LIMIT"):
+        for _ in range(3):
             host.admit_investigation(assignment, action)
+        foreign = action.model_copy(update={"investigation_refs": ("premise:foreign",)})
+        with pytest.raises(ContractViolation, match="INVALID_INVESTIGATION_PREMISE_REF"):
+            host.admit_investigation(assignment, foreign)
     finally:
         host.close(assignment)

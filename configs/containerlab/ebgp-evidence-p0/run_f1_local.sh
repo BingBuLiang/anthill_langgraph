@@ -11,6 +11,7 @@
 #   4. 依据 README 观测矩阵对 F1 故障行为进行全量自动化验证
 # ==============================================================================
 # 命令demo删除： colima ssh -- sudo containerlab destroy --name ebgp-evidence-p0-baseline
+# colima ssh -- sudo docker rm -f $(colima ssh -- sudo docker ps -aq --filter "name=clab-epistemic-f1-d296f9")
 # 命令demo部署： colima ssh -- sudo containerlab deploy -t topology_f1.clab.yml
 # 命令demo观测： colima ssh -- sudo docker exec clab-ebgp-evidence-p0-client ping -c 3 -W 1 10.20.20.10
 # 命令demo clab观测：  colima ssh -- sudo containerlab inspect --all 

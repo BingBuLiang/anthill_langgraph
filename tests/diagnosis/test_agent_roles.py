@@ -7,9 +7,9 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
 
 ROLE_VERSIONS = {
-    "diagnosis.scoping": 9,
-    "diagnosis.general": 29,
-    "diagnosis.verifier": 19,
+    "diagnosis.scoping": 10,
+    "diagnosis.general": 31,
+    "diagnosis.verifier": 21,
 }
 
 REPAIR_ROLE_VERSIONS = {
@@ -51,9 +51,9 @@ HOST_LEAKS = (
 
 
 ROLE_DUTIES = {
-    "diagnosis.scoping": "Establish the network context needed to start diagnosis",
-    "diagnosis.general": "Explain reported network symptoms through evidence-grounded causal reasoning",
-    "diagnosis.verifier": "Investigate an assigned network proposition and judge how far evidence supports it",
+    "diagnosis.scoping": "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis",
+    "diagnosis.general": "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization",
+    "diagnosis.verifier": "Investigate assigned hypotheses through evidence acquisition, condition analysis, and counterevidence exploration",
     "repair.synthesis": "Determine the local configuration changes needed to resolve the diagnosed failure",
     "repair.analysis": "Evaluate the consequences and remaining requirements of a candidate revision",
 }

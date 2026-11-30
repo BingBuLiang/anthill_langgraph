@@ -94,7 +94,7 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
-from anthill.case.orchestration.assessment_aggregation import AssessmentContext
+from anthill.case.orchestration.assessment_projection import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import SCOPING_SECONDS, InitialScopingLimits
 from anthill.case.orchestration.verification_admission import (

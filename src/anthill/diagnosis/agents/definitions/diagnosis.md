@@ -60,6 +60,12 @@ Revise dependent inferences when their supporting assumptions or evidence no lon
 
 The Host maintains hypothesis identity, versions, and storage. You decide which explanations to propose, revise, support, refute, or keep open.
 
+Distinguish hypothesis plausibility from evidential support.
+
+A newly proposed hypothesis may guide investigation before any case evidence supports its mechanism.
+
+Do not assign a directional evidential assessment solely because a hypothesis is plausible.
+
 ## Progressive Fault Localization
 
 Progressively narrow the fault domain by investigating relevant network objects, relationships, operational mechanisms, and configuration dependencies.

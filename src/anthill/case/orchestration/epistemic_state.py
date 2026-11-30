@@ -23,7 +23,7 @@ from anthill.contracts.context_pack import (
     QuestionInvestigationResult,
 )
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.goals import VerificationAssignment
+from anthill.contracts.goals import EvidenceAssessment
 
 _CriticalUnknownStatus = Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"]
 
@@ -61,8 +61,7 @@ class HypothesisSnapshot:
     span_refs: tuple[str, ...] = ()
     knowledge_refs: tuple[str, ...] = ()
     interpretation_refs: tuple[str, ...] = ()
-    evidence_assessment: str | None = None
-    assessment_basis_refs: tuple[str, ...] = ()
+    evidence_assessment: EvidenceAssessment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,11 +363,6 @@ class EpistemicState:
                 if isinstance(hypothesis, dict)
                 else getattr(hypothesis, "evidence_assessment", None)
             )
-            assessment_basis_refs = (
-                tuple(hypothesis.get("assessment_basis_refs", ()))
-                if isinstance(hypothesis, dict)
-                else tuple(getattr(hypothesis, "assessment_basis_refs", ()))
-            )
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
@@ -390,7 +384,6 @@ class EpistemicState:
                 or previous.most_specific_localization != most_specific_localization
                 or previous.alternative_to != alternative_to
                 or previous.evidence_assessment != evidence_assessment
-                or previous.assessment_basis_refs != assessment_basis_refs
             )
             if track is None:
                 track = _HypothesisTrack(ref=ref, first_revision=revision)
@@ -416,7 +409,6 @@ class EpistemicState:
                     most_specific_localization=most_specific_localization,
                     alternative_to=alternative_to,
                     evidence_assessment=evidence_assessment,
-                    assessment_basis_refs=assessment_basis_refs,
                     revision=revision,
                 )
                 track.history.append(snapshot)
@@ -700,7 +692,6 @@ class EpistemicState:
                 most_specific_localization=track.current.most_specific_localization,
                 alternative_to=track.current.alternative_to,
                 evidence_assessment=track.current.evidence_assessment,
-                assessment_basis_refs=track.current.assessment_basis_refs,
                 audits=tuple(
                     HypothesisAssessmentAudit(
                         revision=audit.revision,
@@ -771,17 +762,3 @@ class EpistemicState:
     @property
     def hypothesis_refs(self) -> tuple[str, ...]:
         return tuple(sorted(self._hypotheses))
-
-
-def hypothesis_goal_matches(
-    hypothesis: HypothesisStateSummary, assignment: VerificationAssignment,
-) -> bool:
-    """Fail closed until a Host-owned, versioned semantic binding is available.
-
-    Matching agent-authored text, localization and device names does not establish
-    that an assessment covers the hypothesis. The current records carry no trusted
-    equivalence decision linking the hypothesis revision to this goal, its full
-    scope and the basis of that decision. Fresh assessment material alone cannot
-    supply that missing binding.
-    """
-    return False

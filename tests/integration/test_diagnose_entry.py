@@ -38,6 +38,8 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
 from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.network.adapters.containerlab import ContainerlabReadGateway
+from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteResponse
 from anthill.network.environment import LabEnvironment
 
 LAB = "ebgp-evidence-p0"
@@ -97,6 +99,38 @@ def scenario(*, present: bool) -> dict[str, object]:
         "inspect": {"stdout": inspect_row()},
         "exec": {"stdout": route_json(present=present)},
     }
+
+
+@pytest.fixture
+def route_checker_input(monkeypatch):
+    """Supply typed exact-prefix evidence at the adapter boundary for Checker tests.
+
+    The production Containerlab adapter archives stdout. This fixture provides the
+    separate typed input that formal route verification requires.
+    """
+    original = ContainerlabReadGateway.read
+
+    async def read(adapter, request):
+        observation = await original(adapter, request)
+        if request.operation != READ_BGP_ROUTE or observation.status.value != "SUCCEEDED":
+            return observation
+        assert not observation.truncated
+        assert request.scope.table == "loc_rib"
+        assert request.args["prefix"] == PREFIX
+        assert request.device == "CE"
+        payload = BgpRouteResponse.model_validate({
+            "scope": {"device": request.device, **request.scope.model_dump(exclude_none=True),
+                      **request.args},
+            "routes": [], "completeness": "COMPLETE",
+            "config_epoch": observation.payload["config_epoch"],
+            "state_epoch": observation.payload["state_epoch"],
+        })
+        return observation.model_copy(update={
+            "normalization_status": "READY",
+            "payload": payload.model_dump(mode="json"),
+        })
+
+    monkeypatch.setattr(ContainerlabReadGateway, "read", read)
 
 
 def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path) -> Path:
@@ -833,6 +867,8 @@ from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.discovery_state import DiscoveryAttemptStatus
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.entrypoints.cli import main
+from anthill.network.adapters.containerlab import ContainerlabReadGateway
+from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteResponse
 from anthill.network.environment import LabEnvironment
 
 phase, marker, *arguments = sys.argv[1:]
@@ -1137,6 +1173,7 @@ def test_stale_discovery_worker_cannot_commit_after_another_scope_update(
 async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
     tmp_path: Path,
     fake_docker,
+    route_checker_input,
     monkeypatch: pytest.MonkeyPatch,
     try_invalid_assessment: bool,
     force_no_progress: bool,
@@ -1319,6 +1356,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
 async def test_goal_reference_repair_and_result_reuse(
     tmp_path: Path,
     fake_docker,
+    route_checker_input,
     monkeypatch: pytest.MonkeyPatch,
     invalidate_before_reuse: bool,
     invalid_goal_field: str,

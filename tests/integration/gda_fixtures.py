@@ -12,8 +12,6 @@ def diagnosis_response(payload, data):
         for original in response["hypotheses"]:
             update = {**original}
             assessment = update.pop("assessment", None)
-            update.pop("evidence_assessment", None)
-            update.pop("assessment_basis_refs", None)
             if assessment == "WEAKENED":
                 update.setdefault("investigation_priority", "DEPRIORITIZED")
             if update.get("explanation_status") == "CONTRADICTED":

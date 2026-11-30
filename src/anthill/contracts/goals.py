@@ -19,7 +19,6 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scopes import InvestigationScope
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
-AssessmentTier = Literal[1, 2, 3]
 CausalScope = Literal[
     "POSSIBLE_CAUSE", "ACTUAL_FAULT_CONTRIBUTION", "PRIMARY_CAUSE", "SOLE_CAUSE",
     "REPAIR_SUFFICIENCY",
@@ -92,51 +91,9 @@ def _validate_goal_fields(
         )
 
 
-def validate_assessment_scope_fields(
-    *,
-    assessment_tier: AssessmentTier | None,
-    assessment_scope: str | None,
-    causal_scope: CausalScope | None,
-    assessment_conjuncts: tuple[str, ...],
-) -> None:
-    if (assessment_tier is None) != (assessment_scope is None):
-        raise PydanticCustomError(
-            "verification_assessment_class_incomplete",
-            "Set assessment_tier and assessment_scope together, or omit both for a formal goal.",
-        )
-    if (assessment_tier == 3) != (causal_scope is not None):
-        raise PydanticCustomError(
-            "verification_causal_scope_mismatch",
-            "Use causal_scope only with assessment_tier 3 and set both for a causal assessment.",
-        )
-    if assessment_conjuncts and (
-        assessment_tier not in {1, 2}
-        or len(set(assessment_conjuncts)) != len(assessment_conjuncts)
-        or len(assessment_conjuncts) < 2
-        or any(" AND " in clause for clause in assessment_conjuncts)
-    ):
-        raise PydanticCustomError(
-            "verification_assessment_conjuncts",
-            "Use distinct Tier 1 or 2 clauses, or omit assessment_conjuncts.",
-        )
-
-
 class _AssessmentGoal(StrictModel):
-    assessment_tier: AssessmentTier | None = None
     assessment_scope: Ref | None = None
     causal_scope: CausalScope | None = None
-    assessment_conjuncts: tuple[Ref, ...] = Field(default=(), max_length=8)
-
-    @model_validator(mode="after")
-    def validate_assessment_scope(self) -> Self:
-        validate_assessment_scope_fields(
-            assessment_tier=self.assessment_tier,
-            assessment_scope=self.assessment_scope,
-            causal_scope=self.causal_scope,
-            assessment_conjuncts=self.assessment_conjuncts,
-        )
-        return self
-
 
 class VerificationGoalProposal(_AssessmentGoal):
     """Agent-facing verification proposal; Host binds internal IDs, scope, and revision."""
@@ -201,10 +158,8 @@ class VerificationGoalProposal(_AssessmentGoal):
             parent_goal_ref=self.parent_goal_ref,
             route_input_evidence_ref=self.route_input_evidence_ref,
             route_input_finding_ref=self.route_input_finding_ref,
-            assessment_tier=self.assessment_tier,
             assessment_scope=self.assessment_scope,
             causal_scope=self.causal_scope,
-            assessment_conjuncts=self.assessment_conjuncts,
         )
 
 
@@ -412,12 +367,10 @@ PremiseRole = Literal[
     "MECHANISM_WITNESS",
     "RIVAL_EXPLANATION",
 ]
-PremiseNecessity = Literal["NECESSARY", "SUFFICIENT_BRANCH", "AUXILIARY"]
 RivalRelation = Literal["DEFEATER", "ALTERNATIVE", "CO_CONTRIBUTOR"]
 RivalDisposition = Literal[
     "REFUTED", "WEAKENED", "UNRESOLVED", "UNOBSERVABLE", "MAY_COEXIST", "SCOPE_NARROWED",
 ]
-LocalAssessmentJudgment = Literal["SUPPORTED", "REFUTED", "UNRESOLVED"]
 
 
 class ClaimProposal(StrictModel):
@@ -439,19 +392,13 @@ class AssessmentPremise(StrictModel):
 
     statement: ProposalText
     premise_role: PremiseRole = "FACTUAL"
-    necessity: PremiseNecessity = "NECESSARY"
-    alternative_group: ProposalText | None = None
-    assessment: LocalAssessmentJudgment
+    assessment: EvidenceAssessment
     conclusion_scope: ProposalText | None = None
-    tier: AssessmentTier | None = None
     causal_scope: CausalScope | None = None
     rival_relation: RivalRelation | None = None
     rival_disposition: RivalDisposition | None = None
     requires_premise_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     finding_claim: AtomicClaim | None = None
-    witness_kind: Literal["EVENT", "TRANSITION", "PROPAGATION", "COMBINATION", "EXPERIMENT"] | None = None
-    relative_contribution: ProposalText | None = None
-    coverage_explanation: ProposalText | None = None
     absence_domain: ProposalText | None = None
     basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
@@ -465,29 +412,12 @@ class AssessmentPremise(StrictModel):
 
     @model_validator(mode="after")
     def unique_refs(self) -> Self:
-        if (self.tier == 3) != (self.causal_scope is not None):
-            raise PydanticCustomError(
-                "verification_assessment_causal_scope",
-                "Tier 3 requires an explicit causal assertion scope", {"field": "causal_scope"},
-            )
-        if (self.necessity == "SUFFICIENT_BRANCH") != (self.alternative_group is not None):
-            raise PydanticCustomError(
-                "verification_assessment_alternative_group",
-                "Only branch premises belong to an alternative_group", {"field": "alternative_group"},
-            )
         if self.premise_role != "RIVAL_EXPLANATION" and (
             self.rival_relation is not None or self.rival_disposition is not None
         ):
             raise PydanticCustomError(
                 "verification_assessment_rival_role",
                 "Rival metadata requires a RIVAL_EXPLANATION premise", {"field": "role"},
-            )
-        if self.premise_role != "MECHANISM_WITNESS" and (
-            self.witness_kind is not None or self.relative_contribution is not None
-        ):
-            raise PydanticCustomError(
-                "verification_assessment_witness_role",
-                "Witness metadata requires a MECHANISM_WITNESS premise", {"field": "role"},
             )
         for field, refs in (
             ("requires_premise_refs", self.requires_premise_refs),
@@ -508,17 +438,13 @@ class AssessmentPremise(StrictModel):
         return self
 
 
-class AssessmentProposal(AssessmentPremise):
-    """Persisted proposal. Older records may carry a redundant Goal identity."""
-
-    goal_id: ProposalText | None = None
-
-
 class DirectAssessment(StrictModel):
-    """Answer the assigned simple proposition using delivered material."""
+    """Assess the exact assigned proposition using delivered material."""
 
-    assessment: LocalAssessmentJudgment
+    assessment: EvidenceAssessment
+    absence_domain: ProposalText | None = None
     basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    requires_premise_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
@@ -534,7 +460,7 @@ class AssessmentRecord(StrictModel):
     authority: Literal["agent"] = "agent"
     case_revision: int = Field(strict=True, ge=0)
     scope_revision: int = Field(strict=True, ge=0)
-    proposal: AssessmentProposal
+    proposal: AssessmentPremise
     checker_id: None = None
     admitted_at: AwareDatetime
     premise_id: Ref | None = None
@@ -650,10 +576,8 @@ VerificationAction = Annotated[
 class GoalAnalysis(StrictModel):
     """Verifier's explicit interpretation of the unchanged assigned proposition."""
 
-    assessment_tier: AssessmentTier | None = None
     assessment_scope: Ref | None = None
     causal_scope: CausalScope | None = None
-    assessment_conjuncts: tuple[Ref, ...] = Field(default=(), max_length=8)
     rationale: Ref
 
 
@@ -667,7 +591,7 @@ class VerificationTurnProposal(StrictModel):
 
 
 class GoalAssessment(StrictModel):
-    """Host calculation over admitted Agent judgments and a current material snapshot."""
+    """Current Agent judgment, when submitted and applicable, with Host provenance."""
 
     case_id: Ref
     goal_id: Ref
@@ -677,11 +601,10 @@ class GoalAssessment(StrictModel):
     scope_revision: int
     statement: Ref
     scope: Ref | None = None
-    tier: AssessmentTier | None = None
     causal_scope: CausalScope | None = None
-    status: EvidenceAssessment
+    # Null represents the absence of an applicable Agent judgment.
+    status: EvidenceAssessment | None
     authority: Literal["agent"] = "agent"
-    rule_version: Ref = "SEA-A3.1"
     plan_revision: int
     plan_assessment_refs: tuple[Ref, ...] = ()
     applicable_assessment_refs: tuple[Ref, ...] = ()
@@ -690,27 +613,12 @@ class GoalAssessment(StrictModel):
     observation_epochs: dict[str, tuple[str | None, str | None]] = Field(default_factory=dict)
     material_observation_refs: dict[str, str] = Field(default_factory=dict)
     excluded_assessments: dict[str, tuple[str, ...]] = Field(default_factory=dict)
-    premise_states: dict[str, LocalAssessmentJudgment] = Field(default_factory=dict)
-    supported_required_refs: tuple[Ref, ...] = ()
-    refuted_required_refs: tuple[Ref, ...] = ()
-    unresolved_required_refs: tuple[Ref, ...] = ()
-    relevant_premise_refs: tuple[Ref, ...] = ()
-    investigation_premise_refs: tuple[Ref, ...] = ()
-    branch_states: dict[str, LocalAssessmentJudgment] = Field(default_factory=dict)
-    selected_branch: Ref | None = None
-    witness_refs: tuple[Ref, ...] = ()
-    rival_status: dict[str, str] = Field(default_factory=dict)
-    current_conflict_refs: tuple[Ref, ...] = ()
-    blocking_conflict_refs: tuple[Ref, ...] = ()
-    conflict_reasons: dict[str, tuple[str, ...]] = Field(default_factory=dict)
-    formal_basis: dict[str, str] = Field(default_factory=dict)
-    formal_status: Literal["UNKNOWN"] = "UNKNOWN"
     reason_codes: tuple[Ref, ...] = ()
     limitations: tuple[Ref, ...] = ()
-
+    explanation: Ref | None = None
 
 class AssessmentStop(StrictModel):
-    kind: Literal["SUFFICIENT", "REFUTATION", "EPISTEMIC", "RESOURCE"]
+    kind: Literal["EPISTEMIC", "RESOURCE"]
     reason_code: Ref
 
 
@@ -721,7 +629,6 @@ class InvestigationFeedback(StrictModel):
 
 
 class InvestigationProgress(StrictModel):
-    gap_refs: tuple[Ref, ...] = ()
     gap_codes: tuple[Ref, ...] = ()
     assessment_stop: AssessmentStop | None = None
     recent_changes: tuple[Ref, ...] = ()
@@ -760,7 +667,6 @@ class VerificationReport(VerificationGoalResult):
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
     accepted_assessments: tuple[AssessmentRecord, ...] = ()
     current_assessment_refs: tuple[Ref, ...] = ()
-    conflicting_premise_refs: tuple[Ref, ...] = ()
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
     open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"
     goal_analysis: GoalAnalysis | None = None

@@ -181,7 +181,8 @@ def test_hypothesis_patch_does_not_inherit_formal_support():
     assert row.finding_refs == ()
     assert resolved.action.reason == "More evidence is needed."
     schema = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
-    assert {"assessment", "assessment_basis_refs", "evidence_assessment"}.isdisjoint(schema)
+    assert {"assessment", "assessment_basis_refs"}.isdisjoint(schema)
+    assert schema["evidence_assessment"]
 
 
 def test_af3_partial_shared_roots_preserve_lineage_dependency() -> None:
