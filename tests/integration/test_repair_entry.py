@@ -7,7 +7,7 @@ from collections import deque
 
 import pytest
 from test_direct_conclude_e2e import DirectConclusionModel
-from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app
+from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app, inspect_stdout
 
 from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.policies.resolution import HostPolicy
@@ -32,6 +32,8 @@ NEIGHBOR_CAPTURE = json.dumps({"padding": "x" * 4200, "neighbor": "archived-peer
 
 
 class ConfigDiagnosis(DirectConclusionModel):
+    inspect_call = 3
+
     async def propose(self, role, instructions, payload, schema):
         if role == "diagnosis.general" and self.calls < 2:
             self.calls += 1
@@ -56,6 +58,9 @@ class ConfigDiagnosis(DirectConclusionModel):
         proposal = await super().propose(role, instructions, payload, schema)
         if role != "diagnosis.general":
             return proposal
+        if proposal.action.kind == "INSPECT_EVIDENCE":
+            evidence = payload["context_pack"]["evidence_summary"][0]
+            return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "route-map")})
         body = proposal.model_dump(mode="json")
         body["action"]["anchors"][0].update({
             "kind": "CONFIGURATION", "contribution": "Observed import policy",

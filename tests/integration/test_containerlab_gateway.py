@@ -207,7 +207,7 @@ async def test_peer_summary_reads_container_frr_cli(tmp_path, fake_docker, monke
     observation = await session.adapter().read(request)
 
     assert observation.status is ObservationStatus.SUCCEEDED, observation.payload
-    assert observation.normalization_status == "NOT_ATTEMPTED"
+    assert observation.normalization_status == "READY"
     stdout = next(ref for ref in observation.raw_output_refs if ref.stream == "stdout")
     assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes).data == (
         summary_json().encode()
@@ -321,7 +321,7 @@ async def test_command_timeout_is_not_reported_as_absence(
 
     assert observation.status is ObservationStatus.TIMED_OUT
     assert observation.error_code == "COMMAND_TIMEOUT"
-    assert set(observation.payload) == {"command", "config_epoch", "state_epoch"}
+    assert set(observation.payload) == {"command", "config_epoch", "state_epoch", "capture_scope"}
 
 
 async def test_unreachable_engine_is_configured_failure(fake_docker) -> None:
@@ -482,3 +482,35 @@ async def test_transport_archives_actual_capture(
         }
         assert all(ref.capture_complete is True for ref in observation.raw_output_refs)
         assert len(output_store.digests()) == (2 if mode == "opaque" else 1)
+
+
+@pytest.mark.parametrize(("warning", "error"), [
+    ("No such neighbor in this view/vrf", "BGP_PEER_VIEW_UNAVAILABLE"),
+    ("Inbound soft reconfiguration not enabled", "BGP_PRE_POLICY_VIEW_UNAVAILABLE"),
+])
+async def test_frr_warning_is_archived_without_route_evidence(tmp_path, monkeypatch, fake_docker, warning, error):
+    from anthill.evidence.interpreter import ObservationInterpreter
+    from anthill.network.raw_outputs import RawOutputStore
+
+    wire = json.dumps({"warning": warning})
+    fake_docker.configure(scenario(stdout=wire))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    )
+    archive = RawOutputStore(tmp_path / "raw", "case-1")
+    session = (await environment.connect()).with_raw_outputs(archive)
+    request = route_request(
+        scope=ReadScope(vrf="default", afi_safi="ipv4", table="adj_rib_in_pre_policy"),
+        args={"prefix": "10.10.10.0/24", "peer": "192.0.2.6"},
+    )
+    observation = await session.adapter().read(request)
+    result = ObservationInterpreter(containerlab_capabilities()).interpret_result(request, observation)
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.normalization_status == "UNSUPPORTED"
+    assert observation.normalization_error == error
+    assert result.status.value == "UNSUPPORTED" and not result.records and result.coverage is None
+    assert observation.payload["capture_scope"]["capture"] == "PEER_VIEW"
+    assert observation.payload["capture_scope"]["capture_prefix"] is None
+    assert observation.payload["capture_scope"]["requested_prefix"] == "10.10.10.0/24"
+    stdout = next(row for row in observation.raw_output_refs if row.stream == "stdout")
+    assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes).data == wire.encode()

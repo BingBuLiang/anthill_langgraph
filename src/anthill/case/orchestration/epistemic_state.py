@@ -73,6 +73,7 @@ def project_hypothesis_basis(
     """Attenuate the current view while keeping accepted revisions intact."""
     ref_fields = ("finding_refs", "supported_findings", "conflicting_findings", "evidence_refs", "span_refs")
     refs = {ref for field in ref_fields for ref in getattr(row, field)}
+    refs.update(ref for basis in (*row.supports, *row.conflicts) for ref in basis.basis_ids)
     current = {ref for ref in refs if is_current(ref)}
     lost = refs - current
     if not lost:

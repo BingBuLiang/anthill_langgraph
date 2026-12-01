@@ -450,7 +450,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
 
     # An anchor may cite a different current record than the hypothesis itself.
     anchor = turn.decision_proposal.anchors[0].model_copy(
-        update={"evidence_ref": binding.evidence_id}
+        update={"evidence_ref": binding.evidence_id, "subject_key": binding.subject_key}
     )
     anchor_turn = turn.model_copy(update={
         "decision_proposal": turn.decision_proposal.model_copy(update={"anchors": (anchor,)})

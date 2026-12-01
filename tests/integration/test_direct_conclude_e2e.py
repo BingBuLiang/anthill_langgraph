@@ -2,7 +2,7 @@
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-from test_p4_a_1_vertical_slices import _app
+from test_p4_a_1_vertical_slices import _app, inspect_stdout
 from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -23,6 +23,8 @@ class DirectConclusionModel:
         self.prior = prior
         self.roles = []
         self.evidence_id = None
+
+    inspect_call = 2
 
     async def propose(self, role, instructions, payload, schema):
         self.roles.append(role)
@@ -47,19 +49,22 @@ class DirectConclusionModel:
         pack = payload["context_pack"]
         assert pack.get("evidence_summary"), (pack, payload.get("admission_feedback"))
         evidence = pack["evidence_summary"][0]
+        if self.calls == self.inspect_call:
+            query = "ospf" if self.cli else "10.10.10.0/24"
+            return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], query)})
         self.evidence_id = evidence["evidence_id"]
         hyp = {
             "ref": "H", "mechanism": "The route is present", "rationale": "CE reports the route",
             "fault_targets": ["CE"],
             "supports": [{"meaning": "The observed route", "basis_ids": [self.evidence_id]}],
         }
-        if self.prior and self.calls == 2:
+        if self.prior and self.calls == 3:
             return schema.model_validate({
                 "hypotheses": [hyp], "action": {"kind": "LOAD_SKILL", "request": {
                     "query": "BGP", "purpose": "Context",
                 }},
             })
-        if self.invalid and self.calls > 2:
+        if self.invalid and self.calls > 3:
             return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Invalid basis"}})
         basis = "ev:missing" if self.invalid else self.evidence_id
         return schema.model_validate({"hypotheses": [] if self.prior else [hyp], "action": {
@@ -133,7 +138,7 @@ async def test_invalid_decision_evidence_is_rejected(tmp_path):
 async def test_selected_refuted_hypothesis_cannot_complete_case(tmp_path):
     class ContradictoryConclusion(DirectConclusionModel):
         async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.general" and self.calls == 2:
+            if role == "diagnosis.general" and self.calls == 3:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "SELECTED_HYPOTHESIS_REFUTED"
                 assert "H" in feedback["reason"] and "ABSTAIN" in feedback["reason"]
@@ -141,7 +146,7 @@ async def test_selected_refuted_hypothesis_cannot_complete_case(tmp_path):
                     "kind": "ABSTAIN", "reason": "The selected mechanism was refuted.",
                 }})
             turn = await super().propose(role, instructions, payload, schema)
-            if role == "diagnosis.general" and self.calls == 2:
+            if role == "diagnosis.general" and self.calls == 3:
                 data = turn.model_dump(mode="json")
                 data["action"]["alternatives"] = [{
                     "hypothesis_ref": "H", "disposition": "REFUTED",
@@ -169,7 +174,7 @@ async def test_reachability_conclusion_keeps_open_downstream_question(tmp_path):
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return schema.model_validate({})
-            if self.calls == 2:
+            if self.calls == 3:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "REACHABILITY_PATH_QUESTIONS_OPEN"
                 assert feedback["open_path_questions"][0]["target_objects"] == ["ISP"]
@@ -177,7 +182,7 @@ async def test_reachability_conclusion_keeps_open_downstream_question(tmp_path):
                     "kind": "ABSTAIN", "reason": "The downstream forwarding state is unknown.",
                 }})
             turn = await super().propose(role, instructions, payload, schema)
-            if self.calls == 2:
+            if self.calls == 3:
                 data = turn.model_dump(mode="json")
                 data["action"]["explained_symptoms"] = ["symptom-1"]
                 data["critical_unknowns"] = [{
@@ -240,3 +245,27 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, load_skill):
     vrrp_refs = [ref for delivery in deliveries for ref in delivery["knowledge_refs"]
                  if ref.startswith("diagnostic.vrrp:SKILL@")]
     assert bool(vrrp_refs) is load_skill
+
+
+async def test_route_capture_cannot_be_used_as_configuration_anchor(tmp_path):
+    class MissingConfiguration(DirectConclusionModel):
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.general" and self.calls == 3:
+                assert payload["admission_feedback"]["code"] == "CONFIGURATION_ANCHOR_SOURCE_REQUIRED"
+                return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "No configuration sampled."}})
+            proposal = await super().propose(role, instructions, payload, schema)
+            if role == "diagnosis.general" and proposal.action.kind == "CONCLUDE":
+                data = proposal.model_dump(mode="json")
+                data["action"]["anchors"][0]["kind"] = "CONFIGURATION"
+                return schema.model_validate(data)
+            return proposal
+
+    app, _ = _app(tmp_path, MissingConfiguration())
+    result = await app.start(StartDiagnosisCommand(
+        case_id="case:route-anchor", scenario_id="scenario:direct", question="Does CE have the route?",
+        requested_read_devices=("CE",),
+    ))
+    assert result.status is CaseStatus.ABSTAINED
+    assert result.diagnosis_result is None
+    [rejection] = event_rows(result, "diagnosis_turn_rejected")
+    assert rejection["admission_issue"]["code"] == "CONFIGURATION_ANCHOR_SOURCE_REQUIRED"

@@ -26,8 +26,11 @@ ReadRequest
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
+
+from pydantic import ValidationError
 
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
@@ -39,6 +42,7 @@ from anthill.contracts.observations import (
     RawOutputRef,
 )
 from anthill.evidence.observations import ObservationRecord
+from anthill.network.capabilities import BgpPeerResponse
 from anthill.network.cli_policy import (
     DEFAULT_CLI_SAFETY_POLICY,
     FRR_PLATFORM,
@@ -52,7 +56,13 @@ from anthill.network.containerlab import (
     LabSnapshot,
     is_frr_image,
 )
-from anthill.network.frr import compile_read
+from anthill.network.frr import (
+    READ_BGP_PEER,
+    READ_BGP_PEER_STATUS,
+    READ_BGP_ROUTE,
+    READ_IP_ROUTE,
+    compile_read,
+)
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 _EXCERPT_BYTES = 4096
@@ -147,7 +157,10 @@ class ContainerlabReadGateway:
                 started_at=started, query_dispatched=query_dispatched,
             )
 
-        return self._capture_record(request, capture, {"command": command.command}, started)
+        payload = {"command": command.command}
+        if request.operation in {READ_BGP_ROUTE, READ_IP_ROUTE}:
+            payload["capture_scope"] = command.capture_scope()
+        return self._capture_record(request, capture, payload, started)
 
     async def _read_cli(self, request: ReadRequest, device: str) -> ObservationRecord:
         """Execute an admitted general-purpose FRR CLI read without a business Parser."""
@@ -224,15 +237,74 @@ class ContainerlabReadGateway:
             if refs and self.raw_outputs is not None:
                 archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
 
+        normalization: NormalizationStatus = (
+            "UNSUPPORTED" if request.operation == READ_CLI else "NOT_ATTEMPTED"
+        )
+        normalization_error = "RAW_CLI_UNPARSED" if request.operation == READ_CLI else None
+        route_view = request.operation in {READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_BGP_ROUTE, READ_IP_ROUTE}
+        cli_route_view = (
+            request.operation == READ_CLI and payload.get("output_format") == "json"
+            and payload.get("command_family") in {"bgp_summary", "bgp_neighbors", "ip_route", "ipv6_route"}
+        )
+        if status == ObservationStatus.SUCCEEDED and (route_view or cli_route_view):
+            try:
+                result = json.loads(capture.stdout)
+            except (ValueError, RecursionError):
+                result = None
+            if isinstance(result, dict):
+                warning = result.get("warning")
+                if isinstance(warning, str) and warning.strip():
+                    normalized_warning = warning.casefold()
+                    normalization, normalization_error = "UNSUPPORTED", (
+                        "BGP_PRE_POLICY_VIEW_UNAVAILABLE" if "soft reconfiguration" in normalized_warning
+                        else "BGP_PEER_VIEW_UNAVAILABLE" if "no such neighbor" in normalized_warning
+                        else "DEVICE_QUERY_WARNING"
+                    )
+                elif request.operation == READ_BGP_PEER_STATUS:
+                    peer_data = self._peer_summary(request, result, payload)
+                    if peer_data is not None:
+                        payload, normalization = peer_data, "READY"
+
         return self._record(
             request, status, error, payload, truncated=capture.truncated,
             query_dispatched=True, started_at=started, exit_code=capture.exit_code,
             raw_archive_status=archive_status, raw_archive_error=archive_error,
-            raw_output_refs=refs, normalization_status=(
-                "UNSUPPORTED" if request.operation == READ_CLI else "NOT_ATTEMPTED"
-            ),
-            normalization_error="RAW_CLI_UNPARSED" if request.operation == READ_CLI else None,
+            raw_output_refs=refs, normalization_status=normalization,
+            normalization_error=normalization_error,
         )
+
+    @staticmethod
+    def _peer_summary(request: ReadRequest, result: dict, payload: dict) -> dict | None:
+        peers = result.get("peers")
+        if (
+            request.scope.afi_safi not in {"ipv4", "ipv6"}
+            or result.get("vrfName") != request.scope.vrf
+            or not request.scope.vrf or not isinstance(peers, dict)
+            or any(not isinstance(row, dict) for row in peers.values())
+        ):
+            return None
+        try:
+            summary = BgpPeerResponse.model_validate({
+                "vrf": request.scope.vrf,
+                "afi_safi": f"{request.scope.afi_safi}-unicast",
+                "peers": [
+                    {"peer": address, "remote_as": row.get("remoteAs"), "state": row.get("state")}
+                    for address, row in peers.items()
+                ],
+                "total_peers": result.get("totalPeers"),
+                "displayed_peers": result.get("displayedPeers"),
+                "local_as": result.get("as", result.get("localAS")),
+                "router_id": result.get("routerId"),
+                "config_epoch": payload.get("config_epoch"),
+                "state_epoch": payload.get("state_epoch"),
+                "completeness": (
+                    "COMPLETE" if len(peers) == result.get("totalPeers") == result.get("displayedPeers")
+                    else "PARTIAL"
+                ),
+            })
+        except ValidationError:
+            return None
+        return summary.model_dump(mode="json")
 
     def _archive(self, capture: Capture) -> tuple[RawOutputRef, ...]:
         if self.raw_outputs is None or not capture.streams_observed:

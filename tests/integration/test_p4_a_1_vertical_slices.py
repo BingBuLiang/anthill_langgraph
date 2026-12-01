@@ -32,13 +32,21 @@ BGP_ROUTE_OUT = json.dumps({
 })
 
 
-def _fake_docker(tmp_path: Path) -> Path:
+IMPORT_CONFIG = (
+    "router bgp 65000\n neighbor 192.0.2.6 route-map IMPORT in\n"
+    "route-map IMPORT deny 10\n match ip address prefix-list BLOCKED\n"
+    "ip prefix-list BLOCKED permit 10.10.10.0/24\n"
+)
+
+
+def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG) -> Path:
     script = tmp_path / "fake_docker_p4a1.py"
     script.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"CE_IF = {CE_IF_OUT!r}\n"
         f"BGP_ROUTE = {BGP_ROUTE_OUT!r}\n"
+        f"CONFIG = {config!r}\n"
         "args = sys.argv[1:]\n"
         "if '--host' in args:\n"
         "    idx = args.index('--host')\n"
@@ -63,6 +71,10 @@ def _fake_docker(tmp_path: Path) -> Path:
         "        sys.stdout.write(CE_IF)\n"
         "    elif '10.10.10.0/24' in cli:\n"
         "        sys.stdout.write(BGP_ROUTE)\n"
+        "    elif 'running-config' in cli:\n"
+        "        sys.stdout.write(CONFIG)\n"
+        "    elif 'ospf neighbor' in cli:\n"
+        "        sys.stdout.write(json.dumps({'ospf': {'192.0.2.1': 'Full'}}))\n"
         "    else:\n"
         "        sys.stdout.write('{}')\n"
         "    sys.exit(0)\n"
@@ -73,8 +85,8 @@ def _fake_docker(tmp_path: Path) -> Path:
     return script
 
 
-def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, validate_conclusion=None):
-    docker = _fake_docker(tmp_path)
+def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, validate_conclusion=None, config=IMPORT_CONFIG):
+    docker = _fake_docker(tmp_path, config=config)
     store = SQLiteDomainStore(tmp_path / "case.db")
     env = LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1", docker_cli=str(docker))
     app = VerificationCaseApplication(
@@ -93,6 +105,13 @@ def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, valid
         },
     )
     return app, store
+
+
+def inspect_stdout(observation_id, query='"'):
+    return {"kind": "INSPECT_EVIDENCE", "request": {
+        "operation": "search", "query": query, "stream": "stdout",
+        "observation_ids": [observation_id],
+    }}
 
 
 class DirectRouteModel:
@@ -119,9 +138,11 @@ class DirectRouteModel:
                 "args": {"prefix": "10.10.10.0/24"}, "purpose": "Inspect CE route",
             }}})
         pack = payload["context_pack"]
-        if self.calls > 2 or not pack.get("evidence_summary"):
+        if self.calls > 3 or not pack.get("evidence_summary"):
             return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "No usable basis."}})
         evidence = pack["evidence_summary"][0]
+        if self.calls == 2:
+            return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
         self.evidence_id = evidence["evidence_id"]
         hypothesis = {
             "ref": "H", "mechanism": "The route is present", "rationale": "CE reports the route",

@@ -362,6 +362,8 @@ def build_explanation_graph(
     evidence_origins: dict[str, str] = {}
     span_origins: dict[str, str] = {}
     span_rows = {str(row.get("span_id")): row for row in spans}
+    assessment_records = tuple(assessment_records)
+    assessment_ids = {row.assessment_id for row in assessment_records}
     hypotheses = tuple(hypotheses)
     interpretation_history = tuple(interpretation_history)
     projected_assessments = {row["assessment"]["goal_id"]: row for row in open_assessments}
@@ -571,6 +573,8 @@ def build_explanation_graph(
                         basis_kind = "evidence"
                     elif basis_ref in span_ids:
                         basis_kind = "evidence_span"
+                    elif basis_ref in assessment_ids:
+                        basis_kind = "assessment_record"
                     else:
                         continue
                     edges.append(ExplanationEdge(
@@ -838,8 +842,6 @@ def build_explanation_graph(
                     current=bool(row.get("binding_current", False)),
                     kind=ExplanationEdgeKind.INFORMED_BY,
                 )
-    assessment_records = tuple(assessment_records)
-    assessment_ids = {row.assessment_id for row in assessment_records}
     prior_premises: dict[tuple[str, str], str] = {}
     for record in sorted(assessment_records, key=lambda row: row.plan_revision):
         ref = record.assessment_id

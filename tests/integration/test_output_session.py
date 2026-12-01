@@ -40,7 +40,7 @@ class Adapter:
 
 
 @pytest.mark.parametrize("size", [4, 16383, 16384, 16385])
-async def test_session_idempotency_and_bounded_output(tmp_path, size):
+async def test_session_idempotency_and_archived_output(tmp_path, size):
     archive = RawOutputStore(tmp_path / "raw", "case-1")
     adapter = Adapter(archive, b"x" * size)
     case = CaseRecord(case_id="case-1", task=TaskContract(
@@ -55,9 +55,9 @@ async def test_session_idempotency_and_bounded_output(tmp_path, size):
     first, second = await asyncio.gather(session.read(request), session.read(request))
     assert first == second and adapter.calls == 1
     assert len(store.all_for_case("case-1")) == 1
-    output = first.payload["output"]["stdout"]
-    assert ("text" in output) == (size < 16384)
-    assert output["digest"] == first.raw_output_refs[0].digest
+    assert "output" not in first.payload
+    stdout = next(ref for ref in first.raw_output_refs if ref.stream == "stdout")
+    assert stdout.captured_bytes == size
     reloaded = OutputSession(adapter, case=case, capabilities=CapabilityRegistry([]),
         observations=InMemoryObservationStore(), permissions=ReadPermissionPolicy({READ_CLI}),
         cli_policy=Policy(), raw_outputs=RawOutputStore(tmp_path / "raw", "case-1"))

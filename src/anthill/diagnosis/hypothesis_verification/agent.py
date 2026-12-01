@@ -270,6 +270,7 @@ class HypothesisVerificationAgent:
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
+        decision_impact = goal.expected_decision_impact
 
         def evaluate(
             admission: PlanAdmissionResult, *, internal: bool = False, stopping: bool = False,
@@ -705,6 +706,8 @@ class HypothesisVerificationAgent:
                                 continue
                             checkpoint(adjudicated=True)
                         gaps.add(action.reason)
+                        if action.decision_impact is not None:
+                            decision_impact = action.decision_impact
                         outcome = "STOPPED"
                         stop = ("GOAL_ANSWERED" if self._formal_requested and formal_answered
                                 else "AGENT_STOPPED")
@@ -999,7 +1002,7 @@ class HypothesisVerificationAgent:
             assignment_ref=assignment.assignment_ref,
             status=status,
             answer=stop,
-            decision_impact=goal.expected_decision_impact,
+            decision_impact=decision_impact,
             reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),
             stop_reason=stop,
             rounds=rounds,

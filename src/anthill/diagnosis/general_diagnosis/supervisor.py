@@ -378,7 +378,11 @@ class VerifyOpenAction(_AssessmentGoal):
     """Delegate an open proposition to Hypothesis Verification."""
 
     kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
-    question: ProposalText
+    question: ProposalText = Field(description="Open proposition or knowledge gap for the verifier to investigate using authorized evidence.")
+    expected_decision_impact: ProposalText = Field(
+        default="Determine how this result affects the current diagnosis.", max_length=600,
+        description="Explain which competing explanation, necessary condition or diagnostic choice the result could change.",
+    )
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_refs: tuple[ProposalText, ...] = Field(

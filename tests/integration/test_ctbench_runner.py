@@ -221,12 +221,12 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
 
     class MissingFieldsFirst(DirectConclusionModel):
         async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.general" and self.calls == 2:
+            if role == "diagnosis.general" and self.calls == 3:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "CTBENCH_ANSWER_FIELDS"
                 assert "fault_reason is required" in feedback["reason"]
             turn = await super().propose(role, instructions, payload, schema)
-            if role == "diagnosis.general" and self.calls == 3:
+            if role == "diagnosis.general" and self.calls == 4:
                 data = turn.model_dump(mode="json")
                 data["action"]["anchors"][0].update({
                     "fault_reason": "INTERFACE IP ERROR", "fault_port": "Vlanif120",
@@ -245,7 +245,7 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
         requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert result.diagnosis_result is not None and model.calls == 3
+    assert result.diagnosis_result is not None and model.calls == 4
     assert runner._ctbench_answer(result.diagnosis_result, case.question) == (
         "CE;Vlanif120;interface IP error"
     )

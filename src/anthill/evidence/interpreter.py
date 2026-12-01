@@ -162,8 +162,8 @@ class ObservationInterpreter:
                 status=EvidenceReadStatus.ERROR, error_code=observation.raw_archive_error,
             )
         unparsed = (
-            request.operation == READ_CLI
-            or observation.normalization_status == "NOT_ATTEMPTED"
+            observation.normalization_status == "NOT_ATTEMPTED"
+            or (request.operation == READ_CLI and observation.normalization_error in {None, "RAW_CLI_UNPARSED"})
         )
         if unparsed:
             if observation.status is not ObservationStatus.SUCCEEDED:
@@ -189,6 +189,8 @@ class ObservationInterpreter:
                       "command": request.args.get("command") or observation.payload.get("command"),
                       **({"source_operation": request.operation}
                          if request.operation != READ_CLI else {}),
+                      **({"capture_scope": observation.payload["capture_scope"]}
+                         if "capture_scope" in observation.payload else {}),
                       "raw_output_refs": [ref.model_dump(mode="json")
                                           for ref in observation.raw_output_refs]},
                 coverage=coverage,

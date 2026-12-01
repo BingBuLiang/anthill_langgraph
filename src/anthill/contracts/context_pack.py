@@ -19,6 +19,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
+from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import EvidenceAssessment
 from anthill.contracts.intent import NetworkIntent
@@ -410,7 +411,7 @@ class HypothesisBasis(StrictModel):
     basis_ids: tuple[FocusRef, ...] = Field(
         default=(), max_length=8,
         description=(
-            "Cite current delivered Evidence, Findings, or retained spans with delivered content. "
+            "Cite current delivered Evidence, Findings, retained spans with delivered content, or grounded Claim IDs from the reasoning graph. "
             "Each source keeps its original scope and authority. An observation ID resolves only "
             "when it has a unique current delivered Evidence record. Omit IDs for an untested lead."
         ),
@@ -538,8 +539,8 @@ class ReadFeedback(StrictModel):
     coverage: Coverage | None = None
     evidence_refs: tuple[str, ...] = ()
     error_code: str | None = None
-    known_peer_ips: tuple[str, ...] | None = None
-    known_peer_observation_id: str | None = None
+    capture_scope: dict[str, str | None] | None = None
+    archived_stdout: dict[str, JsonValue] | None = None
     truncated: bool = False
     adapter_calls: int = Field(ge=0, le=1)
     physical_reads: int | None = Field(default=None, ge=0, le=1)
@@ -626,6 +627,7 @@ class ContextPack(StrictModel):
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
+    reasoning_graph: ExplanationGraphSummary | None = None
     scoping_result: ScopingResult | None = None
     path_result: PathResult | None = None
     prior_path_goals: tuple[PathGoal, ...] = ()

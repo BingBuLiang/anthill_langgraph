@@ -78,9 +78,12 @@ async def test_duplicate_direct_cli_read_reuses_existing_observation(tmp_path):
             if self.calls == 2:
                 return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
             feedback = payload["context_pack"]["read_feedback"]
-            assert payload["admission_feedback"] is None
             assert feedback["reused"] is True
             assert feedback["physical_reads"] == 0
+            if self.calls == 3:
+                return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
+            assert payload["admission_feedback"]["code"] == "DIAGNOSIS_READ_ALREADY_OBSERVED"
+            assert payload["admission_feedback"]["existing_observation_id"] == feedback["observation_id"]
             return schema.model_validate({
                 "action": {"kind": "ABSTAIN", "reason": "Already observed."},
             })

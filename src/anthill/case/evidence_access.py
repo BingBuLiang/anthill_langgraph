@@ -13,10 +13,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import (
-    ContextEpochs,
-    EvidenceSummary,
-)
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.errors import (
     BudgetExceeded,
@@ -28,6 +25,7 @@ from anthill.contracts.evidence_access import (
     EvidenceAction,
     EvidenceSpan,
     GetEvidenceAction,
+    GetReasoningGraphAction,
     GetRelationAction,
     ListRelationsAction,
     ReadEvidenceAction,
@@ -36,9 +34,9 @@ from anthill.contracts.evidence_access import (
     SearchEvidenceAction,
     SelectedEvidenceAction,
 )
+from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
-from anthill.network.output_session import INLINE_OUTPUT_BYTES
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
 from anthill.network.relation_projection import RelationProjection
 
@@ -47,7 +45,6 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-INLINE_PROJECTION_BYTES = 32 * 1024
 _TEXT_OPERATIONS = {"search", "read", "retain", "selected"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
@@ -90,6 +87,7 @@ class EvidenceAccess:
         carry_delivered_text: bool = False,
         availability: Callable[[BudgetResource], int] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
+        reasoning_graph: Callable[[tuple[str, ...]], ExplanationGraphSummary] | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -101,6 +99,7 @@ class EvidenceAccess:
         self.seconds = remaining_seconds
         self.persist_budget = persist_budget
         self.relations = relations
+        self.reasoning_graph = reasoning_graph
         self.path_query = path_query
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
@@ -177,81 +176,6 @@ class EvidenceAccess:
             "stream": ref.stream,
             "captured_bytes": ref.captured_bytes,
         }
-
-    def inline_stdout(
-        self, observation_id: str, *, max_bytes: int = INLINE_OUTPUT_BYTES,
-        meter_delivery: bool = False,
-    ) -> str | None:
-        """Project a complete short archive under read authority and scan budget."""
-        if not self.allow_text or self.seconds() <= 0:
-            return None
-        try:
-            row, ref = self._raw_ref(observation_id, "stdout")
-            size = ref.captured_bytes
-            if (row.status is not ObservationStatus.SUCCEEDED or row.truncated
-                    or ref.truncated or not ref.capture_complete
-                    or not 0 < size < INLINE_OUTPUT_BYTES or size > max_bytes):
-                return None
-            quota = {BudgetResource.ARCHIVE_SCAN_BYTES: size}
-            if meter_delivery:
-                quota[BudgetResource.MODEL_RAW_BYTES] = size
-            if any(self.available(resource) < amount for resource, amount in quota.items()):
-                return None
-            call = uuid4().hex
-            self.budget.reserve(call, quota)
-            spent: dict[BudgetResource, int] = {}
-            try:
-                def account(count: int) -> None:
-                    spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
-
-                data = self.store.raw_outputs(self.case().case_id)._verified(
-                    ref.digest, size, account=account,
-                )
-                text = data.decode("utf-8", errors="strict")
-                if meter_delivery:
-                    spent[BudgetResource.MODEL_RAW_BYTES] = size
-            finally:
-                self.budget.commit(call, spent)
-                self.trace.append("evidence_inline_projection", {
-                    "actor": self.actor, "observation_id": observation_id,
-                    "stream": "stdout", "usage": {key.value: value for key, value in spent.items()},
-                }, commit=self.persist_budget)
-            return text
-        except (*_ACCESS_ERRORS, UnicodeDecodeError):
-            return None
-
-    def project_inline_evidence(
-        self, summaries: tuple[EvidenceSummary, ...], observations: Collection[ObservationRecord],
-        *, meter_delivery: bool = False,
-    ) -> tuple[EvidenceSummary, ...]:
-        """Favor recent complete outputs within a fresh per-pack byte budget."""
-        timestamps = {row.observation_id: row.collected_at for row in observations}
-        candidates = [index for index, item in enumerate(summaries)
-                      if item.active and item.fact.get("kind") == "raw_cli"]
-        candidates.sort(
-            key=lambda index: (
-                summaries[index].observation_id in timestamps,
-                timestamps[summaries[index].observation_id].timestamp()
-                if summaries[index].observation_id in timestamps else 0,
-                index,
-            ), reverse=True,
-        )
-        projected = list(summaries)
-        remaining = INLINE_PROJECTION_BYTES
-        for index in candidates:
-            item = projected[index]
-            text = self.inline_stdout(item.observation_id, max_bytes=remaining, meter_delivery=meter_delivery)
-            if text is not None:
-                remaining -= len(text.encode("utf-8"))
-                fact = {**item.fact, "raw_text": text}
-            else:
-                fact = {**item.fact, "raw_text_omitted": True,
-                        "retrieval_guidance": (
-                            "Use INSPECT_EVIDENCE with operation=search and observation_ids "
-                            "to search the archived stdout by keyword; use read for a window."
-                        )}
-            projected[index] = item.model_copy(update={"fact": fact})
-        return tuple(projected)
 
     def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
         span = self.visible_span(span_id)
@@ -407,6 +331,7 @@ class EvidenceAccess:
         delivered = [
             locator for locator in self.delivered_windows()
             if locator["receipt_id"] in self._delivered_text
+            and (locator["start_byte"] != 0 or locator["end_byte"] != locator["captured_bytes"])
         ]
         if len(seen | {locator["observation_id"] for locator in delivered}) < 2:
             return []
@@ -459,13 +384,14 @@ class EvidenceAccess:
         windows: list[dict[str, JsonValue]] = []
         for identity, receipt in reversed(self.receipts.items()):
             if self.delivered_answer_receipts(identity):
-                row, _ = self._raw_ref(receipt.observation_id, receipt.stream)
+                row, source = self._raw_ref(receipt.observation_id, receipt.stream)
                 windows.append({
                     "receipt_id": identity, "device": row.device, "operation": row.operation,
                     "observation_id": receipt.observation_id,
                     "stream": receipt.stream,
                     "start_byte": receipt.start,
                     "end_byte": receipt.end,
+                    "captured_bytes": source.captured_bytes,
                 })
                 if len(windows) == 8:
                     break
@@ -532,6 +458,8 @@ class EvidenceAccess:
                 result, size = self._prepare_raw_delivery(
                     action, feedback, invocation, quota, spent, redelivery=redelivery,
                 )
+            elif isinstance(inner, GetReasoningGraphAction):
+                result = self._reasoning(inner)
             elif not redelivery:
                 result = dict(feedback)
             elif isinstance(inner, GetEvidenceAction):
@@ -562,6 +490,12 @@ class EvidenceAccess:
                     "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
                 }, commit=self.persist_budget)
         return prepared
+
+    def _reasoning(self, action: GetReasoningGraphAction) -> dict[str, JsonValue]:
+        if self.reasoning_graph is None:
+            raise ContractViolation("REASONING_GRAPH_UNAVAILABLE")
+        graph = self.reasoning_graph(action.refs)
+        return {"reasoning_graph": graph.model_dump(mode="json", exclude_defaults=True)}
 
     def dispatch_redelivery(self, invocation: str) -> None:
         if self._prepared_redelivery is None:
@@ -941,6 +875,8 @@ class EvidenceAccess:
                         raise ContractViolation("PATH_QUERY_UNAVAILABLE")
                     path = self.path_query(inner.path_goal)
                     details = {"path_result": path.model_dump(mode="json", exclude_defaults=True)}
+                elif isinstance(inner, GetReasoningGraphAction):
+                    details = self._reasoning(inner)
                 elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
                     details = self._relation(action, key, offset)
                 else:
@@ -959,6 +895,8 @@ class EvidenceAccess:
                 "relation_ref": getattr(inner, "relation_ref", None),
             }
 
+            if isinstance(inner, GetReasoningGraphAction):
+                event["requested_refs"] = list(inner.refs)
             if path is not None:
                 path_relation_refs: list[JsonValue] = list(dict.fromkeys(
                     ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs

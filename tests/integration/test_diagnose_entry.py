@@ -791,7 +791,7 @@ def test_resume_releases_undelivered_attempt_then_continues_original_case(
     assert committed["action_id"] == released["action_id"]
     assert committed["attempt_id"] != released["attempt_id"]
     assert continued["budget"]["used"] == {"NETWORK_READ": 1}
-    assert not any(
+    assert any(
         need["kind"] == "LOGICAL_RELATION" and need["status"] == "RESOLVED"
         for need in continued["context"]["needs"]
     )
@@ -1011,10 +1011,10 @@ def test_discovery_recovers_after_sigkill(
         (observation,) = rebuilt["observation_summary"]
         assert state["attempts"][0]["attempt_id"] == event["request_id"]
         assert observation_result["observation"]["observation_id"] == observation["observation_id"]
-        assert observation["normalization_status"] == "NOT_ATTEMPTED"
+        assert observation["normalization_status"] == "READY"
         assert observation["raw_output_refs"]
-        assert rebuilt["network_context"]["revision"] == 0
-        assert not any(
+        assert rebuilt["network_context"]["revision"] == 1
+        assert any(
             need["kind"] == "LOGICAL_RELATION"
             for need in rebuilt["context_needs"]["resolved"]
         )

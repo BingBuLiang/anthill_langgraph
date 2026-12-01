@@ -36,10 +36,12 @@ class ListObservationsAction(StrictModel):
 
 
 class SearchEvidenceAction(StrictModel):
+    """Find matching bounded windows in the Evidence Pool without reading a device."""
+
     operation: Literal["search"] = "search"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
     stream: OutputStream
-    query: str = Field(min_length=1, max_length=256)
+    query: str = Field(min_length=1, max_length=256, description="Search archived text for a literal term relevant to the current question.")
     byte_range: tuple[Offset, Offset] | None = None
     cursor: str | None = Field(default=None, max_length=80)
 
@@ -62,11 +64,20 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
+    """Read a known archive location. Supply exactly one of line and byte_range."""
+
+    model_config = {"json_schema_extra": {
+        "oneOf": [
+            {"required": ["line"], "properties": {"line": {"type": "integer"}, "byte_range": {"type": "null"}}},
+            {"required": ["byte_range"], "properties": {"byte_range": {"type": "array"}, "line": {"type": "null"}}},
+        ],
+    }}
+
     operation: Literal["read"] = "read"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
     stream: OutputStream
-    byte_range: tuple[Offset, Offset] | None = None
-    line: int | None = Field(default=None, ge=1)
+    byte_range: tuple[Offset, Offset] | None = Field(default=None, description="Nonempty half-open byte interval. Omit when using line.")
+    line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)
 
@@ -132,8 +143,17 @@ class ReconstructPathAction(StrictModel):
     path_goal: PathGoal | None = None
 
 
+class GetReasoningGraphAction(StrictModel):
+    operation: Literal["get_reasoning_graph"] = "get_reasoning_graph"
+    refs: tuple[ObservationId, ...] = Field(
+        min_length=1, max_length=4,
+        description="Select committed hypothesis, goal, or assessment refs in the current case.",
+    )
+
+
 EvidenceActionUnion = Annotated[
-    ListObservationsAction
+    GetReasoningGraphAction
+    | ListObservationsAction
     | SearchEvidenceAction
     | ReadEvidenceAction
     | RetainEvidenceAction

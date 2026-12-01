@@ -8,7 +8,7 @@ from typing import TypeVar
 
 import pytest
 from pydantic import BaseModel
-from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT
+from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
@@ -162,6 +162,10 @@ class _ScriptedDiagnosisModel(StructuredModel):
                 "args": {"prefix": "10.10.10.0/24"},
                 "purpose": "Inspect the route alongside the OSPF observations",
             }}})
+        elif step == 6:
+            return schema.model_validate({"action": inspect_stdout(
+                pack["read_feedback"]["observation_id"], "10.10.10.0/24",
+            )})
         else:
             evidence = pack["evidence_summary"][0]
             evidence_id = evidence["evidence_id"]

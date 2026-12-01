@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel, ValidationError
+from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
@@ -288,6 +289,9 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                         },
                     },
                 })
+            if rev == 1:
+                obs = payload["context_pack"]["read_feedback"]["observation_id"]
+                return validate_scripted_turn(schema, payload, {"action": inspect_stdout(obs)})
             evidence = payload["context_pack"]["evidence_summary"][0]
             evidence_id = evidence["evidence_id"]
             return validate_scripted_turn(schema, payload, {

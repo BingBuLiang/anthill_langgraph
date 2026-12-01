@@ -49,18 +49,13 @@ class AdmittedDiagnosisRead:
             coverage=result.coverage,
             evidence_refs=tuple(row.evidence_id for row in result.records),
             error_code=result.error_code,
+            capture_scope=observation.payload.get("capture_scope"),
             adapter_calls=adapter_calls,
             physical_reads=(
                 int(observation.query_dispatched)
                 if observation.query_dispatched is not None else None if adapter_calls else 0
             ),
         ), result
-
-
-class RawObservationAlreadyAvailable(ContractViolation):
-    def __init__(self, request: ReadRequest) -> None:
-        super().__init__("RAW_OBSERVATION_ALREADY_AVAILABLE: the same observation is already available")
-        self.request = request
 
 
 class DiagnosisReadAlreadyObserved(ContractViolation):

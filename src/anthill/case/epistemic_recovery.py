@@ -559,6 +559,9 @@ def recover_epistemic_projection(
     hypothesis_rows = [
         project_hypothesis_basis(row, lambda ref: (
             ref in current_findings
+            or ((record := assessments.get(ref)) is not None
+                and (projected := projections.get(record.goal_id)) is not None
+                and ref in projected.applicable_assessment_refs)
             or (question_basis_current(ref) if ref in all_spans
                 else evidence_issue(ref, freshness_seconds, open_assessment=True) is None)
         )).model_dump(mode="json")

@@ -17,7 +17,9 @@ class FaultAnchor(StrictModel):
     """Use the exact Evidence subject and slice, or a specific observed-state subject."""
 
     hypothesis_ref: Text
-    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"]
+    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = Field(
+        description="CONFIGURATION requires a configuration source from the anchored device. Use NON_CONFIGURATION for an observed-state subject.",
+    )
     device: Text
     subject_key: Text
     evidence_ref: Text

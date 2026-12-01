@@ -14,12 +14,14 @@ from anthill.contracts.context_pack import (
     EpochMatch,
 )
 from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult
-from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.network.capabilities import READ_DEVICE_CONFIG
 
 
 def evidence_version(
@@ -161,6 +163,21 @@ def admit_conclusion(
         "INVALID_ANCHOR_EVIDENCE",
         str(sorted(anchor_evidence - current.keys())),
     )
+    for anchor in proposal.anchors:
+        if anchor.kind == "CONFIGURATION":
+            row = current[anchor.evidence_ref]
+            source = observations[row.observation_id]
+            _require(
+                source.device.casefold() == anchor.device.casefold() and row.subject_key == anchor.subject_key
+                and (
+                    row.origin is EvidenceOrigin.EXPLICIT_CONFIG
+                    or source.operation == READ_DEVICE_CONFIG
+                    or (source.operation == READ_CLI
+                        and source.payload.get("command_family") == "running_config_daemon")
+                ),
+                "CONFIGURATION_ANCHOR_SOURCE_REQUIRED",
+                "Cite current configuration evidence from the anchored device and its evidence subject.",
+            )
     used_evidence = (
         {ref for row in chosen for ref in row.evidence_refs} | cited_evidence | anchor_evidence
     )

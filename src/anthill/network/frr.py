@@ -119,6 +119,25 @@ class FrrCommand:
     #: 任何用户自由文本，因此按空白切分是安全的。
     direct: bool = False
 
+    def capture_scope(self) -> dict[str, str | None]:
+        """Describe the source view separately from the requested prefix filter."""
+        prefix = str(self.prefix) if self.prefix is not None else None
+        if self.operation == READ_BGP_ROUTE:
+            coverage = (
+                "PEER_VIEW" if self.peer is not None else
+                "PREFIX_AND_MORE_SPECIFICS" if " longer-prefixes " in self.command else
+                "TABLE"
+            )
+        else:
+            coverage = "TABLE" if self.direct or self.semantics is PrefixQuerySemantics.FULL_TABLE else "LOOKUP"
+        return {
+            "view": self.table, "vrf": self.vrf, "afi_safi": self.afi_safi,
+            "peer": str(self.peer) if self.peer is not None else None,
+            "capture": coverage,
+            "capture_prefix": prefix if coverage in {"LOOKUP", "PREFIX_AND_MORE_SPECIFICS"} else None,
+            "requested_prefix": prefix, "requested_semantics": self.semantics.value,
+        }
+
     def argv(self) -> tuple[str, ...]:
         r"""返回容器内执行的固定 argv。
 

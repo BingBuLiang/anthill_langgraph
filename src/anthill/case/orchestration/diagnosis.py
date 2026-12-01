@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
@@ -31,7 +31,6 @@ from anthill.case.orchestration.decision_admission import (
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
     DiagnosisReadAlreadyObserved,
-    RawObservationAlreadyAvailable,
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
@@ -86,6 +85,7 @@ from anthill.contracts.context_pack import (
     EpochMatch,
     FindingSummary,
     HypothesisLineage,
+    HypothesisStateSummary,
     QuestionActionLink,
     QuestionInvestigationResult,
     ReadFeedback,
@@ -119,14 +119,14 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import (
     EvidenceAction,
-    ReadEvidenceAction,
     SearchEvidenceAction,
 )
-from anthill.contracts.explanation import DiagnosisDecisionInput
+from anthill.contracts.explanation import DiagnosisDecisionInput, ExplanationGraphSummary
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentPremise,
     AssessmentRecord,
+    GoalAssessment,
     GoalResolutionStatus,
     LoadSkillAction,
     ReadCliAction,
@@ -373,12 +373,15 @@ def _bind_hypothesis_updates(
     previous: Mapping[str, HypothesisSnapshot],
     context: ContextPack,
     delivered_findings: Collection[str] | None = None,
+    *, claim_material: Mapping[str, tuple[str, ...]] | None = None,
+    delivered_claims: Collection[str] = (),
 ) -> DiagnosisTurn:
     """Apply only explicit candidate edits, and retire inherited stale references."""
     visible_findings, available_basis, visible_evidence = hypothesis_basis_sets(
         context, delivered_findings,
     )
     _, _, current_evidence = hypothesis_basis_sets(context, None)
+    claim_material = claim_material or {}
     terminal = {
         row.finding.finding_id for row in context.finding_summary
         if row.finding.assertion_truth in TERMINAL_TRUTHS
@@ -434,12 +437,16 @@ def _bind_hypothesis_updates(
                 ref for ref in original if ref in available and ref not in unavailable.get(update.ref, ())
             )
             lost_basis |= len(data[field]) != len(original)
-        current_basis = (visible_findings | current_evidence | current_spans) - unavailable.get(update.ref, set())
+        current_basis = (visible_findings | current_evidence | current_spans | claim_material.keys()) - unavailable.get(update.ref, set())
         for field, target in (("supports", "supported_findings"), ("conflicts", "conflicting_findings")):
             bindings = [
                 item.model_copy(update={"basis_ids": tuple(ref for ref in item.basis_ids if ref in current_basis)})
                 for item in data.get(field, ())
             ]
+            lost_basis |= any(
+                before.basis_ids != after.basis_ids
+                for before, after in zip(data.get(field, ()), bindings, strict=True)
+            )
             for item in getattr(update, field):
                 refs = []
                 for ref in item.basis_ids:
@@ -459,11 +466,11 @@ def _bind_hypothesis_updates(
                     refs.append(ref)
                 invalid = invalid_hypothesis_basis(
                     refs, visible_findings, available_basis, visible_evidence,
-                ) - visible_spans
+                ) - visible_spans - (claim_material.keys() & set(delivered_claims))
                 if invalid:
                     raise _HypothesisUpdateViolation(
                         "INVALID_HYPOTHESIS_BASIS", index, update.ref, f"{field}.basis_ids",
-                        "Cite current delivered Evidence, Findings or spans with delivered content.",
+                        "Cite delivered current Evidence, Findings, spans with content, or grounded Claim refs from the reasoning graph.",
                         invalid_refs=sorted(invalid),
                     )
                 binding = item.model_copy(update={"basis_ids": tuple(dict.fromkeys(refs))})
@@ -473,9 +480,12 @@ def _bind_hypothesis_updates(
                 data[target] = tuple(dict.fromkeys((*data[target], *findings)))
                 if field == "supports":
                     data["finding_refs"] = tuple(dict.fromkeys((*data["finding_refs"], *findings)))
-                for ref_field, available in (("evidence_refs", visible_evidence), ("span_refs", visible_spans)):
+                grounded = {basis for ref in refs for basis in claim_material.get(ref, ())}
+                for ref_field, available in (("evidence_refs", current_evidence), ("span_refs", current_spans)):
+                    explicit = visible_evidence if ref_field == "evidence_refs" else visible_spans
                     data[ref_field] = tuple(dict.fromkeys(
-                        (*data[ref_field], *(ref for ref in refs if ref in available)),
+                        (*data[ref_field], *(ref for ref in refs if ref in explicit),
+                         *sorted(grounded & available)),
                     ))
             data[field] = tuple(bindings)
         directional = {"SUPPORTED", "REFUTED", "PROVISIONAL"}
@@ -1448,6 +1458,8 @@ async def run_diagnosis(
     def structural_projection(
         findings: Sequence[tuple[AtomicClaim, VerificationFinding]],
         staged: ScopingResult | None = None,
+        *, permitted: Callable[[ObservationRecord], bool] | None = None,
+        role_access: EvidenceAccess | None = None,
     ) -> RelationProjection:
         inventories = ()
         if store is not None:
@@ -1458,14 +1470,15 @@ async def run_diagnosis(
             ref for result in results for _, candidate in result_candidates(result)
             for ref in candidate.span_refs
         }
+        span_access = access if permitted is None else role_access
         spans = tuple(
             span for ref in sorted(span_refs)
-            if access is not None and (span := access.visible_span(ref)) is not None
+            if span_access is not None and (span := span_access.visible_span(ref)) is not None
         )
         return project_relations(
             view=network_context, results=results,
             observations=committed_observations, spans=spans, ledger=ledger, epochs=epochs,
-            capabilities=capabilities, inventories=inventories, permits=permits_relation_source,
+            capabilities=capabilities, inventories=inventories, permits=permitted or permits_relation_source,
             invalidations=ledger.invalidations, findings=findings,
         )
 
@@ -1513,6 +1526,174 @@ async def run_diagnosis(
         f"diagnosis.general:{uuid4().hex}", read_seconds, carry_delivered_text=True,
     )
 
+    def assessment_records(
+        sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
+    ) -> tuple[dict[str, AssessmentRecord], dict[str, GoalAssessment]]:
+        records: dict[str, AssessmentRecord] = {}
+        outcomes: dict[str, GoalAssessment] = {}
+        for source_host, source_assignment in sources:
+            if (outcome := source_host.assessment_projection(source_assignment)) is None:
+                continue
+            outcomes[outcome.goal_id] = outcome
+            applicable = set(outcome.applicable_assessment_refs)
+            rows = {row.premise_id: row for row in source_host.current_assessments(source_assignment)
+                    if row.assessment_id in applicable}
+            while True:
+                available = {ref: row for ref, row in rows.items()
+                             if set(row.proposal.requires_premise_refs) <= rows.keys()}
+                if available.keys() == rows.keys():
+                    break
+                rows = available
+            records.update((row.assessment_id, row) for row in rows.values())
+        return records, outcomes
+
+    def reasoning_graph(
+        context: ContextPack, *, refs: Collection[str] = (),
+        assignment: VerificationAssignment | None = None,
+        host: VerificationHost | None = None,
+    ) -> ExplanationGraphSummary:
+        sources = list(completed_assessments.values())
+        if assignment is not None and host is not None:
+            sources.append((host, assignment))
+        records, outcomes = assessment_records(sources)
+        evidence = {row.evidence_id: row for row in context.evidence_summary
+                    if row.active and row.epoch_match is not EpochMatch.MISMATCH}
+        spans = {row.span_id: row for row in context.retained_spans}
+        findings = {row.finding.finding_id: row for row in context.finding_summary
+                    if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs}
+        hypotheses = {row.ref: row for row in context.epistemic_state.hypotheses}
+        bound = {target.goal.goal_id: target.goal.hypothesis_refs for _, target in sources}
+        permitted = {
+            ref: row for ref, row in records.items()
+            if (assignment is None or row.assignment_ref == assignment.assignment_ref
+                or bool(set(bound.get(row.goal_id, ())) & hypotheses.keys()))
+            and set(row.proposal.evidence_refs) <= evidence.keys()
+            and (set(row.grounding_span_refs) | set(row.proposal.span_refs)) <= spans.keys()
+            and set(row.proposal.finding_refs) <= findings.keys()
+            and (assignment is None or row.assignment_ref == assignment.assignment_ref
+                 or (not (row.proposal.interpretation_refs or row.proposal.knowledge_refs)
+                     and (row.proposal.evidence_refs or row.grounding_span_refs
+                          or row.proposal.span_refs or row.proposal.finding_refs)))
+        }
+        premises = {(row.assignment_ref, row.premise_id): row.assessment_id for row in permitted.values()}
+        selected = {}
+        for ref, row in reversed(tuple(permitted.items())):
+            if refs and ref not in refs and row.goal_id not in refs and not set(
+                bound.get(row.goal_id, ())
+            ).intersection(refs):
+                continue
+            closure = {ref: row}
+            pending = [row]
+            valid = True
+            while pending and valid:
+                current_row = pending.pop()
+                for premise in current_row.proposal.requires_premise_refs:
+                    depends = premises.get((current_row.assignment_ref, premise))
+                    if depends is None:
+                        valid = False
+                        break
+                    if depends not in closure:
+                        closure[depends] = permitted[depends]
+                        pending.append(permitted[depends])
+            if valid and len(selected.keys() | closure.keys()) <= 8:
+                selected.update(closure)
+        selected_goals = {row.goal_id for row in selected.values()}
+        if refs and not set(refs) <= (hypotheses.keys() | selected_goals | selected.keys()):
+            raise ContractViolation("REASONING_REF_NOT_CURRENT_OR_VISIBLE")
+        hypothesis_refs = {ref for goal_id in selected_goals for ref in bound.get(goal_id, ())} | set(refs)
+        if assignment:
+            hypothesis_refs.update(assignment.goal.hypothesis_refs)
+        selected_hypotheses = [row.model_dump(mode="json") for ref, row in hypotheses.items()
+                               if ref in hypothesis_refs][:8]
+        projected_goals = []
+        for ref in sorted(selected_goals):
+            outcome = outcomes[ref]
+            view = outcome.model_dump(mode="json", include={
+                "goal_id", "assignment_ref", "diagnosis_revision", "statement", "status",
+                "applicable_assessment_refs", "basis_assessment_refs",
+            })
+            view["applicable_assessment_refs"] = sorted(set(outcome.applicable_assessment_refs) & selected.keys())
+            view["basis_assessment_refs"] = sorted(set(outcome.basis_assessment_refs) & selected.keys())
+            if not view["basis_assessment_refs"]:
+                view["status"] = None
+            if assignment is not None and not view["basis_assessment_refs"] and ref != assignment.goal.goal_id:
+                view["statement"] = "Earlier investigation"
+            projected_goals.append({
+                "assessment": view, "hypothesis_refs": [h for h in bound.get(ref, ()) if h in hypotheses],
+                "binding_current": all(
+                    h in hypotheses and hypotheses[h].last_revision == revision
+                    for h, revision in hypothesis_bindings.get(outcome.assignment_ref, ())
+                ),
+            })
+        cited = {ref for row in selected.values() for ref in (
+            *row.proposal.evidence_refs, *row.proposal.finding_refs, *row.proposal.span_refs,
+            *row.grounding_span_refs,
+        )} | {ref for row in selected_hypotheses for ref in (
+            *row["evidence_refs"], *row["finding_refs"], *row["span_refs"],
+            *row["supported_findings"], *row["conflicting_findings"],
+        )}
+        return build_explanation_graph(
+            case_id=case.case_id, revision=case.revision,
+            evidence_version=evidence_version(epochs, ledger.active_for_case(case.case_id), findings),
+            hypotheses=selected_hypotheses, critical_unknowns=[],
+            evidence=[{"evidence_id": ref, "observation_id": row.observation_id,
+                       "subject_key": row.subject_key} for ref, row in evidence.items() if ref in cited],
+            spans=[row.model_dump(mode="json") for ref, row in spans.items() if ref in cited],
+            findings=[row.finding.model_dump(mode="json") | {"epoch_match": "MATCH"}
+                      for ref, row in findings.items() if ref in cited],
+            assessment_records=(row for ref, row in records.items() if ref in selected),
+            open_assessments=projected_goals,
+        )
+
+    def shared_claim_material(context: ContextPack) -> dict[str, tuple[str, ...]]:
+        records, _ = assessment_records(completed_assessments.values())
+        graph = reasoning_graph(context)
+        eligible = {node.id for node in graph.nodes if node.kind == "assessment_record"}
+        # Explicit lookups may have selected a different bounded neighborhood.
+        for ref in delivered_claims - eligible:
+            if ref in records:
+                try:
+                    selected = reasoning_graph(context, refs=(ref,))
+                except ContractViolation:
+                    continue
+                eligible.update(node.id for node in selected.nodes if node.kind == "assessment_record")
+        spans = {row.span_id: row.observation_id for row in context.retained_spans}
+        evidence_by_source: dict[str, list[str]] = {}
+        for row in context.evidence_summary:
+            if row.active and row.epoch_match is not EpochMatch.MISMATCH and row.fact.get("kind") == "raw_cli":
+                evidence_by_source.setdefault(row.observation_id, []).append(row.evidence_id)
+        findings = {row.finding.finding_id: row.finding.evidence_refs for row in context.finding_summary}
+        premise_records = {(row.assignment_ref, row.premise_id): row for row in records.values()}
+        material = {}
+        for ref in sorted(eligible):
+            row = records[ref]
+            if row.proposal.assessment == "UNDETERMINED":
+                continue
+            basis = set()
+            pending = [row]
+            seen = set()
+            while pending:
+                source = pending.pop()
+                if source.assessment_id in seen:
+                    continue
+                seen.add(source.assessment_id)
+                proposal = source.proposal
+                basis.update(proposal.evidence_refs)
+                for finding in proposal.finding_refs:
+                    basis.update(findings.get(finding, ()))
+                for span in (*proposal.span_refs, *source.grounding_span_refs):
+                    basis.add(span)
+                    basis.update(evidence_by_source.get(spans.get(span, ""), ()))
+                pending.extend(
+                    premise_records[(source.assignment_ref, premise)]
+                    for premise in proposal.requires_premise_refs
+                )
+            if basis:
+                material[ref] = tuple(sorted(basis))
+        return material
+
+    delivered_claims: set[str] = set()
+
     def current_epistemic() -> EpistemicStateSummary:
         applicable_findings = frozenset(
             finding.finding_id for _, finding in current_pairs()
@@ -1532,9 +1713,10 @@ async def run_diagnosis(
         }
         valid_findings = {finding.finding_id for _, finding in current_pairs()
                           if set(finding.evidence_refs) <= valid_evidence}
+        current_claims, _ = assessment_records(completed_assessments.values())
         return summary.model_copy(update={"hypotheses": tuple(
             project_hypothesis_basis(row, lambda ref: (
-                ref in valid_findings or ref in valid_evidence or (
+                ref in current_claims or ref in valid_findings or ref in valid_evidence or (
                     ref.startswith("span:") and access is not None
                     and access.assessment_span_source(ref) is not None
                 )
@@ -1590,6 +1772,11 @@ async def run_diagnosis(
                 *declared_evidence, *finding_evidence,
             ))),
         )
+        feedback = read_feedback
+        if feedback is not None and projection_access is not None:
+            feedback = feedback.model_copy(update={
+                "archived_stdout": projection_access.archived_stdout_hint(feedback.observation_id),
+            })
         result = build_context_pack(
             case=case,
             scope=scope,
@@ -1601,7 +1788,7 @@ async def run_diagnosis(
             budget_stage="VERIFICATION",
             epochs=epochs,
             findings=pairs,
-            read_feedback=read_feedback,
+            read_feedback=feedback,
             observations=committed_observations,
             relation_projection=projection,
             skill_catalog=skill_catalog,
@@ -1620,10 +1807,6 @@ async def run_diagnosis(
             hypotheses={row.ref: row.finding_refs for row in state.hypotheses},
             focus=focus,
         )
-        if projection_access is not None:
-            result = result.model_copy(update={"evidence_summary": projection_access.project_inline_evidence(
-                result.evidence_summary, committed_observations,
-            )})
         recent_paths = tuple(
             row for row in reversed(scoping_history) if row.goal.path_goal is not None
         )[:3]
@@ -1713,7 +1896,8 @@ async def run_diagnosis(
                     {"available": True, "raw_text_authorized": allow_model_raw_output,
                      "remaining": projection_access.remaining(),
                      "get_relation": True, "list_relations": True,
-                     "reconstruct_path": True} if projection_access else {}
+                     "reconstruct_path": True,
+                     "get_reasoning_graph": goal is None} if projection_access else {}
                 ),
             }
         )
@@ -1836,25 +2020,31 @@ async def run_diagnosis(
 
     def committed_read_feedback(request: ReadRequest) -> ReadFeedback | None:
         key = diagnosis_read_key(request, epochs)
-        cached = reusable_read_feedback(read_results.get(key), refresh_reason=None)
-        if cached is not None:
-            return cached
-        source = next(
-            (
-                row for row in reversed(committed_observations)
-                if row.request is not None
-                and diagnosis_read_key(row.request, epochs) == key
-                and row.status is ObservationStatus.SUCCEEDED
-                and not row.truncated
-            ),
-            None,
-        )
+        previous = read_results.get(key)
+        if previous is not None and reusable_read_feedback(previous, refresh_reason=None) is None:
+            return None
+        source = next((
+            row for row in reversed(committed_observations)
+            if row.request is not None
+            and (previous is None or previous.observation_id == row.observation_id)
+            and diagnosis_read_key(row.request, epochs) == key
+            and row.status is ObservationStatus.SUCCEEDED and not row.truncated
+            and (row.operation == READ_CLI or row.normalization_status not in {"FAILED", "UNSUPPORTED"})
+            and row.raw_archive_status != "FAILED"
+            and all(expected is None or row.payload.get(name) == expected
+                    for name, expected in epochs.model_dump().items())
+            and row.collected_at >= datetime.now(UTC) - timedelta(seconds=read_wall_time_seconds)
+        ), None)
         if source is None or source.request is None:
             return None
-        refs = read_evidence.get(key) or tuple(
-            row.evidence_id for row in ledger.active_for_case(case.case_id)
-            if row.observation_id == source.observation_id
-        )
+        refs = tuple(row.evidence_id for row in ledger.active_for_case(case.case_id)
+                     if row.observation_id == source.observation_id)
+        if previous is not None and not set(previous.evidence_refs) <= set(refs):
+            return None
+        if not refs:
+            return None
+        if previous is not None:
+            return previous
         return ReadFeedback(
             request=source.request,
             observation_id=source.observation_id,
@@ -1864,6 +2054,7 @@ async def run_diagnosis(
             truncated=False,
             adapter_calls=0,
             physical_reads=0,
+            capture_scope=source.payload.get("capture_scope"),
         )
 
     def bind_reusable_read(
@@ -1883,6 +2074,9 @@ async def run_diagnosis(
             committed_read_feedback(admitted.request), refresh_reason=refresh_reason,
         )
         if reusable is not None:
+            if (read_feedback is not None and read_feedback.reused
+                and read_feedback.observation_id == reusable.observation_id):
+                raise DiagnosisReadAlreadyObserved(reusable.evidence_refs)
             return replace(admitted, reused_from=reusable)
         if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
             raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
@@ -2185,8 +2379,10 @@ async def run_diagnosis(
             )
         }
         try:
+            claim_material = shared_claim_material(context)
             turn = _bind_hypothesis_updates(
                 turn, previous_snapshots, context, general_basis & delivered_question_basis,
+                claim_material=claim_material, delivered_claims=delivered_claims,
             )
             if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
                 action = turn.action
@@ -2210,6 +2406,8 @@ async def run_diagnosis(
                 call = VerificationCall(
                     goal=VerificationGoalProposal(
                         question=action.question, purpose=action.purpose,
+                        **({"expected_decision_impact": action.expected_decision_impact}
+                           if isinstance(action, VerifyOpenAction) else {}),
                         hypothesis_refs=action.hypothesis_refs,
                         assessment_scope=action.assessment_scope,
                         causal_scope=action.causal_scope,
@@ -2484,9 +2682,19 @@ async def run_diagnosis(
                     ready = decision_input(
                         context, category=turn.decision, state=state, turn=turn,
                     )
+                    claim_evidence = {
+                        basis for hypothesis in state.hypotheses
+                        for binding in (*hypothesis.supports, *hypothesis.conflicts)
+                        for ref in binding.basis_ids if ref in delivered_claims
+                        for basis in claim_material.get(ref, ())
+                    }
                     candidate_result = admit_conclusion(
                         case, turn, context, state, ready,
-                        {row.evidence_id: row for row in ledger.active_for_case(case.case_id)},
+                        {
+                            row.evidence_id: row for row in ledger.active_for_case(case.case_id)
+                            if row.fact.get("kind") != "raw_cli"
+                            or row.evidence_id in delivered_question_basis | claim_evidence
+                        },
                         {row.observation_id: row for row in committed_observations},
                     )
                     if validate_conclusion is not None:
@@ -2666,8 +2874,6 @@ async def run_diagnosis(
                                 if item.finding.finding_id in reusable
                                 and item.claim.scope.device in local_devices
                             ][:8]
-                    if isinstance(exc, RawObservationAlreadyAvailable):
-                        feedback["existing_observation_id"] = exc.request.request_id
                     if isinstance(exc, DiagnosisReadAlreadyObserved):
                         visible = {
                             row.evidence_id: row for row in context.evidence_summary
@@ -2680,15 +2886,10 @@ async def run_diagnosis(
                             {"evidence_id": row.evidence_id, "observation_id": row.observation_id}
                             for row in rows[:4]
                         ]
-                    if feedback["code"] in {
-                        "RAW_OBSERVATION_ALREADY_AVAILABLE", "DIAGNOSIS_READ_ALREADY_OBSERVED",
-                        "DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE",
-                    }:
                         feedback["new_observation"] = False
                         feedback["next_step"] = (
-                            "This observation is already available. Use it, choose a different "
-                            "authorized observation, or request a new sample only when freshness "
-                            "or scope has changed."
+                            "Use the existing Evidence Pool observation through INSPECT_EVIDENCE, "
+                            "or investigate a different material gap."
                         )
                     verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
@@ -3913,6 +4114,11 @@ async def run_diagnosis(
             if verifier_access is not None:
                 verifier_access.delivered(feedback, invocation)
             delivered_verifier_evidence.update(projected_verifier_evidence)
+            if verifier_access is not None:
+                delivered_verifier_evidence.update(
+                    ref for ref, observation in projected_verifier_raw.items()
+                    if verifier_access.delivered_answer_receipts(observation)
+                )
             delivered_verifier_findings.update(projected_verifier_findings)
             if isinstance(feedback, dict) and feedback.get("active") is True:
                 normalized = feedback.get("normalized_evidence")
@@ -3923,8 +4129,20 @@ async def run_diagnosis(
             ):
                 knowledge_deliveries.append(projected_knowledge)
 
-        def verifier_pack(*, project_raw: bool = False) -> ContextPack:
+        projected_verifier_raw: dict[str, str] = {}
+
+        def verifier_relations(
+            pairs: Sequence[tuple[AtomicClaim, VerificationFinding]],
+        ) -> RelationProjection:
+            return structural_projection(
+                pairs,
+                permitted=lambda row: permits_observation(row) and observation_is_fresh(row),
+                role_access=verifier_access,
+            )
+
+        def verifier_pack() -> ContextPack:
             nonlocal projected_knowledge, projected_verifier_evidence, projected_verifier_findings
+            nonlocal projected_verifier_raw
             material = InMemoryEvidenceLedger()
             records = visible_evidence()
             for row in records:
@@ -3932,12 +4150,18 @@ async def run_diagnosis(
             catalog, omitted_catalog = verifier_skills.catalog()
             slices, omitted_slices = verifier_skills.slices()
             projected_knowledge = tuple(verifier_skills.canonical_ref(item) for item in slices)
+            feedback = verifier_feedback
+            if feedback is not None and verifier_access is not None:
+                feedback = feedback.model_copy(update={
+                    "archived_stdout": verifier_access.archived_stdout_hint(feedback.observation_id),
+                })
             result = build_context_pack(
                 case=case, scope=assignment.granted_scope, context=case_context,
                 network_view=network_context, ledger=material, capabilities=capabilities,
                 budget=budget, budget_stage="VERIFICATION", epochs=epochs,
-                findings=verifier_findings(), observations=visible_rows(),
-                read_feedback=verifier_feedback,
+                findings=(applicable_pairs := verifier_findings()), observations=visible_rows(),
+                relation_projection=verifier_relations(applicable_pairs),
+                read_feedback=feedback,
                 skill_catalog=catalog, omitted_skills=omitted_catalog,
                 knowledge_slices=slices, omitted_knowledge_slices=omitted_slices,
                 skill_feedback=verifier_skills.take_feedback(),
@@ -3952,28 +4176,45 @@ async def run_diagnosis(
                     ),
                 ),
             )
-            if verifier_access is not None and project_raw:
-                result = result.model_copy(update={"evidence_summary": verifier_access.project_inline_evidence(
-                    result.evidence_summary, visible_rows(), meter_delivery=True,
-                )})
             raw_text_devices = sorted({
                 target.device for target in assignment.granted_scope.targets
                 if target == InvestigationTarget(device=target.device)
             }) if allow_model_raw_output else []
+            projected_verifier_raw = {
+                row.evidence_id: row.observation_id for row in result.evidence_summary
+                if row.active and row.epoch_match is not EpochMatch.MISMATCH and row.fact.get("kind") == "raw_cli"
+            }
             projected_verifier_evidence = tuple(
                 row.evidence_id for row in result.evidence_summary
-                if row.fact.get("kind") != "raw_cli" or row.fact.get("raw_text")
+                if row.fact.get("kind") != "raw_cli" or (
+                    verifier_access and verifier_access.delivered_answer_receipts(row.observation_id)
+                )
             )
             projected_verifier_findings = {
                 row.finding.finding_id: row.claim for row in result.finding_summary
             }
+            delegated = current_epistemic()
+            result = result.model_copy(update={"epistemic_state": delegated.model_copy(update={
+                "hypotheses": tuple(HypothesisStateSummary(
+                    ref=row.ref, mechanism=row.mechanism, assessment=row.assessment,
+                    rationale=row.rationale, evidence_assessment=row.evidence_assessment,
+                    last_revision=row.last_revision,
+                    alternative_to=tuple(ref for ref in row.alternative_to if ref in goal.hypothesis_refs),
+                ) for row in delegated.hypotheses if row.ref in goal.hypothesis_refs),
+                "critical_unknowns": (),
+            })})
             return result.model_copy(update={
+                "reasoning_graph": (
+                    reasoning_graph(result, assignment=assignment) if completed_assessments else None
+                ),
                 "evidence_access_options": (
                     {"available": True, "raw_text_authorized": bool(raw_text_devices),
                      "raw_text_devices": raw_text_devices,
                      "normalized_config_devices": sorted(assignment.normalized_config_devices),
                      "delivered_windows": verifier_access.delivered_windows(),
-                     "remaining": verifier_access.remaining()} if verifier_access else {}
+                     "remaining": verifier_access.remaining(),
+                     "get_reasoning_graph": True, "get_relation": True,
+                     "list_relations": True} if verifier_access else {}
                 ),
                 "available_capabilities": tuple(
                     item for item in result.available_capabilities
@@ -4162,6 +4403,11 @@ async def run_diagnosis(
             authorize_verifier_model_call()
             host.charge_model_call(assignment)
 
+        if verifier_access is not None:
+            verifier_access.relations = lambda: verifier_relations(verifier_findings())
+            verifier_access.reasoning_graph = lambda refs: reasoning_graph(
+                verifier_pack(), refs=refs, assignment=assignment, host=host,
+            )
         discard_feedback = verifier_access.discard_feedback if verifier_access else lambda: None
         planner = ModelVerificationPlanner(
             model, assignment, host.runtime, context,
@@ -4183,7 +4429,7 @@ async def run_diagnosis(
                 verifier_access.dispatch_redelivery if verifier_access else lambda _: None
             ),
             evidence_cleanup=discard_feedback,
-            refresh_context=lambda: verifier_pack(project_raw=True),
+            refresh_context=verifier_pack,
             authorize_model_call=authorize_verifier_model_call,
             check_dispatch=check_verifier_dispatch,
             before_model_call=charge_verifier_model_call,
@@ -4457,7 +4703,8 @@ async def run_diagnosis(
             capability_reasons = tuple(
                 sorted({code for code in report.reason_codes if code in CAPABILITY_GAP_CODES})
             )
-            if resolved_goal is None and capability_reasons and goal.critical_unknown_refs:
+            if (call.requested_operation is not None and resolved_goal is None
+                    and capability_reasons and goal.critical_unknown_refs):
                 # SDO-P0.2（审计 R-01）：这条 Goal 没能被回答，且原因是**能力缺口**
                 # （无 Checker / Checker 执行异常 / 需求规则缺失 / 语义不支持）。
                 # 这种情况下的"仍然 OPEN"是误导性的：OPEN 的语义是"还缺证据，
@@ -4591,8 +4838,24 @@ async def run_diagnosis(
                 "invocation": invocation,
                 "question_result": general_question_result.model_dump(mode="json"),
             })
+        if access is not None and model_context is not None:
+            general_basis.update(
+                row.evidence_id for row in model_context.evidence_summary
+                if row.active and row.epoch_match is not EpochMatch.MISMATCH
+                and row.fact.get("kind") == "raw_cli"
+                and access.delivered_answer_receipts(row.observation_id)
+            )
+        if model_context is not None and model_context.reasoning_graph is not None:
+            delivered_claims.update(
+                node.id for node in model_context.reasoning_graph.nodes if node.kind == "assessment_record"
+            )
         delivered_question_basis.update(general_basis)
         if access is not None and isinstance(feedback, dict):
+            if isinstance(graph := feedback.get("reasoning_graph"), dict):
+                delivered_claims.update(
+                    node["id"] for node in graph.get("nodes", [])
+                    if node.get("kind") == "assessment_record"
+                )
             retained = feedback.get("span")
             if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
                 if access.delivered_span(ref, substantive=True):
@@ -4623,7 +4886,9 @@ async def run_diagnosis(
         general_basis = {
             row.evidence_id for row in context.evidence_summary
             if row.active and row.epoch_match is not EpochMatch.MISMATCH
-            and (row.fact.get("kind") != "raw_cli" or row.fact.get("raw_text"))
+            and (row.fact.get("kind") != "raw_cli" or (
+                access and access.delivered_answer_receipts(row.observation_id)
+            ))
         } | {
             row.finding.finding_id for row in context.finding_summary
         } | {
@@ -4713,7 +4978,16 @@ async def run_diagnosis(
             "NETWORK_READ_BUDGET_EXHAUSTED" if budget.available(BudgetResource.NETWORK_READ) == 0 else
             "NO_AUTHORIZED_READ_OPERATION" if not allowed_reads else None
         )
+        verification_devices = sorted(
+            set(context.investigation_scope.observation_targets) & case.task.readable_devices
+            - case.task.denied_read_devices
+        )
         decision["action_availability"] = {
+            "VERIFY_OPEN": {
+                "available": bool(verification_devices and not archive_failed
+                                  and budget.available(BudgetResource.LLM_CALL) > 1),
+                "target_devices": verification_devices,
+            },
             "authorized_network_operations": allowed_reads if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
             "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
@@ -4746,29 +5020,10 @@ async def run_diagnosis(
             boundary_devices=devices,
         )
         await run_scoping_pass(goal, limits=initial_scoping)
-        if access is None or not allow_model_raw_output or scoping_result is None or archive_failed:
-            return
-        for ref in scoping_result.span_refs:
-            if access.has_span(ref) and access.execute(EvidenceAction.model_validate({
-                "operation": "selected", "span_id": ref,
-            })):
-                return
-        normalized = {row.observation_id for row in ledger.active_for_case(case.case_id)}
-        for row in reversed(committed_observations):
-            if (
-                row.observation_id in scoping_result.observation_refs
-                and row.observation_id not in normalized
-                and row.status is ObservationStatus.SUCCEEDED
-                and any(
-                    ref.stream == "stdout" and ref.captured_bytes for ref in row.raw_output_refs
-                )
-            ):
-                access.execute(EvidenceAction(root=ReadEvidenceAction(
-                    observation_ids=(row.observation_id,), stream="stdout", line=1, after=12,
-                )))
-                return
 
     try:
+        if access is not None:
+            access.reasoning_graph = lambda refs: reasoning_graph(pack(), refs=refs)
         await initialize_scoping()
         verifier_tool = VerifyHypothesisTool(authorize)
 
@@ -4805,7 +5060,9 @@ async def run_diagnosis(
             return report
 
         stop = await GeneralDiagnosisAgent(model).run(
-            context_pack=pack,
+            context_pack=lambda: (context := pack()).model_copy(update={
+                "reasoning_graph": reasoning_graph(context) if completed_assessments else None,
+            }),
             verify_hypothesis=execute_verification,
             verification_operations=verification_operations,
             revise_scope=review_scope,

@@ -565,6 +565,10 @@ class RetryObligationAction(StrictModel):
 
 class StopAction(StrictModel):
     kind: Literal["STOP"]
+    decision_impact: ProposalText | None = Field(
+        default=None, max_length=600,
+        description="Optional diagnostic implication or next investigation suggested by the accepted findings and assessments.",
+    )
     reason: ProposalText = Field(description="State why the evidence answers the assignment or further investigation is ineffective.")
     assessment: DirectAssessment | None = Field(
         default=None,

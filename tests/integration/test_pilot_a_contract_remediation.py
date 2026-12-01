@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
+from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
@@ -404,6 +405,9 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
                     },
                 })
             if rev == 1:
+                obs = payload["context_pack"]["read_feedback"]["observation_id"]
+                return validate_scripted_turn(schema, payload, {"action": inspect_stdout(obs)})
+            if rev == 2:
                 ev_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
                 return validate_scripted_turn(schema, payload, {
                     "hypotheses": [{
@@ -433,7 +437,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
         )
     )
     assert result.status is CaseStatus.ABSTAINED
-    assert roles == ["diagnosis.general", "diagnosis.general"]
+    assert roles == ["diagnosis.general"] * 3
     assert result.context_pack is not None
     assert result.context_pack.evidence_summary
     assert not result.context_pack.finding_summary

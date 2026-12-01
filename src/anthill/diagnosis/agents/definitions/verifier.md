@@ -50,7 +50,7 @@ Keep conclusion strength aligned with evidence strength.
 
 ## Evidence-Driven Investigation
 
-Reuse applicable delivered evidence and check its coverage before acquiring more.
+Use the shared reasoning graph and retrieve applicable evidence through evidence access. Check its coverage before acquiring more.
 
 Choose authorized observations that could resolve material uncertainties. Investigation may precede explicit premise decomposition. For a comparison, establish the relevant property of each involved object before judging their relationship.
 

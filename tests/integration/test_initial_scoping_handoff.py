@@ -202,7 +202,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     def finish(payload):
         pack = payload["context_pack"]
         (evidence,) = pack["evidence_summary"]
-        assert evidence["fact"]["raw_text"] == _peer_summary()
+        assert evidence["fact"]["peers"][0]["peer"] == "192.0.2.2"
         return {
             "return_result": {
                 "summary": "CE's BGP summary identifies a peer at 192.0.2.2.",
@@ -237,9 +237,10 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["device_capabilities"]["CE"][READ_BGP_PEER_STATUS] == "SUPPORTED"
     assert pack["remaining_budget"]["NETWORK_READ"] == 6  # One probe, one observation.
     assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 13
-    assert pack["evidence_summary"][0]["fact"]["kind"] == "raw_cli"
-    assert pack["evidence_summary"][0]["fact"]["raw_text"] == _peer_summary()
-    assert not pack["network_context"]["relevant_relations"]
+    assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
+    assert "raw_text" not in pack["evidence_summary"][0]["fact"]
+    [relation] = pack["network_context"]["relevant_relations"]
+    assert relation["relation"]["relation_type"] == "BGP_PEER_ON_DEVICE"
     assert pack["scoping_result"]["findings"]["summary"].startswith("CE's BGP summary")
     assert pack["scoping_result"]["unresolved"]
     assert event_rows(result, "scoping_started")[0]["parent_action_id"] is None
@@ -327,20 +328,31 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         assert not pack.get("knowledge_slices")
         return {"load_skill": {"skill_id": "diagnostic.ospf", "section": "adjacency"}}
 
+    delivered = []
+
+    def inspect_handoff(payload):
+        pack = payload["context_pack"]
+        assert "evidence_access_feedback" not in pack
+        assert all("raw_text" not in row["fact"] for row in pack["evidence_summary"])
+        [span] = pack["scoping_result"]["span_refs"]
+        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
+            "operation": "selected", "span_id": span,
+        }}}
+
+    def finish_diagnosis(payload):
+        [window] = payload["context_pack"]["evidence_access_feedback"]["windows"]
+        assert window["text"] == RAW
+        delivered.append(window)
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The other side is unobserved."}}
+
     model = Model(
-        [
-            load_adjacency,
-            read_cli,
-            inspect,
-            retain,
-            finish,
-        ]
+        [load_adjacency, read_cli, inspect, retain, finish],
+        [inspect_handoff, finish_diagnosis],
     )
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
-    assert model.roles == ["diagnosis.scoping"] * 6 + ["diagnosis.general"]
+    assert model.roles == ["diagnosis.scoping"] * 6 + ["diagnosis.general"] * 2
     pack = model.first_gda["context_pack"]
-    (window,) = pack["evidence_access_feedback"]["windows"]
-    assert window["text"] == RAW
+    [window] = delivered
     assert pack["evidence_summary"]
     assert not pack["finding_summary"]
     assert not pack.get("knowledge_slices")

@@ -8,7 +8,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
 @pytest.mark.asyncio
-async def test_direct_evidence_suffices_without_another_model_call(tmp_path):
+async def test_direct_evidence_suffices_without_verification(tmp_path):
     model = DirectRouteModel()
     app, _ = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
@@ -16,7 +16,7 @@ async def test_direct_evidence_suffices_without_another_model_call(tmp_path):
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert model.calls == 2
+    assert model.calls == 3
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
     assert not any(row["kind"].startswith("verification_") for row in result.diagnosis_trace)
 
