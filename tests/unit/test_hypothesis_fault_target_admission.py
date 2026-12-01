@@ -142,7 +142,6 @@ def test_proposed_hypothesis_naming_excluded_fault_target_is_rejected_structured
         context=_pack(),
         task=task,
         known_hypotheses=set(),
-        revision=0,
         required_stop=None,
     )
     assert verdict is not None
@@ -170,7 +169,6 @@ def test_revision_retained_hypothesis_cannot_bypass_excluded_fault_target() -> N
         context=_pack(),
         task=task,
         known_hypotheses={"H1"},
-        revision=1,
         required_stop=None,
     )
     assert verdict is not None
@@ -196,7 +194,6 @@ def test_excluded_device_evidence_source_is_not_rejected() -> None:
         context=_pack(finding_summaries=(_finding_summary("finding:isp", "ISP"),)),
         task=task,
         known_hypotheses=set(),
-        revision=0,
         required_stop=None,
     )
     assert verdict is None
@@ -211,7 +208,6 @@ def test_denied_read_device_is_not_an_attribution_rejection() -> None:
         context=_pack(),
         task=task,
         known_hypotheses=set(),
-        revision=0,
         required_stop=None,
     )
     assert verdict is None
@@ -224,7 +220,6 @@ def test_mixed_targets_reject_only_the_excluded_device() -> None:
         context=_pack(),
         task=task,
         known_hypotheses=set(),
-        revision=0,
         required_stop=None,
     )
     assert verdict is not None

@@ -39,7 +39,9 @@ class DiagnosisActionExecutor:
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
         new_material = session.access.execute(action)
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
-            self.progress.note_stall(action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH")
+            self.progress.note_stall(
+                action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
+            )
             new_material = False
         elif new_material:
             self.progress.consecutive_stalls = 0
@@ -50,9 +52,15 @@ class DiagnosisActionExecutor:
         approved, session.pending_skill_load = session.pending_skill_load, None
         if approved != proposal:
             raise ContractViolation("SKILL_LOAD_TURN_NOT_COMMITTED")
-        before = {session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]}
-        status = session.load_skill(proposal, session.skill_state, session.known_hypotheses, "diagnosis.general")
-        after = {session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]}
+        before = {
+            session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]
+        }
+        status = session.load_skill(
+            proposal, session.skill_state, session.known_hypotheses, "diagnosis.general"
+        )
+        after = {
+            session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]
+        }
         self.progress.record_progress(outcome=f"SKILL_{status}", new_material=bool(after - before))
 
     async def review_scope(self, proposal: ReviseScopeAction | ScopeExpansionRequest) -> str:
@@ -79,7 +87,9 @@ class DiagnosisActionExecutor:
             session.budget.reserve(lease, quota)
             session.budget.commit(lease, quota)
         except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
-            session.trace.append("scope_review", {"request_id": request.request_id, "reason": str(exc)})
+            session.trace.append(
+                "scope_review", {"request_id": request.request_id, "reason": str(exc)}
+            )
             self.progress.record_progress()
             return str(exc)
 
@@ -87,15 +97,21 @@ class DiagnosisActionExecutor:
             tx.replace_scope(candidate, expected_revision=session.scope.revision)
             session.persist_budget(tx)
 
-        session.trace.append("scope_revised", candidate.model_dump(mode="json"), commit=persist_scope)
+        session.trace.append(
+            "scope_revised", candidate.model_dump(mode="json"), commit=persist_scope
+        )
         session.scope = candidate
         for host in session.assignment_hosts:
             revised = host.revise_scope(session.scope)
             if revised:
-                session.trace.append("verification_obligations_revised", {
-                    "scope_ref": session.scope.scope_id, "scope_revision": session.scope.revision,
-                    "obligations": [item.model_dump(mode="json") for item in revised],
-                })
+                session.trace.append(
+                    "verification_obligations_revised",
+                    {
+                        "scope_ref": session.scope.scope_id,
+                        "scope_revision": session.scope.revision,
+                        "obligations": [item.model_dump(mode="json") for item in revised],
+                    },
+                )
         session.assignment_hosts.clear()
         session.current.clear()
         self.progress.record_progress(scope_changed=True)

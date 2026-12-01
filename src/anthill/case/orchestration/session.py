@@ -77,10 +77,7 @@ from anthill.network.relation_projection import RelationProjection
 
 
 def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
-    return {
-        row.ref for row in hypotheses
-        if row.assessment not in {"REFUTED", "RETIRED"}
-    }
+    return {row.ref for row in hypotheses if row.assessment not in {"REFUTED", "RETIRED"}}
 
 
 def _has_relevant_assessment(
@@ -88,12 +85,17 @@ def _has_relevant_assessment(
     sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
     bindings: Mapping[str, tuple[tuple[str, int], ...]],
 ) -> bool:
-    active = {row.ref: row.last_revision for row in hypotheses
-              if row.ref in _active_hypothesis_refs(hypotheses)}
+    active = {
+        row.ref: row.last_revision
+        for row in hypotheses
+        if row.ref in _active_hypothesis_refs(hypotheses)
+    }
     for host, assignment in sources:
         bound = dict(bindings.get(assignment.assignment_ref, ()))
-        if not any(ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
-                   for ref, revision in active.items()):
+        if not any(
+            ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
+            for ref, revision in active.items()
+        ):
             continue
         outcome = host.assessment_projection(assignment)
         if outcome is not None and any(
@@ -131,7 +133,11 @@ def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) 
 
 class _QueryPath(Protocol):
     def __call__(
-        self, requested: PathGoal | None, *, goal: PathGoal | None, seconds: float,
+        self,
+        requested: PathGoal | None,
+        *,
+        goal: PathGoal | None,
+        seconds: float,
     ) -> PathResult: ...
 
 
@@ -159,7 +165,9 @@ class DiagnosisSession:
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
-    current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = field(default_factory=dict)
+    current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = field(
+        default_factory=dict
+    )
     known_hypotheses: set[str] = field(default_factory=set)
     goal_ids: set[str] = field(default_factory=set)
     assignment_hosts: list[VerificationHost] = field(default_factory=list)
@@ -188,10 +196,13 @@ class DiagnosisSession:
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     epistemic_commits: list[EpistemicCommit] = field(default_factory=list)
     historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)
-    completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = field(default_factory=dict)
+    completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = field(
+        default_factory=dict
+    )
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
-    assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = field(default_factory=dict)
-
+    assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = field(
+        default_factory=dict
+    )
 
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()
@@ -199,10 +210,9 @@ class DiagnosisSession:
         return remaining if seconds is None else min(remaining, seconds)
 
     def persist_failure(self, error: Exception) -> None:
-        import traceback
-        traceback.print_exception(error)
         details: dict[str, JsonValue] = {
-            "status": CaseStatus.FAILED.value, "error_type": type(error).__name__,
+            "status": CaseStatus.FAILED.value,
+            "error_type": type(error).__name__,
             "reason": str(error),
             "budget_used": {key.value: value for key, value in self.budget.used.items()},
         }
@@ -221,12 +231,19 @@ class DiagnosisSession:
         self.trace.append("diagnosis_failed", details, commit=fail)
 
     def persist_budget(self, tx: DomainTransaction) -> None:
-        tx.replace_budget(self.case.case_id, "VERIFICATION", self.budget, expected_revision=self.budget_revision)
+        tx.replace_budget(
+            self.case.case_id, "VERIFICATION", self.budget, expected_revision=self.budget_revision
+        )
         self.budget_revision, _ = tx.budget(self.case.case_id, "VERIFICATION")
 
     def local_access(
-        self, actor: str, seconds: Callable[[], float], goal: PathGoal | None = None,
-        *, access_budget: BudgetLedger | None = None, carry_delivered_text: bool = False,
+        self,
+        actor: str,
+        seconds: Callable[[], float],
+        goal: PathGoal | None = None,
+        *,
+        access_budget: BudgetLedger | None = None,
+        carry_delivered_text: bool = False,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
@@ -237,33 +254,45 @@ class DiagnosisSession:
         if self.store is None:
             return None
         return EvidenceAccess(
-            store=self.store, case=lambda: self.case, actor=actor, allow_text=self.allow_model_raw_output,
+            store=self.store,
+            case=lambda: self.case,
+            actor=actor,
+            allow_text=self.allow_model_raw_output,
             budget=self.budget if access_budget is None else access_budget,
-            trace=self.trace, epochs=self.epochs, remaining_seconds=seconds,
+            trace=self.trace,
+            epochs=self.epochs,
+            remaining_seconds=seconds,
             permits_observation=permits_observation,
             permits_raw=permits_raw,
             project_retained_text=permits_observation is not None,
             carry_delivered_text=carry_delivered_text,
-            availability=availability, observation_is_fresh=observation_is_fresh,
+            availability=availability,
+            observation_is_fresh=observation_is_fresh,
             persist_budget=self.persist_budget,
             relations=relations if permits_observation is None else None,
             path_query=(
                 (lambda requested: query_path(requested, goal=goal, seconds=seconds()))
-                if permits_observation is None and query_path is not None else None
+                if permits_observation is None and query_path is not None
+                else None
             ),
         )
 
     def current_pairs(self) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
         revised: list[JsonValue] = [
             item.model_dump(mode="json")
-            for host in self.assignment_hosts for item in host.refresh_obligations()
+            for host in self.assignment_hosts
+            for item in host.refresh_obligations()
         ]
         if revised:
             self.trace.append("verification_obligations_revised", {"obligations": revised})
-        return tuple((claim, finding) for claim, finding, applies in self.current.values() if applies())
+        return tuple(
+            (claim, finding) for claim, finding, applies in self.current.values() if applies()
+        )
 
     def active_evidence_ids(self) -> frozenset[str]:
-        return frozenset(item.evidence_id for item in self.ledger.active_for_case(self.case.case_id))
+        return frozenset(
+            item.evidence_id for item in self.ledger.active_for_case(self.case.case_id)
+        )
 
     def record_question_result(self, result: QuestionInvestigationResult) -> None:
         self.latest_question_result = result
@@ -274,7 +303,8 @@ class DiagnosisSession:
             return False
         try:
             ReadPermissionPolicy(set(self.case.task.allowed_operations)).check(
-                self.case.task, observation.request,
+                self.case.task,
+                observation.request,
             )
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return False
@@ -293,7 +323,9 @@ class DiagnosisSession:
                         self.ledger.record_invalidation(event)
 
     def require_current_read_context(
-        self, tx: DomainTransaction, evidence_refs: tuple[str, ...],
+        self,
+        tx: DomainTransaction,
+        evidence_refs: tuple[str, ...],
     ) -> None:
         if (
             tx.scope(self.case.case_id) != self.scope
@@ -306,7 +338,10 @@ class DiagnosisSession:
             raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
 
     def load_skill(
-        self, proposal: SkillLoadProposal, state: SkillSessionState, hypotheses: Collection[str],
+        self,
+        proposal: SkillLoadProposal,
+        state: SkillSessionState,
+        hypotheses: Collection[str],
         actor: str,
     ) -> str:
         if proposal.skill_id is not None:
@@ -318,31 +353,45 @@ class DiagnosisSession:
             )
             if fb.status == "LOADED":
                 self.case_skill_loads += 1
-            self.trace.append("skill_loaded", {
-                "actor": actor,
-                "skill_id": fb.skill_id,
-                "section_id": fb.section_id,
-                "status": fb.status,
-                "applicability_status": fb.applicability_status,
-                "knowledge_projection": (
-                    KnowledgeProjection.capture(item).model_dump(mode="json")
-                    if fb.status == "LOADED" and (item := next(
-                        (item for item in reversed(state.historical_slices())
-                         if (item.skill_id, item.section_id) == (fb.skill_id, fb.section_id)),
-                        None,
-                    )) else None
-                ),
-                **state.metrics,
-            })
+            self.trace.append(
+                "skill_loaded",
+                {
+                    "actor": actor,
+                    "skill_id": fb.skill_id,
+                    "section_id": fb.section_id,
+                    "status": fb.status,
+                    "applicability_status": fb.applicability_status,
+                    "knowledge_projection": (
+                        KnowledgeProjection.capture(item).model_dump(mode="json")
+                        if fb.status == "LOADED"
+                        and (
+                            item := next(
+                                (
+                                    item
+                                    for item in reversed(state.historical_slices())
+                                    if (item.skill_id, item.section_id)
+                                    == (fb.skill_id, fb.section_id)
+                                ),
+                                None,
+                            )
+                        )
+                        else None
+                    ),
+                    **state.metrics,
+                },
+            )
         else:
             assert proposal.query is not None
             fb = state.search(proposal.query)
-            self.trace.append("skill_discovered", {
-                "actor": actor,
-                "query": proposal.query,
-                "matches": len(fb.matching_skills),
-                **state.metrics,
-            })
+            self.trace.append(
+                "skill_discovered",
+                {
+                    "actor": actor,
+                    "query": proposal.query,
+                    "matches": len(fb.matching_skills),
+                    **state.metrics,
+                },
+            )
         return fb.status
 
     def gda_read_gate_blocked(self, hypotheses: Sequence[HypothesisStateSummary]) -> bool:
@@ -352,7 +401,9 @@ class DiagnosisSession:
         if _has_completed_verification_handoff(self.trace.events):
             return False
         return not _has_relevant_assessment(
-            hypotheses, self.completed_assessments.values(), self.hypothesis_bindings,
+            hypotheses,
+            self.completed_assessments.values(),
+            self.hypothesis_bindings,
         )
 
     def start(self) -> None:

@@ -172,7 +172,7 @@ def test_interpretation_evidence_refs_and_span_feedback() -> None:
     interp = CandidateInterpretation(ref="i1", claim_text="reading", evidence_refs=("ev:one",))
     turn = _turn().model_copy(update={"candidate_interpretations": (interp,)})
     assert _review_turn(
-        turn, context=pack, task=_task(), known_hypotheses=set(), revision=0,
+        turn, context=pack, task=_task(), known_hypotheses=set(),
         required_stop=None,
     ) is None
     state = EpistemicState(case_id=_CASE)
@@ -185,7 +185,7 @@ def test_interpretation_evidence_refs_and_span_feedback() -> None:
     invalid = interp.model_copy(update={"evidence_refs": ("ev:missing",)})
     verdict = _review_turn(
         turn.model_copy(update={"candidate_interpretations": (invalid,)}), context=pack,
-        task=_task(), known_hypotheses=set(), revision=0, required_stop=None,
+        task=_task(), known_hypotheses=set(), required_stop=None,
     )
     assert verdict is not None
     assert verdict.feedback["field_path"] == "candidate_interpretations[0].evidence_refs"
@@ -353,7 +353,7 @@ def test_visible_raw_evidence_is_bound_without_becoming_a_finding() -> None:
     assert hypothesis.unresolved_preconditions == ()
     assert hypothesis.conflicts[0].basis_ids == ("ev:current",)
     assert _review_turn(
-        turn, context=pack, task=_task(), known_hypotheses=set(), revision=0, required_stop=None,
+        turn, context=pack, task=_task(), known_hypotheses=set(), required_stop=None,
     ) is None
     for ref in ("ev:stale", "ev:inactive", "ev:missing"):
         payload["hypotheses"][0]["supports"][0]["basis_ids"] = [ref]

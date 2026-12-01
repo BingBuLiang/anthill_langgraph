@@ -35,7 +35,9 @@ class ProgressAndStallTracker:
 
     def stall_scope(self) -> str:
         session = self.session
-        return dumps([session.case.task.revision, session.epochs.config_epoch, session.epochs.state_epoch])
+        return dumps(
+            [session.case.task.revision, session.epochs.config_epoch, session.epochs.state_epoch]
+        )
 
     def stall_key(self, identity: dict[str, JsonValue]) -> tuple[str, str]:
         return self.stall_scope(), dumps(identity, sort_keys=True)
@@ -44,22 +46,39 @@ class ProgressAndStallTracker:
         session = self.session
         ids = identity.get("observation_ids")
         device = identity.get("device")
-        return (device,) if isinstance(device, str) else tuple(sorted({
-            obs.device for obs in session.committed_observations if isinstance(ids, list)
-            and obs.observation_id in ids
-        }))
+        return (
+            (device,)
+            if isinstance(device, str)
+            else tuple(
+                sorted(
+                    {
+                        obs.device
+                        for obs in session.committed_observations
+                        if isinstance(ids, list) and obs.observation_id in ids
+                    }
+                )
+            )
+        )
 
     def note_stall(self, identity: dict[str, JsonValue], reason: str) -> dict[str, JsonValue]:
         session = self.session
         devices = self.activity_devices(identity)
-        self.consecutive_stalls = self.consecutive_stalls + 1 if devices == self.stalled_devices else 1
+        self.consecutive_stalls = (
+            self.consecutive_stalls + 1 if devices == self.stalled_devices else 1
+        )
         self.stalled_devices = devices
         record = self.stalled_actions.setdefault(
-            self.stall_key(identity), {"request": identity, "reason": reason},
+            self.stall_key(identity),
+            {"request": identity, "reason": reason},
         )
-        session.trace.append("diagnosis_investigation_stalled", {
-            **record, "devices": list(devices), "consecutive_stalls": self.consecutive_stalls,
-        })
+        session.trace.append(
+            "diagnosis_investigation_stalled",
+            {
+                **record,
+                "devices": list(devices),
+                "consecutive_stalls": self.consecutive_stalls,
+            },
+        )
         return record
 
     def stall_alternatives(self) -> list[str]:
@@ -67,7 +86,8 @@ class ProgressAndStallTracker:
         if self.consecutive_stalls < 2 or not self.stalled_devices:
             return []
         return sorted(
-            (session.case.task.readable_devices & session.scope.observation_targets) - set(self.stalled_devices),
+            (session.case.task.readable_devices & session.scope.observation_targets)
+            - set(self.stalled_devices),
         )
 
     def stall_guidance(self) -> str:
@@ -85,10 +105,19 @@ class ProgressAndStallTracker:
 
     def trusted_context(self, context: ContextPack) -> set[tuple[str, str]]:
         return {
-            ("object", dumps([
-                item.subject_key, item.fact, item.coverage.model_dump(mode="json"),
-                item.version.config_epoch, item.version.state_epoch,
-            ], sort_keys=True))
+            (
+                "object",
+                dumps(
+                    [
+                        item.subject_key,
+                        item.fact,
+                        item.coverage.model_dump(mode="json"),
+                        item.version.config_epoch,
+                        item.version.state_epoch,
+                    ],
+                    sort_keys=True,
+                ),
+            )
             for item in context.evidence_summary
             if item.active and item.epoch_match is EpochMatch.MATCH
         } | {
@@ -99,7 +128,8 @@ class ProgressAndStallTracker:
         }
 
     def record_progress(
-        self, *,
+        self,
+        *,
         scope_changed: bool = False,
         new_material: bool = False,
         capability_gaps: tuple[str, ...] = (),
@@ -118,7 +148,8 @@ class ProgressAndStallTracker:
                 ("NEW_TRUSTED_CONTEXT", bool(trusted - self.known_context)),
                 (
                     "FORMAL_RESULT_AVAILABLE",
-                    formal_result_key is not None and formal_result_key not in self.known_formal_results,
+                    formal_result_key is not None
+                    and formal_result_key not in self.known_formal_results,
                 ),
                 ("NEW_CAPABILITY_GAP", bool(gaps - self.known_gaps)),
             )
@@ -139,9 +170,14 @@ class ProgressAndStallTracker:
         session = self.session
         if session.archive_failed:
             return "RAW_OUTPUT_ARCHIVE_FAILED"
-        if all(session.budget.available(resource) == 0 for resource in (
-            BudgetResource.VERIFY_STEP, BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT,
-            BudgetResource.EVIDENCE_ACCESS,
-        )):
+        if all(
+            session.budget.available(resource) == 0
+            for resource in (
+                BudgetResource.VERIFY_STEP,
+                BudgetResource.NETWORK_READ,
+                BudgetResource.SCOPE_PIVOT,
+                BudgetResource.EVIDENCE_ACCESS,
+            )
+        ):
             return "INVESTIGATION_BUDGET_EXHAUSTED"
         return "NO_PROGRESS" if self.no_progress >= MAX_NO_PROGRESS else None

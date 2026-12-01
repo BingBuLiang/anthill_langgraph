@@ -77,7 +77,9 @@ print(json.dumps({'implementation_sha256': {p: hashlib.sha256(Path(p).read_bytes
     'historical_note': 'first logged assembled rejected turn; synthetic context and access, not historical reconstruction'}))
 for name, original, current, model, acc in cases:
     bound = _bind_interpretation_evidence_refs(original, current, model, acc)
-    review = _review_turn(bound, context=current, task=task, known_hypotheses=set(), revision=0, required_stop=None)
+    review = _review_turn(
+        bound, context=current, task=task, known_hypotheses=set(), required_stop=None,
+    )
     span = _span_reference_verdict(bound, current, acc, model) if review is None else None
     if name == '10_correct_evidence_field':
         assert bound.candidate_interpretations[0].span_refs == ()

@@ -68,7 +68,12 @@ def _build_certainty_disclaimer(
 
     all_codes = reason_codes
     limitations: list[str] = []
-    if all_codes & {"UNSUPPORTED", "UNSUPPORTED_SEMANTICS", "PREDICATE_UNREGISTERED", "CAPABILITY_UNAVAILABLE"}:
+    if all_codes & {
+        "UNSUPPORTED",
+        "UNSUPPORTED_SEMANTICS",
+        "PREDICATE_UNREGISTERED",
+        "CAPABILITY_UNAVAILABLE",
+    }:
         limitations.append("predicate or verification capability unsupported")
     if all_codes & {"CHECKER_UNAVAILABLE", "REQUIREMENT_RULE_UNAVAILABLE"}:
         limitations.append("deterministic Checker unavailable")
@@ -92,7 +97,8 @@ def _build_certainty_disclaimer(
     }:
         limitations.append("resource budget or turn/deadline limit exhausted")
     if obs_failed or bool(
-        all_codes & {
+        all_codes
+        & {
             "RAW_OUTPUT_ARCHIVE_FAILED",
             "SUPERVISOR_MODEL_FAILED",
             "PLANNER_MODEL_FAILED",
@@ -131,8 +137,11 @@ def finalize_diagnosis(
     ],
 ) -> CaseRunResult:
     status = (
-        CaseStatus.COMPLETED if session.formal_result is not None else
-        CaseStatus.FAILED if stop.code == "SUPERVISOR_MODEL_FAILED" else CaseStatus.ABSTAINED
+        CaseStatus.COMPLETED
+        if session.formal_result is not None
+        else CaseStatus.FAILED
+        if stop.code == "SUPERVISOR_MODEL_FAILED"
+        else CaseStatus.ABSTAINED
     )
 
     def persist_stop(tx: DomainTransaction) -> None:
@@ -143,19 +152,24 @@ def finalize_diagnosis(
     final_pack = projector.pack()
     _final_epistemic = projector.current_epistemic()
     _l5_input = projector.decision_input(
-        final_pack, category=stop.decision, turn=session.approved_turn if session.formal_result else None,
+        final_pack,
+        category=stop.decision,
+        turn=session.approved_turn if session.formal_result else None,
     )
     if session.formal_result is not None:
-        _l5_input = _l5_input.model_copy(update={
-            "conclude_eligible": True,
-            "note": "Conclusion accepted by Host; checks record the pre-admission projection.",
-        })
+        _l5_input = _l5_input.model_copy(
+            update={
+                "conclude_eligible": True,
+                "note": "Conclusion accepted by Host; checks record the pre-admission projection.",
+            }
+        )
     _hypotheses_json = [
         {
             **h.model_dump(mode="json"),
             "knowledge_refs": list(
                 session.epistemic._hypotheses[h.ref].current.knowledge_refs
-                if h.ref in session.epistemic._hypotheses else ()
+                if h.ref in session.epistemic._hypotheses
+                else ()
             ),
         }
         for h in _final_epistemic.hypotheses
@@ -165,8 +179,10 @@ def finalize_diagnosis(
             "assessment": assessment.model_dump(mode="json"),
             "hypothesis_refs": list(source_assignment.goal.hypothesis_refs),
             "binding_current": all(
-                any(row.ref == ref and row.last_revision == revision
-                    for row in _final_epistemic.hypotheses)
+                any(
+                    row.ref == ref and row.last_revision == revision
+                    for row in _final_epistemic.hypotheses
+                )
                 for ref, revision in session.hypothesis_bindings[source_assignment.assignment_ref]
             ),
             "goal_analysis_history": [
@@ -178,27 +194,36 @@ def finalize_diagnosis(
             ),
             "historical_stop": (
                 report.investigation.assessment_stop.model_dump(mode="json")
-                if report.investigation and report.investigation.assessment_stop else None
+                if report.investigation and report.investigation.assessment_stop
+                else None
             ),
         }
         for goal_ref, (assessment_host, source_assignment) in session.completed_assessments.items()
         if (assessment := assessment_host.assessment_projection(source_assignment)) is not None
         and (report := session.completed_reports.get(goal_ref)) is not None
     ]
-    _spans_json = [span.model_dump(mode="json") for span in (session.access.spans(limit=None) if session.access else ())]
+    _spans_json = [
+        span.model_dump(mode="json")
+        for span in (session.access.spans(limit=None) if session.access else ())
+    ]
     _interps_json = [
-        row for row in session.epistemic.interpretations()
+        row
+        for row in session.epistemic.interpretations()
         if session.epistemic.interpretation_is_current(row["ref"], row["revision"])
     ]
     projected_knowledge = {
-        session.skill_state.canonical_ref(item): item for item in session.skill_state.historical_slices()
+        session.skill_state.canonical_ref(item): item
+        for item in session.skill_state.historical_slices()
     }
     for checkpoint in session.epistemic_commits:
         for item in checkpoint.knowledge:
             projected_knowledge.setdefault(item.ref, item.slice)
     _knowledge_json = [item.model_dump(mode="json") for item in projected_knowledge.values()]
-    finding_claims = {ref: claim for checkpoint in session.epistemic_commits
-                      for ref, claim in checkpoint.finding_claims.items()}
+    finding_claims = {
+        ref: claim
+        for checkpoint in session.epistemic_commits
+        for ref, claim in checkpoint.finding_claims.items()
+    }
     final_finding_refs = {row.finding.finding_id for row in final_pack.finding_summary}
     _explanation_graph = build_explanation_graph(
         case_id=session.case.case_id,
@@ -220,28 +245,31 @@ def finalize_diagnosis(
                 "checker_version": item.finding.checker_version,
             }
             for item in final_pack.finding_summary
-        ] + [
+        ]
+        + [
             {**finding.model_dump(mode="json"), "epoch_match": "MISMATCH"}
-            for ref, finding in session.historical_findings.items() if ref not in final_finding_refs
+            for ref, finding in session.historical_findings.items()
+            if ref not in final_finding_refs
         ],
         evidence=[
-            record.model_dump(mode="json") for record in session.ledger.all_for_case(session.case.case_id)
+            record.model_dump(mode="json")
+            for record in session.ledger.all_for_case(session.case.case_id)
         ],
         spans=_spans_json,
         interpretations=_interps_json,
         knowledge_slices=_knowledge_json,
-        knowledge_resolver=lambda ref: ref if ref in projected_knowledge
-        else session.skill_state.resolve_knowledge_ref(ref),
+        knowledge_resolver=lambda ref: (
+            ref if ref in projected_knowledge else session.skill_state.resolve_knowledge_ref(ref)
+        ),
         observations=[row.model_dump(mode="json") for row in session.committed_observations],
         assessment_records=(row for entry in session.epistemic_commits for row in entry.records),
         open_assessments=open_assessments,
         interpretation_history=session.epistemic.interpretation_history.values(),
-        current_interpretations=frozenset(
-            (row["ref"], row["revision"]) for row in _interps_json
-        ),
+        current_interpretations=frozenset((row["ref"], row["revision"]) for row in _interps_json),
         assessment_interpretation_revisions={
             row.assessment_id: entry.interpretation_revisions
-            for entry in session.epistemic_commits for row in entry.records
+            for entry in session.epistemic_commits
+            for row in entry.records
         },
         finding_claims=finding_claims,
     )
@@ -263,12 +291,15 @@ def finalize_diagnosis(
     )
     partial: dict[str, JsonValue] = {
         "decision_stop_code": (
-            stop.code if session.approved_turn and isinstance(session.approved_turn.action, (ConcludeAction, AbstainAction)) else None
+            stop.code
+            if session.approved_turn
+            and isinstance(session.approved_turn.action, (ConcludeAction, AbstainAction))
+            else None
         ),
         "candidate_localizations": {
             item.ref: item.most_specific_localization
-            for item in _l5_input.hypotheses if item.most_specific_localization
-            and item.explanation_status != "CONTRADICTED"
+            for item in _l5_input.hypotheses
+            if item.most_specific_localization and item.explanation_status != "CONTRADICTED"
         },
         "candidate_hypotheses": [
             item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"
@@ -284,7 +315,8 @@ def finalize_diagnosis(
         "blocking_unknown_refs": [ref for ref in blocking_refs],
         "follow_up": (
             session.approved_turn.action.follow_up
-            if session.approved_turn and isinstance(session.approved_turn.action, AbstainAction) else None
+            if session.approved_turn and isinstance(session.approved_turn.action, AbstainAction)
+            else None
         ),
         "candidate_interpretations": cast(list[JsonValue], _interps_json),
         "supporting_spans": cast(list[JsonValue], _spans_json),
@@ -308,13 +340,12 @@ def finalize_diagnosis(
                 **finding.model_dump(mode="json"),
                 "applicability": "CURRENT",
             }
-            for claim, finding in session.current_pairs() if finding.finding_id in terminal_refs
+            for claim, finding in session.current_pairs()
+            if finding.finding_id in terminal_refs
         ],
         "open_assessments": cast(list[JsonValue], open_assessments),
         "competing_hypotheses": [
-            [item.ref, other]
-            for item in _l5_input.hypotheses
-            for other in item.alternative_to
+            [item.ref, other] for item in _l5_input.hypotheses for other in item.alternative_to
         ],
         "explanation_graph_summary": {
             "nodes": len(_explanation_graph.nodes),
@@ -328,7 +359,11 @@ def finalize_diagnosis(
             trace_events=session.trace.events,
             observations=final_pack.observation_summary,
             competing_hypotheses=bool(
-                [item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"][1:]
+                [
+                    item.ref
+                    for item in _l5_input.hypotheses
+                    if item.explanation_status != "CONTRADICTED"
+                ][1:]
                 or [
                     (item.ref, other)
                     for item in _l5_input.hypotheses
@@ -351,7 +386,9 @@ def finalize_diagnosis(
             "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": consecutive_rejections,
-            "verification_budget_used": {key.value: value for key, value in session.budget.used.items()},
+            "verification_budget_used": {
+                key.value: value for key, value in session.budget.used.items()
+            },
             "verification_budget_limits": {
                 key.value: value for key, value in session.budget.limits.items()
             },
@@ -367,13 +404,19 @@ def finalize_diagnosis(
     return CaseRunResult(
         case_id=session.case.case_id,
         status=status,
-        diagnosis_ref=(f"diagnosis-result:{session.case.case_id}" if session.formal_result
-                       else f"diagnosis-trace:{session.case.case_id}"),
+        diagnosis_ref=(
+            f"diagnosis-result:{session.case.case_id}"
+            if session.formal_result
+            else f"diagnosis-trace:{session.case.case_id}"
+        ),
         diagnosis_result=session.formal_result,
         partial_diagnosis=partial if status is CaseStatus.ABSTAINED else None,
         rendered_answer=(
-            render_diagnosis_result(session.formal_result, session.case.task.output_spec, session.case.task)
-            if session.formal_result else render_diagnosis_stop(status, stop.reason, partial)
+            render_diagnosis_result(
+                session.formal_result, session.case.task.output_spec, session.case.task
+            )
+            if session.formal_result
+            else render_diagnosis_stop(status, stop.reason, partial)
         ),
         context_pack=final_pack,
         diagnosis_trace=tuple(session.trace.events),
