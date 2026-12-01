@@ -12,7 +12,7 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextPack, EpochMatch
+from anthill.contracts.context_pack import ContextPack, EpochMatch, HypothesisBasis
 from anthill.contracts.diagnosis import (
     AlternativeJudgment,
     CandidateInterpretation,
@@ -62,12 +62,14 @@ def _compact_verification_feedback(feedback: object) -> object:
 def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
     _compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
-    for view in (state, decision_view):
-        if isinstance(view, dict) and isinstance(hypotheses := view.get("hypotheses"), list):
-            view["hypotheses"] = [
-                {key: value for key, value in item.items() if key != "assessment"}
-                if isinstance(item, dict) else item
-                for item in hypotheses
+    if isinstance(state, dict) and isinstance(hypotheses := state.get("hypotheses"), list):
+        state["hypotheses"] = [
+            {key: value for key, value in item.items() if key != "assessment"}
+            for item in hypotheses
+        ]
+        if isinstance(decision_view, dict) and isinstance(candidates := decision_view.get("hypotheses"), list):
+            decision_view["hypotheses"] = [
+                {"ref": item["ref"]} for item in candidates if isinstance(item, dict) and "ref" in item
             ]
     if isinstance(state, dict):
         unknowns = state.get("critical_unknowns")
@@ -148,6 +150,8 @@ def _compact_config_evidence(pack_view: dict) -> dict:
 
 class Hypothesis(StrictModel):
     """Host state for an accepted hypothesis revision."""
+    supports: tuple[HypothesisBasis, ...] = ()
+    conflicts: tuple[HypothesisBasis, ...] = ()
     ref: ProposalText = Field(max_length=64)
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
@@ -243,24 +247,19 @@ class Hypothesis(StrictModel):
     evidence_assessment: EvidenceAssessment | None = None
 
 
-class HypothesisBasis(StrictModel):
-    meaning: ProposalText = Field(max_length=600)
-    basis_ids: tuple[ProposalText, ...] = Field(
-        default=(), max_length=8,
-        description=(
-            "IDs from current visible evidence_summary or current delivered finding_summary. "
-            "Evidence IDs often start with ev:; Finding IDs may use finding: or f:. "
-            "The host resolves their types and verifies availability; raw evidence is not "
-            "a verified Finding. Omit IDs when no available basis exists."
-        ),
-    )
-
-
 class HypothesisUpdate(StrictModel):
-    ref: ProposalText = Field(max_length=64)
+    ref: ProposalText = Field(
+        max_length=64,
+        description="Use a committed hypothesis ref to revise it, or a new ref with mechanism and rationale to create it.",
+    )
     evidence_assessment: EvidenceAssessment | None = Field(
         default=None,
-        description="Your own evidence assessment of this hypothesis. Cite its basis.",
+        description=(
+            "Omit to keep the current applicable assessment, or leave a new hypothesis unassessed. "
+            "Null clears the assessment. UNDETERMINED records an evaluation with no directional result. "
+            "SUPPORTED, REFUTED and PROVISIONAL require applicable evidence. Changing the mechanism "
+            "or fault targets detaches the previous assessment and its basis."
+        ),
     )
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
@@ -335,22 +334,23 @@ class QuestionDisposition(StrictModel):
         return self
 
 
+class ReassessAction(StrictModel):
+    kind: Literal["REASSESS"] = "REASSESS"
+
+
 class ReadNetworkDiagnosisAction(StrictModel):
     kind: Literal["READ_NETWORK"] = "READ_NETWORK"
     request: DiagnosisReadProposal
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
 
 
 class ReadCliDiagnosisAction(StrictModel):
     kind: Literal["READ_CLI"] = "READ_CLI"
     request: CliReadProposal
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
 
 
 class InspectEvidenceDiagnosisAction(StrictModel):
     kind: Literal["INSPECT_EVIDENCE"] = "INSPECT_EVIDENCE"
     request: EvidenceAction
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
 
 
 class LoadSkillDiagnosisAction(StrictModel):
@@ -368,7 +368,10 @@ class ScopingProposal(StrictModel):
 class DelegateScopingAction(StrictModel):
     kind: Literal["DELEGATE_SCOPING"] = "DELEGATE_SCOPING"
     goal: ScopingProposal
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    question_ref: ProposalText | None = Field(
+        default=None, max_length=64,
+        description="Optional live persistent question ref from this case or declared in this turn. The delegation objective is separate.",
+    )
 
 
 class VerifyOpenAction(_AssessmentGoal):
@@ -377,10 +380,15 @@ class VerifyOpenAction(_AssessmentGoal):
     kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
     question: ProposalText
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
-    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
-    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
-    unknown_text: ProposalText | None = Field(default=None, max_length=600)
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
+    hypothesis_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=4,
+        description="Committed or same-turn hypothesis refs. Confirming or falsifying requires at least one. Distinguishing requires at least two.",
+    )
+    question_ref: ProposalText | None = Field(
+        default=None, max_length=64,
+        description="Optional live persistent question ref from this case or declared in this turn. The delegation objective is separate.",
+    )
     parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
 
 
@@ -392,9 +400,14 @@ class VerifyFormalAction(_AssessmentGoal):
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
     question: ProposalText
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
-    hypothesis_ref: ProposalText | None = Field(default=None, max_length=64)
-    unknown_text: ProposalText | None = Field(default=None, max_length=600)
-    investigate_question: ProposalText | None = Field(default=None, max_length=64)
+    hypothesis_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=4,
+        description="Committed or same-turn hypothesis refs. Confirming or falsifying requires at least one. Distinguishing requires at least two.",
+    )
+    question_ref: ProposalText | None = Field(
+        default=None, max_length=64,
+        description="Optional live persistent question ref from this case or declared in this turn. The delegation objective is separate.",
+    )
     parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
 
 
@@ -479,6 +492,7 @@ class AbstainAction(StrictModel):
 
 DiagnosisAction = Annotated[
     ReadNetworkDiagnosisAction
+    | ReassessAction
     | ReadCliDiagnosisAction
     | InspectEvidenceDiagnosisAction
     | LoadSkillDiagnosisAction
@@ -492,6 +506,7 @@ DiagnosisAction = Annotated[
 ]
 
 _NEXT_ACTION_BY_KIND = {
+    "REASSESS": NextAction.REASSESS,
     "VERIFY_OPEN": NextAction.VERIFY,
     "VERIFY_FORMAL": NextAction.VERIFY,
     "REVISE_SCOPE": NextAction.REVISE_SCOPE,
@@ -526,10 +541,6 @@ class _DiagnosisTurnBase(StrictModel):
     @property
     def stop_reason(self) -> str | None:
         return self.action.reason if isinstance(self.action, AbstainAction) else None
-
-    @property
-    def investigate_question(self) -> str | None:
-        return getattr(self.action, "investigate_question", None)
 
     @property
     def verify_call(self) -> VerificationCall | None:
@@ -574,7 +585,10 @@ class DiagnosisProposal(_DiagnosisTurnBase):
 
     hypotheses: tuple[HypothesisUpdate, ...] = Field(
         default=(), max_length=4,
-        description="Only new or meaningfully changed hypotheses; omit unchanged hypotheses, including when CONCLUDE selects existing refs.",
+        description=(
+            "Omit for an independent read or to use unchanged hypotheses. Use REASSESS for "
+            "candidate edits alone, or include a read when it follows from the same reasoning."
+        ),
     )
 
 
@@ -604,6 +618,7 @@ def hypothesis_basis_sets(
     visible_evidence = {
         row.evidence_id for row in context.evidence_summary
         if row.active and row.epoch_match is not EpochMatch.MISMATCH
+        and (delivered_findings is None or row.evidence_id in delivered_findings)
     }
     return visible_findings, available_findings, visible_evidence
 
@@ -629,7 +644,10 @@ def unavailable_hypothesis_basis(
     for hypothesis in proposal.hypotheses:
         refs = {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
                 for ref in item.basis_ids}
-        invalid = invalid_hypothesis_basis(refs, *sets)
+        invalid = invalid_hypothesis_basis(refs, *sets) - {
+            row.span_id for row in getattr(context, "retained_spans", ())
+            if delivered_findings is None or row.span_id in delivered_findings
+        }
         if invalid:
             result[hypothesis.ref] = sorted(invalid)
     return result
@@ -689,8 +707,11 @@ class GeneralDiagnosisAgent:
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
                     "stage", "error_type", "field_path", "constraint",
-                    "hypothesis_ref", "value", "invalid_fields", "message",
-                ))], sort_keys=True)
+                    "hypothesis_ref", "value",
+                )), [
+                    (entry.get("field_path"), entry.get("invalid_refs"))
+                    for entry in (item.get("invalid_fields") or []) if isinstance(entry, dict)
+                ]], sort_keys=True)
                 for item in details
             )
             prior_repeats = repeat_counts[signature]
@@ -802,10 +823,6 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
                         "evaluation_context_ref": f"eval:{pack.case_id}",
-                        "previous_turn": previous.model_dump(
-                            mode="json", exclude_unset=True,
-                            exclude={"critical_unknowns", "question_dispositions", "hypotheses"},
-                        ) if previous else None,
                         "unavailable_hypothesis_findings": unavailable,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
@@ -838,6 +855,14 @@ class GeneralDiagnosisAgent:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
                 code = str(issue.get("code", reason.partition(":")[0]))
+                admission_feedback = {
+                    **issue, "code": code, "reason": reason, "committed": False,
+                    "committed_hypothesis_refs": committed_hypothesis_refs(),
+                    "resubmission": (
+                        "Submit a revised proposal. A permitted read can be proposed on its own."
+                        if stop_code is None else "Submit a grounded CONCLUDE or ABSTAIN."
+                    ),
+                }
                 detail: dict[str, JsonValue] = {
                     **issue,
                     "stage": issue.get("stage", "HOST_ADMISSION"), "error_type": code,
@@ -850,6 +875,14 @@ class GeneralDiagnosisAgent:
                     "value": issue.get("value", issue.get("rejected_fault_targets", issue.get("invalid_refs"))),
                 }
                 candidate_key = None
+                if isinstance(turn.action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
+                    candidate_key = dumps(turn.action.request.model_dump(
+                        mode="json", include={"device", "operation", "scope", "args", "command"},
+                    ), sort_keys=True)
+                if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
+                    candidate_key = dumps(turn.action.model_dump(
+                        mode="json", include={"question_ref", "hypothesis_refs", "targets"},
+                    ), sort_keys=True)
                 if isinstance(turn.action, ConcludeAction):
                     candidate = turn.action
                     candidate_key = dumps({
@@ -922,6 +955,8 @@ class GeneralDiagnosisAgent:
                 if delegate_scoping is None:
                     raise RuntimeError("Scoping dispatcher is unavailable")
                 await delegate_scoping(action.goal)
+                feedback = None
+            elif isinstance(action, ReassessAction):
                 feedback = None
             elif isinstance(action, AbstainAction):
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)

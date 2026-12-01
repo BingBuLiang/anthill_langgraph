@@ -444,30 +444,6 @@ def test_unchanged_hypothesis_retains_support_when_basis_omitted() -> None:
         assert result.explanation_status == "ADEQUATE"
 
 
-def test_unbound_conflict_survives_later_unknown_update_without_inventing_finding() -> None:
-    pack = _pack(_summary("f:good"))
-    proposal = DiagnosisProposal.model_validate({
-        "action": {"kind": "ABSTAIN", "reason": "Review"},
-        "hypotheses": [{"ref": "H", "mechanism": "Mechanism", "rationale": "Reason",
-                        "supports": [{"meaning": "Support", "basis_ids": ["f:good"]}],
-                        "conflicts": [{"meaning": "Counter-indication"}]}],
-    })
-    state = EpistemicState(case_id=_CASE)
-    turn = _bind_hypothesis_updates(proposal, {}, pack)
-    hypothesis = turn.hypotheses[0]
-    assert hypothesis.explanation_status == "INCOMPLETE"
-    assert hypothesis.conflicting_findings == ()
-    assert hypothesis.unresolved_preconditions == ("Unbound conflict: Counter-indication",)
-    state.record_turn(turn, revision=0)
-    updated = DiagnosisProposal.model_validate({
-        "action": {"kind": "ABSTAIN", "reason": "Review"},
-        "hypotheses": [{"ref": "H", "unknowns": []}],
-    })
-    result = _bind_hypothesis_updates(updated, {"H": state._hypotheses["H"].current}, pack)
-    assert result.hypotheses[0].unresolved_preconditions == hypothesis.unresolved_preconditions
-    assert result.hypotheses[0].explanation_status == "INCOMPLETE"
-
-
 def test_committed_open_unknown_constrains_hypothesis_without_redeclaration() -> None:
     from anthill.contracts.context_pack import CriticalUnknownStateSummary, EpistemicStateSummary
 
@@ -508,22 +484,22 @@ def test_visible_raw_evidence_is_bound_without_becoming_a_finding() -> None:
         }],
     }
     turn = _bind_hypothesis_updates(
-        DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified"},
+        DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified", "ev:current"},
     )
     hypothesis = turn.hypotheses[0]
     assert hypothesis.evidence_refs == ("ev:current",)
     assert hypothesis.finding_refs == hypothesis.supported_findings == ("f:verified",)
     assert hypothesis.conflicting_findings == ()
-    assert hypothesis.unresolved_preconditions == ("Unbound conflict: Possible counterexample",)
-    assert hypothesis.explanation_status == "INCOMPLETE"
+    assert hypothesis.unresolved_preconditions == ()
+    assert hypothesis.conflicts[0].basis_ids == ("ev:current",)
     assert _review_turn(
         turn, context=pack, task=_task(), known_hypotheses=set(), revision=0, required_stop=None,
     ) is None
     for ref in ("ev:stale", "ev:inactive", "ev:missing"):
         payload["hypotheses"][0]["supports"][0]["basis_ids"] = [ref]
-        with pytest.raises(ContractViolation, match=r"H\.supports\.basis_ids"):
+        with pytest.raises(ContractViolation, match="INVALID_HYPOTHESIS_BASIS"):
             _bind_hypothesis_updates(
-                DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified"},
+                DiagnosisProposal.model_validate(payload), {}, pack, {"f:verified", "ev:current"},
             )
 
 

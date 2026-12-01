@@ -213,7 +213,15 @@ def plan_context_discovery(
             detail=_domain_gap_detail(need.kind, providers, scope, intents),
         )
 
-    device = _resolve_device(need, inventory, network_view)
+    devices = _matching_devices(need, inventory, network_view)
+    if len(devices) > 1:
+        return DiscoveryPlan(
+            need_id=need.need_id,
+            case_id=need.case_id,
+            status=DiscoveryPlanStatus.MISSING_PARAMETERS,
+            detail="Select a target explicitly from the known devices: " + ", ".join(devices),
+        )
+    device = devices[0] if devices else None
     candidates: list[DiscoveryCandidate] = []
     out_of_scope: list[str] = []
     unauthorized: list[str] = []
@@ -321,27 +329,12 @@ def _domain_gap_detail(
     )
 
 
-def _resolve_device(
-    need: ContextNeed,
-    inventory: AttestedInventory | None,
-    view: NetworkContextView,
-) -> str | None:
-    r"""从已确认来源解析目标设备；无法唯一确定时返回 `None`。
-
-    只有两条来源可用：
-
-    1. 设备目录中列出的设备；
-    2. 已有关系记录里出现过的设备级身份值。
-
-    线索命中多个设备时不做选择——那说明问题本身没限定对象，猜测会直接导致一次
-    针对错误设备的读取。
-    """
+def _matching_devices(
+    need: ContextNeed, inventory: AttestedInventory | None, view: NetworkContextView,
+) -> tuple[str, ...]:
     hints = {hint.casefold() for hint in need.related_object_hints}
-    if not hints:
-        return None
-    known = _known_devices(inventory, view)
-    matched = sorted(device for device in known if device.casefold() in hints)
-    return matched[0] if len(matched) == 1 else None
+    return tuple(sorted(device for device in _known_devices(inventory, view)
+                        if device.casefold() in hints))
 
 
 def _known_devices(

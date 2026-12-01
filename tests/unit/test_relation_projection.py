@@ -536,3 +536,58 @@ def test_p1c_refuted_binding_is_reported_without_positive_traversal():
     assert not any(item.reaches_target for item in path.paths)
     assert any("candidate:delegate:1:0" in gap.relation_refs and gap.reason == "CONFLICT_GAP"
                for gap in path.gaps)
+
+
+@pytest.mark.parametrize("problem,expected", [
+    (None, "CURRENT"), ("epoch", "STALE"), ("archive", "INVALIDATED"),
+    ("wrong_operation", "INVALIDATED"), ("unreliable", "INVALIDATED"),
+    ("denied", None),
+])
+def test_raw_evidence_basis_preserves_scoping_candidate_authority(problem, expected):
+    from anthill.contracts.network import READ_CLI
+    from anthill.contracts.observations import RawOutputRef
+
+    request = ReadRequest(case_id=CASE, request_id="req:raw", device="CE",
+                          operation=READ_CLI, args={"command": "show ip bgp summary"})
+    root = ObservationRecord(
+        observation_id="obs:raw", case_id=CASE, request_id=request.request_id, device="CE",
+        operation=READ_CLI, request=request, status=ObservationStatus.SUCCEEDED,
+        collected_at=NOW, payload={"config_epoch": "C1", "state_epoch": "S1"},
+        raw_archive_status="AVAILABLE",
+        raw_output_refs=(RawOutputRef(stream="stdout", digest="a" * 64, captured_bytes=40,
+                                      capture_complete=True),),
+    )
+    capabilities = containerlab_capabilities()
+    [material] = ObservationInterpreter(capabilities).interpret_result(request, root).records
+    if problem == "archive":
+        root = root.model_copy(update={"raw_archive_status": "FAILED", "raw_output_refs": ()})
+    if problem == "wrong_operation":
+        material = material.model_copy(update={"fact": {**material.fact, "source_operation": "READ_OTHER"}})
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(material)
+    if problem == "unreliable":
+        ledger.mark_invalid(material.evidence_id, "Capture failed integrity checks", kind=InvalidationKind.RELIABILITY)
+    candidate = StructuralCandidate.model_validate({
+        "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
+        "source_object": {"object_type": "ROUTING_POLICY", "identity": {"device": "CE", "policy_name": "P"}},
+        "target_object": {"object_type": "BGP_PEER", "identity": {"device": "CE", "peer": "192.0.2.6"}},
+        "interpretation": "Possible inbound attachment from the raw output.",
+        "conditions": ["The local output describes the relevant session."],
+        "evidence_refs": [material.evidence_id],
+    })
+    view = NetworkContextView(case_id=CASE)
+    projection = project_relations(
+        view=view, results=(committed_scoping((candidate,)),), observations=(root,), spans=(),
+        ledger=ledger, capabilities=capabilities, invalidations=ledger.invalidations,
+        epochs=EPOCHS.model_copy(update={"state_epoch": "S2"}) if problem == "epoch" else EPOCHS,
+        permits=lambda _: problem != "denied",
+    )
+    group = projection.detail("candidate:delegate:1:0")
+    if expected is None:
+        assert group is None
+    else:
+        source = group.sources[0]
+        assert source.applicability == expected
+        assert source.origin == "AGENT_PROPOSED"
+        assert source.disposition == "UNVERIFIED"
+        assert not any(row.trusted for group in projection.groups for row in group.rows)

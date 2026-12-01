@@ -30,8 +30,8 @@ class InvestigationProgressTracker:
         self._seen_updates: set[tuple[str, str, str]] = set()
         self._seen_material: set[tuple[str, str]] = set()
         self._previous: dict[tuple[str, str], frozenset[str]] = {}
-        self._actions: set[tuple[str, str, tuple[str, ...]]] = set()
-        self._boundaries: dict[tuple[str, str, tuple[str, ...]], InvestigationFeedback] = {}
+        self._actions: set[tuple[str, str]] = set()
+        self._boundaries: dict[tuple[str, str], InvestigationFeedback] = {}
         self._planned = False
         self._directions: dict[str, InvestigationFeedback] = {}
         self._steps = 0
@@ -80,8 +80,7 @@ class InvestigationProgressTracker:
         *, repeated: bool = False, resource: bool = False,
     ) -> None:
         is_read = isinstance(action, (ReadNetworkAction, ReadCliAction))
-        refs = action.investigation_refs if is_read else ()
-        signature = (key, reason or "", tuple(sorted(refs)))
+        signature = (key, reason or "")
         repeated = repeated or signature in self._actions
         self._actions.add(signature)
         self._steps += 1
@@ -96,12 +95,11 @@ class InvestigationProgressTracker:
                     if isinstance(action, InspectEvidenceAction)
                     else action.kind,
                     reason=reason,
-                    premise_refs=refs,
                 ),
             )
         if not reason and is_read:
             self._directions.setdefault(key, InvestigationFeedback(
-                action=action.kind, reason=action.request.purpose, premise_refs=refs,
+                action=action.kind, reason=action.request.purpose,
             ))
         if repeated:
             self._repeated += 1

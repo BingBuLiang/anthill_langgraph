@@ -610,10 +610,10 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         assignment,
         host.runtime,
         context,
-        record=lambda kind, prop: recorded.append((kind, prop)),
+        record=lambda kind, prop: recorded.append((kind, prop)), formal_requested=False,
     )
     agent = HypothesisVerificationAgent(
-        planner=planner,
+        planner=planner, formal_requested=False,
         host=host,
         gateway=FakeReadGateway({}),
         interpreter=ObservationInterpreter(containerlab_capabilities()),
@@ -668,7 +668,6 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
 
 
 def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope():
-    from anthill.contracts.errors import ContractViolation
     from anthill.contracts.goals import ReadNetworkAction
     from anthill.contracts.network import ReadRequest
 
@@ -701,10 +700,7 @@ def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scop
             assignment, request.model_copy(update={"args": {"section": "unapproved"}}),
         )
         assert not assignment.granted_scope.contains_exact_target(InvestigationTarget(device="CE"))
-        for _ in range(3):
-            host.admit_investigation(assignment, action)
-        foreign = action.model_copy(update={"investigation_refs": ("premise:foreign",)})
-        with pytest.raises(ContractViolation, match="INVALID_INVESTIGATION_PREMISE_REF"):
-            host.admit_investigation(assignment, foreign)
+        projected = host.executable_read_targets(assignment)
+        assert projected[action.request.operation][0]["device"] == "CE"
     finally:
         host.close(assignment)

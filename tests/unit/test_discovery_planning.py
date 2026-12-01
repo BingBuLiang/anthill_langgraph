@@ -396,3 +396,16 @@ def test_plan_rejects_a_scope_from_another_case() -> None:
             capabilities=(_AdjacencyCapability(),),
             inventory=_inventory(),
         )
+
+
+def test_multiple_known_devices_require_target_selection_not_identity_discovery() -> None:
+    plan = _plan(
+        _need(ContextNeedKind.LOGICAL_RELATION, hints=("ISP", "CE")),
+        scope=_scope("CE", "ISP"),
+        task=_task("CE", "ISP"),
+        capabilities=(_ParameterlessPeerCapability(),),
+        inventory=_inventory(),
+    )
+    assert plan.status is DiscoveryPlanStatus.MISSING_PARAMETERS
+    assert plan.next_action is None
+    assert plan.detail.endswith("CE, ISP")

@@ -277,12 +277,6 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                         "mechanism": "Route missing on CE.",
                         "rationale": "Initial hypothesis without explicit assessment.",
                     }],
-                    "critical_unknowns": [{
-                        "ref": "CU1",
-                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                        "hypothesis_refs": ["H1"],
-                        "observation_operation": "READ_BGP_ROUTE",
-                    }],
                     "action": {
                         "kind": "READ_NETWORK",
                         "request": {
@@ -317,6 +311,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
+        allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(
             case_id=case_id,

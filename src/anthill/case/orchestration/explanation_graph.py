@@ -561,6 +561,25 @@ def build_explanation_graph(
                         produced_at_revision=revision,
                     )
                 )
+        for field, edge_kind in (
+            ("supports", ExplanationEdgeKind.SUPPORTS), ("conflicts", ExplanationEdgeKind.WEAKENS),
+        ):
+            for basis in hypothesis.get(field) or ():
+                basis = _as_mapping(basis)
+                for basis_ref in basis.get("basis_ids") or ():
+                    if basis_ref in evidence_ids:
+                        basis_kind = "evidence"
+                    elif basis_ref in span_ids:
+                        basis_kind = "evidence_span"
+                    else:
+                        continue
+                    edges.append(ExplanationEdge(
+                        kind=edge_kind, source_kind=basis_kind, source=basis_ref,
+                        target_kind="hypothesis", target=ref,
+                        authority="agent", basis_refs=(basis_ref,),
+                        rationale=basis.get("meaning"), producer_ref=producer,
+                        produced_at_revision=revision,
+                    ))
         for other in hypothesis.get("alternative_to") or ():
             if other != ref and other in all_hypothesis_refs:
                 edges.append(

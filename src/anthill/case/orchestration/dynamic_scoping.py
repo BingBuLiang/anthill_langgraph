@@ -260,6 +260,10 @@ async def investigate_structure(
                         remaining - reserved_calls - 1 if remaining is not None else max_rounds,
                     ),
                     "remaining_seconds": max(0, seconds()),
+                    "relation_reference_scope": (
+                        "Use relation_refs for checked observed relations. Reported relations are leads. "
+                        "Use candidates with delivered Evidence or spans for source-backed structural interpretations."
+                    ),
                     "admission_feedback": feedback,
                 })
         except TimeoutError:

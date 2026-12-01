@@ -23,11 +23,6 @@ from pathlib import Path
 
 import pytest
 
-from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import ContextBlockReason, ContextNeedOrigin, ContextNeedStatus
-from anthill.contracts.enums import CaseStatus
-from anthill.contracts.scopes import CandidateDomain, ContextNeedKind
 from anthill.entrypoints.cli import main
 
 LAB = "ebgp-evidence-p0"
@@ -103,75 +98,9 @@ def device_verbs(calls: list[list[str]]) -> list[str]:
     return [verb for verb in verbs if verb not in DISCOVERY_VERBS]
 
 
-def test_without_agent_or_plan_a_seeded_need_starts_one_bounded_pass(
+def test_builtin_seeding_supplies_directions_without_automatic_reads(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
-    """T07：无 Agent 也有 Φ₀/N₀，发现通路因此跑一轮，但仍不读设备。"""
-    fake_docker.configure(scenario())
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    state_db = tmp_path / "state.sqlite3"
-
-    code = main(
-        [
-            "diagnose",
-            "--input",
-            str(write_case_input(tmp_path)),
-            "--dotenv",
-            str(dotenv),
-            "--execute",
-            "--case-id",
-            "case:reachability",
-            "--request-device",
-            "CE",
-            "--state-db",
-            str(state_db),
-        ]
-    )
-
-    assert code == 0, capsys.readouterr().err
-    result = json.loads(capsys.readouterr().out)
-    assert result["status"] == CaseStatus.CREATED.value
-    assert result["diagnosis_ref"] is None
-
-    case_id = result["case_id"]
-    with SQLiteDomainStore(state_db).transaction(write=False) as tx:
-        case: CaseRecord = tx.get(case_id)
-        context = tx.context(case_id)
-        # --- 以下三项即本测试要钉住的“可达性”指标 ---
-        # 1) Need：内置播种（T07）给了 Φ₀/N₀，不再依赖 Scoping Agent。
-        (need,) = context.needs
-        assert need.kind is ContextNeedKind.PROTOCOL_CONTEXT
-        assert need.origin is ContextNeedOrigin.INITIAL_SCOPE
-        assert need.source_refs == (f"{tx.scope(case_id).scope_id}#context-need[0]",)
-        # 2) DiscoveryPass：通路启动了一轮，并把这条需求明确阻塞，而不是静默跳过。
-        (round_record,) = tx.discovery_rounds(case_id)
-        assert round_record.round_number == 1
-        assert need.status is ContextNeedStatus.BLOCKED
-        assert need.block_code is ContextBlockReason.UNSUPPORTED_SEMANTICS
-        # 3) 没有任何设备读取尝试：阻塞发生在规划层，不是执行失败。
-        assert tx.discovery_attempts(case_id) == ()
-        assert case.status is CaseStatus.CREATED
-        # 范围只做了初始化，足迹来自症状与已报告上下文。
-        scope = tx.scope(case_id)
-        assert scope.revision == 0
-        assert scope.observation_targets == frozenset({"CE"})
-        assert {proposal.domain for proposal in scope.candidate_domains} == {
-            CandidateDomain.CONNECTIVITY,
-            CandidateDomain.FORWARDING,
-        }
-
-    # 3) 真实 Gateway 调用：只有 Engine 核对与节点发现，没有设备读取。
-    assert device_verbs(fake_docker.calls()) == []
-
-
-def test_builtin_seeding_supplies_phi_and_need_without_a_scope_prior(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    """Φ₀/N₀ 有两条来源；内置播种这条不需要 Agent。
-
-    本测试固定“无 Agent ⇒ 仍然有候选域与上下文需求”这一新事实，并检查来源
-    标记写进了范围理由，避免以后又把“播种”和“Agent 提案”混成一件事。
-    """
     fake_docker.configure(scenario())
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
     state_db = tmp_path / "state.sqlite3"
@@ -199,9 +128,7 @@ def test_builtin_seeding_supplies_phi_and_need_without_a_scope_prior(
     assert "readiness: READY" in answer
     assert "observation: CE" in answer
     # 范围理由里带着来源分界：内置播种负责一个最小方向集合，没有 Agent 参与。
-    assert "DETERMINISTIC_SEED: 2 candidate domain(s) and 1 context need(s)" in answer
+    assert "DETERMINISTIC_SEED: 2 candidate domain(s) from symptoms and protocol context" in answer
     assert "AGENT_PROPOSED" not in answer
-    # 需求已经获得身份与状态，因此角色从“范围里的提议快照”变成 Case Context 记录。
-    assert "context-needs (case context rev" in answer
-    assert "PROTOCOL_CONTEXT" in answer
-    assert "context-need-seeds" not in answer
+    assert "PROTOCOL_CONTEXT" not in answer
+    assert device_verbs(fake_docker.calls()) == []

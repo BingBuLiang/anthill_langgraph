@@ -7,8 +7,8 @@ from inspect import isawaitable
 from json import dumps
 
 import pytest
-from pydantic import ValidationError
 from gda_fixtures import validate_scripted_turn
+from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
@@ -51,10 +51,11 @@ EMPTY_TURN = {"hypotheses": [], "critical_unknowns": []}
 
 
 class Model:
-    def __init__(self, scoping, general=None, *, interpret_domains=()):
+    def __init__(self, scoping, general=None, *, interpret_domains=(), context_needs=()):
         self.scoping = iter(scoping)
         self.general = iter(general or [EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}])
         self.interpret_domains = interpret_domains
+        self.context_needs = context_needs
         self.roles = []
         self.first_gda = None
         self.structured_turns = []
@@ -66,6 +67,7 @@ class Model:
                 "scope_prior": {
                     "observation_targets": ["CE"],
                     "protocol_domains": self.interpret_domains,
+                    "context_need_proposals": self.context_needs,
                 }
             }
             if "goal" not in payload["draft"]:
@@ -571,7 +573,12 @@ async def test_deterministic_discovery_cost_and_material_carry_forward(
         assert payload["context_pack"]["evidence_summary"]
         return {"return_result": {"summary": "Use current peer evidence.", "unresolved": ["RIB"]}}
 
-    model = Model([{"read_network": BGP_READ}, finish], interpret_domains=("bgp",))
+    model = Model([{"read_network": BGP_READ}, finish], interpret_domains=("bgp",),
+                  context_needs=({
+                      "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
+                      "question": "Which BGP peers does CE report?", "purpose": "Identify peer leads.",
+                      "related_object_hints": ["CE"], "related_symptom_indices": [0],
+                  },))
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
     pack = model.first_gda["context_pack"]
     assert pack["discovery_feedback"]

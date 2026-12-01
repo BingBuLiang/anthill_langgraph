@@ -8,6 +8,7 @@ from typing import TypeVar
 
 import pytest
 from pydantic import BaseModel
+from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
@@ -32,7 +33,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
 from anthill.network.environment import LabEnvironment
-from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -109,7 +109,6 @@ class _ScriptedDiagnosisModel(StructuredModel):
                     hypothesis_refs=("h_ospf_init",),
                 ),),
                 action=InspectEvidenceDiagnosisAction(
-                    investigate_question="q-adjacency",
                     request=EvidenceAction(
                         ReadEvidenceAction(
                             operation="read",
@@ -122,13 +121,12 @@ class _ScriptedDiagnosisModel(StructuredModel):
             )
         elif step == 3:
             ev_fb = pack.get("evidence_access_feedback") or {}
-            assert pack["question_result"]["link"]["question_ref"] == "q-adjacency"
-            assert pack["question_result"]["requires_disposition"]
+            assert "question_result" not in pack
             turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
                 question_dispositions=(QuestionDisposition(
-                    outcome="OPEN", reason="Retain the specific neighbor output before citing it.",
+                    question_ref="q-adjacency", outcome="OPEN", reason="Retain the specific neighbor output before citing it.",
                 ),),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
@@ -145,12 +143,11 @@ class _ScriptedDiagnosisModel(StructuredModel):
                 hypotheses=(),
                 critical_unknowns=(),
                 question_dispositions=(QuestionDisposition(
-                    outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
+                    question_ref="q-adjacency", outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
                     reason="The retained neighbor output identifies its adjacency state.",
                     basis_refs=(spans[0]["span_id"],),
                 ),),
                 action=ReadCliDiagnosisAction(
-                    investigate_question="q-adjacency",
                     request=CliReadProposal(
                         device="CE",
                         command="show ip ospf interface json",
@@ -283,12 +280,8 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
         obs.observation_id for obs in observations
     }
     assert len(spans) == 1
-    linked_accesses = [e["payload"]["question_result"] for e in result.diagnosis_trace
-                       if e["kind"] == "evidence_access" and "question_result" in e["payload"]]
-    first, retained = linked_accesses
-    assert first["link"]["question_id"] == retained["link"]["question_id"]
-    assert first["observation_refs"] == retained["observation_refs"]
-    assert retained["span_refs"] == [spans[0].span_id]
+    assert all("question_result" not in e["payload"] for e in result.diagnosis_trace
+               if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]
     assert question.disposition == "ANSWERED"
     assert question.status == "OPEN"

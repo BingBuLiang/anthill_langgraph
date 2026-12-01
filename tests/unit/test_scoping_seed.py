@@ -28,19 +28,16 @@ from anthill.case.scoping_seed import (
     PRIOR_PROVENANCE,
     SEED_PROVENANCE,
     combine_scope_priors,
-    merge_scope_priors,
     operator_scope_prior,
     seed_initial_scoping,
 )
 from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.context import ContextNeedStatus
 from anthill.contracts.scopes import (
     CandidateDomain,
     CandidateDomainProposal,
     ContextNeedKind,
     ContextNeedProposal,
     InvestigationScope,
-    NeedAnswerTarget,
     ScopePrior,
     ScopeReadiness,
 )
@@ -75,7 +72,7 @@ def scope_for(task: TaskContract, *, prior: ScopePrior | None = None) -> Investi
 # ------------------------------------------------------------ builtin seeding
 
 
-def test_reachability_symptom_seeds_two_directions_and_one_context_need() -> None:
+def test_reachability_symptom_seeds_only_candidate_domains() -> None:
     task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
 
     seeded = seed_initial_scoping(task)
@@ -85,12 +82,7 @@ def test_reachability_symptom_seeds_two_directions_and_one_context_need() -> Non
         CandidateDomain.CONNECTIVITY,
         CandidateDomain.FORWARDING,
     ]
-    (need,) = seeded.context_need_proposals
-    assert need.kind is ContextNeedKind.PROTOCOL_CONTEXT
-    assert "which routing or forwarding context" in need.question.casefold()
-    assert need.related_symptom_indices == (0,)
-    assert need.related_object_hints == ("CE",)
-    # 播种不给设备足迹、不给协议域、不给故障归因：它只说“查哪类机制、缺什么上下文”。
+    assert seeded.context_need_proposals == ()
     assert seeded.observation_targets == ()
     assert seeded.fault_search_targets == ()
     assert seeded.protocol_domains == ()
@@ -110,8 +102,7 @@ def test_vrrp_symptom_seeds_redundancy_and_l2_directions() -> None:
         CandidateDomain.FIRST_HOP_REDUNDANCY,
         CandidateDomain.L2_CONNECTIVITY,
     ]
-    kinds = [proposal.kind for proposal in seeded.context_need_proposals]
-    assert kinds == [ContextNeedKind.OBJECT_IDENTITY, ContextNeedKind.LOGICAL_RELATION]
+    assert seeded.context_need_proposals == ()
 
 
 @pytest.mark.parametrize(
@@ -139,52 +130,11 @@ def test_extended_symptom_types_seed_directions_but_never_facts(description: str
     assert seeded.fault_search_targets == ()
     assert seeded.protocol_domains == ()
     assert seeded.candidate_domains
-    assert seeded.context_need_proposals
-    # 开放问题没有精确回答目标（没有被编程成“可裁决读取”），也没有任何命题。
-    assert all(
-        proposal.answer_target is None
-        for proposal in seeded.context_need_proposals
-    )
-    assert all(
-        proposal.kind is ContextNeedKind.OBJECT_IDENTITY
-        or proposal.kind is ContextNeedKind.PROTOCOL_CONTEXT
-        for proposal in seeded.context_need_proposals
-    )
+    assert seeded.context_need_proposals == ()
 
 
-def test_unclassified_symptom_records_only_an_object_identity_gap() -> None:
-    task = task_for("Something is wrong on the network.", hints=())
-
-    seeded = seed_initial_scoping(task)
-
-    assert seeded is not None
-    # 无法归类时不猜机制领域，只把“不知道要查谁”记录成一条缺口。
-    assert seeded.candidate_domains == ()
-    (need,) = seeded.context_need_proposals
-    assert need.kind is ContextNeedKind.OBJECT_IDENTITY
-    assert need.related_object_hints == ()
-
-
-# -------------------------------------------------------------- into rho_0/N_0
-
-
-def test_seeded_proposals_become_pending_needs_with_a_source() -> None:
-    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
-    scope = scope_for(task)
-
-    context = initial_case_context(case_id=scope.case_id, scope=scope)
-
-    (need,) = context.needs
-    assert need.status is ContextNeedStatus.PENDING
-    assert need.kind is ContextNeedKind.PROTOCOL_CONTEXT
-    assert need.source_refs == (f"{scope.scope_id}#context-need[0]",)
-    assert {proposal.domain for proposal in scope.candidate_domains} == {
-        CandidateDomain.CONNECTIVITY,
-        CandidateDomain.FORWARDING,
-    }
-    # 来源标记写进范围理由：没有新增枚举或状态模型，但能审计到“谁提的”。
-    assert f"{SEED_PROVENANCE}: 2 candidate domain(s) and 1 context need(s)" in scope.rationale
-    assert PRIOR_PROVENANCE not in scope.rationale
+def test_unclassified_symptom_does_not_invent_an_identity_question() -> None:
+    assert seed_initial_scoping(task_for("Something is wrong on the network.", hints=())) is None
 
 
 def test_replaying_the_same_snapshot_does_not_add_needs_or_bump_revision() -> None:
@@ -195,7 +145,7 @@ def test_replaying_the_same_snapshot_does_not_add_needs_or_bump_revision() -> No
     again = seed_context_needs(context, scope)
 
     assert again.added == ()
-    assert again.skipped == (context.needs[0].need_id,)
+    assert again.skipped == ()
     # 幂等：没有新内容就不产生新版本，也不新涨 `case_context.revision`。
     assert again.context is context
     assert again.context.revision == context.revision
@@ -216,7 +166,7 @@ def test_seeding_never_widens_the_observation_footprint() -> None:
         CandidateDomain.CONNECTIVITY,
         CandidateDomain.FORWARDING,
     }
-    assert len(scope.context_need_seeds) == 1
+    assert not scope.context_need_seeds
 
 
 def test_a_ready_scope_may_have_no_protocol_domain() -> None:
@@ -284,36 +234,9 @@ def test_agent_proposals_are_added_but_never_erase_the_seed() -> None:
         if proposal.domain is CandidateDomain.FIRST_HOP_REDUNDANCY
     )
     assert hop.rationale == "the agent reads the report as a VRRP role conflict"
-    # 需求是并集：内置两条（对象身份、逻辑关系）+ Agent 一条（问句不同）。
-    assert len(scope.context_need_seeds) == 3
+    assert len(scope.context_need_seeds) == 1
     assert f"{SEED_PROVENANCE}:" in scope.rationale
     assert f"{PRIOR_PROVENANCE}: 2 candidate domain(s) and 1 context need(s)" in scope.rationale
-
-
-def test_a_duplicate_question_keeps_the_builtin_version() -> None:
-    r"""Agent 用同一条问题再说一遍不算增补：去重后仍是内置那条。"""
-    task = task_for(
-        "Vlanif120 reports a VRRP dual-master between Core_SW_01 and Core_SW_02.",
-        hints=("Core_SW_01",),
-        readable=("CORE_SW_01",),
-    )
-    seeded = seed_initial_scoping(task)
-    assert seeded is not None
-    duplicate = seeded.context_need_proposals[0]
-
-    merged = merge_scope_priors(
-        seeded, ScopePrior(context_need_proposals=(duplicate,), rationale="same question")
-    )
-
-    assert merged is not None
-    questions = [proposal.question for proposal in merged.context_need_proposals]
-    assert questions.count(duplicate.question) == 2
-    scope = scope_for(task, prior=ScopePrior(context_need_proposals=(duplicate,)))
-    # 核定阶段就按 (kind, question) 去重：快照里仍是内置的两条，而不是三条。
-    assert len(scope.context_need_seeds) == 2
-    assert "duplicate question" in scope.rationale
-    context = initial_case_context(case_id=scope.case_id, scope=scope)
-    assert len(context.needs) == 2
 
 
 def test_agent_rationale_stays_the_only_justification_for_protocol_domains() -> None:
@@ -389,63 +312,6 @@ def test_an_intent_assumption_about_nat_does_not_become_a_direction_or_a_read() 
 # --------------------------------------- 协议域已知时的条件化播种
 
 
-def _peer_leads(proposals) -> list[ContextNeedProposal]:
-    return [
-        proposal
-        for proposal in proposals
-        if proposal.answer_target is NeedAnswerTarget.BGP_PEER_LEAD
-    ]
-
-
-def test_an_accepted_bgp_domain_seeds_one_peer_lead_for_the_named_device() -> None:
-    r"""协议域已确立时补一条**精确**的邻居发现需求，而不是模糊的“看看 BGP”。"""
-    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
-
-    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
-
-    assert seeded is not None
-    (lead,) = _peer_leads(seeded.context_need_proposals)
-    assert lead.kind is ContextNeedKind.LOGICAL_RELATION
-    assert lead.related_object_hints == ("CE",)
-    assert "CE" in lead.question
-    # 目的里写清边界：不声称会话 Established，也不声称这条线索解释症状。
-    assert "not claim the session is established" in lead.purpose
-    # 没有确定性判据的协议上下文需求仍在：它不能被这条需求替代。
-    assert any(
-        proposal.kind is ContextNeedKind.PROTOCOL_CONTEXT
-        for proposal in seeded.context_need_proposals
-    )
-
-
-def test_without_an_accepted_domain_nothing_is_seeded_for_bgp() -> None:
-    r"""播种不从问句关键词反推协议：没有已确立的协议域就只有症状级需求。"""
-    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
-
-    seeded = seed_initial_scoping(task)
-
-    assert seeded is not None
-    assert _peer_leads(seeded.context_need_proposals) == []
-
-
-def test_an_unrelated_accepted_domain_does_not_seed_bgp() -> None:
-    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
-
-    seeded = seed_initial_scoping(task, accepted_protocol_domains=("ospf",))
-
-    assert seeded is not None
-    assert _peer_leads(seeded.context_need_proposals) == []
-
-
-def test_a_peer_lead_needs_a_bindable_device() -> None:
-    r"""只有地址线索时不为“所有可读设备”播种：没有对象就没有这次读取。"""
-    task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("10.9.9.9",))
-
-    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
-
-    assert seeded is not None
-    assert _peer_leads(seeded.context_need_proposals) == []
-
-
 def test_operator_protocol_hint_reaches_the_scope_through_review() -> None:
     r"""操作者的提示和 Agent 提议走同一条核定通路，并真的带来一条可裁决需求。"""
     task = task_for("Destination 10.9.9.9 is unreachable from CE.", hints=("CE",))
@@ -454,8 +320,7 @@ def test_operator_protocol_hint_reaches_the_scope_through_review() -> None:
     scope = scope_for(task, prior=prior)
 
     assert scope.protocol_domains == frozenset({"bgp"})
-    (lead,) = _peer_leads(scope.context_need_seeds)
-    assert lead.related_object_hints == ("CE",)
+    assert not scope.context_need_seeds
     assert f"{PRIOR_PROVENANCE}:" in scope.rationale
 
 
@@ -467,7 +332,7 @@ def test_operator_protocol_hint_without_a_reason_is_dropped() -> None:
     scope = scope_for(task, prior=prior)
 
     assert scope.protocol_domains == frozenset()
-    assert _peer_leads(scope.context_need_seeds) == []
+    assert not scope.context_need_seeds
     assert "dropped" in scope.rationale
 
 

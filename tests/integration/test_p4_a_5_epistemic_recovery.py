@@ -142,11 +142,11 @@ class FourStateVerificationModel(DirectRouteModel):
                     "rationale": "A broader hypothesis about the fault.", "fault_targets": ["CE"],
                 }],
                 "action": {
-                    "kind": "VERIFY_OPEN", "hypothesis_ref": "H", "question": self.proposition,
+                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"], "question": self.proposition,
                     "targets": [{
                         "device": "CE", "vrf": "default", "afi_safi": "ipv4",
                         "table": "loc_rib", "prefix": "10.10.10.0/24",
-                    }],
+                    }, {"device": "CE"}],
                 },
             })
         self.report = payload["feedback"]
@@ -185,7 +185,7 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     assert report.agent_assessment.explanation == f"Agent's scoped review is {final_state}."
     assert report.agent_assessment.limitations
     assert report.status.value == "UNRESOLVED"
-    assert report.stop_reason == "PLANNER_STOP_SUGGESTED"
+    assert report.stop_reason == "AGENT_STOPPED"
     assert report.finding_refs == ()
     assert report.evidence_refs == (model.evidence_id,)
     assert result.partial_diagnosis["open_assessments"][0]["assessment"]["status"] == final_state
@@ -229,6 +229,12 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     assert reopened["assessment"]["status"] is None
     assert reopened["historical_status"] == final_state
     assert reopened["reopen_reasons"] == ["ASSESSMENT_MATERIAL_CHANGED"]
+    [candidate] = changed["current_epistemic"]["epistemic_state"]["hypotheses"]
+    if model.gda_assessment == "PROVISIONAL":
+        assert candidate["evidence_assessment"] is None
+        assert candidate["unavailable_assessment_basis"] == [model.evidence_id]
+    else:
+        assert candidate["evidence_assessment"] == "UNDETERMINED"
     assert changed["events"] == list(events)
 
 
@@ -253,3 +259,119 @@ async def test_previous_verification_checkpoint_is_rejected_without_rewriting_da
         await app.recover_diagnosis(CASE)
     with store.transaction(write=False) as tx:
         assert tx.diagnosis_events(CASE) == before
+
+
+@pytest.mark.parametrize("final_state", FourStateVerificationModel.states)
+async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, monkeypatch, final_state):
+    import httpx
+    import openai
+    from gda_fixtures import diagnosis_response
+    from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _fake_docker
+
+    from anthill.case.policies.resolution import HostPolicy
+    from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+
+    sdk_client = openai.AsyncOpenAI
+    rows = []
+    general = 0
+    verifier = 0
+    source_id = None
+    target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+              "table": "loc_rib", "prefix": "10.10.10.0/24"}
+
+    def respond(request):
+        nonlocal general, verifier, source_id
+        wire = json.loads(request.content)
+        system, user = [row["content"] for row in wire["messages"]]
+        payload = json.loads(user)
+        rows.append((system, payload))
+        if "Hypothesis Verification Agent" in system and system.startswith("# Hypothesis"):
+            verifier += 1
+            assert payload["investigation_mode"] == "OPEN"
+            [option] = payload["executable_read_targets"]["READ_BGP_ROUTE"]
+            assert option["scope"] == {key: target[key] for key in ("vrf", "afi_safi", "table")}
+            assert option["args"] == {"prefix": target["prefix"]}
+            if verifier == 1:
+                content = '{"action":{"kind":"STOP","kind":"EVALUATE"}}'
+            elif verifier == 2:
+                assert "duplicate_json_key" in payload["schema_feedback"]
+                content = {"action": {"kind": "EVALUATE", "assessments": [{
+                    "assessment": "UNDETERMINED", "explanation": "No observation yet.",
+                }], "claims": [{
+                    "claim": {"predicate": "EXISTS", "subject": {"object_type": "BGP_ROUTE",
+                               "identity": {"device": "CE", "prefix": target["prefix"], "vrf": target["vrf"],
+                                            "afi_safi": target["afi_safi"], "table": target["table"]}},
+                              "scope": {"device": "CE"}, "args": {}},
+                    "role": "AUXILIARY", "relevance": "Optionally check the local route.",
+                }]}}
+            elif verifier == 3:
+                assert payload["progress"]["agent_assessment"]["status"] == "UNDETERMINED"
+                content = {"action": {"kind": "READ_NETWORK", "request": {
+                    "device": option["device"], "operation": "READ_BGP_ROUTE",
+                    "scope": option["scope"], "args": option["args"], "purpose": "Check the local route.",
+                }}}
+            else:
+                source_id = payload["context"]["evidence_summary"][0]["evidence_id"]
+                content = {"action": {"kind": "STOP", "reason": "The local observation is sufficient.",
+                                      "assessment": {"assessment": final_state, "basis_refs": [source_id],
+                                                     "explanation": "The local route was checked.",
+                                                     "limitations": ["Local RIB only."]}}}
+        elif system.startswith("# General Diagnosis Agent"):
+            general += 1
+            if general == 1:
+                content = {"hypotheses": [{"ref": "H", "mechanism": "The routing view explains the symptom.",
+                                          "rationale": "Check the route."}],
+                           "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                                      "question": "What does the local route observation establish?",
+                                      "targets": [target, {"device": "CE"}]}}
+            else:
+                report = payload["feedback"]
+                assert report["agent_assessment"]["status"] == final_state
+                assert report["evidence_refs"] == [source_id]
+                assert report["stop_reason"] == "AGENT_STOPPED"
+                content = {"hypotheses": [{"ref": "H", "evidence_assessment": "PROVISIONAL",
+                                          "supports": [{"meaning": "The route was checked.",
+                                                        "basis_ids": [source_id]}]}],
+                           "action": {"kind": "ABSTAIN", "reason": "The broader mechanism remains open."}}
+            content = diagnosis_response(payload, content)
+        else:
+            assert "Scoping" in system
+            content = {"scope_prior": {"observation_targets": ["CE"]}}
+        return httpx.Response(200, json={
+            "id": "controlled", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": content if isinstance(content, str) else json.dumps(content),
+            }}],
+        })
+
+    def client(**kwargs):
+        return sdk_client(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
+    store = SQLiteDomainStore(tmp_path / "controlled.sqlite3")
+    app = VerificationCaseApplication(
+        environment=LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
+                                   docker_cli=str(_fake_docker(tmp_path))),
+        domain_store=store, discovery_reads=0, allow_model_raw_output=True,
+        host_policy=HostPolicy(readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"}),
+        model_factory=lambda trace: OpenAIStructuredModel(
+            trace, api_key="controlled", base_url="https://fixture.invalid/v1", model="fixture",
+        ),
+    )
+    result = await app.start(StartDiagnosisCommand(
+        case_id=CASE, scenario_id="scenario:http-collaboration", question="Destination 10.10.10.0/24 is unreachable from CE.",
+        requested_read_devices=("CE",),
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert (general, verifier) == (2, 4)
+    assert result.context_pack.epistemic_state.hypotheses[0].evidence_assessment == "PROVISIONAL"
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(CASE)) == 1
+    actions = [event["payload"] for event in result.diagnosis_trace if event["kind"] == "verification_action_result"]
+    assert [row["action_kind"] for row in actions] == ["EVALUATE", "READ_NETWORK", "STOP"]
+    assert actions[0]["claim_admission"][0]["code"] == "ADMITTED"
+    assert actions[0]["resources"].get("NETWORK_READ", 0) == 0
+    assert actions[-1]["outcome"] == "STOPPED"
+    report = next(row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report")
+    assert report["status"] == "UNRESOLVED"
+    assert report["obligations"][0]["status"] != "DISCHARGED"

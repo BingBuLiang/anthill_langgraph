@@ -159,21 +159,7 @@ def initialize_scope(
     if preliminary is not None and preliminary.accepted.protocol_domains:
         domains = domains | set(preliminary.accepted.protocol_domains)
 
-    # 内置播种：规则能可靠识别的最小 Φ₀/N₀，不依赖任何 Agent。协议域已确立时，
-    # 只为“症状提到且可读”的设备补一条精确发现需求——不因此扫描全部可读设备。
-    seeded = seed_initial_scoping(
-        task,
-        accepted_protocol_domains=domains,
-        bindable_devices=frozenset(
-            device
-            for device in (
-                normalize_device_name(hint)
-                for symptom in task.goal.symptoms
-                for hint in symptom.object_hints
-            )
-            if device in topology and task.can_read(device)
-        ),
-    )
+    seeded = seed_initial_scoping(task, accepted_protocol_domains=domains)
     # 只合并已核定的外部提议：内置候选域的理由不能为被拒绝的协议域背书。
     # 合并后仍需核定，以检查内置项与外部项之间的重复。
     merged = merge_scope_priors(seeded, preliminary.accepted if preliminary else None)

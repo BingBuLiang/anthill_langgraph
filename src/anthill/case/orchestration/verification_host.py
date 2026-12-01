@@ -52,15 +52,13 @@ from anthill.contracts.goals import (
     GoalResolutionStatus,
     ObligationStatus,
     ObligationTransition,
-    ReadCliAction,
-    ReadNetworkAction,
     RetryObligationAction,
     VerificationAssignment,
     VerificationObligation,
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import ReadRequest
+from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.ledger import supersede_stale_evidence
@@ -309,23 +307,56 @@ class VerificationHost:
             and self.active_scope.admits(target)
         )
 
+    def executable_read_targets(self, assignment: VerificationAssignment) -> dict[str, list[dict]]:
+        """Use the same selector and policy checks as observation admission."""
+        result = {}
+        registry = self.runtime.resolver.capabilities
+        for operation in sorted(assignment.observation_operations):
+            targets = assignment.granted_scope.targets
+            if operation == READ_DEVICE_CONFIG:
+                targets = (*targets, *(InvestigationTarget(device=device)
+                                      for device in sorted(assignment.normalized_config_devices)))
+            sections = sorted(self.case.task.allowed_config_sections) if operation == READ_DEVICE_CONFIG else [None]
+            options = []
+            for target in targets:
+                selectors = target.model_dump(exclude_none=True, exclude={"device"})
+                scope = ReadScope(**{key: selectors.pop(key) for key in ReadScope.model_fields
+                                     if key in selectors})
+                if operation == READ_CLI and selectors:
+                    continue
+                for section in sections:
+                    args = {**selectors, "section": section} if section else selectors
+                    request = bind_unique_afi(ReadRequest(
+                        case_id=self.case.case_id, request_id="projection",
+                        task_ref=assignment.assignment_ref, device=target.device,
+                        operation=operation, scope=scope, args=args,
+                    ))
+                    if not self.permits_observation(assignment, request):
+                        continue
+                    if operation != READ_CLI:
+                        try:
+                            registry.get(operation).validate_request(request)
+                        except (ContractViolation, UnsupportedCapability):
+                            continue
+                    option = {
+                        "device": target.device,
+                        "scope": request.scope.model_dump(mode="json", exclude_none=True),
+                        "args": args,
+                        "binding": "NORMALIZED_CONFIG_GRANT"
+                        if operation == READ_DEVICE_CONFIG and target.device in assignment.normalized_config_devices
+                        else "EXACT_ASSIGNMENT_TARGET",
+                    }
+                    if option not in options:
+                        options.append(option)
+            if options:
+                result[operation] = options
+        return result
+
     def authorize_turn(self, assignment: VerificationAssignment) -> None:
         self._check(assignment)
         lease = assignment.budget.lease_ref
         if lease not in self._usage or lease not in self.budget.reservations:
             raise PermissionDenied("ASSIGNMENT_LEASE_UNAVAILABLE")
-
-    def admit_investigation(
-        self, assignment: VerificationAssignment, action: ReadNetworkAction | ReadCliAction,
-    ) -> None:
-        self.authorize_turn(assignment)
-        if action.investigation_refs:
-            refs = {row.premise_id for row in self.current_assessments(assignment)}
-            if set(action.investigation_refs) - refs:
-                raise ContractViolation(
-                    "INVALID_INVESTIGATION_PREMISE_REF: omit investigation_refs or use "
-                    "an admitted premise ID from the current progress."
-                )
 
     def charge_model_call(self, assignment: VerificationAssignment) -> None:
         self._charge(assignment, BudgetResource.LLM_CALL)

@@ -51,6 +51,7 @@ from anthill.evidence.applicability import (
     assess_applicability_detail,
     assess_bundle_compatibility,
 )
+from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.derivation import policy_binding_relation, unresolved_neighbor
@@ -212,6 +213,28 @@ def project_relations(
             if any(event.kind is InvalidationKind.SUPERSEDED for event in events):
                 return SUPERSEDED, "SOURCE_REPLACED"
             return INVALIDATED, "SOURCE_INACTIVE"
+        if record.fact.get("kind") == "raw_cli":
+            root = by_observation.get(record.observation_id)
+            if (
+                root is None or root.case_id != case_id
+                or root.operation != record.fact.get("source_operation", record.capability)
+                or root.request is None or not root.matches_request(root.request)
+                or root.device.upper() != str(record.fact.get("device", "")).upper()
+                or root.raw_archive_status != "AVAILABLE"
+                or not any(ref.stream == "stdout" and ref.captured_bytes for ref in root.raw_output_refs)
+                or record.fact.get("raw_output_refs") != [
+                    ref.model_dump(mode="json") for ref in root.raw_output_refs
+                ]
+                or record.version.observed_at != root.collected_at
+            ):
+                return INVALIDATED, "RAW_SOURCE_UNAVAILABLE"
+            if record.parser_version != RAW_CLI_PARSER_VERSION:
+                return STALE, "RAW_CAPTURE_VERSION_UNSUPPORTED"
+            if (record.version.config_epoch, record.version.state_epoch) != (
+                root.payload.get("config_epoch"), root.payload.get("state_epoch")
+            ):
+                return STALE, "RAW_SOURCE_VERSION_MISMATCH"
+            return _observation_status(root, epochs)
         if record.capability is None:
             return STALE, "CAPABILITY_UNKNOWN"
         try:
@@ -445,7 +468,7 @@ def project_relations(
                     or not right.identity.get("name")
                     or not (right.identity.get("reported_device") or right.identity.get("device"))
                 ):
-                    status, reasons = STALE, (*reasons, "LLDP_REPORT_SCOPE_UNRESOLVED")
+                    reasons = (*reasons, "LLDP_REPORT_SCOPE_UNRESOLVED")
                 else:
                     right = unresolved_neighbor(right, root)
             rows.append(
@@ -860,6 +883,7 @@ def _is_trusted(
         or source.origin is not RelationOrigin.OBSERVATION_DERIVED
         or source.applicability is not CURRENT
         or not evidence
+        or any(row.fact.get("kind") == "raw_cli" for row in evidence)
     ):
         return False
     if kind == BINDING.value:

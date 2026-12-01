@@ -323,10 +323,7 @@ def test_empty_scope_is_reported_instead_of_reading_every_device(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == CaseStatus.CREATED.value
     answer = result["rendered_answer"]
-    assert "readiness: BLOCKED" in answer
-    # 空范围在发现穷尽后从 DISCOVERY_REQUIRED 变成 BLOCKED：这是“没有可执行路径”的
-    # 明确结论（T08），而不是退化去读全部可读设备。
-    assert "readiness-detail: no usable evidence, authorized frontier target" in answer
+    assert "readiness: DISCOVERY_REQUIRED" in answer
     assert "observation: (none)" in answer
     # 绑定不上对象时一个设备也不读：不能把“不知道”当成“全都能读”。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
@@ -532,21 +529,13 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     assert "CONNECTIVITY (symptoms: 0)" in answer
     # 需求在 Case Context 里获得身份与状态：提议退化为不可变快照。
     assert "context-needs (case context rev" in answer
-    assert "[BLOCKED]" in answer
-    assert "blocked: [UNSUPPORTED_SEMANTICS]" in answer
     assert "readiness: READY" in answer
     assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
 
     pack = result["context_pack"]
-    # 快照里有两条来源的需求（内置播种的 PROTOCOL_CONTEXT 与 Agent 的提议），
-    # 因此按类型定位，而不是假设只有一条。
-    (blocked,) = [
-        need for need in pack["context_needs"]["blocked"] if need["kind"] == "PROTOCOL_CONTEXT"
-    ]
-    gaps = {
-        gap["need_id"]: gap for gap in pack["discovery_feedback"]["remaining_gaps"]
-    }
-    assert gaps[blocked["need_id"]]["code"] == "UNSUPPORTED_SEMANTICS"
+    (need,) = pack["context_needs"]["open"]
+    assert need["kind"] == "PROTOCOL_CONTEXT"
+    assert not pack["context_needs"]["blocked"]
     assert pack["discovery_feedback"]["reads"] == 0
 
 
@@ -673,7 +662,7 @@ def _peer_summary(total_peers: int = 1) -> str:
     )
 
 
-def test_without_a_protocol_hint_the_seeded_need_reads_nothing(
+def test_without_an_answerable_need_discovery_reads_nothing(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
     r"""没有 BGP 提示时不产生协议级需求，也不读设备：方向不能靠猜。"""
@@ -691,49 +680,8 @@ def test_without_a_protocol_hint_the_seeded_need_reads_nothing(
     assert pack["context_needs"]["resolved"] == []
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs.count("exec") == 0
-    # 协议上下文需求仍被记录，只是没有被任何能力拿去读。
-    protocol_context = _need_of_kind(pack["context_needs"]["blocked"], "PROTOCOL_CONTEXT")
-    assert protocol_context["status"] == "BLOCKED"
-
-
-def test_a_seeded_neighborship_need_blocks_before_any_read(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    r"""P1 之后 NEIGHBORSHIP_FAILURE 也进入内置播种，但仍在规划层被安全阻塞。
-
-    T07 的“无规则症状类型”在 P1 里被收窄：`ROUTE_ABSENCE` / `NEIGHBORSHIP_FAILURE`
-    / `INTERFACE_DOWN` 都有了最小方向与开放问题。但播种给的不是“可执行读取”：
-    一段协议无关的邻接抖动报告没有确立任何协议域，其 `PROTOCOL_CONTEXT` 需求
-    在规划层以 `UNSUPPORTED_SEMANTICS` 阻塞，**不触碰任何设备**。这保持了
-    “接线不该凭空发生”的不变量：没有可裁决需求，就不发起设备读取。
-    """
-    scenario_data = scenario(present=False)
-    scenario_data["exec"] = {"stdout": _peer_summary()}
-    fake_docker.configure(scenario_data)
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-
-    code = main(
-        diagnose_args(
-            tmp_path,
-            dotenv,
-            question="The adjacency between CE and ISP keeps flapping.",
-        )
-    )
-
-    assert code == 0, capsys.readouterr().err
-    result = json.loads(capsys.readouterr().out)
-    answer = result["rendered_answer"]
-    # 邻接症状现在会被播种：方向与开放需求推进到 Case Context（身份 + 状态），
-    # 而不再停留在“提议快照”层面。
-    assert "context-needs (case context rev" in answer
-    assert "PROTOCOL_CONTEXT" in answer
-    pack = result["context_pack"]
-    # 需求被阻塞，而不是被当成“没有需求”或“网络里没有邻接”。
-    protocol_context = _need_of_kind(pack["context_needs"]["blocked"], "PROTOCOL_CONTEXT")
-    assert protocol_context["status"] == "BLOCKED"
-    # 没有任何设备读取。
-    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
-    assert "exec" not in verbs
+    assert not pack["context_needs"]["blocked"]
+    assert not pack["context_needs"]["open"]
 
 
 def test_a_need_without_an_established_protocol_domain_reads_nothing(
@@ -1238,7 +1186,6 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 )
             step = revision - int(try_invalid_assessment)
             if step == 0 and try_invalid_assessment:
-                assert payload["previous_turn"] is None
                 assert payload["admission_feedback"]["code"] == "INVALID_HYPOTHESIS_BASIS"
             if force_no_progress:
                 assert payload["required_stop"] == ("NO_PROGRESS" if revision == 4 else None)
@@ -1286,8 +1233,8 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                         ),
                         "question": "Does the selected route exist?",
                         "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_ref": "H1",
-                        "investigate_question": "U1",
+                        "hypothesis_refs": ["H1"],
+                        "question_ref": "U1",
                         "targets": [{"device": "ISP" if step == 0 else "CE", **selector}],
                     },
                 }
@@ -1511,8 +1458,8 @@ async def test_goal_reference_repair_and_result_reuse(
                         "targets": [selector],
                         "question": "Does the selected route exist?",
                         "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_ref": "invented" if revision == 0 and invalid_goal_field == "hypothesis" else hypothesis,
-                        "investigate_question": "invented" if revision == 0 and invalid_goal_field == "question" else unknown,
+                        "hypothesis_refs": ["invented" if revision == 0 and invalid_goal_field == "hypothesis" else hypothesis],
+                        "question_ref": "invented" if revision == 0 and invalid_goal_field == "question" else unknown,
                     },
                 }
             )
@@ -1915,9 +1862,7 @@ def test_diagnosis_schema_audit_reports_paths_without_raw_output() -> None:
     ("deadline", "DIAGNOSIS_READ_DEADLINE"),
     ("no-network-budget", "NETWORK_READ_BUDGET_EXHAUSTED"),
     ("out-of-focus-excluded", None),
-    ("question-ack", None),
     ("question-invalid-hypothesis", "EXCLUDED_FAULT_TARGET"),
-    ("unknown-question", "INVALID_INVESTIGATION_QUESTION_REF"),
     ("invalidated-resample", None),
     ("commit-failure", None),
     ("admission-commit-failure", None),
@@ -2014,19 +1959,13 @@ async def test_p0a_direct_read_guards_and_feedback(
             context = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
             if rev == 0:
-                if mode == "unknown-question":
-                    return validate_scripted_turn(schema, payload, turn | {
-                        "action": {"kind": "READ_NETWORK", "request": read, "investigate_question": "q-unknown"},
-                    })
-                investigate_q = None
-                if mode in {"duplicate", "question-ack", "question-invalid-hypothesis"}:
+                if mode == "question-invalid-hypothesis":
                     turn.update(
                         hypotheses=[{"ref": "H1", "mechanism": "The target route is absent.",
                                      "rationale": "The symptom warrants a local RIB check."}],
                         critical_unknowns=[{"ref": "q-route", "question": "Does the RIB contain the route?",
                                             "hypothesis_refs": ["H1"]}],
                     )
-                    investigate_q = "q-route"
                 if mode == "out-of-focus-excluded":
                     assert device not in context.investigation_scope.observation_targets
                     assert device in context.task_constraints.excluded_fault_targets
@@ -2070,24 +2009,16 @@ async def test_p0a_direct_read_guards_and_feedback(
                 if mode == "deadline":
                     self.deadline_expired = True
                 action_payload = {"kind": "READ_NETWORK", "request": read}
-                if investigate_q is not None:
-                    action_payload["investigate_question"] = investigate_q
                 return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
 
-            if mode in {"duplicate", "invalidated-resample", "question-invalid-hypothesis"} and rev == 1:
+            if mode in {"invalidated-resample", "question-invalid-hypothesis"} and rev == 1:
                 assert context.read_feedback is not None
                 action_payload = {"kind": "READ_NETWORK", "request": read}
-                if mode in {"duplicate", "question-invalid-hypothesis"}:
-                    investigation = context.question_result
-                    assert investigation.link.question_ref == "q-route"
-                    assert investigation.observation_refs == (context.read_feedback.observation_id,)
-                    assert investigation.evidence_refs == context.read_feedback.evidence_refs
-                    assert investigation.requires_disposition
-                    action_payload["investigate_question"] = "q-route"
+                if mode == "question-invalid-hypothesis":
+                    assert context.question_result is None
                     turn["question_dispositions"] = [{
-                        "outcome": "ANSWERED", "answer": "The target route is present.",
-                        "reason": "The completed exact lookup found the selected route.",
-                        "basis_refs": list(investigation.evidence_refs),
+                        "question_ref": "q-route", "outcome": "DROPPED",
+                        "reason": "The candidate no longer needs this question.",
                     }]
                 if mode == "question-invalid-hypothesis":
                     turn["hypotheses"] = [{"ref": "H2", "mechanism": "Excluded device failed.",
@@ -2100,48 +2031,6 @@ async def test_p0a_direct_read_guards_and_feedback(
                         **action_payload["request"], "refresh_reason": "The prior capture was invalidated.",
                     }
                 return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
-            if mode == "question-ack":
-                if rev == 1:
-                    assert context.question_result.requires_disposition
-                    return validate_scripted_turn(schema, payload, turn | {
-                        "question_dispositions": [],
-                        "action": {"kind": "LOAD_SKILL", "request": {
-                            "skill_id": "diagnostic.ospf", "purpose": "Review a competing mechanism.",
-                        }},
-                    })
-                pending = payload["decision_input"]["investigation_focus"]["pending_question_results"]
-                assert [row["question_ref"] for row in pending] == ["q-route"]
-                if rev == 2:
-                    return validate_scripted_turn(schema, payload, turn | {
-                        "question_dispositions": [],
-                        "action": {
-                            "kind": "CONCLUDE", "selected_hypotheses": ["missing"],
-                            "explained_symptoms": ["symptom:1"],
-                            "causal_adequacy": {"rationale": "No grounded basis.", "evidence_refs": ["f"]},
-                            "anchors": [{
-                                "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
-                                "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                                "contribution": "Unproven.",
-                            }],
-                        },
-                    })
-                if rev == 3:
-                    assert payload["admission_feedback"]["code"] == "QUESTION_RESULT_DISPOSITION_REQUIRED"
-                    return validate_scripted_turn(schema, payload, turn | {
-                        "action": {"kind": "READ_NETWORK", "request": read},
-                        "question_dispositions": [{
-                            "question_ref": "q-route", "outcome": "ANSWERED", "answer": "Present.",
-                            "reason": "Test missing basis.", "basis_refs": ["ev:future"],
-                        }],
-                    })
-                assert payload["admission_feedback"]["code"] == "INVALID_QUESTION_ANSWER_BASIS"
-                return validate_scripted_turn(schema, payload, turn | {
-                    "action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."},
-                    "question_dispositions": [{
-                        "question_ref": "q-route", "outcome": "NO_CHANGE",
-                        "reason": "Keep the question open until the evidence is sufficient.",
-                    }],
-                })
             if mode == "invalidated-resample":
                 assert context.epistemic_state.hypotheses[0].ref == "H1"
                 assert context.read_feedback is not None
@@ -2160,15 +2049,6 @@ async def test_p0a_direct_read_guards_and_feedback(
                 assert payload["admission_feedback"]["code"] == "EXCLUDED_FAULT_TARGET"
                 assert [row.ref for row in context.epistemic_state.hypotheses] == ["H1"]
                 assert context.epistemic_state.critical_unknowns[0].disposition == "OPEN"
-            if mode in {"duplicate", "question-ack"}:
-                existing = payload["admission_feedback"]["existing_evidence"]
-                assert existing[0]["observation_id"] == context.read_feedback.observation_id
-                assert context.question_result.outcome == "REJECTED"
-                assert not context.question_result.observation_refs
-                question = context.epistemic_state.critical_unknowns[0]
-                assert question.disposition == "OPEN"
-                assert question.status == "OPEN"
-                assert not question.answer_basis_refs
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."}})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
@@ -2225,7 +2105,7 @@ async def test_p0a_direct_read_guards_and_feedback(
         return
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     failures = {"unreachable", "timeout"}
-    if mode in {"out-of-focus-excluded", "duplicate", "question-ack", "question-invalid-hypothesis", "invalidated-resample"} | failures:
+    if mode in {"out-of-focus-excluded", "question-invalid-hypothesis", "invalidated-resample"} | failures:
         expected = {"invalidated-resample": 2}.get(mode, 1)
         assert len(observations) == len(reads) == expected
         assert budget.used[BudgetResource.NETWORK_READ] == expected
@@ -2251,28 +2131,13 @@ async def test_p0a_direct_read_guards_and_feedback(
             if event["kind"] == "diagnosis_turn_rejected"
         ]
         assert str(rejected["reason"]).startswith(reason)
-    if mode in {"duplicate", "question-invalid-hypothesis"}:
+    if mode == "question-invalid-hypothesis":
         recovered = await app.recover_diagnosis(case_id)
         current = recovered["current_epistemic"]["epistemic_state"]
         assert [row["ref"] for row in current["hypotheses"]] == ["H1"]
         assert current["critical_unknowns"][0]["disposition"] == "OPEN"
         assert not current["critical_unknowns"][0]["answer_basis_refs"]
         assert any(event["kind"] == "diagnosis_turn_rejected" for event in recovered["events"])
-    if mode == "question-ack":
-        events = list(result.diagnosis_trace)
-        assert not any(e["kind"] == "diagnosis_question_disposition" for e in events)
-        accepted = [e["payload"] for e in events if e["kind"] == "diagnosis_turn"
-                    and e["payload"].get("question_dispositions")]
-        assert len(accepted) == 1
-        assert accepted[0]["question_dispositions"][0]["outcome"] == "NO_CHANGE"
-        rejections = [
-            (i, e["payload"]["admission_issue"]["code"])
-            for i, e in enumerate(events) if e["kind"] == "diagnosis_turn_rejected"
-        ]
-        assert [code for _, code in rejections] == [
-            "QUESTION_RESULT_DISPOSITION_REQUIRED", "INVALID_QUESTION_ANSWER_BASIS",
-        ]
-        assert rejections[0][0] < rejections[1][0]
 
 
 @pytest.mark.parametrize("mode", ["available", "archive-failure", "ephemeral"])
@@ -2839,7 +2704,9 @@ async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, f
     correction = next(e["payload"] for e in outcome.diagnosis_trace if e["kind"] == "diagnosis_correction")
     assert correction["detail"][0]["invalid_fields"] == issue["invalid_fields"]
     assert correction["detail"][0]["committed"] is False
-    assert payloads[1]["admission_feedback"] == issue
+    feedback = payloads[1]["admission_feedback"]
+    assert {key: feedback[key] for key in issue} == issue
+    assert feedback["committed_hypothesis_refs"] == []
     recovered = recover_diagnosis_trace(store, case_id)
     stored = next(e["payload"] for e in recovered["events"] if e["kind"] == "diagnosis_turn_rejected")
     assert stored["admission_issue"] == issue

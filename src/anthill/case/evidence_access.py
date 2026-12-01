@@ -16,8 +16,6 @@ from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
     EvidenceSummary,
-    QuestionActionLink,
-    QuestionInvestigationResult,
 )
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.errors import (
@@ -180,7 +178,10 @@ class EvidenceAccess:
             "captured_bytes": ref.captured_bytes,
         }
 
-    def inline_stdout(self, observation_id: str, *, max_bytes: int = INLINE_OUTPUT_BYTES) -> str | None:
+    def inline_stdout(
+        self, observation_id: str, *, max_bytes: int = INLINE_OUTPUT_BYTES,
+        meter_delivery: bool = False,
+    ) -> str | None:
         """Project a complete short archive under read authority and scan budget."""
         if not self.allow_text or self.seconds() <= 0:
             return None
@@ -192,6 +193,8 @@ class EvidenceAccess:
                     or not 0 < size < INLINE_OUTPUT_BYTES or size > max_bytes):
                 return None
             quota = {BudgetResource.ARCHIVE_SCAN_BYTES: size}
+            if meter_delivery:
+                quota[BudgetResource.MODEL_RAW_BYTES] = size
             if any(self.available(resource) < amount for resource, amount in quota.items()):
                 return None
             call = uuid4().hex
@@ -205,6 +208,8 @@ class EvidenceAccess:
                     ref.digest, size, account=account,
                 )
                 text = data.decode("utf-8", errors="strict")
+                if meter_delivery:
+                    spent[BudgetResource.MODEL_RAW_BYTES] = size
             finally:
                 self.budget.commit(call, spent)
                 self.trace.append("evidence_inline_projection", {
@@ -217,6 +222,7 @@ class EvidenceAccess:
 
     def project_inline_evidence(
         self, summaries: tuple[EvidenceSummary, ...], observations: Collection[ObservationRecord],
+        *, meter_delivery: bool = False,
     ) -> tuple[EvidenceSummary, ...]:
         """Favor recent complete outputs within a fresh per-pack byte budget."""
         timestamps = {row.observation_id: row.collected_at for row in observations}
@@ -234,7 +240,7 @@ class EvidenceAccess:
         remaining = INLINE_PROJECTION_BYTES
         for index in candidates:
             item = projected[index]
-            text = self.inline_stdout(item.observation_id, max_bytes=remaining)
+            text = self.inline_stdout(item.observation_id, max_bytes=remaining, meter_delivery=meter_delivery)
             if text is not None:
                 remaining -= len(text.encode("utf-8"))
                 fact = {**item.fact, "raw_text": text}
@@ -867,22 +873,7 @@ class EvidenceAccess:
         cursor = self._cursor(key, 0, next_offset) if more else None
         return {"relation_group": detail.model_dump(mode="json"), "next_cursor": cursor}
 
-    def source_observation_refs(self, action: EvidenceAction) -> tuple[str, ...]:
-        """Find a continuation's sources without executing or disclosing material."""
-        inner = action.root
-        if isinstance(inner, RetainEvidenceAction):
-            receipt = self.receipts.get(inner.receipt_id)
-            return (receipt.observation_id,) if receipt is not None else ()
-        if isinstance(inner, SelectedEvidenceAction):
-            span = self.visible_span(inner.span_id)
-            return (span.observation_id,) if span is not None else ()
-        return tuple(getattr(inner, "observation_ids", ()))
-
-    def execute(
-        self, action: EvidenceAction, *,
-        question: QuestionActionLink | None = None,
-        record_question_result: Callable[[QuestionInvestigationResult], None] | None = None,
-    ) -> bool:
+    def execute(self, action: EvidenceAction) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
         op = inner.operation
@@ -985,45 +976,15 @@ class EvidenceAccess:
                     query_sha256=sha256(inner.query.encode()).hexdigest(),
                 )
 
-            question_result = None
-            if question is not None:
-                normalized = details.get("normalized_evidence")
-                question_result = QuestionInvestigationResult(
-                    link=question, outcome="EXECUTED", status="OK",
-                    observation_refs=((sources[index][0].observation_id,) if sources else ())
-                    or ((str(normalized["observation_id"]),) if isinstance(normalized, dict) else ()),
-                    evidence_refs=(inner.evidence_id,) if isinstance(inner, GetEvidenceAction) else (),
-                    span_refs=(span.span_id,) if span else (),
-                    requires_disposition=(
-                        isinstance(normalized, dict) and details.get("active") is True
-                        and details.get("epoch_match") != "HISTORICAL"
-                    ) or (
-                        op in {"read", "selected"} and any(
-                            isinstance(window, dict) and isinstance(window.get("text"), str)
-                            and _substantive_text(window["text"])
-                            for window in (details.get("windows") or [])
-                        )
-                    ),
-                )
-                event["question_result"] = question_result.model_dump(mode="json")
-
             def commit(tx: DomainTransaction) -> None:
-                nonlocal question_result
                 if candidate is not None:
                     saved, created = tx.retain_span(self.case().case_id, candidate)
                     details.update(span=saved.model_dump(mode="json"), created=created)
                     event.update(span_id=saved.span_id, receipt_id=candidate.receipt_id,
                                  created=created)
-                    if question_result is not None:
-                        question_result = question_result.model_copy(
-                            update={"span_refs": (saved.span_id,)},
-                        )
-                        event["question_result"] = question_result.model_dump(mode="json")
                 self.persist_budget(tx)
 
             self.trace.append("evidence_access", event, commit=commit)
-            if question_result is not None and record_question_result is not None:
-                record_question_result(question_result)
             if candidate is not None:
                 self._retained_deliveries[candidate.span_id] = substantive is True
         except _ACCESS_ERRORS as exc:
@@ -1039,14 +1000,7 @@ class EvidenceAccess:
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
                 },
             }
-            if question is not None:
-                question_result = QuestionInvestigationResult(
-                    link=question, outcome="REJECTED", status="REJECTED", error_code=code,
-                )
-                event["question_result"] = question_result.model_dump(mode="json")
             self.trace.append("evidence_access", event, commit=self.persist_budget)
-            if question is not None and record_question_result is not None:
-                record_question_result(question_result)
             return False
 
         self._feedback_origin = self.case().case_id, action, key, offset

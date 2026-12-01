@@ -52,6 +52,7 @@ def test_verification_action_branches(action) -> None:
     {"action": [NETWORK, STOP]},
     {"action": NETWORK, "stop": STOP},
     {"action": {**NETWORK, "claims": [CLAIM]}},
+    {"action": {**NETWORK, "investigation_refs": ["premise:1"]}},
     {"action": {**STOP, "read_network": NETWORK["request"]}},
     {"action": {"kind": "LOAD_SKILL", "request": {"query": "x"}, "assessments": []}},
     {"action": {"kind": "EVALUATE"}},
@@ -79,7 +80,7 @@ def test_read_local_investigation_constraints(read) -> None:
     valid = {
         **read, "request": {**read["request"], "refresh_reason": "Compare time samples"},
         "sampling_intent": "TIME_SERIES", "material_gap": "Unknown peer state",
-        "expected_outcomes": outcomes, "investigation_refs": ["premise:1"],
+        "expected_outcomes": outcomes,
     }
     VerificationTurnProposal.model_validate({"action": valid})
     for action in (
@@ -89,7 +90,6 @@ def test_read_local_investigation_constraints(read) -> None:
         {**valid, "expected_outcomes": [outcomes[0]] * 2},
         {**valid, "expected_outcomes": [outcomes[0], {**outcomes[1], "impact": "supports"}]},
         {**valid, "expected_outcomes": outcomes * 3},
-        {**valid, "investigation_refs": ["premise:1"] * 9},
     ):
         with pytest.raises(ValidationError):
             VerificationTurnProposal.model_validate({"action": action})

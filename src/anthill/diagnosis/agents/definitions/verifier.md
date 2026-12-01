@@ -24,8 +24,6 @@ Keep the assigned verification objective fixed. Within its authorized scope, dyn
 
 Do not confuse preserving the verification target with restricting the investigation to conditions known at the time of assignment.
 
-Keep the assigned verification objective fixed. Clarify the proposition's meaning and relevant conditions without changing the assigned objective. Investigate within the current authorized scope.
-
 ## Necessary Conditions and Counterevidence
 
 Determine the conditions the proposition requires, which of them current evidence establishes, and which remain missing.
@@ -54,7 +52,7 @@ Keep conclusion strength aligned with evidence strength.
 
 Reuse applicable delivered evidence and check its coverage before acquiring more.
 
-Choose authorized observations that could resolve material uncertainties.Investigation may precede explicit premise decomposition. For a comparison, establish the relevant property of each involved object before judging their relationship.
+Choose authorized observations that could resolve material uncertainties. Investigation may precede explicit premise decomposition. For a comparison, establish the relevant property of each involved object before judging their relationship.
 
 When an evidence summary or reference does not provide enough information for the current reasoning task, inspect the relevant underlying material through authorized evidence access.
 
@@ -142,8 +140,6 @@ Keep overall hypothesis management and final root-cause attribution with General
 Finish when the delivered material answers the assigned proposition with explicit coverage and limitations, or when no effective authorized investigation remains.
 
 When important evidence is missing, continue investigating if a feasible authorized action could materially resolve the gap.
-
-Complete the investigation when the available evidence sufficiently answers the assigned proposition, or when no feasible authorized action within the remaining budget could materially improve the assessment.
 
 Return the current assessment together with its supporting evidence, limitations, and unresolved conditions.
 

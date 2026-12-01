@@ -175,14 +175,11 @@ def test_missing_object_comma_repair_preserves_values_and_validates_schema():
 
 
 @pytest.mark.parametrize("suffix", [' {"ignored":true}', ' trailing explanation', ' {broken'])
-def test_extra_data_recovers_first_complete_json_with_leading_whitespace(suffix):
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+def test_extra_data_rejects_additional_intent(suffix):
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
-    first = ' \n\t{"action":{"kind":"ABSTAIN","reason":"done"}}'
-    recovered, kind = _parse_model_json(first + suffix)
-    assert recovered == first
-    assert kind == "EXTRA_DATA"
-    assert DiagnosisProposal.model_validate_json(recovered).action.reason == "done"
+    with pytest.raises(ModelCallFailed, match="json_invalid"):
+        _parse_model_json(' \n\t{"action":{"kind":"ABSTAIN","reason":"done"}}' + suffix)
 
 
 @pytest.mark.parametrize("raw,code", [
@@ -196,17 +193,6 @@ def test_extra_data_recovery_keeps_existing_json_validation(raw, code):
 
     with pytest.raises(ModelCallFailed, match=code):
         _parse_model_json(raw)
-
-
-def test_extra_data_recovery_keeps_schema_validation():
-    from pydantic import ValidationError
-
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-
-    recovered, kind = _parse_model_json('[1, 2] {"action":{"kind":"ABSTAIN","reason":"done"}}')
-    assert kind == "EXTRA_DATA"
-    with pytest.raises(ValidationError):
-        DiagnosisProposal.model_validate_json(recovered)
 
 
 def test_json_repair_escapes_literal_control_characters_inside_values():
@@ -282,7 +268,8 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     for form in ("AssessmentPremise", "DirectAssessment"):
         assert wire[form]["properties"]["assessment"]["enum"] == states
     assert all(f"**{state}**" in prompt for state in states)
-    assert "Submit a direct assessment for the assigned proposition" in prompt
+    assert "DirectAssessment" in wire
+    assert "assessment" in wire["StopAction"]["properties"]
     for old_field in ("necessity", "alternative_group", "coverage_explanation"):
         assert old_field not in wire["AssessmentPremise"]["properties"]
 
@@ -328,7 +315,7 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
         case_id=assessment.case_id, goal_id=assessment.goal_id,
         assignment_ref=assessment.assignment_ref, status="UNRESOLVED",
         answer=assessment.explanation, decision_impact="Check another hop",
-        goal_question=assessment.statement, stop_reason="PLANNER_STOP_SUGGESTED", rounds=2,
+        goal_question=assessment.statement, stop_reason="AGENT_STOPPED", rounds=2,
         evidence_refs=("ev:route",), agent_assessment=assessment,
     )
     monkeypatch.setattr(openai, "AsyncOpenAI", Client)
@@ -348,7 +335,11 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
     assert proposal.hypotheses[0].evidence_assessment == "UNDETERMINED"
     [request] = requests
     system, user = request["messages"]
-    assert "Use your own judgment to update the hypothesis" in system["content"]
+    _, _, schema_json = system["content"].partition("\nOutput JSON Schema:\n")
+    wire = json.loads(schema_json)["$defs"]
+    assert "Null clears" in wire["HypothesisUpdate"]["properties"]["evidence_assessment"]["description"]
+    assert "delivered Evidence" in wire["HypothesisBasis"]["properties"]["basis_ids"]["description"]
+    assert "investigate_question" not in wire["ReadNetworkDiagnosisAction"]["properties"]
     delivered = json.loads(user["content"])
     [hypothesis] = delivered["context_pack"]["epistemic_state"]["hypotheses"]
     assert "assessment" not in hypothesis

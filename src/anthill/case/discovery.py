@@ -822,12 +822,13 @@ async def run_context_discovery(
             skips.append(
                 DiscoverySkip(need_id=need.need_id, plan_status=plan.status, detail=plan.detail)
             )
-            current_context = block_context_need(
-                current_context,
-                need.need_id,
-                reason=plan.detail,
-                code=_PLAN_BLOCK_REASONS[plan.status],
-            )
+            if plan.status is not DiscoveryPlanStatus.NO_DETERMINISTIC_NEED:
+                current_context = block_context_need(
+                    current_context,
+                    need.need_id,
+                    reason=plan.detail,
+                    code=_PLAN_BLOCK_REASONS[plan.status],
+                )
             if plan.status is DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY:
                 current_context = _add_identity_need(current_context, need)
             continue

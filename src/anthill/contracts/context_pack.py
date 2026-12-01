@@ -405,6 +405,18 @@ class HypothesisAssessmentAudit(StrictModel):
     note: str = ""
 
 
+class HypothesisBasis(StrictModel):
+    meaning: FocusRef = Field(max_length=600)
+    basis_ids: tuple[FocusRef, ...] = Field(
+        default=(), max_length=8,
+        description=(
+            "Cite current delivered Evidence, Findings, or retained spans with delivered content. "
+            "Each source keeps its original scope and authority. An observation ID resolves only "
+            "when it has a unique current delivered Evidence record. Omit IDs for an untested lead."
+        ),
+    )
+
+
 class HypothesisStateSummary(StrictModel):
     r"""L4-P1/P2 持久假设状态的**单条投影**（宿主侧累加，确定性、无 LLM 输入）。
 
@@ -434,6 +446,9 @@ class HypothesisStateSummary(StrictModel):
     most_specific_localization: str | None = None
     alternative_to: tuple[str, ...] = ()
     evidence_assessment: EvidenceAssessment | None = None
+    supports: tuple[HypothesisBasis, ...] = ()
+    conflicts: tuple[HypothesisBasis, ...] = ()
+    unavailable_assessment_basis: tuple[str, ...] = ()
     audits: tuple[HypothesisAssessmentAudit, ...] = ()
     first_revision: int = 0
     last_revision: int = 0

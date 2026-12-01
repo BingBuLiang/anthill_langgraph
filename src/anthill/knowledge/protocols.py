@@ -40,10 +40,9 @@ from re import search as _search
 from pydantic import Field, field_validator, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import SymptomType
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import CandidateDomain, ContextNeedKind, NeedAnswerTarget
+from anthill.contracts.scopes import CandidateDomain
 
 DEFAULT_SCHEMA_VERSION = "protocol-knowledge-v1"
 """知识表 schema 版本；注册表复用该值标记整表的可校验性。
@@ -62,37 +61,6 @@ def _mentions(haystack: str, keyword: str) -> bool:
     """
     pattern = rf"(?<![a-z]){_esc(keyword)}(?![a-z])"
     return _search(pattern, haystack) is not None
-
-
-class ProtocolNeedTemplate(StrictModel):
-    r"""协议域已确立时，为**每台可绑定设备**生成一条精确发现需求的模板。
-
-    **为什么带症状类型**
-
-    同一条“协议域已知”的事实，在不同症状标签下要问的问题不一样：不可达时问
-    “路由上下文里的邻居”，会话失败时问“这次失败涉及的邻居”。模板按
-    `(symptom_type, protocol)` 匹配，只在与标签一致时生效。
-
-    **边界**
-
-    - 模板不是查询语言：`answer_target` 只能取 `NeedAnswerTarget` 的封闭值；
-    - 模板里的 `{device}` 由消费方按可绑定设备逐个填充；没有 `{device}` 的模板
-      无法表达“按设备拆开”，因此校验要求必须包含该占位符；
-    - 问句必须是可调查的问题，不能把疑似原因写成前提。
-    """
-
-    symptom_type: SymptomType
-    kind: ContextNeedKind
-    answer_target: NeedAnswerTarget | None = None
-    question_template: str = Field(min_length=1)
-    purpose: str = Field(min_length=1)
-
-    @field_validator("question_template")
-    @classmethod
-    def _device_placeholder(cls, value: str) -> str:
-        if "{device}" not in value:
-            raise ValueError("a protocol need template must contain {device}")
-        return value
 
 
 class ForensicLead(StrictModel):
@@ -124,7 +92,6 @@ class ProtocolDomainKnowledge(StrictModel):
         operations: 与该协议域相关的观测操作名（与能力注册表一致）。
         relation_types: 与该协议域相关的已登记关系类型。
         candidate_domains: 协议域已确立时值得优先调查的机制方向 $\Phi$（方向，不是结论）。
-        need_templates: 协议域已确立时的精确发现需求模板。
         forensics: 面向辅助 Agent 的主动取证线索。
         source: 条目来源；用于审计知识是内置还是外部引入。
         notes: 自由文本备注（不参与判定）。
@@ -141,7 +108,6 @@ class ProtocolDomainKnowledge(StrictModel):
     operations: tuple[str, ...] = ()
     relation_types: tuple[NetworkRelationType, ...] = ()
     candidate_domains: tuple[tuple[CandidateDomain, str], ...] = ()
-    need_templates: tuple[ProtocolNeedTemplate, ...] = ()
     forensics: tuple[ForensicLead, ...] = ()
     source: str = "anthill-builtin"
     notes: str = ""
@@ -237,11 +203,6 @@ class ProtocolKnowledgeRegistry:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.candidate_domains
 
-    def discovery_templates_for(self, domain: str) -> tuple[ProtocolNeedTemplate, ...]:
-        r"""协议域已确立时的精确发现需求模板。"""
-        entry = self._entries.get(domain.strip().casefold())
-        return () if entry is None else entry.need_templates
-
     def forensics_for(self, domain: str) -> tuple[ForensicLead, ...]:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.forensics
@@ -285,39 +246,6 @@ class ProtocolKnowledgeRegistry:
 
 _REGISTRY = ProtocolKnowledgeRegistry()
 """进程内默认注册表；内置知识在导入时注册。"""
-
-
-def _bgp_templates() -> tuple[ProtocolNeedTemplate, ...]:
-    return (
-        ProtocolNeedTemplate(
-            symptom_type=SymptomType.REACHABILITY_FAILURE,
-            kind=ContextNeedKind.LOGICAL_RELATION,
-            answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
-            question_template=(
-                "Which BGP peers does {device} report as routing context for the "
-                "reported unreachability?"
-            ),
-            purpose=(
-                "one named peer turns an unreachability report into a concrete "
-                "neighbour object; it does not claim the session is established, that "
-                "the peer list is complete, or that this peer explains the symptom"
-            ),
-        ),
-        ProtocolNeedTemplate(
-            symptom_type=SymptomType.NEIGHBORSHIP_FAILURE,
-            kind=ContextNeedKind.LOGICAL_RELATION,
-            answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
-            question_template=(
-                "Which BGP peers does {device} report, given the reported session "
-                "failure or flap?"
-            ),
-            purpose=(
-                "a named peer turns a session-failure report into a concrete neighbour "
-                "object; it does not claim the session is established, that the peer "
-                "list is complete, or that this peer explains the failure"
-            ),
-        ),
-    )
 
 
 _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
@@ -371,7 +299,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
                 "installation into loc-rib",
             ),
         ),
-        need_templates=_bgp_templates(),
         forensics=(
             ForensicLead(
                 question="Which BGP neighbours does the device currently report, and in "
@@ -644,11 +571,6 @@ def candidate_domains_for(domain: str) -> tuple[tuple[CandidateDomain, str], ...
     return _REGISTRY.candidate_domains_for(domain)
 
 
-def discovery_templates_for(domain: str) -> tuple[ProtocolNeedTemplate, ...]:
-    r"""协议域已确立时的精确发现需求模板。"""
-    return _REGISTRY.discovery_templates_for(domain)
-
-
 def forensics_for(domain: str) -> tuple[ForensicLead, ...]:
     return _REGISTRY.forensics_for(domain)
 
@@ -670,9 +592,7 @@ __all__ = [
     "ForensicLead",
     "ProtocolDomainKnowledge",
     "ProtocolKnowledgeRegistry",
-    "ProtocolNeedTemplate",
     "candidate_domains_for",
-    "discovery_templates_for",
     "forensics_for",
     "get_protocol",
     "known_domains",

@@ -1,48 +1,29 @@
-"""Host-side recovery of bounded diagnosis attribution targets."""
+"""The structured backend accepts one unambiguous proposal at a time."""
 
-from anthill.infrastructure.agent_backends.structured_openai import (
-    _normalize_diagnosis_fault_targets,
-)
+import json
 
+import pytest
 
-def test_fault_targets_are_deduplicated_and_truncated_in_input_order() -> None:
-    payload = {
-        "hypotheses": [
-            {
-                "ref": "H1",
-                "fault_targets": [
-                    "FW_01", "FW_01", "FW_02", "CORE_SW_01", "AGG_SW_01",
-                    "EDGE_SW_01", "GW_01", "GW_02", "CLIENT_01", "CLIENT_02",
-                    "SERVER_01", "SERVER_02", "SERVER_03",
-                ],
-            },
-        ],
-    }
-
-    normalized, changes = _normalize_diagnosis_fault_targets(payload)
-
-    assert normalized == {
-        "hypotheses": [{
-            "ref": "H1",
-            "fault_targets": [
-                "FW_01", "FW_02", "CORE_SW_01", "AGG_SW_01", "EDGE_SW_01",
-                "GW_01", "GW_02", "CLIENT_01", "CLIENT_02", "SERVER_01",
-            ],
-        }],
-    }
-    assert changes == ({
-        "field": "hypotheses[0].fault_targets",
-        "original_count": 13,
-        "accepted_count": 10,
-        "dropped_duplicates": 1,
-        "dropped_overflow": 2,
-    },)
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.infrastructure.agent_backends.structured_openai import _parse_model_json
 
 
-def test_fault_targets_already_within_host_contract_are_left_unchanged() -> None:
-    payload = {"hypotheses": [{"ref": "H1", "fault_targets": ["FW_01", "FW_02"]}]}
+@pytest.mark.parametrize("raw,code", [
+    ('{"action":1,"action":1}', "duplicate_json_key"),
+    ('{"action":1,"action":2}', "duplicate_json_key"),
+    ('{"action":{"kind":"STOP","kind":"READ_NETWORK"}}', "duplicate_json_key"),
+    ('{"action":{"value":NaN}}', "json_invalid"),
+    ('{"action":{"value":Infinity}}', "json_invalid"),
+    ('{"action":{}} {"action":{}}', "json_invalid"),
+    ('[]', "json_object_required"),
+])
+def test_ambiguous_and_non_object_proposals_are_rejected(raw, code):
+    with pytest.raises(ModelCallFailed, match=code) as failure:
+        _parse_model_json(raw)
+    assert failure.value.detail[0]["retryable"]
 
-    normalized, changes = _normalize_diagnosis_fault_targets(payload)
 
-    assert normalized is payload
-    assert changes == ()
+def test_one_fenced_object_is_accepted():
+    cleaned, repair = _parse_model_json('```json\n{"action":{"kind":"STOP"}}\n```')
+    assert json.loads(cleaned) == {"action": {"kind": "STOP"}}
+    assert repair == "CODE_FENCE"

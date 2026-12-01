@@ -443,7 +443,10 @@ class DirectAssessment(StrictModel):
 
     assessment: EvidenceAssessment
     absence_domain: ProposalText | None = None
-    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    basis_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description="Cite delivered Evidence or Finding IDs, retained spans, or substantive archive receipt IDs. Directional assessments require applicable basis.",
+    )
     requires_premise_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
@@ -488,7 +491,6 @@ class InvestigationOutcome(StrictModel):
 
 class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)](StrictModel):
     request: Request
-    investigation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     sampling_intent: Literal["TIME_SERIES", "STATE_CHANGE", "CONFLICT"] | None = None
     material_gap: ProposalText | None = None
     expected_outcomes: tuple[InvestigationOutcome, ...] = Field(default=(), max_length=4)
@@ -500,7 +502,7 @@ class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)
                 "verification_sampling_requires_refresh",
                 "A sampling intent requires a refresh reason", {"field": "request.refresh_reason"},
             )
-        if (self.investigation_refs or self.sampling_intent) and (
+        if self.sampling_intent and (
             self.material_gap or self.expected_outcomes
         ):
             if (
@@ -563,7 +565,11 @@ class RetryObligationAction(StrictModel):
 
 class StopAction(StrictModel):
     kind: Literal["STOP"]
-    reason: ProposalText
+    reason: ProposalText = Field(description="State why the evidence answers the assignment or further investigation is ineffective.")
+    assessment: DirectAssessment | None = Field(
+        default=None,
+        description="Optional overall evaluation to admit before stopping. Omit to stop with the current assessment. A rejected evaluation leaves the investigation open.",
+    )
 
 
 VerificationAction = Annotated[
@@ -587,7 +593,10 @@ class VerificationTurnProposal(StrictModel):
     _model_call_id: str | None = PrivateAttr(default=None)
 
     action: VerificationAction
-    goal_analysis: GoalAnalysis | None = None
+    goal_analysis: GoalAnalysis | None = Field(
+        default=None,
+        description="Optional interpretation. Supply scope fields only for distinctions not already fixed in the assignment.",
+    )
 
 
 class GoalAssessment(StrictModel):

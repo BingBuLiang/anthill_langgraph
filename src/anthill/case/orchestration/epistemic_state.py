@@ -18,6 +18,7 @@ from anthill.contracts.context_pack import (
     CriticalUnknownStateSummary,
     EpistemicStateSummary,
     HypothesisAssessmentAudit,
+    HypothesisBasis,
     HypothesisStateSummary,
     QuestionActionLink,
     QuestionInvestigationResult,
@@ -62,6 +63,35 @@ class HypothesisSnapshot:
     knowledge_refs: tuple[str, ...] = ()
     interpretation_refs: tuple[str, ...] = ()
     evidence_assessment: EvidenceAssessment | None = None
+    supports: tuple[HypothesisBasis, ...] = ()
+    conflicts: tuple[HypothesisBasis, ...] = ()
+
+
+def project_hypothesis_basis(
+    row: HypothesisStateSummary, is_current: Callable[[str], bool],
+) -> HypothesisStateSummary:
+    """Attenuate the current view while keeping accepted revisions intact."""
+    ref_fields = ("finding_refs", "supported_findings", "conflicting_findings", "evidence_refs", "span_refs")
+    refs = {ref for field in ref_fields for ref in getattr(row, field)}
+    current = {ref for ref in refs if is_current(ref)}
+    lost = refs - current
+    if not lost:
+        return row
+    update = {
+        field: tuple(ref for ref in getattr(row, field) if ref in current)
+        for field in ref_fields
+    }
+    for direction in ("supports", "conflicts"):
+        update[direction] = tuple(
+            basis.model_copy(update={"basis_ids": tuple(ref for ref in basis.basis_ids if ref in current)})
+            for basis in getattr(row, direction)
+        )
+    if row.evidence_assessment in {"SUPPORTED", "REFUTED", "PROVISIONAL"}:
+        update["evidence_assessment"] = None
+        update["unavailable_assessment_basis"] = tuple(sorted(lost))
+    if row.explanation_status in {"ADEQUATE", "CONTRADICTED"}:
+        update["explanation_status"] = "INCOMPLETE"
+    return row.model_copy(update=update)
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +356,12 @@ class EpistemicState:
                 if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "conflicting_findings", ()))
             )
+            supports, conflicts = (
+                tuple(HypothesisBasis.model_validate(item) for item in (
+                    hypothesis.get(field, ()) if isinstance(hypothesis, dict) else getattr(hypothesis, field, ())
+                ))
+                for field in ("supports", "conflicts")
+            )
             unresolved_preconditions = (
                 tuple(hypothesis.get("unresolved_preconditions", ()))
                 if isinstance(hypothesis, dict)
@@ -384,6 +420,8 @@ class EpistemicState:
                 or previous.most_specific_localization != most_specific_localization
                 or previous.alternative_to != alternative_to
                 or previous.evidence_assessment != evidence_assessment
+                or previous.supports != supports
+                or previous.conflicts != conflicts
             )
             if track is None:
                 track = _HypothesisTrack(ref=ref, first_revision=revision)
@@ -409,6 +447,8 @@ class EpistemicState:
                     most_specific_localization=most_specific_localization,
                     alternative_to=alternative_to,
                     evidence_assessment=evidence_assessment,
+                    supports=supports,
+                    conflicts=conflicts,
                     revision=revision,
                 )
                 track.history.append(snapshot)
@@ -574,7 +614,7 @@ class EpistemicState:
         self, ref: str, revision: int, action: str,
     ) -> QuestionActionLink:
         track = self._critical_unknowns.get(ref)
-        if track is None or track.disposition == "DROPPED":
+        if track is None or track.disposition == "DROPPED" or track.superseded_by is not None:
             raise ContractViolation(f"INVALID_INVESTIGATION_QUESTION_REF: {ref}")
         return QuestionActionLink(
             action_ref=f"diagnosis:{self.case_id}:{revision}", question_id=track.question_id,
@@ -692,6 +732,8 @@ class EpistemicState:
                 most_specific_localization=track.current.most_specific_localization,
                 alternative_to=track.current.alternative_to,
                 evidence_assessment=track.current.evidence_assessment,
+                supports=track.current.supports,
+                conflicts=track.current.conflicts,
                 audits=tuple(
                     HypothesisAssessmentAudit(
                         revision=audit.revision,

@@ -157,6 +157,7 @@ async def _run_loop(
         payload = {
             **handoff.context,
             "operator": operator,
+            "citable_evidence_refs": sorted(handoff.delivered_refs),
             "additional_historical_evidence": history,
             "candidate_revision": pinned_revision or None,
             "candidate": candidate.model_dump(mode="json") if candidate else None,
@@ -208,6 +209,8 @@ async def _run_loop(
                     read_request = action.request
                 else:
                     feedback = _candidate_error(action, devices, handoff.delivered_refs)
+                    if unknown := set(action.evidence_refs) - handoff.delivered_refs:
+                        rejection_details["invalid_refs"] = sorted(unknown)
                     signature = _change_signature(action)
                     cited = set(action.evidence_refs)
                     prior_refs = revision_refs.get(signature)
@@ -408,6 +411,7 @@ async def run_repair(
     with store.transaction() as tx:
         tx.create_repair_run(run_id, task.case_id, handoff.case.revision, {
             "operator": operator,
+            "citable_evidence_refs": sorted(handoff.delivered_refs),
             "started_at": datetime.now(UTC).isoformat(),
             "limits": limits.model_dump(mode="json"),
             "baseline": handoff.context["baseline"],

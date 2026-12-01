@@ -25,8 +25,6 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.case import (
     CaseRecord,
     DiagnosisGoal,
-    ReportedContextItem,
-    ReportedContextKind,
     ReportedSymptom,
     SymptomType,
     TaskContract,
@@ -36,26 +34,20 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import (
     CandidateDomain,
-    ContextNeedKind,
     InvestigationScope,
-    NeedAnswerTarget,
-    ScopePrior,
-    ScopeReadiness,
 )
 from anthill.knowledge import (
     ProtocolDomainKnowledge,
-    ProtocolNeedTemplate,
     candidate_domains_for,
-    discovery_templates_for,
     get_protocol,
-    known_domains,
     knowledge_for_domains,
+    known_domains,
     object_types_for,
     operations_for,
     protocol_acronyms,
     protocol_knowledge_for_text,
-    relation_types_for,
     register_protocol,
+    relation_types_for,
     schema_version,
     validate_protocol_vocabulary,
 )
@@ -163,34 +155,11 @@ def test_acronym_vocabulary_is_complete() -> None:
 # ---------------------------------------------------------------- scoping 消费
 
 
-def test_bgp_directions_and_templates_come_from_knowledge() -> None:
+def test_bgp_directions_come_from_knowledge() -> None:
     directions = candidate_domains_for("bgp")
     assert CandidateDomain.ROUTE_PROPAGATION in {domain for domain, _ in directions}
     assert CandidateDomain.ROUTING_POLICY in {domain for domain, _ in directions}
     assert all(rationale.strip() for _, rationale in directions)
-
-    templates = discovery_templates_for("bgp")
-    assert len(templates) == 2
-    assert all(template.kind is ContextNeedKind.LOGICAL_RELATION for template in templates)
-    assert all(
-        template.answer_target is NeedAnswerTarget.BGP_PEER_LEAD
-        for template in templates
-    )
-    assert {template.symptom_type for template in templates} == {
-        SymptomType.REACHABILITY_FAILURE,
-        SymptomType.NEIGHBORSHIP_FAILURE,
-    }
-
-
-def test_template_requires_a_per_device_placeholder() -> None:
-    with pytest.raises(Exception):
-        ProtocolNeedTemplate(
-            symptom_type=SymptomType.REACHABILITY_FAILURE,
-            kind=ContextNeedKind.LOGICAL_RELATION,
-            answer_target=NeedAnswerTarget.BGP_PEER_LEAD,
-            question_template="Which peers are relevant?",
-            purpose="missing device placeholder",
-        )
 
 
 def test_accepted_bgp_domain_seeds_backed_by_knowledge() -> None:
@@ -201,53 +170,19 @@ def test_accepted_bgp_domain_seeds_backed_by_knowledge() -> None:
     assert {
         proposal.domain for proposal in seeded.candidate_domains
     } >= {CandidateDomain.ROUTE_PROPAGATION, CandidateDomain.ROUTING_POLICY}
-    # 知识模板产生一条精确的邻居发现需求（按设备填充）。
-    leads = [
-        proposal
-        for proposal in seeded.context_need_proposals
-        if proposal.answer_target is NeedAnswerTarget.BGP_PEER_LEAD
-    ]
-    assert len(leads) == 1
-    assert "CE" in leads[0].question
+    assert seeded.context_need_proposals == ()
     # 播种仍然不给设备、协议域与故障归因。
     assert seeded.protocol_domains == ()
     assert seeded.observation_targets == ()
-
-
-def test_neighborship_with_bgp_domain_seeds_a_peer_lead() -> None:
-    task = TaskContract(
-        question="The BGP session on CE towards ISP keeps flapping.",
-        goal=DiagnosisGoal(
-            symptoms=(
-                ReportedSymptom(
-                    symptom_id="symptom-1",
-                    description="The BGP session on CE towards ISP keeps flapping.",
-                    object_hints=("CE",),
-                    symptom_type=SymptomType.NEIGHBORSHIP_FAILURE,
-                ),
-            )
-        ),
-        readable_devices=frozenset({"CE"}),
-        scope_seeds=("CE",),
-    )
-    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
-    assert seeded is not None
-    leads = [
-        proposal
-        for proposal in seeded.context_need_proposals
-        if proposal.answer_target is NeedAnswerTarget.BGP_PEER_LEAD
-    ]
-    assert len(leads) == 1
-    assert "session-failure" in leads[0].question or "failure" in leads[0].purpose
 
 
 # ------------------------------------------------------------ context pack 消费
 
 
 def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
+    from anthill.case.budget import BudgetLedger
     from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
-    from anthill.case.budget import BudgetLedger
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.enums import BudgetResource
     from anthill.evidence.ledger import InMemoryEvidenceLedger

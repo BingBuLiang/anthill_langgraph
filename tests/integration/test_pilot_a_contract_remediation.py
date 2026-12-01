@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
@@ -46,12 +46,10 @@ from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceReco
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    DiagnosisProposal,
     DiagnosisTurn,
     Hypothesis,
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
 from anthill.network.capabilities import (
     READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
@@ -425,6 +423,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
+        allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(
             case_id=case_id,

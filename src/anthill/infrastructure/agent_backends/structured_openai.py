@@ -27,7 +27,6 @@ from anthill.diagnosis.agents.structured import (
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    DiagnosisProposal,
     _compact_diagnosis_view,
     _compact_verification_feedback,
 )
@@ -47,62 +46,28 @@ MAX_INPUT_BYTES = 200_000
 MAX_CASE_SECONDS = CASE_MODEL_SECONDS
 CONNECT_TIMEOUT_SECONDS = 20.0
 TRANSPORT_RETRIES = 3
-MAX_HYPOTHESIS_FAULT_TARGETS = 10
-
-
-def _normalize_diagnosis_fault_targets(payload: object) -> tuple[object, tuple[dict[str, int | str], ...]]:
-    """Bound and deduplicate model-proposed attribution targets before contract validation."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("hypotheses"), list):
-        return payload, ()
-    hypotheses = payload["hypotheses"]
-    normalized_hypotheses = list(hypotheses)
-    changes: list[dict[str, int | str]] = []
-    for index, hypothesis in enumerate(hypotheses):
-        if not isinstance(hypothesis, dict) or not isinstance(
-            hypothesis.get("fault_targets"), list
-        ):
-            continue
-        original = hypothesis["fault_targets"]
-        targets: list[object] = []
-        seen: set[str] = set()
-        duplicates = 0
-        overflow = 0
-        for target in original:
-            # Preserve invalid values for schema validation; only repair the list shape.
-            if isinstance(target, str) and target in seen:
-                duplicates += 1
-                continue
-            if len(targets) >= MAX_HYPOTHESIS_FAULT_TARGETS:
-                overflow += 1
-                continue
-            targets.append(target)
-            if isinstance(target, str):
-                seen.add(target)
-        if duplicates or overflow:
-            normalized_hypotheses[index] = {**hypothesis, "fault_targets": targets}
-            changes.append({
-                "field": f"hypotheses[{index}].fault_targets",
-                "original_count": len(original),
-                "accepted_count": len(targets),
-                "dropped_duplicates": duplicates,
-                "dropped_overflow": overflow,
-            })
-    if not changes:
-        return payload, ()
-    return {**payload, "hypotheses": normalized_hypotheses}, tuple(changes)
 
 
 def is_deepseek_endpoint(base_url: str | None) -> bool:
     return urlsplit(base_url or "").hostname == "api.deepseek.com"
 
 
-def _compact_schema(value: object) -> object:
+def _compact_schema(value: object, *, field_schema: bool = False) -> object:
+    """Retain field contracts and remove model and enum documentation from the wire."""
     if isinstance(value, dict):
-        return {
-            key: _compact_schema(child)
-            for key, child in value.items()
-            if key not in {"description", "title"} or not isinstance(child, str)
-        }
+        compact = {}
+        for key, child in value.items():
+            if key == "title" or (key == "description" and not field_schema):
+                continue
+            if key == "properties" and isinstance(child, dict):
+                compact[key] = {
+                    name: _compact_schema(schema, field_schema=True) for name, schema in child.items()
+                }
+            elif key in {"default", "const", "enum", "discriminator"}:
+                compact[key] = child
+            else:
+                compact[key] = _compact_schema(child)
+        return compact
     if isinstance(value, list):
         return [_compact_schema(child) for child in value]
     return value
@@ -112,7 +77,8 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj = dict(pairs)
     if len(obj) != len(pairs):
         raise invalid_output((schema_issue(
-            "duplicate_json_key", "$", "Provide each JSON object key exactly once.",
+            "duplicate_json_key", "$",
+            "A JSON object contains a duplicate key. Resubmit one complete object with each key appearing once, including in nested objects.",
         ),))
     return obj
 
@@ -171,22 +137,21 @@ def _escape_json_string_controls(raw: str) -> str:
 
 def _parse_model_json(raw: str) -> tuple[str, str | None]:
     """Accept complete JSON or repair an unambiguous syntax issue without changing values."""
+    wrapper = re.fullmatch(r"[ \t\r\n]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t\r\n]*", raw, re.DOTALL)
+    if wrapper is not None:
+        raw = wrapper[1]
     try:
-        json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant)
-        return raw, None
+        value = json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant)
+        if not isinstance(value, dict):
+            raise invalid_output((schema_issue("json_object_required", "$", "Return one JSON object."),))
+        return raw, "CODE_FENCE" if wrapper else None
     except RecursionError:
         raise invalid_output((schema_issue("json_invalid", "$", "JSON nesting is too deep."),)) from None
     except json.JSONDecodeError as original:
         if original.msg == "Extra data":
-            try:
-                decoder = json.JSONDecoder(
-                    object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant,
-                )
-                start = len(raw) - len(raw.lstrip(" \t\r\n"))
-                _, end = decoder.raw_decode(raw, start)
-                return raw[:end], "EXTRA_DATA"
-            except (json.JSONDecodeError, RecursionError):
-                pass
+            raise invalid_output((schema_issue(
+                "json_invalid", "$", "Return exactly one complete JSON object. Remove any following values or text.",
+            ),)) from None
         candidates = []
         repaired = _remove_json_trailing_commas(raw)
         if repaired != raw:
@@ -197,10 +162,12 @@ def _parse_model_json(raw: str) -> tuple[str, str | None]:
             candidates.append((_escape_json_string_controls(raw), "UNESCAPED_STRING_CONTROL"))
         for candidate, kind in candidates:
             try:
-                json.loads(
+                value = json.loads(
                     candidate, object_pairs_hook=_unique_json_object,
                     parse_constant=_invalid_json_constant,
                 )
+                if not isinstance(value, dict):
+                    continue
             except (json.JSONDecodeError, RecursionError):
                 continue
             return candidate, kind
@@ -440,18 +407,7 @@ class OpenAIStructuredModel:
                     retryable=finish_reason in {None, "stop"},
                 )
             parsed_raw, json_repair_kind = _parse_model_json(raw)
-            parsed_payload = json.loads(parsed_raw)
-            normalization = ()
-            if schema is DiagnosisProposal:
-                parsed_payload, normalization = _normalize_diagnosis_fault_targets(parsed_payload)
-            result = schema.model_validate(parsed_payload)
-            if normalization:
-                self._trace.append("model_output_normalized", {
-                    **binding,
-                    "role": role,
-                    "normalization": "HYPOTHESIS_FAULT_TARGETS",
-                    "changes": list(normalization),
-                })
+            result = schema.model_validate(json.loads(parsed_raw))
             if isinstance(result, VerificationTurnProposal):
                 action_kind = result.action.kind
                 parsed_proposal = result.model_dump(mode="json", exclude_unset=True)

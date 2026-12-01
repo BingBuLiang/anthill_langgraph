@@ -72,7 +72,7 @@ class HypothesisVerificationAgent:
             | None
         ) = None,
         publish_observation: Callable[[], None] | None = None,
-        formal_requested: bool = False,
+        formal_requested: bool = True,
         no_progress_limit: int = 3,
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
@@ -133,7 +133,7 @@ class HypothesisVerificationAgent:
     ) -> tuple[ReadFeedback | str | None, str | None, bool, bool]:
         try:
             if isinstance(action, (ReadNetworkAction, ReadCliAction)):
-                self._host.admit_investigation(assignment, action)
+                self._host.authorize_turn(assignment)
                 if open_stopped:
                     raise ContractViolation("OPEN_ACQUISITION_STOPPED_USE_FORMAL_REQUIREMENTS")
             if isinstance(action, InspectEvidenceAction):
@@ -271,7 +271,9 @@ class HypothesisVerificationAgent:
         new_evidence = False
         stop = "ROUND_LIMIT"
 
-        def evaluate(admission: PlanAdmissionResult, *, internal: bool = False) -> None:
+        def evaluate(
+            admission: PlanAdmissionResult, *, internal: bool = False, stopping: bool = False,
+        ) -> None:
             nonlocal latest_reference_issues, formal_boundary
             if not internal:
                 claim_issues = tuple(
@@ -294,6 +296,10 @@ class HypothesisVerificationAgent:
                     )
                     for item in admission.rejected_assessments
                 )
+                if stopping:
+                    assess_issues = tuple(issue.model_copy(update={
+                        "field": issue.field.replace("action.assessments[0]", "action.assessment"),
+                    }) for issue in assess_issues)
                 latest_reference_issues = claim_issues + assess_issues
                 reference_issues.extend(latest_reference_issues)
                 rejected_assessment_issues.extend(assess_issues)
@@ -316,7 +322,7 @@ class HypothesisVerificationAgent:
                     try:
                         finding = self._host.verify(assignment, item)
                     except BudgetExceeded as exc:
-                        if assessment is None and not admission.accepted_assessments:
+                        if self._formal_requested and assessment is None and not admission.accepted_assessments:
                             raise
                         formal_boundary = f"FORMAL_{exc}_EXHAUSTED"
                         gaps.add(formal_boundary)
@@ -455,6 +461,8 @@ class HypothesisVerificationAgent:
             ) or (self._formal_requested and not obligations and not formal_answered)
 
         def termination() -> str | None:
+            if not self._formal_requested:
+                return open_stop.reason_code if open_stop is not None else None
             if assessment is None:
                 return "GOAL_ANSWERED" if formal_answered else None
             if open_stop is None or formal_pending():
@@ -469,11 +477,6 @@ class HypothesisVerificationAgent:
                 rounds,
                 tuple(item.model_copy(deep=True) for item in current),
                 tuple(sorted(gaps | acquisition_gaps | _finding_gaps(current))),
-                tuple(
-                    record
-                    for record in ledger.active_for_case(goal.case_id)
-                    if record.evidence_id in collected_ids
-                ),
                 tuple(statuses),
                 latest_reference_issues,
                 self._host.obligations(assignment),
@@ -494,7 +497,7 @@ class HypothesisVerificationAgent:
         ) -> tuple[str, str | None, str | None, str | None]:
             nonlocal formal_stalls, stalled_access
             feedback, issue, repeated, resource = await self._investigation_action(
-                assignment, action, open_stopped=open_stop is not None,
+                assignment, action, open_stopped=self._formal_requested and open_stop is not None,
             )
             if issue:
                 gaps.add(issue)
@@ -580,7 +583,6 @@ class HypothesisVerificationAgent:
                     stop = end
                     break
                 rounds += 1
-                open_was_stopped = open_stop is not None
                 usage_before = self._host.resource_usage(assignment)
                 try:
                     async with timeout(seconds):
@@ -628,7 +630,7 @@ class HypothesisVerificationAgent:
                             analysis_error = str(exc)
                             gaps.add(analysis_error)
                             action_codes.add(analysis_error)
-                            if not isinstance(action, EvaluateAction):
+                            if self._formal_requested and not isinstance(action, EvaluateAction):
                                 outcome = "REJECTED"
                                 continue
                         else:
@@ -686,6 +688,28 @@ class HypothesisVerificationAgent:
                         checkpoint()
                         continue
 
+                    if isinstance(action, StopAction):
+                        if action.assessment is not None:
+                            admission = self._host.admit(assignment, EvaluateAction(
+                                kind="EVALUATE", assessments=[action.assessment],
+                            ))
+                            self._commit_verification_progress()
+                            evaluate(admission, stopping=True)
+                            if admission.plan_error or not admission.accepted_assessments:
+                                action_codes.update(item.code for item in admission.rejected_assessments)
+                                if admission.plan_error:
+                                    action_codes.add(admission.plan_error.code)
+                                    gaps.add(admission.plan_error.reason)
+                                outcome = "REJECTED"
+                                rejected_evaluations += 1
+                                continue
+                            checkpoint(adjudicated=True)
+                        gaps.add(action.reason)
+                        outcome = "STOPPED"
+                        stop = ("GOAL_ANSWERED" if self._formal_requested and formal_answered
+                                else "AGENT_STOPPED")
+                        break
+
                     retry_refs = None
                     adjudicated = False
                     if isinstance(action, EvaluateAction):
@@ -695,8 +719,10 @@ class HypothesisVerificationAgent:
                             action_codes.add(admission.plan_error.code)
                             outcome = "REJECTED"
                             gaps.add(admission.plan_error.reason)
-                            stop = admission.plan_error.code
-                            break
+                            if self._formal_requested:
+                                stop = admission.plan_error.code
+                                break
+                            continue
                         gaps.clear()
                         if analysis_error:
                             gaps.add(analysis_error)
@@ -717,6 +743,8 @@ class HypothesisVerificationAgent:
                         formal_answered = self._host.goal_answered(assignment, current_findings())
                         adjudicated = bool(admission.accepted_assessments)
                         checkpoint(adjudicated=adjudicated)
+                        if not self._formal_requested:
+                            continue
                         if end := termination():
                             stop = end
                             break
@@ -734,20 +762,8 @@ class HypothesisVerificationAgent:
                                 )
                                 checkpoint()
                             continue
-                    elif isinstance(action, StopAction):
-                        outcome = "STOP_SUGGESTED"
-                        gaps.add(action.reason)
-                        if assessment is None:
-                            stop = "PLANNER_STOP_SUGGESTED"
-                            break
-                        if open_stop is None:
-                            tracker.stop = tracker.boundary_stop(
-                                "PLANNER_NO_EFFECTIVE_INVESTIGATION"
-                            )
-                            open_stop = tracker.stop
-                        if not formal_pending():
-                            stop = "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
-                            break
+                        if not self._formal_requested:
+                            continue
 
                     ready = admission.accepted
                     # The planner may omit previously admitted responsibilities from a revision.
@@ -791,14 +807,6 @@ class HypothesisVerificationAgent:
                             checkpoint()
                             if end := termination():
                                 stop = end
-                                break
-                            if isinstance(action, StopAction):
-                                if not open_was_stopped and formal_pending():
-                                    continue
-                                formal_boundary = reason
-                                stop = (
-                                    "GOAL_ANSWERED" if formal_answered else "PLANNER_STOP_SUGGESTED"
-                                )
                                 break
                             if reason and not formal_answered and (
                                 retry_refs or isinstance(action, EvaluateAction) and action.claims
@@ -949,7 +957,7 @@ class HypothesisVerificationAgent:
         # Preserve a real simultaneous budget/deadline stop and an already answered
         # formal lane. receive_report independently rechecks formal discharge.
         answered = False
-        if formal_answered:
+        if self._formal_requested and formal_answered:
             try:
                 answered = self._host.goal_answered(assignment, current)
             except PermissionDenied:

@@ -19,6 +19,7 @@ from anthill.case.orchestration.decision_admission import evidence_version
 from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
     interpretation_json,
+    project_hypothesis_basis,
 )
 from anthill.case.orchestration.explanation_graph import build_explanation_graph
 from anthill.case.orchestration.verification_admission import read_option_key
@@ -555,16 +556,14 @@ def recover_epistemic_projection(
 
     state.refresh_question_answers(question_basis_current)
     summary = state.summary()
-    hypothesis_rows = []
-    for row in summary.hypotheses:
-        data = row.model_dump(mode="json")
-        decisive = {*row.finding_refs, *row.supported_findings, *row.conflicting_findings}
-        if row.assessment not in {"PROPOSED", "RETAINED"} and (
-            not decisive or not decisive <= current_findings.keys()
-        ):
-            data.update(historical_assessment=row.assessment, assessment="RETAINED",
-                        explanation_status=None)
-        hypothesis_rows.append(data)
+    hypothesis_rows = [
+        project_hypothesis_basis(row, lambda ref: (
+            ref in current_findings
+            or (question_basis_current(ref) if ref in all_spans
+                else evidence_issue(ref, freshness_seconds, open_assessment=True) is None)
+        )).model_dump(mode="json")
+        for row in summary.hypotheses
+    ]
     graph = build_explanation_graph(
         case_id=case_id, revision=scope.revision,
         evidence_version=evidence_version(

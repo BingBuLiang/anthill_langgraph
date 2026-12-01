@@ -85,6 +85,7 @@ class ExplanationEdge(StrictModel):
     target: str
     authority: Literal["runtime", "agent"] = "agent"
     basis_refs: tuple[str, ...] = ()
+    rationale: str | None = None
     unresolved_conditions: tuple[str, ...] = ()
     producer_ref: str | None = None
     produced_at_revision: int | None = None

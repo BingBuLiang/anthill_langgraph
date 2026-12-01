@@ -11,7 +11,6 @@ from pydantic import JsonValue, ValidationError
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
-from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentRecord,
@@ -44,7 +43,6 @@ class VerificationProgress:
     rounds: int
     findings: tuple[VerificationFinding, ...]
     gaps: tuple[str, ...]
-    observed_evidence: tuple[EvidenceRecord, ...] = ()
     read_statuses: tuple[str, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
     obligations: tuple[VerificationObligation, ...] = ()
@@ -160,6 +158,8 @@ class ModelVerificationPlanner:
         remaining_seconds: Callable[[], float] | None = None,
         candidate_interpretations: Callable[[], tuple[dict[str, JsonValue], ...]] = lambda: (),
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
+        read_targets: Callable[[], dict[str, list[dict]]] = dict,
+        formal_requested: bool = True,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -177,6 +177,8 @@ class ModelVerificationPlanner:
         self._remaining_seconds = remaining_seconds
         self._candidate_interpretations = candidate_interpretations
         self._remaining_case_resources = remaining_case_resources
+        self._read_targets = read_targets
+        self._formal_requested = formal_requested
         self._record = record
         self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
@@ -355,7 +357,14 @@ class ModelVerificationPlanner:
             "goal": goal,
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
-            "observation_operations": sorted(self._assignment.observation_operations),
+            "executable_read_targets": self._read_targets(),
+            "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
+            "action_contract": (
+                "EVALUATE can check current material. Use independent authorized reads for additional "
+                "evidence. STOP can return a final assessment or retain the accepted assessment."
+                if not self._formal_requested else
+                "Formal completion requires discharged obligations. STOP records any outstanding work."
+            ),
             "allow_decisive_claims": self._assignment.allow_decisive_claims,
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
