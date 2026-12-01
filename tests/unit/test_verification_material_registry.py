@@ -1,0 +1,86 @@
+import sqlite3
+from datetime import UTC, datetime
+
+import pytest
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
+from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.observations import ObservationRecord, RawOutputRef
+
+
+@pytest.mark.parametrize("capture, prefix, allowed", [
+    ("PEER_VIEW", "10.10.10.0/24", False),
+    ("TABLE", "10.10.10.0/24", False),
+    ("PREFIX_AND_MORE_SPECIFICS", "10.10.10.0/24", False),
+    ("PREFIX_AND_MORE_SPECIFICS", "10.10.10.1/32", True),
+])
+def test_assignment_registration_binds_committed_exact_observation_version(tmp_path, capture, prefix, allowed):
+    case = CaseRecord(case_id="case:test", task=TaskContract(
+        question="route", goal=DiagnosisGoal.single_symptom("missing"),
+        readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"},
+    ))
+    store = SQLiteDomainStore(tmp_path / "case.sqlite")
+    data = b"peer view contains routes\n"
+    digest = store.raw_outputs(case.case_id).put(data)
+    request = ReadRequest(case_id=case.case_id, request_id="r1", task_ref="assignment:1",
+        device="CE", operation="READ_BGP_ROUTE",
+        scope=ReadScope(vrf="default", afi_safi="ipv4",
+                        table="adj_rib_in_post_policy" if capture == "PEER_VIEW" else "loc_rib"),
+        args=({"prefix": prefix, "semantics": "exact_prefix", "peer": "192.0.2.6"}
+              if capture == "PEER_VIEW" else {"prefix": prefix, "semantics": "exact_prefix"}))
+    observation = ObservationRecord(case_id=case.case_id, observation_id="obs:1", request_id="r1",
+        device="CE", operation=request.operation, request=request, collected_at=datetime.now(UTC),
+        status="SUCCEEDED", raw_archive_status="AVAILABLE", task_ref="assignment:1",
+        payload={"capture_scope": {"view": request.scope.table, "vrf": "default", "afi_safi": "ipv4",
+                 "peer": "192.0.2.6" if capture == "PEER_VIEW" else None, "capture": capture,
+                 "capture_prefix": prefix if capture == "PREFIX_AND_MORE_SPECIFICS" else None,
+                 "requested_prefix": prefix, "requested_semantics": "exact_prefix"}},
+        raw_output_refs=(RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data)),))
+    with store.transaction() as tx:
+        tx.create(case)
+        tx.append_observation(observation)
+    registry = VerificationMaterialRegistry("assignment:1")
+    access = EvidenceAccess(store=store, case=lambda: case, actor="assignment:1", allow_text=True,
+        budget=BudgetLedger(dict(ACCESS_LIMITS)), trace=DiagnosisTrace(case.case_id, store),
+        epochs=ContextEpochs(), remaining_seconds=lambda: 60, persist_budget=lambda _: None,
+        permits_observation=lambda row: row.request == request, permits_raw=registry.contains)
+    action = EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:1"],
+                                             "stream": "stdout", "byte_range": [0, len(data)]})
+    access.execute(action)
+    assert access.rejection_code == "OBSERVATION_OUTSIDE_ASSIGNMENT"
+    registry.register(request, observation)
+    access.execute(action)
+    assert access.rejection_code == (None if allowed else "OBSERVATION_OUTSIDE_ASSIGNMENT")
+    assert registry.contains(observation) is allowed
+    if allowed:
+        for replacement in (
+            {},
+            {**observation.payload["capture_scope"], "capture_prefix": "10.10.10.2/32"},
+            {**observation.payload["capture_scope"], "vrf": "other"},
+            {**observation.payload["capture_scope"], "peer": "192.0.2.6"},
+            {**observation.payload["capture_scope"], "requested_semantics": "full_table"},
+        ):
+            changed_scope = observation.model_copy(update={"payload": {"capture_scope": replacement}})
+            candidate = VerificationMaterialRegistry("assignment:1")
+            candidate.register(request, changed_scope)
+            assert not candidate.contains(changed_scope)
+    assert not registry.contains(observation.model_copy(update={"observation_id": "obs:2"}))
+    changed_ref = observation.raw_output_refs[0].model_copy(update={"digest": "0" * 64})
+    changed = observation.model_copy(update={"raw_output_refs": (changed_ref,)})
+    assert not registry.contains(changed)
+    assert not registry.contains(observation.model_copy(update={"request": request.model_copy(update={"args": {"prefix": "10.20.20.0/24"}})}))
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observations SET payload = ? WHERE case_id = ? AND observation_id = ?",
+                   (changed.model_dump_json(), case.case_id, observation.observation_id))
+    access.execute(action)
+    assert access.rejection_code == "OBSERVATION_OUTSIDE_ASSIGNMENT"
+    other = VerificationMaterialRegistry("assignment:2")
+    other.register(request, observation)
+    assert not other.contains(observation)

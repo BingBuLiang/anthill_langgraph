@@ -15,48 +15,45 @@ def call(name, args):
     }}]}
 
 
-def test_native_proposal_preserves_semantic_updates_and_host_action():
+def test_native_updates_are_independent_actions():
     tools = diagnosis_native_tools({})
-    update = call("update_diagnosis", {
-        "hypotheses": [{"ref": "h1", "mechanism": "m", "rationale": "r"}],
-    })
-    action = call("reassess", {})["tool_calls"][0]
-    action["id"] = "call-2"
-    update["tool_calls"].append(action)
-    proposal = diagnosis_native_proposal(update, tools)
-    assert proposal.action.kind == "REASSESS"
-    assert proposal.hypotheses[0].ref == "h1"
-    standalone = diagnosis_native_proposal(call("update_diagnosis", {
+    proposal = diagnosis_native_proposal(call("update_hypotheses", {
         "hypotheses": [{"ref": "h1", "mechanism": "m", "rationale": "r"}],
     }), tools)
-    assert standalone.action.kind == "REASSESS"
-    assert standalone.hypotheses[0].ref == "h1"
-    with pytest.raises(ModelCallFailed, match="must not be empty"):
+    assert proposal.action.kind == "UPDATE_HYPOTHESES"
+    assert proposal.hypotheses[0].ref == "h1"
+    unknown = diagnosis_native_proposal(call("update_critical_unknowns", {
+        "critical_unknowns": [{"ref": "q", "question": "Why?", "hypothesis_refs": ["h1"]}],
+    }), tools)
+    assert unknown.action.kind == "UPDATE_CRITICAL_UNKNOWNS"
+    with pytest.raises(ModelCallFailed, match="non-empty"):
+        diagnosis_native_proposal(call("update_hypotheses", {"hypotheses": []}), tools)
+    with pytest.raises(ModelCallFailed, match="unavailable"):
         diagnosis_native_proposal(call("update_diagnosis", {}), tools)
-    with pytest.raises(ModelCallFailed):
-        diagnosis_native_proposal(call("update_diagnosis", {"unknown": 1}), tools)
-    with pytest.raises(ModelCallFailed, match="requires a final action"):
-        diagnosis_native_proposal(
-            call("update_diagnosis", {"hypotheses": []}),
-            diagnosis_native_tools({"final_turn": True}),
-        )
 
 
-def test_semantic_schema_appears_only_in_update_tool():
+def test_semantic_schema_appears_only_in_its_update_tool():
     tools = diagnosis_native_tools({})
+    update = next(t["function"] for t in tools if t["function"]["name"] == "update_hypotheses")
+    rationale = update["parameters"]["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
+    assert "Required" in rationale["description"] and "omit" in rationale["description"]
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
-        assert ("hypotheses" in properties) == (function["name"] == "update_diagnosis")
+        assert ("hypotheses" in properties) == (function["name"] == "update_hypotheses")
 
 
 def test_exposure_and_single_action_are_enforced():
     tools = diagnosis_native_tools({"final_turn": True})
     assert {item["function"]["name"] for item in tools} == {
-        "conclude", "abstain", "update_diagnosis",
+        "conclude", "abstain",
     }
     with pytest.raises(ModelCallFailed, match="unavailable"):
         diagnosis_native_proposal(call("reassess", {}), tools)
+    with pytest.raises(ModelCallFailed, match="unavailable"):
+        diagnosis_native_proposal(call("update_hypotheses", {
+            "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r"}],
+        }), tools)
     message = call("abstain", {"reason": "unknown"})
     second = call("conclude", {})["tool_calls"][0]
     second["id"] = "call-2"

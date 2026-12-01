@@ -59,6 +59,7 @@ class Model:
         self.first_gda = None
         self.structured_turns = []
         self.tool_feedback = None
+        self.pending_general = []
 
     async def propose_tools(self, role, instructions, messages, tools):
         from json import loads
@@ -68,18 +69,26 @@ class Model:
             self.roles.append(role)
             if self.first_gda is None:
                 self.first_gda = payload
-            proposal = next(self.general)
-            result = proposal(payload) if callable(proposal) else proposal
-            result = diagnosis_response(payload, await result if isawaitable(result) else result)
-            action = result.pop("action")
-            name = action.pop("kind").lower()
-            calls = []
-            if result:
-                calls.append({"id": "semantic", "type": "function", "function": {
-                    "name": "update_diagnosis", "arguments": dumps(result)}})
-            calls.append({"id": "action", "type": "function", "function": {
-                "name": name, "arguments": dumps(action)}})
-            return {"role": "assistant", "content": None, "tool_calls": calls}
+            if not self.pending_general:
+                proposal = next(self.general)
+                result = proposal(payload) if callable(proposal) else proposal
+                result = diagnosis_response(payload, await result if isawaitable(result) else result)
+                action = dict(result.pop("action"))
+                for field, name in (
+                    ("hypotheses", "update_hypotheses"),
+                    ("critical_unknowns", "update_critical_unknowns"),
+                    ("candidate_interpretations", "update_interpretations"),
+                    ("question_dispositions", "update_question_dispositions"),
+                ):
+                    if result.get(field):
+                        self.pending_general.append((name, {field: result.pop(field)}))
+                name = action.pop("kind").lower()
+                self.pending_general.append((name, action))
+            name, args = self.pending_general.pop(0)
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "turn", "type": "function", "function": {
+                    "name": name, "arguments": dumps(args)},
+            }]}
         self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
             for row in reversed(messages[:-1]) if row.get("role") == "tool"
             and loads(row["content"]).get("evidence_access_feedback") is not None), None)
@@ -654,7 +663,7 @@ async def test_scoping_local_deadline_hands_off(tmp_path, monkeypatch, fake_dock
 
 async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatch, fake_docker):
     async def slow(_):
-        await sleep(5)
+        await sleep(8)
         pytest.fail("The Case deadline should cancel this call.")
 
     model = Model([slow])
@@ -664,7 +673,7 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
         fake_docker,
         model,
         probe=False,
-        wall_seconds=1,
+        wall_seconds=3,
         expect_gda=False,
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"

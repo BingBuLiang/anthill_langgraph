@@ -1,5 +1,6 @@
 """Case-local raw bytes. Authority to use a blob comes from its committed Observation."""
 
+import json
 import os
 import re
 import sqlite3
@@ -246,6 +247,68 @@ class RawOutputStore:
             raise RawOutputError("OBSERVATION_ARCHIVE_UNSAFE_FILE")
         if metadata.st_size != size:
             raise RawOutputError("OBSERVATION_ARCHIVE_SIZE_MISMATCH")
+
+    def structure_range(
+        self, digest: str, size: int, kind: str, anchor: int, *,
+        account: Callable[[int], None] | None = None,
+    ) -> tuple[bytes, int, int]:
+        """Resolve a contiguous source range after verifying the whole archived blob."""
+        if type(anchor) is not int or not 0 <= anchor < size:
+            raise RawOutputError("RAW_OUTPUT_STRUCTURE_ANCHOR_INVALID")
+        data = self._verified(digest, size, account)
+        if kind == "json_object":
+            try:
+                text = data.decode("utf-8")
+                json.loads(text, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise RawOutputError("RAW_OUTPUT_JSON_INVALID") from exc
+            stack: list[tuple[int, int]] = []
+            objects: list[tuple[int, int]] = []
+            in_string = escaped = False
+            for pos, byte in enumerate(data):
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif byte == 92:
+                        escaped = True
+                    elif byte == 34:
+                        in_string = False
+                elif byte == 34:
+                    in_string = True
+                elif byte in (123, 91):
+                    stack.append((byte, pos))
+                elif byte in (125, 93):
+                    opening, start = stack.pop()
+                    if opening == 123 and start <= anchor < pos + 1:
+                        objects.append((start, pos + 1))
+            if not objects:
+                raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
+            start, end = min(objects, key=lambda item: item[1] - item[0])
+        elif kind == "config_block":
+            lines = data.splitlines(keepends=True)
+            offsets: list[int] = []
+            pos = 0
+            for line in lines:
+                offsets.append(pos)
+                pos += len(line)
+            index = next(i for i, start in enumerate(offsets) if start <= anchor < start + len(lines[i]))
+            def is_header(line: bytes) -> bool:
+                stripped = line.strip()
+                return bool(stripped) and not line.startswith((b" ", b"\t")) and stripped not in (b"!", b"#", b"end", b"exit")
+            while index >= 0 and not is_header(lines[index]):
+                if lines[index].strip() in (b"!", b"#", b"end", b"exit"):
+                    raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
+                index -= 1
+            if index < 0:
+                raise RawOutputError("RAW_OUTPUT_STRUCTURE_NOT_FOUND")
+            start = offsets[index]
+            stop = index + 1
+            while stop < len(lines) and not is_header(lines[stop]) and lines[stop].strip() not in (b"!", b"#", b"end", b"exit"):
+                stop += 1
+            end = offsets[stop] if stop < len(lines) else size
+        else:
+            raise RawOutputError("RAW_OUTPUT_STRUCTURE_KIND_INVALID")
+        return data, start, end
 
     def read_range(
         self, digest: str, size: int, start: int, end: int, *,

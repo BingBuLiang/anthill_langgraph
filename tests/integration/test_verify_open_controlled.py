@@ -68,6 +68,55 @@ async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
         assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
 
 
+async def test_native_independent_updates_commit_and_reject_atomically(tmp_path):
+    import json
+
+    def call(name, args):
+        return {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    class Model:
+        supports_native_tools = True
+        general = 0
+        packs = []
+
+        async def propose(self, role, instructions, payload, schema):
+            return schema.model_validate({"goal": {"symptoms": [{
+                "symptom_id": "s1", "description": "CE route is impaired", "object_hints": ["CE"],
+            }]}, "scope_prior": {"observation_targets": ["CE"]}})
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.general += 1
+            payload = json.loads(messages[-1]["content"])
+            self.packs.append(payload)
+            if self.general == 1:
+                return call("update_hypotheses", {"hypotheses": [
+                    {"ref": "bad", "mechanism": "Bad candidate"}]})
+            if self.general == 2:
+                assert payload["admission_feedback"]["code"] == "HYPOTHESIS_DESCRIPTION_REQUIRED"
+                return call("update_hypotheses", {"hypotheses": [
+                    {"ref": "H", "mechanism": "Policy blocks route", "rationale": "Route is missing"}]})
+            if self.general == 3:
+                assert [h["ref"] for h in payload["context_pack"]["epistemic_state"]["hypotheses"]] == ["H"]
+                return call("update_critical_unknowns", {"critical_unknowns": [
+                    {"ref": "Q", "question": "Does policy block the route?", "hypothesis_refs": ["H"]}]})
+            return call("abstain", {"reason": "The policy is not yet verified."})
+
+    model = Model()
+    app, store = _app(tmp_path, model)
+    result = await app.start(StartDiagnosisCommand(
+        case_id="case:native-updates", scenario_id="scenario:native-updates",
+        question="Why is the route missing?", requested_read_devices=("CE",),
+    ))
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert [h.ref for h in result.context_pack.epistemic_state.hypotheses] == ["H"]
+    assert [q.ref for q in result.context_pack.epistemic_state.critical_unknowns] == ["Q"]
+    with store.transaction(write=False) as tx:
+        assert tx.get(result.case_id).status is CaseStatus.ABSTAINED
+    admitted = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "diagnosis_turn"]
+    assert {"UPDATE_HYPOTHESES", "UPDATE_CRITICAL_UNKNOWNS"} <= {row["next_action"] for row in admitted}
+
+
 async def test_open_verifier_cannot_read_denied_operation(tmp_path):
     class Model:
         general = 0

@@ -2434,8 +2434,30 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
-            result = await self.propose(role, instructions, payload, dict)
-            name, data = next(iter(result.items()))
+            if role == "diagnosis.general":
+                from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+                if not getattr(self, "pending_general", None):
+                    scripted_payload = {**payload, "diagnosis_revision": payload["diagnosis_revision"]
+                                        - getattr(self, "semantic_turns", 0)}
+                    proposal = await self.propose(role, instructions, scripted_payload, DiagnosisProposal)
+                    result = proposal.model_dump(mode="json", exclude_none=True)
+                    action = result.pop("action")
+                    self.pending_general = [
+                        (name, {field: result[field]}) for field, name in (
+                            ("hypotheses", "update_hypotheses"),
+                            ("critical_unknowns", "update_critical_unknowns"),
+                            ("candidate_interpretations", "update_interpretations"),
+                            ("question_dispositions", "update_question_dispositions"),
+                        ) if result.get(field)
+                    ]
+                    name = action.pop("kind").lower()
+                    self.pending_general.append((name, action))
+                name, data = self.pending_general.pop(0)
+                if name.startswith("update_"):
+                    self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
+            else:
+                result = await self.propose(role, instructions, payload, dict)
+                name, data = next(iter(result.items()))
             if name == "inspect_evidence":
                 data = {"request": data}
             return {"role": "assistant", "content": None, "tool_calls": [{
@@ -2614,8 +2636,30 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
-            result = await self.propose(role, instructions, payload, dict)
-            name, data = next(iter(result.items()))
+            if role == "diagnosis.general":
+                from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+                if not getattr(self, "pending_general", None):
+                    scripted_payload = {**payload, "diagnosis_revision": payload["diagnosis_revision"]
+                                        - getattr(self, "semantic_turns", 0)}
+                    proposal = await self.propose(role, instructions, scripted_payload, DiagnosisProposal)
+                    result = proposal.model_dump(mode="json", exclude_none=True)
+                    action = result.pop("action")
+                    self.pending_general = [
+                        (name, {field: result[field]}) for field, name in (
+                            ("hypotheses", "update_hypotheses"),
+                            ("critical_unknowns", "update_critical_unknowns"),
+                            ("candidate_interpretations", "update_interpretations"),
+                            ("question_dispositions", "update_question_dispositions"),
+                        ) if result.get(field)
+                    ]
+                    name = action.pop("kind").lower()
+                    self.pending_general.append((name, action))
+                name, data = self.pending_general.pop(0)
+                if name.startswith("update_"):
+                    self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
+            else:
+                result = await self.propose(role, instructions, payload, dict)
+                name, data = next(iter(result.items()))
             if name == "inspect_evidence":
                 data = {"request": data}
             return {"role": "assistant", "content": None, "tool_calls": [{
@@ -2664,13 +2708,13 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                 }})
 
             assert role == "diagnosis.general"
-            ctx = ContextPack.model_validate(payload["context_pack"])
+            ctx = payload["context_pack"]
             turn = {"hypotheses": [], "critical_unknowns": []}
             rev = payload["diagnosis_revision"]
             if rev == 0:
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "READ_NETWORK", "request": read}})
             if rev == 1:
-                old_observation = ctx.read_feedback.observation_id
+                old_observation = ctx["read_feedback"]["observation_id"]
                 return validate_scripted_turn(schema, payload, turn | {
                     "hypotheses": [{
                         "ref": "H1",
@@ -2680,14 +2724,14 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     "action": {"kind": "DELEGATE_SCOPING", "goal": goal},
                 })
             if rev == 2:
-                assert ctx.scoping_result.physical_reads == 1
+                assert ctx["scoping_result"]["physical_reads"] == 1
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "READ_NETWORK", "request": read | {
                     "device": "ISP", "purpose": "Find new structural material at the peer.",
                 }}})
             if rev == 3:
-                assert ctx.read_feedback.request.device == "ISP"
+                assert ctx["read_feedback"]["request"]["device"] == "ISP"
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
-            assert rev == 4 and ctx.scoping_result.physical_reads == 0
+            assert rev == 4 and ctx["scoping_result"]["physical_reads"] == 0
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The structural premise remains open."}})
 
     result = await VerificationCaseApplication(

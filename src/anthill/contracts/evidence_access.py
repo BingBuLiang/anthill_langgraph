@@ -104,6 +104,17 @@ class ReadEvidenceAction(StrictModel):
         return self
 
 
+class SelectStructureAction(StrictModel):
+    """Select the configuration block or JSON object containing a byte offset."""
+
+    operation: Literal["select_structure"] = "select_structure"
+    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
+    stream: OutputStream
+    kind: Literal["config_block", "json_object"]
+    anchor_byte: Offset
+    cursor: str | None = Field(default=None, max_length=80)
+
+
 class RetainEvidenceAction(StrictModel):
     operation: Literal["retain"] = "retain"
     receipt_id: str = Field(min_length=1, max_length=80)
@@ -156,6 +167,7 @@ EvidenceActionUnion = Annotated[
     | ListObservationsAction
     | SearchEvidenceAction
     | ReadEvidenceAction
+    | SelectStructureAction
     | RetainEvidenceAction
     | SelectedEvidenceAction
     | GetEvidenceAction
@@ -186,6 +198,16 @@ class EvidenceSpan(StrictModel):
     slice_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     retained_by: str
     receipt_id: str
+
+    def overlaps(self, other: "EvidenceSpan") -> bool:
+        """Compare spans within one case; spans do not carry a case identifier."""
+        return (
+            self.observation_id == other.observation_id
+            and self.stream == other.stream
+            and self.blob_digest == other.blob_digest
+            and self.start_byte < other.end_byte
+            and other.start_byte < self.end_byte
+        )
 
     @model_validator(mode="after")
     def check_span(self) -> Self:

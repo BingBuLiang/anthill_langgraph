@@ -23,6 +23,13 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 from anthill.diagnosis.scoping.native_tools import _compact_schema
 
+_UPDATES = {
+    "update_hypotheses": "hypotheses",
+    "update_critical_unknowns": "critical_unknowns",
+    "update_interpretations": "candidate_interpretations",
+    "update_question_dispositions": "question_dispositions",
+}
+
 _ACTIONS = {
     "read_network": ReadNetworkDiagnosisAction,
     "read_cli": ReadCliDiagnosisAction,
@@ -82,22 +89,30 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     if availability.get("network_read_unavailable_reason"):
         names.discard("read_network")
     proposal_schema = DiagnosisProposal.model_json_schema()
-    semantic = {
-        key: value for key, value in proposal_schema["properties"].items() if key != "action"
-    }
-    semantic_schema = {"type": "object", "additionalProperties": False, "properties": semantic}
-    semantic_schema["$defs"] = _referenced_definitions(
-        semantic_schema, proposal_schema.get("$defs", {}),
-    )
-    result = [{"type": "function", "function": {
-        "name": "update_diagnosis",
-        "description": (
-            "Propose semantic updates together with conclude or abstain."
-            if payload.get("final_turn") else
-            "Propose semantic updates with an optional action; alone, reassess."
-        ),
-        "parameters": _strip_descriptions(_compact_schema(semantic_schema)),
-    }}]
+    result = []
+    if not payload.get("final_turn"):
+        for name, field in _UPDATES.items():
+            semantic_schema = {
+                "type": "object", "additionalProperties": False,
+                "properties": {field: proposal_schema["properties"][field]},
+                "required": [field],
+            }
+            semantic_schema["properties"][field]["minItems"] = 1
+            semantic_schema["$defs"] = _referenced_definitions(
+                semantic_schema, proposal_schema.get("$defs", {}),
+            )
+            parameters = _strip_descriptions(_compact_schema(semantic_schema))
+            if field == "hypotheses":
+                rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
+                rationale["description"] = (
+                    "Required with mechanism for a new hypothesis; omit to retain the existing rationale when revising. Null is invalid."
+                )
+                rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
+                rationale.pop("default", None)
+            result.append({"type": "function", "function": {
+                "name": name, "description": f"Submit {field.replace('_', ' ')} for Host review and commit.",
+                "parameters": parameters,
+            }})
     for name, model in _ACTIONS.items():
         if name not in names:
             continue
@@ -123,11 +138,11 @@ def _object(pairs: list[tuple[str, object]]) -> dict:
 
 
 def diagnosis_native_proposal(message: dict, tools: list[dict]) -> DiagnosisProposal:
-    """Combine at most one semantic call and one action for atomic Host review."""
+    """Parse one independently reviewed Host action."""
     try:
         calls = message.get("tool_calls")
-        if not isinstance(calls, list) or not 1 <= len(calls) <= 2:
-            raise ValueError("submit one action and at most one semantic update")
+        if not isinstance(calls, list) or len(calls) != 1:
+            raise ValueError("submit exactly one action")
         ids = set()
         semantic = None
         action = None
@@ -151,24 +166,16 @@ def diagnosis_native_proposal(message: dict, tools: list[dict]) -> DiagnosisProp
                               parse_constant=reject_constant)
             if not isinstance(args, dict):
                 raise ValueError("arguments must be an object")
-            if name == "update_diagnosis":
-                if semantic is not None:
-                    raise ValueError("duplicate semantic update")
+            if name in _UPDATES:
+                field = _UPDATES[name]
+                if set(args) != {field} or not isinstance(args[field], list) or not args[field]:
+                    raise ValueError(f"{name} requires a non-empty {field} list")
                 semantic = args
+                action = {"kind": name.upper()}
             else:
-                if action is not None:
-                    raise ValueError("submit exactly one action")
                 if "kind" in args:
                     raise ValueError("action kind is supplied by the Host")
                 action = {**args, "kind": name.upper()}
-        if action is None:
-            if not semantic:
-                raise ValueError("semantic update must not be empty")
-            if "reassess" not in {tool["function"]["name"] for tool in tools}:
-                raise ValueError("semantic update requires a final action on this turn")
-            action = {"kind": "REASSESS"}
-        if semantic and "action" in semantic:
-            raise ValueError("action must be a separate call")
         return DiagnosisProposal.model_validate({**(semantic or {}), "action": action})
     except (ValueError, TypeError, ValidationError) as exc:
         raise ModelCallFailed(f"INVALID_MODEL_OUTPUT: {exc}") from None

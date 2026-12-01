@@ -32,6 +32,7 @@ from anthill.contracts.evidence_access import (
     ReconstructPathAction,
     RetainEvidenceAction,
     SearchEvidenceAction,
+    SelectStructureAction,
     SelectedEvidenceAction,
 )
 from anthill.contracts.explanation import ExplanationGraphSummary
@@ -45,7 +46,7 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-_TEXT_OPERATIONS = {"search", "read", "retain", "selected"}
+_TEXT_OPERATIONS = {"search", "read", "retain", "selected", "select_structure"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
 
@@ -71,8 +72,8 @@ class Receipt:
 
 def _retained_span_id(case_id: str, receipt: Receipt) -> str:
     return "span:" + sha256(dumps([
-        case_id, receipt.observation_id, receipt.stream,
-        receipt.start, receipt.end, receipt.slice_digest,
+        case_id, receipt.observation_id, receipt.stream, receipt.blob_digest,
+        receipt.start, receipt.end,
     ]).encode()).hexdigest()
 
 
@@ -125,6 +126,24 @@ class EvidenceAccess:
         self._feedback_raw_ref: RawOutputRef | None = None
         self._feedback_epoch: tuple[str, tuple[object, ...]] | None = None
         self._prepared_redelivery: tuple[str, dict[str, JsonValue], int] | None = None
+
+    def _span_identity(self, receipt: Receipt) -> str:
+        """Reuse a matching legacy identity without extending any receipt authority."""
+        case_id = self.case().case_id
+        legacy = "span:" + sha256(dumps([
+            case_id, receipt.observation_id, receipt.stream,
+            receipt.start, receipt.end, receipt.slice_digest,
+        ]).encode()).hexdigest()
+        with self.store.transaction(write=False) as tx:
+            stored = tx.span(case_id, legacy)
+        if stored is not None:
+            if (stored.observation_id, stored.stream, stored.blob_digest, stored.start_byte,
+                    stored.end_byte, stored.slice_digest) != (
+                    receipt.observation_id, receipt.stream, receipt.blob_digest, receipt.start,
+                    receipt.end, receipt.slice_digest):
+                raise ContractViolation("EVIDENCE_LEGACY_SPAN_CONFLICT")
+            return legacy
+        return _retained_span_id(case_id, receipt)
 
     def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
         case = self.case()
@@ -289,7 +308,7 @@ class EvidenceAccess:
         if any(expected is not None and row.payload.get(key) != expected
                for key, expected in self.epochs.model_dump().items()):
             raise ContractViolation("ASSESSMENT_WINDOW_EPOCH_NOT_CURRENT")
-        span_id = _retained_span_id(self.case().case_id, receipt)
+        span_id = self._span_identity(receipt)
         if (
             span_id in self._retained_deliveries and self.assessment_span_source(span_id)
             or span_id in self._assessment_windows
@@ -339,8 +358,10 @@ class EvidenceAccess:
         delivered = [
             locator for locator in self.delivered_windows()
             if locator["receipt_id"] in self._delivered_text
-            and (locator["start_byte"] != 0 or locator["end_byte"] != locator["captured_bytes"])
         ]
+        slots = max(0, 3 - len(current))
+        if not slots:
+            return []
         if len(seen | {locator["observation_id"] for locator in delivered}) < 2:
             return []
         if require_distinct_devices:
@@ -363,7 +384,7 @@ class EvidenceAccess:
             windows.append({**locator, "text": text})
             seen.add(source)
             capacity -= len(text.encode())
-            if len(windows) == 3:
+            if len(windows) == slots:
                 break
         return windows
 
@@ -785,6 +806,7 @@ class EvidenceAccess:
             "epoch_match": self._epoch(row),
             "next_byte": end if end < ref.captured_bytes else None,
             "window_limited": len(data) < len(window.data) or len(data) == MAX_WINDOW_BYTES,
+            "text_lossy": text.encode() != data,
         }, len(text.encode())
 
     def _inventory(
@@ -1055,7 +1077,7 @@ class EvidenceAccess:
                 return False
             self._presented.add(signature)
             return True
-        if op in {"read", "search", "selected"} and self._pending:
+        if op in {"read", "search", "selected", "select_structure"} and self._pending:
             markers = [
                 (row.observation_id, row.stream, row.start, row.end)
                 for row in self._pending.values()
@@ -1096,7 +1118,7 @@ class EvidenceAccess:
             span = self._span(inner.span_id)
             targets = ((span.observation_id, span.stream),)
         else:
-            assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction))
+            assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction))
             targets = tuple((oid, inner.stream) for oid in inner.observation_ids)
         sources = tuple(
             self._raw_ref(oid, stream) for oid, stream in targets
@@ -1115,6 +1137,34 @@ class EvidenceAccess:
             return self.store.read_raw_output(
                 self.case(), row.observation_id, ref.stream, account=account, **kwargs,
             )
+
+        if isinstance(inner, SelectStructureAction):
+            data, start, end = self.store.raw_outputs(self.case().case_id).structure_range(
+                ref.digest, ref.captured_bytes, inner.kind, inner.anchor_byte, account=account,
+            )
+            position = offset if inner.cursor else start
+            if not start <= position < end:
+                raise ContractViolation("EVIDENCE_CURSOR_SOURCE_CHANGED")
+            page_end = min(end, position + capacity)
+            # A page must end at an actual UTF-8 boundary to be retainable.
+            while page_end > position and page_end < end and data[page_end] & 0xC0 == 0x80:
+                page_end -= 1
+            if page_end == position:
+                # Invalid continuation bytes must not prevent forward progress.
+                page_end = min(end, position + capacity)
+            window = RawOutputWindow(position, data[position:page_end], ref.captured_bytes)
+            result, used = self._window(row, ref, window, capacity)
+            delivered_end = result["end_byte"]
+            assert isinstance(delivered_end, int)
+            if delivered_end <= position:
+                raise ContractViolation("MODEL_RAW_BYTES_EXHAUSTED")
+            cursor = self._cursor(key, index, delivered_end, tuple(item.digest for _, item in sources)) if delivered_end < end else None
+            return {
+                "windows": [result], "structure_kind": inner.kind,
+                "structure_range": [start, end], "next_cursor": cursor,
+                "archive_complete": ref.capture_complete and not ref.truncated,
+                "meaning": "Contiguous archive bytes; configuration boundaries are heuristic.",
+            }, used, None
 
         if isinstance(inner, SearchEvidenceAction):
             needle = inner.query.encode()
@@ -1162,8 +1212,8 @@ class EvidenceAccess:
             except UnicodeDecodeError as exc:
                 raise ContractViolation("EVIDENCE_RETAIN_TEXT_BOUNDARY") from exc
             digest = sha256(data).hexdigest()
-            span_id = _retained_span_id(
-                self.case().case_id, replace(receipt, start=start, end=end, slice_digest=digest),
+            span_id = self._span_identity(
+                replace(receipt, start=start, end=end, slice_digest=digest),
             )
             candidate = EvidenceSpan(
                 span_id=span_id, observation_id=row.observation_id, stream=ref.stream,

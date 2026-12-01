@@ -71,6 +71,40 @@ def read(session, oid, start, end):
                    byte_range=(start, end))
 
 
+def test_carried_full_delivered_windows_are_bounded_and_revalidated(archive):
+    record, open_access, _, _ = archive
+    texts = [f"substantive result {i}" for i in range(5)]
+    for i, text in enumerate(texts):
+        record(f"obs:{i}", text.encode())
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_text = True
+    delivered = []
+    for i, text in enumerate(texts):
+        feedback = read(session, f"obs:{i}", 0, len(text.encode()))
+        session.delivered(feedback, f"diag:{i}")
+        delivered.append(feedback["windows"][0])
+
+    carried = session.carried_windows(None)
+    assert [window["text"] for window in carried] == list(reversed(texts))[:3]
+    current = {"windows": delivered[:2]}
+    assert len(session.carried_windows(current)) == 1
+    assert session.carried_windows({"windows": delivered[:3]}) == []
+    before = session.budget.used[BudgetResource.MODEL_RAW_BYTES]
+    session.dispatch_carried_windows("comparison", carried)
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == before + sum(
+        len(window["text"].encode()) for window in carried
+    )
+    action = EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:4"],
+        "stream": "stdout", "byte_range": [0, len(texts[4].encode())]})
+    assert session.reuse_delivered_read(action)
+    assert session.take_feedback()["new_observation"] is False
+    session.permits_raw = lambda row: row.observation_id != "obs:4"
+    assert all(window["observation_id"] != "obs:4" for window in session.carried_windows(None))
+    session.epochs = ContextEpochs(config_epoch="new")
+    assert session.carried_windows(None) == []
+
+
 def test_detached_feedback_preserves_each_window_until_delivery(archive):
     record, open_access, _, _ = archive
     record("obs:first", b"first substantive result")
@@ -160,6 +194,174 @@ def test_search_overlap_cursor_and_actual_read_budget(archive):
     assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == 3 * len(data)
     missing = perform(session, **(params | {"query": "absent"}))
     assert missing["windows"] == [] and missing["next_cursor"] is not None
+
+
+def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
+    record, open_access, _, _ = archive
+    data = b"router bgp 65000\n neighbor 192.0.2.1 remote-as 65001\n"
+    record("obs:one", data)
+    record("obs:two", data)
+    first, second = open_access(), open_access(actor="verifier")
+
+    def delivered_window(session, oid):
+        feedback = read(session, oid, 0, len(data))
+        session.delivered(feedback, "test")
+        return feedback["windows"][0]["receipt_id"]
+
+    receipt = delivered_window(first, "obs:one")
+    assert perform(second, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    first_span = perform(first, operation="retain", receipt_id=receipt, byte_range=(0, 16))["span"]
+    second_receipt = delivered_window(second, "obs:one")
+    same = perform(second, operation="retain", receipt_id=second_receipt, byte_range=(0, 16))
+    assert same["span"]["span_id"] == first_span["span_id"] and not same["created"]
+    overlapping = perform(second, operation="retain", receipt_id=second_receipt, byte_range=(8, 24))["span"]
+    different_receipt = delivered_window(second, "obs:two")
+    different = perform(second, operation="retain", receipt_id=different_receipt, byte_range=(0, 16))["span"]
+    from anthill.contracts.evidence_access import EvidenceSpan
+    original, overlap, separate = (EvidenceSpan.model_validate(item) for item in (first_span, overlapping, different))
+    assert original.overlaps(overlap)
+    assert not original.overlaps(separate)
+    assert original.span_id != separate.span_id
+    assert not original.overlaps(original.model_copy(update={"stream": "stderr"}))
+    assert not original.overlaps(original.model_copy(update={"blob_digest": "0" * 64}))
+    assert not original.overlaps(original.model_copy(update={"start_byte": 16, "end_byte": 24}))
+
+
+def test_invalid_utf8_structure_pages_do_not_skip_or_grant_receipts(archive):
+    record, open_access, _, _ = archive
+    data = b"router bgp 65000\n description " + b"\xff" * 9000 + b"\n!\n"
+    record("obs:invalid", data)
+    session = open_access()
+    query = dict(operation="select_structure", observation_ids=["obs:invalid"], stream="stdout",
+                 kind="config_block", anchor_byte=0)
+    cursor, position = None, 0
+    while True:
+        response = perform(session, **query, cursor=cursor)
+        assert response["status"] == "OK"
+        window = response["windows"][0]
+        assert window["start_byte"] == position
+        position = window["end_byte"]
+        assert position > window["start_byte"]
+        assert window["receipt_id"] is None and window["text_lossy"] is True
+        session.delivered(response, "test")
+        assert not session.receipts
+        cursor = response["next_cursor"]
+        if cursor is None:
+            break
+    assert position == data.index(b"!\n")
+
+
+def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
+    from hashlib import sha256
+    from json import dumps
+    from anthill.contracts.evidence_access import EvidenceSpan
+
+    record, open_access, store, case = archive
+    data = b"router bgp 65000\n neighbor 192.0.2.1 remote-as 65001\n"
+    obs = record("obs:legacy", data)
+    start, end = 0, 16
+    blob = obs.raw_output_refs[0].digest
+    digest = sha256(data[start:end]).hexdigest()
+    legacy_id = "span:" + sha256(dumps([
+        case.case_id, obs.observation_id, "stdout", start, end, digest,
+    ]).encode()).hexdigest()
+    legacy = EvidenceSpan(span_id=legacy_id, observation_id=obs.observation_id,
+        stream="stdout", start_byte=start, end_byte=end, blob_digest=blob,
+        slice_digest=digest, retained_by="old", receipt_id="old")
+    with store.transaction() as tx:
+        tx.retain_span(case.case_id, legacy)
+    session = open_access(actor="verifier")
+    feedback = read(session, obs.observation_id, start, end)
+    receipt = feedback["windows"][0]["receipt_id"]
+    assert perform(session, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    feedback = read(session, obs.observation_id, start, end)
+    session.delivered(feedback, "test")
+    receipt = feedback["windows"][0]["receipt_id"]
+    result = perform(session, operation="retain", receipt_id=receipt)
+    assert result["span"]["span_id"] == legacy_id and result["created"] is False
+    with store.transaction(write=False) as tx:
+        assert len(tx.spans(case.case_id)) == 1
+    denied = open_access(actor="denied")
+    denied.permits_raw = lambda _: False
+    assert perform(denied, operation="selected", span_id=legacy_id)["status"] == "REJECTED"
+    assert perform(denied, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+
+
+def test_conflicting_legacy_span_source_is_rejected(archive):
+    from hashlib import sha256
+    from json import dumps
+    from anthill.contracts.evidence_access import EvidenceSpan
+
+    record, open_access, store, case = archive
+    data = b"router bgp 65000\n"
+    obs = record("obs:conflict", data)
+    digest = sha256(data).hexdigest()
+    legacy_id = "span:" + sha256(dumps([
+        case.case_id, obs.observation_id, "stdout", 0, len(data), digest,
+    ]).encode()).hexdigest()
+    legacy = EvidenceSpan(span_id=legacy_id, observation_id=obs.observation_id,
+        stream="stdout", start_byte=0, end_byte=len(data), blob_digest="0" * 64,
+        slice_digest=digest, retained_by="old", receipt_id="old")
+    with store.transaction() as tx:
+        tx.retain_span(case.case_id, legacy)
+    session = open_access()
+    feedback = read(session, obs.observation_id, 0, len(data))
+    session.delivered(feedback, "test")
+    result = perform(session, operation="retain", receipt_id=feedback["windows"][0]["receipt_id"])
+    assert result["code"] == "EVIDENCE_LEGACY_SPAN_CONFLICT"
+
+
+def test_large_structure_selection_is_contiguous_and_delivered(archive):
+    record, open_access, store, case = archive
+    prefix = b"hostname CE\n!\n"
+    block = b"router bgp 65000\n" + b" neighbor 192.0.2.1 description \xe6\x8e\xa5\xe5\x8f\xa3\n" * 1200
+    suffix = b"!\ninterface eth0\n description other\n!\n"
+    data = prefix + block + suffix
+    record("obs:large", data)
+    session = open_access()
+    query = dict(operation="select_structure", observation_ids=["obs:large"], stream="stdout",
+                 kind="config_block", anchor_byte=len(prefix) + 30)
+    pages = []
+    cursor = None
+    while True:
+        response = perform(session, **query, cursor=cursor)
+        assert response["status"] == "OK"
+        assert response["structure_range"] == [len(prefix), len(prefix) + len(block)]
+        window = response["windows"][0]
+        assert window["text"].encode() == data[window["start_byte"]:window["end_byte"]]
+        session.delivered(response, "test")
+        pages.append(window)
+        cursor = response["next_cursor"]
+        if cursor is None:
+            break
+    assert b"".join(page["text"].encode() for page in pages) == block
+    assert all(a["end_byte"] == b["start_byte"] for a, b in zip(pages, pages[1:]))
+    receipt = pages[0]["receipt_id"]
+    assert perform(session, operation="retain", receipt_id=receipt, byte_range=(
+        pages[0]["start_byte"], pages[1]["end_byte"]))["code"] == "EVIDENCE_RETAIN_RANGE_NOT_DELIVERED"
+    span = perform(session, operation="retain", receipt_id=receipt, byte_range=(len(prefix), len(prefix) + 16))["span"]
+    other = open_access(actor="verifier")
+    other.store = SQLiteDomainStore(store.path)
+    selected = perform(other, operation="selected", span_id=span["span_id"])
+    assert selected["windows"][0]["text"].encode() == data[len(prefix):len(prefix) + 16]
+    assert store.path.exists() and case.case_id
+
+
+def test_json_structure_uses_exact_byte_offsets_and_rejects_invalid(archive):
+    record, open_access, _, _ = archive
+    data = ('{"outer": [{"name": "接口", "value": "}\\\"{"}, {"n": 2}]}').encode()
+    record("obs:json", data)
+    session = open_access()
+    anchor = data.index("接口".encode())
+    response = perform(session, operation="select_structure", observation_ids=["obs:json"],
+                       stream="stdout", kind="json_object", anchor_byte=anchor)
+    start, end = response["structure_range"]
+    assert data[start:end].startswith(b'{"name"')
+    assert response["windows"][0]["text"].encode() == data[start:end]
+    record("obs:bad", b'{"name": 1')
+    rejected = perform(session, operation="select_structure", observation_ids=["obs:bad"],
+                       stream="stdout", kind="json_object", anchor_byte=2)
+    assert rejected["code"] == "RAW_OUTPUT_JSON_INVALID"
 
 
 def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive, monkeypatch):

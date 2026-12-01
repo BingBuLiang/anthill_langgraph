@@ -64,6 +64,7 @@ from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
     VerificationHost,
 )
+from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
 from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
@@ -3599,9 +3600,12 @@ async def run_diagnosis(
         def permits_observation(row: ObservationRecord) -> bool:
             return row.request is not None and host.permits_observation(assignment, row.request)
 
+        verifier_material = VerificationMaterialRegistry(assignment.assignment_ref)
+
         def permits_raw(row: ObservationRecord) -> bool:
-            # Structured adapters may capture a larger raw view before local normalization.
-            return assignment.granted_scope.contains_exact_target(
+            # Only a full-device grant permits a broad physical capture. Narrow
+            # grants admit registered versions solely when capture is exact.
+            return verifier_material.contains(row) or assignment.granted_scope.contains_exact_target(
                 InvestigationTarget(device=row.device),
             )
 
@@ -4088,6 +4092,12 @@ async def run_diagnosis(
                 admitted, verifier_role, verifier_seconds(), assignment=assignment, host=host,
             )
             assert read_feedback is not None
+            source = next((
+                row for row in reversed(committed_observations)
+                if row.observation_id == read_feedback.observation_id
+            ), None)
+            if source is not None and not read_feedback.reused:
+                verifier_material.register(admitted.request, source)
             verifier_feedback = read_feedback
             return verifier_feedback
 

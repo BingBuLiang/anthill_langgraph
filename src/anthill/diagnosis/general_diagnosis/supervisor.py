@@ -220,8 +220,6 @@ class Hypothesis(StrictModel):
         return self
 
 
-    mechanism: ProposalText = Field(max_length=600)
-    rationale: ProposalText = Field(max_length=800)
     assessment: Literal["PROPOSED", "RETAINED", "WEAKENED", "STRENGTHENED", "SUPPORTED"] | None = None
     evidence_assessment: EvidenceAssessment | None = None
 
@@ -241,7 +239,10 @@ class HypothesisUpdate(StrictModel):
         ),
     )
     mechanism: ProposalText | None = Field(default=None, max_length=600)
-    rationale: ProposalText | None = Field(default=None, max_length=800)
+    rationale: ProposalText | None = Field(
+        default=None, max_length=800,
+        description="Required for a new hypothesis; omit to retain the rationale of an existing hypothesis. Null is invalid.",
+    )
     investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
     fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=10)
     supports: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
@@ -316,6 +317,22 @@ class QuestionDisposition(StrictModel):
                 {"field": "basis_refs"},
             )
         return self
+
+
+class UpdateHypothesesAction(StrictModel):
+    kind: Literal["UPDATE_HYPOTHESES"] = "UPDATE_HYPOTHESES"
+
+
+class UpdateCriticalUnknownsAction(StrictModel):
+    kind: Literal["UPDATE_CRITICAL_UNKNOWNS"] = "UPDATE_CRITICAL_UNKNOWNS"
+
+
+class UpdateInterpretationsAction(StrictModel):
+    kind: Literal["UPDATE_INTERPRETATIONS"] = "UPDATE_INTERPRETATIONS"
+
+
+class UpdateQuestionDispositionsAction(StrictModel):
+    kind: Literal["UPDATE_QUESTION_DISPOSITIONS"] = "UPDATE_QUESTION_DISPOSITIONS"
 
 
 class ReassessAction(StrictModel):
@@ -498,6 +515,10 @@ class AbstainAction(StrictModel):
 
 DiagnosisAction = Annotated[
     ReadNetworkDiagnosisAction
+    | UpdateHypothesesAction
+    | UpdateCriticalUnknownsAction
+    | UpdateInterpretationsAction
+    | UpdateQuestionDispositionsAction
     | ReassessAction
     | ReadCliDiagnosisAction
     | InspectEvidenceDiagnosisAction
@@ -512,6 +533,10 @@ DiagnosisAction = Annotated[
 ]
 
 _NEXT_ACTION_BY_KIND = {
+    "UPDATE_HYPOTHESES": NextAction.UPDATE_HYPOTHESES,
+    "UPDATE_CRITICAL_UNKNOWNS": NextAction.UPDATE_CRITICAL_UNKNOWNS,
+    "UPDATE_INTERPRETATIONS": NextAction.UPDATE_INTERPRETATIONS,
+    "UPDATE_QUESTION_DISPOSITIONS": NextAction.UPDATE_QUESTION_DISPOSITIONS,
     "REASSESS": NextAction.REASSESS,
     "VERIFY_OPEN": NextAction.VERIFY,
     "VERIFY_FORMAL": NextAction.VERIFY,
@@ -586,8 +611,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
     hypotheses: tuple[HypothesisUpdate, ...] = Field(
         default=(), max_length=4,
         description=(
-            "Omit for an independent read or to use unchanged hypotheses. Use REASSESS for "
-            "candidate edits alone, or include a read when it follows from the same reasoning."
+            "Omit to use unchanged hypotheses; submit new or revised hypotheses through the update tool."
         ),
     )
 
@@ -1000,7 +1024,9 @@ class GeneralDiagnosisAgent:
                     raise RuntimeError("Scoping dispatcher is unavailable")
                 await delegate_scoping(action.goal)
                 feedback = None
-            elif isinstance(action, ReassessAction):
+            elif isinstance(action, (ReassessAction, UpdateHypothesesAction,
+                                     UpdateCriticalUnknownsAction, UpdateInterpretationsAction,
+                                     UpdateQuestionDispositionsAction)):
                 feedback = None
             elif isinstance(action, AbstainAction):
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
