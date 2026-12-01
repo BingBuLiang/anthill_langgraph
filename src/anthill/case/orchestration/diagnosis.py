@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps
@@ -30,12 +30,10 @@ from anthill.case.orchestration.decision_admission import (
     require_independent_assessments,
 )
 from anthill.case.orchestration.diagnosis_read import (
-    AdmittedDiagnosisRead,
     DiagnosisReadAlreadyObserved,
     admit_cli_read,
     admit_diagnosis_read,
     diagnosis_read_key,
-    reusable_read_feedback,
 )
 from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_DIAGNOSIS_READ_RESERVE,
@@ -61,6 +59,11 @@ from anthill.case.orchestration.finalizer import (
 )
 from anthill.case.orchestration.finalizer import (
     finalize_diagnosis,
+)
+from anthill.case.orchestration.progress import ProgressAndStallTracker
+from anthill.case.orchestration.read_coordinator import (
+    DiagnosisReadCoordinator,
+    _complete_stdout_digest,
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.turn_admission import (
@@ -159,7 +162,7 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopeExpansionRequest
@@ -195,7 +198,7 @@ from anthill.diagnosis.hypothesis_verification.tool import (
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, SkillSessionState
 from anthill.network.capabilities import (
@@ -205,7 +208,6 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
 )
 from anthill.network.context import NetworkContextView, register_relations
-from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.relation_projection import RelationProjection, project_relations
@@ -214,7 +216,6 @@ from anthill.verification.predicates import build_first_registry
 if TYPE_CHECKING:
     from anthill.case.application import _Assembly
 
-MAX_NO_PROGRESS = 3
 _ROUTE_PREFIX = TypeAdapter(RoutePrefix)
 _BGP_VERIFICATION_SELECTORS = {
     READ_BGP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
@@ -229,20 +230,6 @@ VERIFICATION_OPERATIONS = frozenset(
 # 第 45 行直接导入）：义务状态机用它决定 BLOCKED，协调层用它决定计入 `no_progress`。
 # 两边共用同一集合，避免"同一原因在投影里算缺口、在闸门里算证据不足"
 # （审计 R-01 / R-02：判据必须单点）。
-
-
-def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
-    if (
-        observation.raw_archive_status != "AVAILABLE"
-        or observation.status is not ObservationStatus.SUCCEEDED
-        or observation.truncated
-    ):
-        return None
-    return next(
-        (ref.digest for ref in observation.raw_output_refs
-         if ref.stream == "stdout" and ref.capture_complete and ref.captured_bytes),
-        None,
-    )
 
 
 def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
@@ -384,7 +371,6 @@ async def run_diagnosis(
     )
     symptom_types = {symptom.symptom_type for symptom in session.case.task.goal.symptoms}
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
-    raw_reads: dict[tuple[str, str | None, str | None], str] = {}
     session.committed_observations = list(session.discovery.observations if session.discovery else ())
     if session.store is not None:
         with session.store.transaction(write=False) as tx:
@@ -392,31 +378,11 @@ async def run_diagnosis(
             session.scoping_history.extend(tx.scoping_results(session.case.case_id))
         if session.scoping_history:
             session.scoping_result = session.scoping_history[-1]
-    for observation in session.committed_observations:
-        if observation.request is not None and (
-            observation.payload.get("config_epoch"), observation.payload.get("state_epoch")
-        ) == (session.epochs.config_epoch, session.epochs.state_epoch):
-            if digest := _complete_stdout_digest(observation):
-                raw_reads[diagnosis_read_key(observation.request, session.epochs)] = digest
-    session.archive_failed = any(o.raw_archive_status == "FAILED" for o in session.committed_observations)
-    read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]] = {}
-    read_results: dict[tuple[str, str | None, str | None], ReadFeedback] = {}
-    if session.discovery:
-        increments = {row.observation_id: row for row in session.discovery.increments}
-        for observation in session.discovery.observations:
-            increment = increments.get(observation.observation_id)
-            if (
-                observation.request is not None and not observation.truncated
-                and increment is not None
-                and increment.evidence_status is EvidenceReadStatus.ACQUIRED
-            ):
-                refs = tuple(
-                    row.evidence_id for row in session.ledger.active_for_case(session.case.case_id)
-                    if row.observation_id == observation.observation_id
-                    and row.fact.get("kind") != "raw_cli"
-                )
-                if refs:
-                    read_evidence[diagnosis_read_key(observation.request, session.epochs)] = refs
+    progress = ProgressAndStallTracker(session, lambda: pack())
+    read_coordinator = DiagnosisReadCoordinator(
+        session, progress, read_gateway, persist_material, read_wall_time_seconds,
+        gda_read_gate_blocked,
+    )
 
 
     installed_verification_operations = VERIFICATION_OPERATIONS & session.capabilities.operations
@@ -1007,105 +973,6 @@ async def run_diagnosis(
             handled_conflicts=frozenset(handled),
         )
 
-    def prepare_read(
-        proposal: DiagnosisReadProposal, context: ContextPack, hypothesis_refs: set[str],
-        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
-    ) -> AdmittedDiagnosisRead:
-        observations = InMemoryObservationStore()
-        try:
-            admitted = admit_diagnosis_read(
-                case=session.case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
-                budget=None, gateway=read_gateway(session.case, observations, role),
-                observations=observations, remaining_seconds=seconds, read_evidence=read_evidence,
-                active_evidence_ids=session.active_evidence_ids(), task_ref=task_ref,
-            )
-        except ContractViolation as exc:
-            if isinstance(exc.__cause__, ValidationError):
-                errors = exc.__cause__.errors(include_input=False, include_context=False, include_url=False)
-                fields = "; ".join(
-                    f"{'.'.join(map(str, row['loc'])) or 'parameters'}: {row['msg']}"
-                    for row in errors[:4]
-                )
-                raise ContractViolation(f"{exc}: {fields}") from exc
-            raise
-        return bind_reusable_read(admitted, proposal.refresh_reason)
-
-    def prepare_cli_read(
-        proposal: CliReadProposal, context: ContextPack, hypothesis_refs: set[str],
-        seconds: float, *, role: str = "diagnosis.general", task_ref: str | None = None,
-    ) -> AdmittedDiagnosisRead:
-        observations = InMemoryObservationStore()
-        admitted = admit_cli_read(
-            case=session.case, proposal=proposal, context=context, hypothesis_refs=hypothesis_refs,
-            budget=None, gateway=read_gateway(session.case, observations, role),
-            observations=observations, remaining_seconds=seconds, raw_reads=raw_reads,
-            task_ref=task_ref,
-        )
-        return bind_reusable_read(admitted, proposal.refresh_reason)
-
-    def committed_read_feedback(request: ReadRequest) -> ReadFeedback | None:
-        key = diagnosis_read_key(request, session.epochs)
-        previous = read_results.get(key)
-        if previous is not None and reusable_read_feedback(previous, refresh_reason=None) is None:
-            return None
-        source = next((
-            row for row in reversed(session.committed_observations)
-            if row.request is not None
-            and (previous is None or previous.observation_id == row.observation_id)
-            and diagnosis_read_key(row.request, session.epochs) == key
-            and row.status is ObservationStatus.SUCCEEDED and not row.truncated
-            and (row.operation == READ_CLI or row.normalization_status not in {"FAILED", "UNSUPPORTED"})
-            and row.raw_archive_status != "FAILED"
-            and all(expected is None or row.payload.get(name) == expected
-                    for name, expected in session.epochs.model_dump().items())
-            and row.collected_at >= datetime.now(UTC) - timedelta(seconds=read_wall_time_seconds)
-        ), None)
-        if source is None or source.request is None:
-            return None
-        refs = tuple(row.evidence_id for row in session.ledger.active_for_case(session.case.case_id)
-                     if row.observation_id == source.observation_id)
-        if previous is not None and not set(previous.evidence_refs) <= set(refs):
-            return None
-        if not refs:
-            return None
-        if previous is not None:
-            return previous
-        return ReadFeedback(
-            request=source.request,
-            observation_id=source.observation_id,
-            status=source.status,
-            evidence_status=EvidenceReadStatus.ACQUIRED,
-            evidence_refs=refs,
-            truncated=False,
-            adapter_calls=0,
-            physical_reads=0,
-            capture_scope=source.payload.get("capture_scope"),
-        )
-
-    def bind_reusable_read(
-        admitted: AdmittedDiagnosisRead, refresh_reason: str | None,
-    ) -> AdmittedDiagnosisRead:
-        key = diagnosis_read_key(admitted.request, session.epochs)
-        prior = read_results.get(key)
-        if not refresh_reason and prior is not None and (
-            prior.evidence_status is EvidenceReadStatus.UNSUPPORTED
-            or prior.error_code == "DEVICE_OUTPUT_UNRECOGNISED"
-        ):
-            raise ContractViolation(
-                f"DIAGNOSIS_READ_PREVIOUSLY_UNAVAILABLE: {prior.error_code or prior.evidence_status}; "
-                "choose a different authorized observation or explain why the capability changed"
-            )
-        reusable = reusable_read_feedback(
-            committed_read_feedback(admitted.request), refresh_reason=refresh_reason,
-        )
-        if reusable is not None:
-            if (session.read_feedback is not None and session.read_feedback.reused
-                and session.read_feedback.observation_id == reusable.observation_id):
-                raise DiagnosisReadAlreadyObserved(reusable.evidence_refs)
-            return replace(admitted, reused_from=reusable)
-        if session.budget is not None and session.budget.available(BudgetResource.NETWORK_READ) <= 0:
-            raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
-        return admitted
 
     def scoping_snapshot(
         goal: PathGoal | None, path: PathResult | None = None,
@@ -1278,62 +1145,6 @@ async def run_diagnosis(
                 relevant_results.append(related_ref)
         return [*dispositions, *pending_dispositions], relevant_results
 
-    def read_identity(
-        request: DiagnosisReadProposal | CliReadProposal,
-    ) -> dict[str, JsonValue]:
-        device = request.device.upper()
-        if isinstance(request, CliReadProposal):
-            return {"device": device, "command": request.command.strip()}
-        return {
-            "device": device, "operation": request.operation,
-            "scope": request.scope.model_dump(mode="json"), "args": request.args,
-        }
-
-    def stall_scope() -> str:
-        return dumps([session.case.task.revision, session.epochs.config_epoch, session.epochs.state_epoch])
-
-    def stall_key(identity: dict[str, JsonValue]) -> tuple[str, str]:
-        return stall_scope(), dumps(identity, sort_keys=True)
-
-    def activity_devices(identity: dict[str, JsonValue]) -> tuple[str, ...]:
-        ids = identity.get("observation_ids")
-        device = identity.get("device")
-        return (device,) if isinstance(device, str) else tuple(sorted({
-            obs.device for obs in session.committed_observations if isinstance(ids, list)
-            and obs.observation_id in ids
-        }))
-
-    def note_stall(identity: dict[str, JsonValue], reason: str) -> dict[str, JsonValue]:
-        devices = activity_devices(identity)
-        session.consecutive_stalls = session.consecutive_stalls + 1 if devices == session.stalled_devices else 1
-        session.stalled_devices = devices
-        record = session.stalled_actions.setdefault(
-            stall_key(identity), {"request": identity, "reason": reason},
-        )
-        session.trace.append("diagnosis_investigation_stalled", {
-            **record, "devices": list(devices), "consecutive_stalls": session.consecutive_stalls,
-        })
-        return record
-
-    def stall_alternatives() -> list[str]:
-        if session.consecutive_stalls < 2 or not session.stalled_devices:
-            return []
-        return sorted(
-            (session.case.task.readable_devices & session.scope.observation_targets) - set(session.stalled_devices),
-        )
-
-    def stall_guidance() -> str:
-        if stall_alternatives():
-            return (
-                "Stop retrying these devices. Switch to an authorized alternative on the "
-                "investigated path, such as an evidence-backed next hop. If none is relevant, "
-                "report the gap and use ABSTAIN when it blocks the diagnosis."
-            )
-        return (
-            "Do not retry the listed actions. Use a different authorized device or a new read, "
-            "search term, or archive window that can answer the remaining question. "
-            "If evidence identifies a next hop outside the current scope, propose a scope revision."
-        )
 
     def review_turn(
         turn: DiagnosisProposal, revision: int, required_stop: str | None
@@ -1524,7 +1335,7 @@ async def run_diagnosis(
         action = turn.action
         activity = None
         if isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
-            activity = read_identity(action.request)
+            activity = read_coordinator.read_identity(action.request)
         elif isinstance(action, InspectEvidenceDiagnosisAction) and isinstance(
             action.request.root, SearchEvidenceAction,
         ):
@@ -1560,11 +1371,11 @@ async def run_diagnosis(
         open_path_questions: list[dict[str, JsonValue]] = []
         if verdict is None:
             try:
-                if activity is not None and stall_key(activity) in session.stalled_actions:
+                if activity is not None and progress.stall_key(activity) in progress.stalled_actions:
                     raise ContractViolation("INVESTIGATION_ACTION_ALREADY_STALLED")
-                if activity is not None and stall_alternatives():
-                    targets = activity_devices(activity)
-                    if targets and set(targets) <= set(session.stalled_devices):
+                if activity is not None and progress.stall_alternatives():
+                    targets = progress.activity_devices(activity)
+                    if targets and set(targets) <= set(progress.stalled_devices):
                         raise ContractViolation("INVESTIGATION_SWITCH_DEVICE_REQUIRED")
                 projected.record_turn(turn, revision=revision)
                 if pending_dispositions:
@@ -1585,11 +1396,11 @@ async def run_diagnosis(
                         and gda_read_gate_blocked(state.hypotheses)):
                     raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
                 if isinstance(action, ReadNetworkDiagnosisAction):
-                    admitted_read = prepare_read(
+                    admitted_read = read_coordinator.prepare_read(
                         action.request, context, set(projected.hypothesis_refs), session.read_seconds(),
                     )
                 if isinstance(action, ReadCliDiagnosisAction):
-                    admitted_read = prepare_cli_read(
+                    admitted_read = read_coordinator.prepare_cli_read(
                         action.request, context, set(projected.hypothesis_refs), session.read_seconds(),
                     )
                 if isinstance(action, DelegateScopingAction):
@@ -1791,13 +1602,13 @@ async def run_diagnosis(
                         "READ_NOT_AUTHORIZED", "PERMISSION_DENIED",
                         "INVESTIGATION_ACTION_ALREADY_STALLED",
                     }:
-                        feedback["stalled_action"] = note_stall(
+                        feedback["stalled_action"] = progress.note_stall(
                             activity, reason.partition(":")[0],
                         )
-                        feedback["next_step"] = stall_guidance()
+                        feedback["next_step"] = progress.stall_guidance()
                     if feedback["code"] == "INVESTIGATION_SWITCH_DEVICE_REQUIRED":
-                        feedback["alternative_targets"] = list[JsonValue](stall_alternatives())
-                        feedback["next_step"] = stall_guidance()
+                        feedback["alternative_targets"] = list[JsonValue](progress.stall_alternatives())
+                        feedback["next_step"] = progress.stall_guidance()
                     if feedback["code"] == "REACHABILITY_PATH_QUESTIONS_OPEN":
                         feedback["open_path_questions"] = list[JsonValue](open_path_questions)
                         feedback["next_step"] = (
@@ -1882,218 +1693,9 @@ async def run_diagnosis(
         session.epistemic = projected
         return None
 
-    def trusted_context(context: ContextPack) -> set[tuple[str, str]]:
-        return {
-            ("object", dumps([
-                item.subject_key, item.fact, item.coverage.model_dump(mode="json"),
-                item.version.config_epoch, item.version.state_epoch,
-            ], sort_keys=True))
-            for item in context.evidence_summary
-            if item.active and item.epoch_match is EpochMatch.MATCH
-        } | {
-            ("relation", item.relation.relation_id)
-            for item in context.network_context.relevant_relations
-            if item.epoch_match is EpochMatch.MATCH
-            and item.applicability is RelationApplicability.CURRENT
-        }
 
-    session.known_context = trusted_context(pack())
+    progress.known_context = progress.trusted_context(pack())
 
-    def record_progress(
-        *,
-        scope_changed: bool = False,
-        new_material: bool = False,
-        capability_gaps: tuple[str, ...] = (),
-        formal_result_key: tuple[object, ...] | None = None,
-        outcome: str = "SCOPE_REVIEW",
-    ) -> None:
-        context = pack()
-        trusted = trusted_context(context)
-        gaps = {(session.scope.revision, gap) for gap in capability_gaps}
-        changes: list[JsonValue] = [
-            code
-            for code, changed in (
-                ("SCOPE_CHANGED", scope_changed),
-                ("NEW_EVIDENCE_ACCESS", new_material),
-                ("NEW_TRUSTED_CONTEXT", bool(trusted - session.known_context)),
-                (
-                    "FORMAL_RESULT_AVAILABLE",
-                    formal_result_key is not None and formal_result_key not in session.known_formal_results,
-                ),
-                ("NEW_CAPABILITY_GAP", bool(gaps - session.known_gaps)),
-            )
-            if changed
-        ]
-        if outcome != "INVALID_REFERENCE":
-            session.no_progress = 0 if changes else session.no_progress + 1
-        session.known_context.update(trusted)
-        if formal_result_key is not None:
-            session.known_formal_results.add(formal_result_key)
-        session.known_gaps.update(gaps)
-        session.trace.append(
-            "diagnosis_progress",
-            {"outcome": outcome, "changes": changes, "consecutive_no_progress": session.no_progress},
-        )
-
-    async def execute_read(proposal: DiagnosisReadProposal) -> None:
-        pending, session.pending_read = session.pending_read, None
-        if pending is None or pending[0] != proposal:
-            raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
-        fresh_raw = await commit_read(pending[1], "diagnosis.general", session.read_seconds())
-        assert session.read_feedback is not None
-        if session.read_feedback.status is ObservationStatus.PERMISSION_DENIED:
-            note_stall(read_identity(proposal), "PERMISSION_DENIED")
-        else:
-            session.consecutive_stalls = 0
-        record_progress(
-            outcome=f"DIAGNOSIS_READ_{session.read_feedback.evidence_status.value}", new_material=fresh_raw,
-        )
-
-    async def execute_cli_read(proposal: CliReadProposal) -> None:
-        pending, session.pending_cli_read = session.pending_cli_read, None
-        if pending is None or pending[0] != proposal:
-            raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
-        fresh_raw = await commit_read(pending[1], "diagnosis.general", session.read_seconds())
-        assert session.read_feedback is not None
-        if session.read_feedback.status is ObservationStatus.PERMISSION_DENIED:
-            note_stall(read_identity(proposal), "PERMISSION_DENIED")
-        else:
-            session.consecutive_stalls = 0
-        record_progress(
-            outcome=f"DIAGNOSIS_CLI_{session.read_feedback.status.value}", new_material=fresh_raw,
-        )
-
-    async def commit_read(
-        admitted: AdmittedDiagnosisRead, role: str, seconds: float, *,
-        assignment: VerificationAssignment | None = None,
-        host: VerificationHost | None = None,
-    ) -> bool:
-        if role == "diagnosis.general" and gda_read_gate_blocked(session.epistemic.summary().hypotheses):
-            raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
-        reused = admitted.reused_from
-        if reused is not None:
-            observation = next(
-                (
-                    row for row in reversed(session.committed_observations)
-                    if row.observation_id == reused.observation_id
-                ),
-                None,
-            )
-            if observation is None:
-                raise ContractViolation("REUSED_OBSERVATION_MISSING")
-            feedback = reused.model_copy(update={
-                "request": admitted.request,
-                "adapter_calls": 0,
-                "physical_reads": 0,
-                "reused": True,
-            })
-            session.uncommitted_read = None
-            event = (
-                "verification_observation_reused" if assignment is not None else
-                "scoping_read_reused" if role == SCOPING_ROLE else "diagnosis_read_reused"
-            )
-            session.trace.append(event, {
-                **feedback.model_dump(mode="json"),
-                "role": role,
-                "delegation_id": admitted.request.task_ref,
-                "source_observation_id": observation.observation_id,
-                "case_revision": session.case.revision,
-                "scope_revision": session.scope.revision,
-                "task_revision": session.case.task.revision,
-                "epochs": session.epochs.model_dump(mode="json"),
-                "remaining_network_reads": (
-                    host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
-                    if host is not None and assignment is not None
-                    else session.budget.available(BudgetResource.NETWORK_READ)
-                ),
-            })
-            session.read_feedback = feedback
-            return False
-
-        feedback, result = await admitted.execute(session.interpreter, remaining_seconds=seconds)
-        session.uncommitted_read = feedback
-        (observation,) = admitted.observations.all_for_case(session.case.case_id)
-
-        staged = session.ledger.fork()
-        for record in result.records:
-            staged.append_once(record)
-        invalidations = supersede_stale_evidence(
-            staged, case_id=session.case.case_id, new_records=result.records,
-            source=f"observation:{observation.observation_id}",
-            recorded_at=observation.collected_at,
-            observation=observation,
-        ) if result.coverage is not None else ()
-        relations = relations_from_observation_evidence(observation, result.records).relations
-        registered = register_relations(session.network_context, relations)
-        successor = session.case.advance(CaseStatus.RUNNING)
-        physical_reads = (
-            feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
-        )
-        if assignment is not None and host is not None:
-            if physical_reads == 0:
-                host.refund_read(assignment)
-        else:
-            session.budget.commit(admitted.lease, {BudgetResource.NETWORK_READ: physical_reads})
-
-        def persist_read(tx: DomainTransaction) -> None:
-            if assignment is not None:
-                session.require_current_read_context(tx, ())
-            tx.replace(successor, session.case.revision)
-            persist_material(tx, session.case.case_id, admitted.observations, staged)
-            tx.register_relations(
-                session.case.case_id, relations, expected_revision=session.network_context.revision,
-            )
-            session.persist_budget(tx)
-
-        event = ("verification_read" if assignment is not None else
-                 "scoping_read" if role == SCOPING_ROLE else "diagnosis_read")
-        session.trace.append(event, {
-            **feedback.model_dump(mode="json"),
-            "role": role,
-            "delegation_id": admitted.request.task_ref,
-            "new_relation_refs": list(registered.added),
-            "network_revision": registered.view.revision,
-            "initiator": observation.initiator,
-            "executor": observation.executor,
-            "raw_archive_status": observation.raw_archive_status,
-            "raw_archive_error": observation.raw_archive_error,
-            "normalization_status": observation.normalization_status,
-            "normalization_error": observation.normalization_error,
-            "case_revision": successor.revision,
-            "scope_revision": session.scope.revision,
-            "task_revision": session.case.task.revision,
-            "epochs": session.epochs.model_dump(mode="json"),
-            "remaining_network_reads": (
-                host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
-                if host is not None and assignment is not None
-                else session.budget.available(BudgetResource.NETWORK_READ)
-            ),
-        }, commit=persist_read)
-        session.uncommitted_read = None
-        session.committed_observations.append(observation)
-        session.archive_failed |= observation.raw_archive_status == "FAILED"
-        for record in result.records:
-            session.ledger.append_once(record)
-        for invalidation in invalidations:
-            session.ledger.record_invalidation(invalidation)
-        session.case, session.network_context, session.read_feedback = successor, registered.view, feedback
-        raw_key = diagnosis_read_key(admitted.request, session.epochs)
-        if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
-            semantic_refs = tuple(
-                row.evidence_id for row in result.records if row.fact.get("kind") != "raw_cli"
-            )
-            if semantic_refs:
-                read_evidence[raw_key] = semantic_refs
-        read_results[raw_key] = feedback
-        stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
-        digest = _complete_stdout_digest(observation)
-        fresh_raw = digest is not None and digest != raw_reads.get(raw_key)
-        if digest is not None:
-            raw_reads[raw_key] = digest
-        else:
-            raw_reads.pop(raw_key, None)
-
-        return fresh_raw and session.allow_model_raw_output and bool(stdout and stdout.captured_bytes)
 
     async def delegate_scoping(proposal: ScopingProposal) -> None:
         pending, session.pending_scoping = session.pending_scoping, None
@@ -2226,12 +1828,12 @@ async def run_diagnosis(
                 if isinstance(read, DiagnosisReadProposal):
                     if read.operation == READ_CLI:
                         raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
-                    admitted = prepare_read(
+                    admitted = read_coordinator.prepare_read(
                         read, context, child_hypotheses, seconds(), role=SCOPING_ROLE,
                         task_ref=delegation_id,
                     )
                 else:
-                    admitted = prepare_cli_read(
+                    admitted = read_coordinator.prepare_cli_read(
                         read, context, child_hypotheses, seconds(), role=SCOPING_ROLE,
                         task_ref=delegation_id,
                     )
@@ -2269,8 +1871,8 @@ async def run_diagnosis(
                 "role": SCOPING_ROLE,
             }, commit=reserve)
             session.case = successor
-            previously_known = trusted_context(context)
-            fresh_raw = await commit_read(admitted, SCOPING_ROLE, seconds())
+            previously_known = progress.trusted_context(context)
+            fresh_raw = await read_coordinator.commit_read(admitted, SCOPING_ROLE, seconds())
             if session.archive_failed:
                 return False, {
                     "stage": "HOST_ADMISSION",
@@ -2303,7 +1905,7 @@ async def run_diagnosis(
                 ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
             ):
                 read_limitations.append("RAW_CLI_EMPTY_STDOUT")
-            return (fresh_raw or bool(trusted_context(child_pack()) - previously_known), None,
+            return (fresh_raw or bool(progress.trusted_context(child_pack()) - previously_known), None,
                     observation.observation_id)
 
         searched_skills: set[str] = set()
@@ -2433,7 +2035,7 @@ async def run_diagnosis(
         session.previous_delegations[scoping_goal_key(goal)] = scoping_snapshot(goal.path_goal, path_result)
         if limits is not None:
             return
-        record_progress(
+        progress.record_progress(
             outcome=f"SCOPING_{result.outcome}",
             new_material=bool(new_spans or new_evidence or new_relations or any(
                 candidate.revises for _, candidate in result_candidates(result)
@@ -2446,11 +2048,11 @@ async def run_diagnosis(
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
         new_material = session.access.execute(action)
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
-            note_stall(action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH")
+            progress.note_stall(action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH")
             new_material = False
         elif new_material:
-            session.consecutive_stalls = 0
-        record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)
+            progress.consecutive_stalls = 0
+        progress.record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)
 
     def execute_load_skill(proposal: SkillLoadProposal) -> None:
         approved, session.pending_skill_load = session.pending_skill_load, None
@@ -2459,7 +2061,7 @@ async def run_diagnosis(
         before = {session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]}
         status = load_skill(proposal, session.skill_state, session.known_hypotheses, "diagnosis.general")
         after = {session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]}
-        record_progress(outcome=f"SKILL_{status}", new_material=bool(after - before))
+        progress.record_progress(outcome=f"SKILL_{status}", new_material=bool(after - before))
 
     def load_skill(
         proposal: SkillLoadProposal, state: SkillSessionState, hypotheses: Collection[str],
@@ -2519,13 +2121,13 @@ async def run_diagnosis(
                 raise ContractViolation("INVALID_SCOPE_EVIDENCE_REFS")
             candidate = revise_scope(session.scope, request, task=session.case.task)
             if candidate == session.scope:
-                record_progress()
+                progress.record_progress()
                 return "SCOPE_UNCHANGED"
             session.budget.reserve(lease, quota)
             session.budget.commit(lease, quota)
         except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
             session.trace.append("scope_review", {"request_id": request.request_id, "reason": str(exc)})
-            record_progress()
+            progress.record_progress()
             return str(exc)
 
         def persist_scope(tx: DomainTransaction) -> None:
@@ -2543,7 +2145,7 @@ async def run_diagnosis(
                 })
         session.assignment_hosts.clear()
         session.current.clear()
-        record_progress(scope_changed=True)
+        progress.record_progress(scope_changed=True)
         return f"SCOPE_REVISED: {session.scope.scope_id} revision {session.scope.revision}"
 
     def authorize(call: VerificationCall) -> VerificationWork | VerificationReport:
@@ -2582,7 +2184,7 @@ async def run_diagnosis(
                 reference_issues=(issue,) if issue else (),
             )
             session.trace.record("verification_report", report)
-            record_progress(
+            progress.record_progress(
                 capability_gaps=(
                     (call.requested_operation,)
                     if stop == "UNSUPPORTED" and call.requested_operation is not None
@@ -2694,7 +2296,7 @@ async def run_diagnosis(
                         "source_goal_id": previous_report.goal_id,
                         "assignment_ref": previous_report.assignment_ref,
                     })
-                    record_progress(outcome="REUSED_ASSESSMENT_FEEDBACK")
+                    progress.record_progress(outcome="REUSED_ASSESSMENT_FEEDBACK")
                     return previous_report.model_copy(deep=True)
             if previous := answered_goals.get(key):
                 report, evidence_ids = previous
@@ -2728,7 +2330,7 @@ async def run_diagnosis(
                     )
                     session.goal_ids.add(goal.goal_id)
                     session.trace.record("verification_report", reused)
-                    record_progress(outcome="REUSED_RESULT")
+                    progress.record_progress(outcome="REUSED_RESULT")
                     return reused
             if (
                 call.requested_operation is not None
@@ -3191,7 +2793,7 @@ async def run_diagnosis(
                 if session.store is not None:
                     with session.store.transaction(write=False) as tx:
                         session.require_current_read_context(tx, ())
-                cached = read_results.get(key)
+                cached = read_coordinator.read_results.get(key)
                 source = next(
                     (row for row in reversed(session.committed_observations)
                      if cached and row.observation_id == cached.observation_id),
@@ -3208,9 +2810,9 @@ async def run_diagnosis(
                     cached is not None and source is not None and fresh
                     and cached.status.value == "SUCCEEDED" and not cached.truncated
                     and (
-                        session.allow_model_raw_output and permits_raw(source) and key in raw_reads
+                        session.allow_model_raw_output and permits_raw(source) and key in read_coordinator.raw_reads
                         or cached.evidence_status is EvidenceReadStatus.ACQUIRED
-                        and key in read_evidence
+                        and key in read_coordinator.read_evidence
                     )
                     and set(cached.evidence_refs) <= session.active_evidence_ids()
                 )
@@ -3262,7 +2864,7 @@ async def run_diagnosis(
                 "expected_outcomes": [row.model_dump(mode="json")
                                       for row in action.expected_outcomes],
             })
-            await commit_read(
+            await read_coordinator.commit_read(
                 admitted, verifier_role, verifier_seconds(), assignment=assignment, host=host,
             )
             assert session.read_feedback is not None
@@ -3630,7 +3232,7 @@ async def run_diagnosis(
                         tuple(row.observation_id for row in session.committed_observations),
                         {resource: session.budget.available(resource) for resource in session.budget.limits},
                     )
-            record_progress(
+            progress.record_progress(
                 formal_result_key=formal_result_key,
                 new_material=(
                     report.investigation is not None
@@ -3654,15 +3256,6 @@ async def run_diagnosis(
             }),
         )
 
-    def required_stop() -> str | None:
-        if session.archive_failed:
-            return "RAW_OUTPUT_ARCHIVE_FAILED"
-        if all(session.budget.available(resource) == 0 for resource in (
-            BudgetResource.VERIFY_STEP, BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT,
-            BudgetResource.EVIDENCE_ACCESS,
-        )):
-            return "INVESTIGATION_BUDGET_EXHAUSTED"
-        return "NO_PROGRESS" if session.no_progress >= MAX_NO_PROGRESS else None
 
     admission_state: dict[str, JsonValue] = {"consecutive_rejections": 0}
 
@@ -3882,15 +3475,15 @@ async def run_diagnosis(
             ) else [],
         }
         current_stalls = [
-            record for (scope_key, _), record in session.stalled_actions.items()
-            if scope_key == stall_scope()
+            record for (scope_key, _), record in progress.stalled_actions.items()
+            if scope_key == progress.stall_scope()
         ]
         if current_stalls:
             decision["stalled_investigations"] = {
                 "actions": list[JsonValue](current_stalls[-8:]),
-                "devices": list(session.stalled_devices),
-                "alternative_targets": list[JsonValue](stall_alternatives()),
-                "next_step": stall_guidance(),
+                "devices": list(progress.stalled_devices),
+                "alternative_targets": list[JsonValue](progress.stall_alternatives()),
+                "next_step": progress.stall_guidance(),
             }
         allowed_reads = sorted(
             session.case.task.allowed_operations & session.capabilities.operations - session.case.task.denied_operations
@@ -4009,8 +3602,8 @@ async def run_diagnosis(
             verify_hypothesis=execute_verification,
             verification_operations=verification_operations,
             revise_scope=review_scope,
-            read_network=execute_read,
-            read_cli=execute_cli_read,
+            read_network=read_coordinator.execute_read,
+            read_cli=read_coordinator.execute_cli_read,
             load_skill=execute_load_skill,
             inspect_evidence=inspect_evidence,
             delegate_scoping=delegate_scoping,
@@ -4018,7 +3611,7 @@ async def run_diagnosis(
             evidence_delivered=note_general_delivery,
             carry_evidence=carry_general_evidence,
             review_turn=review_turn,
-            required_stop=required_stop,
+            required_stop=progress.required_stop,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
             delivered_hypothesis_findings=lambda: session.delivered_question_basis,
             record_correction=record_correction,
@@ -4059,7 +3652,7 @@ async def run_diagnosis(
         epistemic_commits=session.epistemic_commits,
         historical_findings=session.historical_findings,
         archive_failed=session.archive_failed,
-        no_progress=session.no_progress,
+        no_progress=progress.no_progress,
         consecutive_rejections=admission_state["consecutive_rejections"],
         persist_material=persist_material,
         persist_budget=session.persist_budget,

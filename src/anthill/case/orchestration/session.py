@@ -139,13 +139,6 @@ class DiagnosisSession:
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
     assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = field(default_factory=dict)
 
-    stalled_actions: dict[tuple[str, str], dict[str, JsonValue]] = field(default_factory=dict)
-    stalled_devices: tuple[str, ...] = ()
-    consecutive_stalls: int = 0
-    no_progress: int = 0
-    known_gaps: set[tuple[int, str]] = field(default_factory=set)
-    known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
-    known_context: set[tuple[str, str]] = field(default_factory=set)
     scoping_result: ScopingResult | None = None
     scoping_history: list[ScopingResult] = field(default_factory=list)
     delivered_scoping_id: str | None = None
