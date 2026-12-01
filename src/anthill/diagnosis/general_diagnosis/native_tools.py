@@ -88,6 +88,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         names.discard("verify_open")
     if availability.get("network_read_unavailable_reason"):
         names.discard("read_network")
+        names.discard("read_cli")
     proposal_schema = DiagnosisProposal.model_json_schema()
     result = []
     if not payload.get("final_turn"):
@@ -109,8 +110,15 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
                 )
                 rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
                 rationale.pop("default", None)
+            description = f"Submit {field.replace('_', ' ')} for Host review and commit."
+            if field == "hypotheses":
+                description += (
+                    " Rivals must name other committed or same-batch hypotheses. "
+                    "Competition does not imply mutual exclusion; assess each hypothesis "
+                    "and its evidence applicability independently."
+                )
             result.append({"type": "function", "function": {
-                "name": name, "description": f"Submit {field.replace('_', ' ')} for Host review and commit.",
+                "name": name, "description": description,
                 "parameters": parameters,
             }})
     for name, model in _ACTIONS.items():

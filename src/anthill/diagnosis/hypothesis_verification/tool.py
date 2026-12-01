@@ -26,6 +26,7 @@ class VerificationWork:
     assignment: VerificationAssignment
     worker: HypothesisVerificationAgent
     commit: Callable[[VerificationReport | None, str | None], None]
+    started: Callable[[], None] = lambda: None
 
 
 class VerifyHypothesisTool:
@@ -38,6 +39,7 @@ class VerifyHypothesisTool:
         work = self._authorize(call)
         if isinstance(work, VerificationReport):
             return work
+        work.started()
         try:
             report = await work.worker.run(work.assignment)
         except BaseException as error:

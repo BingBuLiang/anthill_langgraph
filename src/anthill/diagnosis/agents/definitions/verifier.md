@@ -67,6 +67,10 @@ Assess the overall proposition by reasoning about its claims, dependencies, alte
 
 For material assessments, state what the evidence establishes, how it affects the proposition, and what remains uncertain.
 
+For each important cited source, use basis_relations to record its specific effect on the assessed statement: SUPPORTS, WEAKENS, REFUTES, or NECESSARY_CONDITION, with an explanation. A necessary condition describes a requirement, not proof that it holds or fails. Cite the same source in the appropriate basis or dependency field; use only material actually delivered to you. Multiple sources may have different effects on one assessment. Do not turn weakening into refutation or infer a failed condition from missing evidence.
+
+For an explicitly assessed causal link, use causal_link on the assessment: source_ref must be the assigned hypothesis, target_ref a reported symptom ID, mechanism must explain the causal process, and basis_relations must explicitly cite supporting field evidence already included in that assessment. Do not infer a causal link from a support relation. Only submit a supported link when the assignment grants decisive authority.
+
 Revise assessments when their supporting knowledge changes.
 
 ## Shared Reasoning and Diagnostic Feedback

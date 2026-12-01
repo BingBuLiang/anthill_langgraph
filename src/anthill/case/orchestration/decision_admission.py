@@ -18,6 +18,7 @@ from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
+from anthill.contracts.goals import AssessmentRecord
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
@@ -52,6 +53,45 @@ def validate_conclusion_selection(proposal: DiagnosisDecisionProposal) -> None:
         f"Selected hypotheses also marked REFUTED: {rejected}. "
         "Continue investigating a supported alternative or use ABSTAIN if evidence is exhausted.",
     )
+
+
+def require_independent_assessments(
+    selected: Iterable[Hypothesis],
+    records: Mapping[str, AssessmentRecord],
+    delivered: Iterable[str],
+    material: Mapping[str, tuple[str, ...]],
+    bindings: Mapping[str, Mapping[str, tuple[str, frozenset[str]]]],
+    binding_revisions: Mapping[str, Mapping[str, int]],
+    projected: EpistemicStateSummary,
+) -> None:
+    """Require a delivered, applicable positive HVA record explicitly supporting each candidate."""
+    delivered_refs = set(delivered)
+    history = {row.ref: row for row in projected.hypotheses}
+    for hypothesis in selected:
+        support_refs = {ref for link in hypothesis.supports for ref in link.basis_ids}
+        eligible = support_refs & delivered_refs & records.keys() & material.keys()
+        _require(any(
+            bool(material[ref])
+            and records[ref].proposal.assessment == "SUPPORTED"
+            and any(
+                relation.hypothesis_ref == hypothesis.ref and relation.relation == "SUPPORTS"
+                for relation in records[ref].proposal.hypothesis_relations
+            )
+            and not any(
+                relation.hypothesis_ref == hypothesis.ref and relation.relation != "SUPPORTS"
+                for relation in records[ref].proposal.hypothesis_relations
+            )
+            and bindings.get(records[ref].assignment_ref, {}).get(hypothesis.ref)
+            == (" ".join(hypothesis.mechanism.split()), frozenset(hypothesis.fault_targets))
+            and hypothesis.ref in history
+            and hypothesis.ref in binding_revisions.get(records[ref].assignment_ref, {})
+            and not any(
+                audit.revision > binding_revisions[records[ref].assignment_ref][hypothesis.ref]
+                and (audit.mechanism_changed or audit.fault_targets_changed)
+                for audit in history[hypothesis.ref].audits
+            )
+            for ref in eligible
+        ), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
 
 
 def admit_conclusion(

@@ -328,6 +328,7 @@ class VerificationCaseApplication:
         probe_capabilities: bool = False,
         initial_scoping: InitialScopingLimits | None = None,
         delegated_scoping_seconds: float = SCOPING_SECONDS,
+        gate_gda_reads_until_first_handoff: bool = True,
         trace_action_tags: bool = False,
         validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     ) -> None:
@@ -353,6 +354,7 @@ class VerificationCaseApplication:
         self._probe_capabilities = probe_capabilities
         self._initial_scoping = initial_scoping
         self._delegated_scoping_seconds = delegated_scoping_seconds
+        self._gate_gda_reads_until_first_handoff = gate_gda_reads_until_first_handoff
         self._trace_action_tags = trace_action_tags
         self._validate_conclusion = validate_conclusion
         directory = (
@@ -903,6 +905,7 @@ class VerificationCaseApplication:
                 capability_probe_issues=session.capability_probe_issues,
                 initial_scoping=self._initial_scoping,
                 delegated_scoping_seconds=self._delegated_scoping_seconds,
+                gate_gda_reads_until_first_handoff=self._gate_gda_reads_until_first_handoff,
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,

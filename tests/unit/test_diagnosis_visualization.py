@@ -64,8 +64,8 @@ def snapshot():
         ),
     )
     edges = (
-        relation("SUPPORTS", "hypothesis", "H1", "finding", "F1"),
-        relation("SUPPORTS", "hypothesis", "H2", "finding", "F1"),
+        relation("SUPPORTS", "finding", "F1", "hypothesis", "H1"),
+        relation("SUPPORTS", "finding", "F1", "hypothesis", "H2"),
         relation("WEAKENS", "finding", "F2", "hypothesis", "H1"),
         relation("GROUNDED_IN", "finding", "F1", "evidence", "E1"),
         relation("GROUNDED_IN", "finding", "F2", "evidence", "E1"),
@@ -139,17 +139,38 @@ def snapshot():
     )
 
 
+def test_explicit_causal_assessment_projection(snapshot):
+    record = ExplanationNode(
+        kind="assessment_record", id="a1", status="SUPPORTED",
+        payload={"applicability": "CURRENT", "binding_current": True, "proposal": {"causal_link": {
+            "source_ref": "H1", "target_ref": "S1", "mechanism": "packet loss",
+            "basis_relations": [{"source_ref": "E1", "relation": "SUPPORTS", "explanation": "observed"}],
+        }}},
+    )
+    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes, record)})
+    view = snapshot.view("fault_causal")
+    assert len(view["edges"]) == 1
+    assert view["edges"][0]["relation"] == "CAUSES"
+    assert view["edges"][0]["original_edge"]["mechanism"] == "packet loss"
+    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes[:-1],
+        record.model_copy(update={"payload": {**record.payload, "binding_current": False}}))})
+    assert not snapshot.view("fault_causal")["edges"]
+    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes[:-1],
+        record.model_copy(update={"payload": {**record.payload, "applicability": "HISTORICAL"}}))})
+    assert not snapshot.view("fault_causal")["edges"]
+
+
 def test_reasoning_slice_follows_each_original_direction_and_keeps_limits(snapshot):
     original = snapshot.graph.model_dump_json()
     view = snapshot.view("diagnostic_reasoning")
     nodes = {item["id"]: item for item in view["nodes"]}
-    assert "evidence:unused" not in nodes and "hypothesis:H3" not in nodes
+    assert "evidence:unused" not in nodes and "hypothesis:H3" in nodes
     assert list(nodes).count("evidence:E1") == 1
     assert nodes["critical_unknown:CU1"]["status"] == "OPEN"
     assert nodes["hypothesis:H2"]["details"]["result_role"] == "ACCEPTED_RCA"
     support = next(link for link in view["edges"] if link["relation"] == "SUPPORTS")
     assert support["source"] == "finding:F1"
-    assert support["original_edge"]["source_kind"] == "hypothesis"
+    assert support["original_edge"]["source_kind"] == "finding"
     assert any(
         link["relation"] == "WEAKENS" and link["target"] == "hypothesis:H1"
         for link in view["edges"]

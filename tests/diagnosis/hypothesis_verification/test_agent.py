@@ -94,11 +94,13 @@ async def test_cancellation_closes_resources_and_records_interruption():
     agent._run = AsyncMock(side_effect=cancellation)
     assignment = Mock()
     commit = Mock()
-    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, agent, commit))
+    started = Mock()
+    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, agent, commit, started))
 
     with pytest.raises(CancelledError) as caught:
         await tool(Mock())
     assert caught.value is cancellation
+    started.assert_called_once_with()
     close_evidence.assert_called_once_with()
     host.close.assert_called_once_with(assignment)
     host.receive_report.assert_not_called()

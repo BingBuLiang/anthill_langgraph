@@ -37,6 +37,10 @@ def test_semantic_schema_appears_only_in_its_update_tool():
     update = next(t["function"] for t in tools if t["function"]["name"] == "update_hypotheses")
     rationale = update["parameters"]["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
     assert "Required" in rationale["description"] and "omit" in rationale["description"]
+    assert "same-batch" in update["description"]
+    assert "independently" in update["description"]
+    verify = next(t["function"] for t in tools if t["function"]["name"] == "verify_open")
+    assert "in-depth investigation" in verify["description"]
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
@@ -60,6 +64,16 @@ def test_exposure_and_single_action_are_enforced():
     message["tool_calls"].append(second)
     with pytest.raises(ModelCallFailed, match="exactly one"):
         diagnosis_native_proposal(message, tools)
+
+
+def test_read_gate_hides_both_physical_read_tools_only():
+    tools = diagnosis_native_tools({"decision_input": {"action_availability": {
+        "network_read_unavailable_reason": "GDA_READS_AWAIT_FIRST_HANDOFF",
+    }}})
+    names = {item["function"]["name"] for item in tools}
+    assert not {"read_network", "read_cli"} & names
+    assert {"inspect_evidence", "load_skill", "delegate_scoping", "verify_open",
+            "update_hypotheses"} <= names
 
 
 def test_wire_schemas_have_resolvable_references():

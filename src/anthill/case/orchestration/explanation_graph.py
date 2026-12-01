@@ -504,8 +504,10 @@ def build_explanation_graph(
                 kind="hypothesis",
                 id=ref,
                 label=ref,
-                status=str(hypothesis.get("assessment") or ""),
+                status=hypothesis.get("evidence_assessment"),
                 payload={
+                    "assessment": hypothesis.get("assessment"),
+                    "evidence_assessment": hypothesis.get("evidence_assessment"),
                     "explanation_status": hypothesis.get("explanation_status"),
                     "most_specific_localization": hypothesis.get("most_specific_localization"),
                 },
@@ -731,18 +733,19 @@ def build_explanation_graph(
                  for row in interpretation_history}
     for hypothesis in hypotheses:
         ref = str(hypothesis["ref"])
-        for finding in {
-            basis_ref
-            for binding in (*hypothesis.get("supports", ()), *hypothesis.get("conflicts", ()))
-            for basis_ref in _as_mapping(binding).get("basis_ids", ())
-        } & decisive_ids:
-            if claim_id := formal_claim_by_finding.get(finding):
-                candidate_edge(
-                    "hypothesis", ref, "atomic_claim", claim_id,
-                    producer=_agent_producer(ref, hypothesis.get("last_revision"), revision),
-                    produced=revision, current=finding in decisive_ids,
-                    kind=ExplanationEdgeKind.INDICATES,
-                )
+        for field, kind in (("supports", ExplanationEdgeKind.INDICATES),
+                            ("conflicts", ExplanationEdgeKind.COUNTERINDICATES)):
+            for finding in {
+                basis_ref
+                for binding in hypothesis.get(field, ())
+                for basis_ref in _as_mapping(binding).get("basis_ids", ())
+            } & decisive_ids:
+                if claim_id := formal_claim_by_finding.get(finding):
+                    candidate_edge(
+                        "hypothesis", ref, "atomic_claim", claim_id,
+                        producer=_agent_producer(ref, hypothesis.get("last_revision"), revision),
+                        produced=revision, current=True, kind=kind,
+                    )
     previous_versions: dict[str, str] = {}
     for row in interpretation_history:
         source = versioned[row.ref, row.revision]
@@ -809,6 +812,7 @@ def build_explanation_graph(
             payload={
                 "authority": "agent",
                 "applicability": "CURRENT" if current else "HISTORICAL",
+                "binding_current": bool(goal_row and goal_row.get("binding_current", False)),
                 "direct_goal_answer": record.direct_goal_answer,
                 "plan_revision": record.plan_revision,
                 "proposal": record.proposal.model_dump(mode="json", exclude_none=True),
@@ -818,6 +822,7 @@ def build_explanation_graph(
             candidate_edge(
                 "goal_assessment", record.goal_id, "assessment_record", ref,
                 producer=record.producer_ref, produced=record.case_revision, current=current,
+                kind=ExplanationEdgeKind.ASSESSED_AS,
             )
         if (previous := record.previous_assessment_ref) and previous in assessment_ids:
             candidate_edge(
@@ -830,11 +835,64 @@ def build_explanation_graph(
                 candidate_edge(
                     "assessment_record", ref, "assessment_record", dependency,
                     producer=record.producer_ref, produced=record.case_revision,
-                    current=current and dependency in applicable, kind=ExplanationEdgeKind.DEPENDS_ON,
+                    current=current and dependency in applicable, kind=ExplanationEdgeKind.REQUIRES,
                 )
+        dependencies = {
+            premise: prior_premises[record.assignment_ref, premise]
+            for premise in record.proposal.requires_premise_refs
+            if (record.assignment_ref, premise) in prior_premises
+        }
         if record.premise_id is not None:
             prior_premises[record.assignment_ref, record.premise_id] = ref
         versions = (assessment_interpretation_revisions or {}).get(ref, {})
+        visible_sources: dict[str, tuple[ExplanationEntityKind, str]] = {}
+        for source_kind, source_refs, visible in (
+            ("evidence_span", record.proposal.span_refs, span_ids),
+            ("evidence", record.proposal.evidence_refs, evidence_ids),
+            ("finding", record.proposal.finding_refs, finding_ids),
+            ("knowledge_slice", record.proposal.knowledge_refs, knowledge_ids),
+        ):
+            for source_ref in source_refs:
+                if source_ref in visible:
+                    visible_sources[source_ref] = (cast(ExplanationEntityKind, source_kind), source_ref)
+        for source_ref in record.proposal.interpretation_refs:
+            version = versions.get(source_ref)
+            if version is not None and (source_ref, version) in versioned:
+                visible_sources[source_ref] = ("candidate_interpretation_revision", versioned[source_ref, version])
+        for premise, dependency in dependencies.items():
+            visible_sources[premise] = ("assessment_record", dependency)
+        proposal_payload = nodes[-1].payload["proposal"]
+        if isinstance(proposal_payload, dict):
+            for field in ("basis_refs", "span_refs", "evidence_refs", "finding_refs",
+                          "interpretation_refs", "knowledge_refs", "requires_premise_refs"):
+                proposal_payload[field] = [item for item in proposal_payload.get(field, [])
+                                           if item in visible_sources]
+            proposal_payload["basis_relations"] = [
+                item for item in proposal_payload.get("basis_relations", [])
+                if isinstance(item, dict) and item.get("source_ref") in visible_sources
+            ]
+            causal_link = proposal_payload.get("causal_link")
+            if isinstance(causal_link, dict):
+                relations = causal_link.get("basis_relations", [])
+                if any(not isinstance(item, dict) or item.get("source_ref") not in visible_sources
+                       for item in relations):
+                    proposal_payload.pop("causal_link", None)
+        for relation in record.proposal.basis_relations:
+            source = visible_sources.get(relation.source_ref)
+            if source is None:
+                continue
+            source_kind, source_id = source
+            necessary = relation.relation == "NECESSARY_CONDITION"
+            edges.append(ExplanationEdge(
+                kind=ExplanationEdgeKind.REQUIRES if necessary else ExplanationEdgeKind(relation.relation),
+                source_kind="assessment_record" if necessary else source_kind,
+                source=ref if necessary else source_id,
+                target_kind=source_kind if necessary else "assessment_record",
+                target=source_id if necessary else ref,
+                authority="agent", basis_refs=(relation.source_ref,), rationale=relation.explanation,
+                producer_ref=record.producer_ref, produced_at_revision=record.case_revision,
+                applicability="CURRENT" if current and (source_kind != "assessment_record" or source_id in applicable) else "HISTORICAL",
+            ))
         for kind, refs in (
             ("evidence_span", record.grounding_span_refs),
             ("evidence", record.proposal.evidence_refs),
@@ -858,7 +916,7 @@ def build_explanation_graph(
                         producer=record.producer_ref, produced=record.case_revision,
                         current=current,
                         kind=(ExplanationEdgeKind.INFORMED_BY if kind == "knowledge_slice"
-                              else ExplanationEdgeKind.DERIVED_FROM),
+                              else ExplanationEdgeKind.GROUNDED_IN),
                     )
 
     unique_edges = {

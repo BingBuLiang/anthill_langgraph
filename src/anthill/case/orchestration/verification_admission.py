@@ -250,6 +250,8 @@ def stable_premise_id(assignment: VerificationAssignment, proposal: AssessmentPr
         assignment.assignment_ref, assignment.goal.goal_id, proposal.statement,
         proposal.conclusion_scope, proposal.premise_role,
         proposal.causal_scope, proposal.rival_relation,
+        *((proposal.causal_link.source_ref, proposal.causal_link.target_ref)
+          if proposal.causal_link is not None else ()),
     )
     return "premise:" + sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
@@ -717,6 +719,24 @@ def _admit_assessments(
                 index,
             ))
             continue
+        if item.causal_link is not None:
+            link = item.causal_link
+            symptoms = {symptom.symptom_id for symptom in case.task.goal.symptoms}
+            if link.source_ref not in goal.hypothesis_refs or link.target_ref not in symptoms:
+                rejected.append(AdmissionIssue(
+                    "INVALID_CAUSAL_ENDPOINT",
+                    "A causal link must connect an assigned hypothesis to a reported Case symptom.",
+                    index,
+                ))
+                continue
+            if link.source_ref not in item.addresses_refs or not assignment.allow_decisive_claims:
+                rejected.append(AdmissionIssue(
+                    "CAUSAL_LINK_NOT_AUTHORIZED",
+                    "A causal link must address an assigned hypothesis with decisive authority.",
+                    index,
+                ))
+                continue
+
         if invalid_refs := tuple(sorted(set(item.addresses_refs) - allowed_refs)):
             rejected.append(
                 AdmissionIssue(
@@ -771,9 +791,7 @@ def _admit_assessments(
                 )
             )
             continue
-        if delivered_evidence_refs is not None and (
-            undelivered := tuple(sorted(set(item.evidence_refs) - delivered_evidence_ids))
-        ):
+        if undelivered := tuple(sorted(set(item.evidence_refs) - delivered_evidence_ids)):
             rejected.append(AdmissionIssue(
                 "EVIDENCE_NOT_DELIVERED",
                 "Use an Evidence ID delivered in context.evidence_summary or fetch its fact.",
@@ -802,9 +820,7 @@ def _admit_assessments(
             )
             continue
 
-        if delivered_finding_claims is not None and (
-            undelivered := tuple(sorted(set(item.finding_refs) - delivered_claims.keys()))
-        ):
+        if undelivered := tuple(sorted(set(item.finding_refs) - delivered_claims.keys())):
             rejected.append(AdmissionIssue(
                 "FINDING_NOT_DELIVERED",
                 "Cite a current Finding delivered in context.finding_summary or progress.findings.",
@@ -872,6 +888,7 @@ def _admit_assessments(
                 "Cite material for the declared absence domain.", index,
             ))
             continue
+        window_refs = item.basis_refs
         if item.basis_refs:
             invalid_window = item.basis_refs[0]
             try:
@@ -898,6 +915,64 @@ def _admit_assessments(
             })
         else:
             windows = ()
+        # Relations may only point to sources already cited and validated above, or to
+        # an admitted dependency. Normalize receipt and batch aliases before persistence.
+        relation_aliases = {
+            **batch_premises,
+            **dict(zip(window_refs, windows, strict=False)),
+        }
+        relation_sources = {
+            *windows, *item.span_refs, *item.evidence_refs, *item.finding_refs,
+            *item.interpretation_refs, *item.knowledge_refs, *item.requires_premise_refs,
+        }
+        normalized_relations = tuple(
+            relation.model_copy(update={
+                "source_ref": relation_aliases.get(relation.source_ref, relation.source_ref),
+            }) for relation in item.basis_relations
+        )
+        invalid_relations = tuple(sorted({
+            relation.source_ref for relation in normalized_relations
+            if relation.source_ref not in relation_sources
+        }))
+        if invalid_relations:
+            rejected.append(AdmissionIssue(
+                "INVALID_ASSESSMENT_RELATION_SOURCE",
+                "Each relation must reference a cited, validated source or admitted dependency.",
+                index,
+                reference_issue=VerificationReferenceIssue(
+                    field=f"action.assessments[{index}].basis_relations",
+                    code="INVALID_ASSESSMENT_RELATION_SOURCE",
+                    invalid_refs=invalid_relations,
+                    reference_source="validated assessment sources and premise dependencies",
+                ),
+            ))
+            continue
+        item = item.model_copy(update={"basis_relations": normalized_relations})
+        if item.causal_link is not None:
+            link = item.causal_link
+            relations = tuple(relation.model_copy(update={
+                "source_ref": relation_aliases.get(relation.source_ref, relation.source_ref),
+            }) for relation in link.basis_relations)
+            if any(relation.source_ref not in relation_sources for relation in relations):
+                rejected.append(AdmissionIssue(
+                    "INVALID_CAUSAL_BASIS_SOURCE",
+                    "Causal basis must reference cited, validated assessment sources.", index,
+                ))
+                continue
+            field_sources = {
+                *item.evidence_refs, *item.finding_refs,
+                *(ref for ref in item.span_refs if span_basis is not None and span_basis(ref)),
+                *(ref for ref in item.interpretation_refs if ref in grounded_interps),
+            }
+            if item.assessment != "SUPPORTED" or not any(
+                relation.relation == "SUPPORTS" and relation.source_ref in field_sources
+                for relation in relations
+            ):
+                rejected.append(AdmissionIssue(
+                    "CAUSAL_SUPPORT_REQUIRED", "A supported causal link requires explicit supporting field evidence.", index,
+                ))
+                continue
+            item = item.model_copy(update={"causal_link": link.model_copy(update={"basis_relations": relations})})
         if (
             len(item.span_refs) > 8 or len(item.finding_refs) > 8
             or len(item.evidence_refs) > 12 or len(item.interpretation_refs) > 8

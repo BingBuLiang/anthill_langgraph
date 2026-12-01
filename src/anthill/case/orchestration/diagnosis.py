@@ -27,6 +27,7 @@ from anthill.case.orchestration.assessment_projection import (
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
     evidence_version,
+    require_independent_assessments,
 )
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
@@ -389,6 +390,19 @@ def _bind_hypothesis_updates(
         row.ref: set(row.unavailable_assessment_basis) for row in
         getattr(context.epistemic_state, "hypotheses", ())
     }
+    # Validate the entire batch before constructing any accepted updates.
+    known_hypotheses = set(previous) | {update.ref for update in proposal.hypotheses}
+    for index, update in enumerate(proposal.hypotheses):
+        if "rivals" in update.model_fields_set:
+            invalid = set(update.rivals) - known_hypotheses
+            if update.ref in update.rivals:
+                invalid.add(update.ref)
+            if invalid:
+                raise _HypothesisUpdateViolation(
+                    "INVALID_HYPOTHESIS_RIVALS", index, update.ref, "rivals",
+                    "Rivals must reference other committed or same-batch hypotheses.",
+                    invalid_refs=sorted(invalid),
+                )
     hypotheses = []
     for index, update in enumerate(proposal.hypotheses):
         prior = previous.get(update.ref)
@@ -494,7 +508,7 @@ def _bind_hypothesis_updates(
         if "unknowns" in update.model_fields_set:
             data["unresolved_preconditions"] = update.unknowns
         if "rivals" in update.model_fields_set:
-            data["alternative_to"] = update.rivals
+            data["alternative_to"] = tuple(dict.fromkeys(update.rivals))
         linked_open = any(
             update.ref in item.hypothesis_refs and item.disposition == "OPEN"
             for item in context.epistemic_state.critical_unknowns
@@ -728,6 +742,59 @@ def _goal_reference_issue(
                 reference_source=source,
             )
     return None
+
+
+def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
+    return {
+        row.ref for row in hypotheses
+        if row.assessment not in {"REFUTED", "RETIRED"}
+    }
+
+
+def _has_relevant_assessment(
+    hypotheses: Sequence[HypothesisStateSummary],
+    sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
+    bindings: Mapping[str, tuple[tuple[str, int], ...]],
+) -> bool:
+    active = {row.ref: row.last_revision for row in hypotheses
+              if row.ref in _active_hypothesis_refs(hypotheses)}
+    for host, assignment in sources:
+        bound = dict(bindings.get(assignment.assignment_ref, ()))
+        if not any(ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
+                   for ref, revision in active.items()):
+            continue
+        outcome = host.assessment_projection(assignment)
+        if outcome is not None and any(
+            row.assessment_id in outcome.applicable_assessment_refs
+            for row in host.current_assessments(assignment)
+        ):
+            return True
+    return False
+
+
+def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) -> bool:
+    """Use durable assignment, start, and authoritative result records as proof."""
+    issued: set[str] = set()
+    started: set[str] = set()
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        ref = payload.get("assignment_ref")
+        if not isinstance(ref, str) or not ref or ref.startswith("unissued:"):
+            continue
+        kind = event.get("kind")
+        if kind == "verification_assignment":
+            issued.add(ref)
+        elif kind == "verification_started" and ref in issued:
+            started.add(ref)
+        elif kind in {"verification_report", "verification_interrupted"} and ref in started:
+            authority = event.get("epistemic_commit")
+            if isinstance(authority, Mapping):
+                assignment = authority.get("assignment")
+                if isinstance(assignment, Mapping) and assignment.get("assignment_ref") == ref:
+                    return True
+    return False
 
 
 def _build_certainty_disclaimer(
@@ -1052,6 +1119,7 @@ async def run_diagnosis(
     skill_registry: SkillRegistry | None = None,
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     delegated_scoping_seconds: float = SCOPING_SECONDS,
+    gate_gda_reads_until_first_handoff: bool = True,
 ) -> CaseRunResult:
     store = trace.store
     budget_revision = 0
@@ -1075,6 +1143,16 @@ async def run_diagnosis(
     pending_question_results: dict[str, QuestionInvestigationResult] = {}
     delivered_question_basis: set[str] = set()
     pending_verification: tuple[DiagnosisTurn, int] | None = None
+    def gda_read_gate_blocked(hypotheses: Sequence[HypothesisStateSummary]) -> bool:
+        active_refs = _active_hypothesis_refs(hypotheses)
+        if not gate_gda_reads_until_first_handoff or not active_refs:
+            return False
+        if _has_completed_verification_handoff(trace.events):
+            return False
+        return not _has_relevant_assessment(
+            hypotheses, completed_assessments.values(), hypothesis_bindings,
+        )
+
     question_report: VerificationReport | None = None
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
     device_platforms = frozenset(getattr(probe_gw, "_device_platforms", {}).values())
@@ -1144,6 +1222,7 @@ async def run_diagnosis(
     # L4-P1 持久认识状态：假设/关键未知的跨轮生命周期（宿主侧确定性投影）。
     epistemic = EpistemicState(case_id=case.case_id)
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = {}
+    assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = {}
     completed_reports: dict[str, VerificationReport] = {}
     epistemic_commits: list[EpistemicCommit] = []
     historical_findings: dict[str, VerificationFinding] = {}
@@ -1457,6 +1536,18 @@ async def run_diagnosis(
         hypothesis_refs = {ref for goal_id in selected_goals for ref in bound.get(goal_id, ())} | set(refs)
         if assignment:
             hypothesis_refs.update(assignment.goal.hypothesis_refs)
+        else:
+            # Include explicitly declared competitors for the visible GDA hypotheses.
+            # HVA remains scoped to its delegated hypotheses.
+            selected_refs = set(hypothesis_refs)
+            hypothesis_refs.update(
+                other
+                for ref, row in hypotheses.items()
+                for rival in row.alternative_to
+                for other in ((rival,) if ref in selected_refs else
+                              (ref,) if rival in selected_refs else ())
+                if other in hypotheses
+            )
         selected_hypotheses = [row.model_dump(mode="json") for ref, row in hypotheses.items()
                                if ref in hypothesis_refs][:8]
         projected_goals = []
@@ -2412,6 +2503,9 @@ async def run_diagnosis(
                     }
                     if not set(hyp.necessary_unknown_refs) <= associated:
                         raise ContractViolation(f"INVALID_NECESSARY_UNKNOWN_REFERENCE: {hyp.ref}")
+                if (isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction))
+                        and gda_read_gate_blocked(state.hypotheses)):
+                    raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
                 if isinstance(action, ReadNetworkDiagnosisAction):
                     admitted_read = prepare_read(
                         action.request, context, set(projected.hypothesis_refs), read_seconds(),
@@ -2516,6 +2610,14 @@ async def run_diagnosis(
                             or row.evidence_id in delivered_question_basis | claim_evidence
                         },
                         {row.observation_id: row for row in committed_observations},
+                    )
+                    records, _ = assessment_records(completed_assessments.values())
+                    require_independent_assessments(
+                        (row for row in state.hypotheses if row.ref in selected),
+                        records, delivered_claims, claim_material,
+                        assessment_hypothesis_meanings,
+                        {key: dict(value) for key, value in hypothesis_bindings.items()},
+                        state,
                     )
                     if validate_conclusion is not None:
                         validate_conclusion(candidate_result)
@@ -2791,6 +2893,8 @@ async def run_diagnosis(
         assignment: VerificationAssignment | None = None,
         host: VerificationHost | None = None,
     ) -> bool:
+        if role == "diagnosis.general" and gda_read_gate_blocked(epistemic.summary().hypotheses):
+            raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
         nonlocal case, network_context, read_feedback, uncommitted_read, archive_failed
         nonlocal budget_revision
         reused = admitted.reused_from
@@ -3584,6 +3688,10 @@ async def run_diagnosis(
             (row.ref, row.last_revision) for row in context.epistemic_state.hypotheses
             if row.ref in goal.hypothesis_refs
         )
+        assessment_hypothesis_meanings[assignment.assignment_ref] = {
+            row.ref: (" ".join(row.mechanism.split()), frozenset(row.fault_targets))
+            for row in context.epistemic_state.hypotheses if row.ref in goal.hypothesis_refs
+        }
         verifier_role = "diagnosis.verifier"
         verifier_actor = assignment.assignment_ref
         input_ref = goal.route_input_evidence_ref
@@ -4350,6 +4458,7 @@ async def run_diagnosis(
                     },
                     commit=persist_checkpoint, authority=authority,
                 )
+                epistemic_commits.append(checkpoint)
                 return
             trace.append(
                 "verification_report", report.model_dump(mode="json"),
@@ -4473,7 +4582,12 @@ async def run_diagnosis(
                 ),
             )
 
-        return VerificationWork(assembly.assignment, worker, commit)
+        return VerificationWork(
+            assembly.assignment, worker, commit,
+            started=lambda: trace.append("verification_started", {
+                "assignment_ref": assembly.assignment.assignment_ref,
+            }),
+        )
 
     def required_stop() -> str | None:
         if archive_failed:
@@ -4728,6 +4842,7 @@ async def run_diagnosis(
             case.task.allowed_operations & capabilities.operations - case.task.denied_operations
         )
         read_unavailable = (
+            "GDA_READS_AWAIT_FIRST_HANDOFF" if gda_read_gate_blocked(epistemic.summary().hypotheses) else
             "RAW_OUTPUT_ARCHIVE_FAILED" if archive_failed else
             "NETWORK_READ_BUDGET_EXHAUSTED" if budget.available(BudgetResource.NETWORK_READ) == 0 else
             "NO_AUTHORIZED_READ_OPERATION" if not allowed_reads else None

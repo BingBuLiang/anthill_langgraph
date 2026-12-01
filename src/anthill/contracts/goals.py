@@ -380,6 +380,37 @@ class ClaimProposal(StrictModel):
     requires_true: tuple[ProposalText, ...] = ()
 
 
+class AssessmentBasisRelation(StrictModel):
+    """How a cited, validated source affects this specific assessment."""
+
+    source_ref: ProposalText
+    relation: Literal["SUPPORTS", "WEAKENS", "REFUTES", "NECESSARY_CONDITION"]
+    explanation: ProposalText
+
+
+class AssessmentHypothesisRelation(StrictModel):
+    """Explicit effect of the assessed proposition on a named hypothesis."""
+
+    hypothesis_ref: ProposalText
+    relation: Literal["SUPPORTS", "WEAKENS", "REFUTES"]
+    explanation: ProposalText
+
+
+class CausalLinkProposal(StrictModel):
+    """An explicit agent-proposed causal relation, not an admission of truth."""
+
+    source_ref: ProposalText
+    target_ref: ProposalText
+    mechanism: ProposalText
+    basis_relations: tuple[AssessmentBasisRelation, ...] = Field(min_length=1, max_length=24)
+
+    @model_validator(mode="after")
+    def distinct_endpoints(self) -> Self:
+        if self.source_ref == self.target_ref:
+            raise ValueError("A causal link requires distinct endpoints")
+        return self
+
+
 class AssessmentPremise(StrictModel):
     """Agent-proposed local evidence assessment for an open or hybrid VerificationGoal.
 
@@ -398,12 +429,15 @@ class AssessmentPremise(StrictModel):
     finding_claim: AtomicClaim | None = None
     absence_domain: ProposalText | None = None
     basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    basis_relations: tuple[AssessmentBasisRelation, ...] = Field(default=(), max_length=24)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     finding_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
     addresses_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    hypothesis_relations: tuple[AssessmentHypothesisRelation, ...] = Field(default=(), max_length=8)
+    causal_link: CausalLinkProposal | None = None
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
@@ -444,7 +478,10 @@ class DirectAssessment(StrictModel):
         default=(), max_length=8,
         description="Cite delivered Evidence or Finding IDs, retained spans, or substantive archive receipt IDs. Directional assessments require applicable basis.",
     )
+    basis_relations: tuple[AssessmentBasisRelation, ...] = Field(default=(), max_length=24)
     requires_premise_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    hypothesis_relations: tuple[AssessmentHypothesisRelation, ...] = Field(default=(), max_length=8)
+    causal_link: CausalLinkProposal | None = None
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 

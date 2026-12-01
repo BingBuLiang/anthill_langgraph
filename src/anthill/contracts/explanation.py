@@ -25,6 +25,9 @@ from anthill.contracts.base import StrictModel
 class ExplanationEdgeKind(StrEnum):
     SUPPORTS = "SUPPORTS"
     WEAKENS = "WEAKENS"
+    REFUTES = "REFUTES"
+    REQUIRES = "REQUIRES"
+    ASSESSED_AS = "ASSESSED_AS"
     ALTERNATIVE_TO = "ALTERNATIVE_TO"
     REVISED_FROM = "REVISED_FROM"
     GROUNDED_IN = "GROUNDED_IN"

@@ -52,6 +52,39 @@ def test_basis_admission_and_feedback_share_availability(ref, accepted):
     assert unavailable_hypothesis_basis(update, pack, delivered) == ({} if accepted else {"h": [ref]})
 
 
+def test_rivals_accept_same_batch_and_deduplicate_without_partial_commit():
+    pack = NS(finding_summary=[], evidence_summary=[], retained_spans=[],
+              epistemic_state=NS(critical_unknowns=[]))
+    payload = {"hypotheses": [
+        {"ref": "h1", "mechanism": "m1", "rationale": "r1", "rivals": ["h2", "h2"]},
+        {"ref": "h2", "mechanism": "m2", "rationale": "r2", "rivals": ["h1"]},
+    ], "action": {"kind": "ABSTAIN", "reason": "done"}}
+    state = EpistemicState(case_id="case:rivals")
+    turn = _bind_hypothesis_updates(DiagnosisProposal.model_validate(payload), {}, pack)
+    assert turn.hypotheses[0].alternative_to == ("h2",)
+    state.record_turn(turn, revision=1)
+    assert set(state.hypothesis_refs) == {"h1", "h2"}
+    rows = {row.ref: row for row in state.summary().hypotheses}
+    assert rows["h1"].alternative_to == ("h2",)
+    assert rows["h2"].alternative_to == ()
+    # One side can retract its declaration without erasing the other's declaration.
+    state.record_turn(_bind_hypothesis_updates(DiagnosisProposal.model_validate({
+        "hypotheses": [{"ref": "h1", "rivals": []}],
+        "action": {"kind": "ABSTAIN", "reason": "done"},
+    }), {ref: track.current for ref, track in state._hypotheses.items()}, pack), revision=2)
+    assert state.summary().hypotheses[0].alternative_to == ("h2",)
+
+    for invalid in ("h1", "missing"):
+        payload["hypotheses"][0]["rivals"] = [invalid]
+        previous = {ref: track.current for ref, track in state._hypotheses.items()}
+        before = state.summary()
+        with pytest.raises(ContractViolation, match="INVALID_HYPOTHESIS_RIVALS") as error:
+            _bind_hypothesis_updates(DiagnosisProposal.model_validate(payload), previous, pack)
+        assert error.value.feedback["field_path"] == "hypotheses[0].rivals"
+        assert error.value.feedback["invalid_refs"] == [invalid]
+        assert state.summary() == before
+
+
 def test_support_and_conflict_findings_keep_their_directions_across_turns():
     pack = NS(finding_summary=[finding("finding:s"), finding("finding:c"), finding("finding:both")],
               evidence_summary=[evidence("ev:raw")], retained_spans=[],

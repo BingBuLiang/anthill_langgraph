@@ -367,6 +367,7 @@ class HypothesisAssessmentAudit(StrictModel):
     assessment: str = ""
     explanation_status: str | None = None
     mechanism_changed: bool = False
+    fault_targets_changed: bool = False
 
 
 class HypothesisStateSummary(StrictModel):

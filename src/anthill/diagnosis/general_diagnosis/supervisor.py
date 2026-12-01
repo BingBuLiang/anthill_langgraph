@@ -367,6 +367,8 @@ class ScopingProposal(StrictModel):
 
 
 class DelegateScopingAction(StrictModel):
+    """Delegate unresolved structural knowledge needed for a diagnostic decision to Scoping."""
+
     kind: Literal["DELEGATE_SCOPING"] = "DELEGATE_SCOPING"
     goal: ScopingProposal
     question_ref: ProposalText | None = Field(
@@ -376,7 +378,7 @@ class DelegateScopingAction(StrictModel):
 
 
 class VerifyOpenAction(_AssessmentGoal):
-    """Primary collaboration action: delegate an open proposition to Hypothesis Verification.
+    """Delegate material uncertain propositions requiring in-depth investigation when available.
 
     The verifier independently discovers claims, conditions, evidence and counterevidence.
     The Host binds the goal, current context and authorization; do not provide a bound call.

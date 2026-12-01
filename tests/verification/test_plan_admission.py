@@ -195,6 +195,7 @@ def evaluation(*claims) -> EvaluateAction:
     (True, CoverageCompleteness.COMPLETE, False, False, None),
     (True, CoverageCompleteness.COMPLETE, True, False, None),
     (False, CoverageCompleteness.COMPLETE, True, False, "EVIDENCE_NOT_DELIVERED"),
+    (None, CoverageCompleteness.COMPLETE, True, False, "EVIDENCE_NOT_DELIVERED"),
     (True, CoverageCompleteness.PARTIAL, True, False, "ASSESSMENT_ABSENCE_NOT_COVERED"),
     (True, CoverageCompleteness.COMPLETE, True, True, "ASSESSMENT_ABSENCE_NOT_COVERED"),
 ])
@@ -237,7 +238,7 @@ def test_absence_reuses_only_a_delivered_closed_domain(
     proposal = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [judgment]})
     result = admit_verification_plan(
         proposal, **host, available_evidence=(evidence,),
-        delivered_evidence_refs=(evidence.evidence_id,) if delivered else (),
+        delivered_evidence_refs=(evidence.evidence_id,) if delivered else None if delivered is None else (),
     )
     if expected:
         assert not result.accepted_assessments

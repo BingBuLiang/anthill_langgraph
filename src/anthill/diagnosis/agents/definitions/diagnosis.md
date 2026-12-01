@@ -22,7 +22,7 @@ Distinguish expected, configured, predicted, and observed behavior. Do not assum
 
 Reason about what each hypothesis predicts and identify unresolved propositions that could distinguish competing explanations or refine localization.
 
-Hypotheses may be proposed before verification. Avoid premature commitment and consider multiple contributing faults when warranted.
+Hypotheses may be proposed before verification. Avoid premature commitment and consider multiple contributing faults when warranted. Declare rivals by referencing other committed or same-batch hypotheses. Competition does not imply mutual exclusion: assess each hypothesis and the applicability of its evidence independently.
 
 ## Investigation and Collaboration
 
@@ -30,9 +30,9 @@ Choose investigations according to their potential to change the diagnosis.
 
 Use lightweight observations directly to orient hypothesis generation or distinguish competing mechanisms.
 
-Delegate structural knowledge discovery to Scoping.
+Delegate structural knowledge discovery to Scoping when the diagnostic decision requires unresolved topology or dependency knowledge; do not substitute assumptions for that delegation.
 
-Delegate in-depth proposition investigation to Hypothesis Verification through `VERIFY_OPEN`. State the verification question, relevant hypotheses, authorized targets, and diagnostic purpose.
+Delegate material uncertain propositions requiring in-depth investigation to Hypothesis Verification through `VERIFY_OPEN` when available, including necessary conditions and competing mechanisms. State the verification question, relevant hypotheses, authorized targets, and diagnostic purpose.
 
 Leave claim discovery, condition analysis, evidence acquisition, and counterevidence exploration for the delegated proposition to Hypothesis Verification. Do not perform its investigation yourself or prescribe its investigation steps.
 

@@ -37,6 +37,43 @@ def test_admission_revises_dependencies_and_rejects_cycles():
         host.close(grant)
 
 
+
+def test_basis_relations_require_real_cited_sources_and_survive_admission():
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, grant, _, _ = _host_env(case=case, scope=scope, goal=goal)
+    host.begin(grant)
+    try:
+        def assessment(statement, **extra):
+            return {"statement": statement, "assessment": "UNDETERMINED",
+                    "causal_scope": "ACTUAL_FAULT_CONTRIBUTION", "conclusion_scope": "link",
+                    "explanation": "Pending evidence.", **extra}
+
+        first = host.admit(grant, EvaluateAction.model_validate({
+            "kind": "EVALUATE", "assessments": [assessment("condition")],
+        })).accepted_assessments[0]
+        relations = [{"source_ref": first.premise_id, "relation": kind,
+                      "explanation": "Describes its effect."}
+                     for kind in ("SUPPORTS", "WEAKENS", "REFUTES", "NECESSARY_CONDITION")]
+        result = host.admit(grant, EvaluateAction.model_validate({
+            "kind": "EVALUATE", "assessments": [assessment(
+                "target", requires_premise_refs=[first.premise_id], basis_relations=relations,
+            )],
+        }))
+        assert [r.relation for r in result.accepted_assessments[0].proposal.basis_relations] == [
+            "SUPPORTS", "WEAKENS", "REFUTES", "NECESSARY_CONDITION",
+        ]
+        invalid = host.admit(grant, EvaluateAction.model_validate({
+            "kind": "EVALUATE", "assessments": [assessment(
+                "bad", basis_relations=[{"source_ref": "invented", "relation": "SUPPORTS",
+                                         "explanation": "Claimed basis."}],
+            )],
+        }))
+        assert invalid.rejected_assessments[0].code == "INVALID_ASSESSMENT_RELATION_SOURCE"
+    finally:
+        host.close(grant)
+
+
 def test_unsettled_dependency_does_not_replace_an_agent_judgment():
     grant = assignment(causal_scope=None, statement="Target holds.")
     atom = record(grant, "atom", 1)

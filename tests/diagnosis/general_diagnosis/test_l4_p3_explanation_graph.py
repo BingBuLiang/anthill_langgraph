@@ -332,3 +332,67 @@ def test_decision_input_safe_with_no_hypotheses() -> None:
     assert decision.conclude_eligible is False
     assert all(c.passed is not True for c in decision.checks)
     assert DiagnosisDecisionInput.model_validate_json(decision.model_dump_json()) == decision
+
+
+def test_graph_preserves_polarity_status_and_alternatives() -> None:
+    from anthill.case.diagnosis_visualization import explanation_direction
+    from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
+    from anthill.contracts.enums import ObjectType, PredicateName
+
+    claim = AtomicClaim(
+        predicate=PredicateName.EXISTS,
+        subject=ObjectRef(object_type=ObjectType.BGP_PEER,
+                          identity={"device": "r1", "peer": "192.0.2.1", "vrf": "default"}),
+        scope=ClaimScope(device="r1"),
+    )
+    hypothesis = {**_H1, "assessment": "RETAINED", "evidence_assessment": "REFUTED",
+                  "conflicts": ({"meaning": "counter", "basis_ids": ("finding:f1",)},)}
+    graph = build_explanation_graph(
+        case_id=_CASE, revision=1, evidence_version="v1", hypotheses=(hypothesis, _H2),
+        critical_unknowns=(), findings=[{**_FINDINGS[0], "claim_id": "claim:1"}],
+        evidence=_EVIDENCE, finding_claims={"finding:f1": claim},
+    )
+    node = next(n for n in graph.nodes if n.kind == "hypothesis" and n.id == "H1")
+    assert node.status == "REFUTED"
+    assert node.payload["assessment"] == "RETAINED"
+    edges = {(e.kind.value, e.source, e.target) for e in graph.edges}
+    assert ("INDICATES", "H1", "claim:1") in edges
+    assert ("COUNTERINDICATES", "H1", "claim:1") in edges
+    assert ("ALTERNATIVE_TO", "H1", "H2") in edges
+    support = next(e for e in graph.edges if e.kind.value == "SUPPORTS")
+    assert explanation_direction(support) == ("finding:finding:f1", "hypothesis:H1")
+    counter = next(e for e in graph.edges if e.kind.value == "COUNTERINDICATES")
+    assert explanation_direction(counter) == ("atomic_claim:claim:1", "hypothesis:H1")
+    assert not any(e.kind.value == "CAUSES" for e in graph.edges)
+    assert ExplanationGraphSummary.model_validate_json(graph.model_dump_json()) == graph
+
+
+def test_assessment_relations_respect_visible_sources_and_direction() -> None:
+    from datetime import datetime, timezone
+    from anthill.contracts.goals import AssessmentBasisRelation, AssessmentPremise, AssessmentRecord
+
+    relations = tuple(AssessmentBasisRelation(source_ref=source, relation=kind, explanation=kind)
+                      for source, kind in (("ev:1", "SUPPORTS"), ("ev:2", "WEAKENS"),
+                                           ("ev:3", "REFUTES"), ("ev:4", "NECESSARY_CONDITION"),
+                                           ("hidden", "REFUTES")))
+    proposal = AssessmentPremise(statement="assessed", assessment="SUPPORTED", explanation="basis",
+                                 evidence_refs=("ev:1", "ev:2", "ev:3", "ev:4", "hidden"),
+                                 basis_relations=relations)
+    record = AssessmentRecord(assessment_id="a:1", case_id=_CASE, goal_id="g:1",
+                              assignment_ref="assign:1", producer_ref="agent:1",
+                              case_revision=1, scope_revision=1, proposal=proposal,
+                              admitted_at=datetime.now(timezone.utc), grounding_span_refs=())
+    graph = build_explanation_graph(case_id=_CASE, revision=1, evidence_version="v1", hypotheses=(), critical_unknowns=(),
+                                    findings=(), evidence=[{"evidence_id": f"ev:{i}"} for i in range(1, 5)],
+                                    assessment_records=(record,), open_assessments=({
+                                        "assessment": {"goal_id": "g:1", "statement": "goal",
+                                                       "status": "SUPPORTED", "applicable_assessment_refs": ["a:1"]},
+                                        "hypothesis_refs": [], "binding_current": True,
+                                    },))
+    edges = {(e.kind.value, e.source, e.target) for e in graph.edges}
+    assert {("SUPPORTS", "ev:1", "a:1"), ("WEAKENS", "ev:2", "a:1"),
+            ("REFUTES", "ev:3", "a:1"), ("REQUIRES", "a:1", "ev:4"),
+            ("GROUNDED_IN", "a:1", "ev:1"), ("ASSESSED_AS", "g:1", "a:1")} <= edges
+    assert not any("hidden" in (edge.source, edge.target) for edge in graph.edges)
+    node = next(node for node in graph.nodes if node.id == "a:1")
+    assert "hidden" not in str(node.payload)

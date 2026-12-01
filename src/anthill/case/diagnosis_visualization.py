@@ -13,7 +13,6 @@ from anthill.contracts.explanation import (
 )
 
 BACKWARD = {
-    ExplanationEdgeKind.SUPPORTS,
     ExplanationEdgeKind.GROUNDED_IN,
     ExplanationEdgeKind.DEPENDS_ON,
     ExplanationEdgeKind.DERIVED_FROM,
@@ -21,6 +20,8 @@ BACKWARD = {
     ExplanationEdgeKind.REVISED_FROM,
 }
 FORWARD = {
+    ExplanationEdgeKind.SUPPORTS,
+    ExplanationEdgeKind.ALTERNATIVE_TO,
     ExplanationEdgeKind.WEAKENS,
     ExplanationEdgeKind.INDICATES,
     ExplanationEdgeKind.COUNTERINDICATES,
@@ -578,22 +579,51 @@ class DiagnosisGraphSnapshot:
                     }
                 )
 
+        edges = []
+        symptom_ids = {
+            symptom["symptom_id"]
+            for symptom in (self.case.get("task", {}).get("goal") or {}).get("symptoms", ())
+        }
+        for record in graph_nodes.values():
+            if record.kind != "assessment_record" or record.status != "SUPPORTED":
+                continue
+            if (record.payload.get("applicability") != "CURRENT"
+                    or record.payload.get("binding_current") is not True):
+                continue
+            proposal = record.payload.get("proposal") or {}
+            link = proposal.get("causal_link") or {}
+            source, target = link.get("source_ref"), link.get("target_ref")
+            relations = link.get("basis_relations") or []
+            if source not in roots or target not in symptom_ids or not any(
+                relation.get("relation") == "SUPPORTS" for relation in relations
+            ):
+                continue
+            if node_id("hypothesis", source) not in graph_nodes:
+                continue
+            edges.append(edge(
+                node_id("hypothesis", source), node_id("reported_symptom", target), "CAUSES",
+                original={"assessment_ref": record.id, "mechanism": link.get("mechanism"),
+                          "basis_relations": relations},
+                refs=[ref("assessment_record", record.id)], status="SUPPORTED",
+            ))
+
         gap = (
             "Causal path unestablished. The record lacks independently assessed links "
             "with explicit endpoints."
         )
-        limitations.insert(0, {"kind": "causal_gap", "text": gap, "refs": [self.result_ref]})
-        nodes.append(
-            node(
-                "display",
-                "causal-gap",
-                "GAP",
-                gap,
-                "UNESTABLISHED",
-                display_only=True,
-                refs=[self.result_ref],
+        if not edges:
+            limitations.insert(0, {"kind": "causal_gap", "text": gap, "refs": [self.result_ref]})
+            nodes.append(
+                node(
+                    "display",
+                    "causal-gap",
+                    "GAP",
+                    gap,
+                    "UNESTABLISHED",
+                    display_only=True,
+                    refs=[self.result_ref],
+                )
             )
-        )
         for symptom in (self.case.get("task", {}).get("goal") or {}).get("symptoms", ()):
             nodes.append(
                 node(
@@ -605,7 +635,7 @@ class DiagnosisGraphSnapshot:
                     details=symptom,
                 )
             )
-        return nodes, []
+        return nodes, edges
 
 
 def claim_label(claim):
@@ -650,7 +680,8 @@ def explanation_direction(raw):
     source = node_id(raw.source_kind, raw.source)
     target = node_id(raw.target_kind, raw.target)
     if raw.kind in BACKWARD or (
-        raw.kind is ExplanationEdgeKind.INDICATES and raw.source_kind == "hypothesis"
+        raw.kind in {ExplanationEdgeKind.INDICATES, ExplanationEdgeKind.COUNTERINDICATES}
+        and raw.source_kind == "hypothesis"
     ):
         return target, source
     if raw.kind in FORWARD:

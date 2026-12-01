@@ -1709,6 +1709,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scope-pivot",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -2063,6 +2064,9 @@ async def test_p0a_direct_read_guards_and_feedback(
     app = VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
         discovery_reads=0, quotas=quotas, host_policy=policy,
+        gate_gda_reads_until_first_handoff=mode not in {
+            "question-invalid-hypothesis", "invalidated-resample",
+        },
     )
     result = await app.start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0a-guards",
@@ -2738,6 +2742,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
         environment=environment, domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
+        gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-refresh", requested_read_devices=("CE", "ISP"),
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -2803,3 +2808,48 @@ async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, f
                         if e["kind"] == "diagnosis_turn_rejected")
     assert logged_issue == issue
     assert json.loads(json.dumps(recovered))["events"] == recovered["events"]
+
+
+@pytest.mark.parametrize("kind", ["READ_NETWORK", "READ_CLI"])
+async def test_gda_gate_rejects_read_in_same_turn_as_first_hypothesis(
+    tmp_path, fake_docker, monkeypatch, kind,
+):
+    fake_docker.configure(scenario(present=False))
+    environment = LabEnvironment.from_env(
+        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary),
+    )
+    store = SQLiteDomainStore(tmp_path / "gda-gate.sqlite")
+    read = ({"device": "CE", "operation": "READ_BGP_ROUTE",
+             "args": {"prefix": PREFIX}, "purpose": "Inspect the route."}
+            if kind == "READ_NETWORK" else
+            {"device": "CE", "command": "show ip route", "purpose": "Inspect the route."})
+
+    class Model:
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                return validate_scripted_turn(schema, payload, {
+                    "scope_prior": {"observation_targets": ["CE"]},
+                })
+            if payload["diagnosis_revision"] == 0:
+                return validate_scripted_turn(schema, payload, {
+                    "hypotheses": [{"ref": "H1", "mechanism": "Route missing",
+                                    "rationale": "Investigate reported loss."}],
+                    "critical_unknowns": [], "action": {"kind": kind, "request": read},
+                })
+            return validate_scripted_turn(schema, payload, {
+                "hypotheses": [], "critical_unknowns": [],
+                "action": {"kind": "ABSTAIN", "reason": "No verified result."},
+            })
+
+    outcome = await VerificationCaseApplication(
+        environment=environment, domain_store=store, discovery_reads=0,
+        model_factory=lambda _: Model(),
+    ).start(StartDiagnosisCommand(
+        case_id=f"case:gate-{kind}", scenario_id="gate",
+        requested_read_devices=("CE",), question=f"Destination {PREFIX} is unreachable from CE.",
+    ))
+    assert any(event["kind"] == "diagnosis_turn_rejected"
+               and event["payload"]["reason"] == "GDA_READS_AWAIT_FIRST_HANDOFF"
+               for event in outcome.diagnosis_trace)
+    assert not any("vtysh" in call for call in fake_docker.calls())
+

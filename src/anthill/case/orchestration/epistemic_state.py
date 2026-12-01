@@ -379,6 +379,7 @@ class EpistemicState:
                         assessment=assessment,
                         explanation_status=explanation_status,
                         mechanism_changed=previous is not None and previous.mechanism != mechanism,
+                        fault_targets_changed=previous is not None and set(previous.fault_targets) != set(fault_targets),
                     )
                 )
     def _record_questions(
@@ -501,6 +502,13 @@ class EpistemicState:
 
     # ------------------------------------------------------------------ #
     def summary(self) -> EpistemicStateSummary:
+        # Represent each undirected rivalry once, without changing declaration history.
+        rivals: dict[str, set[str]] = {ref: set() for ref in self._hypotheses}
+        for ref, track in self._hypotheses.items():
+            for other in track.current.alternative_to:
+                if other in rivals and other != ref:
+                    first, second = sorted((ref, other))
+                    rivals[first].add(second)
         hypotheses = tuple(
             HypothesisStateSummary(
                 ref=track.ref,
@@ -524,7 +532,7 @@ class EpistemicState:
                     ref for snapshot in track.history for ref in snapshot.necessary_unknown_refs
                 })),
                 most_specific_localization=track.current.most_specific_localization,
-                alternative_to=track.current.alternative_to,
+                alternative_to=tuple(sorted(rivals[track.ref])),
                 evidence_assessment=track.current.evidence_assessment,
                 supports=track.current.supports,
                 conflicts=track.current.conflicts,

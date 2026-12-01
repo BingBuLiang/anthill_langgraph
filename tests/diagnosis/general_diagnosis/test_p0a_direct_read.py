@@ -1,8 +1,12 @@
 import pytest
+from types import SimpleNamespace
 from pydantic import ValidationError
 
+from anthill.case.orchestration.diagnosis import (
+    _active_hypothesis_refs, _has_completed_verification_handoff, _has_relevant_assessment,
+)
 from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.context_pack import ContextEpochs, HypothesisStateSummary
 from anthill.contracts.enums import NextAction
 from anthill.contracts.network import ReadRequest
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
@@ -47,3 +51,37 @@ def test_read_deduplication_is_query_and_version_bound() -> None:
     assert diagnosis_read_key(request, first) != diagnosis_read_key(
         request, ContextEpochs(config_epoch="C2", state_epoch="S1"),
     )
+
+
+def test_gate_uses_only_active_hypotheses() -> None:
+    rows = tuple(HypothesisStateSummary(ref=ref, assessment=status) for ref, status in (
+        ("active", "PROPOSED"), ("refuted", "REFUTED"), ("retired", "RETIRED"),
+    ))
+    assert _active_hypothesis_refs(rows) == {"active"}
+
+
+@pytest.mark.parametrize("kind", ["verification_report", "verification_interrupted"])
+def test_handoff_requires_issued_started_and_committed_result(kind: str) -> None:
+    ref = "assignment:1"
+    issued = {"kind": "verification_assignment", "payload": {"assignment_ref": ref}}
+    started = {"kind": "verification_started", "payload": {"assignment_ref": ref}}
+    result = {"kind": kind, "payload": {"assignment_ref": ref},
+              "epistemic_commit": {"assignment": {"assignment_ref": ref}}}
+    assert not _has_completed_verification_handoff([result])
+    assert not _has_completed_verification_handoff([issued, result])
+    assert not _has_completed_verification_handoff([started, issued, result])
+    assert not _has_completed_verification_handoff([issued, started, result | {"epistemic_commit": {}}])
+    assert _has_completed_verification_handoff([issued, started, result])
+
+
+def test_relevant_assessment_requires_current_binding_and_applicable_record() -> None:
+    hypothesis = HypothesisStateSummary(ref="H1", assessment="PROPOSED", last_revision=3)
+    assignment = SimpleNamespace(assignment_ref="a", goal=SimpleNamespace(hypothesis_refs=("H1",)))
+    host = SimpleNamespace(
+        assessment_projection=lambda _: SimpleNamespace(applicable_assessment_refs=("r",)),
+        current_assessments=lambda _: (SimpleNamespace(assessment_id="r"),),
+    )
+    assert _has_relevant_assessment((hypothesis,), [(host, assignment)], {"a": (("H1", 3),)})
+    assert not _has_relevant_assessment((hypothesis,), [(host, assignment)], {"a": (("H1", 2),)})
+    host.current_assessments = lambda _: (SimpleNamespace(assessment_id="other"),)
+    assert not _has_relevant_assessment((hypothesis,), [(host, assignment)], {"a": (("H1", 3),)})

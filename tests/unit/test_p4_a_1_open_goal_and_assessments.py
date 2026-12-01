@@ -23,10 +23,11 @@ from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
 )
-from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
     AssessmentPremise,
+    AssessmentRecord,
     EvaluateAction,
     GoalResolutionStatus,
     VerificationGoal,
@@ -285,14 +286,15 @@ def test_delivered_finding_reference_requires_current_finding(reference_field, c
         host.close(assignment)
 
 
-def test_current_finding_must_also_be_delivered_to_the_verifier():
+@pytest.mark.parametrize("delivery_callback", [None, dict])
+def test_current_finding_must_also_be_delivered_to_the_verifier(delivery_callback):
     case, scope = _case_and_scope()
     host, assignment, _, _ = _host_env(
         case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
     )
     host.set_assessment_context(
         available_finding_ids=lambda: {"finding:current"},
-        delivered_finding_claims=dict,
+        delivered_finding_claims=delivery_callback,
     )
     host.begin(assignment)
     try:
@@ -341,6 +343,121 @@ def test_compact_answer_uses_bound_proposition_for_simple_and_causal_goals(causa
         assert record.proposal.basis_refs == ()
         assert record.proposal.assessment == status
         assert record.proposal.causal_scope == goal.causal_scope
+    finally:
+        host.close(assignment)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_window_relation_is_normalized_to_the_admitted_span(direct):
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
+
+    def window(ref):
+        if ref != "receipt:delivered":
+            raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+        return "span:verified"
+
+    host.set_assessment_context(assessment_window=window)
+    host.begin(assignment)
+    try:
+        def submit(ref):
+            proposal = {
+                "assessment": "SUPPORTED", "basis_refs": [ref],
+                "basis_relations": [{"source_ref": ref, "relation": "WEAKENS",
+                                     "explanation": "This observation limits the conclusion."}],
+                "explanation": "The delivered observation is relevant.",
+            }
+            if not direct:
+                proposal["statement"] = "A local observation."
+            return host.admit(assignment, EvaluateAction.model_validate({
+                "kind": "EVALUATE", "assessments": [proposal],
+            }))
+        admitted = submit("receipt:delivered").accepted_assessments[0]
+        assert admitted.proposal.span_refs == ("span:verified",)
+        assert admitted.proposal.basis_relations[0].source_ref == "span:verified"
+        assert submit("receipt:foreign").rejected_assessments[0].code == "ASSESSMENT_WINDOW_NOT_DELIVERED"
+    finally:
+        host.close(assignment)
+
+
+def test_explicit_causal_link_admission_and_authority():
+    case, scope = _case_and_scope()
+    goal = _open_goal(case.case_id, scope.scope_id)
+    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal,
+                                        has_span=lambda ref: ref == "span:valid")
+    host.set_assessment_context(span_basis=lambda ref: ref == "span:valid")
+    host.begin(assignment)
+    try:
+        proposal = {
+            "statement": "MTU mismatch causes ExStart", "assessment": "SUPPORTED",
+            "addresses_refs": ["h-mtu"], "span_refs": ["span:valid"],
+            "explanation": "Observed mismatch", "hypothesis_relations": [{
+                "hypothesis_ref": "h-mtu", "relation": "SUPPORTS", "explanation": "mismatch supports hypothesis",
+            }], "causal_link": {
+                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "MTU mismatch blocks adjacency",
+                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "Mismatch observed"}],
+            },
+        }
+        def submit(item):
+            return host.admit(assignment, EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [item]}))
+        record = submit(proposal).accepted_assessments[0]
+        restored = AssessmentRecord.model_validate_json(record.model_dump_json())
+        assert restored.proposal.causal_link.mechanism == "MTU mismatch blocks adjacency"
+        assert restored.proposal.hypothesis_relations[0].relation == "SUPPORTS"
+        for field, value, expected in (("source_ref", "h-other", "INVALID_CAUSAL_ENDPOINT"),
+                                       ("target_ref", "sym-foreign", "INVALID_CAUSAL_ENDPOINT")):
+            item = {**proposal, "statement": f"invalid {field}", "causal_link": {**proposal["causal_link"], field: value}}
+            assert submit(item).rejected_assessments[0].code == expected
+        item = {**proposal, "causal_link": {**proposal["causal_link"], "basis_relations": [
+            {"source_ref": "span:foreign", "relation": "SUPPORTS", "explanation": "forged"}]}}
+        assert submit(item).rejected_assessments[0].code == "INVALID_CAUSAL_BASIS_SOURCE"
+    finally:
+        host.close(assignment)
+
+
+@pytest.mark.parametrize("basis", [None, False, True])
+def test_causal_span_requires_positive_field_basis_validation(basis):
+    case, scope = _case_and_scope()
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
+        has_span=lambda ref: ref == "span:valid",
+    )
+    if basis is not None:
+        host.set_assessment_context(span_basis=lambda ref: basis)
+    host.begin(assignment)
+    try:
+        action = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [{
+            "statement": "cause", "assessment": "SUPPORTED", "addresses_refs": ["h-mtu"],
+            "span_refs": ["span:valid"], "explanation": "observed", "causal_link": {
+                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "mismatch",
+                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "observed"}],
+            },
+        }]})
+        result = host.admit(assignment, action)
+        if basis is True:
+            assert len(result.accepted_assessments) == 1
+        else:
+            assert not result.accepted_assessments
+            assert result.rejected_assessments[0].code == "CAUSAL_SUPPORT_REQUIRED"
+    finally:
+        host.close(assignment)
+
+
+def test_causal_link_requires_assignment_authority():
+    case, scope = _case_and_scope()
+    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=_open_goal(),
+                                        has_span=lambda ref: ref == "span:valid", collaborative=True)
+    host.begin(assignment)
+    try:
+        action = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [{
+            "statement": "cause", "assessment": "SUPPORTED", "addresses_refs": ["h-mtu"],
+            "span_refs": ["span:valid"], "explanation": "observed", "causal_link": {
+                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "mismatch",
+                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "observed"}],
+            },
+        }]})
+        assert host.admit(assignment, action).rejected_assessments[0].code == "CAUSAL_LINK_NOT_AUTHORIZED"
     finally:
         host.close(assignment)
 
