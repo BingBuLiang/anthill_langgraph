@@ -41,6 +41,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
+    CliCommandDenied,
     ContractViolation,
 )
 from anthill.contracts.goals import (
@@ -55,6 +56,19 @@ from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
 
 _DiagnosisReadKey = tuple[str, str | None, str | None]
+
+
+def _cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
+    """Expose Host-owned CTBench command choices without weakening the gateway policy."""
+    if not isinstance(exc, CliCommandDenied):
+        return None
+    return {
+        "stage": "HOST_ADMISSION",
+        "code": exc.code,
+        "reason": exc.reason,
+        "device": exc.device,
+        "allowed_commands": list(exc.allowed_commands),
+    }
 
 
 def _complete_stdout_digest(observation: ObservationRecord) -> str | None:

@@ -1,14 +1,16 @@
 """Controlled Scoping-to-diagnosis handoff and actor-specific raw evidence checks."""
 
-from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, Model, RAW, run
+from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, RAW, Model, run
 from test_p4_a_2_vertical_slices import event_rows
 
+import anthill.case.orchestration.scoping_runner as scoping_runner
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.contracts.claims import ObjectRef
-import anthill.case.orchestration.diagnosis as diagnosis
 
 
 async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeypatch, fake_docker):
-    from test_diagnose_entry import scenario, inspect_row, write_dotenv
+    from test_diagnose_entry import inspect_row, scenario, write_dotenv
+
     from anthill.case.application import VerificationCaseApplication
     from anthill.case.policies.resolution import HostPolicy
     from anthill.case.sqlite_store import SQLiteDomainStore
@@ -56,7 +58,7 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
     env = LabEnvironment.from_env(dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary))
     app = VerificationCaseApplication(environment=env, domain_store=SQLiteDomainStore(tmp_path / "origin.db"),
         model_factory=lambda _: model, host_policy=HostPolicy(readable_devices=frozenset({"ORIGIN"}),
-        allowed_operations=frozenset({READ_BGP_ROUTE})), discovery_reads=2, initial_scoping=diagnosis.InitialScopingLimits(),
+        allowed_operations=frozenset({READ_BGP_ROUTE})), discovery_reads=2, initial_scoping=InitialScopingLimits(),
         allow_model_raw_output=True)
     result = await app.start(StartDiagnosisCommand(case_id="case:origin", scenario_id="origin-test",
         question="Is 203.0.113.0/24 in the ORIGIN Loc-RIB?", requested_read_devices=("ORIGIN",)))
@@ -71,7 +73,7 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
 async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
     tmp_path, monkeypatch, fake_docker,
 ):
-    original = diagnosis.build_scoping_result
+    original = scoping_runner.build_scoping_result
     objects = tuple(ObjectRef.model_validate({
         "object_type": "DEVICE", "identity": {"device": f"LEAD-{i}"},
     }) for i in range(35))
@@ -80,7 +82,7 @@ async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
         result = original(**kwargs)
         return result.model_copy(update={"discovered_objects": objects})
 
-    monkeypatch.setattr(diagnosis, "build_scoping_result", result_with_independent_objects)
+    monkeypatch.setattr(scoping_runner, "build_scoping_result", result_with_independent_objects)
     model = Model([{"read_network": BGP_READ}, {"return_result": {
         "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
         "suggested_next_steps": ["Verify the peer."],

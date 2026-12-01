@@ -9,26 +9,25 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.epistemic_state import (
     HypothesisSnapshot,
 )
+from anthill.case.orchestration.read_coordinator import (
+    _cli_admission_issue as _cli_admission_issue,
+)
 from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
 )
 from anthill.contracts.case import TaskContract
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
     ContextPack,
-    EpistemicStateSummary,
     EpochMatch,
 )
 from anthill.contracts.enums import (
     DiagnosisDecision,
 )
 from anthill.contracts.errors import (
-    CliCommandDenied,
     ContractViolation,
     PermissionDenied,
 )
-from anthill.contracts.findings import VerificationFinding
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisProposal,
     DiagnosisTurn,
@@ -58,19 +57,6 @@ class _AdmissionVerdict:
 
 def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
     return [value for value in sorted(values)]
-
-
-def _cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
-    """Expose Host-owned CTBench command choices without weakening the gateway policy."""
-    if not isinstance(exc, CliCommandDenied):
-        return None
-    return {
-        "stage": "HOST_ADMISSION",
-        "code": exc.code,
-        "reason": exc.reason,
-        "device": exc.device,
-        "allowed_commands": list(exc.allowed_commands),
-    }
 
 
 def _bind_interpretation_evidence_refs(
@@ -438,22 +424,3 @@ def _review_turn(
             })
 
     return None
-
-
-def _approved_turn_detail_evidence_ids(
-    approved_turn: DiagnosisTurn | EpistemicStateSummary | None,
-    pairs: tuple[tuple[AtomicClaim, VerificationFinding], ...],
-) -> tuple[str, ...]:
-    """Select detail IDs from Findings cited by accepted hypotheses."""
-    if approved_turn is None:
-        return ()
-    by_finding = {finding.finding_id: finding for _, finding in pairs}
-    declared = {
-        evidence_ref
-        for hypothesis in approved_turn.hypotheses
-        for binding in (*hypothesis.supports, *hypothesis.conflicts)
-        for finding_ref in binding.basis_ids
-        if finding_ref in by_finding
-        for evidence_ref in by_finding[finding_ref].evidence_refs
-    }
-    return tuple(sorted(declared))

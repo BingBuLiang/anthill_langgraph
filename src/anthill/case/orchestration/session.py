@@ -29,7 +29,6 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
-    ContextPack,
     QuestionActionLink,
     QuestionInvestigationResult,
     ReadFeedback,
@@ -62,7 +61,6 @@ from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
-    ScopingResult,
 )
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
@@ -139,18 +137,6 @@ class DiagnosisSession:
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
     assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = field(default_factory=dict)
 
-    scoping_result: ScopingResult | None = None
-    scoping_history: list[ScopingResult] = field(default_factory=list)
-    delivered_scoping_id: str | None = None
-    previous_delegations: dict[str, tuple[object, ...]] = field(default_factory=dict)
-    general_knowledge: tuple[str, ...] = ()
-    general_scoping: ScopingResult | None = None
-    general_questions: list[JsonValue] = field(default_factory=list)
-    general_question_result: QuestionInvestigationResult | None = None
-    general_basis: set[str] = field(default_factory=set)
-    model_snapshot: tuple[int, int, str] | None = None
-    model_context: ContextPack | None = None
-    general_scoping_candidates: tuple[str, ...] = ()
 
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()

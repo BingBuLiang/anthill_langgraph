@@ -7,17 +7,18 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.orchestration.assessment_projection import (
     AssessmentContext,
 )
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
@@ -31,7 +32,6 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
-    VerificationHost,
 )
 from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
 from anthill.case.sqlite_store import DomainTransaction
@@ -43,7 +43,6 @@ from anthill.contracts.context_pack import (
     ContextPack,
     ContextPackFocus,
     CriticalUnknownStateSummary,
-    EpistemicStateSummary,
     EpochMatch,
     HypothesisStateSummary,
     QuestionInvestigationResult,
@@ -71,7 +70,6 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import (
     EvidenceAction,
 )
-from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentPremise,
@@ -81,7 +79,6 @@ from anthill.contracts.goals import (
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
-    VerificationAssignment,
     VerificationGoal,
     VerificationGoalProposal,
     VerificationReferenceIssue,
@@ -90,9 +87,6 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.contracts.scoping import (
-    ScopingResult,
-)
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
@@ -134,22 +128,6 @@ VERIFICATION_OPERATIONS = frozenset(
     for operation in spec.acquisition_operations
 )
 
-
-class _StructuralProjection(Protocol):
-    def __call__(
-        self,     findings: Sequence[tuple[AtomicClaim, VerificationFinding]],
-        staged: ScopingResult | None = None,
-        *, permitted: Callable[[ObservationRecord], bool] | None = None,
-        role_access: EvidenceAccess | None = None,
-    ) -> RelationProjection: ...
-
-
-class _ReasoningGraph(Protocol):
-    def __call__(
-        self,     context: ContextPack, *, refs: Collection[str] = (),
-        assignment: VerificationAssignment | None = None,
-        host: VerificationHost | None = None,
-    ) -> ExplanationGraphSummary: ...
 
 def _bind_verification_goal(
     proposal: VerificationGoalProposal | VerificationGoal,
@@ -451,10 +429,7 @@ class VerificationRunner:
     max_rounds: int
     installed_operations: frozenset[str]
     operations: frozenset[str]
-    pack: Callable[[], ContextPack]
-    current_epistemic: Callable[[], EpistemicStateSummary]
-    structural_projection: _StructuralProjection
-    reasoning_graph: _ReasoningGraph
+    projector: DiagnosisContextProjector
     load_skill: Callable[[SkillLoadProposal, SkillSessionState, Collection[str], str], str]
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = dataclass_field(
         default_factory=dict, init=False,
@@ -474,7 +449,7 @@ class VerificationRunner:
         if committed is None or committed[0].verify_call != call:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
         turn, turn_revision = committed
-        context = self.pack()
+        context = self.projector.pack()
         goal = _bind_verification_goal(
             call.goal,
             case_id=session.case.case_id,
@@ -814,7 +789,7 @@ class _VerificationAssignmentSession:
 
         if self.verifier_access is not None:
             self.verifier_access.relations = lambda: self.verifier_relations(self.verifier_findings())
-            self.verifier_access.reasoning_graph = lambda refs: self.runner.reasoning_graph(
+            self.verifier_access.reasoning_graph = lambda refs: self.runner.projector.reasoning_graph(
                 self.verifier_pack(), refs=refs, assignment=self.assignment, host=self.host,
             )
         discard_feedback = self.verifier_access.discard_feedback if self.verifier_access else lambda: None
@@ -1109,7 +1084,7 @@ class _VerificationAssignmentSession:
     def verifier_relations(
         self, pairs: Sequence[tuple[AtomicClaim, VerificationFinding]],
     ) -> RelationProjection:
-        return self.runner.structural_projection(
+        return self.runner.projector.structural_projection(
             pairs,
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
@@ -1167,7 +1142,7 @@ class _VerificationAssignmentSession:
         self.projected_verifier_findings = {
             row.finding.finding_id: row.claim for row in result.finding_summary
         }
-        delegated = self.runner.current_epistemic()
+        delegated = self.runner.projector.current_epistemic()
         result = result.model_copy(update={"epistemic_state": delegated.model_copy(update={
             "hypotheses": tuple(HypothesisStateSummary(
                 ref=row.ref, mechanism=row.mechanism, assessment=row.assessment,
@@ -1179,7 +1154,7 @@ class _VerificationAssignmentSession:
         })})
         return result.model_copy(update={
             "reasoning_graph": (
-                self.runner.reasoning_graph(result, assignment=self.assignment) if session.completed_assessments else None
+                self.runner.projector.reasoning_graph(result, assignment=self.assignment) if session.completed_assessments else None
             ),
             "evidence_access_options": (
                 {"available": True, "raw_text_authorized": bool(raw_text_devices),
@@ -1624,7 +1599,7 @@ class _VerificationAssignmentSession:
                 # Bind the cache identity to the material visible after this
                 # assignment, including evidence the verifier just acquired.
                 # Later material changes still produce a different identity.
-                completed_context = self.runner.pack()
+                completed_context = self.runner.projector.pack()
                 completed_call = self.call.model_copy(update={"goal": self.call.goal.model_copy(update={
                     "evidence_refs": tuple(
                         row.evidence_id for row in completed_context.evidence_summary
