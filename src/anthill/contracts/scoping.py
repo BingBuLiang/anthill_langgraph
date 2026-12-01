@@ -140,6 +140,7 @@ class ScopingResult(StrictModel):
     relations: tuple[NetworkRelation, ...] = ()
     discovered_objects: tuple[ObjectRef, ...] = ()
     omitted_relations: int = 0
+    omitted_discovered_objects: int = 0
     summary: str | None = None
     candidates: tuple[StructuralCandidate, ...] = ()
     suggested_next_steps: tuple[str, ...] = ()

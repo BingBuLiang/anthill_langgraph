@@ -3,6 +3,9 @@ from time import monotonic
 
 import httpx
 import openai
+import pytest
+
+from anthill.diagnosis.agents.structured import ModelCallFailed
 
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
@@ -62,3 +65,23 @@ async def test_native_tool_roundtrip_and_budget(monkeypatch):
     assert budget.available(BudgetResource.LLM_CALL) == 1
     assert [kind for kind, _ in trace.events] == ["llm_started", "llm_finished"] * 2
     assert trace.events[1][1]["finish_reason"] == "tool_calls"
+
+
+async def test_scoping_transport_failure_never_replays_sensitive_tool_result(monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+    real_client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real_client(
+        **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    trace = Trace()
+    backend = OpenAIStructuredModel(trace, api_key="key", base_url="https://example.com", model="model")
+    messages = [{"role": "tool", "tool_call_id": "call", "content": "restricted text"}]
+    with pytest.raises(ModelCallFailed):
+        await backend.propose_tools("diagnosis.scoping", "instructions", messages, [])
+    assert len(requests) == 1
+    assert requests[0]["messages"][-1]["content"] == "restricted text"
+    assert not any(kind == "llm_retry" for kind, _ in trace.events)

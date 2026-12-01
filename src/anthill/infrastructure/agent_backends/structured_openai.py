@@ -245,6 +245,8 @@ class OpenAIStructuredModel:
         must carry their original tool_call_id; replay the returned assistant message
         unchanged, including reasoning_content when the provider supplies it.
         """
+        if role == "diagnosis.scoping":
+            return await self._propose_once(role, instructions, messages, None, tools=tools)
         return await self._retry_call(role, instructions, messages, None, tools=tools)
 
     async def _retry_call(

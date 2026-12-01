@@ -57,6 +57,9 @@ class Receipt:
     end: int
     blob_digest: str
     slice_digest: str
+    raw_ref: RawOutputRef
+    epoch_match: str
+    epochs: tuple[object, ...]
 
     def audit(self, identity: str) -> dict[str, JsonValue]:
         return {
@@ -120,6 +123,7 @@ class EvidenceAccess:
         self._feedback: dict[str, JsonValue] | None = None
         self._feedback_origin: tuple[str, EvidenceAction, str, int] | None = None
         self._feedback_raw_ref: RawOutputRef | None = None
+        self._feedback_epoch: tuple[str, tuple[object, ...]] | None = None
         self._prepared_redelivery: tuple[str, dict[str, JsonValue], int] | None = None
 
     def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
@@ -161,7 +165,9 @@ class EvidenceAccess:
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
         return row, ref
 
-    def archived_stdout_hint(self, observation_id: str) -> dict[str, JsonValue] | None:
+    def archived_stdout_hint(
+        self, observation_id: str, *, include_incomplete: bool = False,
+    ) -> dict[str, JsonValue] | None:
         """Describe a reusable stream through the same authorization as a window read."""
         if not self.allow_text:
             return None
@@ -169,12 +175,14 @@ class EvidenceAccess:
             _, ref = self._raw_ref(observation_id, "stdout")
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return None
-        if not ref.capture_complete or not ref.captured_bytes:
+        if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
             return None
         return {
             "observation_ids": [observation_id],
             "stream": ref.stream,
             "captured_bytes": ref.captured_bytes,
+            "truncated": ref.truncated,
+            "capture_complete": ref.capture_complete,
         }
 
     def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
@@ -408,6 +416,9 @@ class EvidenceAccess:
             return "MATCH"
         return "UNKNOWN"
 
+    def _epoch_snapshot(self, row: ObservationRecord) -> tuple[str, tuple[object, ...]]:
+        return self._epoch(row), tuple(row.payload.get(key) for key in ContextEpochs.model_fields)
+
     def remaining(self) -> dict[str, JsonValue]:
         return {key.value: self.available(key) for key in ACCESS_LIMITS}
 
@@ -429,24 +440,60 @@ class EvidenceAccess:
         feedback, self._feedback = self._feedback, None
         return feedback
 
-    def detach_feedback(
-        self,
-    ) -> tuple[dict[str, JsonValue], dict[str, Receipt], tuple[str, EvidenceAction, str, int] | None] | None:
+    def detach_feedback(self):
         """Detach one staged result so later accesses cannot overwrite its receipts."""
         if self._feedback is None:
             return None
-        state = (self._feedback, self._pending, self._feedback_origin)
+        state = (self._feedback, self._pending, self._feedback_origin, self._feedback_raw_ref,
+                 self._feedback_epoch)
         self._feedback = None
         self._pending = {}
         self._feedback_origin = None
         self._feedback_raw_ref = None
+        self._feedback_epoch = None
         return state
 
-    def deliver_detached(
-        self, state: tuple[dict[str, JsonValue], dict[str, Receipt],
-                           tuple[str, EvidenceAction, str, int] | None], invocation: str,
-    ) -> None:
-        feedback, pending, origin = state
+    def revalidate_detached(self, state):
+        """Recheck authorization and archive identity immediately before tool dispatch."""
+        feedback, pending, origin, original_ref, original_epoch = state
+        if origin is None or feedback.get("status") != "OK":
+            return state
+        old_pending, old_origin, old_ref, old_epoch = (
+            self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch,
+        )
+        try:
+            self._pending, self._feedback_origin = pending, origin
+            self._feedback_epoch = original_epoch
+            if origin[1].operation in _TEXT_OPERATIONS:
+                if not self.allow_text:
+                    raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+                sources, _, _ = self._sources(origin[1])
+                observation_id = self._feedback_observation_id(feedback)
+                source = next(
+                    (pair for pair in sources if pair[0].observation_id == observation_id), None,
+                )
+                if source is None or source[1] != original_ref or (
+                    self._epoch_snapshot(source[0]) != original_epoch
+                ) or any(
+                    receipt.raw_ref != source[1]
+                    or (receipt.epoch_match, receipt.epochs) != self._epoch_snapshot(source[0])
+                    for receipt in pending.values()
+                ):
+                    raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                self._feedback_raw_ref = source[1]
+            prepared = self.prepare_delivery(feedback, "scoping:dispatch", False)
+            return prepared, dict(self._pending), origin, original_ref, original_epoch
+        except _ACCESS_ERRORS as exc:
+            rejected = {"operation": feedback.get("operation"), "status": "REJECTED",
+                        "code": _access_code(exc), "remaining": self.remaining()}
+            return rejected, {}, origin, original_ref, original_epoch
+        finally:
+            self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch = (
+                old_pending, old_origin, old_ref, old_epoch,
+            )
+
+    def deliver_detached(self, state, invocation: str) -> None:
+        feedback, pending, origin, _, _ = state
         old_pending, old_origin = self._pending, self._feedback_origin
         try:
             self._pending = pending
@@ -460,6 +507,7 @@ class EvidenceAccess:
         self._feedback = None
         self._feedback_origin = None
         self._feedback_raw_ref = None
+        self._feedback_epoch = None
         self._prepared_redelivery = None
 
     def prepare_delivery(
@@ -486,14 +534,18 @@ class EvidenceAccess:
                 )
             elif isinstance(inner, GetReasoningGraphAction):
                 result = self._reasoning(inner)
-            elif not redelivery:
-                result = dict(feedback)
             elif isinstance(inner, GetEvidenceAction):
                 result = self._normalized(inner.evidence_id)
             elif inner.operation == "list_observations":
                 result = self._inventory(action, key, offset)
             elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
                 result = self._relation(action, key, offset)
+            elif isinstance(inner, ReconstructPathAction):
+                if self.path_query is None:
+                    raise ContractViolation("PATH_QUERY_UNAVAILABLE")
+                result = {"path_result": self.path_query(inner.path_goal).model_dump(
+                    mode="json", exclude_defaults=True,
+                )}
             else:
                 raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
         except _ACCESS_ERRORS as exc:
@@ -553,6 +605,8 @@ class EvidenceAccess:
         if source is None:
             raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
         row, ref = source
+        if self._epoch_snapshot(row) != self._feedback_epoch:
+            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
         result = dict(feedback)
         epoch = self._epoch(row)
         ranges: list[tuple[int, int, str, str | None]] = []
@@ -720,7 +774,8 @@ class EvidenceAccess:
             receipt = uuid4().hex
             self._pending[receipt] = Receipt(
                 row.observation_id, ref.stream, window.start_byte, end,
-                ref.digest, sha256(data).hexdigest(),
+                ref.digest, sha256(data).hexdigest(), ref, self._epoch(row),
+                tuple(row.payload.get(key) for key in ContextEpochs.model_fields),
             )
         return {
             "observation_id": row.observation_id, "stream": ref.stream, "text": text,
@@ -969,6 +1024,7 @@ class EvidenceAccess:
 
         self._feedback_origin = self.case().case_id, action, key, offset
         self._feedback_raw_ref = sources[index][1] if sources else None
+        self._feedback_epoch = self._epoch_snapshot(sources[index][0]) if sources else None
         self._feedback = {
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
@@ -1089,6 +1145,9 @@ class EvidenceAccess:
 
         if receipt:
             assert isinstance(inner, RetainEvidenceAction)
+            if (ref != receipt.raw_ref or self._epoch(row) != receipt.epoch_match
+                    or tuple(row.payload.get(key) for key in ContextEpochs.model_fields) != receipt.epochs):
+                raise ContractViolation("EVIDENCE_RECEIPT_SOURCE_CHANGED")
             start, end = inner.byte_range or (receipt.start, receipt.end)
             if not receipt.start <= start < end <= receipt.end or end - start > 2048:
                 raise ContractViolation("EVIDENCE_RETAIN_RANGE_NOT_DELIVERED")

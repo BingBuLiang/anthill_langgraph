@@ -2454,12 +2454,13 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not dict:
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
-                assert "ISP" not in ctx.investigation_scope.observation_targets
+                ctx = payload["context_pack"]
+                assert "budget_stage" not in ctx
+                assert "ISP" not in ctx["investigation_scope"]["observation_targets"]
                 assert payload["authorized_boundary_devices"] == ["ISP"]
                 child_rounds += 1
-                assert "ISP" in ctx.authorized_investigation["network_read_operations_by_device"]
+                assert "ISP" in ctx["authorized_investigation"]["network_read_operations_by_device"]
                 if mode == "advice-only":
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "The link is reported and still needs corroboration.",
@@ -2472,7 +2473,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 }
                 if mode == "raw-disabled":
                     assert payload["remaining_network_reads"] == 0
-                    assert ctx.evidence_access_options["raw_text_authorized"] is False
+                    assert ctx["evidence_access_options"]["raw_text_authorized"] is False
                     if child_rounds == 1:
                         return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                             "operation": "search", "observation_ids": ["obs:guessed"],
@@ -2503,14 +2504,15 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 elif mode == "empty-lldp":
                     if child_rounds == 1:
                         return validate_scripted_turn(schema, payload, {"read_network": read})
-                    assert ctx.read_feedback.physical_reads == 1
-                    assert not ctx.network_context.relevant_relations
-                    assert not ctx.finding_summary
+                    assert ctx["read_feedback"]["physical_reads"] == 1
+                    assert not ctx["network_context"]["relevant_relations"]
+                    assert not ctx["finding_summary"]
                 return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "No trustworthy conclusion about adjacency or isolation.",
                     "unresolved": goal["structural_unknowns"],
                 }})
             assert role == "diagnosis.general"
+            ctx = ContextPack.model_validate(payload["context_pack"])
             empty = {"hypotheses": [], "critical_unknowns": []}
             revision = payload["diagnosis_revision"]
             if revision == 0 and mode in {"invalid-hypothesis", "foreign-span"}:
@@ -2628,16 +2630,17 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not dict:
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
-            ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
-                assert [row.ref for row in ctx.epistemic_state.hypotheses] == ["H1"]
+                ctx = payload["context_pack"]
+                assert "budget_stage" not in ctx
+                assert [row["ref"] for row in ctx["epistemic_state"]["hypotheses"]] == ["H1"]
                 assert payload["scoping_goal"].get("hypothesis_refs") == ["H1"]
                 identity = payload["delegation_id"]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1:
-                    (source,) = ctx.observation_summary
-                    assert source.observation_id == old_observation
-                    (blob,) = tmp_path.rglob(source.raw_output_refs[0].digest)
+                    (source,) = ctx["observation_summary"]
+                    assert source["observation_id"] == old_observation
+                    (blob,) = tmp_path.rglob(source["raw_output_refs"][0]["digest"])
                     blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "interface",
@@ -2653,14 +2656,15 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     }})
                 if len(invocations) == 1:
                     assert current == 3
-                    assert ctx.read_feedback.observation_id != old_observation
-                    assert ctx.read_feedback.physical_reads == 1
+                    assert ctx["read_feedback"]["observation_id"] != old_observation
+                    assert ctx["read_feedback"]["physical_reads"] == 1
                 return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "The current material leaves the relationship open.",
                     "unresolved": goal["structural_unknowns"],
                 }})
 
             assert role == "diagnosis.general"
+            ctx = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
             rev = payload["diagnosis_revision"]
             if rev == 0:

@@ -89,6 +89,21 @@ def test_detached_feedback_preserves_each_window_until_delivery(archive):
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
 
 
+def test_detached_feedback_rechecks_revoked_raw_permission(archive):
+    record, open_access, _, _ = archive
+    record("obs:first", b"first substantive result")
+    session = open_access()
+    session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:first"],
+        "stream": "stdout", "byte_range": [0, 5]}))
+    state = session.detach_feedback()
+    session.permits_raw = lambda _: False
+    checked = session.revalidate_detached(state)
+    assert checked[0]["status"] == "REJECTED"
+    assert not checked[1]
+    session.deliver_detached(checked, "scoping:2")
+    assert not session.receipts
+
+
 def test_detached_feedback_is_not_acknowledged_by_later_rejection(archive):
     record, open_access, _, _ = archive
     record("obs:first", b"first substantive result")

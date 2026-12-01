@@ -241,7 +241,11 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
                 return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.general":
                 return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Done"}})
+            raise AssertionError(f"Unexpected structured role: {role}")
+
+        async def propose_tools(self, role, instructions, messages, tools):
             assert role == "diagnosis.scoping"
+            payload = json.loads(messages[-1]["content"])
             scoping.append(payload)
             step = len(scoping)
             if step == 1:
@@ -258,7 +262,11 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
                 assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
                 action = {"return_result": {"summary": "Done", "unresolved": ["Evidence"]}}
             kind, fields = next(iter(action.items()))
-            return schema.model_validate({"kind": kind.upper(), **fields})
+            assert kind in {tool["function"]["name"] for tool in tools}
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call-{step}", "type": "function",
+                "function": {"name": kind, "arguments": json.dumps(fields)},
+            }]}
 
     model = Model()
     app = VerificationCaseApplication(

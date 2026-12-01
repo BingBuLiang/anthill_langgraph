@@ -589,3 +589,83 @@ def test_raw_evidence_basis_preserves_scoping_candidate_authority(problem, expec
         assert source.origin == "AGENT_PROPOSED"
         assert source.disposition == "UNVERIFIED"
         assert not any(row.trusted for group in projection.groups for row in group.rows)
+
+
+def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty():
+    from anthill.contracts.paths import PathGoal, PathKind
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    a = lldp("A", "a1", "B", "b1")
+    b = lldp("B", "b1", "A", "a1")
+    view, projection = project_lldp(
+        (a, b), (inventory((a, "B", "b1", "B"), (b, "A", "a1", "A")),)
+    )
+    goal = PathGoal.model_validate({
+        "kind": "TOPOLOGICAL",
+        "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
+        "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
+    })
+    result = reconstruct_path(goal, projection, lambda _: None)
+    assert result.completeness == "COMPLETE"
+    assert result.operational_status == "UNVERIFIED"
+    hop = result.paths[0].hops[0]
+    assert hop.corroborated and hop.relation_type == "NEIGHBOR_REPORTED"
+    assert set(hop.record_refs) == {relation.relation_id for relation in view.relations}
+    assert set(hop.observation_refs) == {a.observation_id, b.observation_id}
+    assert hop.evidence_refs and hop.alias_refs == ("inventory:laboratory",)
+    assert result.paths[0].root_observation_count == 2
+
+    behavior = reconstruct_path(
+        goal.model_copy(update={"kind": PathKind.BEHAVIOR_CANDIDATE}), projection, lambda _: None
+    )
+    assert behavior.completeness == "PARTIAL"
+    assert behavior.paths[0].reaches_target
+    assert any(gap.reason == "CAPABILITY_GAP" for gap in behavior.gaps)
+    assert behavior.operational_status == "UNVERIFIED"
+
+    missing = reconstruct_path(
+        goal.model_copy(update={
+            "target": ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "C"})
+        }),
+        projection, lambda _: None,
+    )
+    assert missing.completeness == "PARTIAL" and not missing.paths[0].reaches_target
+    assert any(gap.reason == "RELATION_GAP" for gap in missing.gaps)
+
+
+def test_p1_candidate_only_path_stays_partial_and_unverified():
+    from anthill.contracts.paths import PathGoal
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    a = lldp("A", "a1", "B", "b1")
+    capabilities = containerlab_capabilities()
+    records = ObservationInterpreter(capabilities).interpret_result(a.request, a).records
+    ledger = InMemoryEvidenceLedger()
+    for record in records:
+        ledger.append_once(record)
+    relation = relations_from_observation_evidence(a, records).relations[0]
+    candidate = StructuralCandidate(
+        source_object=relation.source_object,
+        target_object=relation.target_object,
+        relation_type="NEIGHBOR_REPORTED",
+        interpretation="Possible local neighbor.",
+        conditions=("Confirm the connection.",),
+        evidence_refs=(records[0].evidence_id,),
+    )
+    projection = project_relations(
+        view=NetworkContextView(case_id=CASE), results=(committed_scoping((candidate,)),),
+        observations=(a,), spans=(), ledger=ledger, capabilities=capabilities, epochs=EPOCHS,
+        inventories=(inventory((a, "B", "b1", "B")),),
+    )
+    goal = PathGoal.model_validate({
+        "kind": "TOPOLOGICAL",
+        "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
+        "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
+    })
+    result = reconstruct_path(goal, projection, ledger.get)
+    assert result.completeness == "PARTIAL" and result.paths[0].reaches_target
+    hop = result.paths[0].hops[0]
+    assert hop.origin == "AGENT_PROPOSED" and hop.candidate_disposition == "UNVERIFIED"
+    assert hop.candidate_conditions == ("Confirm the connection.",)
+    assert not any(row.trusted for group in projection.groups for row in group.rows)
+    assert result.operational_status == "UNVERIFIED"

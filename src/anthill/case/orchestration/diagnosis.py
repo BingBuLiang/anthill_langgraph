@@ -1739,7 +1739,18 @@ async def run_diagnosis(
                             if row.relation.relation_id in relation_refs
                             and row.applicability is RelationApplicability.CURRENT
                         ),
-                        "discovered_objects": (),
+                        # Objects are bounded by the committed Scoping snapshot, not
+                        # reconstructed from the separately filtered relation view.
+                        "discovered_objects": scoping_result.discovered_objects[:32],
+                        "omitted_discovered_objects": (
+                            scoping_result.omitted_discovered_objects
+                            + max(0, len(scoping_result.discovered_objects) - 32)
+                        ),
+                        "limitations": tuple(dict.fromkeys((
+                            *scoping_result.limitations,
+                            "SCOPING_HANDOFF_SOURCE: discovered objects are Scoping snapshot leads; "
+                            "references are indexes, not proof of raw content delivered to diagnosis.",
+                        ))),
                         "candidates": (),
                         "observation_refs": tuple(
                             row.observation_id for row in result.observation_summary
@@ -3030,7 +3041,7 @@ async def run_diagnosis(
 
         async def child_read(
             read: DiagnosisReadProposal | CliReadProposal, allow_new_read: bool,
-        ) -> tuple[bool, JsonValue | None]:
+        ) -> tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]:
             nonlocal case
             context = child_pack()
             evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
@@ -3115,7 +3126,8 @@ async def run_diagnosis(
                 ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
             ):
                 read_limitations.append("RAW_CLI_EMPTY_STDOUT")
-            return fresh_raw or bool(trusted_context(child_pack()) - previously_known), None
+            return (fresh_raw or bool(trusted_context(child_pack()) - previously_known), None,
+                    observation.observation_id)
 
         searched_skills: set[str] = set()
 

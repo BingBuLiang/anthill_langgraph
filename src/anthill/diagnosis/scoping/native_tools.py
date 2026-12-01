@@ -80,6 +80,24 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
+def _compact_schema(value: Any, *, named_members: bool = False) -> Any:
+    """Remove presentation-only metadata while preserving all schema constraints."""
+    if isinstance(value, list):
+        return [_compact_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            item if not named_members and key in {"default", "const", "enum", "examples"}
+            else _compact_schema(item, named_members=not named_members and key in {
+                "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+            })
+        )
+        for key, item in value.items()
+        if named_members or key not in {"title", "examples"}
+    }
+
+
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -100,7 +118,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
                            if device in availability.cli_devices}
             schema["properties"]["device"]["enum"] = sorted(devices)
         definitions.append({"type": "function", "function": {
-            "name": name, "description": description, "parameters": schema,
+            "name": name, "description": description, "parameters": _compact_schema(schema),
         }})
     for name, (model, description) in _STRUCTURAL_TOOLS.items():
         if name not in enabled:
@@ -109,7 +127,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         schema["properties"].pop("operation", None)
         schema["required"] = [key for key in schema.get("required", []) if key != "operation"]
         definitions.append({"type": "function", "function": {
-            "name": name, "description": description, "parameters": schema,
+            "name": name, "description": description, "parameters": _compact_schema(schema),
         }})
     return definitions
 

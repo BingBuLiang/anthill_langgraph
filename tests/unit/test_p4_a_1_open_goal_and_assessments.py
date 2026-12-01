@@ -622,8 +622,9 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
 
     assert seen_instructions
     prompt_text = seen_instructions[0]
-    assert "Hypothesis Assessment" in prompt_text
-    assert "Do not invent" in prompt_text
+    assert "Claim Assessment" in prompt_text
+    assert "Never invent observations, selectors, references, permissions, or conclusions" in prompt_text
+    assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))
     assert "Skill knowledge" in prompt_text
     assert seen_schemas[0] is VerificationTurnProposal
     schema = VerificationTurnProposal.model_json_schema()

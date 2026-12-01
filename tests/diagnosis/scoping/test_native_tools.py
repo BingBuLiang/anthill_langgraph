@@ -4,12 +4,34 @@ from pydantic import ValidationError
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
+    _compact_schema,
     scoping_native_tools,
 )
 
 
 def names(state):
     return {item["function"]["name"] for item in scoping_native_tools(state)}
+
+
+def test_schema_compaction_preserves_named_members_and_constraints():
+    source = {
+        "title": "Root", "examples": [{"title": "example"}],
+        "properties": {
+            "title": {"title": "Title", "type": "string", "minLength": 1},
+            "examples": {"type": "string", "enum": ["example"], "description": "Required meaning"},
+            "config": {"default": {"title": "actual value"}, "type": "object"},
+        },
+        "required": ["title"], "additionalProperties": False,
+    }
+    compact = _compact_schema(source)
+    assert compact == {
+        "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "examples": {"type": "string", "enum": ["example"], "description": "Required meaning"},
+            "config": {"default": {"title": "actual value"}, "type": "object"},
+        },
+        "required": ["title"], "additionalProperties": False,
+    }
 
 
 def test_exposure_tracks_authorization_services_and_budget():

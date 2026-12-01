@@ -67,6 +67,38 @@ _CE_PEER = ObjectRef(
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
+def test_p1_physical_protocol_and_device_binding_remain_distinct():
+    from anthill.network.context import NetworkContextView
+
+    remote = ObjectRef(
+        object_type=ObjectType.BGP_PEER,
+        identity={"device": "ISP", "vrf": "default", "afi_safi": "ipv4", "peer": "10.0.0.1"},
+    )
+    device = ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"})
+    physical = _link("physical")
+    protocol = NetworkRelation(
+        relation_id="protocol", case_id=_CASE, kind=NetworkRelationKind.LOGICAL,
+        relation_type=NetworkRelationType.BGP_PEER_CONFIGURED,
+        source_object=_CE_PEER, target_object=remote, origin=RelationOrigin.LAB_DECLARED,
+        source_refs=("lab:bgp",),
+    )
+    binding = NetworkRelation(
+        relation_id="binding", case_id=_CASE, kind=NetworkRelationKind.LOGICAL,
+        relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+        source_object=_CE_PEER, target_object=device, origin=RelationOrigin.OBSERVATION_DERIVED,
+        source_refs=("observation:peer",),
+    )
+    view = NetworkContextView(case_id=_CASE, relations=(physical, protocol, binding))
+    assert view.relations_for(_ISP_ETH1, direction=RelationDirection.OUTGOING) == (physical,)
+    assert view.relations_for(_CE_PEER, direction=RelationDirection.OUTGOING) == (protocol, binding)
+    assert view.relations_for(_CE_PEER, direction=RelationDirection.INCOMING) == ()
+    assert view.relations_for(device, direction=RelationDirection.INCOMING) == (binding,)
+    assert view.relations_for(remote, direction=RelationDirection.INCOMING) == (protocol,)
+    assert view.relations_of_type(NetworkRelationType.PHYSICAL_LINK) == (physical,)
+    assert len(view.groups()) == 3
+
+
+
 def _anchor(config: str, state: str, *, minutes: int = 0) -> VersionAnchor:
     return VersionAnchor(
         config_epoch=config,

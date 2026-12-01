@@ -13,6 +13,7 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.enums import BudgetResource, ObjectType
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.paths import PathGoal, PathKind
@@ -26,10 +27,37 @@ from anthill.contracts.scoping import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
-    ScopingToolAvailability, scoping_native_action, scoping_native_tools,
+    ScopingToolAvailability, _compact_schema, scoping_native_action, scoping_native_tools,
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
+
+
+def _scoping_context_view(context: ContextPack) -> dict:
+    view = context.model_dump(mode="json", exclude_defaults=True)
+    for capability in view.get("available_capabilities", []):
+        if "parameters" in capability:
+            capability["parameters"] = _compact_schema(capability["parameters"])
+    # This host bookkeeping stage does not describe the Scoping assignment.
+    view.pop("budget_stage", None)
+    network = view.get("network_context", {})
+    relations = {
+        row["relation"]["relation_id"]: row["relation"]
+        for row in network.get("relevant_relations", [])
+    }
+    for group in network.get("relation_groups", []):
+        sources = group.get("sources", [])
+        if len(sources) != 1:
+            continue
+        relation = relations.get(sources[0].get("record_ref"))
+        if relation and all(group.get(key) == relation.get(key) for key in (
+            "relation_type", "source_object", "target_object"
+        )):
+            # The source reference uniquely identifies the retained full relation.
+            for key in ("relation_type", "source_object", "target_object"):
+                group.pop(key, None)
+    return view
+
 
 SCOPING_ROLE = "diagnosis.scoping"
 MAX_READS = 4
@@ -38,6 +66,8 @@ MAX_NO_PROGRESS = 2
 INITIAL_DIAGNOSIS_READ_RESERVE = 2
 SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
+AUTO_ECHO_ITEM_BYTES = 4096
+AUTO_ECHO_BATCH_BYTES = 8192
 
 
 def _scoping_issue(
@@ -223,7 +253,9 @@ async def investigate_structure(
     delegation_id: str,
     goal: ScopingGoal,
     pack: Callable[[], ContextPack],
-    read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[tuple[bool, JsonValue | None]]],
+    read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[
+        tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]
+    ]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     budget: BudgetLedger,
@@ -242,7 +274,8 @@ async def investigate_structure(
     observed = set(goal.observation_refs)
     retrieved: set[str] = set()
     prior_candidates: set[str] = set()
-    pending_deliveries = []
+    pending_tool_deliveries = []
+    pending_hints = []
     max_rounds = limits.max_turns if limits else agent.max_investigation_turns
     max_reads = limits.max_reads if limits else MAX_READS
     max_accesses = limits.max_accesses if limits else MAX_ACCESSES
@@ -291,7 +324,7 @@ async def investigate_structure(
                     "mode": goal.mode,
                     "scoping_goal": goal.model_dump(mode="json", exclude_defaults=True),
                     "authorized_boundary_devices": sorted(devices),
-                    "context_pack": context.model_dump(mode="json", exclude_defaults=True),
+                    "context_pack": _scoping_context_view(context),
                     "remaining_network_reads": reads_left,
                     "remaining_evidence_accesses": accesses_left,
                     "remaining_model_turns": min(
@@ -330,9 +363,28 @@ async def investigate_structure(
                     None,
                 )
                 messages = messages[last_assistant:] if last_assistant is not None else []
+                if access:
+                    refreshed = []
+                    for message, state in pending_tool_deliveries:
+                        state = access.revalidate_detached(state)
+                        content = loads(message["content"])
+                        content["evidence_access_feedback"] = state[0]
+                        message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                        refreshed.append((message, state))
+                    pending_tool_deliveries = refreshed
+                    for message, observation_id in pending_hints:
+                        content = loads(message["content"])
+                        hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
+                        content["evidence_access_feedback"] = (
+                            {**content["evidence_access_feedback"], "archive": hint} if hint else
+                            {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
+                        )
+                        message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 assistant = await agent.propose_tools(messages, scoping_native_tools(availability))
-                messages.append(assistant)
+                pending_deliveries_for_refs = [state for _, state in pending_tool_deliveries]
+                assistant_message = assistant
+                messages.append(assistant_message)
                 tool_calls = assistant.get("tool_calls") or []
                 if not isinstance(tool_calls, list) or not tool_calls:
                     messages.pop()
@@ -341,6 +393,12 @@ async def investigate_structure(
                 if any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids):
                     messages.pop()
                     raise ModelCallFailed("INVALID_MODEL_OUTPUT: missing or duplicate tool call id")
+                if access:
+                    access.delivered(prepared, f"{delegation_id}:{calls}")
+                    for _, state in pending_tool_deliveries:
+                        access.deliver_detached(state, f"{delegation_id}:{calls}")
+                    pending_tool_deliveries = []
+                    pending_hints = []
         except TimeoutError:
             return None, "SCOPING_DEADLINE", calls
         except BudgetExceeded:
@@ -350,6 +408,15 @@ async def investigate_structure(
                 return None, "SCOPING_DEADLINE", calls
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                 return None, "SCOPING_MODEL_FAILED", calls
+            # The request may have reached the model even if its response was malformed.
+            # Never replay sensitive tool content on a subsequent request.
+            for message in messages:
+                if message.get("role") == "tool":
+                    message["content"] = dumps({"status": "CONTENT_CLEARED_AFTER_INVALID_RESPONSE"})
+            pending_tool_deliveries = []
+            pending_hints = []
+            if access:
+                access.discard_feedback()
             feedback = _scoping_issue(
                 "SCOPING_INVALID_MODEL_OUTPUT",
                 reason=str(exc),
@@ -360,12 +427,6 @@ async def investigate_structure(
             if no_progress >= max_no_progress:
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
-        pending_deliveries_for_refs = pending_deliveries
-        if access:
-            access.delivered(prepared, f"{delegation_id}:{calls}")
-            for state in pending_deliveries:
-                access.deliver_detached(state, f"{delegation_id}:{calls}")
-            pending_deliveries = []
         if context.knowledge_slices:
             audit("scoping_knowledge_delivered", {
                 "invocation": f"{delegation_id}:{calls}",
@@ -416,6 +477,7 @@ async def investigate_structure(
         delivered_spans = ({span.span_id for span in access.spans(limit=None)
                             if access.delivered_span(span.span_id, substantive=True)} if access else set())
         exposed_availability = availability
+        batch_echo_bytes = 0
         for tool_call in tool_calls:
             if seconds() <= 0:
                 return None, "SCOPING_DEADLINE", calls
@@ -443,6 +505,8 @@ async def investigate_structure(
             progress = False
             feedback = None
             evidence_feedback = None
+            auto_state = None
+            observation_id = None
             try:
                 function = tool_call.get("function")
                 if tool_call.get("type") != "function" or not isinstance(function, dict):
@@ -484,7 +548,7 @@ async def investigate_structure(
                     if state is not None:
                         evidence_feedback = agent.project_payload(state[0])
                         if isinstance(evidence_feedback, dict):
-                            pending_deliveries.append((evidence_feedback, state[1], state[2]))
+                            auto_state = (evidence_feedback, *state[1:])
             elif action == "LOAD_SKILL":
                 proposal = SkillLoadProposal.model_validate(turn.model_dump(exclude={"kind"}))
                 progress, feedback = load_skill(proposal)
@@ -498,18 +562,51 @@ async def investigate_structure(
                 else:
                     try:
                         async with timeout(max(0, seconds())):
-                            progress, feedback = await read(proposal, reads_left > 0)
+                            read_result = await read(proposal, reads_left > 0)
+                            progress, feedback = read_result[:2]
+                            observation_id = read_result[2] if len(read_result) > 2 else None
                     except TimeoutError:
                         return None, "SCOPING_DEADLINE", calls
                     if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
                         return None, "RAW_OUTPUT_ARCHIVE_FAILED", calls
-            messages.append({
+                    evidence_feedback = None
+                    if feedback is None and access is not None and observation_id:
+                        hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
+                        if hint is not None:
+                            evidence_feedback = {"status": "AVAILABLE", "archive": hint}
+                            capacity = min(AUTO_ECHO_ITEM_BYTES, AUTO_ECHO_BATCH_BYTES - batch_echo_bytes)
+                            if capacity > 0 and accesses_left > 0:
+                                size = min(int(hint["captured_bytes"]), capacity)
+                                accesses += 1
+                                request = EvidenceAction.model_validate({
+                                    "operation": "read", "observation_ids": [observation_id],
+                                    "stream": "stdout", "byte_range": [0, size],
+                                })
+                                access.execute(request)
+                                state = access.detach_feedback()
+                                if state is not None:
+                                    evidence_feedback = agent.project_payload({**state[0], "archive": hint})
+                                    if isinstance(evidence_feedback, dict):
+                                        auto_state = (evidence_feedback, *state[1:])
+                                        windows = evidence_feedback.get("windows", [])
+                                        batch_echo_bytes += sum(len(row.get("text", "").encode())
+                                            for row in windows if isinstance(row, dict)
+                                            and isinstance(row.get("text"), str))
+                            else:
+                                evidence_feedback["code"] = ("SCOPING_ECHO_BATCH_LIMIT" if capacity <= 0
+                                                             else "SCOPING_EVIDENCE_ACCESS_LIMIT")
+            message = {
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
                                   "feedback": feedback, "progress": progress,
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None else {})}), ensure_ascii=False),
-            })
+            }
+            messages.append(message)
+            if auto_state is not None:
+                pending_tool_deliveries.append((message, auto_state))
+            elif evidence_feedback is not None and observation_id:
+                pending_hints.append((message, observation_id))
             audit("scoping_turn", {
                 "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
                 "reason": feedback, "progress": progress,

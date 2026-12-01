@@ -431,9 +431,11 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         [(saved_id, candidate)] = result_candidates(returned)
     assert saved_id == candidate_id
     assert list(candidate.span_refs) == delivery["span_refs"]
-    (child_delivery, general_delivery) = event_rows(result, "evidence_window_delivered")
-    assert child_delivery["actor"].startswith("diagnosis.scoping:")
-    assert general_delivery["actor"].startswith("diagnosis.general:")
+    deliveries = event_rows(result, "evidence_window_delivered")
+    child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
+    [general_delivery] = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    assert len(child_deliveries) == 2  # automatic echo and explicit inspection
+    child_delivery = child_deliveries[-1]
     assert child_delivery["observation_id"] == general_delivery["observation_id"]
     assert child_delivery["receipt_id"] != general_delivery["receipt_id"]
     assert event_rows(result, "scoping_knowledge_delivered")

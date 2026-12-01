@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits, investigate_structure
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits, investigate_structure, _scoping_context_view
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
@@ -47,6 +47,35 @@ def context(*, evidence=False, operations=None):
         available_capabilities=(), budget_stage="VERIFICATION", remaining_budget={},
         authorized_investigation={"network_read_operations_by_device": operations if operations is not None else {"CE": [OP]}},
     )
+
+
+def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_context():
+    pack = context(evidence=True)
+    original = pack.model_dump(mode="json", exclude_defaults=True)
+    view = _scoping_context_view(pack)
+    assert view["diagnosis_goal"] == original["diagnosis_goal"]
+    assert view["task_constraints"] == original["task_constraints"]
+    assert view["authorized_investigation"] == original["authorized_investigation"]
+    assert view["evidence_summary"] == original["evidence_summary"]
+    assert "budget_stage" not in view
+    assert pack.model_dump(mode="json", exclude_defaults=True) == original
+
+
+def test_scoping_view_deduplicates_only_exact_single_source_relations():
+    relation = {"relation_id": "rel:1", "relation_type": "LINK", "source_object": {"device": "CE"}, "target_object": {"device": "ISP"}, "origin": "OBSERVED"}
+    identical = {"relation_type": "LINK", "source_object": {"device": "CE"}, "target_object": {"device": "ISP"}, "sources": [{"record_ref": "rel:1", "reasons": ["current"]}]}
+    different = {**identical, "target_object": {"device": "OTHER"}}
+    multiple = {**identical, "sources": [{"record_ref": "rel:1"}, {"record_ref": "candidate:1"}]}
+    class FakeContext:
+        def model_dump(self, **kwargs):
+            import copy
+            return copy.deepcopy({"network_context": {"relevant_relations": [{"relation": relation}], "relation_groups": [identical, different, multiple]}})
+    view = _scoping_context_view(FakeContext())
+    network = view["network_context"]
+    assert network["relevant_relations"][0]["relation"] == relation
+    assert network["relation_groups"][0] == {"sources": identical["sources"]}
+    assert network["relation_groups"][1] == different
+    assert network["relation_groups"][2] == multiple
 
 
 class ScriptedNativeModel:
@@ -120,6 +149,57 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
     assert seen == ["CE", "CE"]
     assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
     assert [e[1]["status"] for e in events if e[0] == "scoping_turn"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
+
+
+async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
+    class Access:
+        relations = path_query = None
+        def __init__(self):
+            self.receipts = []
+            self.pending = None
+        def available(self, _): return 100
+        def take_feedback(self): return None
+        def spans(self, **_): return ()
+        def delivered(self, *_): pass
+        def archived_stdout_hint(self, oid, **_):
+            return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}
+        def execute(self, action):
+            row = action.root
+            self.pending = {"status": "OK", "windows": [{"text": "x" * row.byte_range[1]}]}
+        def detach_feedback(self): return self.pending, {}, None
+        def revalidate_detached(self, state): return state
+        def deliver_detached(self, state, invocation): self.receipts.append(state[0])
+
+    access = Access()
+    class Model:
+        def __init__(self): self.calls = 0
+        def project_payload(self, payload):
+            if isinstance(payload, dict) and "evidence_access_feedback" in payload:
+                payload = {**payload, "projection_count": payload.get("projection_count", 0) + 1}
+            return payload
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return {"role": "assistant", "tool_calls": [
+                    {"id": str(i), "type": "function", "function": {
+                        "name": "read_network", "arguments": json.dumps(READ)}} for i in range(3)]}
+            assert all(json.loads(m["content"])["projection_count"] == 2 for m in messages[1:4])
+            assert not access.receipts
+            results = [json.loads(m["content"])["evidence_access_feedback"] for m in messages[1:4]]
+            assert [len(row["windows"][0]["text"]) for row in results[:2]] == [4096, 4096]
+            assert results[2]["code"] == "SCOPING_ECHO_BATCH_LIMIT"
+            return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
+                "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+    goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),), structural_unknowns=("Which peer?",),
+        expected_result="Peer evidence", boundary_devices=("CE",))
+    async def read(proposal, allow_new): return True, None, "obs:1"
+    result = await investigate_structure(agent=ModelScopingAgent(Model()), delegation_id="scope:test",
+        goal=goal, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
+        budget=BudgetLedger({BudgetResource.NETWORK_READ: 8}), active_evidence_ids=lambda: frozenset(),
+        remaining_calls=lambda: 20, seconds=lambda: 30, audit=lambda *_: None,
+        limits=InitialScopingLimits(max_turns=4, max_no_progress=3))
+    assert result[1] == "RETURN_RESULT"
+    assert len(access.receipts) == 2
 
 
 async def test_batch_revalidates_calls_and_read_budget():
@@ -233,6 +313,8 @@ async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_cita
         def detach_feedback(self):
             result, self.staged = self.staged, None
             return result
+        def revalidate_detached(self, state):
+            return state
         def deliver_detached(self, state, invocation):
             self.deliveries.append(state[0]["normalized_evidence"]["evidence_id"])
 

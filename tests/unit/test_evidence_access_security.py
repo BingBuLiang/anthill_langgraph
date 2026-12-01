@@ -19,6 +19,7 @@ r"""EvidenceAccess 安全失败路径的行为级回归（SDO-P0.1 / 审计 R-04
 """
 
 from datetime import UTC, datetime
+import sqlite3
 
 import pytest
 
@@ -98,6 +99,99 @@ def archive(tmp_path):
     return record, access, store, case
 
 
+def replace_observation(store, observation):
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observations SET payload = ? WHERE case_id = ? AND observation_id = ?",
+                   (observation.model_dump_json(), observation.case_id, observation.observation_id))
+
+
+def test_empty_search_detached_revalidates_original_archive(archive):
+    record, access, store, _ = archive
+    observation = record("obs:empty", b"alpha beta")
+    session = access()
+    action = EvidenceAction.model_validate({"operation": "search", "observation_ids": [observation.observation_id],
+                                            "stream": "stdout", "query": "missing"})
+    session.execute(action)
+    state = session.detach_feedback()
+    assert state[0]["windows"] == []
+    assert session.revalidate_detached(state)[0]["status"] == "OK"
+    digest = store.raw_outputs(observation.case_id).put(b"missing!!!")
+    ref = observation.raw_output_refs[0].model_copy(update={"digest": digest})
+    replace_observation(store, observation.model_copy(update={"raw_output_refs": (ref,)}))
+    assert session.revalidate_detached(state)[0]["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+
+
+def test_detached_feedback_rejects_changed_complete_epoch_with_same_match(archive):
+    record, access, store, _ = archive
+    observation = record("obs:detached-epoch", b"alpha beta")
+    session = access()
+    session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": [observation.observation_id],
+                                                   "stream": "stdout", "byte_range": [0, 5]}))
+    state = session.detach_feedback()
+    assert state[0]["status"] == "OK" and state[1]
+    assert session.revalidate_detached(state)[0]["status"] == "OK"
+    updated = observation.model_copy(update={"payload": {"config_epoch": "e1", "state_epoch": "new"}})
+    assert session._epoch(observation) == session._epoch(updated)
+    replace_observation(store, updated)
+    checked = session.revalidate_detached(state)
+    assert checked[0]["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+    assert checked[1] == {}
+
+
+@pytest.mark.parametrize("operation", ["read", "search", "empty_search"])
+@pytest.mark.parametrize("detached", [False, True])
+def test_feedback_without_receipt_rejects_changed_epoch(archive, operation, detached):
+    record, access, store, _ = archive
+    observation = record("obs:invalid-utf8", b"alpha \xff beta")
+    session = access()
+    params = {"observation_ids": [observation.observation_id], "stream": "stdout"}
+    if operation == "read":
+        params.update(operation="read", byte_range=[0, 12])
+    else:
+        query = "missing" if operation == "empty_search" else "alpha"
+        params.update(operation="search", query=query)
+    session.execute(EvidenceAction.model_validate(params))
+    state = session.detach_feedback() if detached else None
+    feedback = state[0] if detached else session.take_feedback()
+    assert feedback["status"] == "OK"
+    if operation == "empty_search":
+        assert feedback["windows"] == []
+    else:
+        assert "\ufffd" in feedback["windows"][0]["text"]
+        assert feedback["windows"][0]["receipt_id"] is None
+    assert (not state[1]) if detached else (not session._pending)
+    initial = (session.revalidate_detached(state)[0] if detached
+               else session.prepare_delivery(feedback, "before", True))
+    assert initial["status"] == "OK"
+    updated = observation.model_copy(
+        update={"payload": {"config_epoch": "e1", "state_epoch": "new"}},
+    )
+    assert session._epoch(observation) == session._epoch(updated)
+    replace_observation(store, updated)
+    checked = (session.revalidate_detached(state)[0] if detached
+               else session.prepare_delivery(feedback, "after", True))
+    assert checked["status"] == "REJECTED"
+    assert checked["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+    assert "windows" not in checked
+
+
+@pytest.mark.parametrize("change", ["metadata", "epoch"])
+def test_retain_rejects_changed_source_version(archive, change):
+    record, access, store, case = archive
+    observation = record("obs:version", b"alpha beta gamma")
+    session = access()
+    window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
+    if change == "metadata":
+        ref = observation.raw_output_refs[0].model_copy(update={"capture_complete": False})
+        updated = observation.model_copy(update={"raw_output_refs": (ref,)})
+    else:
+        updated = observation.model_copy(update={"payload": {"config_epoch": "e2"}})
+    replace_observation(store, updated)
+    assert retain(session, window["receipt_id"])["code"] == "EVIDENCE_RECEIPT_SOURCE_CHANGED"
+    with store.transaction(write=False) as tx:
+        assert not tx.spans(case.case_id)
+
+
 def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
     record, access, store, _ = archive
     observation = record("obs:hint", b"alpha beta gamma")
@@ -108,6 +202,7 @@ def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
     session = access()
     assert session.archived_stdout_hint(observation_id) == {
         "observation_ids": [observation_id], "stream": "stdout", "captured_bytes": 16,
+        "truncated": False, "capture_complete": True,
     }
     assert not session.receipts
     assert access(allow_text=False).archived_stdout_hint(observation_id) is None
