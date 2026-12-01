@@ -2398,7 +2398,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     mode, tmp_path, monkeypatch, fake_docker,
 ) -> None:
     from anthill.case.application import DEFAULT_QUOTAS
-    from anthill.contracts.scoping import ScopingTurn
 
     data = scenario(present=False)
     data["inspect"] = {"by_target": {f"clab-{LAB}-isp": {"stdout": inspect_row("isp")}}}
@@ -2429,6 +2428,21 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     calls = child_rounds = 0
 
     class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            from json import loads, dumps
+            payload = loads(messages[-1]["content"])
+            self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
+                for row in reversed(messages[:-1]) if row.get("role") == "tool"
+                and loads(row["content"]).get("evidence_access_feedback") is not None), None)
+            result = await self.propose(role, instructions, payload, dict)
+            name, data = next(iter(result.items()))
+            if name == "inspect_evidence":
+                data = {"request": data}
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call-{child_rounds}", "type": "function",
+                "function": {"name": name, "arguments": dumps(data)},
+            }]}
+
         def remaining_calls(self) -> int:
             return (4 if mode == "reserve-diagnosis" else 50) - calls
 
@@ -2438,7 +2452,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             nonlocal calls, child_rounds
             calls += 1
             assert isinstance(payload, dict)
-            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+            if role == "diagnosis.scoping" and schema is not dict:
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
@@ -2464,8 +2478,8 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                             "operation": "search", "observation_ids": ["obs:guessed"],
                             "stream": "stdout", "query": "secret",
                         }})
-                    assert ctx.evidence_access_feedback["code"] == "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"
-                    assert "windows" not in ctx.evidence_access_feedback
+                    assert self.tool_feedback["code"] == "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"
+                    assert "windows" not in self.tool_feedback
                 elif mode == "bad-relation":
                     if child_rounds == 2:
                         issue = payload["admission_feedback"]
@@ -2564,7 +2578,6 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
 ) -> None:
 
     from anthill.case.application import DEFAULT_QUOTAS
-    from anthill.contracts.scoping import ScopingTurn
 
     old = "interface eth1\n! original sample\n"
     fresh = "interface eth1\n! refreshed sample\n"
@@ -2593,12 +2606,27 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     }
 
     class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            from json import loads, dumps
+            payload = loads(messages[-1]["content"])
+            self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
+                for row in reversed(messages[:-1]) if row.get("role") == "tool"
+                and loads(row["content"]).get("evidence_access_feedback") is not None), None)
+            result = await self.propose(role, instructions, payload, dict)
+            name, data = next(iter(result.items()))
+            if name == "inspect_evidence":
+                data = {"request": data}
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call-{sum(invocations.values())}", "type": "function",
+                "function": {"name": name, "arguments": dumps(data)},
+            }]}
+
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
         ) -> T:
             nonlocal old_observation
             assert isinstance(payload, dict)
-            if role == "diagnosis.scoping" and schema is not ScopingTurn:
+            if role == "diagnosis.scoping" and schema is not dict:
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             ctx = ContextPack.model_validate(payload["context_pack"])
             if role == "diagnosis.scoping":
@@ -2616,7 +2644,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                         "observation_ids": [old_observation], "stream": "stdout",
                     }})
                 if len(invocations) == 1 and current == 2:
-                    assert ctx.evidence_access_feedback["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
+                    assert self.tool_feedback["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
                     data["exec"] = {"stdout": fresh}
                     fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"read_network": read | {

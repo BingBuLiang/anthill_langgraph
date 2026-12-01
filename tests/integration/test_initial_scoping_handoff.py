@@ -19,7 +19,6 @@ from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.scoping import ScopingTurn
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 from anthill.network.containerlab import ContainerlabTopology
 from anthill.network.environment import LabEnvironment
@@ -59,10 +58,34 @@ class Model:
         self.roles = []
         self.first_gda = None
         self.structured_turns = []
+        self.tool_feedback = None
+
+    async def propose_tools(self, role, instructions, messages, tools):
+        from json import loads
+        payload = loads(messages[-1]["content"])
+        self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
+            for row in reversed(messages[:-1]) if row.get("role") == "tool"
+            and loads(row["content"]).get("evidence_access_feedback") is not None), None)
+        self.roles.append(role)
+        self.structured_turns.append(payload)
+        proposal = next(self.scoping)
+        result = proposal(payload) if callable(proposal) else proposal
+        result = await result if isawaitable(result) else result
+        if "kind" in result:
+            name = result["kind"].lower()
+            args = {key: value for key, value in result.items() if key != "kind"}
+        else:
+            name, args = next(iter(result.items()))
+            if name == "inspect_evidence":
+                args = {"request": args}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": f"call-{len(self.structured_turns)}", "type": "function",
+            "function": {"name": name, "arguments": dumps(args)},
+        }]}
 
     async def propose(self, role, instructions, payload, schema):
         self.roles.append(role)
-        if role == "diagnosis.scoping" and schema is not ScopingTurn:
+        if role == "diagnosis.scoping":
             proposal = {
                 "scope_prior": {
                     "observation_targets": ["CE"],
@@ -81,16 +104,11 @@ class Model:
                     ]
                 }
             return validate_scripted_turn(schema, payload, proposal)
-        if role == "diagnosis.scoping":
-            assert "Scoping Agent" in instructions
-            self.structured_turns.append(payload)
-            proposal = next(self.scoping)
-        else:
-            assert role == "diagnosis.general"
-            assert "General Diagnosis Agent" in instructions
-            if self.first_gda is None:
-                self.first_gda = payload
-            proposal = next(self.general)
+        assert role == "diagnosis.general"
+        assert "General Diagnosis Agent" in instructions
+        if self.first_gda is None:
+            self.first_gda = payload
+        proposal = next(self.general)
         result = proposal(payload) if callable(proposal) else proposal
         return validate_scripted_turn(schema, payload, await result if isawaitable(result) else result)
 
@@ -188,14 +206,53 @@ def save_capture(path, model, result):
     )
 
 
-def test_turn_actions_are_exclusive():
-    with pytest.raises(ValueError):
-        ScopingTurn.model_validate(
-            {
-                "read_network": BGP_READ,
-                "load_skill": {"skill_id": "diagnostic.ospf"},
-            }
-        )
+async def test_native_reuse_at_read_limit_and_reject_new_read(tmp_path, monkeypatch, fake_docker):
+    def finish(payload):
+        assert payload["remaining_network_reads"] == 0
+        assert payload["admission_feedback"]["code"] == "SCOPING_NETWORK_READ_LIMIT"
+        return {"return_result": {"unresolved": ["Peer path"]}}
+
+    different = {**BGP_READ, "scope": {"vrf": "other", "afi_safi": "ipv4"}}
+    model = Model([{"read_network": BGP_READ}, {"read_network": BGP_READ},
+                   {"read_network": different}, finish])
+    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
+                             limits=InitialScopingLimits(max_reads=1, max_no_progress=3))
+    turns = event_rows(result, "scoping_turn")
+    assert [row["status"] for row in turns] == ["EXECUTED", "EXECUTED", "REJECTED", "ACCEPTED"]
+    assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
+
+
+async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch, fake_docker):
+    class NativeModel(Model):
+        def __init__(self):
+            super().__init__([])
+            self.messages = []
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from json import loads
+            self.messages.append((list(messages), tools))
+            payload = loads(messages[-1]["content"])
+            if len(self.messages) == 1:
+                assert "read_network" in {item["function"]["name"] for item in tools}
+                name, args = "read_network", BGP_READ
+            else:
+                assert messages[-2]["role"] == "tool"
+                assert messages[-2]["tool_call_id"] == "call-1"
+                evidence = payload["context_pack"]["evidence_summary"][0]
+                name, args = "return_result", {
+                    "summary": "A peer was observed.",
+                    "evidence_refs": [evidence["evidence_id"]],
+                    "unresolved": ["Peer path remains unknown."],
+                }
+            return {"role": "assistant", "content": None, "reasoning_content": "reasoning",
+                    "tool_calls": [{"id": f"call-{len(self.messages)}", "type": "function",
+                                    "function": {"name": name, "arguments": dumps(args)}}]}
+
+    model = NativeModel()
+    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
+    assert model.messages[1][0][-3]["reasoning_content"] == "reasoning"
+    assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "A peer was observed."
+    assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
 
 
 async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_docker):
@@ -291,13 +348,13 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         }
 
     def retain(payload):
-        window = payload["context_pack"]["evidence_access_feedback"]["windows"][0]
+        window = model.tool_feedback["windows"][0]
         assert window["text"] == RAW
         return {"inspect_evidence": {"operation": "retain", "receipt_id": window["receipt_id"]}}
 
     def finish(payload):
         pack = payload["context_pack"]
-        span = pack["evidence_access_feedback"]["span"]["span_id"]
+        span = model.tool_feedback["span"]["span_id"]
         return {
             "return_result": {
                 "summary": "CE reports OSPF peer 10.0.0.2 in Init/DROther on eth0.",
@@ -471,7 +528,7 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
 
 async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_docker):
     def bad_command(payload):
-        assert payload["admission_feedback"]["code"] == "SCOPING_READ_OUTSIDE_BOUNDARY"
+        assert payload["admission_feedback"]["code"] == "SCOPING_INVALID_MODEL_OUTPUT"
         return {"read_cli": {"device": "CE", "command": "configure terminal", "purpose": "Denied"}}
 
     def reject_summary(payload):
@@ -808,7 +865,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         }
 
     def stop(payload):
-        assert payload["context_pack"]["evidence_access_feedback"]["code"] == (
+        assert model.tool_feedback["code"] == (
             "MODEL_RAW_BYTES_EXHAUSTED"
         )
         return {"return_result": {"summary": "Raw budget reached.", "unresolved": ["Peer state"]}}

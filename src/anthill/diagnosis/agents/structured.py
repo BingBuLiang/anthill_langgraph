@@ -78,6 +78,9 @@ class MeteredStructuredModel:
             return f"deployment-ref:{sha256(value.encode()).hexdigest()[:24]}"
         return value
 
+    def project_payload(self, value: Any) -> Any:
+        return self._model_payload(value)
+
     def remaining_calls(self) -> int:
         local = self._budget.available(BudgetResource.LLM_CALL)
         backend = getattr(self._model, "remaining_calls", lambda: None)()
@@ -91,6 +94,27 @@ class MeteredStructuredModel:
         local = max(0.0, self._deadline - monotonic())
         backend = getattr(self._model, "remaining_seconds", lambda: None)()
         return local if backend is None else min(local, backend)
+
+    async def propose_tools(
+        self, role: str, instructions: str, messages: list[dict], tools: list[dict],
+    ) -> dict:
+        """Dispatch a native tool conversation through the case budget and projection."""
+        seconds = self.remaining_seconds()
+        if seconds <= 0:
+            raise ModelCallFailed("LLM_CASE_DEADLINE")
+        method = getattr(self._model, "propose_tools", None)
+        if method is None:
+            raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
+        if self._native_budget is None:
+            key = f"llm:{self._budget.used.get(BudgetResource.LLM_CALL, 0) + 1}"
+            quota = {BudgetResource.LLM_CALL: 1}
+            self._budget.reserve(key, quota)
+            self._budget.commit(key, quota)
+        try:
+            async with timeout(seconds):
+                return await method(role, instructions, self._model_payload(messages), tools)
+        except TimeoutError as exc:
+            raise ModelCallFailed("LLM_CASE_DEADLINE") from exc
 
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T],

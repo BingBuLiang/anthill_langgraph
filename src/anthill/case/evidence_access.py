@@ -429,6 +429,32 @@ class EvidenceAccess:
         feedback, self._feedback = self._feedback, None
         return feedback
 
+    def detach_feedback(
+        self,
+    ) -> tuple[dict[str, JsonValue], dict[str, Receipt], tuple[str, EvidenceAction, str, int] | None] | None:
+        """Detach one staged result so later accesses cannot overwrite its receipts."""
+        if self._feedback is None:
+            return None
+        state = (self._feedback, self._pending, self._feedback_origin)
+        self._feedback = None
+        self._pending = {}
+        self._feedback_origin = None
+        self._feedback_raw_ref = None
+        return state
+
+    def deliver_detached(
+        self, state: tuple[dict[str, JsonValue], dict[str, Receipt],
+                           tuple[str, EvidenceAction, str, int] | None], invocation: str,
+    ) -> None:
+        feedback, pending, origin = state
+        old_pending, old_origin = self._pending, self._feedback_origin
+        try:
+            self._pending = pending
+            self._feedback_origin = origin
+            self.delivered(feedback, invocation)
+        finally:
+            self._pending, self._feedback_origin = old_pending, old_origin
+
     def discard_feedback(self) -> None:
         self._pending.clear()
         self._feedback = None

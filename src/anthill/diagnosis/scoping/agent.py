@@ -56,7 +56,7 @@ from anthill.contracts.case import (
     TaskContract,
 )
 from anthill.contracts.scopes import ScopePrior
-from anthill.contracts.scoping import ScopingTurn
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.scoping.gaps import InterpretationGap
@@ -195,10 +195,12 @@ class ModelScopingAgent:
     def max_investigation_turns(self) -> int:
         return self._role.max_turns
 
-    async def investigate_turn(self, payload: object) -> ScopingTurn:
-        return await self._model.propose(
-            "diagnosis.scoping",
-            self._role.instructions,
-            payload,
-            ScopingTurn,
-        )
+    def project_payload(self, payload: object) -> object:
+        project = getattr(self._model, "project_payload", None)
+        return project(payload) if project is not None else payload
+
+    async def propose_tools(self, messages: list[dict], tools: list[dict]) -> dict:
+        method = getattr(self._model, "propose_tools", None)
+        if method is None:
+            raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
+        return await method("diagnosis.scoping", self._role.instructions, messages, tools)

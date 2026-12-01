@@ -234,10 +234,27 @@ class OpenAIStructuredModel:
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T:
         # The verifier owns its own assignment-level retry and dispatch accounting.
+        return await self._retry_call(role, instructions, payload, schema)
+
+    async def propose_tools(
+        self, role: str, instructions: str, messages: list[dict], tools: list[dict],
+    ) -> dict:
+        """Return the native assistant message, including tool calls and provider extensions.
+
+        `messages` contains the conversation after the system instructions. Tool results
+        must carry their original tool_call_id; replay the returned assistant message
+        unchanged, including reasoning_content when the provider supplies it.
+        """
+        return await self._retry_call(role, instructions, messages, None, tools=tools)
+
+    async def _retry_call(
+        self, role: str, instructions: str, payload: object, schema: type[BaseModel] | None,
+        *, tools: list[dict] | None = None,
+    ):
         retries = 0 if role == "diagnosis.verifier" else TRANSPORT_RETRIES
         for attempt in range(retries + 1):
             try:
-                return await self._propose_once(role, instructions, payload, schema)
+                return await self._propose_once(role, instructions, payload, schema, tools=tools)
             except ModelCallFailed as exc:
                 delay = 2 ** attempt
                 if (
@@ -253,9 +270,10 @@ class OpenAIStructuredModel:
                 await sleep(delay)
         raise AssertionError("unreachable")
 
-    async def _propose_once[T: BaseModel](
-        self, role: str, instructions: str, payload: object, schema: type[T]
-    ) -> T:
+    async def _propose_once(
+        self, role: str, instructions: str, payload: object, schema: type[BaseModel] | None,
+        *, tools: list[dict] | None = None,
+    ):
         try:
             import httpx
             from openai import (
@@ -332,11 +350,14 @@ class OpenAIStructuredModel:
                             "feedback": _compact_verification_feedback(payload.get("feedback")),
                         }
                 content = to_json(payload)
-                wire_schema = _compact_schema(schema.model_json_schema())
+                wire_schema = _compact_schema(schema.model_json_schema()) if schema else tools
                 schema_json = json.dumps(wire_schema, separators=(",", ":"))
-                system = instructions + "\nOutput JSON Schema:\n" + schema_json
+                system = (
+                    instructions + "\nOutput JSON Schema:\n" + schema_json if schema else instructions
+                )
                 system_bytes = system.encode()
-                if len(content) + len(system_bytes) > MAX_INPUT_BYTES:
+                tool_bytes = schema_json.encode() if tools is not None else b""
+                if len(content) + len(system_bytes) + len(tool_bytes) > MAX_INPUT_BYTES:
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
                 if self.remaining_seconds() <= 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
@@ -366,14 +387,17 @@ class OpenAIStructuredModel:
                 self._trace.append("llm_started", {
                     **binding, "role": role, "model": definition.model,
                     "role_version": definition.definition_version,
-                    "input_sha256": sha256(system_bytes + b"\0" + content).hexdigest(),
+                    "input_sha256": sha256(
+                        system_bytes + b"\0" + content + (b"\0" + tool_bytes if tools is not None else b"")
+                    ).hexdigest(),
                     "prompt_sha256": sha256(system_bytes).hexdigest(),
                     "schema_sha256": sha256(schema_json.encode()).hexdigest(),
                     "payload_sha256": sha256(content).hexdigest(),
                     "input_component_bytes": sizes,
                     "precharged": precharged,
                     "max_output_tokens": max_output_tokens,
-                    "response_format": "json_object", "temperature": temperature,
+                    "response_format": "json_object" if schema else "tools",
+                    "temperature": temperature,
                     "thinking_disabled": thinking_mode == "disabled",
                     "thinking_mode": thinking_mode,
                     "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
@@ -385,11 +409,15 @@ class OpenAIStructuredModel:
                     call.dispatched = True
                 completion = await client.chat.completions.create(
                     model=definition.model,
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": content.decode()},
-                    ],
-                    response_format={"type": "json_object"},
+                    messages=(
+                        [{"role": "system", "content": system}, *payload]
+                        if tools is not None else [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": content.decode()},
+                        ]
+                    ),
+                    response_format={"type": "json_object"} if schema else NOT_GIVEN,
+                    tools=tools if tools is not None else NOT_GIVEN,
                     max_tokens=max_output_tokens,
                     temperature=NOT_GIVEN if temperature is None else temperature,
                     extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,
@@ -401,6 +429,16 @@ class OpenAIStructuredModel:
             choice = completion.choices[0] if completion.choices else None
             finish_reason = choice.finish_reason if choice is not None else None
             raw = choice.message.content if choice is not None else None
+            if tools is not None:
+                if (choice is None or finish_reason not in {"stop", "tool_calls"}
+                        or getattr(choice.message, "refusal", None)
+                        or (finish_reason == "tool_calls" and not choice.message.tool_calls)):
+                    raise ModelCallFailed(
+                        "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
+                        retryable=finish_reason in {None, "stop"},
+                    )
+                outcome = "VALIDATED"
+                return choice.message.model_dump(exclude_unset=True, exclude_none=True)
             if finish_reason != "stop" or not raw or getattr(choice.message, "refusal", None):
                 raise ModelCallFailed(
                     "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",

@@ -1,0 +1,64 @@
+import json
+from time import monotonic
+
+import httpx
+import openai
+
+from anthill.case.budget import BudgetLedger
+from anthill.contracts.enums import BudgetResource
+from anthill.diagnosis.agents.structured import MeteredStructuredModel
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+
+
+class Trace:
+    case_id = "case"
+
+    def __init__(self):
+        self.events = []
+
+    def append(self, kind, payload):
+        self.events.append((kind, payload))
+
+
+async def test_native_tool_roundtrip_and_budget(monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        message = (
+            {"role": "assistant", "content": None, "reasoning_content": "thinking",
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                 "name": "read", "arguments": '{"device":"r1"}'}}]}
+            if len(requests) == 1 else {"role": "assistant", "content": "done"}
+        )
+        return httpx.Response(200, json={"id": "result", "object": "chat.completion",
+            "created": 1, "model": "model", "choices": [{"index": 0,
+                "finish_reason": "tool_calls" if len(requests) == 1 else "stop",
+                "message": message}], "usage": {"prompt_tokens": 1,
+                    "completion_tokens": 2, "total_tokens": 3}})
+
+    real_client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real_client(
+        **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    trace = Trace()
+    backend = OpenAIStructuredModel(trace, api_key="key", base_url="https://api.deepseek.com",
+                                    model="model")
+    budget = BudgetLedger({BudgetResource.LLM_CALL: 3})
+    model = MeteredStructuredModel(backend, budget, monotonic() + 60, None)
+    messages = [{"role": "user", "content": "inspect"}]
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {
+        "type": "object", "properties": {"device": {"type": "string"}}}}}]
+    assistant = await model.propose_tools("diagnosis.scoping", "instructions", messages, tools)
+    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert assistant["reasoning_content"] == "thinking"
+    messages += [assistant, {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    result = await model.propose_tools("diagnosis.scoping", "instructions", messages, tools)
+    assert result["content"] == "done"
+    assert requests[1]["messages"][2:] == messages[1:]
+    assert requests[0]["tools"] == tools
+    assert "response_format" not in requests[0]
+    assert requests[0]["thinking"] == {"type": "enabled"}
+    assert requests[0]["max_tokens"] == 16000
+    assert budget.available(BudgetResource.LLM_CALL) == 1
+    assert [kind for kind, _ in trace.events] == ["llm_started", "llm_finished"] * 2
+    assert trace.events[1][1]["finish_reason"] == "tool_calls"

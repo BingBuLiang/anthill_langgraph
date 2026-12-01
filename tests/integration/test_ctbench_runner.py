@@ -15,7 +15,6 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.scoping import ScopingTurn
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 
@@ -111,12 +110,6 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
 
     async def propose(self, role, _instructions, payload, schema):
         if role == "diagnosis.scoping":
-            if schema is ScopingTurn:
-                assert not payload["context_pack"].get("knowledge_slices")
-                return schema.model_validate({
-                    "kind": "RETURN_RESULT", "summary": "Path needs investigation.",
-                    "unresolved": ["Next-hop forwarding"],
-                })
             return schema.model_validate({})
         turns.append(payload)
         step = len(turns)
@@ -142,8 +135,22 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         }[step]
         return schema.model_validate({"action": action})
 
+    async def propose_tools(self, role, _instructions, messages, tools):
+        payload = json.loads(messages[-1]["content"])
+        assert role == "diagnosis.scoping"
+        assert not payload["context_pack"].get("knowledge_slices")
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "scoping-result", "type": "function", "function": {
+                "name": "return_result", "arguments": json.dumps({
+                    "summary": "Path needs investigation.",
+                    "unresolved": ["Next-hop forwarding"],
+                }),
+            },
+        }]}
+
     monkeypatch.setattr(runner.CTBenchClient, "request", replay)
     monkeypatch.setattr(runner.CTBenchModel, "propose", propose)
+    monkeypatch.setattr(runner.CTBenchModel, "propose_tools", propose_tools)
     args = Namespace(input=source, server="http://127.0.0.1:8037", timeout=10,
                      probe=None, model=None, state_db=None)
     assert await runner.run(

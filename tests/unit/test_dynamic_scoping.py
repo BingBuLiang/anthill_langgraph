@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from anthill.case.orchestration.dynamic_scoping import derive_path_goal, scoping_goal_key
 from anthill.contracts.enums import NextAction
-from anthill.contracts.scoping import ScopingGoal, ScopingTurn
+from anthill.contracts.scoping import ScopingGoal, ScopingReturnResult
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
 
@@ -55,8 +55,6 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
 
 
 @pytest.mark.parametrize("payload", [
-    {"delegate_scoping": goal()},
-    {"conclude": {"anchor": "CE"}},
     {"kind": "RETURN_RESULT", "summary": "Empty result.", "unresolved": []},
     {"kind": "RETURN_RESULT", "summary": "Unknown validity", "unresolved": ["Which VLAN?"],
         "answered": True, "relation_refs": ["R1"],
@@ -70,37 +68,9 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
         }],
     },
 ])
-def test_scoping_rejects_recursive_dispatch_rca_and_unsupported_results(payload):
+def test_scoping_rejects_unsupported_results(payload):
     with pytest.raises(ValidationError):
-        ScopingTurn.model_validate(payload)
-
-
-@pytest.mark.parametrize("payload", [
-    {"kind": "READ_NETWORK", "device": "CE", "operation": "READ_LLDP_NEIGHBORS",
-     "purpose": "Adjacency"},
-    {"kind": "READ_CLI", "device": "CE", "command": "show version", "purpose": "Inventory"},
-    {"kind": "LOAD_SKILL", "skill_id": "diagnostic.ospf"},
-    {"kind": "INSPECT_EVIDENCE", "request": {"operation": "list_observations"}},
-    {"kind": "RETURN_RESULT", "summary": "Still unknown", "unresolved": ["Adjacency"]},
-    {"kind": "RETURN_RESULT", "suggested_next_steps": ["Inspect an authorized LLDP snapshot."]},
-])
-def test_scoping_accepts_each_kind(payload):
-    turn = ScopingTurn.model_validate(payload)
-    assert turn.model_dump(mode="json")["kind"] == payload["kind"]
-    assert ScopingTurn.model_json_schema()["discriminator"]["propertyName"] == "kind"
-
-
-@pytest.mark.parametrize("payload", [
-    {},
-    {"kind": "UNKNOWN"},
-    {"read_network": {"device": "CE"}},
-    {"kind": "LOAD_SKILL", "skill_id": "diagnostic.ospf", "return_result": {"summary": "x"}},
-    {"kind": "READ_CLI", "device": "CE", "command": "show version", "purpose": "Inventory",
-     "operation": "READ_LLDP_NEIGHBORS"},
-])
-def test_scoping_rejects_missing_unknown_legacy_and_combined_actions(payload):
-    with pytest.raises(ValidationError):
-        ScopingTurn.model_validate(payload)
+        ScopingReturnResult.model_validate(payload)
 
 
 def test_unrelated_relation_cannot_answer_a_structural_goal():

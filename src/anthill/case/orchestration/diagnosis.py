@@ -3029,7 +3029,7 @@ async def run_diagnosis(
             })
 
         async def child_read(
-            read: DiagnosisReadProposal | CliReadProposal,
+            read: DiagnosisReadProposal | CliReadProposal, allow_new_read: bool,
         ) -> tuple[bool, JsonValue | None]:
             nonlocal case
             context = child_pack()
@@ -3059,6 +3059,9 @@ async def run_diagnosis(
                         "reason": text,
                     }
                 return False, issue
+            if not allow_new_read and admitted.reused_from is None:
+                return False, {"stage": "HOST_ADMISSION", "code": "SCOPING_NETWORK_READ_LIMIT",
+                               "reason": "SCOPING_NETWORK_READ_LIMIT"}
             successor = case.advance(CaseStatus.RUNNING)
 
             def reserve(tx: DomainTransaction) -> None:

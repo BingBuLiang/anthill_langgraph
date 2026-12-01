@@ -91,8 +91,8 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "what additional knowledge about the network environment" in instructions.lower()
-    assert "Do not complete it by conjecture" in instructions
+    assert "what additional structural knowledge" in instructions.lower()
+    assert "without inventing path segments" in instructions
     for leaked_detail in (
         "two peers",
         "peer's real interface address",
@@ -107,7 +107,6 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 @pytest.mark.asyncio
 async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
     from anthill.case.interpretation import draft_interpretation
-    from anthill.contracts.scoping import ScopingTurn
     from anthill.diagnosis.scoping.agent import (
         ModelScopingAgent,
         ScopingAgentProposal,
@@ -119,13 +118,11 @@ async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
     class Model:
         async def propose(self, role, instructions, payload, schema):
             captured.append(instructions)
-            if schema is ScopingAgentProposal:
-                return ScopingAgentProposal()
-            return ScopingTurn.model_validate({
-                "kind": "RETURN_RESULT",
-                "summary": "Established the reported object and remaining structural gaps.",
-                "unresolved": ["Peer endpoint"],
-            })
+            return ScopingAgentProposal()
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            captured.append(instructions)
+            return {"role": "assistant", "tool_calls": []}
 
     agent = ModelScopingAgent(Model())
     await agent.interpret(ScopingAgentRequest(
@@ -135,7 +132,7 @@ async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
         known_devices=("CORE_SW_01",),
         readable_devices=("CORE_SW_01",),
     ))
-    await agent.investigate_turn({"question": "What adjacent devices share VLAN 120?"})
+    await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
     packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
     assert captured == [packaged, packaged]
 

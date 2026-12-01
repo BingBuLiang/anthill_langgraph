@@ -1,0 +1,397 @@
+"""Controlled native Scoping orchestration without GDA/HVA or live network."""
+import json
+from datetime import UTC, datetime
+
+import pytest
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits, investigate_structure
+from anthill.contracts.case import DiagnosisGoal
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.context_pack import (
+    ContextEpochs, ContextPack, EpochMatch, EvidenceSummary, PackContextNeeds,
+    PackNetworkContext, PackScope, PackTaskConstraints,
+)
+from anthill.contracts.enums import BudgetResource, CoverageCompleteness, EvidenceOrigin, NegativeProofStatus, ObjectType
+from anthill.contracts.evidence import Coverage, VersionAnchor
+from anthill.contracts.scopes import ScopeReadiness
+from anthill.contracts.scoping import ScopingGoal
+from anthill.diagnosis.scoping.agent import ModelScopingAgent
+
+OP = "READ_BGP_PEER_STATUS"
+READ = {"device": "CE", "operation": OP, "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Inspect peer"}
+
+
+def context(*, evidence=False, operations=None):
+    summary = ()
+    if evidence:
+        summary = (EvidenceSummary(
+            evidence_id="ev:existing", observation_id="obs:existing", subject_key="CE:bgp",
+            origin=EvidenceOrigin.OBSERVED_STATE,
+            coverage=Coverage(domain="CE:bgp", completeness=CoverageCompleteness.PARTIAL,
+                              negative_proof=NegativeProofStatus.UNKNOWN),
+            version=VersionAnchor(config_epoch="config:1", state_epoch="state:1", observed_at=datetime(2026, 1, 1, tzinfo=UTC)),
+            epoch_match=EpochMatch.MATCH, active=True, parser_version="test", semantic_model_version="test",
+            fact={"peers": [{"peer": "192.0.2.2", "state": "Established"}]},
+        ),)
+    return ContextPack(
+        case_id="case:controlled", diagnosis_goal=DiagnosisGoal.single_symptom("route unavailable"),
+        task_constraints=PackTaskConstraints(revision=0, readable_devices=("CE",), denied_read_devices=("ISP",),
+            excluded_fault_targets=(), allowed_operations=(OP,), denied_operations=()),
+        investigation_scope=PackScope(scope_id="scope:1", revision=0, readiness=ScopeReadiness.READY,
+            readiness_detail="", observation_targets=("CE",), fault_search_targets=("CE",),
+            frontier_targets=(), protocol_domains=(), candidate_domains=()),
+        target_epochs=ContextEpochs(config_epoch="config:1", state_epoch="state:1"),
+        network_context=PackNetworkContext(revision=0, relevant_relations=()),
+        context_needs=PackContextNeeds(revision=0), evidence_summary=summary, finding_summary=(),
+        available_capabilities=(), budget_stage="VERIFICATION", remaining_budget={},
+        authorized_investigation={"network_read_operations_by_device": operations if operations is not None else {"CE": [OP]}},
+    )
+
+
+class ScriptedNativeModel:
+    def __init__(self, steps):
+        self.steps = iter(steps)
+        self.rounds = []
+
+    async def propose_tools(self, role, instructions, messages, tools):
+        assert role == "diagnosis.scoping"
+        self.rounds.append((list(messages), tools))
+        name, args = next(self.steps)(messages, tools)
+        return {"role": "assistant", "content": None, "tool_calls": [{"id": f"call-{len(self.rounds)}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+def tool_names(tools):
+    return {tool["function"]["name"] for tool in tools}
+
+
+def invoke(name, args):
+    return lambda messages, tools: (name, args)
+
+
+async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8, read_with_budget=False, ledger=None, max_turns=4):
+    events = []
+    goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),),
+        structural_unknowns=("Which peer?",), expected_result="Peer evidence", boundary_devices=("CE",))
+    async def dispatch(proposal, allow_new):
+        if read_with_budget:
+            return await read(proposal, allow_new)
+        return await read(proposal)
+
+    result = await investigate_structure(
+        agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
+        read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
+        budget=ledger if ledger is not None else BudgetLedger({BudgetResource.NETWORK_READ: read_budget}),
+        active_evidence_ids=lambda: frozenset(row.evidence_id for row in pack.evidence_summary),
+        remaining_calls=lambda: 20, seconds=lambda: 30,
+        audit=lambda name, data: events.append((name, data)),
+        limits=InitialScopingLimits(max_turns=max_turns, max_no_progress=max_no_progress),
+    )
+    return result, events
+
+
+async def test_parallel_tool_calls_execute_and_preserve_complete_history():
+    class ParallelModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.calls += 1
+            assert role == "diagnosis.scoping"
+            if self.calls == 1:
+                return {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "first", "type": "function", "function": {"name": "read_network", "arguments": json.dumps(READ)}},
+                    {"id": "second", "type": "function", "function": {"name": "read_network", "arguments": json.dumps(READ)}},
+                ]}
+            assert [row["role"] for row in messages] == ["assistant", "tool", "tool", "user"]
+            assert [call["id"] for call in messages[0]["tool_calls"]] == ["first", "second"]
+            assert [row["tool_call_id"] for row in messages[1:3]] == ["first", "second"]
+            assert all(json.loads(row["content"])["status"] == "executed" for row in messages[1:3])
+            assert json.loads(messages[-1]["content"])["admission_feedback"] is None
+            return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+
+    seen = []
+    async def read(proposal):
+        seen.append(proposal.device)
+        return True, None
+
+    model = ParallelModel()
+    (returned, stop, calls), events = await exercise(context(), model, read)
+    assert seen == ["CE", "CE"]
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
+    assert [e[1]["status"] for e in events if e[0] == "scoping_turn"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
+
+
+async def test_batch_revalidates_calls_and_read_budget():
+    ledger = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    seen = []
+
+    class BatchModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                def call(id, args):
+                    return {"id": id, "type": "function", "function": {
+                        "name": "read_network", "arguments": json.dumps(args)}}
+                return {"role": "assistant", "tool_calls": [
+                    call("unauthorized", {**READ, "device": "ISP"}),
+                    call("first", READ), call("second", READ),
+                ]}
+            responses = messages[-4:-1]
+            assert [row["tool_call_id"] for row in responses] == ["unauthorized", "first", "second"]
+            assert "authorized" in json.loads(responses[0]["content"])["error"]
+            assert json.loads(responses[1]["content"])["status"] == "executed"
+            assert json.loads(responses[2]["content"])["feedback"]["code"] == "NO_BUDGET"
+            return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
+                "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+
+    async def read(proposal, allow_new):
+        seen.append(allow_new)
+        if not allow_new:
+            return False, {"code": "NO_BUDGET"}
+        ledger.reserve("read", {BudgetResource.NETWORK_READ: 1})
+        ledger.commit("read", {BudgetResource.NETWORK_READ: 1})
+        return True, None
+
+    (returned, stop, calls), _ = await exercise(context(), BatchModel(), read,
+        read_with_budget=True, ledger=ledger)
+    assert seen == [True, False]
+    assert ledger.used[BudgetResource.NETWORK_READ] == 1
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
+
+
+async def test_batch_failure_and_return_stops_later_calls():
+    class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            def call(id, name, args):
+                return {"id": id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            return {"role": "assistant", "tool_calls": [call("failure", "read_network", READ),
+                call("done", "return_result", {"unresolved": ["Peer"]}),
+                call("after", "read_network", READ)]}
+
+    seen = []
+    async def read(proposal):
+        seen.append(proposal.device)
+        return False, {"code": "READ_FAILED"}
+
+    (returned, stop, calls), events = await exercise(context(), Model(), read)
+    assert seen == ["CE"] and stop == "RETURN_RESULT" and calls == 1
+    assert returned.unresolved == ("Peer",)
+    assert [event[1]["status"] for event in events if event[0] == "scoping_turn"] == ["REJECTED", "ACCEPTED"]
+
+
+async def test_batch_actions_do_not_increase_six_model_turn_limit():
+    class Model:
+        def __init__(self):
+            self.calls = 0
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.calls += 1
+            return {"role": "assistant", "tool_calls": [
+                {"id": f"{self.calls}-{i}", "type": "function", "function": {
+                    "name": "read_network", "arguments": json.dumps(READ)}} for i in range(2)]}
+    model = Model()
+    seen = []
+    async def read(proposal):
+        seen.append(proposal.device)
+        return True, None
+    (_, stop, calls), _ = await exercise(context(), model, read, max_turns=6)
+    assert stop == "SCOPING_MODEL_TURN_LIMIT" and calls == model.calls == 6
+    assert len(seen) == 12
+
+
+async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_citations():
+    current = [context()]
+    fresh = context(evidence=True).evidence_summary[0].model_copy(update={"evidence_id": "ev:new"})
+    ledger = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.EVIDENCE_ACCESS: 2})
+
+    class Access:
+        def __init__(self):
+            self.staged = None
+            self.deliveries = []
+            self.rejection_code = None
+        def take_feedback(self):
+            return None
+        def available(self, resource):
+            return ledger.available(resource)
+        def spans(self, **kwargs):
+            return ()
+        def delivered_span(self, *args, **kwargs):
+            return False
+        def delivered(self, *args):
+            pass
+        def execute(self, request):
+            number = len(ledger.completed) + 1
+            ledger.reserve(str(number), {BudgetResource.EVIDENCE_ACCESS: 1})
+            ledger.commit(str(number), {BudgetResource.EVIDENCE_ACCESS: 1})
+            self.staged = ({"status": "OK", "normalized_evidence": {"evidence_id": f"ev:{number}"},
+                            "active": True, "epoch_match": "MATCH"}, {}, None)
+            current[0] = current[0].model_copy(update={"evidence_summary": (fresh,)})
+            return True
+        def detach_feedback(self):
+            result, self.staged = self.staged, None
+            return result
+        def deliver_detached(self, state, invocation):
+            self.deliveries.append(state[0]["normalized_evidence"]["evidence_id"])
+
+    access = Access()
+    def call(id, name, args):
+        return {"id": id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    class Model:
+        def __init__(self):
+            self.calls = 0
+        async def propose_tools(self, role, instructions, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return {"role": "assistant", "tool_calls": [
+                    call("one", "inspect_evidence", {"request": {"operation": "get_evidence", "evidence_id": "ev:1"}}),
+                    call("two", "inspect_evidence", {"request": {"operation": "get_evidence", "evidence_id": "ev:2"}}),
+                    call("early", "return_result", {"evidence_refs": ["ev:new"]}),
+                ]}
+            assert access.deliveries == []
+            assert [json.loads(row["content"])["evidence_access_feedback"]["normalized_evidence"]["evidence_id"]
+                    for row in messages[1:3]] == ["ev:1", "ev:2"]
+            assert json.loads(messages[3]["content"])["feedback"]["code"] == "SCOPING_INVALID_EVIDENCE_REF"
+            return {"role": "assistant", "tool_calls": [call("done", "return_result", {"evidence_refs": ["ev:1", "ev:2"]})]}
+
+    goal = ScopingGoal(objective="Peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE,
+        identity={"device": "CE"}),), structural_unknowns=("Peer?",), expected_result="Peer", boundary_devices=("CE",))
+    returned, stop, calls = await investigate_structure(
+        agent=ModelScopingAgent(Model()), delegation_id="scope:test", goal=goal, pack=lambda: current[0],
+        read=lambda *_: None, load_skill=lambda _: (False, None), access=access, budget=ledger,
+        active_evidence_ids=lambda: frozenset({"ev:new", "ev:1", "ev:2"}),
+        remaining_calls=lambda: 20, seconds=lambda: 30, audit=lambda *_: None,
+        limits=InitialScopingLimits(max_turns=4, max_no_progress=3),
+    )
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.evidence_refs == ("ev:1", "ev:2")
+    assert access.deliveries == ["ev:1", "ev:2"]
+    assert ledger.used[BudgetResource.EVIDENCE_ACCESS] == 2
+
+
+async def test_zero_read_budget_still_returns_existing_evidence():
+    def finish(messages, tools):
+        payload = json.loads(messages[-1]["content"])
+        assert payload["remaining_network_reads"] == 0
+        assert payload["context_pack"]["evidence_summary"][0]["evidence_id"] == "ev:existing"
+        return "return_result", {"answered": True, "evidence_refs": ["ev:existing"]}
+
+    model = ScriptedNativeModel([finish])
+    (returned, stop, calls), _ = await exercise(context(evidence=True), model, no_read, read_budget=0)
+    assert stop == "RETURN_RESULT" and calls == 1 and returned.evidence_refs == ("ev:existing",)
+
+
+async def test_zero_budget_passes_reuse_only_flag_to_read_callback():
+    seen = []
+
+    async def reuse(proposal, allow_new):
+        seen.append((proposal.device, allow_new))
+        assert not allow_new
+        return True, {"code": "REUSED"}
+
+    def read_step(messages, tools):
+        assert json.loads(messages[-1]["content"])["remaining_network_reads"] == 0
+        assert "read_network" in tool_names(tools)
+        return "read_network", READ
+
+    def finish(messages, tools):
+        assert json.loads(messages[-2]["content"])["progress"] is True
+        return "return_result", {"evidence_refs": ["ev:existing"]}
+
+    model = ScriptedNativeModel([read_step, finish])
+    (returned, stop, calls), _ = await exercise(context(evidence=True), model, reuse,
+                                                  read_budget=0, read_with_budget=True)
+    assert seen == [("CE", False)] and stop == "RETURN_RESULT" and calls == 2
+    assert returned.evidence_refs == ("ev:existing",)
+
+
+async def no_read(_):
+    pytest.fail("network read must not be dispatched")
+
+
+async def test_native_messages_keep_one_projected_snapshot():
+    from time import monotonic
+    from anthill.diagnosis.agents.structured import MeteredStructuredModel
+
+    pack = context(evidence=True)
+    pack = pack.model_copy(update={"target_epochs": ContextEpochs(
+        config_epoch="clab:secret:config", state_epoch="clab:secret:state"),
+        "evidence_summary": (pack.evidence_summary[0].model_copy(update={"fact": {"large": "x" * 60000}}),)})
+    def step(messages, tools):
+        assert len(messages) <= 3
+        assert sum(message["role"] == "user" for message in messages) == 1
+        assert "clab:secret" not in json.dumps(messages)
+        assert len(json.dumps(messages).encode()) < 100_000
+        return "load_skill", {"query": "bgp"}
+    def finish(messages, tools):
+        step(messages, tools)
+        return "return_result", {"unresolved": ["Peer"]}
+    scripted = ScriptedNativeModel([step, step, step, finish])
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.LLM_CALL: 10})
+    model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
+    goal = ScopingGoal(objective="Peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE,
+        identity={"device": "CE"}),), structural_unknowns=("Peer?",), expected_result="Peer",
+        boundary_devices=("CE",))
+    returned, stop, calls = await investigate_structure(
+        agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
+        read=lambda *_: None, load_skill=lambda _: (True, None), access=None, budget=budget,
+        active_evidence_ids=lambda: frozenset(), remaining_calls=lambda: 20, seconds=lambda: 30,
+        audit=lambda *_: None, limits=InitialScopingLimits(max_turns=4),
+    )
+    assert stop == "RETURN_RESULT" and calls == 4 and returned.unresolved == ("Peer",)
+
+
+async def test_existing_evidence_is_cited_without_new_reads():
+    def finish(messages, tools):
+        payload = json.loads(messages[-1]["content"])
+        [row] = payload["context_pack"]["evidence_summary"]
+        assert row["evidence_id"] == "ev:existing" and row["fact"]["peers"][0]["state"] == "Established"
+        return "return_result", {"summary": "CE reports an established peer.", "answered": True, "evidence_refs": [row["evidence_id"]]}
+    model = ScriptedNativeModel([finish])
+    (returned, stop, calls), events = await exercise(context(evidence=True), model, no_read)
+    assert stop == "RETURN_RESULT" and calls == 1 and returned.evidence_refs == ("ev:existing",)
+    assert events[-1][1]["status"] == "ACCEPTED"
+
+
+async def test_failed_read_feedback_is_returned_to_native_model():
+    observed = []
+    async def read(proposal):
+        observed.append(proposal)
+        return False, {"code": "READ_FAILED", "reason": "controlled read failure"}
+    def finish(messages, tools):
+        reply = json.loads(messages[-2]["content"])
+        assert messages[-2]["tool_call_id"] == "call-1"
+        assert reply["status"] == "rejected" and reply["feedback"]["code"] == "READ_FAILED"
+        return "return_result", {"unresolved": ["Peer state"], "limitations": ["READ_FAILED"]}
+    model = ScriptedNativeModel([invoke("read_network", READ), finish])
+    (returned, stop, calls), _ = await exercise(context(), model, read)
+    assert len(observed) == 1 and stop == "RETURN_RESULT" and calls == 2
+    assert returned.unresolved == ("Peer state",) and returned.limitations == ("READ_FAILED",)
+    assert not returned.evidence_refs
+
+
+async def test_unavailable_view_is_not_exposed_or_dispatched():
+    def attempt(messages, tools):
+        assert "read_network" not in tool_names(tools)
+        return "read_network", READ
+    def finish(messages, tools):
+        assert "unavailable" in json.loads(messages[-2]["content"])["error"]
+        return "return_result", {"unresolved": ["Peer state"], "limitations": ["View unavailable"]}
+    model = ScriptedNativeModel([attempt, finish])
+    (returned, stop, calls), events = await exercise(context(operations={}), model, no_read)
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("View unavailable",)
+    assert events[1][1]["reason"]["code"] == "SCOPING_INVALID_MODEL_OUTPUT"
+
+
+async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
+    def attempt(messages, tools):
+        schema = next(t for t in tools if t["function"]["name"] == "read_network")["function"]["parameters"]
+        assert schema["properties"]["device"]["enum"] == ["CE"]
+        return "read_network", {**READ, "device": "ISP"}
+    def finish(messages, tools):
+        assert "authorized" in json.loads(messages[-2]["content"])["error"]
+        return "return_result", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
+    model = ScriptedNativeModel([attempt, finish])
+    (returned, stop, calls), _ = await exercise(context(), model, no_read)
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("ISP access denied",)

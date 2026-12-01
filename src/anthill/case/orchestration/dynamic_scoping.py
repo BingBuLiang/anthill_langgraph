@@ -3,7 +3,7 @@
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
-from json import dumps
+from json import dumps, loads
 from math import isfinite
 
 from pydantic import JsonValue
@@ -25,6 +25,9 @@ from anthill.contracts.scoping import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.diagnosis.scoping.native_tools import (
+    ScopingToolAvailability, scoping_native_action, scoping_native_tools,
+)
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 
@@ -159,6 +162,7 @@ def scoping_return_issue(
     retrieved: set[str],
     active: frozenset[str],
     prior_candidates: set[str],
+    delivered_spans: set[str] | None = None,
 ) -> dict[str, JsonValue] | None:
     relations = _eligible_relation_refs(context)
     candidates = {
@@ -182,7 +186,8 @@ def scoping_return_issue(
         ("SCOPING_INVALID_EVIDENCE_REF", "evidence_refs", evidence_refs - current, current,
          "Use current Evidence IDs in context_pack.evidence_summary or use INSPECT_EVIDENCE to retrieve Evidence."),
         ("SCOPING_INVALID_SPAN_REF", "span_refs",
-         {ref for ref in span_refs if access is None or not access.delivered_span(ref, substantive=True)},
+         {ref for ref in span_refs if access is None or not access.delivered_span(ref, substantive=True)
+          or (delivered_spans is not None and ref not in delivered_spans)},
          {row.span_id for row in context.retained_spans
           if access is not None and access.delivered_span(row.span_id, substantive=True)},
          "Use INSPECT_EVIDENCE and cite a current, delivered stdout window with substantive content."),
@@ -218,7 +223,7 @@ async def investigate_structure(
     delegation_id: str,
     goal: ScopingGoal,
     pack: Callable[[], ContextPack],
-    read: Callable[[DiagnosisReadProposal | CliReadProposal], Awaitable[tuple[bool, JsonValue | None]]],
+    read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[tuple[bool, JsonValue | None]]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     budget: BudgetLedger,
@@ -233,9 +238,11 @@ async def investigate_structure(
     devices = {name.upper() for name in goal.boundary_devices}
     no_progress = accesses = calls = 0
     feedback: JsonValue | None = None
+    messages: list[dict] = []
     observed = set(goal.observation_refs)
     retrieved: set[str] = set()
     prior_candidates: set[str] = set()
+    pending_deliveries = []
     max_rounds = limits.max_turns if limits else agent.max_investigation_turns
     max_reads = limits.max_reads if limits else MAX_READS
     max_accesses = limits.max_accesses if limits else MAX_ACCESSES
@@ -279,7 +286,7 @@ async def investigate_structure(
         })
         try:
             async with timeout(max(0, seconds())):
-                turn = await agent.investigate_turn({
+                payload = {
                     "delegation_id": delegation_id,
                     "mode": goal.mode,
                     "scoping_goal": goal.model_dump(mode="json", exclude_defaults=True),
@@ -300,7 +307,40 @@ async def investigate_structure(
                         "available investigation could resolve a material structural gap."
                     ),
                     "admission_feedback": feedback,
-                })
+                }
+                operations = context.authorized_investigation.get("network_read_operations_by_device", {})
+                device_operations = {
+                    name: frozenset(op for op in ops if op != "READ_CLI")
+                    for name, ops in operations.items() if ops
+                }
+                availability = ScopingToolAvailability(
+                    device_operations=device_operations,
+                    network_reads_available=True,
+                    cli_available=any("READ_CLI" in ops for ops in operations.values()),
+                    cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
+                    evidence_available=accesses_left > 0,
+                    relations_available=bool(access and getattr(access, "relations", None) is not None),
+                    path_available=bool(access and getattr(access, "path_query", None) is not None),
+                    skills_available=True,
+                )
+                # Preserve the complete latest tool exchange, including parallel calls.
+                last_assistant = next(
+                    (index for index in range(len(messages) - 1, -1, -1)
+                     if messages[index].get("role") == "assistant"),
+                    None,
+                )
+                messages = messages[last_assistant:] if last_assistant is not None else []
+                messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
+                assistant = await agent.propose_tools(messages, scoping_native_tools(availability))
+                messages.append(assistant)
+                tool_calls = assistant.get("tool_calls") or []
+                if not isinstance(tool_calls, list) or not tool_calls:
+                    messages.pop()
+                    raise ModelCallFailed("INVALID_MODEL_OUTPUT: expected tool calls")
+                ids = [item.get("id") if isinstance(item, dict) else None for item in tool_calls]
+                if any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids):
+                    messages.pop()
+                    raise ModelCallFailed("INVALID_MODEL_OUTPUT: missing or duplicate tool call id")
         except TimeoutError:
             return None, "SCOPING_DEADLINE", calls
         except BudgetExceeded:
@@ -320,8 +360,12 @@ async def investigate_structure(
             if no_progress >= max_no_progress:
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
+        pending_deliveries_for_refs = pending_deliveries
         if access:
             access.delivered(prepared, f"{delegation_id}:{calls}")
+            for state in pending_deliveries:
+                access.deliver_detached(state, f"{delegation_id}:{calls}")
+            pending_deliveries = []
         if context.knowledge_slices:
             audit("scoping_knowledge_delivered", {
                 "invocation": f"{delegation_id}:{calls}",
@@ -352,51 +396,128 @@ async def investigate_structure(
                         ref for row in rows if isinstance(row, dict)
                         and isinstance(ref := row.get("observation_id"), str)
                     )
-        progress = False
-        feedback = None
-        action = turn.root.kind
-        if action == "RETURN_RESULT":
-            result = turn.root
-            feedback = scoping_return_issue(
-                result, context, access, observed, retrieved, active_evidence_ids(), prior_candidates,
+        for state in pending_deliveries_for_refs:
+            batch_feedback = state[0]
+            normalized = batch_feedback.get("normalized_evidence")
+            if (isinstance(normalized, dict) and batch_feedback.get("active") is True
+                    and batch_feedback.get("epoch_match") == "MATCH"
+                    and isinstance(evidence_id := normalized.get("evidence_id"), str)):
+                retrieved.add(evidence_id)
+            expanded = batch_feedback.get("relation_group")
+            if isinstance(expanded, dict) and isinstance(sources := expanded.get("sources"), list):
+                prior_candidates.update(ref for row in sources if isinstance(row, dict)
+                    and row.get("candidate") and isinstance(ref := row.get("record_ref"), str))
+            for key in ("observations", "windows"):
+                rows = batch_feedback.get(key)
+                if isinstance(rows, list):
+                    observed.update(ref for row in rows if isinstance(row, dict)
+                                    and isinstance(ref := row.get("observation_id"), str))
+        delivered_context = context
+        delivered_spans = ({span.span_id for span in access.spans(limit=None)
+                            if access.delivered_span(span.span_id, substantive=True)} if access else set())
+        exposed_availability = availability
+        for tool_call in tool_calls:
+            if seconds() <= 0:
+                return None, "SCOPING_DEADLINE", calls
+            tool_id = tool_call["id"]
+            context = pack()
+            operations = context.authorized_investigation.get("network_read_operations_by_device", {})
+            reads_left = min(
+                max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
+                max(0, max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads)),
             )
-            if feedback is None:
-                audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
-                return result, "RETURN_RESULT", calls
-        elif action == "INSPECT_EVIDENCE":
-            if access is None:
-                feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
-            elif accesses_left <= 0:
-                feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
+            accesses_left = min(
+                access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
+                max(0, max_accesses - accesses),
+            )
+            availability = ScopingToolAvailability(
+                device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
+                                   for name, ops in operations.items() if ops},
+                network_reads_available=True,
+                cli_available=any("READ_CLI" in ops for ops in operations.values()),
+                cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
+                evidence_available=accesses_left > 0, skills_available=True,
+                relations_available=bool(access and getattr(access, "relations", None) is not None),
+                path_available=bool(access and getattr(access, "path_query", None) is not None),
+            )
+            progress = False
+            feedback = None
+            evidence_feedback = None
+            try:
+                function = tool_call.get("function")
+                if tool_call.get("type") != "function" or not isinstance(function, dict):
+                    raise ValueError("Invalid tool call type or function")
+                arguments = loads(function.get("arguments", ""))
+                if not isinstance(arguments, dict):
+                    raise ValueError("Tool arguments must be an object")
+                scoping_native_action(function.get("name", ""), arguments, exposed_availability)
+                turn = scoping_native_action(function.get("name", ""), arguments, availability)
+            except (ValueError, TypeError) as exc:
+                feedback = _scoping_issue("SCOPING_INVALID_MODEL_OUTPUT", reason=str(exc))
+                messages.append({"role": "tool", "tool_call_id": tool_id,
+                                 "content": dumps({"error": str(exc)})})
+                audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
+                no_progress += 1
+                if no_progress >= max_no_progress:
+                    return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
+                continue
+            action = turn.kind
+            if action == "RETURN_RESULT":
+                feedback = scoping_return_issue(
+                    turn, delivered_context, access, observed, retrieved, active_evidence_ids(), prior_candidates,
+                    delivered_spans,
+                )
+                if feedback is None:
+                    audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
+                    return turn, "RETURN_RESULT", calls
+            elif action == "INSPECT_EVIDENCE":
+                if access is None:
+                    feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
+                elif accesses_left <= 0:
+                    feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
+                else:
+                    accesses += 1
+                    progress = access.execute(turn.request)
+                    rejection = access.rejection_code
+                    feedback = None if rejection is None else _scoping_issue(rejection)
+                    state = access.detach_feedback()
+                    if state is not None:
+                        evidence_feedback = agent.project_payload(state[0])
+                        if isinstance(evidence_feedback, dict):
+                            pending_deliveries.append((evidence_feedback, state[1], state[2]))
+            elif action == "LOAD_SKILL":
+                proposal = SkillLoadProposal.model_validate(turn.model_dump(exclude={"kind"}))
+                progress, feedback = load_skill(proposal)
+                if isinstance(feedback, str):
+                    feedback = _scoping_issue(feedback)
             else:
-                accesses += 1
-                progress = access.execute(turn.root.request)
-                rejection = access.rejection_code
-                feedback = None if rejection is None else _scoping_issue(rejection)
-        elif action == "LOAD_SKILL":
-            proposal = SkillLoadProposal.model_validate(turn.root.model_dump(exclude={"kind"}))
-            progress, feedback = load_skill(proposal)
-            if isinstance(feedback, str):
-                feedback = _scoping_issue(feedback)
-        else:
-            proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
-            proposal = proposal_type.model_validate(turn.root.model_dump(exclude={"kind"}))
-            if proposal.device.upper() not in devices:
-                feedback = _scoping_issue("SCOPING_READ_OUTSIDE_BOUNDARY")
-            elif reads_left <= 0:
-                feedback = _scoping_issue("SCOPING_NETWORK_READ_LIMIT")
-            else:
-                progress, feedback = await read(proposal)
-                if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
-                    return None, "RAW_OUTPUT_ARCHIVE_FAILED", calls
-        audit("scoping_turn", {
-            "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
-            "reason": feedback, "progress": progress,
-        })
-        no_progress = 0 if progress else no_progress + 1
-        if no_progress >= max_no_progress:
-            stop = _issue_code(feedback) or "SCOPING_NO_PROGRESS"
-            return None, stop, calls
+                proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
+                proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
+                if proposal.device.upper() not in devices:
+                    feedback = _scoping_issue("SCOPING_READ_OUTSIDE_BOUNDARY")
+                else:
+                    try:
+                        async with timeout(max(0, seconds())):
+                            progress, feedback = await read(proposal, reads_left > 0)
+                    except TimeoutError:
+                        return None, "SCOPING_DEADLINE", calls
+                    if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
+                        return None, "RAW_OUTPUT_ARCHIVE_FAILED", calls
+            messages.append({
+                "role": "tool", "tool_call_id": tool_id,
+                "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
+                                  "feedback": feedback, "progress": progress,
+                                  **({"evidence_access_feedback": evidence_feedback}
+                                     if evidence_feedback is not None else {})}), ensure_ascii=False),
+            })
+            audit("scoping_turn", {
+                "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
+                "reason": feedback, "progress": progress,
+            })
+            no_progress = 0 if progress else no_progress + 1
+            if no_progress >= max_no_progress:
+                stop = _issue_code(feedback) or "SCOPING_NO_PROGRESS"
+                return None, stop, calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 

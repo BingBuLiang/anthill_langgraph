@@ -71,6 +71,40 @@ def read(session, oid, start, end):
                    byte_range=(start, end))
 
 
+def test_detached_feedback_preserves_each_window_until_delivery(archive):
+    record, open_access, _, _ = archive
+    record("obs:first", b"first substantive result")
+    record("obs:second", b"second substantive result")
+    session = open_access()
+    states = []
+    for oid in ("obs:first", "obs:second"):
+        assert session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": [oid],
+            "stream": "stdout", "byte_range": [0, 5]}))
+        states.append(session.detach_feedback())
+    ids = [state[0]["windows"][0]["receipt_id"] for state in states]
+    assert all(identity not in session.receipts for identity in ids)
+    for state in states:
+        session.deliver_detached(state, "scoping:2")
+    assert all(identity in session.receipts for identity in ids)
+    assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
+
+
+def test_detached_feedback_is_not_acknowledged_by_later_rejection(archive):
+    record, open_access, _, _ = archive
+    record("obs:first", b"first substantive result")
+    session = open_access()
+    assert session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:first"],
+        "stream": "stdout", "byte_range": [0, 5]}))
+    state = session.detach_feedback()
+    identity = state[0]["windows"][0]["receipt_id"]
+    assert not session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:missing"],
+        "stream": "stdout", "byte_range": [0, 5]}))
+    assert session.rejection_code is not None
+    assert identity not in session.receipts
+    session.deliver_detached(state, "scoping:2")
+    assert identity in session.receipts
+
+
 def test_inventory_paginates_committed_historical_sources(archive):
     record, open_access, _, _ = archive
     for index in range(14):

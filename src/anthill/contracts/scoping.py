@@ -1,9 +1,9 @@
 """Structured contracts for a bounded structural investigation."""
 
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
-from pydantic import Field, RootModel, model_validator
+from pydantic import Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
@@ -117,17 +117,6 @@ class ScopingLoadSkill(SkillLoadProposal):
 class ScopingInspectEvidence(StrictModel):
     kind: Literal["INSPECT_EVIDENCE"]
     request: EvidenceAction
-
-
-ScopingAction = Annotated[
-    ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill
-    | ScopingInspectEvidence | ScopingReturnResult,
-    Field(discriminator="kind"),
-]
-
-
-class ScopingTurn(RootModel[ScopingAction]):
-    """Exactly one kind-discriminated action per investigation turn."""
 
 
 class ScopingResult(StrictModel):
