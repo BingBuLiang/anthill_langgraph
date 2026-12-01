@@ -685,6 +685,7 @@ class GeneralDiagnosisAgent:
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisProposal | None = None
+        native_exchange: list[dict] = []
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
@@ -798,10 +799,7 @@ class GeneralDiagnosisAgent:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
                 carried = carry_evidence(evidence_feedback, f"diagnosis:{revision}")
-                turn = await self._model.propose(
-                    "diagnosis.general",
-                    self._instructions,
-                    {
+                payload = {
                         "decision_input": decision_input(pack),
                         **({"previously_delivered_windows": carried} if carried else {}),
                         "remaining_llm_calls": remaining,
@@ -827,9 +825,49 @@ class GeneralDiagnosisAgent:
                         "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                         "formal_verification_operations": sorted(verification_operations),
-                    },
-                    DiagnosisProposal,
-                )
+                    }
+                native = getattr(self._model, "supports_native_tools", None)
+                if native is None:
+                    native = callable(getattr(self._model, "propose_tools", None))
+                if native:
+                    from anthill.diagnosis.general_diagnosis.native_tools import (
+                        diagnosis_native_proposal,
+                        diagnosis_native_tools,
+                    )
+                    payload["context_pack"] = _compact_diagnosis_view(
+                        payload["context_pack"], payload["decision_input"],
+                    )
+                    payload["feedback"] = _compact_verification_feedback(payload["feedback"])
+                    from pydantic_core import to_json
+                    tools = diagnosis_native_tools(payload)
+                    project = getattr(self._model, "project_payload", lambda value: value)
+                    current_message = {"role": "user", "content": to_json(project(payload)).decode()}
+                    messages = [*native_exchange, current_message]
+                    message = await self._model.propose_tools(
+                        "diagnosis.general", self._instructions, messages, tools,
+                    )
+                    native_exchange = []
+                    calls = message.get("tool_calls") if isinstance(message, dict) else None
+                    if isinstance(calls, list):
+                        ids = [call.get("id") if isinstance(call, dict) else None for call in calls]
+                        if ids and all(isinstance(item, str) and item for item in ids) and len(
+                            set(ids)
+                        ) == len(ids):
+                            native_exchange = [
+                                {"role": "user", "content": "Previous diagnosis turn."}, message, *[
+                                {"role": "tool", "tool_call_id": call_id, "content": ""}
+                                for call_id in ids
+                            ]]
+                    try:
+                        turn = diagnosis_native_proposal(message, tools)
+                    except ModelCallFailed as exc:
+                        for receipt in native_exchange[2:]:
+                            receipt["content"] = to_json({"status": "rejected", "reason": str(exc)}).decode()
+                        raise
+                else:
+                    turn = await self._model.propose(
+                        "diagnosis.general", self._instructions, payload, DiagnosisProposal,
+                    )
             except BudgetExceeded:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
             except ModelCallFailed as exc:
@@ -848,6 +886,15 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
             evidence_delivered(evidence_feedback, f"diagnosis:{revision}")
             admission_feedback = review_turn(turn, revision, stop_code)
+            if native_exchange:
+                from pydantic_core import to_json
+                receipt = {
+                    "status": "rejected" if admission_feedback is not None else "admitted",
+                    "committed": admission_feedback is None,
+                    "feedback": admission_feedback,
+                }
+                for item in native_exchange[2:]:
+                    item["content"] = to_json(receipt).decode()
             if admission_feedback is not None:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
@@ -957,4 +1004,11 @@ class GeneralDiagnosisAgent:
                 feedback = None
             elif isinstance(action, AbstainAction):
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
+            if native_exchange:
+                from pydantic_core import to_json
+                for item in native_exchange[2:]:
+                    item["content"] = to_json({
+                        "status": "admitted", "committed": True,
+                        "feedback": _compact_verification_feedback(feedback),
+                    }).decode()
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

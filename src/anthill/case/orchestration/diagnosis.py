@@ -117,6 +117,7 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import (
     EvidenceAction,
+    ReadEvidenceAction,
     SearchEvidenceAction,
 )
 from anthill.contracts.explanation import DiagnosisDecisionInput, ExplanationGraphSummary
@@ -4486,6 +4487,7 @@ async def run_diagnosis(
     general_questions: list[JsonValue] = []
     general_question_result: QuestionInvestigationResult | None = None
     general_basis: set[str] = set()
+    handoff_states: list[object] = []
 
     def note_general_delivery(feedback: object, invocation: str) -> None:
         nonlocal delivered_scoping_id
@@ -4505,6 +4507,9 @@ async def run_diagnosis(
             delivered_scoping_id = general_scoping.delegation_id
         if access is not None:
             access.delivered(feedback, invocation)
+            for state in handoff_states:
+                access.deliver_detached(state, invocation)
+            handoff_states.clear()
         if general_knowledge:
             trace.append("diagnosis_knowledge_delivered", {
                 "invocation": invocation, "knowledge_refs": list(general_knowledge),
@@ -4569,6 +4574,42 @@ async def run_diagnosis(
             return []
         windows = access.carried_windows(feedback, require_distinct_devices=True)
         access.dispatch_carried_windows(invocation, windows)
+        # Do not overwrite a pending model-requested evidence response. Each handoff
+        # read is independently acquired by the general actor and acknowledged only
+        # after the model invocation succeeds.
+        handoff_states.clear()
+        if feedback is not None or scoping_result is None:
+            return windows
+        context = pack()
+        applicable = {
+            row.observation_id for row in context.evidence_summary
+            if row.active and row.epoch_match is EpochMatch.MATCH
+            and row.fact.get("kind") == "raw_cli"
+            and row.evidence_id in scoping_result.evidence_refs
+            and row.observation_id in scoping_result.observation_refs
+        }
+        for observation_id in scoping_result.observation_refs:
+            if (observation_id not in applicable
+                    or access.delivered_answer_receipts(observation_id)):
+                continue
+            hint = access.archived_stdout_hint(observation_id)
+            if hint is None or not 0 < hint["captured_bytes"] <= 2048:
+                continue
+            access.execute(EvidenceAction(root=ReadEvidenceAction(
+                observation_ids=(observation_id,), stream="stdout",
+                byte_range=(0, hint["captured_bytes"]),
+            )))
+            state = access.detach_feedback()
+            if state is None:
+                continue
+            state = access.revalidate_detached(state)
+            projection = state[0]
+            if projection.get("status") != "OK":
+                continue
+            handoff_states.append(state)
+            windows.extend(projection.get("windows", []))
+            if len(handoff_states) >= 4:
+                break
         return windows
 
     model_snapshot: tuple[int, int, str] | None = None

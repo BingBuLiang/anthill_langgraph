@@ -7,6 +7,67 @@ from anthill.contracts.claims import ObjectRef
 import anthill.case.orchestration.diagnosis as diagnosis
 
 
+async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeypatch, fake_docker):
+    from test_diagnose_entry import scenario, inspect_row, write_dotenv
+    from anthill.case.application import VerificationCaseApplication
+    from anthill.case.policies.resolution import HostPolicy
+    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.enums import CaseStatus
+    from anthill.network.capabilities import READ_BGP_ROUTE
+    from anthill.network.environment import LabEnvironment
+
+    raw = '{"prefix":"203.0.113.0/24","paths":[{"valid":true,"bestpath":true}]}'
+
+    class OriginModel(Model):
+        async def propose(self, role, instructions, payload, schema):
+            if role == "diagnosis.scoping":
+                from gda_fixtures import validate_scripted_turn
+                return validate_scripted_turn(schema, payload, {
+                    "goal": {"symptoms": [{"symptom_id": "sym-1", "description": "Route", "object_hints": ["ORIGIN"]}]},
+                    "scope_prior": {"observation_targets": ["ORIGIN"], "protocol_domains": []},
+                })
+            return await super().propose(role, instructions, payload, schema)
+
+    def inspect_origin(payload):
+        assert any(row["text"] == raw for row in payload["previously_delivered_windows"])
+        observation = payload["context_pack"]["scoping_result"]["observation_refs"][0]
+        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
+            "operation": "read", "observation_ids": [observation], "stream": "stdout", "line": 1,
+        }}}
+
+    def finish_general(payload):
+        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == raw
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Further investigation needed."}}
+
+    def finish(payload):
+        evidence = payload["context_pack"]["evidence_summary"][0]
+        return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
+            "observation_refs": [evidence["observation_id"]], "summary": "Origin Loc-RIB observed."}}
+
+    model = OriginModel([{"read_network": {"device": "ORIGIN", "operation": READ_BGP_ROUTE,
+        "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+        "args": {"prefix": "203.0.113.0/24"}, "purpose": "Inspect Loc-RIB"}}, finish],
+        [inspect_origin, finish_general])
+    data = scenario(present=False)
+    data["inspect"] = {"stdout": inspect_row("origin")}
+    data["exec"] = {"stdout": raw}
+    fake_docker.configure(data)
+    env = LabEnvironment.from_env(dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary))
+    app = VerificationCaseApplication(environment=env, domain_store=SQLiteDomainStore(tmp_path / "origin.db"),
+        model_factory=lambda _: model, host_policy=HostPolicy(readable_devices=frozenset({"ORIGIN"}),
+        allowed_operations=frozenset({READ_BGP_ROUTE})), discovery_reads=2, initial_scoping=diagnosis.InitialScopingLimits(),
+        allow_model_raw_output=True)
+    result = await app.start(StartDiagnosisCommand(case_id="case:origin", scenario_id="origin-test",
+        question="Is 203.0.113.0/24 in the ORIGIN Loc-RIB?", requested_read_devices=("ORIGIN",)))
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    deliveries = event_rows(result, "evidence_window_delivered")
+    scoping = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
+    general = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    assert scoping and general and scoping[0]["receipt_id"] != general[0]["receipt_id"]
+    assert not event_rows(result, "diagnosis_turn_rejected")
+
+
 async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
     tmp_path, monkeypatch, fake_docker,
 ):
@@ -35,7 +96,7 @@ async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
     assert event_rows(result, "scoping_result")
 
 
-async def test_scoping_raw_index_rejected_then_general_delivered_span_accepted(
+async def test_scoping_raw_automatically_delivered_before_general_citation(
     tmp_path, monkeypatch, fake_docker,
 ):
     def scoping_finish(payload):
@@ -43,56 +104,49 @@ async def test_scoping_raw_index_rejected_then_general_delivered_span_accepted(
         return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
                 "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
 
-    hypothesis = {"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
-                  "rationale": "The peer state may explain the symptom."}
-
-    def cite_index(payload):
-        pack = payload["context_pack"]
-        assert "evidence_access_feedback" not in pack
-        evidence = pack["scoping_result"]["evidence_refs"][0]
-        return {"hypotheses": [{**hypothesis, "supports": [{
-            "meaning": "The adjacency is incomplete.", "basis_ids": [evidence],
-        }]}], "critical_unknowns": [],
-            "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
-
-    def inspect(payload):
-        assert payload["admission_feedback"]["code"] == "INVALID_HYPOTHESIS_BASIS"
-        obs = payload["context_pack"]["scoping_result"]["observation_refs"][0]
-        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "read", "observation_ids": [obs], "stream": "stdout", "line": 1,
-        }}}
-
-    def retain(payload):
-        window = payload["context_pack"]["evidence_access_feedback"]["windows"][0]
-        assert window["text"] == RAW
-        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "retain", "receipt_id": window["receipt_id"],
-        }}}
-
-    selected_spans = []
-
-    def select(payload):
-        span = payload["context_pack"]["evidence_access_feedback"]["span"]["span_id"]
-        selected_spans.append(span)
-        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "selected", "span_id": span,
-        }}}
-
     def cite_delivered(payload):
-        feedback = payload["context_pack"]["evidence_access_feedback"]
-        assert feedback["windows"][0]["text"] == RAW
-        span = selected_spans[0]
-        return {"hypotheses": [{**hypothesis, "supports": [{
-            "meaning": "The adjacency is incomplete.", "basis_ids": [span],
-        }]}], "critical_unknowns": [],
+        assert any(row["text"] == RAW for row in payload["previously_delivered_windows"])
+        evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
+        return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
+            "rationale": "The peer state may explain the symptom.", "supports": [{
+                "meaning": "The adjacency is incomplete.", "basis_ids": [evidence],
+            }]}], "critical_unknowns": [],
             "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
 
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
-                   scoping_finish], [cite_index, inspect, retain, select, cite_delivered])
+                   scoping_finish], [cite_delivered])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
-    rejected = event_rows(result, "diagnosis_turn_rejected")
-    assert len(rejected) == 1 and "INVALID_HYPOTHESIS_BASIS" in rejected[0]["reason"]
+    assert not event_rows(result, "diagnosis_turn_rejected")
     deliveries = event_rows(result, "evidence_window_delivered")
     child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
     assert child and general and child[0]["receipt_id"] != general[0]["receipt_id"]
+
+
+async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
+    tmp_path, monkeypatch, fake_docker,
+):
+    def finish_scoping(payload):
+        evidence = payload["context_pack"]["evidence_summary"][0]
+        return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
+            "summary": "Local adjacency observed.", "unresolved": ["Remote side"]}}
+
+    def cite_undelivered(payload):
+        assert not payload.get("previously_delivered_windows")
+        evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
+        return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
+            "rationale": "The peer state may explain the symptom.", "supports": [{
+                "meaning": "The adjacency is incomplete.", "basis_ids": [evidence],
+            }]}], "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
+
+    def stop(payload):
+        assert payload["admission_feedback"]["code"] == "INVALID_HYPOTHESIS_BASIS"
+        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Raw access denied."}}
+
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
+                   finish_scoping], [cite_undelivered, stop])
+    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
+                             protocol="ospf", raw_allowed=False)
+    rejected = event_rows(result, "diagnosis_turn_rejected")
+    assert len(rejected) == 1 and "INVALID_HYPOTHESIS_BASIS" in rejected[0]["reason"]
+    assert not event_rows(result, "evidence_window_delivered")

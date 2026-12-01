@@ -95,6 +95,10 @@ class MeteredStructuredModel:
         backend = getattr(self._model, "remaining_seconds", lambda: None)()
         return local if backend is None else min(local, backend)
 
+    @property
+    def supports_native_tools(self) -> bool:
+        return callable(getattr(self._model, "propose_tools", None))
+
     async def propose_tools(
         self, role: str, instructions: str, messages: list[dict], tools: list[dict],
     ) -> dict:

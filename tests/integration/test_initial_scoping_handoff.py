@@ -63,6 +63,23 @@ class Model:
     async def propose_tools(self, role, instructions, messages, tools):
         from json import loads
         payload = loads(messages[-1]["content"])
+        if role == "diagnosis.general":
+            from gda_fixtures import diagnosis_response
+            self.roles.append(role)
+            if self.first_gda is None:
+                self.first_gda = payload
+            proposal = next(self.general)
+            result = proposal(payload) if callable(proposal) else proposal
+            result = diagnosis_response(payload, await result if isawaitable(result) else result)
+            action = result.pop("action")
+            name = action.pop("kind").lower()
+            calls = []
+            if result:
+                calls.append({"id": "semantic", "type": "function", "function": {
+                    "name": "update_diagnosis", "arguments": dumps(result)}})
+            calls.append({"id": "action", "type": "function", "function": {
+                "name": name, "arguments": dumps(action)}})
+            return {"role": "assistant", "content": None, "tool_calls": calls}
         self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
             for row in reversed(messages[:-1]) if row.get("role") == "tool"
             and loads(row["content"]).get("evidence_access_feedback") is not None), None)
@@ -130,6 +147,7 @@ async def run(
     wall_seconds=600,
     expect_gda=True,
     question=None,
+    expected_status=CaseStatus.ABSTAINED,
 ):
     data = scenario(present=False)
     data["exec"] = exec_responses or {"stdout": _peer_summary() if protocol == "bgp" else RAW}
@@ -172,7 +190,7 @@ async def run(
             protocol_domains=frozenset(model.interpret_domains),
         )
     )
-    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert result.status is expected_status, result.diagnosis_trace[-8:]
     assert (model.first_gda is not None) is expect_gda
     return app, store, result
 
@@ -229,6 +247,8 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
             self.messages = []
 
         async def propose_tools(self, role, instructions, messages, tools):
+            if role == "diagnosis.general":
+                return await super().propose_tools(role, instructions, messages, tools)
             from json import loads
             self.messages.append((list(messages), tools))
             payload = loads(messages[-1]["content"])
@@ -271,6 +291,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
 
     def first_gda(payload):
         assert any("exec" in call and call[-1] == BGP_CLI for call in fake_docker.calls())
+        assert not any(row.get("text") for row in payload.get("previously_delivered_windows", []))
+        assert payload["context_pack"]["evidence_summary"][0]["fact"].get("kind") != "raw_cli"
         return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
     def reused(payload):
@@ -433,7 +455,9 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert list(candidate.span_refs) == delivery["span_refs"]
     deliveries = event_rows(result, "evidence_window_delivered")
     child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
-    [general_delivery] = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    assert len(general_deliveries) == 2  # automatic handoff and selected span
+    general_delivery = general_deliveries[-1]
     assert len(child_deliveries) == 2  # automatic echo and explicit inspection
     child_delivery = child_deliveries[-1]
     assert child_delivery["observation_id"] == general_delivery["observation_id"]
@@ -761,13 +785,73 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     assert pack["evidence_summary"] and not pack["finding_summary"]
     if raw:
         assert pack["scoping_result"]["outcome"] == "PARTIAL"
-        assert len(event_rows(result, "evidence_window_delivered")) == 1
+        assert len(event_rows(result, "evidence_window_delivered")) == 2  # automatic and explicit GDA reads
     else:
         assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
         assert not event_rows(result, "evidence_window_delivered")
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         assert not tx.spans(result.case_id)
+
+
+async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkeypatch, fake_docker):
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    class FailingModel(Model):
+        async def propose_tools(self, role, instructions, messages, tools):
+            if role == "diagnosis.general":
+                from json import loads
+                self.first_gda = loads(messages[-1]["content"])
+                assert self.first_gda["previously_delivered_windows"][0]["text"] == RAW
+                raise ModelCallFailed("simulated transport failure")
+            return await super().propose_tools(role, instructions, messages, tools)
+
+    model = FailingModel([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
+        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=0),
+        expected_status=CaseStatus.FAILED,
+    )
+    assert not event_rows(result, "evidence_window_delivered")
+    assert not event_rows(result, "scoping_diagnosis_context")
+    with store.transaction(write=False) as tx:
+        assert tx.observations(result.case_id)
+
+
+async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkeypatch, fake_docker):
+    import sqlite3
+    from anthill.case.evidence_access import EvidenceAccess
+
+    original = EvidenceAccess.revalidate_detached
+    checked = []
+
+    def change_before_validation(access, state):
+        if access.actor.startswith("diagnosis.general:"):
+            observation_id = state[2][1].root.observation_ids[0]
+            with access.store.transaction(write=False) as tx:
+                observation = next(row for row in tx.observations("case:initial")
+                                   if row.observation_id == observation_id)
+            changed = observation.model_copy(update={"payload": observation.payload | {"state_epoch": "changed"}})
+            with sqlite3.connect(access.store.path) as db:
+                db.execute("UPDATE observations SET payload = ? WHERE case_id = ? AND observation_id = ?",
+                           (changed.model_dump_json(), observation.case_id, observation_id))
+            result = original(access, state)
+            checked.append(result)
+            return result
+        return original(access, state)
+
+    monkeypatch.setattr(EvidenceAccess, "revalidate_detached", change_before_validation)
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    _, _, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
+        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=0),
+    )
+    assert len(checked) == 1
+    assert checked[0][0]["status"] == "REJECTED"
+    assert checked[0][0]["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+    assert checked[0][1] == {}
+    assert RAW not in dumps(model.first_gda)
+    assert not event_rows(result, "evidence_window_delivered")
 
 
 async def test_host_raw_access_restriction_survives_handoff(tmp_path, monkeypatch, fake_docker):
@@ -904,7 +988,9 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
     assert model.first_gda["context_pack"]["evidence_summary"]
     assert "evidence_access_feedback" not in model.first_gda["context_pack"]
     assert "MODEL_RAW_BYTES" not in event_rows(result, "scoping_result")[0]["budget_used"]
-    assert len(event_rows(result, "evidence_window_delivered")) == 1
+    deliveries = event_rows(result, "evidence_window_delivered")
+    assert len(deliveries) == 2  # automatic handoff and explicit GDA read
+    assert all(row["actor"].startswith("diagnosis.general:") for row in deliveries)
 
 
 @pytest.mark.parametrize("basis", ["candidate", "observation", "advice"])
