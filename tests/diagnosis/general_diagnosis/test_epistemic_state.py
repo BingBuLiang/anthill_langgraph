@@ -1,28 +1,4 @@
-r"""L4-P1 验收：假设与关键未知的持久认识状态（宿主侧确定性投影）。
-
-**缺陷背景（真实 manual8 运行）**：主循环里假设/关键未知的跨轮状态只存在于
-`known_hypotheses`（ref 集合）与 `approved_turn`（仅上一轮），再往前沉没在
-trace 事件里。最终轮把 `CU3-ce-import-policy` 当成仍未解决的未知列出——
-尽管此前的验证报告已经让“seq5 精确 match / prefix-list 条目”被决定性回答。
-Host 当时有全部数据知道该未知已被直接回答，却没有一条**持久的 CU 生命周期**
-来承载它，Agent 也只能靠自己的 memory 重建。
-
-本文件钉死 P1 的宿主侧累加器 `EpistemicState`（`case/orchestration/epistemic_state.py`）：
-
-1. **假设生命周期**：每次受理 upsert 快照；档位/依据/归因变化时追加 revision
-   历史；历史永不被覆盖。
-2. **关键未知生命周期**：首次声明 → `OPEN`；**只有**一条引用该 CU 的 Goal 返回
-   终结 Finding（`record_resolution`）才 → `RESOLVED`，并记录决议
-   （revision + 当时问题形态 + finding_refs）；被直接回答后又以同形态重申 → 重开
-   为 `OPEN` 但保留决议；被改写成新形态 → `questions` 记录演变、状态回 `OPEN`。
-3. **确定性 / 无 LLM 注入**：生命周期完全由宿主推进，模型不能自证“已解决”；
-   `record_resolution` 是唯一判定入口，且只作用于已声明 CU。
-4. **投影**：`summary()` 是 `EpistemicStateSummary`（可跨进程序列化往返），
-   可挂进 `ContextPack.epistemic_state` 供 Agent/L5 消费；未注入时默认空。
-
-**负向约束**：所有 fixture 用中性占位值（`rtr-1` / `POL-1` / `198.51.100.0/24`），
-不硬编码真实设备/策略/IP。
-"""
+"""Persistent hypothesis and question revision history."""
 
 from types import SimpleNamespace
 
@@ -49,14 +25,14 @@ def _hypothesis(
     *,
     assessment: str = "PROPOSED",
     rationale: str = "import policy drops the route",
-    finding_refs: tuple[str, ...] = (),
+    evidence_refs: tuple[str, ...] = (),
     fault_targets: tuple[str, ...] = (_RTR,),
 ) -> SimpleNamespace:
     return SimpleNamespace(
         ref=ref,
         assessment=assessment,
         rationale=rationale,
-        finding_refs=finding_refs,
+        evidence_refs=evidence_refs,
         fault_targets=fault_targets,
     )
 
@@ -107,7 +83,7 @@ def test_first_declaration_opens_hypothesis_and_unknown() -> None:
     assert hypothesis.last_revision == 1
     (unknown,) = summary.critical_unknowns
     assert unknown.ref == _CU
-    assert unknown.status == "OPEN"
+    assert unknown.disposition == "OPEN"
     assert unknown.first_revision == 1
     assert unknown.questions == (unknown.question,)
     assert state.unresolved_critical_unknowns == (_CU,)
@@ -126,7 +102,7 @@ def test_hypothesis_keeps_revision_history_on_change() -> None:
     state.record_turn(
         _turn(
             hypotheses=(
-                _hypothesis(assessment="SUPPORTED", finding_refs=("f:seq5",)),
+                _hypothesis(assessment="SUPPORTED", evidence_refs=("f:seq5",)),
             ),
             unknowns=(),
         ),
@@ -136,7 +112,7 @@ def test_hypothesis_keeps_revision_history_on_change() -> None:
     # 两次受理都该留下快照，且不被覆盖。
     assert hypothesis.revisions == (1, 3)
     assert hypothesis.assessment == "SUPPORTED"
-    assert hypothesis.finding_refs == ("f:seq5",)
+    assert hypothesis.evidence_refs == ("f:seq5",)
     assert hypothesis.first_revision == 1
     assert hypothesis.last_revision == 3
 
@@ -156,54 +132,12 @@ def test_hypothesis_unchanged_declaration_does_not_append_revision() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_resolution_marks_unknown_resolved_with_decision() -> None:
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(
-        _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
-    )
-    state.record_resolution(
-        cu_refs=(_CU,), finding_refs=("f:seq5", "f:prefix-list"), revision=2
-    )
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "RESOLVED"
-    assert len(unknown.resolutions) == 1
-    decision = unknown.resolutions[0]
-    assert decision.revision == 2
-    assert decision.question == _unknown().question
-    assert decision.finding_refs == ("f:prefix-list", "f:seq5")  # 排序稳定
-    assert state.unresolved_critical_unknowns == ()
-
-
-def test_resolution_ignores_undeclared_unknowns() -> None:
-    """决议只作用于已声明 CU：凭空决议不新建、不伪造状态。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_resolution(
-        cu_refs=("cu:never-declared",), finding_refs=("f:x",), revision=1
-    )
-    assert state.summary().critical_unknowns == ()
-    assert state.unresolved_critical_unknowns == ()
-
-
-def test_redeclaration_after_resolution_preserves_decision() -> None:
-    state = EpistemicState(case_id="case:p1")
-    unknown = _unknown()
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(unknown,)), revision=1)
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(unknown,)), revision=3)
-    (entry,) = state.summary().critical_unknowns
-    assert entry.status == "RESOLVED"
-    assert len(entry.resolutions) == 1
-    assert entry.resolutions[0].revision == 2
-    assert state.unresolved_critical_unknowns == ()
-
-
 def test_superseding_question_creates_fresh_identity_and_never_inherits_resolution() -> None:
     state = EpistemicState(case_id="case:p1")
     state.record_turn(
         _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
     )
     first_id = state.summary().critical_unknowns[0].question_id
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     new_form = _unknown(
         "cu-refined",
         question=f"does the inbound policy {_POL} drop the exact advertised {_PREFIX}?",
@@ -214,10 +148,8 @@ def test_superseding_question_creates_fresh_identity_and_never_inherits_resoluti
     assert entries["cu-refined"].question == new_form.question
     assert entries["cu-refined"].question_id != first_id
     assert entries["cu-refined"].supersedes_ref == _CU
-    assert entries["cu-refined"].status == "OPEN"
-    assert entries["cu-refined"].resolutions == ()
+    assert entries["cu-refined"].disposition == "OPEN"
     assert entries[_CU].superseded_by == "cu-refined"
-    assert len(entries[_CU].resolutions) == 1
 
 
 def test_new_question_does_not_overwrite_existing_identity() -> None:
@@ -225,7 +157,6 @@ def test_new_question_does_not_overwrite_existing_identity() -> None:
     state.record_turn(
         _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
     )
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     before = state.summary().critical_unknowns[0]
     with pytest.raises(ContractViolation, match="QUESTION_REF_IMMUTABLE"):
         state.record_turn(
@@ -241,7 +172,7 @@ def test_new_question_does_not_overwrite_existing_identity() -> None:
     assert after["q-peer"].question_id != before.question_id
 
 
-def test_question_drop_is_replayable_and_does_not_discharge_formal_obligation() -> None:
+def test_question_drop_is_replayable() -> None:
     state = EpistemicState(case_id="case:p1")
     first = {"hypotheses": [], "critical_unknowns": [{
         "ref": _CU, "question": _unknown().question, "hypothesis_refs": [_H1],
@@ -255,19 +186,13 @@ def test_question_drop_is_replayable_and_does_not_discharge_formal_obligation() 
     current = state.summary().critical_unknowns[0]
     assert current.question_id == before.question_id
     assert current.disposition == "DROPPED"
-    assert current.status == "OPEN"
-    assert state.unresolved_critical_unknowns == (_CU,)
+    assert state.unresolved_critical_unknowns == ()
 
     restored = EpistemicState(case_id="case:p1")
     restored.record_turn(first, revision=1)
     restored.record_turn(dropped, revision=2)
     assert restored.summary() == state.summary()
 
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=3)
-    state.refresh_resolutions(frozenset())
-    stale = state.summary().critical_unknowns[0]
-    assert stale.status == "STALE"
-    assert stale.disposition == "DROPPED"
 
 
 def test_ordinary_answer_reopens_when_its_basis_becomes_unavailable() -> None:
@@ -279,35 +204,17 @@ def test_ordinary_answer_reopens_when_its_basis_becomes_unavailable() -> None:
     }], revision=2)
     state.refresh_question_answers(lambda ref: ref == "ev:route")
     answer = state.summary().critical_unknowns[0]
-    assert (answer.disposition, answer.status) == ("ANSWERED", "OPEN")
+    assert answer.disposition == "ANSWERED"
     assert answer.answer_basis_refs == ("ev:route",)
     state.refresh_question_answers(lambda _: False)
     reopened = state.summary().critical_unknowns[0]
-    assert (reopened.disposition, reopened.status) == ("OPEN", "OPEN")
+    assert reopened.disposition == "OPEN"
     assert reopened.question_id == answer.question_id
     assert reopened.answer is None and not reopened.answer_basis_refs
 
 
 # --------------------------------------------------------------------------- #
 # 4. 确定性 / 无 LLM 注入：生命周期与模型自述无关
-# --------------------------------------------------------------------------- #
-
-
-def test_model_cannot_self_declare_resolved() -> None:
-    """只有 record_resolution（验证决议）能改判 RESOLVED。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(
-        _turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1
-    )
-    # 模型即使把 CU 停留在 OPEN 描述里、或把 assessment 写成 SUPPORTED，
-    # 状态也只取决于 Host 的 turn 受理 + resolution 两条入口。
-    (entry,) = state.summary().critical_unknowns
-    assert entry.status == "OPEN"
-    assert entry.resolutions == ()
-
-
-# --------------------------------------------------------------------------- #
-# 5. 投影可序列化、可挂进 ContextPack
 # --------------------------------------------------------------------------- #
 
 
@@ -320,7 +227,6 @@ def test_summary_roundtrips_as_strict_model() -> None:
         ),
         revision=1,
     )
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("f:seq5",), revision=2)
     summary = state.summary()
     assert EpistemicStateSummary.model_validate_json(summary.model_dump_json()) == summary
 
@@ -378,103 +284,6 @@ def test_contract_epistemic_state_can_be_injected_via_model_copy() -> None:
         revision=1,
     )
     summary = state.summary()
-    assert (summary.model_dump(mode="json")["critical_unknowns"][0]["status"]) == "OPEN"
+    assert (summary.model_dump(mode="json")["critical_unknowns"][0]["disposition"]) == "OPEN"
     assert isinstance(summary.model_dump(mode="json"), dict)
     assert summary.critical_unknowns[0].ref == _CU
-
-
-# --------------------------------------------------------------------------- #
-# 5. 能力缺口：`BLOCKED` 是独立状态（SDO-P0.2 / 审计 R-01）
-# --------------------------------------------------------------------------- #
-def test_capability_gap_blocks_unknown_with_a_reason() -> None:
-    """无 Checker 的 Goal 不得让关键未知停在 `OPEN`（那等于说"再查就能解决"）。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-
-    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
-
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "BLOCKED"
-    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"
-    assert unknown.last_revision == 2
-    # 阻塞**仍然算未决**：收口时不得让它消失。
-    assert state.unresolved_critical_unknowns == (_CU,)
-
-
-def test_capability_block_does_not_downgrade_a_resolved_unknown() -> None:
-    """已获确定性回答的 CU 不因后续能力缺口而失效（失效传播属另一职责）。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-    state.record_resolution(cu_refs=(_CU,), finding_refs=("vf-1",), revision=2)
-
-    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=3)
-
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "RESOLVED"
-    assert unknown.blocked_reason is None
-    assert len(unknown.resolutions) == 1
-    assert state.unresolved_critical_unknowns == ()
-
-
-def test_capability_block_skips_undeclared_refs_and_keeps_history() -> None:
-    """未声明的 ref 静默跳过；阻塞不删除问题形态与既有决议历史。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-
-    state.record_capability_block(
-        cu_refs=("cu-never-declared", _CU), reason="UNSUPPORTED_SEMANTICS", revision=2
-    )
-
-    assert [item.ref for item in state.summary().critical_unknowns] == [_CU]
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.questions == (unknown.question,)
-    assert unknown.blocked_reason == "UNSUPPORTED_SEMANTICS"
-
-
-def test_redeclaring_a_blocked_unknown_preserves_the_limitation() -> None:
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
-
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=3)
-
-    (unknown,) = state.summary().critical_unknowns
-    assert unknown.status == "BLOCKED"
-    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"
-
-
-def test_superseding_a_blocked_unknown_does_not_inherit_the_old_reason() -> None:
-    """问题形态变了 → 旧形态的阻塞理由绝不能张冠李戴到新问题上。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
-    refinement = _unknown("cu-attach", question=f"does the attached policy {_POL} drop {_PREFIX}?")
-    refinement.supersedes_ref = _CU
-
-    state.record_turn(
-        _turn(
-            hypotheses=(_hypothesis(),),
-            unknowns=(refinement,),
-        ),
-        revision=3,
-    )
-
-    by_ref = {row.ref: row for row in state.summary().critical_unknowns}
-    assert by_ref["cu-attach"].status == "OPEN"
-    assert by_ref["cu-attach"].blocked_reason is None
-    assert by_ref["cu-attach"].question == refinement.question
-    assert by_ref[_CU].status == "SUPERSEDED"
-    assert by_ref[_CU].superseded_by == "cu-attach"
-
-
-def test_blocked_status_survives_serialization_round_trip() -> None:
-    """`BLOCKED` 可跨进程序列化（写进 ContextPack 再读回不丢状态与理由）。"""
-    state = EpistemicState(case_id="case:p1")
-    state.record_turn(_turn(hypotheses=(_hypothesis(),), unknowns=(_unknown(),)), revision=1)
-    state.record_capability_block(cu_refs=(_CU,), reason="CHECKER_UNAVAILABLE", revision=2)
-
-    summary = state.summary()
-    restored = EpistemicStateSummary.model_validate_json(summary.model_dump_json())
-    (unknown,) = restored.critical_unknowns
-    assert unknown.status == "BLOCKED"
-    assert unknown.blocked_reason == "CHECKER_UNAVAILABLE"

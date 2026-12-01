@@ -33,7 +33,6 @@ async def test_structured_route_evidence_directly_closes_case(tmp_path):
     ))
     assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-8:]
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert result.diagnosis_result.finding_refs == ()
     assert "diagnosis.verifier" not in model.roles
     [read] = event_rows(result, "diagnosis_read")
     assert model.evidence_id in read["evidence_refs"]

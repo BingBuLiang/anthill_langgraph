@@ -21,8 +21,8 @@ def fixture_result():
             evidence_version="v1", anchors=(anchor,),
         ),
         localization={"H": "policy-7"}, mechanisms={"H": "filtering"},
-        fault_reasons={"H": "export-policy"}, supporting_findings=(),
-        conflicting_findings=(), evidence_ids=("ev:1",), config_epoch="epoch:1",
+        fault_reasons={"H": "export-policy"},
+        evidence_ids=("ev:1",), config_epoch="epoch:1",
         evidence_versions={"ev:1": VersionAnchor(
             config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z",
         )},

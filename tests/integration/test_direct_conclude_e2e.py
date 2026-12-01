@@ -90,7 +90,6 @@ async def test_direct_evidence_conclusion_persisted(tmp_path, prior):
     ))
     assert outcome.status is CaseStatus.COMPLETED, outcome.diagnosis_trace[-8:]
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert outcome.diagnosis_result.finding_refs == ()
     assert "diagnosis.verifier" not in model.roles
     with store.transaction(write=False) as tx:
         assert tx.get("case:direct").diagnosis_result == outcome.diagnosis_result
@@ -113,7 +112,6 @@ async def test_raw_cli_evidence_can_conclude_without_verifier(tmp_path):
     ))
     assert outcome.status is CaseStatus.COMPLETED, outcome.diagnosis_trace[-8:]
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert outcome.diagnosis_result.finding_refs == ()
     assert "diagnosis.verifier" not in model.roles
     with store.transaction(write=False) as tx:
         assert tx.evidence("case:raw-direct")[0].fact["kind"] == "raw_cli"

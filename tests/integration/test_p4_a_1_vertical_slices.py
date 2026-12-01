@@ -178,4 +178,3 @@ async def test_direct_evidence_decision_and_invalid_basis(tmp_path, invalid):
     else:
         assert result.status is CaseStatus.COMPLETED
         assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-        assert result.diagnosis_result.finding_refs == ()

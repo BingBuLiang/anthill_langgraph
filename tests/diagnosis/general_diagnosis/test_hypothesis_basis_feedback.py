@@ -9,8 +9,8 @@ from anthill.contracts.errors import ContractViolation
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal, GeneralDiagnosisAgent
 
 
-def finding(ref, epoch=EpochMatch.MATCH, unavailable=()):
-    return NS(finding=NS(finding_id=ref, assertion_truth=None), epoch_match=epoch,
+def finding(ref, epoch=EpochMatch.MATCH, unavailable=(), truth="TRUE"):
+    return NS(finding=NS(finding_id=ref, evidence_refs=("ev:proof",), assertion_truth=truth), epoch_match=epoch,
               unavailable_evidence_refs=unavailable)
 
 
@@ -30,18 +30,19 @@ def proposal(refs):
 @pytest.mark.parametrize("ref,accepted", [
     ("ev:visible", True), ("finding:delivered", True),
     ("finding:undelivered", False), ("ev:undelivered", False), ("ev:inactive", False),
-    ("finding:stale", False), ("cross-case", False),
+    ("finding:stale", False), ("finding:gap", False), ("cross-case", False),
     ("unknown", False), ("collision", False),
 ])
 def test_basis_admission_and_feedback_share_availability(ref, accepted):
     from anthill.diagnosis.general_diagnosis.supervisor import unavailable_hypothesis_basis
 
     pack = NS(finding_summary=[finding("finding:delivered"), finding("finding:undelivered"),
-                               finding("finding:stale", EpochMatch.MISMATCH), finding("collision")],
+                               finding("finding:stale", EpochMatch.MISMATCH), finding("collision"),
+                               finding("finding:gap", truth="UNKNOWN")],
               evidence_summary=[evidence("ev:visible"), evidence("ev:inactive", False),
                                 evidence("collision"), evidence("ev:undelivered")], retained_spans=[],
               epistemic_state=NS(critical_unknowns=[]))
-    delivered = {"finding:delivered", "collision", "ev:visible"}
+    delivered = {"finding:delivered", "finding:gap", "collision", "ev:visible"}
     update = proposal([ref])
     if accepted:
         _bind_hypothesis_updates(update, {}, pack, delivered)
@@ -62,9 +63,8 @@ def test_support_and_conflict_findings_keep_their_directions_across_turns():
     update = DiagnosisProposal.model_validate(payload)
     first_turn = _bind_hypothesis_updates(update, {}, pack)
     (bound,) = first_turn.hypotheses
-    assert bound.finding_refs == ("finding:s", "finding:both")
-    assert bound.supported_findings == ("finding:s", "finding:both")
-    assert bound.conflicting_findings == ("finding:c", "finding:both")
+    assert bound.supports[0].basis_ids == ("finding:s", "finding:both", "ev:raw")
+    assert bound.conflicts[0].basis_ids == ("finding:c", "finding:both")
     assert bound.evidence_refs == ("ev:raw",)
 
     state = EpistemicState(case_id="case:test")
@@ -78,16 +78,12 @@ def test_support_and_conflict_findings_keep_their_directions_across_turns():
     })
     second_turn = _bind_hypothesis_updates(next_update, {"h": prior}, pack)
     (rebound,) = second_turn.hypotheses
-    assert rebound.finding_refs == ("finding:s", "finding:both")
-    assert rebound.supported_findings == ("finding:s", "finding:both")
-    assert rebound.conflicting_findings == ("finding:c", "finding:both")
+    assert rebound.supports[0].basis_ids == ("finding:s", "finding:both", "ev:raw")
+    assert rebound.conflicts[0].basis_ids == ("finding:c", "finding:both")
     assert rebound.evidence_refs == ("ev:raw",)
     state.record_turn(second_turn, revision=2)
     (history,) = state.summary().hypotheses
     assert history.revisions == (1, 2)
-    assert history.audits[0].finding_delta == ("finding:both", "finding:s")
-    assert history.audits[1].finding_delta == ()
-    assert history.audits[0].conflicting_findings == ("finding:c", "finding:both")
     assert state._hypotheses["h"].history[0] == prior
 
 
@@ -114,7 +110,7 @@ async def test_next_turn_feedback_accepts_visible_evidence():
         review_turn=lambda *args: None, required_stop=lambda: None,
         verification_operations=frozenset(), delivered_hypothesis_findings=lambda: {"ev:visible"},
     )
-    assert payloads[1]["unavailable_hypothesis_findings"] == {}
+    assert payloads[1]["unavailable_hypothesis_basis"] == {}
 
 
 @pytest.mark.parametrize("assessment", ["SUPPORTED", "REFUTED", "PROVISIONAL"])

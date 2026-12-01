@@ -575,13 +575,13 @@ def test_approved_turn_detail_evidence_maps_finding_refs_to_evidence_ids() -> No
                 ref="H1",
                 mechanism="import policy drops the route",
                 rationale="seq 5 matches the target prefix",
-                finding_refs=("f:route-map", "f:missing"),
+                supports=({"meaning": "Policy analysis", "basis_ids": ("f:route-map", "f:missing")},),
             ),
             Hypothesis(
                 ref="H2",
                 mechanism="peer binding applies the policy",
                 rationale="binding in references FROM policy",
-                finding_refs=("f:binding",),
+                supports=({"meaning": "Policy analysis", "basis_ids": ("f:binding",)},),
             ),
         )
     )
@@ -608,7 +608,7 @@ def test_approved_turn_detail_evidence_ignores_undeclared_findings() -> None:
                 ref="H1",
                 mechanism="m",
                 rationale="r",
-                finding_refs=("f:never-recorded",),
+                supports=({"meaning": "Policy analysis", "basis_ids": ("f:never-recorded",)},),
             ),
         )
     )

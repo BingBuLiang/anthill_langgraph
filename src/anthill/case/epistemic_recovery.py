@@ -99,11 +99,10 @@ def recover_epistemic_projection(
                 if type(revision) is int:
                     state.record_turn(
                         payload, revision=revision,
-                        legacy_questions=(payload.get("question_schema_version") or 0) < 3,
                     )
                 else:
                     history_valid = False
-                    limitations.append(f"LEGACY_TURN_REVISION_UNAVAILABLE:{index}")
+                    limitations.append(f"TURN_REVISION_UNAVAILABLE:{index}")
             if kind == "diagnosis_question_disposition":
                 state.record_question_dispositions(
                     cast(list[dict[str, Any]], payload["question_dispositions"]),
@@ -135,32 +134,6 @@ def recover_epistemic_projection(
                 delivered_refs = payload.get("knowledge_refs")
                 if isinstance(delivered_refs, list):
                     general_delivered.update(ref for ref in delivered_refs if isinstance(ref, str))
-            if kind == "verification_cu_transition":
-                ref = payload.get("assignment_ref")
-                if isinstance(ref, str) and ref in history:
-                    prior, formal_report = history[ref]
-                    goal = prior.assignment.goal
-                    refs = payload.get("finding_refs")
-                    if (
-                        payload.get("status") == "RESOLVED" and formal_report is not None
-                        and formal_report.status == "ANSWERED" and isinstance(refs, list)
-                        and refs and all(
-                            isinstance(item, str) and item in formal_report.finding_refs
-                            for item in refs
-                        )
-                    ):
-                        state.record_resolution(
-                            cu_refs=goal.critical_unknown_refs,
-                            finding_refs=cast(list[str], refs), revision=goal.diagnosis_revision,
-                        )
-                    elif (
-                        payload.get("status") == "BLOCKED"
-                        and isinstance(reason := payload.get("reason"), str)
-                    ):
-                        state.record_capability_block(
-                            cu_refs=goal.critical_unknown_refs,
-                            reason=reason, revision=goal.diagnosis_revision,
-                        )
             if raw_commit is None:
                 continue
             if not isinstance(raw_commit, dict):
@@ -516,7 +489,6 @@ def recover_epistemic_projection(
         ref for ref, (_, row) in current_findings.items()
         if row.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
     )
-    state.refresh_resolutions(terminal_findings)
 
     def question_basis_current(ref: str) -> bool:
         if (record := assessments.get(ref)) is not None:
@@ -573,7 +545,6 @@ def recover_epistemic_projection(
             epochs or ContextEpochs(),
             (row for ref, row in evidence.items()
              if evidence_issue(ref, freshness_seconds) is None),
-            current_findings,
         ),
         hypotheses=hypothesis_rows,
         critical_unknowns=[row.model_dump(mode="json") for row in summary.critical_unknowns],
@@ -621,7 +592,7 @@ def recover_epistemic_projection(
         },
         "open_critical_unknowns": [
             row.model_dump(mode="json") for row in summary.critical_unknowns
-            if row.status in {"OPEN", "BLOCKED", "STALE"}
+            if row.disposition == "OPEN"
         ],
         "interpretation_history": [
             interpretation_json(row) for row in state.interpretation_history.values()

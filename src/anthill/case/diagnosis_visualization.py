@@ -229,14 +229,10 @@ class DiagnosisGraphSnapshot:
                     for f in proposal.causal_adequacy.evidence_refs
                 ]
             links += [
-                (ref("finding", f), "COUNTEREVIDENCE") for f in self.result.conflicting_findings
-            ]
-            links += [
-                (ref("finding", f), "DECISION_BASIS") for f in self.result.supporting_findings
-            ]
-            links += [
-                (ref("finding", row.finding_ref), "CONTRADICTION_REVIEW")
-                for row in proposal.contradictions
+                (ref(kind, basis), "CONTRADICTION_REVIEW")
+                for judgment in proposal.contradictions
+                for kind, refs in (("finding", judgment.finding_refs), ("evidence", judgment.evidence_refs))
+                for basis in refs
             ]
             for judgment in proposal.alternatives:
                 links.append((ref("hypothesis", judgment.hypothesis_ref), "REVIEWED_ALTERNATIVE"))

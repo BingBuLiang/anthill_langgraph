@@ -284,7 +284,7 @@ class DomainTransaction:
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
         findings = {item.finding_id for item in self.findings(case.case_id)}
-        if not set(result.finding_refs) <= findings:
+        if {ref for row in result.proposal.contradictions for ref in row.finding_refs} - findings:
             raise ContractViolation("DECISION_FINDINGS_CHANGED")
         self._replace_case(case, expected_revision, current)
         self.append_diagnosis_event(case.case_id, sequence, audit)
@@ -763,7 +763,7 @@ class DomainTransaction:
         return tuple(
             ScopingResult.model_validate({
                 key: value for key, value in loads(row["result"]).items()
-                if key in ScopingResult.model_fields
+                if key not in {"parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs"}
             })
             for row in rows
         )

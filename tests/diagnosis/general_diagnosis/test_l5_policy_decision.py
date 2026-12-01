@@ -50,26 +50,20 @@ VERSION = VersionAnchor(**EPOCHS.model_dump(), observed_at=datetime(2026, 11, 26
 
 
 @pytest.mark.parametrize(
-    ("view", "peer", "truth", "history", "rejection"),
+    ("view", "peer", "truth", "history"),
     [
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, None, None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "split-binding", None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "stale-binding", "C2_INVALID_FINDING"),
-        ("loc_rib", None, TruthValue.TRUE, None, "C1_POLICY_INPUT_UNVERIFIED"),
-        (
-            "adj_rib_in_pre_policy",
-            "192.0.2.19",
-            TruthValue.TRUE,
-            None,
-            "C1_POLICY_INPUT_UNVERIFIED",
-        ),
-        ("adj_rib_in_post_policy", PEER, TruthValue.TRUE, None, "C1_POLICY_INPUT_UNVERIFIED"),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.UNKNOWN, None, "C1_POLICY_INPUT_UNVERIFIED"),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "processed", None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "omitted", "C4_UNHANDLED_CONTRADICTION"),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, None),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "split-binding"),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "stale-binding"),
+        ("loc_rib", None, TruthValue.TRUE, None),
+        ("adj_rib_in_pre_policy", "192.0.2.19", TruthValue.TRUE, None),
+        ("adj_rib_in_post_policy", PEER, TruthValue.TRUE, None),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.UNKNOWN, None),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "processed"),
+        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "omitted"),
     ],
 )
-def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, history, rejection):
+def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, history):
     case = CaseRecord(
         case_id="case:synthetic-policy",
         task=TaskContract(
@@ -283,8 +277,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
                     "rationale": "Policy runs on the route received from the bound peer.",
                     "explanation_status": "ADEQUATE",
                     "fault_targets": [DEVICE],
-                    "finding_refs": refs,
-                    "supported_findings": refs,
+                    "supports": [{"meaning": "Local policy analysis", "basis_ids": refs}],
                     "evidence_refs": [entry.evidence_id],
                     "most_specific_localization": "IMPORT-UPLINK seq 5",
                 }
@@ -318,8 +311,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         evidence_version="test",
         hypotheses=[row.model_dump(mode="json") for row in turn.hypotheses],
         critical_unknowns=[],
-        available_findings={"f:policy": "TRUE", "f:route": truth.value}
-        | {row.finding.finding_id: "TRUE" for row in relation_rows},
         budget_used={},
         budget_limits={},
         constraints=(),
@@ -372,19 +363,15 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
                             assessment="SUPPORTED",
                             mechanism=turn.hypotheses[0].mechanism,
                             last_revision=2,
-                            supported_findings=tuple(refs),
                             audits=(
                                 HypothesisAssessmentAudit(
                                     revision=1,
                                     explanation_status="CONTRADICTED",
-                                    conflicting_findings=("f:earlier",),
                                 ),
                                 HypothesisAssessmentAudit(
                                     revision=2,
                                     explanation_status="ADEQUATE",
                                     mechanism_changed=True,
-                                    finding_delta=("f:policy", "f:route"),
-                                    conflicting_findings=("f:earlier",),
                                 ),
                             ),
                         ),
@@ -396,9 +383,8 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
             payload = turn.model_dump(mode="json")
             payload["action"]["contradictions"] = [
                 {
-                    "finding_ref": "f:earlier",
                     "disposition": "SUPERSEDED_BY_REVISION",
-                    "finding_refs": ["f:policy", "f:route"],
+                    "evidence_refs": [peer_record.evidence_id],
                     "rationale": "The session is established. The revised mechanism is filtering.",
                 }
             ]
@@ -419,7 +405,8 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     ) for row in records.values()}
     result = admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records, observations)
     assert result.configuration_sources["H"] == entry.source_span
-    assert result.evidence_ids == (entry.evidence_id,)
+    expected_evidence = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
+    assert set(result.evidence_ids) == expected_evidence
     assert result.config_epoch == EPOCHS.config_epoch
     rendered = render_diagnosis_result(result, case.task.output_spec)
     assert rendered == f"{DEVICE};{DESTINATION};import-policy"
@@ -457,7 +444,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     })
     anchored = admit_conclusion(case, anchor_turn, pack, EpistemicStateSummary(), precheck, records, observations)
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
-    assert set(anchored.evidence_ids) == {entry.evidence_id, binding.evidence_id}
+    assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
     assert anchored.evidence_versions[binding.evidence_id] == binding.version
     anchor_only_turn = anchor_turn.model_copy(update={"decision_proposal":
         anchor_turn.decision_proposal.model_copy(update={"contradictions": ()})})

@@ -33,8 +33,8 @@ _REV = 7
 _H = {
     "ref": "H1",
     "assessment": "SUPPORTED",
-    "supported_findings": ("f:yes", "f:unknown", "f:stale", "f:unsupported", "f:bare"),
-    "conflicting_findings": ("f:no", "f:unknown"),
+    "supports": ({"meaning": "Declared basis", "basis_ids": ("f:yes", "f:unknown", "f:stale", "f:unsupported", "f:bare")},),
+    "conflicts": ({"meaning": "Declared basis", "basis_ids": ("f:no", "f:unknown")},),
     "alternative_to": (),
     "unresolved_preconditions": (),
     "last_revision": 4,
@@ -89,7 +89,7 @@ def _graph():
 
 def _support_targets(graph) -> set[str]:
     return {
-        edge.target
+        edge.source
         for edge in graph.edges
         if edge.kind is ExplanationEdgeKind.SUPPORTS
     }
@@ -159,7 +159,7 @@ def test_terminal_applicable_findings_keep_their_edges() -> None:
     assert _weaken_sources(graph) == {"f:no"}
     (support,) = [
         edge for edge in graph.edges
-        if edge.kind is ExplanationEdgeKind.SUPPORTS and edge.target == "f:yes"
+        if edge.kind is ExplanationEdgeKind.SUPPORTS and edge.source == "f:yes"
     ]
     assert support.authority == "agent"
     assert support.basis_refs == ("f:yes",)
@@ -207,7 +207,7 @@ def test_agent_edges_carry_the_declaring_revision() -> None:
     graph = _graph()
     (edge,) = [
         item for item in graph.edges
-        if item.kind is ExplanationEdgeKind.SUPPORTS and item.target == "f:yes"
+        if item.kind is ExplanationEdgeKind.SUPPORTS and item.source == "f:yes"
     ]
     # `last_revision` 来自宿主侧 EpistemicState 快照，不是 Agent 自述。
     assert edge.producer_ref == "agent:H1@4"
@@ -255,7 +255,7 @@ def test_dependency_edges_carry_the_unknown_declaration_revision() -> None:
     (edge,) = [item for item in graph.edges if item.kind is ExplanationEdgeKind.DEPENDS_ON]
     assert edge.producer_ref == "agent:H1@5"
     node = next(item for item in graph.nodes if item.id == "CU1")
-    assert node.status == "BLOCKED"
+    assert node.status == "OPEN"
     assert node.payload["blocked_reason"] == "CHECKER_UNAVAILABLE"
 
 
@@ -335,8 +335,8 @@ def test_decisive_finding_ids_matches_the_graph_edges() -> None:
         hypotheses=(
             {
                 "ref": "H1",
-                "supported_findings": tuple(item.finding.finding_id for item in rows),
-                "conflicting_findings": (),
+                "supports": ({"meaning": "Declared basis", "basis_ids": tuple(item.finding.finding_id for item in rows)},),
+                "conflicts": ({"meaning": "Declared basis", "basis_ids": ()},),
                 "alternative_to": (),
                 "last_revision": 1,
             },

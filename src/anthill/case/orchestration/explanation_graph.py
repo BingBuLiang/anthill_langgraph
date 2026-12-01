@@ -242,18 +242,6 @@ def reasoning_state_projection(state: ReasoningState) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 「可采纳的确定性 Finding」判据——**唯一定义处**（SDO-P0.3 / 审计 R-02）。
 #
-# 审计指出的真实缺陷是"判据分裂"：投影只看 `assertion_truth`，结案准入
-# （`decision_admission.finding_refs`）还看 `epoch_match` 与
-# `unavailable_evidence_refs`。于是同一个 Finding 可能"在图上算支撑、在准入里被
-# 排除"，下游谁看图谁就被误导。
-#
-# 本函数的四个条件是四件不同的事，缺一不可：
-#   1. `assertion_truth ∈ {TRUE, FALSE}` —— 它**终结**了（不是 UNKNOWN/INCONSISTENT）；
-#   2. `epoch_match == MATCH` —— 它**当前适用**（版本/时间窗口没漂）；
-#   3. 无 `unavailable_evidence_refs` —— 它依据的证据**都还在**（没有失效引用）；
-#   4. `evidence_refs` 非空 —— 它**确有依据**（空引用不是证明）。
-#
-# 只满足第 1 条就当作"确定性支撑"正是 R-02 的反例。
 _DECISIVE_TRUTHS = frozenset({"TRUE", "FALSE"})
 
 
@@ -274,13 +262,7 @@ def finding_is_decisive(
 
 
 def decisive_finding_ids(rows: Iterable[Any]) -> frozenset[str]:
-    """从 `FindingSummary` 行集里取"当前适用且终结"的 Finding ID。
-
-    `decision_admission` 与 `diagnosis` 的 `terminal_refs` 都调用它，因此
-    "图上的确定性边"、"可被引用的 finding_refs"、"终结 ref 集合"三者判据一致。
-    调用方若还需要"证据必须存在于本 Case 证据集"这一层，可以在此基础上再过滤
-    （那是**证据集**条件，不是 Finding 自身条件）。
-    """
+    """Return IDs of current Checker determinations with usable evidence."""
     return frozenset(
         row.finding.finding_id
         for row in rows
@@ -529,40 +511,6 @@ def build_explanation_graph(
                 },
             )
         )
-        for supported in hypothesis.get("supported_findings") or ():
-            # 只有"当前适用且终结"的 Finding 才能被 Agent 声明的 SUPPORTS 边引用。
-            if supported in decisive_ids:
-                edges.append(
-                    ExplanationEdge(
-                        kind=ExplanationEdgeKind.SUPPORTS,
-                        source_kind="hypothesis",
-                        source=ref,
-                        target_kind="finding",
-                        target=supported,
-                        authority="agent",
-                        basis_refs=(supported,),
-                        producer_ref=producer,
-                        produced_at_revision=revision,
-                    )
-                )
-        for conflicted in hypothesis.get("conflicting_findings") or ():
-            if conflicted in decisive_ids:
-                edges.append(
-                    ExplanationEdge(
-                        kind=ExplanationEdgeKind.WEAKENS,
-                        source_kind="finding",
-                        source=conflicted,
-                        target_kind="hypothesis",
-                        target=ref,
-                        authority="agent",
-                        basis_refs=(conflicted,),
-                        unresolved_conditions=tuple(
-                            hypothesis.get("unresolved_preconditions") or ()
-                        ),
-                        producer_ref=producer,
-                        produced_at_revision=revision,
-                    )
-                )
         for field, edge_kind in (
             ("supports", ExplanationEdgeKind.SUPPORTS), ("conflicts", ExplanationEdgeKind.WEAKENS),
         ):
@@ -573,6 +521,8 @@ def build_explanation_graph(
                         basis_kind = "evidence"
                     elif basis_ref in span_ids:
                         basis_kind = "evidence_span"
+                    elif basis_ref in decisive_ids:
+                        basis_kind = "finding"
                     elif basis_ref in assessment_ids:
                         basis_kind = "assessment_record"
                     else:
@@ -582,6 +532,8 @@ def build_explanation_graph(
                         target_kind="hypothesis", target=ref,
                         authority="agent", basis_refs=(basis_ref,),
                         rationale=basis.get("meaning"), producer_ref=producer,
+                        unresolved_conditions=tuple(hypothesis.get("unresolved_preconditions") or ())
+                        if field == "conflicts" else (),
                         produced_at_revision=revision,
                     ))
         for other in hypothesis.get("alternative_to") or ():
@@ -727,7 +679,7 @@ def build_explanation_graph(
                 kind="critical_unknown",
                 id=ref,
                 label=str(unknown.get("question") or "")[:120],
-                status=str(unknown.get("status") or "OPEN"),
+                status=str(unknown.get("disposition") or "OPEN"),
                 payload={"blocked_reason": unknown.get("blocked_reason")},
             )
         )
@@ -779,8 +731,11 @@ def build_explanation_graph(
                  for row in interpretation_history}
     for hypothesis in hypotheses:
         ref = str(hypothesis["ref"])
-        for finding in (*hypothesis.get("supported_findings", ()),
-                        *hypothesis.get("conflicting_findings", ())):
+        for finding in {
+            basis_ref
+            for binding in (*hypothesis.get("supports", ()), *hypothesis.get("conflicts", ()))
+            for basis_ref in _as_mapping(binding).get("basis_ids", ())
+        } & decisive_ids:
             if claim_id := formal_claim_by_finding.get(finding):
                 candidate_edge(
                     "hypothesis", ref, "atomic_claim", claim_id,
@@ -941,7 +896,6 @@ def build_decision_input(
     evidence_version: str,
     hypotheses: Iterable[Mapping[str, Any]],
     critical_unknowns: Iterable[Mapping[str, Any]],
-    available_findings: Mapping[str, str],
     budget_used: Mapping[str, int],
     budget_limits: Mapping[str, int],
     constraints: Iterable[str],
@@ -959,8 +913,8 @@ def build_decision_input(
             explanation_status=h.get("explanation_status"),
             most_specific_localization=h.get("most_specific_localization"),
             evidence_refs=tuple(h.get("evidence_refs") or ()),
-            supported_findings=tuple(h.get("supported_findings") or ()),
-            conflicting_findings=tuple(h.get("conflicting_findings") or ()),
+            supports=tuple(h.get("supports") or ()),
+            conflicts=tuple(h.get("conflicts") or ()),
             unresolved_preconditions=tuple(h.get("unresolved_preconditions") or ()),
             necessary_unknown_refs=tuple(h.get("necessary_unknown_refs") or ()),
             alternative_to=tuple(h.get("alternative_to") or ()),
@@ -969,18 +923,18 @@ def build_decision_input(
         if isinstance(h, Mapping) and h.get("ref")
     )
 
-    unresolved = tuple(
+    questions = tuple(
         CriticalUnknownDecisionView(
             ref=str(u.get("ref") or ""),
             question=str(u.get("question") or ""),
             disposition=str(u.get("disposition") or "OPEN"),  # type: ignore[arg-type]
-            status=u.get("status") or "OPEN",
             hypothesis_refs=tuple(u.get("hypothesis_refs") or ()),
-            resolution_count=len(u.get("resolutions") or ()),
         )
         for u in critical_unknowns
-        if isinstance(u, Mapping) and (u.get("status") or "OPEN") in {"OPEN", "BLOCKED", "STALE"}
+        if isinstance(u, Mapping) and u.get("ref")
     )
+
+    unresolved = tuple(row for row in questions if row.disposition == "OPEN")
 
     alternatives: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -1015,27 +969,19 @@ def build_decision_input(
             ),
         )
     )
-    # C2 · Evidence Grounding —— 宿主可检查引用有效性（只核“当前可用/层级匹配”）。
-    # 反证极性（FALSE 断言 = 观测到的缺失）是**正当的排除式支撑**：CE 本就不存在
-    # 覆盖路由 → 这条 FALSE 是 import-policy 假设的正向支撑，反证意义由 C4 / Agent
-    # 判断。宿主只校验 supported_findings 都在“当前适用且未失效”集合里。
     c2_passed: bool | None = None
     c2_detail = "no eligible candidate"
     if candidates:
-        bad = sorted({
-            ref for candidate in candidates for ref in candidate.supported_findings
-            if available_findings.get(ref) not in {"TRUE", "FALSE"}
-        })
         invalid_evidence = sorted({
             ref for candidate in candidates for ref in candidate.evidence_refs
             if ref not in available_evidence
         })
         c2_passed = all(
-            candidate.supported_findings or candidate.evidence_refs for candidate in candidates
-        ) and not bad and not invalid_evidence
+            candidate.evidence_refs for candidate in candidates
+        ) and not invalid_evidence
         c2_detail = (
-            "selected support has current Evidence or terminal Findings"
-            if c2_passed else f"missing or invalid support: findings={bad}, evidence={invalid_evidence}"
+            "selected support has current Evidence"
+            if c2_passed else f"missing or invalid support: evidence={invalid_evidence}"
         )
     checks.append(
         DecisionReadyCheck(
@@ -1066,7 +1012,7 @@ def build_decision_input(
     if candidates:
         c4_passed = all(
             candidate.explanation_status != "CONTRADICTED"
-            and set(candidate.conflicting_findings) <= handled_conflicts
+            and {ref for basis in candidate.conflicts for ref in basis.basis_ids} <= handled_conflicts
             for candidate in candidates
         )
     checks.append(
@@ -1074,7 +1020,7 @@ def build_decision_input(
             code="C4", name="Contradiction Handling", authority="MIXED",
             passed=c4_passed,
             detail=(
-                "Host counts DECLARED conflicting findings; whether counter-evidence is "
+                "Host counts declared counterevidence references; whether counter-evidence is "
                 "decisive is an agent judgment."
             ),
         )
@@ -1092,23 +1038,16 @@ def build_decision_input(
     required_by_selected = {
         req for candidate in candidates for req in candidate.necessary_unknown_refs
     }
-    unresolved_or_superseded = {
-        str(u.get("ref") or "")
-        for u in critical_unknowns
-        if isinstance(u, Mapping) and (u.get("status") or "OPEN") != "RESOLVED"
-    }
+    answered = {row.ref for row in questions if row.disposition == "ANSWERED"}
     host_ready = (
         bool(candidates)
         and c2_passed is True
         and c3_passed is True
         and c4_passed is True
         and all(not candidate.unresolved_preconditions for candidate in candidates)
-        and not required_by_selected.intersection(unresolved_or_superseded)
+        and required_by_selected <= answered
         and not any(
-            (item.disposition == "OPEN" or (
-                item.status == "OPEN" and item.ref in required_by_selected
-            ))
-            and bool(selected.intersection(item.hypothesis_refs))
+            bool(selected.intersection(item.hypothesis_refs))
             for item in unresolved
         )
     )

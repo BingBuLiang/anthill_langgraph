@@ -73,7 +73,7 @@ def test_diagnosis_view_preserves_open_obligations_and_schema_constraints():
         }}],
         "epistemic_state": {"critical_unknowns": [
             {"ref": "u1", "question": "q", "disposition": "ANSWERED", "answer": "a",
-             "answer_basis_refs": ["e1"], "status": "BLOCKED", "blocked_reason": "pending",
+             "answer_basis_refs": ["e1"],
              "latest_investigation": {"evidence_refs": ["e1"]}},
             {"ref": "u2", "question": "q2", "disposition": "OPEN",
              "latest_investigation": {"evidence_refs": ["e2"]}},
@@ -86,7 +86,7 @@ def test_diagnosis_view_preserves_open_obligations_and_schema_constraints():
     assert schema["properties"]["table"]["enum"] == ["loc-rib"]
     answered, opened = compact["epistemic_state"]["critical_unknowns"]
     assert "latest_investigation" not in answered
-    assert answered["status"] == "BLOCKED" and answered["blocked_reason"] == "pending"
+    assert answered["answer_basis_refs"] == ["e1"]
     assert opened == original["epistemic_state"]["critical_unknowns"][1]
 
 

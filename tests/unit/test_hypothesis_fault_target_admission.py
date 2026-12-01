@@ -129,7 +129,8 @@ def _hypothesis(
         mechanism=f"{ref} mechanism",
         rationale=f"{ref} rationale",
         assessment=assessment,
-        finding_refs=finding_refs,
+        supports=({"meaning": "Evidence from the comparison device", "basis_ids": finding_refs},)
+        if finding_refs else (),
         fault_targets=fault_targets,
     )
 

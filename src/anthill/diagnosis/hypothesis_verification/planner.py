@@ -353,6 +353,18 @@ class ModelVerificationPlanner:
         return self._remaining_assignment_resources()
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
+        context = self._context.model_dump(mode="json", exclude_defaults=True)
+        own_findings = {row.finding_id for row in progress.findings}
+        if own_findings and (summaries := context.get("finding_summary")):
+            context["finding_summary"] = [
+                row for row in summaries if row["finding"]["finding_id"] not in own_findings
+            ]
+            payload_claims = {
+                row["finding"]["finding_id"]: row["claim"]
+                for row in summaries if row["finding"]["finding_id"] in own_findings
+            }
+        else:
+            payload_claims = {}
         payload: dict[str, object] = {
             "goal": goal,
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
@@ -370,9 +382,7 @@ class ModelVerificationPlanner:
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
             ],
-            "context": _compact_context_capabilities(
-                self._context.model_dump(mode="json", exclude_defaults=True),
-            ),
+            "context": _compact_context_capabilities(context),
             "progress": replace(
                 progress,
                 remaining_budget=self._assignment_resources(progress),
@@ -385,6 +395,8 @@ class ModelVerificationPlanner:
             "candidate_interpretations": self._candidate_interpretations(),
             "verification_capabilities": self._capabilities(),
         }
+        if payload_claims:
+            payload["progress_finding_claims"] = payload_claims
         if discovery := policy_binding_discovery(self._assignment):
             payload["binding_discovery"] = {
                 token: option.claim_target for token, option in discovery.items()

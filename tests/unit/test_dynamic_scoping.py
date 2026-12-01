@@ -82,6 +82,7 @@ def test_scoping_rejects_recursive_dispatch_rca_and_unsupported_results(payload)
     {"kind": "LOAD_SKILL", "skill_id": "diagnostic.ospf"},
     {"kind": "INSPECT_EVIDENCE", "request": {"operation": "list_observations"}},
     {"kind": "RETURN_RESULT", "summary": "Still unknown", "unresolved": ["Adjacency"]},
+    {"kind": "RETURN_RESULT", "suggested_next_steps": ["Inspect an authorized LLDP snapshot."]},
 ])
 def test_scoping_accepts_each_kind(payload):
     turn = ScopingTurn.model_validate(payload)
@@ -112,7 +113,7 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
         NetworkRelationType,
         RelationOrigin,
     )
-    from anthill.contracts.scoping import ScopingFindings
+    from anthill.contracts.scoping import ScopingReturnResult
 
     def link(device):
         return NetworkRelation(
@@ -127,13 +128,14 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
             origin=RelationOrigin.OBSERVATION_DERIVED, source_refs=("obs:1",),
         )
 
-    findings = ScopingFindings(
+    returned = ScopingReturnResult(
+        kind="RETURN_RESULT",
         summary="A link was observed", answered=True, unresolved=(), relation_refs=("rel:1",),
     )
 
     def result(relation):
         return build_scoping_result(
-            delegation_id="d", goal=ScopingGoal.model_validate(goal()), findings=findings,
+            delegation_id="d", goal=ScopingGoal.model_validate(goal()), returned=returned,
             stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
             network_revision=1, new_relations=(), selected_relations=(relation,),
             observation_operations={}, active_evidence_ids=frozenset(), new_evidence=(),

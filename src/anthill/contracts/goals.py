@@ -113,7 +113,6 @@ class VerificationGoalProposal(_AssessmentGoal):
     parent_goal_ref: Ref | None = None
     # A missing route source retains the legacy modeled (what-if) evaluation.
     route_input_evidence_ref: Ref | None = None
-    route_input_finding_ref: Ref | None = None
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoalProposal":
@@ -157,7 +156,6 @@ class VerificationGoalProposal(_AssessmentGoal):
             expected_decision_impact=self.expected_decision_impact,
             parent_goal_ref=self.parent_goal_ref,
             route_input_evidence_ref=self.route_input_evidence_ref,
-            route_input_finding_ref=self.route_input_finding_ref,
             assessment_scope=self.assessment_scope,
             causal_scope=self.causal_scope,
         )
@@ -186,7 +184,6 @@ class VerificationGoal(_AssessmentGoal):
     parent_goal_ref: Ref | None = None
     # A missing route source retains the legacy modeled (what-if) evaluation.
     route_input_evidence_ref: Ref | None = None
-    route_input_finding_ref: Ref | None = None
 
     @property
     def plan_addressable_refs(self) -> frozenset[str]:

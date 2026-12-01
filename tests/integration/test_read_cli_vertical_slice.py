@@ -288,7 +288,5 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
                if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]
     assert question.disposition == "ANSWERED"
-    assert question.status == "OPEN"
     assert result.diagnosis_result is not None
     assert result.diagnosis_result.evidence_ids
-    assert result.diagnosis_result.finding_refs == ()

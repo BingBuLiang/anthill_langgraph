@@ -178,6 +178,10 @@ Use applicable, evidence-grounded assessments and claims returned by Hypothesis 
 
 Inspect their supporting material when its interpretation, applicability, or sufficiency could materially affect the diagnosis.
 
+Use supports and conflicts to distinguish the roles of delivered Evidence, retained stdout spans, applicable Claim assessments and optional Checker results. Observations that share a physical sample are one source. In a CONCLUDE contradiction judgment, cite the counterevidence you addressed.
+
+Read Scoping summaries and suggestions as the Scoping Agent's investigation notes. Use checked relations and their sources for established structure. Source-backed candidates carry conditions that may still need investigation.
+
 Preserve material contradictions and uncertainty. Never invent observations, evidence, configuration objects, or causal conclusions.
 
 ## Progressive Fault Localization

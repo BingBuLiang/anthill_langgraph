@@ -19,9 +19,9 @@ from anthill.contracts.paths import PathGoal, PathKind
 from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
 from anthill.contracts.scoping import (
     RelationApplicability,
-    ScopingFindings,
     ScopingGoal,
     ScopingResult,
+    ScopingReturnResult,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
@@ -32,6 +32,7 @@ SCOPING_ROLE = "diagnosis.scoping"
 MAX_READS = 4
 MAX_ACCESSES = 12
 MAX_NO_PROGRESS = 2
+INITIAL_DIAGNOSIS_READ_RESERVE = 2
 SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 
@@ -141,44 +142,74 @@ def validate_scoping_goal(
         raise ContractViolation("SCOPING_INVALID_SPAN_REF")
 
 
-def validate_scoping_findings(
-    findings: ScopingFindings,
+def _eligible_relation_refs(context: ContextPack) -> set[str]:
+    return {
+        row.relation.relation_id for row in context.network_context.relevant_relations
+        if row.applicability is RelationApplicability.CURRENT and row.relation.origin in (
+            RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
+        )
+    }
+
+
+def scoping_return_issue(
+    result: ScopingReturnResult,
     context: ContextPack,
     access: EvidenceAccess | None,
     observed: set[str],
     retrieved: set[str],
     active: frozenset[str],
-    prior_candidates: set[str] | None = None,
-) -> None:
-    if not set(findings.relation_refs) <= {
-        row.relation.relation_id for row in context.network_context.relevant_relations
-        if row.applicability is RelationApplicability.CURRENT and row.relation.origin in (
-            RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
-        )
-    }:
-        raise ContractViolation("SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT")
-    visible_candidates = {
+    prior_candidates: set[str],
+) -> dict[str, JsonValue] | None:
+    relations = _eligible_relation_refs(context)
+    candidates = {
         row.record_ref for group in context.network_context.relation_groups for row in group.sources
         if row.candidate is not None
-    } | (prior_candidates or set())
-    corrections = [candidate.revises for candidate in findings.candidates if candidate.revises]
-    if len(corrections) != len(set(corrections)) or not set(corrections) <= visible_candidates:
-        raise ContractViolation("SCOPING_INVALID_CANDIDATE_REVISION")
-    evidence_refs = set(findings.evidence_refs)
-    span_refs = set(findings.span_refs)
-    for candidate in findings.candidates:
+    } | prior_candidates
+    revisions = [candidate.revises for candidate in result.candidates if candidate.revises]
+    evidence_refs = set(result.evidence_refs)
+    span_refs = set(result.span_refs)
+    for candidate in result.candidates:
         evidence_refs.update(candidate.evidence_refs)
         span_refs.update(candidate.span_refs)
-    current = {
+    current = ({
         row.evidence_id for row in context.evidence_summary
         if row.active and row.epoch_match is EpochMatch.MATCH
-    } | (retrieved & active)
-    if not evidence_refs <= current:
-        raise ContractViolation("SCOPING_EVIDENCE_NOT_CURRENT_IN_CONTEXT")
-    if not set(findings.observation_refs) <= observed:
-        raise ContractViolation("SCOPING_INVALID_OBSERVATION_REF")
-    if any(access is None or not access.delivered_span(ref) for ref in span_refs):
-        raise ContractViolation("SCOPING_INVALID_SPAN_REF")
+    } | retrieved) & active
+    checks = (
+        ("SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT", "relation_refs", set(result.relation_refs) - relations,
+         relations, "Cite current observed or Checker-derived relations from relevant_relations. "
+         "Report user topology as a lead."),
+        ("SCOPING_INVALID_EVIDENCE_REF", "evidence_refs", evidence_refs - current, current,
+         "Use current Evidence IDs in context_pack.evidence_summary or use INSPECT_EVIDENCE to retrieve Evidence."),
+        ("SCOPING_INVALID_SPAN_REF", "span_refs",
+         {ref for ref in span_refs if access is None or not access.delivered_span(ref, substantive=True)},
+         {row.span_id for row in context.retained_spans
+          if access is not None and access.delivered_span(row.span_id, substantive=True)},
+         "Use INSPECT_EVIDENCE and cite a current, delivered stdout window with substantive content."),
+        ("SCOPING_INVALID_OBSERVATION_REF", "observation_refs", set(result.observation_refs) - observed,
+         observed, "Use observation_summary or INSPECT_EVIDENCE with list_observations. "
+         "Observation IDs locate collection records."),
+        ("SCOPING_INVALID_CANDIDATE_REVISION", "candidates.revises",
+         (set(revisions) - candidates) | {ref for ref in revisions if revisions.count(ref) > 1},
+         candidates, "Cite a delivered candidate ID once per proposal or omit revises for a new candidate."),
+    )
+    issues: list[JsonValue] = []
+    for code, field, invalid, available, correction in checks:
+        if invalid:
+            issues.append({
+                "code": code, "field_path": field, "invalid_refs": sorted(invalid),
+                "available_refs": sorted(available)[:12], "allowed_corrections": [correction],
+            })
+    if not issues:
+        return None
+    first = issues[0]
+    assert isinstance(first, dict)
+    return _scoping_issue(
+        str(first["code"]), field_path=first["field_path"], invalid_refs=first["invalid_refs"],
+        available_refs=first["available_refs"], allowed_corrections=first["allowed_corrections"],
+        issues=issues, reason="The return contains inadmissible references.",
+        next_step="Correct each citation. A return may contain only unresolved questions and suggestions.",
+    )
 
 
 async def investigate_structure(
@@ -196,7 +227,7 @@ async def investigate_structure(
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
     limits: InitialScopingLimits | None = None,
-) -> tuple[ScopingFindings | None, str, int]:
+) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
     devices = {name.upper() for name in goal.boundary_devices}
@@ -210,7 +241,7 @@ async def investigate_structure(
     max_accesses = limits.max_accesses if limits else MAX_ACCESSES
     max_no_progress = limits.max_no_progress if limits else MAX_NO_PROGRESS
     reserved_calls = 3 if limits else 1
-    reserved_reads = 2 if limits else 0
+    reserved_reads = INITIAL_DIAGNOSIS_READ_RESERVE if limits else 0
     for _ in range(max_rounds):
         if seconds() <= 0:
             return None, "SCOPING_DEADLINE", calls
@@ -227,7 +258,8 @@ async def investigate_structure(
             max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads),
         )
         accesses_left = min(
-            budget.available(BudgetResource.EVIDENCE_ACCESS), max_accesses - accesses,
+            access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
+            max_accesses - accesses,
         )
         calls += 1
         audit("scoping_input", {
@@ -260,9 +292,12 @@ async def investigate_structure(
                         remaining - reserved_calls - 1 if remaining is not None else max_rounds,
                     ),
                     "remaining_seconds": max(0, seconds()),
-                    "relation_reference_scope": (
-                        "Use relation_refs for checked observed relations. Reported relations are leads. "
-                        "Use candidates with delivered Evidence or spans for source-backed structural interpretations."
+                    "return_eligible_relation_refs": sorted(_eligible_relation_refs(context)),
+                    "return_guidance": (
+                        "Use relation_refs for checked relations. Put reported topology in the summary as a lead. Use candidates only for sourced structural "
+                        "interpretations. Observation refs locate collection records. Report unresolved "
+                        "questions, limitations and suggested steps independently. Continue if an "
+                        "available investigation could resolve a material structural gap."
                     ),
                     "admission_feedback": feedback,
                 })
@@ -321,38 +356,13 @@ async def investigate_structure(
         feedback = None
         action = turn.root.kind
         if action == "RETURN_RESULT":
-            findings = ScopingFindings.model_validate(turn.root.model_dump(exclude={"kind"}))
-            try:
-                if limits is None and findings.answered and (
-                    not findings.relation_refs or findings.unresolved
-                ):
-                    raise ContractViolation("SCOPING_ANSWER_REQUIRES_COMMITTED_RELATIONS")
-                validate_scoping_findings(
-                    findings, context, access, observed, retrieved, active_evidence_ids(),
-                    prior_candidates,
-                )
-            except ContractViolation as exc:
-                code = str(exc)
-                extra: dict[str, JsonValue] = {}
-                if code == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT":
-                    eligible = {
-                        row.relation.relation_id
-                        for row in context.network_context.relevant_relations
-                        if row.applicability is RelationApplicability.CURRENT
-                        and row.relation.origin in (
-                            RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
-                        )
-                    }
-                    extra["invalid_refs"] = sorted(set(findings.relation_refs) - eligible)
-                    extra["allowed_corrections"] = [
-                        "Remove these IDs and use only current observation- or checker-derived "
-                        "relations from the context. Use evidence_refs or candidates for other "
-                        "sources.",
-                    ]
-                feedback = _scoping_issue(code, **extra)
-            else:
+            result = turn.root
+            feedback = scoping_return_issue(
+                result, context, access, observed, retrieved, active_evidence_ids(), prior_candidates,
+            )
+            if feedback is None:
                 audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
-                return findings, "RETURN_RESULT", calls
+                return result, "RETURN_RESULT", calls
         elif action == "INSPECT_EVIDENCE":
             if access is None:
                 feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
@@ -394,7 +404,7 @@ def build_scoping_result(
     *,
     delegation_id: str,
     goal: ScopingGoal,
-    findings: ScopingFindings | None,
+    returned: ScopingReturnResult | None,
     stop_reason: str,
     model_calls: int,
     case_revision: int,
@@ -409,7 +419,7 @@ def build_scoping_result(
     budget_used: dict[str, int],
     allow_raw: bool,
     local_access_available: bool,
-    successful_observation: bool = False,
+    usable_observation_refs: frozenset[str] = frozenset(),
     read_limitations: tuple[str, ...] = (),
 ) -> ScopingResult:
     relations = tuple({
@@ -421,23 +431,24 @@ def build_scoping_result(
         object_fingerprint(obj): obj for row in visible_relations
         for obj in (row.source_object, row.target_object) if object_fingerprint(obj) not in known
     }
-    candidates = findings.candidates if findings else ()
+    candidates = returned.candidates if returned else ()
     spans = tuple(dict.fromkeys((
-        *(findings.span_refs if findings else ()), *new_spans,
+        *(returned.span_refs if returned else ()), *new_spans,
         *(ref for candidate in candidates for ref in candidate.span_refs),
     )))
     evidence = tuple(dict.fromkeys((
-        *(findings.evidence_refs if findings else ()),
+        *(returned.evidence_refs if returned else ()),
         *(ref for candidate in candidates for ref in candidate.evidence_refs),
         *(ref for row in visible_relations for ref in row.source_refs
           if ref in active_evidence_ids),
         *new_evidence,
-    )))[:32]
-    initial = goal.mode == "INITIAL_SCOPE"
+    )))
+    observations = tuple(dict.fromkeys((*observation_operations, *(returned.observation_refs if returned else ()))))
+    usable_observation = bool(usable_observation_refs.intersection(observations))
     def related_to_anchor(row: NetworkRelation) -> bool:
         if row.origin not in (RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED):
             return False
-        if findings is None or row.relation_id not in findings.relation_refs:
+        if returned is None or row.relation_id not in returned.relation_refs:
             return False
         for anchor in goal.known_objects:
             for endpoint in (row.source_object, row.target_object):
@@ -450,19 +461,17 @@ def build_scoping_result(
                     return True
         return False
 
-    answered = findings is not None and findings.answered and bool(
+    answered = returned is not None and returned.answered and bool(
         any(related_to_anchor(row) for row in selected_relations)
-        or (initial and (successful_observation or evidence or spans))
+        or returned.evidence_refs or returned.span_refs or candidates
+        or usable_observation_refs.intersection(returned.observation_refs)
     )
-    unresolved = (
-        findings.unresolved if findings and findings.unresolved else () if answered
-        else goal.structural_unknowns
-    )
+    unresolved = returned.unresolved if returned is not None else goal.structural_unknowns
     return ScopingResult(
         delegation_id=delegation_id, goal=goal,
         outcome=(
             "ANSWERED" if answered
-            else "PARTIAL" if visible_relations or evidence or spans or successful_observation
+            else "PARTIAL" if visible_relations or evidence or spans or usable_observation
             else "BLOCKED"
         ),
         stop_reason=stop_reason, case_revision=case_revision,
@@ -471,15 +480,15 @@ def build_scoping_result(
         physical_reads=budget_used.get(BudgetResource.NETWORK_READ.value, 0),
         evidence_accesses=budget_used.get(BudgetResource.EVIDENCE_ACCESS.value, 0),
         budget_used=budget_used,
-        observation_refs=tuple(dict.fromkeys((
-            *observation_operations, *(findings.observation_refs if findings else ()),
-        ))),
-        evidence_refs=evidence, span_refs=spans, relations=visible_relations, findings=findings,
+        observation_refs=observations, evidence_refs=evidence, span_refs=spans, relations=visible_relations,
+        summary=returned.summary if returned else None,
+        candidates=candidates,
+        suggested_next_steps=returned.suggested_next_steps if returned else (),
         discovered_objects=tuple(objects.values()),
         omitted_relations=len(relations) - len(visible_relations),
         unresolved=unresolved,
         limitations=tuple(dict.fromkeys((
-            *(findings.limitations if findings else ()),
+            *(returned.limitations if returned else ()),
             *read_limitations,
             *(("MODEL_RAW_OUTPUT_NOT_AUTHORIZED",) if not allow_raw else ()),
             *(("EVIDENCE_ACCESS_UNAVAILABLE",) if not local_access_available else ()),

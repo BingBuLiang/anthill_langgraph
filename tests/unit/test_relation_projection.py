@@ -239,11 +239,9 @@ def committed_scoping(candidates, *, index=1):
             "model_calls": 1,
             "physical_reads": 0,
             "evidence_accesses": 0,
-            "findings": {
-                "summary": "Review the import direction.",
-                "unresolved": ["Check the exact policy."],
-                "candidates": candidates,
-            },
+            "summary": "Review the import direction.",
+            "unresolved": ["Check the exact policy."],
+            "candidates": candidates,
         }
     )
 

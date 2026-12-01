@@ -7,9 +7,9 @@ from json import dumps
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
-from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
+from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextPack, EpochMatch, HypothesisBasis
@@ -78,7 +78,7 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
             state["critical_unknowns"] = [
                 {key: value for key, value in item.items() if key in {
                     "ref", "question", "disposition", "answer", "answer_basis_refs",
-                    "status", "blocked_reason", "supersedes_ref", "superseded_by",
+                    "supersedes_ref", "superseded_by",
                 }} if isinstance(item, dict) and item.get("disposition") == "ANSWERED"
                 else item
                 for item in unknowns
@@ -157,13 +157,6 @@ class Hypothesis(StrictModel):
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
     investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
-    finding_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=8,
-        description=(
-            "Current Findings that support this hypothesis. When updating this list, "
-            "cite the complete support set. Use conflicting_findings for counterevidence."
-        ),
-    )
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
@@ -173,29 +166,14 @@ class Hypothesis(StrictModel):
         max_length=10,
         description=(
             "Structured attribution targets: the devices this hypothesis names as the "
-            "candidate root cause. Distinct from finding_refs (evidence sources) and from "
+            "candidate root cause. Distinct from evidence sources and from "
             "the mechanism prose. Only devices in this field are subject to the "
             "excluded-fault-target admission check; an excluded device may still appear as "
-            "an evidence source, propagation node, or dependency in finding_refs or prose."
+            "an evidence source, propagation node, or dependency in evidence references or prose."
         ),
     )
     explanation_status: Literal["ADEQUATE", "INCOMPLETE", "INSUFFICIENT", "CONTRADICTED"] | None = (
         None
-    )
-    # Retain legacy caller compatibility. The model-facing contract uses finding_refs.
-    supported_findings: Annotated[tuple[ProposalText, ...], SkipJsonSchema()] = Field(
-        default=(), max_length=8,
-    )
-    conflicting_findings: tuple[ProposalText, ...] = Field(
-        default=(),
-        max_length=8,
-        description=(
-            "Findings that counter this mechanism or one of its core preconditions "
-            "($WEAKENS$ / the X dimension, §5.3/5.4). By nature usually OUTSIDE "
-            "finding_refs (counter-evidence is not support); the Host verifies they are "
-            "current available Findings. A CONTRADICTED explanation_status requires at "
-            "least one conflicting_finding."
-        ),
     )
     unresolved_preconditions: tuple[ProposalText, ...] = Field(
         default=(),
@@ -294,7 +272,6 @@ class HypothesisAdmissionIssue(StrictModel):
         "EXCLUDED_FAULT_TARGET",
         "DENIED_READ_TARGET",
         "DENIED_OPERATION",
-        "NON_INDEPENDENT_SOURCE",
     ]
     rejected_hypothesis_refs: tuple[str, ...] = ()
     rejected_fault_targets: tuple[str, ...] = ()
@@ -588,12 +565,6 @@ class _DiagnosisTurnBase(StrictModel):
                     "diagnosis_duplicate_ref", "Use unique refs in this collection.",
                     {"field": field},
                 )
-        for index, hypothesis in enumerate(getattr(self, "hypotheses", ())):
-            if isinstance(hypothesis, Hypothesis) and len(set(hypothesis.finding_refs)) != len(hypothesis.finding_refs):
-                raise PydanticCustomError(
-                    "diagnosis_duplicate_finding_ref", "Use unique Finding refs.",
-                    {"field": f"hypotheses[{index}].finding_refs"},
-                )
         return self
 
 
@@ -636,10 +607,7 @@ class DiagnosisStop:
 def hypothesis_basis_sets(
     context: ContextPack, delivered_findings: Collection[str] | None,
 ) -> tuple[set[str], set[str], set[str]]:
-    visible_findings = {
-        row.finding.finding_id for row in context.finding_summary
-        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-    }
+    visible_findings = set(decisive_finding_ids(context.finding_summary))
     available_findings = {
         ref for ref in visible_findings
         if delivered_findings is None or ref in delivered_findings
@@ -843,7 +811,7 @@ class GeneralDiagnosisAgent:
                             mode="json", exclude_defaults=True,
                             exclude={
                                 "epistemic_state": {
-                                    "critical_unknowns": {"__all__": {"questions", "resolutions"}},
+                                    "critical_unknowns": {"__all__": {"questions"}},
                                     "hypotheses": {"__all__": {"audits", "revisions"}},
                                 },
                             },
@@ -852,7 +820,7 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         "required_stop": stop_code,
                         "evaluation_context_ref": f"eval:{pack.case_id}",
-                        "unavailable_hypothesis_findings": unavailable,
+                        "unavailable_hypothesis_basis": unavailable,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
@@ -929,7 +897,7 @@ class GeneralDiagnosisAgent:
                             for row in candidate.alternatives
                         ),
                         "contradictions": sorted(
-                            (row.finding_ref, row.disposition, sorted(row.finding_refs),
+                            (row.disposition, sorted(row.finding_refs),
                              sorted(row.evidence_refs))
                             for row in candidate.contradictions
                         ),

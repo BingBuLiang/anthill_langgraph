@@ -52,7 +52,6 @@ class ContradictionJudgment(StrictModel):
     rationale: Text
     finding_refs: tuple[Text, ...] = ()
     evidence_refs: tuple[Text, ...] = ()
-    finding_ref: Text
     disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
 
     @model_validator(mode="after")
@@ -154,9 +153,6 @@ class DiagnosisResult(StrictModel):
     mechanisms: dict[str, str]
     configuration_sources: dict[str, ConfigPath] = {}
     fault_reasons: dict[str, str] = {}
-    finding_refs: tuple[str, ...] = ()
-    supporting_findings: tuple[str, ...]
-    conflicting_findings: tuple[str, ...]
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
     config_epoch: str | None = None

@@ -2,9 +2,9 @@
 
 import json
 import sqlite3
-from types import SimpleNamespace
 from asyncio import CancelledError
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 from test_direct_conclude_e2e import DirectConclusionModel
@@ -90,7 +90,6 @@ async def diagnosed(tmp_path):
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.COMPLETED, result.rendered_answer
-    assert result.diagnosis_result.finding_refs == ()
     return store, result.diagnosis_result
 
 

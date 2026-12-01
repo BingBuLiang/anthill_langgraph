@@ -1,17 +1,13 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-import pytest
-
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.orchestration.diagnosis import _build_certainty_disclaimer
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
-from anthill.contracts.enums import BudgetResource, ObjectType, ObservationStatus
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -87,11 +83,12 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     no_checker = _build_certainty_disclaimer(
         stop_code="ABSTAIN",
         stop_reason="No checker available",
-        unresolved_unknowns=(SimpleNamespace(status="BLOCKED", blocked_reason="CHECKER_UNAVAILABLE"),),
-        trace_events=(),
+        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
+        trace_events=(
+            {"kind": "verification_report", "payload": {"reason_codes": ["CHECKER_UNAVAILABLE"]}},
+        ),
         observations=(),
         competing_hypotheses=False,
-        has_terminal_findings=False,
         archive_failed=False,
     )
     assert "deterministic Checker unavailable" in no_checker
@@ -101,11 +98,10 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     budget_only = _build_certainty_disclaimer(
         stop_code="INVESTIGATION_BUDGET_EXHAUSTED",
         stop_reason="Budget exhausted",
-        unresolved_unknowns=(SimpleNamespace(status="OPEN", blocked_reason=None),),
+        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
         trace_events=(),
         observations=(),
         competing_hypotheses=False,
-        has_terminal_findings=False,
         archive_failed=False,
     )
     assert "resource budget or turn/deadline limit exhausted" in budget_only
@@ -123,7 +119,6 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
         ),
         observations=(SimpleNamespace(status=ObservationStatus.PERMISSION_DENIED, error_code="PERMISSION_DENIED", raw_archive_status="SKIPPED"),),
         competing_hypotheses=False,
-        has_terminal_findings=False,
         archive_failed=False,
     )
     assert "read or verification permission denied" in perm
@@ -133,14 +128,13 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     multi = _build_certainty_disclaimer(
         stop_code="LLM_CALL_BUDGET_EXHAUSTED",
         stop_reason="LLM budget exhausted",
-        unresolved_unknowns=(
-            SimpleNamespace(status="BLOCKED", blocked_reason="CHECKER_UNAVAILABLE; UNSUPPORTED_SEMANTICS"),
-            SimpleNamespace(status="OPEN", blocked_reason=None),
+        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
+        trace_events=(
+            {"kind": "verification_report",
+             "payload": {"reason_codes": ["CHECKER_UNAVAILABLE", "UNSUPPORTED_SEMANTICS"]}},
         ),
-        trace_events=(),
         observations=(SimpleNamespace(status=ObservationStatus.FAILED, error_code="TIMEOUT", raw_archive_status="FAILED"),),
         competing_hypotheses=True,
-        has_terminal_findings=False,
         archive_failed=True,
     )
     assert "predicate or verification capability unsupported" in multi

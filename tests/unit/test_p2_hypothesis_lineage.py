@@ -24,7 +24,6 @@ from datetime import UTC, datetime
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import aggregate_hypothesis_lineage, build_context_pack
-from anthill.case.orchestration.diagnosis import _review_turn
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
@@ -53,10 +52,7 @@ from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceReco
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
-    DiagnosisTurn,
     Hypothesis,
-    HypothesisAdmissionIssue,
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.network.capabilities import (
@@ -355,147 +351,6 @@ def test_cache_replay_shares_observation_and_does_not_grow_source_count() -> Non
 
 # --------------------------------------------------------------------------
 # 无采集副作用 / 闸门反馈（不变式 4）
-# --------------------------------------------------------------------------
-def test_single_sufficient_source_directs_reword_not_reacquisition() -> None:
-    """不变式 4：单一充分源不强制补采——聚合不产生读取计划，闸门反馈明确“不要求再采集”。"""
-    e1 = _evidence("ev:a", "obs:1")
-    e2 = _evidence("ev:b", "obs:1")
-    summaries = _summary_for(["finding:f1", "finding:f2"], [e1, e2])
-
-    projections = aggregate_hypothesis_lineage(
-        {"H1": ["finding:f1", "finding:f2"]}, summaries, [e1, e2]
-    )
-    (projection,) = projections
-    # 投影不含任何“读取计划/查询选项”类字段：谱系只描述，不生成采集动作。
-    dumped = projection.model_dump(exclude_defaults=True)
-    assert "query_options" not in dumped and "operations" not in dumped
-
-    verdict = _review_turn(
-        _turn(hypotheses=(_hypothesis("H1", finding_refs=("finding:f1", "finding:f2")),)),
-        context=_pack(finding_summaries=tuple(summaries)),
-        task=_task(),
-        known_hypotheses=set(),
-        revision=0,
-        required_stop=None,
-        hypothesis_lineage=projections,
-    )
-    assert verdict is not None
-    issue = HypothesisAdmissionIssue.model_validate(verdict.feedback)
-    # 修复路径是“改述”，不是“补采”。
-    assert "No re-acquisition is required" in issue.reason
-    assert issue.retryable is True
-
-
-# --------------------------------------------------------------------------
-# 准入闸门（`_review_turn` 确定性消费）
-# --------------------------------------------------------------------------
-def _turn(*, hypotheses: tuple[Hypothesis, ...]) -> DiagnosisTurn:
-    return DiagnosisTurn(
-        hypotheses=hypotheses,
-        critical_unknowns=(),
-        action=AbstainAction(reason="unit-test abstain placeholder"),
-    )
-
-
-def test_review_turn_rejects_same_source_multi_finding_hypothesis() -> None:
-    """同源多 Finding 被当独立交叉印证 → 结构化 `NON_INDEPENDENT_SOURCE` 拒绝。"""
-    e1 = _evidence("ev:a", "obs:1")
-    e2 = _evidence("ev:b", "obs:1")
-    summaries = _summary_for(["finding:f1", "finding:f2"], [e1, e2])
-    summaries[1] = summaries[1].model_copy(
-        update={"finding": summaries[1].finding.model_copy(update={"evidence_refs": ["ev:b"]})}
-    )
-    hypotheses = (_hypothesis("H1", finding_refs=("finding:f1", "finding:f2")),)
-    lineage = aggregate_hypothesis_lineage(
-        {h.ref: h.finding_refs for h in hypotheses}, summaries, [e1, e2]
-    )
-
-    verdict = _review_turn(
-        _turn(hypotheses=hypotheses),
-        context=_pack(finding_summaries=tuple(summaries)),
-        task=_task(),
-        known_hypotheses=set(),
-        revision=0,
-        required_stop=None,
-        hypothesis_lineage=lineage,
-    )
-
-    assert verdict is not None
-    assert verdict.reason == "NON_INDEPENDENT_SOURCE"
-    assert verdict.rejected_hypothesis_refs == ("H1",)
-    issue = HypothesisAdmissionIssue.model_validate(verdict.feedback)
-    assert issue.code == "NON_INDEPENDENT_SOURCE"
-    assert issue.rejected_hypothesis_refs == ("H1",)
-    assert issue.retryable is True
-    # 拒绝理由落到具体证据：被识别出的共享源证据被点名。
-    assert "ev:a" in issue.reason and "ev:b" in issue.reason
-
-
-def test_review_turn_accepts_single_finding_single_source() -> None:
-    """单一充分源：一条 Finding、一个源观测 → 准入放行（不要求更多采集）。"""
-    e1 = _evidence("ev:a", "obs:1")
-    summaries = _summary_for(["finding:f1"], [e1])
-    hypotheses = (_hypothesis("H1", finding_refs=("finding:f1",)),)
-    lineage = aggregate_hypothesis_lineage(
-        {h.ref: h.finding_refs for h in hypotheses}, summaries, [e1]
-    )
-
-    verdict = _review_turn(
-        _turn(hypotheses=hypotheses),
-        context=_pack(finding_summaries=tuple(summaries)),
-        task=_task(),
-        known_hypotheses=set(),
-        revision=0,
-        required_stop=None,
-        hypothesis_lineage=lineage,
-    )
-    assert verdict is None
-
-
-def test_review_turn_accepts_multi_finding_across_independent_sources() -> None:
-    """跨独立源采样的多 Finding：源观测数 > 1，不触发同源过度加权拒绝。"""
-    e1 = _evidence("ev:a", "obs:1", device="CE")
-    e2 = _evidence("ev:b", "obs:2", device="CE")
-    summaries = _summary_for(["finding:f1", "finding:f2"], [e1, e2])
-    hypotheses = (_hypothesis("H1", finding_refs=("finding:f1", "finding:f2")),)
-    lineage = aggregate_hypothesis_lineage(
-        {h.ref: h.finding_refs for h in hypotheses}, summaries, [e1, e2]
-    )
-
-    (projection,) = lineage
-    assert projection.lineage.source_observation_count == 2
-    verdict = _review_turn(
-        _turn(hypotheses=hypotheses),
-        context=_pack(finding_summaries=tuple(summaries)),
-        task=_task(),
-        known_hypotheses=set(),
-        revision=0,
-        required_stop=None,
-        hypothesis_lineage=lineage,
-    )
-    assert verdict is None
-
-
-def test_review_turn_lenient_without_lineage_projection() -> None:
-    """未提供谱系投影时，闸门静默放行（默认空元组，兼容既有调用方）。"""
-    e1 = _evidence("ev:a", "obs:1")
-    e2 = _evidence("ev:b", "obs:1")
-    summaries = _summary_for(["finding:f1", "finding:f2"], [e1, e2])
-    hypotheses = (_hypothesis("H1", finding_refs=("finding:f1", "finding:f2")),)
-
-    verdict = _review_turn(
-        _turn(hypotheses=hypotheses),
-        context=_pack(finding_summaries=tuple(summaries)),
-        task=_task(),
-        known_hypotheses=set(),
-        revision=0,
-        required_stop=None,
-    )
-    assert verdict is None
-
-
-# --------------------------------------------------------------------------
-# 打包器投影（生产装配）
 # --------------------------------------------------------------------------
 def test_context_pack_projects_hypothesis_lineage() -> None:
     """`build_context_pack(hypotheses=...)` 投影假设级谱系；缺省为空元组。"""

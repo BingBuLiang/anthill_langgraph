@@ -15,7 +15,6 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
 from anthill.case.discovery_planning import plan_context_discovery
 from anthill.case.inventory import DeviceCapabilityApplicability, attested_inventory
-from anthill.case.orchestration.diagnosis import _review_turn
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
@@ -47,7 +46,6 @@ from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceReco
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    DiagnosisTurn,
     Hypothesis,
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -235,54 +233,14 @@ def test_replay_struct_multihop_003_complementary_premises_same_observation() ->
         mechanism="FROM-ISP bound to 192.0.2.6 denies 10.10.10.0/24",
         assessment="SUPPORTED",
         rationale="Both binding and policy evaluation hold.",
-        finding_refs=("vf-binding", "vf-policy"),
+        supports=({"meaning": "Binding and policy are complementary facts.",
+                   "basis_ids": ("vf-binding", "vf-policy")},),
     )
     lineage = aggregate_hypothesis_lineage(
-        {"H1": hyp.finding_refs}, summaries, [e1, e2]
+        {"H1": hyp.supports[0].basis_ids}, summaries, [e1, e2]
     )
-    # Source count remains 1 (no inflation of independent sources)
     assert lineage[0].lineage.source_observation_count == 1
-    pack = _context_pack(finding_summary=summaries)
-    turn = DiagnosisTurn.model_validate({
-        "hypotheses": [hyp.model_dump()], "critical_unknowns": [],
-        "action": {"kind": "ABSTAIN", "reason": "placeholder"},
-    })
-    verdict = _review_turn(
-        turn,
-        context=pack,
-        task=_task(),
-        known_hypotheses={"H1"},
-        revision=2,
-        required_stop=None,
-        hypothesis_lineage=lineage,
-    )
-    assert verdict is None
-
-    # Negative control: two Findings for the SAME claim from one observation -> still rejected
-    f_dup = f_binding.model_copy(update={"finding_id": "vf-binding-dup", "evidence_refs": [e2.evidence_id]})
-    dup_summaries = (
-        FindingSummary(claim=claim_binding, finding=f_binding, epoch_match=EpochMatch.MATCH),
-        FindingSummary(claim=claim_binding, finding=f_dup, epoch_match=EpochMatch.MATCH),
-    )
-    dup_turn = DiagnosisTurn.model_validate({
-        "hypotheses": [hyp.model_copy(update={"finding_refs": ("vf-binding", "vf-binding-dup")}).model_dump()],
-        "critical_unknowns": [],
-        "action": {"kind": "ABSTAIN", "reason": "placeholder"},
-    })
-    dup_lineage = aggregate_hypothesis_lineage(
-        {"H1": ("vf-binding", "vf-binding-dup")}, dup_summaries, [e1, e2]
-    )
-    dup_verdict = _review_turn(
-        dup_turn,
-        context=_context_pack(finding_summary=dup_summaries),
-        task=_task(),
-        known_hypotheses={"H1"},
-        revision=2,
-        required_stop=None,
-        hypothesis_lineage=dup_lineage,
-    )
-    assert dup_verdict is not None
-    assert dup_verdict.reason == "NON_INDEPENDENT_SOURCE"
+    assert lineage[0].lineage.evidence_count == 2
 
 
 def test_replay_discovery_skips_attested_unsupported_client_not_by_name() -> None:

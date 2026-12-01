@@ -1340,7 +1340,7 @@ async def test_goal_reference_repair_and_result_reuse(
                 if goal.diagnosis_revision == 1:
                     assert not goal.finding_refs and not goal.evidence_refs
                 else:
-                    assert goal.finding_refs and goal.evidence_refs
+                    assert not goal.finding_refs and goal.evidence_refs
                 refs = list(goal.critical_unknown_refs)
                 assert payload["allowed_addresses_refs"] == sorted(goal.plan_addressable_refs)
                 events = recover_diagnosis_trace(store, case_id)["events"]
@@ -1437,7 +1437,7 @@ async def test_goal_reference_repair_and_result_reuse(
             if revision == 4:
                 if invalidate_before_reuse:
                     assert not context.finding_summary
-                    assert payload["unavailable_hypothesis_findings"]["H2"]
+                    assert payload["unavailable_hypothesis_basis"]["H2"]
                     assert payload["admission_feedback"]["code"] == "INVALID_HYPOTHESIS_BASIS"
                 else:
                     assert payload["feedback"].stop_reason == "REUSED_RESULT"
@@ -1506,7 +1506,7 @@ async def test_goal_reference_repair_and_result_reuse(
         sum(
             isinstance(step, dict)
             and isinstance(step["changes"], list)
-            and "CRITICAL_UNKNOWN_RESOLVED" in step["changes"]
+            and "FORMAL_RESULT_AVAILABLE" in step["changes"]
             for step in progress
         )
         == 1
@@ -2392,7 +2392,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
 @pytest.mark.parametrize("mode", [
     "invalid-hypothesis", "foreign-span", "forbidden-boundary", "bad-parameters",
     "unsupported-operation", "bad-relation", "raw-disabled", "empty-lldp",
-    "reserve-diagnosis", "deadline",
+    "reserve-diagnosis", "deadline", "advice-only",
 ])
 async def test_p1a_scoping_host_admission_and_partial_stops(
     mode, tmp_path, monkeypatch, fake_docker,
@@ -2445,6 +2445,13 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 assert "ISP" not in ctx.investigation_scope.observation_targets
                 assert payload["authorized_boundary_devices"] == ["ISP"]
                 child_rounds += 1
+                assert "ISP" in ctx.authorized_investigation["network_read_operations_by_device"]
+                if mode == "advice-only":
+                    return validate_scripted_turn(schema, payload, {"return_result": {
+                        "summary": "The link is reported and still needs corroboration.",
+                        "unresolved": goal["structural_unknowns"],
+                        "suggested_next_steps": ["Check an authorized LLDP snapshot."],
+                    }})
                 read = {
                     "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
                     "purpose": "Check which local adjacencies are reported.",
@@ -2523,6 +2530,9 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 assert ctx.scoping_result.outcome != "ANSWERED"
                 assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
                 assert not ctx.scoping_result.relations
+                if mode == "advice-only":
+                    assert ctx.scoping_result.summary.startswith("The link is reported")
+                    assert ctx.scoping_result.suggested_next_steps == ("Check an authorized LLDP snapshot.",)
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(
@@ -2541,7 +2551,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     assert sum("vtysh" in call for call in fake_docker.calls()) == physical
     assert child_rounds == (
         0 if mode in {*rejections, "deadline"}
-        else 1 if mode == "reserve-diagnosis" else 2
+        else 1 if mode in {"reserve-diagnosis", "advice-only"} else 2
     )
     with store.transaction(write=False) as tx:
         assert len(tx.observations(case_id)) == physical

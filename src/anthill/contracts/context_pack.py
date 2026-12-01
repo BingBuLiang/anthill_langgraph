@@ -19,7 +19,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.explanation import ExplanationGraphSummary
+from anthill.contracts.explanation import ExplanationGraphSummary, HypothesisBasis
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import EvidenceAssessment
 from anthill.contracts.intent import NetworkIntent
@@ -42,6 +42,7 @@ class ContextPackFocus(StrictModel):
     # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
     evidence_detail_ids: tuple[FocusRef, ...] = ()
     relation_refs: tuple[FocusRef, ...] = ()
+    observation_refs: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
     evidence_max_items: int | None = Field(default=None, ge=1, le=100)
 
@@ -200,27 +201,7 @@ class FindingSummary(StrictModel):
 
 
 class HypothesisLineage(StrictModel):
-    r"""面向 L4 的**单条假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
-
-    与 `ContextPack.evidence_lineage`（全 Case 级）不同，这里只统计**被该假设
-    引用**的 Findings（`Hypothesis.finding_refs`）所依托的证据来源：
-
-    \[
-    H \xrightarrow{\texttt{finding\_refs}} F
-    \xrightarrow{\texttt{evidence\_refs}} E
-    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
-    \]
-
-    - 经 `ledger.source_observation_ids()` 反同源聚合（INV-10），只描述“多次
-      独立物理采样”的**上界**：同源派生多条证据不得重复计权；
-    - **不删除同源语义不同的事实**：`lineage` 只做计数，不改变任一
-      `EvidenceRecord`（Phase 2 不变式 2）；
-    - **缓存重放不新增物理采集**：同一缓存观测重放复用同一 `observation_id`，
-      `source_observation_count` 不会因重放增长（Phase 2 不变式 3）；
-    - **单一充分源不强制再采集**：`lineage` 本身不产生任何读取计划，消费方
-      （L4 准入）据此判断“是否把共享来源误当独立交叉印证”，而不是据此要求
-      补采（Phase 2 不变式 4）。
-    """
+    """Count physical observations underlying a hypothesis’s cited Evidence."""
 
     hypothesis_ref: str
     lineage: EvidenceLineage = EvidenceLineage()
@@ -379,69 +360,27 @@ class PackCapabilityTransparency(StrictModel):
 
 
 class HypothesisAssessmentAudit(StrictModel):
-    r"""L4-P2 某次**已受理**的假设档位变更的确定性审计痕。
-
-    宿主在受理 `DiagnosisTurn` 时，把该假设上一快照与本次快照做纯函数对比，
-    记录“这轮档位为什么变了”的结构化证据（新增 Finding、声明冲突、声明解释档），
-    并给出一条**不读语义**的判定 `note`：
-
-    - `DOWNGRADE_CONFLICT_BACKED`：降档且本轮声明了至少一条冲突 Finding；
-    - `DOWNGRADE_INSUFFICIENT_BACKED` / `DOWNGRADE_CONTRADICTED_BACKED`：降档但
-      解释档位声明为 `INSUFFICIENT`/`CONTRADICTED`（机制不足/决定性反证）；
-    - `DOWNGRADE_WITHOUT_CONFLICT_BACKING`：降档但既无冲突 Finding 也无
-      `INSUFFICIENT`/`CONTRADICTED` 声明——收入审计而非拒绝（定位迁移式弱化也
-      合法），由审计把“这次弱化的理由滞留在自由文本”这个问题显性化；
-    - `PROMOTION_FRESH_EVIDENCE` / `PROMOTION_WITHOUT_FRESH_EVIDENCE`：升档
-      是否伴随本轮新增 Finding。
-    """
+    """A recorded change to an admitted hypothesis."""
 
     revision: int
     previous_assessment: str | None = None
     assessment: str = ""
-    finding_delta: tuple[str, ...] = ()
-    supported_findings: tuple[str, ...] = ()
-    conflicting_findings: tuple[str, ...] = ()
     explanation_status: str | None = None
     mechanism_changed: bool = False
-    note: str = ""
-
-
-class HypothesisBasis(StrictModel):
-    meaning: FocusRef = Field(max_length=600)
-    basis_ids: tuple[FocusRef, ...] = Field(
-        default=(), max_length=8,
-        description=(
-            "Cite current delivered Evidence, Findings, retained spans with delivered content, or grounded Claim IDs from the reasoning graph. "
-            "Each source keeps its original scope and authority. An observation ID resolves only "
-            "when it has a unique current delivered Evidence record. Omit IDs for an untested lead."
-        ),
-    )
 
 
 class HypothesisStateSummary(StrictModel):
-    r"""L4-P1/P2 持久假设状态的**单条投影**（宿主侧累加，确定性、无 LLM 输入）。
-
-    每次被受理的 `DiagnosisTurn` 都会 upsert 这条假设快照；`assessment`、
-    `rationale`、`finding_refs`、`fault_targets`、`explanation_status`、
-    `supported/conflicting_findings`、`unresolved_preconditions`、
-    `most_specific_localization` 或 `alternative_to` 与上一轮不同时向
-    `revisions` 追加一条，并生成一条确定性审计 `audits`（§5.4 档位变更的
-    证据基础）。它给出 Case 级“这条假设现在什么状态、为何改档、依据哪些
-    Finding”，是被轮内 `approved_turn` 之外可以跨轮引用的唯一事实来源。
-    """
+    """Case projection of an admitted hypothesis, its material and revision history."""
 
     investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
     ref: str
     assessment: str
     rationale: str = ""
     mechanism: str = ""
-    finding_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
     fault_targets: tuple[str, ...] = ()
     explanation_status: str | None = None
-    supported_findings: tuple[str, ...] = ()
-    conflicting_findings: tuple[str, ...] = ()
     unresolved_preconditions: tuple[str, ...] = ()
     necessary_unknown_refs: tuple[str, ...] = ()
     most_specific_localization: str | None = None
@@ -454,20 +393,6 @@ class HypothesisStateSummary(StrictModel):
     first_revision: int = 0
     last_revision: int = 0
     revisions: tuple[int, ...] = ()
-
-
-class CriticalUnknownResolution(StrictModel):
-    r"""一次把该关键未知判为 `RESOLVED` 的验证决议（宿主侧记录）。
-
-    只由 `VerificationReport`（答案是 ANSWERED/REUSED_RESULT 且引用该 CU 的
-    Goal）写入：`revision` 是该决议发生时被受理的轮次（goal.diagnosis_revision），
-    `question` 是决议发生时该 CU 的问题形态，`finding_refs` 是支撑该决议的
-    终结 Finding。绝不由模型声明。
-    """
-
-    revision: int
-    question: str = ""
-    finding_refs: tuple[str, ...] = ()
 
 
 class QuestionActionLink(StrictModel):
@@ -492,11 +417,7 @@ class QuestionInvestigationResult(StrictModel):
 
 
 class CriticalUnknownStateSummary(StrictModel):
-    """Current question judgment plus a separately tracked formal obligation.
-
-    The full view includes revision and formal resolution history. The GDA
-    projection omits the histories while preserving the current question and basis.
-    """
+    """Current investigation question and its admitted disposition."""
 
     ref: str
     question_id: str | None = None
@@ -510,14 +431,10 @@ class CriticalUnknownStateSummary(StrictModel):
     answer: str | None = None
     answer_basis_refs: tuple[str, ...] = ()
     latest_investigation: QuestionInvestigationResult | None = None
-    # Formal verification status; ordinary dispositions cannot discharge it.
-    status: Literal["OPEN", "BLOCKED", "RESOLVED", "SUPERSEDED", "STALE"] = "OPEN"
-    blocked_reason: str | None = None
     supersedes_ref: str | None = None
     superseded_by: str | None = None
     first_revision: int = 0
     last_revision: int = 0
-    resolutions: tuple[CriticalUnknownResolution, ...] = ()
 
 
 class EpistemicStateSummary(StrictModel):

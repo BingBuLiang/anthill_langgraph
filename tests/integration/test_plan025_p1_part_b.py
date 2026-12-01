@@ -14,13 +14,11 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
-    EvidenceSummary,
-    EpochMatch,
     EpistemicStateSummary,
+    EpochMatch,
+    EvidenceSummary,
     FindingSummary,
 )
-from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.enums import (
     CaseStatus,
     EvidenceOrigin,
@@ -30,6 +28,8 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
 
@@ -139,7 +139,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             {
                 "ref": "H2", "assessment": "WEAKENED", "mechanism": "Hold timer expired.",
                 "rationale": "Refuted.", "fault_targets": ["CE"],
-                "conflicting_findings": ["vf-1"], "explanation_status": "CONTRADICTED",
+                "conflicts": [{"meaning": "Counterexample", "basis_ids": ["vf-1"]}], "explanation_status": "CONTRADICTED",
             },
         ],
     }, revision=1)
@@ -155,7 +155,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             {
                 "ref": "H2", "assessment": "WEAKENED", "mechanism": "Hold timer expired.",
                 "rationale": "Refuted.", "fault_targets": ["CE"],
-                "conflicting_findings": ["vf-1"], "explanation_status": "CONTRADICTED",
+                "conflicts": [{"meaning": "Counterexample", "basis_ids": ["vf-1"]}], "explanation_status": "CONTRADICTED",
             },
         ],
         "action": {
@@ -179,7 +179,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
         case_id=case.case_id, scope_revision=0, evidence_version="sha256:0",
         hypotheses=[row.model_dump(mode="json") for row in projected.hypotheses],
         critical_unknowns=[row.model_dump(mode="json") for row in projected.critical_unknowns],
-        available_findings={"vf-1": "FALSE"}, budget_used={}, budget_limits={}, constraints=(),
+        budget_used={}, budget_limits={}, constraints=(),
         decision_category="CONCLUDE", selected_refs=frozenset({"H1"}),
         grounded_anchor_refs=frozenset({"H1"}),
     )
@@ -306,7 +306,7 @@ def test_necessary_superseded_question_is_separate_from_structural_admission() -
         case_id=case.case_id, scope_revision=0, evidence_version="sha256:0",
         hypotheses=[row.model_dump(mode="json") for row in projected.hypotheses],
         critical_unknowns=[row.model_dump(mode="json") for row in projected.critical_unknowns],
-        available_findings={"vf-1": "FALSE"}, budget_used={}, budget_limits={}, constraints=(),
+        budget_used={}, budget_limits={}, constraints=(),
         decision_category="CONCLUDE", selected_refs=frozenset({"H1"}),
         grounded_anchor_refs=frozenset({"H1"}),
     )

@@ -143,6 +143,8 @@ When finer structure is genuinely useful, express relevant sub-propositions, dep
 
 Ground assessments in delivered, applicable evidence and applicable, evidence-grounded claims available through the shared reasoning graph.
 
+An optional Checker result establishes a scoped local determination. For open verification, cite applicable delivered Evidence, stdout excerpts, or grounded assessments and state your own four-state assessment.
+
 Preserve the references and limitations of reused knowledge. The Host validates assessment contracts, maintains identity and versions, retains cited material, and stores assessment records.
 
 These assessments are evidential judgments, not mathematical proofs. Schema validity does not make a conclusion true.

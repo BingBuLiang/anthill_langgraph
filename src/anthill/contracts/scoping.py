@@ -42,8 +42,12 @@ class StructuralCandidate(StrictModel):
     revises: ProposalText | None = Field(default=None, max_length=160)
     interpretation: ProposalText = Field(max_length=600)
     conditions: tuple[ProposalText, ...] = Field(min_length=1, max_length=6)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    evidence_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8, description="Current delivered Evidence IDs. Supply evidence_refs or span_refs.",
+    )
+    span_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8, description="Current retained stdout span IDs. Supply span_refs or evidence_refs.",
+    )
 
     @model_validator(mode="after")
     def require_support(self) -> Self:
@@ -60,15 +64,22 @@ class StructuralCandidate(StrictModel):
         return self
 
 
-class ScopingFindings(StrictModel):
-    summary: ProposalText = Field(max_length=2000)
-    relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+class ScopingReturnResult(StrictModel):
+    kind: Literal["RETURN_RESULT"]
+    summary: ProposalText | None = Field(default=None, max_length=2000)
+    relation_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=16,
+        description="Use IDs from return_eligible_relation_refs. Reported topology may be summarized as a lead.",
+    )
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    candidates: tuple[StructuralCandidate, ...] = Field(default=(), max_length=6)
+    candidates: tuple[StructuralCandidate, ...] = Field(
+        default=(), max_length=6,
+        description="Each candidate requires its own Evidence or retained span. Omit unsourced candidates.",
+    )
     answered: bool = False
-    unresolved: tuple[ProposalText, ...] = Field(max_length=8)
+    unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     suggested_next_steps: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
@@ -76,16 +87,17 @@ class ScopingFindings(StrictModel):
     def require_answer_or_unknown(self) -> Self:
         supported = (
             self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
+            or self.candidates
         )
         if self.answered and (not supported or self.unresolved):
             raise PydanticCustomError(
                 "scoping_answered_requires_sources",
-                "answered=true requires supporting refs (relation_refs/evidence_refs/observation_refs/span_refs) and an empty unresolved list.",
+                "answered=true requires a cited source or a sourced candidate and an empty unresolved list.",
             )
-        if not (supported or self.unresolved):
+        if not (supported or self.unresolved or self.suggested_next_steps):
             raise PydanticCustomError(
-                "scoping_findings_empty",
-                "Report applicable source refs or retain at least one unresolved question.",
+                "scoping_result_empty",
+                "Report a source, an unresolved question, or a next investigation step.",
             )
         return self
 
@@ -105,10 +117,6 @@ class ScopingLoadSkill(SkillLoadProposal):
 class ScopingInspectEvidence(StrictModel):
     kind: Literal["INSPECT_EVIDENCE"]
     request: EvidenceAction
-
-
-class ScopingReturnResult(ScopingFindings):
-    kind: Literal["RETURN_RESULT"]
 
 
 ScopingAction = Annotated[
@@ -143,17 +151,17 @@ class ScopingResult(StrictModel):
     relations: tuple[NetworkRelation, ...] = ()
     discovered_objects: tuple[ObjectRef, ...] = ()
     omitted_relations: int = 0
-    findings: ScopingFindings | None = None
+    summary: str | None = None
+    candidates: tuple[StructuralCandidate, ...] = ()
+    suggested_next_steps: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
 
 
 def result_candidates(result: ScopingResult) -> tuple[tuple[str, StructuralCandidate], ...]:
-    if result.findings is None:
-        return ()
     return tuple(
         (f"candidate:{result.delegation_id}:{i}", candidate)
-        for i, candidate in enumerate(result.findings.candidates)
+        for i, candidate in enumerate(result.candidates)
     )
 
 

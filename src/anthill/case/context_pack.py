@@ -345,9 +345,7 @@ def build_context_pack(
             visible_evidence,
         )
     )
-    # Phase 2 假设级谱系：把「假设 → Finding（E-C-H 中的 C-H 桥）→ 支撑证据 →
-    # 源观测」按 `source_observation_ids` 反同源聚合成每一条假设的谱系去重投影，
-    # 并随整包交给 L4。没有给出假设时不产出任何条目（默认空元组）。
+    # Group material cited by each hypothesis by its physical observation source.
     hypothesis_lineage = (
         aggregate_hypothesis_lineage(hypotheses, finding_summaries, tuple(active.values()))
         if hypotheses
@@ -362,6 +360,8 @@ def build_context_pack(
         if row.case_id == case.case_id and task.can_read(row.device)
         and row.operation in task.allowed_operations - task.denied_operations
     )
+    focused_observations = set(selection.observation_refs)
+    ordered_observations = sorted(visible_observations, key=lambda row: row.observation_id not in focused_observations)
     summaries = tuple(
         ObservationSummary(
             observation_id=row.observation_id,
@@ -381,7 +381,8 @@ def build_context_pack(
                 state_epoch=row.payload.get("state_epoch"),
             ),
         )
-        for row in visible_observations[:limit]
+        for index, row in enumerate(ordered_observations)
+        if index < limit or row.observation_id in focused_observations
     )
     deduped_spans: list[EvidenceSpan] = []
     seen_span_ids: set[str] = set()
@@ -457,7 +458,7 @@ def build_context_pack(
         discovery_feedback=feedback,
         read_feedback=read_feedback,
         observation_summary=summaries,
-        omitted_observations=max(0, len(visible_observations) - limit),
+        omitted_observations=len(visible_observations) - len(summaries),
         skill_catalog=skill_catalog,
         omitted_skills=omitted_skills,
         knowledge_slices=knowledge_slices,
@@ -755,47 +756,17 @@ def aggregate_hypothesis_lineage(
     finding_summary: Sequence[FindingSummary],
     active_records: Sequence[EvidenceRecord],
 ) -> tuple[HypothesisLineage, ...]:
-    r"""按 **E-C-H 引用**聚合每条假设的谱系去重投影（Phase 2）。
-
-    \[
-    H \xrightarrow{\texttt{finding\_refs}} F
-    \xrightarrow{\texttt{evidence\_refs}} E
-    \xrightarrow{\texttt{observation\_id}} \{\mathrm{oid}\}
-    \]
-
-    「反同源聚合」复用 `ledger.source_observation_ids()`：只把同一条源观测
-    派生出的多条证据按一次物理采样计权（INV-10），**不删除同源语义不同的
-    事实**、**不因缓存重放增计物理采集**、**不据此生成任何读取计划**。
-
-    Args:
-        hypothesis_refs: `假设 ref -> 它引用的 Finding id 集合`。
-        finding_summary: 当前已提交 Findings 的摘要（E-C 中的 C-H 桥）。
-        active_records: 当前 Case 活跃 `EvidenceRecord` 全集；按
-            `evidence_id` 解析 `finding.evidence_refs`。
-
-    Returns:
-        与 `hypothesis_refs` 键序一致（`mapping` 迭代序）的假设级谱系投影。
-        未匹配任何证据的假设仍返回一条 `HypothesisLineage`（空 `EvidenceLineage`），
-        表示“该假设无可用支撑来源”，不静默丢弃。
-    """
+    """Group cited Evidence and Checker provenance by physical observation."""
     evidence_by_id = {record.evidence_id: record for record in active_records}
     finding_by_id = {item.finding.finding_id: item for item in finding_summary}
 
     projections: list[HypothesisLineage] = []
-    for hypothesis_ref, finding_refs in hypothesis_refs.items():
-        records: list[EvidenceRecord] = []
-        for finding_ref in finding_refs or ():
-            item = finding_by_id.get(finding_ref)
-            if item is None:
-                continue
-            for evidence_ref in (
-                *item.finding.evidence_refs,
-                *item.finding.positive_evidence_refs,
-                *item.finding.negative_evidence_refs,
-            ):
-                record = evidence_by_id.get(evidence_ref)
-                if record is not None and record not in records:
-                    records.append(record)
+    for hypothesis_ref, basis_refs in hypothesis_refs.items():
+        evidence_ids = set(basis_refs) & evidence_by_id.keys()
+        for ref in basis_refs:
+            if (item := finding_by_id.get(ref)) is not None:
+                evidence_ids.update(item.finding.evidence_refs)
+        records = [evidence_by_id[ref] for ref in sorted(evidence_ids & evidence_by_id.keys())]
         projections.append(
             HypothesisLineage(
                 hypothesis_ref=hypothesis_ref,

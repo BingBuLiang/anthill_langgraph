@@ -448,7 +448,6 @@ async def test_p3_ospf_mtu_vertical_slice_and_candidate_rca(tmp_path: Path) -> N
 
     # No deterministic OSPF Checker -> verified_claims MUST be empty
     assert partial["verified_claims"] == []
-    assert partial["current_findings"] == {}
     assert "certainty_disclaimer" in partial
 
     # Competing hypotheses & candidate interpretations preserved with real EvidenceSpans

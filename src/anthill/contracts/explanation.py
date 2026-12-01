@@ -15,9 +15,9 @@ r"""L4-P3 的 E–C–H 投影 / 解释审计 / L5 决策输入准备契约。
 """
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue, StringConstraints
 
 from anthill.contracts.base import StrictModel
 
@@ -110,6 +110,21 @@ class ExplanationGraphSummary(StrictModel):
     note: str = ""
 
 
+_BasisText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class HypothesisBasis(StrictModel):
+    meaning: _BasisText = Field(max_length=600)
+    basis_ids: tuple[_BasisText, ...] = Field(
+        default=(), max_length=8,
+        description=(
+            "Cite current delivered Evidence, Findings, retained spans with delivered content, or grounded Claim IDs from the reasoning graph. "
+            "Each source keeps its original scope and authority. An observation ID resolves only "
+            "when it has a unique current delivered Evidence record. Omit IDs for an untested lead."
+        ),
+    )
+
+
 class HypothesisDecisionView(StrictModel):
     r"""L4 对单个候选解释的折影（$\mathcal A_t(h,g)$ 的宿主可投影部分）。"""
 
@@ -118,8 +133,8 @@ class HypothesisDecisionView(StrictModel):
     explanation_status: str | None = None
     most_specific_localization: str | None = None
     evidence_refs: tuple[str, ...] = ()
-    supported_findings: tuple[str, ...] = ()
-    conflicting_findings: tuple[str, ...] = ()
+    supports: tuple[HypothesisBasis, ...] = ()
+    conflicts: tuple[HypothesisBasis, ...] = ()
     unresolved_preconditions: tuple[str, ...] = ()
     necessary_unknown_refs: tuple[str, ...] = ()
     alternative_to: tuple[str, ...] = ()
@@ -129,9 +144,7 @@ class CriticalUnknownDecisionView(StrictModel):
     ref: str
     question: str = ""
     disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
-    status: Literal["OPEN", "BLOCKED", "STALE", "RESOLVED", "SUPERSEDED"] = "OPEN"
     hypothesis_refs: tuple[str, ...] = ()
-    resolution_count: int = 0
 
 
 class DecisionReadyCheck(StrictModel):

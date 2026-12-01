@@ -62,11 +62,12 @@ def test_assessment_vocabulary_bridge_is_lossy_and_deterministic() -> None:
 
 _H1 = {
     "ref": "H1",
+    "evidence_refs": ("ev:1",),
     "assessment": "SUPPORTED",
     "rationale": f"{_POL} drops {_PREFIX} at seq5",
     "explanation_status": "ADEQUATE",
-    "supported_findings": ("finding:f1",),
-    "conflicting_findings": (),
+    "supports": ({"meaning": "Declared basis", "basis_ids": ("finding:f1",)},),
+    "conflicts": ({"meaning": "Declared basis", "basis_ids": ()},),
     "unresolved_preconditions": (),
     "most_specific_localization": f"{_RTR}/config/{_POL}/seq5",
     "alternative_to": ("H2",),
@@ -77,8 +78,8 @@ _H2 = {
     "assessment": "WEAKENED",
     "rationale": "export drop at origin",
     "explanation_status": "INCOMPLETE",
-    "supported_findings": (),
-    "conflicting_findings": ("finding:f3",),
+    "supports": ({"meaning": "Declared basis", "basis_ids": ()},),
+    "conflicts": ({"meaning": "Declared basis", "basis_ids": ("finding:f3",)},),
     "unresolved_preconditions": ("needs-peer-state",),
     "most_specific_localization": None,
     "alternative_to": ("H1",),
@@ -189,8 +190,8 @@ def test_partially_missing_evidence_does_not_support_or_weaken() -> None:
         "evidence_refs": ["ev:a", "ev:missing"],
     }
     hypothesis = {
-        "ref": "H-partial", "supported_findings": ("finding:partial",),
-        "conflicting_findings": ("finding:partial",),
+        "ref": "H-partial", "supports": ({"meaning": "Declared basis", "basis_ids": ("finding:partial",)},),
+        "conflicts": ({"meaning": "Declared basis", "basis_ids": ("finding:partial",)},),
     }
     graph = build_explanation_graph(
         case_id=_CASE, revision=1, evidence_version="v1", hypotheses=(hypothesis,),
@@ -215,7 +216,7 @@ def test_explanation_graph_builds_nodes_and_edges_with_authority() -> None:
     )
     kinds = {(edge.kind.value, edge.source_kind, edge.target_kind) for edge in graph.edges}
     assert ("GROUNDED_IN", "finding", "evidence") in kinds
-    assert ("SUPPORTS", "hypothesis", "finding") in kinds
+    assert ("SUPPORTS", "finding", "hypothesis") in kinds
     assert ("WEAKENS", "finding", "hypothesis") in kinds
     assert ("ALTERNATIVE_TO", "hypothesis", "hypothesis") in kinds
     assert ("DEPENDS_ON", "hypothesis", "critical_unknown") in kinds
@@ -272,9 +273,9 @@ def _decision(**overrides):
         evidence_version="config:1@state:1",
         hypotheses=(_H1, _H2),
         critical_unknowns=(_CU_OPEN,),
-        available_findings={"finding:f1": "TRUE", "finding:f2": "FALSE", "finding:f3": "TRUE"},
         budget_used={"NETWORK_READ": 4},
         budget_limits={"NETWORK_READ": 10},
+        available_evidence=frozenset({"ev:1"}),
         constraints=("READ_BGP_ROUTE", "EXCLUDE:origin"),
     )
     kwargs.update(overrides)
@@ -302,25 +303,23 @@ def test_decision_input_open_critical_unknown_blocks_conclude_eligibility() -> N
     assert decision.conclude_eligible is False
 
 
-def test_decision_input_c2_detects_supporting_finding_outside_eligible_set() -> None:
+def test_decision_input_c2_detects_unavailable_evidence() -> None:
     # finding:f1 不在“当前适用”集合里（不是断言为 UNKNOWN，而是缺失/失效）→ C2 不通过。
     # 反证极性不拦 C2：FALSE 断言的缺失是排除式支撑，归 Agent/C4 判断。
     decision = _decision(
         hypotheses=(
-            {**_H1, "supported_findings": ("finding:f1", "finding:stale")},
+            {**_H1, "evidence_refs": ("ev:1", "ev:stale")},
             _H2,
         ),
-        available_findings={"finding:f1": "TRUE", "finding:f2": "FALSE", "finding:f3": "TRUE"},
         critical_unknowns=(),
     )
     assert decision.conclude_eligible is False
     (c2,) = [c for c in decision.checks if c.code == "C2"]
     assert c2.passed is False
-    assert "finding:stale" in c2.detail
+    assert "ev:stale" in c2.detail
     # FALSE 断言如果仍在集合内，不是 C2 的“缺证”——换回去应通过。
     decision_ok = _decision(
         hypotheses=(_H1,),
-        available_findings={"finding:f1": "FALSE", "finding:f2": "FALSE", "finding:f3": "TRUE"},
         critical_unknowns=(),
     )
     (c2_ok,) = [c for c in decision_ok.checks if c.code == "C2"]

@@ -160,12 +160,13 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
 
 
 def test_hypothesis_patch_does_not_inherit_formal_support():
-    from anthill.contracts.context_pack import ContextPack
+    from anthill.contracts.context_pack import ContextPack, HypothesisBasis
     from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
     previous = HypothesisSnapshot(
         ref="H1", assessment="SUPPORTED", rationale="Prior evidence suggests a filter.",
-        finding_refs=("vf-1",), fault_targets=("CE",), mechanism="A policy could filter the route.",
+        supports=(HypothesisBasis(meaning="Earlier result", basis_ids=("vf-1",)),),
+        fault_targets=("CE",), mechanism="A policy could filter the route.",
         revision=1,
     )
     reply = DiagnosisProposal.model_validate({
@@ -179,7 +180,7 @@ def test_hypothesis_patch_does_not_inherit_formal_support():
     assert row.fault_targets == previous.fault_targets
     assert row.investigation_priority == "DEPRIORITIZED"
     assert row.assessment == "RETAINED"
-    assert row.finding_refs == ()
+    assert row.supports[0].basis_ids == ()
     assert resolved.action.reason == "More evidence is needed."
     schema = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
     assert {"assessment", "assessment_basis_refs"}.isdisjoint(schema)
@@ -327,8 +328,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-5:]
     assert result.diagnosis_result is not None
     assert result.diagnosis_result.evidence_ids
-    assert result.diagnosis_result.finding_refs == ()
     assert result.context_pack is not None
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
     assert hypothesis.assessment == "RETAINED"
-    assert not hypothesis.finding_refs
+    assert all(ref.startswith("ev:") for binding in hypothesis.supports for ref in binding.basis_ids)

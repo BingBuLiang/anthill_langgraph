@@ -27,12 +27,10 @@ from anthill.network.capabilities import READ_DEVICE_CONFIG
 def evidence_version(
     epochs: ContextEpochs,
     evidence: Iterable[EvidenceRecord],
-    finding_ids: Iterable[str],
 ) -> str:
     snapshot = (
         epochs.model_dump(mode="json"),
         sorted((row.evidence_id, row.version.model_dump_json()) for row in evidence),
-        sorted(finding_ids),
     )
     return "sha256:" + sha256(dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
@@ -120,7 +118,6 @@ def admit_conclusion(
     for alternative in proposal.alternatives:
         if alternative.anchor_evidence_ref:
             cited_evidence.add(alternative.anchor_evidence_ref)
-    cited_findings.update(row.finding_ref for row in proposal.contradictions)
     _require(
         cited_evidence <= current.keys(), "INVALID_DECISION_EVIDENCE",
         str(sorted(cited_evidence - current.keys())),
@@ -180,6 +177,7 @@ def admit_conclusion(
             )
     used_evidence = (
         {ref for row in chosen for ref in row.evidence_refs} | cited_evidence | anchor_evidence
+        | {ref for finding in cited_findings for ref in findings[finding].evidence_refs}
     )
     return DiagnosisResult(
         case_id=case.case_id,
@@ -207,13 +205,6 @@ def admit_conclusion(
                 and record.fact.get("kind") == "route_map_sequence" else None
             ))
         },
-        finding_refs=tuple(sorted({ref for row in chosen for ref in row.finding_refs})),
-        supporting_findings=tuple(
-            sorted({ref for row in chosen for ref in row.supported_findings})
-        ),
-        conflicting_findings=tuple(
-            sorted({ref for row in chosen for ref in row.conflicting_findings})
-        ),
         evidence_versions={ref: current[ref].version for ref in sorted(used_evidence)},
         evidence_ids=tuple(sorted(used_evidence)),
         config_epoch=context.target_epochs.config_epoch,

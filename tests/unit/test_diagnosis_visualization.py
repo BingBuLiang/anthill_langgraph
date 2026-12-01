@@ -100,8 +100,6 @@ def snapshot():
         ),
         localization={"H1": "Vlanif120 duplicate configured IP", "H2": "Secondary finding"},
         mechanisms={"H1": "Advertisement may be classified as self-originated and discarded"},
-        supporting_findings=("F1",),
-        conflicting_findings=("F2",),
         evidence_versions={},
     )
     return DiagnosisGraphSnapshot(
@@ -187,7 +185,7 @@ def test_direct_evidence_conclusion_renders_without_findings(snapshot):
         "proposal": snapshot.result.proposal.model_copy(update={
             "selected_hypotheses": ("H1",), "anchors": (anchor,),
         }),
-        "supporting_findings": (), "conflicting_findings": (), "evidence_ids": ("E1",),
+        "evidence_ids": ("E1",),
     })
     view = snapshot.view("diagnostic_reasoning")
     ids = {item["id"] for item in view["nodes"]}

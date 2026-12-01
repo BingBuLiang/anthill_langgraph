@@ -176,10 +176,6 @@ def recover_diagnosis_trace(
             ref for ref, version in result.evidence_versions.items() if active.get(ref) != version
         ] if result else []
         findings = tx.findings(case_id)
-        if result:
-            invalid_result_refs.extend(sorted(
-                set(result.finding_refs) - {row.finding_id for row in findings}
-            ))
         budgets: dict[str, JsonValue] = {}
         for stage in ("DISCOVERY", "VERIFICATION"):
             try:
@@ -229,10 +225,6 @@ def recover_diagnosis_trace(
                 verified_claim_details=(
                     list(verified.values()) if isinstance(verified, dict) else []
                 ),
-                current_findings={
-                    ref: item["assertion_truth"] for ref, item in verified.items()
-                    if isinstance(item, dict)
-                } if isinstance(verified, dict) else {},
                 candidate_interpretations=projection["candidate_interpretations"],
                 supporting_spans=projection["supporting_spans"],
                 candidate_localizations=projection["candidate_localizations"],
@@ -251,10 +243,10 @@ def recover_diagnosis_trace(
                 rendered = None
                 verified = projection["verified_claims"]
                 if isinstance(verified, dict):
-                    invalid_result_refs.extend(sorted(
-                        ref for ref in result.finding_refs
-                        if ref not in verified and ref not in invalid_result_refs
-                    ))
+                    invalid_result_refs.extend(sorted({
+                        ref for row in result.proposal.contradictions for ref in row.finding_refs
+                        if ref not in verified
+                    }))
         return {
             **current_fields,
             "case_id": case_id,
