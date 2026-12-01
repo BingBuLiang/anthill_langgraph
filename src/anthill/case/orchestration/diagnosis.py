@@ -2,14 +2,14 @@
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
-from json import dumps, loads
+from json import dumps
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -50,15 +50,38 @@ from anthill.case.orchestration.dynamic_scoping import (
 )
 from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
-    HypothesisSnapshot,
     project_hypothesis_basis,
 )
 from anthill.case.orchestration.explanation_graph import (
     build_decision_input,
     build_explanation_graph,
-    build_reasoning_state,
-    decisive_finding_ids,
-    reasoning_state_projection,
+)
+from anthill.case.orchestration.finalizer import (
+    _build_certainty_disclaimer as _build_certainty_disclaimer,
+)
+from anthill.case.orchestration.finalizer import (
+    finalize_diagnosis,
+)
+from anthill.case.orchestration.turn_admission import (
+    _AdmissionVerdict,
+    _bind_interpretation_evidence_refs,
+    _HypothesisUpdateViolation,
+    _sorted_json_list,
+)
+from anthill.case.orchestration.turn_admission import (
+    _approved_turn_detail_evidence_ids as _approved_turn_detail_evidence_ids,
+)
+from anthill.case.orchestration.turn_admission import (
+    _bind_hypothesis_updates as _bind_hypothesis_updates,
+)
+from anthill.case.orchestration.turn_admission import (
+    _cli_admission_issue as _cli_admission_issue,
+)
+from anthill.case.orchestration.turn_admission import (
+    _review_turn as _review_turn,
+)
+from anthill.case.orchestration.turn_admission import (
+    _span_reference_verdict as _span_reference_verdict,
 )
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
@@ -66,16 +89,18 @@ from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
-from anthill.case.policies.fault_targets import (
-    ensure_hypothesis_fault_targets,
-    excluded_fault_targets_named,
+from anthill.case.orchestration.verification_runner import (
+    _bind_delivered_route_input,
+    _bind_verification_goal,
+    _goal_key,
+    _goal_reference_issue,
+    _route_input_issue,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.scoping import revise_scope
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
-from anthill.contracts.case import CaseRecord, SymptomType, TaskContract
+from anthill.contracts.case import CaseRecord, SymptomType
 from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
@@ -101,9 +126,7 @@ from anthill.contracts.enums import (
     AssertionPolarity,
     BudgetResource,
     CaseStatus,
-    CoverageCompleteness,
     DiagnosisDecision,
-    EvidenceOrigin,
     EvidenceReadStatus,
     ObjectType,
     ObservationStatus,
@@ -111,7 +134,6 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
-    CliCommandDenied,
     ContractViolation,
     PermissionDenied,
     UnsupportedCapability,
@@ -150,14 +172,11 @@ from anthill.contracts.scoping import (
 )
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
     ConcludeAction,
     DelegateScopingAction,
     DiagnosisProposal,
     DiagnosisTurn,
     GeneralDiagnosisAgent,
-    Hypothesis,
-    HypothesisAdmissionIssue,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
@@ -166,8 +185,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
     VerifyFormalAction,
     VerifyOpenAction,
-    hypothesis_basis_sets,
-    invalid_hypothesis_basis,
 )
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
@@ -185,7 +202,6 @@ from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, Skil
 from anthill.network.capabilities import (
     READ_BGP_PEER,
     READ_BGP_ROUTE,
-    READ_DEVICE_CONFIG,
     READ_IP_ROUTE,
     CapabilityRegistry,
 )
@@ -216,21 +232,6 @@ VERIFICATION_OPERATIONS = frozenset(
 # （审计 R-01 / R-02：判据必须单点）。
 
 
-@dataclass(frozen=True)
-class _AdmissionVerdict:
-    r"""L4 假设准入的拒绝裁决：`feedback` 是模型下一轮可见的反馈。
-
-    - 普通准入错误：`feedback` 保持原有字符串格式（兼容历史契约）；
-    - 归因约束（`EXCLUDED_FAULT_TARGET`）：`feedback` 是结构化的
-      `HypothesisAdmissionIssue`，并额外携带被拒对象与约束，供
-      `DiagnosisTrace` 完整落盘。
-    """
-
-    reason: str
-    feedback: JsonValue
-    rejected_hypothesis_refs: tuple[str, ...] = ()
-    rejected_fault_targets: tuple[str, ...] = ()
-    constraints: tuple[str, ...] = ()
 
 
 def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
@@ -247,501 +248,22 @@ def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
     )
 
 
-def _sorted_json_list(values: Iterable[str]) -> list[JsonValue]:
-    return [value for value in sorted(values)]
 
 
-def _cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
-    """Expose Host-owned CTBench command choices without weakening the gateway policy."""
-    if not isinstance(exc, CliCommandDenied):
-        return None
-    return {
-        "stage": "HOST_ADMISSION",
-        "code": exc.code,
-        "reason": exc.reason,
-        "device": exc.device,
-        "allowed_commands": list(exc.allowed_commands),
-    }
 
 
-def _bind_interpretation_evidence_refs(
-    turn: DiagnosisTurn, context: ContextPack, model_context: ContextPack,
-    access: EvidenceAccess | None,
-) -> DiagnosisTurn:
-    def visible(pack: ContextPack) -> set[str]:
-        return {row.evidence_id for row in pack.evidence_summary
-                if row.active and row.epoch_match is not EpochMatch.MISMATCH}
-
-    eligible = visible(context) & visible(model_context)
-    interpretations = []
-    for item in turn.candidate_interpretations:
-        misplaced = tuple(ref for ref in item.span_refs
-                          if ref in eligible and (access is None or not access.has_span(ref)))
-        evidence = tuple(dict.fromkeys((*item.evidence_refs, *misplaced)))
-        if not misplaced or len(evidence) > 12:
-            interpretations.append(item)
-            continue
-        interpretations.append(item.model_copy(update={
-            "evidence_refs": evidence,
-            "span_refs": tuple(ref for ref in item.span_refs if ref not in misplaced),
-        }))
-    return turn.model_copy(update={"candidate_interpretations": tuple(interpretations)})
 
 
-def _span_reference_verdict(
-    turn: DiagnosisTurn, context: ContextPack, access: EvidenceAccess | None,
-    model_context: ContextPack | None = None,
-) -> _AdmissionVerdict | None:
-    """Report rejected fields using only evidence visible in the model snapshot."""
-    fields = [
-        (f"{name}[{index}].span_refs", item.ref, item.span_refs)
-        for name in ("hypotheses", "candidate_interpretations")
-        for index, item in enumerate(getattr(turn, name))
-    ]
-    if turn.verify_call is not None:
-        fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
-    model_pack = model_context if model_context is not None else context
-    model_evidence = {row.evidence_id: row for row in model_pack.evidence_summary}
-    current_evidence = {row.evidence_id: row for row in context.evidence_summary}
-    fields_with_errors: list[dict[str, JsonValue]] = []
-    for field_path, owner_ref, refs in fields:
-        invalid = {ref for ref in refs if access is None or not access.has_span(ref)}
-        if invalid:
-            known_evidence = invalid & model_evidence.keys()
-            current = {
-                ref for ref in known_evidence
-                if (row := current_evidence.get(ref)) is not None
-                and row.active and row.epoch_match is not EpochMatch.MISMATCH
-                and model_evidence[ref].active
-                and model_evidence[ref].epoch_match is not EpochMatch.MISMATCH
-            }
-            stale = {
-                ref for ref in known_evidence
-                if not model_evidence[ref].active
-                or model_evidence[ref].epoch_match is EpochMatch.MISMATCH
-                or ((row := current_evidence.get(ref)) is not None and (
-                    not row.active or row.epoch_match is EpochMatch.MISMATCH
-                ))
-            }
-            fields_with_errors.append({
-                "field_path": field_path, "owner_ref": owner_ref,
-                "invalid_refs": _sorted_json_list(invalid),
-                "misplaced_evidence_refs": _sorted_json_list(current),
-                "stale_evidence_refs": _sorted_json_list(stale),
-            })
-    if fields_with_errors:
-        reason = "INVALID_SPAN_REFERENCE"
-        first = fields_with_errors[0]
-        model_spans = {row.span_id for row in model_pack.retained_spans}
-        return _AdmissionVerdict(reason=reason, feedback={
-            "stage": "HOST_ADMISSION", "code": reason, **first,
-            "invalid_fields": fields_with_errors,
-            "responsibility": "HOST" if access is None else "REFERENCE_ADMISSION",
-            "reference_status": "ACCESS_UNAVAILABLE" if access is None else "NOT_ACCESSIBLE",
-            "retryable": access is not None,
-            "available_span_refs": _sorted_json_list(
-                row.span_id for row in context.retained_spans
-                if row.span_id in model_spans and access is not None and access.has_span(row.span_id)
-            ),
-            "allowed_corrections": [] if access is None else [
-                "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
-                "use the owning object's evidence_refs where supported; otherwise omit "
-                "the reference or obtain a retained span through evidence access."
-            ],
-            "reason": (
-                "Evidence access is unavailable to the host."
-                if access is None else
-                "Span IDs must refer to accessible committed raw evidence spans."
-            ),
-            "committed": False,
-        })
-    return None
 
 
-class _HypothesisUpdateViolation(ContractViolation):
-    def __init__(self, code: str, index: int, ref: str, field: str, reason: str, **details: JsonValue):
-        super().__init__(f"{code}: {ref}. {reason}")
-        self.feedback = {
-            "code": code, "field_path": f"hypotheses[{index}].{field}",
-            "hypothesis_ref": ref, **details,
-        }
 
 
-def _bind_hypothesis_updates(
-    proposal: DiagnosisProposal,
-    previous: Mapping[str, HypothesisSnapshot],
-    context: ContextPack,
-    delivered_findings: Collection[str] | None = None,
-    *, claim_material: Mapping[str, tuple[str, ...]] | None = None,
-    delivered_claims: Collection[str] = (),
-) -> DiagnosisTurn:
-    """Apply only explicit candidate edits, and retire inherited stale references."""
-    visible_findings, available_basis, visible_evidence = hypothesis_basis_sets(
-        context, delivered_findings,
-    )
-    _, _, current_evidence = hypothesis_basis_sets(context, None)
-    claim_material = claim_material or {}
-    visible_spans = {
-        row.span_id for row in context.retained_spans
-        if delivered_findings is None or row.span_id in delivered_findings
-    }
-    current_spans = {row.span_id for row in context.retained_spans}
-    unavailable = {
-        row.ref: set(row.unavailable_assessment_basis) for row in
-        getattr(context.epistemic_state, "hypotheses", ())
-    }
-    # Validate the entire batch before constructing any accepted updates.
-    known_hypotheses = set(previous) | {update.ref for update in proposal.hypotheses}
-    for index, update in enumerate(proposal.hypotheses):
-        if "rivals" in update.model_fields_set:
-            invalid = set(update.rivals) - known_hypotheses
-            if update.ref in update.rivals:
-                invalid.add(update.ref)
-            if invalid:
-                raise _HypothesisUpdateViolation(
-                    "INVALID_HYPOTHESIS_RIVALS", index, update.ref, "rivals",
-                    "Rivals must reference other committed or same-batch hypotheses.",
-                    invalid_refs=sorted(invalid),
-                )
-    hypotheses = []
-    for index, update in enumerate(proposal.hypotheses):
-        prior = previous.get(update.ref)
-        data = {
-            field: getattr(prior, field)
-            for field in Hypothesis.model_fields
-            if prior is not None and hasattr(prior, field)
-        }
-        for field in ("ref", "mechanism", "rationale", "investigation_priority", "fault_targets"):
-            if field in update.model_fields_set:
-                data[field] = getattr(update, field)
-        if not data.get("mechanism") or not data.get("rationale"):
-            missing = [field for field in ("mechanism", "rationale") if not data.get(field)]
-            raise _HypothesisUpdateViolation(
-                "HYPOTHESIS_DESCRIPTION_REQUIRED", index, update.ref, missing[0],
-                f"Supply {', '.join(missing)} for this hypothesis.",
-                hypothesis_exists=prior is not None, missing_fields=missing,
-            )
-        if prior is not None and (
-            " ".join(data.get("mechanism", "").split()) != " ".join(prior.mechanism.split())
-            or set(data.get("fault_targets", ())) != set(prior.fault_targets)
-        ):
-            # Evidence belongs to the old hypothesis meaning, not just its stable ref.
-            # Explicit supports/conflicts below may bind current evidence again.
-            for field in (
-                "evidence_refs", "span_refs", "knowledge_refs", "interpretation_refs",
-                "supports", "conflicts",
-            ):
-                data[field] = ()
-            data["evidence_assessment"] = None
-        lost_basis = False
-        for field, available in (("evidence_refs", current_evidence), ("span_refs", current_spans)):
-            original = data.get(field, ())
-            data[field] = tuple(
-                ref for ref in original if ref in available and ref not in unavailable.get(update.ref, ())
-            )
-            lost_basis |= len(data[field]) != len(original)
-        current_basis = (visible_findings | current_evidence | current_spans | claim_material.keys()) - unavailable.get(update.ref, set())
-        for field in ("supports", "conflicts"):
-            bindings = [
-                item.model_copy(update={"basis_ids": tuple(ref for ref in item.basis_ids if ref in current_basis)})
-                for item in data.get(field, ())
-            ]
-            lost_basis |= any(
-                before.basis_ids != after.basis_ids
-                for before, after in zip(data.get(field, ()), bindings, strict=True)
-            )
-            for item in getattr(update, field):
-                refs = []
-                for ref in item.basis_ids:
-                    if ref.startswith("obs:"):
-                        candidates = sorted(
-                            row.evidence_id for row in context.evidence_summary
-                            if row.observation_id == ref and row.evidence_id in visible_evidence
-                        )
-                        if len(candidates) > 1:
-                            raise _HypothesisUpdateViolation(
-                                "AMBIGUOUS_HYPOTHESIS_BASIS", index, update.ref, field,
-                                "Cite a specific delivered Evidence record for this observation.",
-                                invalid_refs=[ref], available_evidence_refs=candidates[:8],
-                            )
-                        if candidates:
-                            ref = candidates[0]
-                    refs.append(ref)
-                invalid = invalid_hypothesis_basis(
-                    refs, visible_findings, available_basis, visible_evidence,
-                ) - visible_spans - (claim_material.keys() & set(delivered_claims))
-                if invalid:
-                    raise _HypothesisUpdateViolation(
-                        "INVALID_HYPOTHESIS_BASIS", index, update.ref, f"{field}.basis_ids",
-                        "Cite delivered current Evidence, Findings, spans with content, or grounded Claim refs from the reasoning graph.",
-                        invalid_refs=sorted(invalid),
-                    )
-                binding = item.model_copy(update={"basis_ids": tuple(dict.fromkeys(refs))})
-                if binding not in bindings:
-                    bindings.append(binding)
-                grounded = {basis for ref in refs for basis in claim_material.get(ref, ())}
-                grounded.update(
-                    basis for row in context.finding_summary
-                    if row.finding.finding_id in available_basis and row.finding.finding_id in refs
-                    for basis in row.finding.evidence_refs
-                )
-                for ref_field, available in (("evidence_refs", current_evidence), ("span_refs", current_spans)):
-                    explicit = visible_evidence if ref_field == "evidence_refs" else visible_spans
-                    data[ref_field] = tuple(dict.fromkeys(
-                        (*data[ref_field], *(ref for ref in refs if ref in explicit),
-                         *sorted(grounded & available)),
-                    ))
-            data[field] = tuple(bindings)
-        directional = {"SUPPORTED", "REFUTED", "PROVISIONAL"}
-        if "evidence_assessment" in update.model_fields_set:
-            if update.evidence_assessment in directional and not any(
-                item.basis_ids for item in (*data["supports"], *data["conflicts"])
-            ):
-                raise _HypothesisUpdateViolation(
-                    "HYPOTHESIS_ASSESSMENT_REQUIRES_EVIDENCE", index, update.ref, "evidence_assessment",
-                    "Cite applicable evidence, leave the candidate unassessed, or record UNDETERMINED.",
-                    hypothesis_exists=prior is not None,
-                )
-            data["evidence_assessment"] = update.evidence_assessment
-        elif lost_basis and data.get("evidence_assessment") in directional:
-            data["evidence_assessment"] = None
-        if "unknowns" in update.model_fields_set:
-            data["unresolved_preconditions"] = update.unknowns
-        if "rivals" in update.model_fields_set:
-            data["alternative_to"] = tuple(dict.fromkeys(update.rivals))
-        linked_open = any(
-            update.ref in item.hypothesis_refs and item.disposition == "OPEN"
-            for item in context.epistemic_state.critical_unknowns
-        ) or any(update.ref in item.hypothesis_refs for item in proposal.critical_unknowns)
-        data["explanation_status"] = (
-            "CONTRADICTED" if data.get("evidence_assessment") == "REFUTED"
-            and any(item.basis_ids for item in data["conflicts"])
-            else "INCOMPLETE" if data.get("unresolved_preconditions") or data.get("necessary_unknown_refs") or linked_open
-            else "ADEQUATE" if any(item.basis_ids for item in data["supports"])
-            else "INCOMPLETE"
-        )
-        data["assessment"] = "RETAINED" if prior is not None else "PROPOSED"
-        hypotheses.append(Hypothesis.model_validate(data))
-    return DiagnosisTurn.model_construct(
-        hypotheses=tuple(hypotheses),
-        candidate_interpretations=proposal.candidate_interpretations,
-        critical_unknowns=proposal.critical_unknowns,
-        question_dispositions=proposal.question_dispositions,
-        action=proposal.action,
-    )
 
 
-def _bind_verification_goal(
-    proposal: VerificationGoalProposal | VerificationGoal,
-    *,
-    case_id: str,
-    diagnosis_revision: int,
-    scope_id: str,
-    goal_ids: set[str],
-) -> VerificationGoal:
-    if isinstance(proposal, VerificationGoal):
-        return proposal
-    index = len(goal_ids) + 1
-    goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
-    while goal_id in goal_ids:
-        index += 1
-        goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
-    return proposal.bind(
-        goal_id=goal_id,
-        case_id=case_id,
-        diagnosis_revision=diagnosis_revision,
-        requested_scope_ref=scope_id,
-        evaluation_context_ref=f"eval:{case_id}",
-    )
 
 
-def _review_turn(
-    turn: DiagnosisTurn,
-    *,
-    context: ContextPack,
-    task: TaskContract,
-    known_hypotheses: set[str],
-    revision: int,
-    required_stop: str | None,
-) -> _AdmissionVerdict | None:
-    if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
-        reason = f"{required_stop}: further investigation is unavailable"
-        return _AdmissionVerdict(reason=reason, feedback=reason)
-
-    # L4 归因硬闸门（P0-1）：$E$ 设备不能成为根因归因目标，但仍可作证据来源。
-    # 这里刻意只校验 `fault_targets`，不校验 `finding_refs`：被排除设备上的证据、
-    # 依赖与传播节点依旧合法（读 ≠ 归因）。`ensure_hypothesis_fault_targets` 是
-    # 唯一判定入口，本函数把其 PermissionDenied 转成结构化、可解释、可修复的反馈。
-    excluded_by_ref: dict[str, tuple[str, ...]] = {}
-    for hypothesis in turn.hypotheses:
-        try:
-            ensure_hypothesis_fault_targets(
-                task, hypothesis.fault_targets, hypothesis_id=hypothesis.ref
-            )
-        except PermissionDenied:
-            excluded_by_ref[hypothesis.ref] = tuple(
-                sorted(excluded_fault_targets_named(task, hypothesis.fault_targets))
-            )
-    if excluded_by_ref:
-        refs = tuple(sorted(excluded_by_ref))
-        targets = {
-            target
-            for values in excluded_by_ref.values()
-            for target in values
-        }
-        targets = tuple(sorted(targets))
-        constraints = tuple(sorted(task.excluded_fault_targets))
-        issue = HypothesisAdmissionIssue(
-            code="EXCLUDED_FAULT_TARGET",
-            rejected_hypothesis_refs=refs,
-            rejected_fault_targets=targets,
-            constraints=constraints,
-            reason=(
-                "EXCLUDED_FAULT_TARGET: an excluded device may be used as an evidence "
-                "source, propagation node, or dependency, but may not be named as the "
-                "candidate root cause fault target. If the evidence points to an excluded "
-                "device, explain the conflict with the task constraint and keep the attribution "
-                f"unapproved. Excluded targets: {', '.join(targets)}."
-            ),
-        )
-        return _AdmissionVerdict(
-            reason="EXCLUDED_FAULT_TARGET",
-            feedback=issue.model_dump(mode="json"),
-            rejected_hypothesis_refs=refs,
-            rejected_fault_targets=targets,
-            constraints=constraints,
-        )
-
-    declared = known_hypotheses | {item.ref for item in turn.hypotheses}
-    if any(set(item.hypothesis_refs) - declared for item in turn.critical_unknowns):
-        reason = "UNKNOWN_CRITICAL_UNKNOWN_HYPOTHESIS: use committed or newly proposed refs"
-        return _AdmissionVerdict(reason=reason, feedback=reason)
-    visible_evidence = {
-        row.evidence_id for row in context.evidence_summary
-        if row.active and row.epoch_match is not EpochMatch.MISMATCH
-    }
-    for index, hypothesis in enumerate(turn.hypotheses):
-        if invalid_ev := _sorted_json_list(set(hypothesis.evidence_refs) - visible_evidence):
-            reason = "INVALID_HYPOTHESIS_EVIDENCE_REFS: cite visible current Evidence IDs"
-            return _AdmissionVerdict(reason=reason, feedback={
-                "stage": "HOST_ADMISSION",
-                "code": "INVALID_HYPOTHESIS_EVIDENCE_REFS",
-                "field_path": f"hypotheses[{index}].evidence_refs",
-                "constraint": "VISIBLE_CURRENT_EVIDENCE_REFS",
-                "hypothesis_ref": hypothesis.ref,
-                "invalid_refs": invalid_ev,
-                "available_evidence_refs": _sorted_json_list(visible_evidence),
-                "allowed_corrections": [
-                    "Use evidence_refs only for Evidence IDs in evidence_summary. "
-                    "Use span_refs for retained spans; use question_dispositions.basis_refs "
-                    "for an observation whose raw window was delivered.",
-                ],
-                "committed": False,
-                "reason": reason,
-            })
-
-    for index, interp in enumerate(turn.candidate_interpretations):
-        if invalid_ev := _sorted_json_list(set(interp.evidence_refs) - visible_evidence):
-            reason = "INVALID_INTERPRETATION_EVIDENCE_REFS"
-            return _AdmissionVerdict(reason=reason, feedback={
-                "stage": "HOST_ADMISSION", "code": reason,
-                "field_path": f"candidate_interpretations[{index}].evidence_refs",
-                "interpretation_ref": interp.ref, "invalid_refs": invalid_ev,
-                "available_evidence_refs": _sorted_json_list(visible_evidence),
-                "reason": "Use active current Evidence IDs from context_pack.evidence_summary.",
-                "committed": False,
-            })
-
-    return None
 
 
-def _goal_reference_issue(
-    goal: VerificationGoal,
-    turn: DiagnosisTurn,
-    context: ContextPack,
-    goal_ids: set[str],
-) -> VerificationReferenceIssue | None:
-    if not (goal.critical_unknown_refs or goal.hypothesis_refs):
-        return VerificationReferenceIssue(
-            field="goal.hypothesis_refs",
-            code="MISSING_GOAL_REFERENCE",
-            invalid_refs=(),
-            reference_source=(
-                "reference at least one new or committed hypothesis or critical_unknown"
-            ),
-        )
-    active_evidence = {
-        item.evidence_id: item.subject_key
-        for item in context.evidence_summary
-        if item.active and item.epoch_match is EpochMatch.MATCH
-    }
-    for field, requested, allowed, source in (
-        ("case_id", (goal.case_id,), {context.case_id}, "context_pack.case_id"),
-        (
-            "requested_scope_ref",
-            (goal.requested_scope_ref,),
-            {context.investigation_scope.scope_id},
-            "context_pack.investigation_scope.scope_id",
-        ),
-        (
-            "evaluation_context_ref",
-            (goal.evaluation_context_ref,),
-            {f"eval:{context.case_id}"},
-            "evaluation_context_ref in the runtime input",
-        ),
-        (
-            "hypothesis_refs",
-            goal.hypothesis_refs,
-            {item.ref for item in turn.hypotheses}
-            | {item.ref for item in context.epistemic_state.hypotheses},
-            "new or committed hypotheses",
-        ),
-        (
-            "critical_unknown_refs",
-            goal.critical_unknown_refs,
-            {item.ref for item in turn.critical_unknowns}
-            | {item.ref for item in context.epistemic_state.critical_unknowns},
-            "new or committed critical unknowns",
-        ),
-        (
-            "finding_refs",
-            goal.finding_refs,
-            {item.finding.finding_id for item in context.finding_summary},
-            "current context_pack.finding_summary",
-        ),
-        (
-            "evidence_refs",
-            goal.evidence_refs,
-            active_evidence.keys(),
-            "active, epoch-matched context_pack.evidence_summary",
-        ),
-        (
-            "object_refs",
-            goal.object_refs,
-            set(active_evidence.values()),
-            "subject_key in the active, epoch-matched context_pack.evidence_summary",
-        ),
-        (
-            "causal_link_refs",
-            goal.causal_link_refs,
-            set(),
-            "omit causal_link_refs when no causal link registry is supplied",
-        ),
-        (
-            "parent_goal_ref",
-            (goal.parent_goal_ref,) if goal.parent_goal_ref else (),
-            goal_ids,
-            "previously issued goals for this Case",
-        ),
-    ):
-        if invalid := tuple(sorted(set(requested) - allowed)):
-            return VerificationReferenceIssue(
-                field=f"goal.{field}",
-                code="INVALID_GOAL_REFERENCE",
-                invalid_refs=invalid,
-                reference_source=source,
-            )
-    return None
 
 
 def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
@@ -797,287 +319,14 @@ def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) 
     return False
 
 
-def _build_certainty_disclaimer(
-    *,
-    stop_code: str,
-    stop_reason: str,
-    unresolved_unknowns: Sequence[object],
-    trace_events: Sequence[Mapping[str, object]],
-    observations: Sequence[object],
-    competing_hypotheses: bool,
-    archive_failed: bool,
-) -> str:
-    """Build an accurate certainty disclaimer from actual stop reasons and unresolved state."""
-    reason_codes: set[str] = {stop_code}
-    has_open_unknown = bool(unresolved_unknowns)
-
-    for event in trace_events:
-        if event.get("kind") != "verification_report":
-            continue
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        report_stop = payload.get("stop_reason")
-        if isinstance(report_stop, str):
-            reason_codes.add(report_stop)
-        for code in payload.get("reason_codes", ()):
-            if isinstance(code, str):
-                reason_codes.add(code)
-
-    obs_failed = archive_failed or any(
-        getattr(obs, "raw_archive_status", None) == "FAILED"
-        or getattr(getattr(obs, "status", None), "value", getattr(obs, "status", None))
-        in {"FAILED", "TIMED_OUT"}
-        for obs in observations
-    )
-    obs_permission = any(
-        getattr(obs, "error_code", None) in {"PERMISSION_DENIED", "READ_NOT_AUTHORIZED"}
-        for obs in observations
-    )
-
-    all_codes = reason_codes
-    limitations: list[str] = []
-    if all_codes & {"UNSUPPORTED", "UNSUPPORTED_SEMANTICS", "PREDICATE_UNREGISTERED", "CAPABILITY_UNAVAILABLE"}:
-        limitations.append("predicate or verification capability unsupported")
-    if all_codes & {"CHECKER_UNAVAILABLE", "REQUIREMENT_RULE_UNAVAILABLE"}:
-        limitations.append("deterministic Checker unavailable")
-    if (
-        obs_permission
-        or bool(all_codes & {"PERMISSION_DENIED", "READ_NOT_AUTHORIZED", "ASSIGNMENT_REJECTED"})
-        or "READ_NOT_AUTHORIZED" in stop_reason
-        or "PERMISSION_DENIED" in stop_reason
-    ):
-        limitations.append("read or verification permission denied")
-    if all_codes & {
-        "INVESTIGATION_BUDGET_EXHAUSTED",
-        "LLM_CALL_BUDGET_EXHAUSTED",
-        "BUDGET_EXCEEDED",
-        "VERIFICATION_BUDGET_EXHAUSTED",
-        "SUPERVISOR_TURN_LIMIT",
-        "ROUND_LIMIT",
-        "DEADLINE_REACHED",
-        "DIAGNOSIS_READ_DEADLINE",
-        "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED",
-    }:
-        limitations.append("resource budget or turn/deadline limit exhausted")
-    if obs_failed or bool(
-        all_codes & {
-            "RAW_OUTPUT_ARCHIVE_FAILED",
-            "SUPERVISOR_MODEL_FAILED",
-            "PLANNER_MODEL_FAILED",
-            "CHECKER_EXECUTION_FAILED",
-        }
-    ):
-        limitations.append("read or verification execution failed")
-    if (
-        has_open_unknown
-        or bool(all_codes & {"NO_PROGRESS", "EVIDENCE_REQUIRED", "MISSING_EVIDENCE"})
-        or (stop_code == "ABSTAIN" and not limitations)
-    ):
-        limitations.append("insufficient field evidence or unresolved critical unknowns")
-    if competing_hypotheses:
-        limitations.append("multiple competing explanations remain unresolved")
-    if not limitations:
-        limitations.append(f"undetermined limitation ({stop_code})")
-
-    return (
-        "Diagnosis abstained due to: "
-        + "; ".join(limitations)
-        + ". Candidate interpretations and hypotheses grounded in raw EvidenceSpans "
-        "do not constitute deterministic Checker verdicts and do not grant repair authorization."
-    )
 
 
-def _route_input_issue(
-    call: VerificationCall,
-    case: CaseRecord,
-    scope: InvestigationScope,
-    ledger: InMemoryEvidenceLedger,
-    epochs: ContextEpochs,
-) -> VerificationReferenceIssue | None:
-    ref = call.goal.route_input_evidence_ref
-    if ref is None:
-        return None
-
-    def rejected(code: str, source: str) -> VerificationReferenceIssue:
-        return VerificationReferenceIssue(
-            field="goal.route_input_evidence_ref", code=code,
-            invalid_refs=(ref,), reference_source=source,
-        )
-
-    record = next((item for item in ledger.active_for_case(case.case_id)
-                   if item.evidence_id == ref), None)
-
-    # 输入证据的“读哪个视图”由策略阶段决定（Pilot-B 起逐 Peer 视图可验证）：
-    # - `bgp_import` 的输入是“从某个 Peer 收到、还没过入向策略”的实际 NLRI，
-    #   必须来自 `adj_rib_in_pre_policy`（8 段域，Peer 在 index 5）；
-    # - `bgp_export` 的输入是“本机已选定的在 Loc-RIB 里的路由”（7 段域）。
-    # 一个验证调用里所有策略目标阶段必须一致，混合方向的目标拒绝。
-    targets = tuple(target for target in call.targets if target.prefix is not None)
-    if not targets:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Provide a policy target with a concrete NLRI prefix for the observed route.",
-        )
-    stages = {target.stage for target in targets}
-    if stages - {"bgp_import", "bgp_export"}:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Policy route input is only defined for bgp_import / bgp_export targets.",
-        )
-    if len(stages) != 1:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Route input evidence cannot bind both an import and an export policy stage.",
-        )
-    stage = next(iter(stages))
-    if stage == "bgp_import":
-        expected_table = "adj_rib_in_pre_policy"
-        expected_len = 8
-        semantics_index = 7
-    else:
-        expected_table = "loc_rib"
-        expected_len = 7
-        semantics_index = 6
-
-    if (
-        call.requested_operation != READ_DEVICE_CONFIG
-        or record is None or record.capability != READ_BGP_ROUTE
-        or record.origin is not EvidenceOrigin.OBSERVED_STATE
-        or record.coverage.completeness is not CoverageCompleteness.COMPLETE
-        or record.fact.get("present") is not True
-        or epochs.config_epoch is None or epochs.config_epoch != record.version.config_epoch
-        or epochs.state_epoch is None or epochs.state_epoch != record.version.state_epoch
-    ):
-        return rejected(
-            "ROUTE_INPUT_EVIDENCE_UNAVAILABLE",
-            "Use active same-epoch selected-route evidence with a complete observation.",
-        )
-
-    try:
-        domain = loads(record.coverage.domain)
-    except ValueError:
-        domain = None
-    if not (
-        isinstance(domain, list) and len(domain) == expected_len and domain[0] == "BGP_ROUTE"
-        and all(isinstance(value, str) for value in domain)
-        and domain[4] == expected_table
-        and domain[semantics_index] in {"exact_prefix", "covering_prefixes", "longest_prefix_match"}
-        and record.subject_key == record.coverage.domain
-        and case.task.can_read(domain[1]) and scope.observes(domain[1])
-    ):
-        return rejected(
-            "ROUTE_INPUT_SCOPE_MISMATCH",
-            f"Use an authorized {expected_table} evidence scope for the {stage} policy stage.",
-        )
-    prefixes = record.fact.get("observed_prefixes")
-    if not isinstance(prefixes, list) or len(prefixes) != 1 or not isinstance(prefixes[0], str):
-        return rejected(
-            "ROUTE_INPUT_UNRESOLVED",
-            "Select evidence for one actual NLRI. If multiple routes cover the address, "
-            "observe the relevant route separately before evaluating its policy.",
-        )
-    if any(
-        (target.device, target.vrf, target.afi_safi, target.prefix)
-        != (domain[1], domain[2], domain[3], prefixes[0])
-        or target.stage != stage
-        for target in targets
-    ):
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Use the observed NLRI verbatim as the policy target prefix, in the same VRF and AFI.",
-        )
-    if stage == "bgp_import":
-        # 8 段域里 Peer 在 index 5：被评估的入向策略必须绑定到“观察到收到的那个 Peer”，
-        # 不能把 A 收到的路由硬套在 B 的入向策略上。
-        peer = domain[5]
-        if any(target.peer is None or target.peer != peer for target in targets):
-            return rejected(
-                "ROUTE_INPUT_TARGET_MISMATCH",
-                "Use the observed peer verbatim as the policy input peer for the import stage.",
-            )
-    return None
 
 
-def _bind_delivered_route_input(
-    call: VerificationCall,
-    candidate_refs: tuple[str, ...],
-    delivered_refs: set[str],
-    case: CaseRecord,
-    scope: InvestigationScope,
-    ledger: InMemoryEvidenceLedger,
-    epochs: ContextEpochs,
-) -> VerificationCall:
-    """Bind only a uniquely applicable route already delivered to the proposer."""
-    if (
-        call.requested_operation != READ_DEVICE_CONFIG
-        or not call.targets
-        or any(target.prefix is None or target.stage not in {"bgp_import", "bgp_export"}
-               for target in call.targets)
-        or call.goal.route_input_evidence_ref is not None
-    ):
-        return call
-    matches = []
-    for ref in dict.fromkeys(candidate_refs):
-        if ref not in delivered_refs:
-            continue
-        candidate = call.model_copy(update={"goal": call.goal.model_copy(
-            update={"route_input_evidence_ref": ref},
-        )})
-        if _route_input_issue(candidate, case, scope, ledger, epochs) is None:
-            matches.append(ref)
-    if len(matches) != 1:
-        return call
-    return call.model_copy(update={"goal": call.goal.model_copy(
-        update={"route_input_evidence_ref": matches[0]},
-    )})
 
 
-def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...]:
-    goal = call.goal
-    return (
-        context.investigation_scope.revision,
-        context.task_constraints.revision,
-        context.target_epochs.config_epoch,
-        context.target_epochs.state_epoch,
-        call.requested_operation,
-        goal.route_input_evidence_ref,
-        tuple(
-            sorted(dumps(target.model_dump(mode="json"), sort_keys=True) for target in call.targets)
-        ),
-        goal.purpose,
-        tuple(sorted(goal.hypothesis_refs)),
-        tuple(sorted(goal.critical_unknown_refs)),
-        tuple(sorted(getattr(goal, "causal_link_refs", ()))),
-        tuple(sorted(goal.object_refs)),
-        tuple(sorted(goal.finding_refs)),
-        tuple(sorted(goal.evidence_refs)),
-        tuple(sorted(goal.span_refs)),
-        goal.parent_goal_ref,
-        goal.assessment_scope,
-        goal.causal_scope,
-        # A peer selector alone does not express which property the verifier should check.
-        goal.question,
-    )
 
 
-def _approved_turn_detail_evidence_ids(
-    approved_turn: DiagnosisTurn | EpistemicStateSummary | None,
-    pairs: tuple[tuple[AtomicClaim, VerificationFinding], ...],
-) -> tuple[str, ...]:
-    """Select detail IDs from Findings cited by accepted hypotheses."""
-    if approved_turn is None:
-        return ()
-    by_finding = {finding.finding_id: finding for _, finding in pairs}
-    declared = {
-        evidence_ref
-        for hypothesis in approved_turn.hypotheses
-        for binding in (*hypothesis.supports, *hypothesis.conflicts)
-        for finding_ref in binding.basis_ids
-        if finding_ref in by_finding
-        for evidence_ref in by_finding[finding_ref].evidence_refs
-    }
-    return tuple(sorted(declared))
 
 
 async def run_diagnosis(
@@ -4986,251 +4235,32 @@ async def run_diagnosis(
             diagnosis_trace=tuple(trace.events),
         )
 
-    status = (
-        CaseStatus.COMPLETED if formal_result is not None else
-        CaseStatus.FAILED if stop.code == "SUPERVISOR_MODEL_FAILED" else CaseStatus.ABSTAINED
-    )
-
-    def persist_stop(tx: DomainTransaction) -> None:
-        persist_material(tx, case.case_id, InMemoryObservationStore(), ledger)
-        persist_budget(tx)
-        tx.replace(case.advance(status), expected_revision=case.revision)
-
-    final_pack = pack()
-    _final_epistemic = current_epistemic()
-    _l5_input = decision_input(
-        final_pack, category=stop.decision, turn=approved_turn if formal_result else None,
-    )
-    if formal_result is not None:
-        _l5_input = _l5_input.model_copy(update={
-            "conclude_eligible": True,
-            "note": "Conclusion accepted by Host; checks record the pre-admission projection.",
-        })
-    _hypotheses_json = [
-        {
-            **h.model_dump(mode="json"),
-            "knowledge_refs": list(
-                epistemic._hypotheses[h.ref].current.knowledge_refs
-                if h.ref in epistemic._hypotheses else ()
-            ),
-        }
-        for h in _final_epistemic.hypotheses
-    ]
-    open_assessments = [
-        {
-            "assessment": assessment.model_dump(mode="json"),
-            "hypothesis_refs": list(source_assignment.goal.hypothesis_refs),
-            "binding_current": all(
-                any(row.ref == ref and row.last_revision == revision
-                    for row in _final_epistemic.hypotheses)
-                for ref, revision in hypothesis_bindings[source_assignment.assignment_ref]
-            ),
-            "goal_analysis_history": [
-                row.model_dump(mode="json")
-                for row in assessment_host.goal_analysis_history(source_assignment)
-            ],
-            "historical_status": (
-                report.agent_assessment.status if report.agent_assessment else None
-            ),
-            "historical_stop": (
-                report.investigation.assessment_stop.model_dump(mode="json")
-                if report.investigation and report.investigation.assessment_stop else None
-            ),
-        }
-        for goal_ref, (assessment_host, source_assignment) in completed_assessments.items()
-        if (assessment := assessment_host.assessment_projection(source_assignment)) is not None
-        and (report := completed_reports.get(goal_ref)) is not None
-    ]
-    _spans_json = [span.model_dump(mode="json") for span in (access.spans(limit=None) if access else ())]
-    _interps_json = [
-        row for row in epistemic.interpretations()
-        if epistemic.interpretation_is_current(row["ref"], row["revision"])
-    ]
-    projected_knowledge = {
-        skill_state.canonical_ref(item): item for item in skill_state.historical_slices()
-    }
-    for checkpoint in epistemic_commits:
-        for item in checkpoint.knowledge:
-            projected_knowledge.setdefault(item.ref, item.slice)
-    _knowledge_json = [item.model_dump(mode="json") for item in projected_knowledge.values()]
-    finding_claims = {ref: claim for checkpoint in epistemic_commits
-                      for ref, claim in checkpoint.finding_claims.items()}
-    final_finding_refs = {row.finding.finding_id for row in final_pack.finding_summary}
-    _explanation_graph = build_explanation_graph(
-        case_id=case.case_id,
-        revision=scope.revision,
-        evidence_version=_l5_input.evidence_version,
-        hypotheses=_hypotheses_json,
-        critical_unknowns=[u.model_dump(mode="json") for u in _final_epistemic.critical_unknowns],
-        findings=[
-            {
-                "finding_id": item.finding.finding_id,
-                "claim_id": item.finding.claim_id,
-                "assertion_truth": item.finding.assertion_truth.value,
-                "evidence_refs": list(item.finding.evidence_refs),
-                # 判据所需的三项**必须**一起传：少了它们，投影只能退回"只看真值"，
-                # 而这正是审计 R-02 指出的"图谱与准入判据不一致"的根因。
-                "epoch_match": item.epoch_match.value,
-                "unavailable_evidence_refs": list(item.unavailable_evidence_refs),
-                "checker_id": item.finding.checker_id,
-                "checker_version": item.finding.checker_version,
-            }
-            for item in final_pack.finding_summary
-        ] + [
-            {**finding.model_dump(mode="json"), "epoch_match": "MISMATCH"}
-            for ref, finding in historical_findings.items() if ref not in final_finding_refs
-        ],
-        evidence=[
-            record.model_dump(mode="json") for record in ledger.all_for_case(case.case_id)
-        ],
-        spans=_spans_json,
-        interpretations=_interps_json,
-        knowledge_slices=_knowledge_json,
-        knowledge_resolver=lambda ref: ref if ref in projected_knowledge
-        else skill_state.resolve_knowledge_ref(ref),
-        observations=[row.model_dump(mode="json") for row in committed_observations],
-        assessment_records=(row for entry in epistemic_commits for row in entry.records),
-        open_assessments=open_assessments,
-        interpretation_history=epistemic.interpretation_history.values(),
-        current_interpretations=frozenset(
-            (row["ref"], row["revision"]) for row in _interps_json
-        ),
-        assessment_interpretation_revisions={
-            row.assessment_id: entry.interpretation_revisions
-            for entry in epistemic_commits for row in entry.records
-        },
-        finding_claims=finding_claims,
-    )
-    _reasoning = build_reasoning_state(
-        case_id=case.case_id,
-        config_epoch=epochs.config_epoch or "",
-        trace_events=trace.events,
-        hypotheses=_hypotheses_json,
-    )
-
-    terminal_refs = decisive_finding_ids(final_pack.finding_summary)
-    fallback_blockers = {
-        ref for row in _l5_input.hypotheses for ref in row.necessary_unknown_refs
-    } & {row.ref for row in _l5_input.unresolved_critical_unknowns}
-    blocking_refs = (
-        approved_turn.action.blocking_unknown_refs
-        if approved_turn and isinstance(approved_turn.action, AbstainAction)
-        else tuple(sorted(fallback_blockers))
-    )
-    partial: dict[str, JsonValue] = {
-        "decision_stop_code": (
-            stop.code if approved_turn and isinstance(approved_turn.action, (ConcludeAction, AbstainAction)) else None
-        ),
-        "candidate_localizations": {
-            item.ref: item.most_specific_localization
-            for item in _l5_input.hypotheses if item.most_specific_localization
-            and item.explanation_status != "CONTRADICTED"
-        },
-        "candidate_hypotheses": [
-            item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"
-        ],
-        "localization_support": {
-            item.ref: [ref for basis in item.supports for ref in basis.basis_ids]
-            for item in _l5_input.hypotheses
-        },
-        "open_critical_unknowns": cast(
-            list[JsonValue],
-            [item.model_dump(mode="json") for item in _l5_input.unresolved_critical_unknowns],
-        ),
-        "blocking_unknown_refs": [ref for ref in blocking_refs],
-        "follow_up": (
-            approved_turn.action.follow_up
-            if approved_turn and isinstance(approved_turn.action, AbstainAction) else None
-        ),
-        "candidate_interpretations": cast(list[JsonValue], _interps_json),
-        "supporting_spans": cast(list[JsonValue], _spans_json),
-        "used_knowledge": cast(
-            list[JsonValue],
-            [
-                {
-                    "skill_id": ks["skill_id"],
-                    "skill_version": ks["skill_version"],
-                    "section_id": ks["section_id"],
-                    "content_digest": ks["content_digest"],
-                    "applicability_status": ks["applicability_status"],
-                }
-                for ks in _knowledge_json
-            ],
-        ),
-        "verified_claims": cast(list[JsonValue], sorted(terminal_refs)),
-        "verified_claim_details": [
-            {
-                "claim": claim.model_dump(mode="json"),
-                **finding.model_dump(mode="json"),
-                "applicability": "CURRENT",
-            }
-            for claim, finding in current_pairs() if finding.finding_id in terminal_refs
-        ],
-        "open_assessments": cast(list[JsonValue], open_assessments),
-        "competing_hypotheses": [
-            [item.ref, other]
-            for item in _l5_input.hypotheses
-            for other in item.alternative_to
-        ],
-        "explanation_graph_summary": {
-            "nodes": len(_explanation_graph.nodes),
-            "edges": len(_explanation_graph.edges),
-            "source_observation_count": _explanation_graph.source_observation_count,
-        },
-        "certainty_disclaimer": _build_certainty_disclaimer(
-            stop_code=stop.code,
-            stop_reason=stop.reason,
-            unresolved_unknowns=_l5_input.unresolved_critical_unknowns,
-            trace_events=trace.events,
-            observations=final_pack.observation_summary,
-            competing_hypotheses=bool(
-                [item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"][1:]
-                or [
-                    (item.ref, other)
-                    for item in _l5_input.hypotheses
-                    for other in item.alternative_to
-                ]
-            ),
-            archive_failed=archive_failed,
-        ),
-    }
-    if _l5_input.unresolved_critical_unknowns and not partial["follow_up"]:
-        partial["follow_up"] = (
-            "Resolve the remaining decision-relevant conditions before repair analysis."
-        )
-    trace.append(
-        "diagnosis_stopped",
-        {
-            "reason": stop.reason,
-            "status": status.value,
-            "stop_code": stop.code,
-            "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
-            "consecutive_no_progress": no_progress,
-            "consecutive_rejections": admission_state["consecutive_rejections"],
-            "verification_budget_used": {key.value: value for key, value in budget.used.items()},
-            "verification_budget_limits": {
-                key.value: value for key, value in budget.limits.items()
-            },
-            # L4-P1：收口时把持久认识状态落到审计（假设生命周期 + CU 决议）。
-            "epistemic_state": _final_epistemic.model_dump(mode="json"),
-            # L4-P3：E–C–H 投影、解释审计容器、L5 输入准备。
-            "reasoning_state": reasoning_state_projection(_reasoning),
-            "explanation_graph": _explanation_graph.model_dump(mode="json"),
-            "l5_input": _l5_input.model_dump(mode="json"),
-        },
-        commit=persist_stop if formal_result is None else persist_budget,
-    )
-    return CaseRunResult(
-        case_id=case.case_id,
-        status=status,
-        diagnosis_ref=(f"diagnosis-result:{case.case_id}" if formal_result
-                       else f"diagnosis-trace:{case.case_id}"),
-        diagnosis_result=formal_result,
-        partial_diagnosis=partial if status is CaseStatus.ABSTAINED else None,
-        rendered_answer=(
-            render_diagnosis_result(formal_result, case.task.output_spec, case.task)
-            if formal_result else render_diagnosis_stop(status, stop.reason, partial)
-        ),
-        context_pack=final_pack,
-        diagnosis_trace=tuple(trace.events),
+    return finalize_diagnosis(
+        stop=stop,
+        formal_result=formal_result,
+        get_case=lambda: case,
+        scope=scope,
+        ledger=ledger,
+        trace=trace,
+        budget=budget,
+        epochs=epochs,
+        epistemic=epistemic,
+        approved_turn=approved_turn,
+        access=access,
+        skill_state=skill_state,
+        committed_observations=committed_observations,
+        completed_assessments=completed_assessments,
+        completed_reports=completed_reports,
+        hypothesis_bindings=hypothesis_bindings,
+        epistemic_commits=epistemic_commits,
+        historical_findings=historical_findings,
+        archive_failed=archive_failed,
+        no_progress=no_progress,
+        consecutive_rejections=admission_state["consecutive_rejections"],
+        persist_material=persist_material,
+        persist_budget=persist_budget,
+        pack=pack,
+        current_epistemic=current_epistemic,
+        decision_input=decision_input,
+        current_pairs=current_pairs,
     )
