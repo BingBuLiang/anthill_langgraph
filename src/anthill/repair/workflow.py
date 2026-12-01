@@ -171,8 +171,7 @@ async def _run_loop(
                 else [],
                 "denied_requests": list(denied_requests.values()),
                 "operations": sorted(reader.operations) if reader else [],
-                "config_sections": sorted(handoff.case.task.allowed_config_sections)
-                if reader else [],
+                "config_sections": sorted(reader.config_sections) if reader else [],
             },
         }
         audit.append("agent_call", {"role": role, "calls_remaining": model.remaining_calls()})

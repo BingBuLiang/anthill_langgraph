@@ -63,8 +63,9 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
     _compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict) and isinstance(hypotheses := state.get("hypotheses"), list):
+        proposal_names = {"unresolved_preconditions": "unknowns", "alternative_to": "rivals"}
         state["hypotheses"] = [
-            {key: value for key, value in item.items() if key != "assessment"}
+            {proposal_names.get(key, key): value for key, value in item.items() if key != "assessment"}
             for item in hypotheses
         ]
         if isinstance(decision_view, dict) and isinstance(candidates := decision_view.get("hypotheses"), list):
@@ -267,8 +268,14 @@ class HypothesisUpdate(StrictModel):
     fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=10)
     supports: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
     conflicts: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
-    unknowns: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    rivals: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    unknowns: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description="Unresolved conditions for this hypothesis. Omit to retain the current list. An empty list clears it.",
+    )
+    rivals: tuple[ProposalText, ...] = Field(
+        default=(), max_length=4,
+        description="Refs of competing hypotheses. Omit to retain the current list. An empty list clears it.",
+    )
 
     @model_validator(mode="after")
     def unique_fault_targets(self) -> Self:
@@ -375,15 +382,25 @@ class DelegateScopingAction(StrictModel):
 
 
 class VerifyOpenAction(_AssessmentGoal):
-    """Delegate an open proposition to Hypothesis Verification."""
+    """Primary collaboration action: delegate an open proposition to Hypothesis Verification.
 
-    kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
+    The verifier independently discovers claims, conditions, evidence and counterevidence.
+    The Host binds the goal, current context and authorization; do not provide a bound call.
+    """
+
+    kind: Literal["VERIFY_OPEN"] = Field(
+        default="VERIFY_OPEN",
+        description="Delegate investigation of a material uncertain proposition to the Hypothesis Verification Agent.",
+    )
     question: ProposalText = Field(description="Open proposition or knowledge gap for the verifier to investigate using authorized evidence.")
     expected_decision_impact: ProposalText = Field(
         default="Determine how this result affects the current diagnosis.", max_length=600,
         description="Explain which competing explanation, necessary condition or diagnostic choice the result could change.",
     )
-    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+    targets: tuple[InvestigationTarget, ...] = Field(
+        min_length=1, max_length=4,
+        description="Use devices in the current VERIFY_OPEN target boundary. Specify the selectors needed for the relevant investigation.",
+    )
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=4,
@@ -399,10 +416,18 @@ class VerifyOpenAction(_AssessmentGoal):
 class VerifyFormalAction(_AssessmentGoal):
     """Delegate a proposition that may use an authorized deterministic analysis."""
 
-    kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
-    requested_operation: ProposalText = Field(max_length=80)
-    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
-    question: ProposalText
+    kind: Literal["VERIFY_FORMAL"] = Field(
+        default="VERIFY_FORMAL",
+        description="Delegate a proposition with a specific authorized deterministic operation; use VERIFY_OPEN for open investigation without requiring a checker.",
+    )
+    requested_operation: ProposalText = Field(
+        max_length=80, description="An operation listed in formal_verification_operations.",
+    )
+    targets: tuple[InvestigationTarget, ...] = Field(
+        min_length=1, max_length=4,
+        description="Targets within the authorized investigation boundary, with selectors required by the operation.",
+    )
+    question: ProposalText = Field(description="Proposition the verifier should investigate.")
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=4,
@@ -833,7 +858,7 @@ class GeneralDiagnosisAgent:
                         "admission_correction": correction,
                         "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
-                        "verification_operations": sorted(verification_operations),
+                        "formal_verification_operations": sorted(verification_operations),
                     },
                     DiagnosisProposal,
                 )

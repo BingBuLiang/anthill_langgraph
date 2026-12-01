@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from types import SimpleNamespace
 from asyncio import CancelledError
 from collections import deque
 
@@ -10,6 +11,7 @@ from test_direct_conclude_e2e import DirectConclusionModel
 from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app, inspect_stdout
 
 from anthill.case.diagnosis_graph_export import load_snapshot
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
@@ -17,9 +19,10 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI
 from anthill.entrypoints import cli
-from anthill.network.capabilities import READ_DEVICE_CONFIG
+from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
 from anthill.network.environment import LabEnvironment
 from anthill.repair.contracts import RepairTask
+from anthill.repair.reading import RepairReader
 from anthill.repair.workflow import RAA, RSA, RepairLimits, read_repair_run, run_repair
 
 CASE_ID = "case:repair-integration"
@@ -546,6 +549,23 @@ async def test_containerlab_pipeline_loads_dotenv_and_selects_stages(
         assert model.roles == []
 
 
+def test_repair_config_sections_reflect_effective_permission():
+    task = SimpleNamespace(
+        allowed_operations=frozenset({READ_DEVICE_CONFIG}), denied_operations=frozenset(),
+        allowed_config_sections=frozenset({"bgp", "all"}), denied_config_sections=frozenset(),
+    )
+    reader = RepairReader.__new__(RepairReader)
+    reader.handoff = SimpleNamespace(case=SimpleNamespace(task=task))
+    reader.capabilities = containerlab_capabilities()
+    reader.permissions = ReadPermissionPolicy({READ_DEVICE_CONFIG})
+    assert reader.config_sections == {"bgp"}
+    task.denied_config_sections = frozenset({"bgp"})
+    assert reader.config_sections == set()
+    task.denied_config_sections = frozenset()
+    task.denied_operations = frozenset({READ_DEVICE_CONFIG})
+    assert reader.config_sections == set()
+
+
 async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
     store, rca = diagnosed
     [ref] = rca.evidence_ids
@@ -561,6 +581,8 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
     }
 
     def issue(payload):
+        assert READ_DEVICE_CONFIG in payload["device_reads"]["operations"]
+        assert payload["device_reads"]["config_sections"] == ["bgp"]
         assert payload["host_feedback"].startswith("REPAIR_READ_PERMISSION_DENIED")
         return {"action": {"kind": "READ_CLI", "request": allowed_read}}
 
@@ -571,6 +593,8 @@ async def test_both_repair_roles_read_through_case_gateway(diagnosed, tmp_path):
         return candidate(material["evidence_ref"])
 
     def analyze(payload):
+        assert READ_DEVICE_CONFIG in payload["device_reads"]["operations"]
+        assert payload["device_reads"]["config_sections"] == ["bgp"]
         feedback = payload["host_feedback"]
         assert feedback.startswith("REPAIR_READ_COMMAND_DENIED")
         assert '"device": "CE"' in feedback and denied_read["command"] in feedback

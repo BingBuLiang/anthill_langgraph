@@ -18,7 +18,7 @@ from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.capabilities import CapabilityRegistry, containerlab_capabilities
+from anthill.network.capabilities import READ_DEVICE_CONFIG, CapabilityRegistry, containerlab_capabilities
 from anthill.repair.contracts import DeviceReadRequest, StructuredDeviceRead
 from anthill.repair.handoff import DiagnosisHandoff
 
@@ -65,6 +65,15 @@ class RepairReader:
         return (
             self.handoff.case.task.allowed_operations & (self.capabilities.operations | {READ_CLI})
         ) - self.handoff.case.task.denied_operations
+
+    @property
+    def config_sections(self) -> frozenset[str]:
+        if READ_DEVICE_CONFIG not in self.operations:
+            return frozenset()
+        task = self.handoff.case.task
+        return (
+            task.allowed_config_sections & self.permissions.allowed_config_sections
+        ) - task.denied_config_sections - self.permissions.denied_config_sections
 
     async def read(
         self, proposal: DeviceReadRequest | StructuredDeviceRead, role: str,

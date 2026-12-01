@@ -125,7 +125,7 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
         review_turn=lambda *args: None, required_stop=lambda: None,
         verification_operations=frozenset({"READ_BGP_ROUTE", "READ_DEVICE_CONFIG"}),
     )
-    assert payloads[0]["verification_operations"] == ["READ_BGP_ROUTE", "READ_DEVICE_CONFIG"]
+    assert payloads[0]["formal_verification_operations"] == ["READ_BGP_ROUTE", "READ_DEVICE_CONFIG"]
     assert result.code == "ABSTAIN"
     assert pack.model_dump(mode="json") == before
     assert before["epistemic_state"]["hypotheses"][0]["assessment"] == "SUPPORTED"

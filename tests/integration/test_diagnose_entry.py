@@ -1383,7 +1383,7 @@ async def test_goal_reference_repair_and_result_reuse(
                 )
 
             assert "initial audit report" not in instructions
-            assert set(payload["verification_operations"]) <= {
+            assert set(payload["formal_verification_operations"]) <= {
                 "READ_BGP_ROUTE", "READ_IP_ROUTE", "READ_BGP_PEER",
                 "READ_DEVICE_CONFIG", "READ_VRRP_STATUS",
             }

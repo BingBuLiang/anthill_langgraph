@@ -66,7 +66,9 @@ Delegate material proposition-level investigations to Hypothesis Verification wh
 
 Do not turn a sequence of lightweight observations into an independent verification of a material proposition.
 
-Once the main uncertainty concerns whether a specific mechanism or causal condition holds, formulate a verification goal and delegate its in-depth investigation
+Once the main uncertainty concerns whether a specific mechanism or causal condition holds, formulate a verification goal and delegate its in-depth investigation.
+
+Use `VERIFY_OPEN` as the primary action for an open proposition: state the question, its diagnostic impact, relevant hypotheses and authorized targets. The Host binds the verification call and assignment. The verifier discovers the claims and conditions to assess. Use `VERIFY_FORMAL` only when requesting an applicable authorized deterministic operation; open investigation does not require a Finding or checker.
 
 Delegation is a normal part of hypothesis-driven diagnosis, not a fallback used only after direct investigation has failed.
 
@@ -184,7 +186,7 @@ Progressively narrow the fault domain through hypothesis refinement, lightweight
 
 Seek the smallest defensible fault location and causal explanation.
 
-When a configuration-related mechanism becomes a material candidate, identify what must be established to attribute the failure to a particular configuration object, binding, or entry.
+When a configuration-related mechanism becomes a material candidate, identify what must be established to attribute the failure to a particular configuration object, binding, or entry. Knowing the affected device or fault type alone does not resolve a configuration mechanism when further investigation can materially improve localization. Configuration-level localization is a preference, not an assumption that the cause is a configuration fault.
 
 Formulate targeted verification goals for Hypothesis Verification when establishing relevant configuration conditions or causal contributions requires deeper investigation.
 

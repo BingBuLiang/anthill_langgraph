@@ -4991,7 +4991,7 @@ async def run_diagnosis(
             "authorized_network_operations": allowed_reads if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
             "remaining_network_reads": budget.available(BudgetResource.NETWORK_READ),
-            "remaining_verification_steps": budget.available(BudgetResource.VERIFY_STEP),
+            "remaining_formal_verification_steps": budget.available(BudgetResource.VERIFY_STEP),
         }
         return decision
 

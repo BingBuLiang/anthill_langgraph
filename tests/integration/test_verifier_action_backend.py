@@ -295,7 +295,8 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
         async def create(self, **request):
             requests.append(request)
             content = json.dumps({
-                "hypotheses": [{"ref": "H1", "evidence_assessment": "UNDETERMINED"}],
+                "hypotheses": [{"ref": "H1", "evidence_assessment": "UNDETERMINED",
+                                "unknowns": ["Which device applied the policy?"], "rivals": ["H2"]}],
                 "action": {"kind": "ABSTAIN", "reason": "The broader hypothesis remains open."},
             })
             return SimpleNamespace(
@@ -326,7 +327,8 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
     proposal = await model.propose("diagnosis.general", role.instructions, {
         "context_pack": {
             "epistemic_state": {"hypotheses": [
-                {"ref": "H1", "assessment": "RETAINED", "mechanism": "The broader fault."},
+                {"ref": "H1", "assessment": "RETAINED", "mechanism": "The broader fault.",
+                 "unresolved_preconditions": ["Which device applied the policy?"], "alternative_to": ["H2"]},
             ]},
         },
         "decision_input": {"hypotheses": [{"ref": "H1", "assessment": "RETAINED"}]},
@@ -342,7 +344,10 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
     assert "investigate_question" not in wire["ReadNetworkDiagnosisAction"]["properties"]
     delivered = json.loads(user["content"])
     [hypothesis] = delivered["context_pack"]["epistemic_state"]["hypotheses"]
-    assert "assessment" not in hypothesis
+    assert {"assessment", "unresolved_preconditions", "alternative_to"}.isdisjoint(hypothesis)
+    assert hypothesis["unknowns"] == list(proposal.hypotheses[0].unknowns)
+    assert hypothesis["rivals"] == list(proposal.hypotheses[0].rivals)
+    assert "Hypothesis Verification Agent" in wire["VerifyOpenAction"]["properties"]["kind"]["description"]
     assert delivered["decision_input"]["hypotheses"] == [{"ref": "H1"}]
     assert delivered["feedback"]["goal_question"] == assessment.statement
     assert delivered["feedback"]["status"] == "UNRESOLVED"
