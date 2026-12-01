@@ -1,6 +1,6 @@
 """Authorize verification work and bind each assignment’s host callbacks."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -47,9 +47,6 @@ from anthill.contracts.context_pack import (
     HypothesisStateSummary,
     QuestionInvestigationResult,
     ReadFeedback,
-)
-from anthill.contracts.diagnosis import (
-    SkillLoadProposal,
 )
 from anthill.contracts.enums import (
     AssertionPolarity,
@@ -430,7 +427,6 @@ class VerificationRunner:
     installed_operations: frozenset[str]
     operations: frozenset[str]
     projector: DiagnosisContextProjector
-    load_skill: Callable[[SkillLoadProposal, SkillSessionState, Collection[str], str], str]
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = dataclass_field(
         default_factory=dict, init=False,
     )
@@ -1193,7 +1189,7 @@ class _VerificationAssignmentSession:
         if self.verifier_seconds() <= 0:
             raise ContractViolation("VERIFICATION_INVESTIGATION_DEADLINE")
         if isinstance(action, LoadSkillAction):
-            return self.runner.load_skill(
+            return session.load_skill(
                 action.request, self.verifier_skills, self.goal.hypothesis_refs, self.verifier_actor,
             )
         read = action.request

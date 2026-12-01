@@ -1,6 +1,6 @@
 """Run structural scoping passes and commit their handoff to diagnosis."""
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -75,7 +75,6 @@ class ScopingRunner:
     initial_limits: InitialScopingLimits | None
     delegated_scoping_seconds: float
     model_calls_remaining: Callable[[], int | None]
-    load_skill: Callable[[SkillLoadProposal, SkillSessionState, Collection[str], str], str]
     delivered_scoping_id: str | None = None
     previous_delegations: dict[str, tuple[object, ...]] = field(default_factory=dict)
 
@@ -506,8 +505,9 @@ class _ScopingPass:
                 observation.observation_id)
 
     def child_load(self, proposal: SkillLoadProposal) -> tuple[bool, str | None]:
+        session = self.runner.session
         before = {self.child_skills.canonical_ref(item) for item in self.child_skills.slices()[0]}
-        status = self.runner.load_skill(proposal, self.child_skills, self.child_hypotheses, self.child_access.actor
+        status = session.load_skill(proposal, self.child_skills, self.child_hypotheses, self.child_access.actor
                             if self.child_access else f"{SCOPING_ROLE}:{self.delegation_id}")
         if status in {"LOADED", "REUSED"}:
             after = {self.child_skills.canonical_ref(item) for item in self.child_skills.slices()[0]}

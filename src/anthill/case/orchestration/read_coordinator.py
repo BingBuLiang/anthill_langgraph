@@ -1,6 +1,6 @@
 """Admit, reuse, and commit diagnosis network reads."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -26,7 +26,6 @@ from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextPack,
-    HypothesisStateSummary,
     ReadFeedback,
 )
 from anthill.contracts.diagnosis import (
@@ -97,14 +96,12 @@ class DiagnosisReadCoordinator:
             [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
         ],
         read_wall_time_seconds: int,
-        gda_read_gate_blocked: Callable[[Sequence[HypothesisStateSummary]], bool],
     ) -> None:
         self.session = session
         self.progress = progress
         self.read_gateway = read_gateway
         self.persist_material = persist_material
         self.read_wall_time_seconds = read_wall_time_seconds
-        self.gda_read_gate_blocked = gda_read_gate_blocked
         self.raw_reads: dict[_DiagnosisReadKey, str] = {}
         self.read_evidence: dict[_DiagnosisReadKey, tuple[str, ...]] = {}
         self.read_results: dict[_DiagnosisReadKey, ReadFeedback] = {}
@@ -261,7 +258,7 @@ class DiagnosisReadCoordinator:
         host: VerificationHost | None = None,
     ) -> bool:
         session = self.session
-        if role == "diagnosis.general" and self.gda_read_gate_blocked(session.epistemic.summary().hypotheses):
+        if role == "diagnosis.general" and session.gda_read_gate_blocked(session.epistemic.summary().hypotheses):
             raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
         reused = admitted.reused_from
         if reused is not None:

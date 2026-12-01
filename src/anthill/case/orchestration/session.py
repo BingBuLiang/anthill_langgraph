@@ -1,6 +1,6 @@
 """Mutable state and persistence shared by the diagnosis collaborators."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Protocol
@@ -10,7 +10,7 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
-from anthill.case.epistemic_history import EpistemicCommit
+from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.diagnosis_read import (
@@ -29,6 +29,7 @@ from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
+    HypothesisStateSummary,
     QuestionActionLink,
     QuestionInvestigationResult,
     ReadFeedback,
@@ -75,6 +76,59 @@ from anthill.network.context import NetworkContextView
 from anthill.network.relation_projection import RelationProjection
 
 
+def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
+    return {
+        row.ref for row in hypotheses
+        if row.assessment not in {"REFUTED", "RETIRED"}
+    }
+
+
+def _has_relevant_assessment(
+    hypotheses: Sequence[HypothesisStateSummary],
+    sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
+    bindings: Mapping[str, tuple[tuple[str, int], ...]],
+) -> bool:
+    active = {row.ref: row.last_revision for row in hypotheses
+              if row.ref in _active_hypothesis_refs(hypotheses)}
+    for host, assignment in sources:
+        bound = dict(bindings.get(assignment.assignment_ref, ()))
+        if not any(ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
+                   for ref, revision in active.items()):
+            continue
+        outcome = host.assessment_projection(assignment)
+        if outcome is not None and any(
+            row.assessment_id in outcome.applicable_assessment_refs
+            for row in host.current_assessments(assignment)
+        ):
+            return True
+    return False
+
+
+def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) -> bool:
+    """Use durable assignment, start, and authoritative result records as proof."""
+    issued: set[str] = set()
+    started: set[str] = set()
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        ref = payload.get("assignment_ref")
+        if not isinstance(ref, str) or not ref or ref.startswith("unissued:"):
+            continue
+        kind = event.get("kind")
+        if kind == "verification_assignment":
+            issued.add(ref)
+        elif kind == "verification_started" and ref in issued:
+            started.add(ref)
+        elif kind in {"verification_report", "verification_interrupted"} and ref in started:
+            authority = event.get("epistemic_commit")
+            if isinstance(authority, Mapping):
+                assignment = authority.get("assignment")
+                if isinstance(assignment, Mapping) and assignment.get("assignment_ref") == ref:
+                    return True
+    return False
+
+
 class _QueryPath(Protocol):
     def __call__(
         self, requested: PathGoal | None, *, goal: PathGoal | None, seconds: float,
@@ -101,6 +155,7 @@ class DiagnosisSession:
     read_deadline: float
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
+    gate_gda_reads_until_first_handoff: bool
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
@@ -249,3 +304,62 @@ class DiagnosisSession:
             row.evidence_id for row in tx.evidence(self.case.case_id)
         }:
             raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
+
+    def load_skill(
+        self, proposal: SkillLoadProposal, state: SkillSessionState, hypotheses: Collection[str],
+        actor: str,
+    ) -> str:
+        if proposal.skill_id is not None:
+            fb = state.load(
+                proposal.skill_id,
+                proposal.section,
+                active_hypothesis_refs=sorted(hypotheses),
+                remaining_case_loads=self.skill_state.max_load_calls - self.case_skill_loads,
+            )
+            if fb.status == "LOADED":
+                self.case_skill_loads += 1
+            self.trace.append("skill_loaded", {
+                "actor": actor,
+                "skill_id": fb.skill_id,
+                "section_id": fb.section_id,
+                "status": fb.status,
+                "applicability_status": fb.applicability_status,
+                "knowledge_projection": (
+                    KnowledgeProjection.capture(item).model_dump(mode="json")
+                    if fb.status == "LOADED" and (item := next(
+                        (item for item in reversed(state.historical_slices())
+                         if (item.skill_id, item.section_id) == (fb.skill_id, fb.section_id)),
+                        None,
+                    )) else None
+                ),
+                **state.metrics,
+            })
+        else:
+            assert proposal.query is not None
+            fb = state.search(proposal.query)
+            self.trace.append("skill_discovered", {
+                "actor": actor,
+                "query": proposal.query,
+                "matches": len(fb.matching_skills),
+                **state.metrics,
+            })
+        return fb.status
+
+    def gda_read_gate_blocked(self, hypotheses: Sequence[HypothesisStateSummary]) -> bool:
+        active_refs = _active_hypothesis_refs(hypotheses)
+        if not self.gate_gda_reads_until_first_handoff or not active_refs:
+            return False
+        if _has_completed_verification_handoff(self.trace.events):
+            return False
+        return not _has_relevant_assessment(
+            hypotheses, self.completed_assessments.values(), self.hypothesis_bindings,
+        )
+
+    def start(self) -> None:
+        running = self.case.advance(CaseStatus.RUNNING)
+        if self.store is not None:
+            with self.store.transaction() as tx:
+                tx.replace(running, self.case.revision)
+                tx.create_budget(self.case.case_id, "VERIFICATION", self.budget)
+                tx.append_inventory(self.case.case_id, self.inventory)
+        self.case = running

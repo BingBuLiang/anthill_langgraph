@@ -31,7 +31,6 @@ from anthill.contracts.context_pack import (
     CriticalUnknownStateSummary,
     EpistemicStateSummary,
     EpochMatch,
-    HypothesisStateSummary,
     QuestionInvestigationResult,
 )
 from anthill.contracts.enums import (
@@ -90,6 +89,20 @@ def _approved_turn_detail_evidence_ids(
 @dataclass
 class ScopingContext:
     result: ScopingResult | None = None
+
+    @classmethod
+    def restore(cls, session: DiagnosisSession) -> "ScopingContext":
+        session.committed_observations = list(
+            session.discovery.observations if session.discovery else ()
+        )
+        scoping = cls()
+        if session.store is not None:
+            with session.store.transaction(write=False) as tx:
+                session.committed_observations = list(tx.observations(session.case.case_id))
+                scoping.history.extend(tx.scoping_results(session.case.case_id))
+            if scoping.history:
+                scoping.result = scoping.history[-1]
+        return scoping
     history: list[ScopingResult] = dataclass_field(default_factory=list)
 
 
@@ -98,7 +111,6 @@ class DiagnosisContextProjector:
     session: DiagnosisSession
     scoping: ScopingContext
     progress: ProgressAndStallTracker
-    gda_read_gate_blocked: Callable[[Sequence[HypothesisStateSummary]], bool]
     probe_gw: GatekeepingReadGateway
     capability_probe_issues: Mapping[str, str]
     general_knowledge: tuple[str, ...] = ()
@@ -446,6 +458,14 @@ class DiagnosisContextProjector:
             for source in session.committed_observations
         )
 
+    def supervisor_pack(self) -> ContextPack:
+        context = self.pack()
+        return context.model_copy(update={
+            "reasoning_graph": (
+                self.reasoning_graph(context) if self.session.completed_assessments else None
+            ),
+        })
+
     def pack(
         self, goal: ScopingGoal | None = None, *, relation_refs: tuple[str, ...] = (),
         evidence_refs: tuple[str, ...] = (),
@@ -792,7 +812,7 @@ class DiagnosisContextProjector:
             session.case.task.allowed_operations & session.capabilities.operations - session.case.task.denied_operations
         )
         read_unavailable = (
-            "GDA_READS_AWAIT_FIRST_HANDOFF" if self.gda_read_gate_blocked(session.epistemic.summary().hypotheses) else
+            "GDA_READS_AWAIT_FIRST_HANDOFF" if session.gda_read_gate_blocked(session.epistemic.summary().hypotheses) else
             "RAW_OUTPUT_ARCHIVE_FAILED" if session.archive_failed else
             "NETWORK_READ_BUDGET_EXHAUSTED" if session.budget.available(BudgetResource.NETWORK_READ) == 0 else
             "NO_AUTHORIZED_READ_OPERATION" if not allowed_reads else None
