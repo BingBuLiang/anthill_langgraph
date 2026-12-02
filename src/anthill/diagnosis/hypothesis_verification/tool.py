@@ -12,11 +12,8 @@ class VerificationWork:
     assignment: VerificationAssignment
     worker: HypothesisVerificationAgent
     commit: Callable[[VerificationReport | None, str | None], None]
-    started: Callable[[], None] = lambda: None
-
 
     async def run(self) -> VerificationReport:
-        self.started()
         try:
             report = await self.worker.run(self.assignment)
         except BaseException as error:

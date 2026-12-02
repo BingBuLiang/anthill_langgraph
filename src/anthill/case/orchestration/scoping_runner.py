@@ -330,7 +330,7 @@ class _ScopingPass:
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
             self.child_access.path_query = self.query_path
             if self.parent is not None:
-                self.child_access.permits_raw = lambda row: False
+                self.child_access.permits_raw = lambda row, stream: False
         self.initial_relations = {row.relation_id for row in session.network_context.relations}
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()

@@ -814,3 +814,48 @@ def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scop
         assert projected[action.request.operation][0]["device"] == "CE"
     finally:
         host.close(assignment)
+
+
+@pytest.mark.parametrize(("operation", "grant", "scope_fields", "args", "forbidden"), [
+    ("READ_BGP_PEER", {"vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
+                       "prefix": "10.10.10.0/24"}, {"vrf": "default", "afi_safi": "ipv4"},
+     {"peer": "192.0.2.6"}, {"peer": "192.0.2.7"}),
+    ("READ_BGP_ROUTE", {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib",
+                        "prefix": "10.10.10.0/24", "policy_name": "INPUT"},
+     {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+     {"prefix": "10.10.10.0/24"}, {"prefix": "10.10.20.0/24"}),
+    ("READ_VRRP_STATUS", {}, {}, {}, {"vrid": "1"}),
+])
+def test_observation_scope_matches_operation_selectors(operation, grant, scope_fields, args, forbidden):
+    from anthill.contracts.network import ReadRequest, ReadScope
+
+    case, scope = _case_and_scope()
+    case = case.model_copy(update={"task": case.task.model_copy(update={
+        "allowed_operations": frozenset({operation}),
+    })})
+    scope = scope.model_copy(update={"targets": (InvestigationTarget(device="CE", **grant),)})
+    host, assignment, _, _ = _host_env(
+        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id), collaborative=True,
+    )
+    read = ReadRequest(case_id=case.case_id, request_id="read:1", task_ref=assignment.assignment_ref,
+                       device="CE", operation=operation, scope=ReadScope(**scope_fields), args=args)
+    assert host.permits_observation(assignment, read)
+    if operation != "READ_VRRP_STATUS":
+        assert not host.permits_observation(assignment, read.model_copy(update={
+            "scope": read.scope.model_copy(update={"vrf": "other"}),
+        }))
+    else:
+        # This capability reads the whole device instance table.
+        narrowed = scope.model_copy(update={"targets": (
+            InvestigationTarget(device="CE", interface="eth1", vrid=1, family="ipv4"),
+        )})
+        strict_host, strict_assignment, _, _ = _host_env(
+            case=case, scope=narrowed, goal=_open_goal(case.case_id, scope.scope_id), collaborative=True,
+        )
+        assert not strict_host.permits_observation(strict_assignment, read)
+    assert not host.permits_observation(assignment, read.model_copy(update={
+        "args": forbidden,
+    }))
+    assert not host.permits_observation(assignment, read.model_copy(update={"device": "OTHER"}))
+    host.revoked.add(assignment.assignment_ref)
+    assert not host.permits_observation(assignment, read)

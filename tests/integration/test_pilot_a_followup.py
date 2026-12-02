@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 from gda_fixtures import validate_scripted_turn
+from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel, ValidationError
-from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
@@ -149,11 +149,11 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "FROM-ISP"},
         {"operation": "read", "observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 800]},
         {"operation": "retain", "receipt_id": "rcpt:1", "byte_range": [0, 100]},
-        {"operation": "selected", "span_id": "span:1"},
-        {"operation": "get_evidence", "evidence_id": "ev:1"},
-        {"operation": "get_relation", "relation_ref": "rel:1"},
-        {"operation": "list_relations", "device": "CE"},
-        {"operation": "reconstruct_path", "path_goal": {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}}, "target": {"object_type": "DEVICE", "identity": {"device": "ORIGIN"}}}},
+        {"operation": "inspect", "ref": "span:1"},
+        {"operation": "inspect", "ref": "ev:1"},
+        {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
+        {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "CE"},
+        {"operation": "query_topology", "mode": "FIND_PATH", "path_goal": {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}}, "target": {"object_type": "DEVICE", "identity": {"device": "ORIGIN"}}}},
     ):
         action = EvidenceAction.model_validate(payload)
         assert action.operation == payload["operation"]
@@ -253,7 +253,7 @@ async def test_af4_capability_probe_respects_case_authorized_devices(
 async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
-    """An ordinary hypothesis update can conclude directly from Evidence."""
+    """An ordinary hypothesis may omit its assessment while consuming an independent HVA result."""
     fake_docker.configure(_local_scenario())
     environment = LabEnvironment.from_env(
         dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
@@ -262,56 +262,74 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     case_id = "case:af-vertical"
 
     class Model:
-        async def propose[T: BaseModel](
-            self, role: str, instructions: str, payload: object, schema: type[T]
-        ) -> T:
-            assert isinstance(payload, dict)
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {
-                    "goal": {"symptoms": [{"symptom_id": "sym-1", "description": "10.10.10.10 is unreachable from CE."}]}
-                })
-            assert role == "diagnosis.general"
-            rev = payload["diagnosis_revision"]
-            if rev == 0:
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "Route missing on CE.",
-                        "rationale": "Initial hypothesis without explicit assessment.",
-                    }],
-                    "action": {
-                        "kind": "READ_NETWORK",
-                        "request": {
-                            "device": "CE",
-                            "operation": "READ_BGP_ROUTE",
-                            "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                            "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
-                            "purpose": "Check CE Loc-RIB.",
-                        },
+        async def propose[T: BaseModel](self, role, instructions, payload, schema: type[T]) -> T:
+            assert role == "diagnosis.scoping"
+            return validate_scripted_turn(schema, payload, {"goal": {"symptoms": [{
+                "symptom_id": "sym-1", "description": "10.10.10.10 is unreachable from CE.",
+            }]}})
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            payload = native_payload(messages)
+            if role == "diagnosis.verifier":
+                [record] = payload["context"]["evidence_summary"]
+                if "evidence_access_feedback" not in payload:
+                    return native_call("inspect_evidence", {"request": {
+                        "operation": "inspect", "ref": record["evidence_id"],
+                    }})
+                [window] = payload["evidence_access_feedback"]["windows"]
+                assert json.loads(window["text"])["routes"] == {}
+                return native_call("report", {
+                    "reason": "Verified the scoped local lookup; upstream mechanism remains open.",
+                    "assessment": {
+                        "assessment": "SUPPORTED", "basis_refs": [record["evidence_id"]],
+                        "explanation": "The exact host lookup returns an empty route collection.",
+                        "hypothesis_relations": [{
+                            "hypothesis_ref": "H1", "relation": "SUPPORTS",
+                            "explanation": "CE's exact Loc-RIB lookup finds no entry.",
+                        }],
                     },
                 })
+            rev = payload["diagnosis_revision"]
+            pack = payload["context_pack"]
+            target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
+            if rev == 0:
+                return native_call("read_network", {"request": {
+                    "device": "CE", "operation": "READ_BGP_ROUTE",
+                    "scope": {key: target[key] for key in ("vrf", "afi_safi", "table")},
+                    "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
+                    "purpose": "Check CE's local route for the destination.",
+                }})
+            [record] = pack["evidence_summary"]
+            ref = record["evidence_id"]
             if rev == 1:
-                obs = payload["context_pack"]["read_feedback"]["observation_id"]
-                return validate_scripted_turn(schema, payload, {"action": inspect_stdout(obs)})
-            evidence = payload["context_pack"]["evidence_summary"][0]
-            evidence_id = evidence["evidence_id"]
-            return validate_scripted_turn(schema, payload, {
-                "hypotheses": [{
-                    "ref": "H1",
-                    "mechanism": "Route missing on CE.",
-                    "rationale": "Evidence shows route absence, still omitting assessment.",
+                return native_call("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
+            if rev == 2:
+                return native_call("update_hypotheses", {"hypotheses": [{
+                    "ref": "H1", "mechanism": "Route missing on CE.",
+                    "rationale": "The exact local lookup returned an empty route collection.",
                     "fault_targets": ["CE"],
-                    "supports": [{"meaning": "Route absence observed.", "basis_ids": [evidence_id]}],
-                }],
-                "action": {
-                    "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
-                    "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
-                                 "device": "CE", "localization": "CE route or policy entry",
-                                 "evidence_ref": evidence_id, "contribution": "Route absent"}],
-                    "causal_adequacy": {"rationale": "The route is absent on CE.",
-                                        "evidence_refs": [evidence_id]},
-                    "explained_symptoms": ["sym-1"],
-                },
+                    "supports": [{"meaning": "Observed local route lookup.", "basis_ids": [ref]}],
+                }]})
+            if rev == 3:
+                return native_call("verify_open", {
+                    "hypothesis_refs": ["H1"], "question": "Is the destination's exact route missing at CE?",
+                    "targets": [{**target, "prefix": "10.10.10.10/32"}],
+                })
+            if rev == 4:
+                [claim] = payload["feedback"]["current_assessment_refs"]
+                return native_call("update_hypotheses", {"hypotheses": [{
+                    "ref": "H1", "supports": [{
+                        "meaning": "The independent lookup assessment supports the local mechanism.",
+                        "basis_ids": [ref, claim],
+                    }],
+                }]})
+            return native_call("conclude", {
+                "selected_hypotheses": ["H1"],
+                "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
+                             "device": "CE", "localization": "CE Loc-RIB lookup for 10.10.10.10",
+                             "evidence_ref": ref, "contribution": "No exact route is present."}],
+                "causal_adequacy": {"rationale": "The route is absent on CE.", "evidence_refs": [ref]},
+                "explained_symptoms": ["sym-1"],
             })
 
     result = await VerificationCaseApplication(
@@ -331,4 +349,6 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     assert result.context_pack is not None
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
     assert hypothesis.assessment == "RETAINED"
-    assert all(ref.startswith("ev:") for binding in hypothesis.supports for ref in binding.basis_ids)
+    refs = {ref for binding in hypothesis.supports for ref in binding.basis_ids}
+    assert any(ref.startswith("ev:") for ref in refs)
+    assert any(ref.startswith("assess:") for ref in refs)

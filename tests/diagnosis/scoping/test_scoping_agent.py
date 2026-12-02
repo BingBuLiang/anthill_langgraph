@@ -324,6 +324,19 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
             command, draft_interpretation(text), session=session,
             capabilities=containerlab_capabilities(),
         )
+    explicit = command.model_copy(update={"requested_read_devices": {"ISP"}})
+    policy, interpretation, _, _ = await app._interpret(
+        explicit, draft_interpretation(text), session=session,
+        capabilities=containerlab_capabilities(),
+    )
+    assert policy.readable_devices == frozenset({"ISP"})
+    assert not interpretation.requested_constraints.requested_devices
+    agent.proposal = ScopingAgentProposal(requested_constraints=_requested(requested=("CE",)))
+    with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
+        await app._interpret(
+            explicit, draft_interpretation(text), session=session,
+            capabilities=containerlab_capabilities(),
+        )
     text = "Destination is unreachable; do not look for faults on any box."
     command = command.model_copy(update={"question": text})
     for proposal in (ScopingAgentProposal(), ScopingAgentProposal(

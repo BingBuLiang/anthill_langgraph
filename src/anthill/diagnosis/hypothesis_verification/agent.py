@@ -86,6 +86,7 @@ class HypothesisVerificationAgent:
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
         request_discovery: Callable[[RequestDiscoveryAction], Awaitable[ScopingResult]] | None = None,
+        started: Callable[[], None] = lambda: None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -100,6 +101,7 @@ class HypothesisVerificationAgent:
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
         self._request_discovery = request_discovery
+        self._started = started
         self._planner = planner
         self._host = host
         self._gateway = gateway
@@ -114,6 +116,7 @@ class HypothesisVerificationAgent:
         self._host.begin(assignment)
         failure: BaseException | None = None
         try:
+            self._started()
             report = await self._run(assignment)
         except BaseException as exc:
             failure = exc
@@ -275,6 +278,7 @@ class HypothesisVerificationAgent:
         rounds = 0
         new_evidence = False
         stop = "ROUND_LIMIT"
+        closing_reason: str | None = None
         decision_impact = goal.expected_decision_impact
 
         def evaluate(
@@ -496,6 +500,7 @@ class HypothesisVerificationAgent:
                 formal_answered,
                 seconds,
                 self._host.goal_analysis(assignment),
+                closing_reason,
             )
 
         async def investigate_turn(
@@ -544,7 +549,7 @@ class HypothesisVerificationAgent:
                 if open_stop is not None and (repeated or issue):
                     formal_stalls += 1
                 checkpoint()
-            elif isinstance(action, InspectEvidenceAction):
+            if isinstance(action, InspectEvidenceAction):
                 stalled_access = stalled_access + 1 if (repeated or issue) else 0
                 if issue == "EVIDENCE_ACCESS_UNAVAILABLE" or stalled_access >= 3:
                     boundary = (
@@ -585,9 +590,17 @@ class HypothesisVerificationAgent:
                 if rejected_evaluations >= 3:
                     stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
                     break
-                if end := termination():
-                    stop = end
+                calls = self._host.remaining_budget(assignment).get("LLM_CALL")
+                if calls == 0:
+                    stop = closing_reason or "BUDGET_EXCEEDED"
                     break
+                if end := termination():
+                    if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
+                        stop = end
+                        break
+                    closing_reason = closing_reason or end
+                if calls == 1 and closing_reason is None:
+                    closing_reason = "BUDGET_EXCEEDED"
                 rounds += 1
                 usage_before = self._host.resource_usage(assignment)
                 try:
@@ -675,8 +688,10 @@ class HypothesisVerificationAgent:
                                 "HOST_ADMISSION"
                             )
                         if boundary:
-                            stop = boundary
-                            break
+                            if closing_reason or calls is None:
+                                stop = issue or boundary
+                                break
+                            closing_reason = issue or boundary
                         continue
 
                     if isinstance(action, RequestDiscoveryAction):
@@ -760,7 +775,7 @@ class HypothesisVerificationAgent:
                             decision_impact = action.decision_impact
                         outcome = "STOPPED"
                         stop = ("GOAL_ANSWERED" if self._formal_requested and formal_answered
-                                else "AGENT_STOPPED")
+                                else closing_reason or "AGENT_STOPPED")
                         break
 
                     retry_refs = None

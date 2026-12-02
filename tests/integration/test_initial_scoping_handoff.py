@@ -423,7 +423,7 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         assert all("raw_text" not in row["fact"] for row in pack["evidence_summary"])
         [span] = pack["scoping_result"]["span_refs"]
         return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "selected", "span_id": span,
+            "operation": "inspect", "ref": span,
         }}}
 
     def finish_diagnosis(payload):

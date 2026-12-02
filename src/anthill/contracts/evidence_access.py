@@ -126,32 +126,18 @@ class RetainEvidenceAction(StrictModel):
         return self
 
 
-class SelectedEvidenceAction(StrictModel):
-    operation: Literal["selected"] = "selected"
-    span_id: str = Field(min_length=1, max_length=100)
+class InspectMaterialAction(StrictModel):
+    """View a Case reference. For raw material optionally select a stream or byte range."""
 
+    operation: Literal["inspect"] = "inspect"
+    ref: str = Field(min_length=1, max_length=400, description="Evidence, Observation, Span or Assessment reference.")
+    stream: OutputStream | None = None
+    byte_range: tuple[Offset, Offset] | None = None
 
-class GetEvidenceAction(StrictModel):
-    operation: Literal["get_evidence"] = "get_evidence"
-    evidence_id: str = Field(min_length=1, max_length=400)
-
-
-class GetRelationAction(StrictModel):
-    operation: Literal["get_relation"] = "get_relation"
-    relation_ref: str = Field(min_length=1, max_length=400)
-    cursor: str | None = Field(default=None, max_length=80)
-
-
-class ListRelationsAction(StrictModel):
-    operation: Literal["list_relations"] = "list_relations"
-    device: str | None = Field(default=None, max_length=120)
-    relation_type: str | None = Field(default=None, max_length=100)
-    cursor: str | None = Field(default=None, max_length=80)
-
-
-class ReconstructPathAction(StrictModel):
-    operation: Literal["reconstruct_path"] = "reconstruct_path"
-    path_goal: PathGoal | None = None
+    @model_validator(mode="after")
+    def check_range(self) -> Self:
+        _validate_byte_range(self.byte_range)
+        return self
 
 
 class QueryTopologyAction(StrictModel):
@@ -200,11 +186,7 @@ EvidenceActionUnion = Annotated[
     | ReadEvidenceAction
     | SelectStructureAction
     | RetainEvidenceAction
-    | SelectedEvidenceAction
-    | GetEvidenceAction
-    | GetRelationAction
-    | ListRelationsAction
-    | ReconstructPathAction
+    | InspectMaterialAction
     | QueryTopologyAction,
     Field(discriminator="operation"),
 ]

@@ -56,6 +56,12 @@ def _compact_verification_feedback(feedback: object) -> object:
     records = [row.model_dump(mode="json") for row in feedback.accepted_assessments]
     if records:
         result["accepted_assessments"] = _compact_assessment_records(records)
+    if feedback.current_assessment_refs:
+        result["citation_guidance"] = (
+            "Use a relevant current_assessment_refs ID in update_hypotheses supports or conflicts. "
+            "Inspect an underlying HVA window yourself before citing it or using it as an RCA anchor. "
+            "A configuration anchor requires a separately delivered configuration span from that device."
+        )
     return result
 
 

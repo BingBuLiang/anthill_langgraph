@@ -694,6 +694,18 @@ class VerificationCaseApplication:
             if proposal is not None and model is not None and trace is not None:
                 trace.record("scoping_proposal", proposal)
 
+        if (
+            proposal is not None and proposal.requested_constraints is not None
+            and command.requested_read_devices
+            and proposal.requested_constraints.requested_devices == command.requested_read_devices
+        ):
+            # The operator input already supplies this exact allow-list. A model echo
+            # does not establish a second constraint or need a quote from the question.
+            proposal = proposal.model_copy(update={
+                "requested_constraints": proposal.requested_constraints.model_copy(
+                    update={"requested_devices": frozenset()},
+                ),
+            })
         has_constraint_candidate = (
             proposal is not None
             and proposal.requested_constraints is not None
@@ -1374,10 +1386,16 @@ class VerificationCaseApplication:
             resources.update(ACCESS_LIMITS, (BudgetResource.LLM_CALL,))
         local_quotas = {
             resource: amount for resource in sorted(resources)
-            if (amount := budget.available(resource) - int(
-                live and resource is BudgetResource.LLM_CALL
-            )) > 0
+            if (amount := budget.available(resource)) > 0
         }
+        if live:
+            calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
+            if calls < 3:
+                raise BudgetExceeded("VERIFICATION_REQUIRES_INVESTIGATION_AND_PARENT_FOLLOW_UP")
+            # Leave enough calls for the parent to use the report and make a decision.
+            # With three calls left, two fund bounded verification and one funds GDA.
+            parent_calls = 2 if calls >= 4 else 1
+            local_quotas[BudgetResource.LLM_CALL] = min(calls - parent_calls, 2 * calls // 3)
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
         goal = goal if goal is not None else VerificationGoal(

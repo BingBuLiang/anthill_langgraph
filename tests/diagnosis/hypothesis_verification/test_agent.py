@@ -86,16 +86,16 @@ async def test_cleanup_failure_propagates_after_success_and_closes_host():
 async def test_cancellation_closes_resources_and_records_interruption():
     host = Mock()
     close_evidence = Mock()
+    started = Mock()
     agent = HypothesisVerificationAgent(
         planner=Mock(), host=host, gateway=Mock(), interpreter=Mock(),
-        close_evidence=close_evidence,
+        close_evidence=close_evidence, started=started,
     )
     cancellation = CancelledError("cancelled")
     agent._run = AsyncMock(side_effect=cancellation)
     assignment = Mock()
     commit = Mock()
-    started = Mock()
-    work = VerificationWork(assignment, agent, commit, started)
+    work = VerificationWork(assignment, agent, commit)
 
     with pytest.raises(CancelledError) as caught:
         await work.run()

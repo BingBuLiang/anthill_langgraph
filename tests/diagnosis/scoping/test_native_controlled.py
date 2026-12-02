@@ -335,8 +335,8 @@ async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_cita
             self.calls += 1
             if self.calls == 1:
                 return {"role": "assistant", "tool_calls": [
-                    call("one", "inspect_evidence", {"request": {"operation": "get_evidence", "evidence_id": "ev:1"}}),
-                    call("two", "inspect_evidence", {"request": {"operation": "get_evidence", "evidence_id": "ev:2"}}),
+                    call("one", "inspect_evidence", {"request": {"operation": "inspect", "ref": "ev:1"}}),
+                    call("two", "inspect_evidence", {"request": {"operation": "inspect", "ref": "ev:2"}}),
                     call("early", "return_result", {"evidence_refs": ["ev:new"]}),
                 ]}
             assert access.deliveries == []

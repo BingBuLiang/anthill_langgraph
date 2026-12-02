@@ -32,7 +32,7 @@ ASSESSMENT = {
 @pytest.mark.parametrize("action", [
     NETWORK,
     CLI,
-    {"kind": "INSPECT_EVIDENCE", "request": {"operation": "get_evidence", "evidence_id": "ev"}},
+    {"kind": "INSPECT_EVIDENCE", "request": {"operation": "inspect", "ref": "ev"}},
     {"kind": "LOAD_SKILL", "request": {"query": "OSPF"}},
     {"kind": "EVALUATE", "claims": [CLAIM]},
     {"kind": "EVALUATE", "assessments": [ASSESSMENT]},

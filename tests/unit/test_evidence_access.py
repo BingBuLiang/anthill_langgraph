@@ -77,7 +77,7 @@ def test_rejected_read_audits_target_without_raw_content(archive):
     record, open_access, _, _ = archive
     record("obs:restricted", b"private raw content")
     session = open_access()
-    session.permits_raw = lambda _: False
+    session.permits_observation = lambda _: False
     feedback = read(session, "obs:restricted", 0, 5)
     assert feedback["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
     event = session.trace.events[-1]["payload"]
@@ -115,7 +115,7 @@ def test_carried_full_delivered_windows_are_bounded_and_revalidated(archive):
         "stream": "stdout", "byte_range": [0, len(texts[4].encode())]})
     assert session.reuse_delivered_read(action)
     assert session.take_feedback()["new_observation"] is False
-    session.permits_raw = lambda row: row.observation_id != "obs:4"
+    session.permits_raw = lambda row, stream: row.observation_id != "obs:4"
     assert all(window["observation_id"] != "obs:4" for window in session.carried_windows(None))
     session.epochs = ContextEpochs(config_epoch="new")
     assert session.carried_windows(None) == []
@@ -146,7 +146,7 @@ def test_detached_feedback_rechecks_revoked_raw_permission(archive):
     session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:first"],
         "stream": "stdout", "byte_range": [0, 5]}))
     state = session.detach_feedback()
-    session.permits_raw = lambda _: False
+    session.permits_raw = lambda *_: False
     checked = session.revalidate_detached(state)
     assert checked[0]["status"] == "REJECTED"
     assert not checked[1]
@@ -307,8 +307,8 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     with store.transaction(write=False) as tx:
         assert len(tx.spans(case.case_id)) == 1
     denied = open_access(actor="denied")
-    denied.permits_raw = lambda _: False
-    assert perform(denied, operation="selected", span_id=legacy_id)["status"] == "REJECTED"
+    denied.permits_raw = lambda *_: False
+    assert perform(denied, operation="inspect", ref=legacy_id)["status"] == "REJECTED"
     assert perform(denied, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
 
 
@@ -367,7 +367,7 @@ def test_large_structure_selection_is_contiguous_and_delivered(archive):
     span = perform(session, operation="retain", receipt_id=receipt, byte_range=(len(prefix), len(prefix) + 16))["span"]
     other = open_access(actor="verifier")
     other.store = SQLiteDomainStore(store.path)
-    selected = perform(other, operation="selected", span_id=span["span_id"])
+    selected = perform(other, operation="inspect", ref=span["span_id"])
     assert selected["windows"][0]["text"].encode() == data[len(prefix):len(prefix) + 16]
     assert store.path.exists() and case.case_id
 
@@ -431,11 +431,11 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
     assert duplicate["span"] == retained and duplicate["created"] is False
 
     other = open_access(actor="verifier")
-    selected = perform(other, operation="selected", span_id=retained["span_id"])
+    selected = perform(other, operation="inspect", ref=retained["span_id"])
     assert selected["windows"][0]["text"] == "ine on"
     (blob,) = Path(store.path.parent).rglob(retained["blob_digest"])
     blob.write_bytes(b"x" * observation.raw_output_refs[0].captured_bytes)
-    rejected = perform(other, operation="selected", span_id=retained["span_id"])
+    rejected = perform(other, operation="inspect", ref=retained["span_id"])
     assert rejected["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
     assert retain(receipt)["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
 

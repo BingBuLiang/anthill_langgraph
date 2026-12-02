@@ -1,7 +1,7 @@
 """Diagnosis recovery and authorization using direct evidence conclusions."""
 
 import pytest
-from test_direct_conclude_e2e import DirectConclusionModel
+from test_direct_conclude_e2e import IndependentlyVerifiedConclusionModel
 from test_p4_a_1_vertical_slices import _app
 from test_p4_a_2_vertical_slices import event_rows
 
@@ -11,7 +11,7 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
 
 
-class RecoveryModel(DirectConclusionModel):
+class RecoveryModel(IndependentlyVerifiedConclusionModel):
     def __init__(self, *, always_invalid=False, unauthorized=False):
         super().__init__(prior=True)
         self.always_invalid = always_invalid
@@ -42,7 +42,7 @@ class RecoveryModel(DirectConclusionModel):
         if role == "diagnosis.general" and turn.action.kind == "CONCLUDE":
             self.attempts += 1
             if self.always_invalid or self.attempts == 1:
-                data = turn.model_dump(mode="json")
+                data = turn.model_dump(mode="json", exclude_unset=True)
                 data["action"]["causal_adequacy"]["evidence_refs"] = ["ev:missing"]
                 return schema.model_validate(data)
         return turn
@@ -63,8 +63,11 @@ async def test_invalid_conclusion_recovers_with_evidence_and_preserves_state(tmp
     assert outcome.status is CaseStatus.COMPLETED, outcome.rendered_answer
     assert model.attempts == 2
     assert model.saw_pruned
-    assert any("EVIDENCE_NOT_FOUND" in row["reason"]
-               for row in event_rows(outcome, "diagnosis_turn_rejected"))
+    assert any(
+        row["admission_issue"]["code"] in {"EVIDENCE_NOT_FOUND", "EVIDENCE_NOT_USABLE"}
+        and "ev:missing" in str(row["admission_issue"])
+        for row in event_rows(outcome, "diagnosis_turn_rejected")
+    )
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
     assert recover_diagnosis_trace(store, "case:partd:recover")["hypothesis_state"] is not None
 

@@ -69,9 +69,11 @@ async def test_native_tool_roundtrip_and_budget(monkeypatch):
 
 @pytest.mark.parametrize("base_url,role,expected", [
     (None, "diagnosis.general", False),
+    (None, "diagnosis.verifier", False),
     ("https://api.openai.com/v1", "diagnosis.general", False),
     ("https://api.openai.com/v1", "diagnosis.scoping", None),
     ("https://api.deepseek.com", "diagnosis.general", None),
+    ("https://api.deepseek.com", "diagnosis.verifier", None),
     ("https://example.com/v1", "diagnosis.general", None),
 ])
 async def test_parallel_tool_calls_only_on_supported_single_action_path(monkeypatch, base_url, role, expected):

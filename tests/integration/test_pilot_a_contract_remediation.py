@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from gda_fixtures import validate_scripted_turn
+from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import inspect_stdout
 
@@ -328,60 +329,39 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
     roles: list[str] = []
 
     class Model:
-        async def propose[T: BaseModel](
-            self, role: str, instructions: str, payload: object, schema: type[T]
-        ) -> T:
-            assert isinstance(payload, dict)
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {
-                    "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]}
-                })
+        async def propose[T: BaseModel](self, role, instructions, payload, schema: type[T]) -> T:
+            assert role == "diagnosis.scoping"
+            return validate_scripted_turn(schema, payload, {
+                "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]},
+            })
+
+        async def propose_tools(self, role, instructions, messages, tools):
             roles.append(role)
-            assert role == "diagnosis.general"
+            payload = native_payload(messages)
+            pack = payload["context_pack"]
             rev = payload["diagnosis_revision"]
             if rev == 0:
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "Route missing on CE.",
-                        "rationale": "Initial hypothesis.",
-                    }],
-                    "critical_unknowns": [{
-                        "ref": "CU1",
-                        "question": "Is 10.10.10.10/32 in CE Loc-RIB?",
-                        "hypothesis_refs": ["H1"],
-                    }],
-                    "action": {
-                        "kind": "READ_NETWORK",
-                        "request": {
-                            "device": "CE",
-                            "operation": "READ_BGP_ROUTE",
-                            "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                            "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
-                            "purpose": "Check CE Loc-RIB.",
-                        },
-                    },
-                })
+                return native_call("read_network", {"request": {
+                    "device": "CE", "operation": "READ_BGP_ROUTE",
+                    "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
+                    "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
+                    "purpose": "Check CE Loc-RIB before forming a hypothesis.",
+                }})
+            [row] = pack["evidence_summary"]
             if rev == 1:
-                obs = payload["context_pack"]["read_feedback"]["observation_id"]
-                return validate_scripted_turn(schema, payload, {"action": inspect_stdout(obs)})
+                return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})
             if rev == 2:
-                ev_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
-                return validate_scripted_turn(schema, payload, {
-                    "hypotheses": [{
-                        "ref": "H1",
-                        "mechanism": "Route missing on CE.",
-                        "investigation_priority": "PRIMARY",
-                        "rationale": "Evidence shows route absent; upstream cause needs investigation.",
-                        "supports": [{"meaning": "Observed route lookup.", "basis_ids": [ev_id]}],
-                    }],
-                    "critical_unknowns": [],
-                    "action": {
-                        "kind": "ABSTAIN",
-                        "reason": "Route lookup observed; upstream cause requires further evidence.",
-                    },
-                })
-            raise AssertionError("Unexpected additional diagnosis turn")
+                return native_call("update_hypotheses", {"hypotheses": [{
+                    "ref": "H1", "mechanism": "Route missing on CE.",
+                    "rationale": "The delivered local route lookup supports a scoped investigation.",
+                    "supports": [{"meaning": "Observed route lookup.", "basis_ids": [row["evidence_id"]]}],
+                }]})
+            if rev == 3:
+                return native_call("update_hypotheses", {"hypotheses": [{
+                    "ref": "H1", "investigation_priority": "PRIMARY",
+                    "rationale": "The upstream cause needs investigation.",
+                }]})
+            return native_call("abstain", {"reason": "Upstream cause requires further evidence."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
@@ -395,7 +375,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
         )
     )
     assert result.status is CaseStatus.ABSTAINED
-    assert roles == ["diagnosis.general"] * 3
+    assert roles == ["diagnosis.general"] * 5
     assert result.context_pack is not None
     assert result.context_pack.evidence_summary
     assert not result.context_pack.finding_summary

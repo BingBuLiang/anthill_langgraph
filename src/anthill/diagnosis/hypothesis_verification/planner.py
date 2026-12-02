@@ -72,6 +72,7 @@ class VerificationProgress:
     formal_answered: bool = False
     remaining_seconds: float | None = None
     goal_analysis: GoalAnalysis | None = None
+    closing_reason: str | None = None
 
 
 def _compact_capability_schema(value: object, *, named_members: bool = False) -> object:
@@ -243,11 +244,6 @@ class ModelVerificationPlanner:
         dispatch_tools = getattr(self._model, "propose_tools", None)
         if dispatch_tools is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED", code="MODEL_TOOLS_UNSUPPORTED")
-        tools = verification_native_tools(
-            self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
-            evidence=self._evidence_available,
-        )
-        exposed = exposed_tools(tools)
         try:
             feedback = self._evidence_input()
 
@@ -288,6 +284,17 @@ class ModelVerificationPlanner:
 
             total = 1 + self._structured_retries
             for attempt in range(1, total + 1):
+                if self._assignment_resources(progress).get("LLM_CALL") == 1:
+                    progress = replace(progress, closing_reason=progress.closing_reason or "BUDGET_EXCEEDED")
+                tools = verification_native_tools(
+                    self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
+                    evidence=self._evidence_available, closing=progress.closing_reason is not None,
+                    interpreted=progress.goal_analysis is not None or any(
+                        gap.startswith("GOAL_ANALYSIS_CONFLICTS_WITH_ASSIGNED_GOAL")
+                        for gap in progress.gaps
+                    ),
+                )
+                exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
                 call = VerificationModelCall(
                     call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, goal_id=goal.goal_id,
@@ -467,6 +474,12 @@ class ModelVerificationPlanner:
             progress_view["admitted_assessments"],
         )
         payload["progress"] = progress_view
+        if progress.closing_reason:
+            payload["closing_reason"] = progress.closing_reason
+            payload["action_contract"] = (
+                "Return the report with the work completed and the remaining gap. "
+                "You may submit a grounded final assessment with the report."
+            )
         if payload_claims:
             payload["progress_finding_claims"] = payload_claims
         if discovery := policy_binding_discovery(self._assignment):

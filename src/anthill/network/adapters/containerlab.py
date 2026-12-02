@@ -63,6 +63,7 @@ from anthill.network.frr import (
     READ_IP_ROUTE,
     compile_read,
 )
+from anthill.network.route_projection import exact_loc_rib_stdout
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 _EXCERPT_BYTES = 4096
@@ -260,10 +261,30 @@ class ContainerlabReadGateway:
                         else "BGP_PEER_VIEW_UNAVAILABLE" if "no such neighbor" in normalized_warning
                         else "DEVICE_QUERY_WARNING"
                     )
+                elif request.operation == READ_BGP_PEER and not capture.truncated:
+                    peer = str(request.args.get("peer"))
+                    peer_data = result.get(peer)
+                    families = peer_data.get("addressFamilyInfo") if isinstance(peer_data, dict) else None
+                    family = {"ipv4": "ipv4Unicast", "ipv6": "ipv6Unicast"}.get(request.scope.afi_safi)
+                    if (
+                        family is not None and set(result) == {peer}
+                        and isinstance(families, dict) and set(families) == {family}
+                    ):
+                        payload["capture_scope"] = {
+                            "capture": "SINGLE_PEER_FAMILY", "peer": peer,
+                            "vrf": request.scope.vrf, "afi_safi": request.scope.afi_safi,
+                        }
                 elif request.operation == READ_BGP_PEER_STATUS:
                     peer_data = self._peer_summary(request, result, payload)
                     if peer_data is not None:
                         payload, normalization = peer_data, "READY"
+
+        if (
+            status is ObservationStatus.SUCCEEDED and not capture.truncated
+            and (stdout := next((ref for ref in refs if ref.stream == "stdout"), None)) is not None
+            and stdout.capture_complete is True and exact_loc_rib_stdout(request, capture.stdout)
+        ):
+            payload["exact_prefix_stdout_digest"] = stdout.digest
 
         return self._record(
             request, status, error, payload, truncated=capture.truncated,

@@ -35,6 +35,35 @@ def _has_warning(value: object) -> bool:
     return False
 
 
+def exact_loc_rib_stdout(request: ReadRequest, raw: bytes) -> bool:
+    """Check whether a complete prefix lookup contains any other route entries."""
+    if (
+        request.operation != "READ_BGP_ROUTE" or request.scope.table != "loc_rib"
+        or request.args.get("semantics", PrefixQuerySemantics.EXACT_PREFIX) != PrefixQuerySemantics.EXACT_PREFIX
+    ):
+        return False
+    try:
+        prefix = ip_network(request.args.get("prefix"), strict=True)
+        result = json.loads(raw, object_pairs_hook=_unique_object)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(result, dict) or _has_warning(result):
+        return False
+    metadata = {
+        "vrfId": int, "vrfName": str, "tableVersion": int, "routerId": str,
+        "defaultLocPrf": int, "localAS": int, "totalPrefixCounter": int,
+    }
+    routes = result.get("routes")
+    return (
+        isinstance(routes, dict) and routes.keys() <= {str(prefix)}
+        and result.get("vrfName") == request.scope.vrf
+        and all(type(value) is metadata.get(key) for key, value in result.items() if key != "routes")
+        and (
+            "totalPrefixCounter" not in result or result["totalPrefixCounter"] == len(routes)
+        )
+    )
+
+
 def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw: bytes) -> dict:
     """Return only the requested exact-prefix result, bound to archived bytes.
 

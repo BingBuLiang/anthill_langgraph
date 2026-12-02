@@ -24,6 +24,7 @@ from anthill.case.orchestration.verification_admission import (
     _option_target,
     admit_verification_plan,
     claim_target_issue,
+    observation_grant_target,
     observation_target,
     policy_binding_discovery,
     read_option_key,
@@ -261,6 +262,8 @@ class VerificationHost:
                 self._transition(assignment, item.claim_id, ObligationStatus.BLOCKED,
                                  "EXECUTION_INTERRUPTED")
         lease = assignment.budget.lease_ref
+        if lease not in self._usage:
+            return
         usage = self._usage[lease]
         if (local := self._access_budgets.pop(lease, None)) is not None:
             usage.update(local.used)
@@ -287,6 +290,7 @@ class VerificationHost:
     ) -> bool:
         if (
             request.case_id != self.case.case_id
+            or assignment.assignment_ref in self.revoked
             or assignment.granted_scope.revision != self.active_scope.revision
             or assignment.granted_scope.task_contract_revision != self.case.task.revision
         ):
@@ -300,12 +304,20 @@ class VerificationHost:
         target = observation_target(request)
         if (
             request.operation == READ_DEVICE_CONFIG and target is not None
+            and request.args == {"section": "bgp"}
             and request.device in assignment.normalized_config_devices
         ):
             return self.active_scope.observes(request.device)
-        return (
-            target is not None and assignment.granted_scope.contains_exact_target(target)
-            and self.active_scope.admits(target)
+        if target is None or not self.active_scope.observes(target.device):
+            return False
+        return any(
+            observation_grant_target(request.operation, granted).matches_exactly(target)
+            for granted in assignment.granted_scope.targets
+        ) and (
+            not self.active_scope.targets or any(
+                observation_grant_target(request.operation, granted).matches_exactly(target)
+                for granted in self.active_scope.targets
+            )
         )
 
     def executable_read_targets(self, assignment: VerificationAssignment) -> dict[str, list[dict]]:
@@ -319,7 +331,8 @@ class VerificationHost:
                                       for device in sorted(assignment.normalized_config_devices)))
             sections = sorted(self.case.task.allowed_config_sections) if operation == READ_DEVICE_CONFIG else [None]
             options = []
-            for target in targets:
+            for granted in targets:
+                target = observation_grant_target(operation, granted)
                 selectors = target.model_dump(exclude_none=True, exclude={"device"})
                 scope = ReadScope(**{key: selectors.pop(key) for key in ReadScope.model_fields
                                      if key in selectors})

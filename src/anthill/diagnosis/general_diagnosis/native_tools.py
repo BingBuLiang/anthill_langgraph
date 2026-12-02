@@ -7,6 +7,7 @@ from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.native_tools import (
     exposed_tools,
     function_tool,
+    referenced_definitions,
     tool_arguments,
     tool_calls,
     tool_failure,
@@ -67,27 +68,6 @@ def _strip_descriptions(value: object) -> object:
     return value
 
 
-def _referenced_definitions(schema: dict, definitions: dict) -> dict:
-    required: set[str] = set()
-
-    def visit(value: object) -> None:
-        if isinstance(value, dict):
-            ref = value.get("$ref")
-            if isinstance(ref, str) and ref.startswith("#/$defs/"):
-                name = ref.removeprefix("#/$defs/")
-                if name not in required:
-                    required.add(name)
-                    visit(definitions[name])
-            for item in value.values():
-                visit(item)
-        elif isinstance(value, list):
-            for item in value:
-                visit(item)
-
-    visit(schema)
-    return {name: definitions[name] for name in sorted(required)}
-
-
 def diagnosis_native_tools(payload: dict) -> list[dict]:
     """Build an exposure snapshot; Host admission remains authoritative."""
     decision = payload.get("decision_input") or {}
@@ -118,7 +98,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             action_schema["properties"][field]["minItems"] = 1
             action_schema["properties"][field].pop("default", None)
         definitions = action_schema.pop("$defs", {})
-        action_schema["$defs"] = _referenced_definitions(action_schema, definitions)
+        action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = _strip_descriptions(_compact_schema(action_schema))
         if name == "update_hypotheses":
             rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
@@ -147,6 +127,9 @@ def diagnosis_native_action(message: dict, tools: list[dict]) -> DiagnosisAction
     if name == "query_topology":
         request = validate_arguments(QueryTopologyAction, args, operation=name)
         return InspectEvidenceDiagnosisAction(request=EvidenceAction(request))
+    if name == "inspect_evidence" and isinstance(args.get("request"), dict):
+        if args["request"].get("operation") == "query_topology":
+            raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Call query_topology directly.")
     action = validate_arguments(_ACTIONS[name], args, kind=name.upper())
     if field := _UPDATES.get(name):
         rows = getattr(action, field)

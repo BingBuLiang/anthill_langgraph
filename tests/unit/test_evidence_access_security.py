@@ -206,7 +206,7 @@ def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
     }
     assert not session.receipts
     assert access(allow_text=False).archived_stdout_hint(observation_id) is None
-    assert access(permits_raw=lambda _: False).archived_stdout_hint(observation_id) is None
+    assert access(permits_raw=lambda *_: False).archived_stdout_hint(observation_id) is None
     assert access(case_record=other).archived_stdout_hint(observation_id) is None
 
 
@@ -367,7 +367,7 @@ def test_forged_span_id_is_rejected(archive) -> None:
     record, access, _, _ = archive
     record("obs:forged", b"alpha beta gamma")
     session = access()
-    assert perform(session, operation="selected", span_id="span:" + "0" * 64)["code"] == (
+    assert perform(session, operation="inspect", ref="span:" + "0" * 64)["code"] == (
         "EVIDENCE_SPAN_NOT_FOUND"
     )
 
@@ -387,7 +387,7 @@ def test_span_source_change_is_rejected(archive, monkeypatch) -> None:
 
     monkeypatch.setattr(store, "authorized_raw_ref", drifted)
     # 来源引用已不是当初留证的那份归档 → 旧 Span 不得被静默消费。
-    assert perform(session, operation="selected", span_id=span["span_id"])["code"] == (
+    assert perform(session, operation="inspect", ref=span["span_id"])["code"] == (
         "EVIDENCE_SPAN_RANGE_MISMATCH"
     )
 
@@ -403,7 +403,7 @@ def test_span_digest_change_is_rejected(archive, monkeypatch) -> None:
         return RawOutputWindow(0, b"ALPHA", len(b"alpha beta gamma"))
 
     monkeypatch.setattr(store, "read_raw_output", swapped)
-    assert perform(session, operation="selected", span_id=span["span_id"])["code"] == (
+    assert perform(session, operation="inspect", ref=span["span_id"])["code"] == (
         "EVIDENCE_SPAN_DIGEST_MISMATCH"
     )
 
@@ -463,7 +463,7 @@ def test_span_access_is_case_local(archive) -> None:
     span = retain(session, window["receipt_id"])["span"]
 
     cross = access(case_record=other)
-    assert perform(cross, operation="selected", span_id=span["span_id"])["code"] == (
+    assert perform(cross, operation="inspect", ref=span["span_id"])["code"] == (
         "EVIDENCE_SPAN_NOT_FOUND"
     )
     cross_read = perform(
@@ -473,7 +473,7 @@ def test_span_access_is_case_local(archive) -> None:
     assert cross_read["status"] == "REJECTED"
     assert cross_read["code"] == "RAW_OUTPUT_OBSERVATION_NOT_COMMITTED"
     # 原 Case 内仍可访问（证明拒绝来自 Case 隔离本身）。
-    assert perform(session, operation="selected", span_id=span["span_id"])["status"] == "OK"
+    assert perform(session, operation="inspect", ref=span["span_id"])["status"] == "OK"
 
 
 def test_uncommitted_observation_is_not_accessible(archive) -> None:
@@ -529,14 +529,14 @@ def test_restored_material_is_reauthorized_and_reverified(tmp_path, archive) -> 
         )
 
     restored = reopened_session(case)
-    assert perform(restored, operation="selected", span_id=span["span_id"])["status"] == "OK"
+    assert perform(restored, operation="inspect", ref=span["span_id"])["status"] == "OK"
 
     # 调用方自带一份被改写过的 TaskContract：存储中的冻结契约才是权威。
     widened = case.model_copy(
         update={"task": case.task.model_copy(update={"readable_devices": {"CE", "ISP"}})}
     )
     forged = reopened_session(widened)
-    response = perform(forged, operation="selected", span_id=span["span_id"])
+    response = perform(forged, operation="inspect", ref=span["span_id"])
     assert response["status"] == "REJECTED"
     assert response["code"] == "RAW_OUTPUT_CASE_CONTEXT_MISMATCH"
 
@@ -552,7 +552,7 @@ def test_archived_blob_tampering_is_not_consumable(archive) -> None:
 
     (blob,) = Path(store.path.parent).rglob(span["blob_digest"])
     blob.write_bytes(b"ALPHA" + b" " * (len(b"alpha beta gamma") - 5))
-    rejected = perform(session, operation="selected", span_id=span["span_id"])
+    rejected = perform(session, operation="inspect", ref=span["span_id"])
     assert rejected["status"] == "REJECTED"
     assert rejected["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
 

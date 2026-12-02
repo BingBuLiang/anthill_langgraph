@@ -35,7 +35,7 @@ from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
 )
-from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
+from anthill.case.orchestration.verification_material import capture_is_exact
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
@@ -57,7 +57,6 @@ from anthill.contracts.enums import (
     CaseStatus,
     CoverageCompleteness,
     EvidenceOrigin,
-    EvidenceReadStatus,
     ObservationStatus,
 )
 from anthill.contracts.errors import (
@@ -85,7 +84,7 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -128,30 +127,6 @@ VERIFICATION_OPERATIONS = frozenset(
     for spec in build_first_registry().specifications
     for operation in spec.acquisition_operations
 )
-
-
-def _bind_verification_goal(
-    proposal: VerificationGoalProposal | VerificationGoal,
-    *,
-    case_id: str,
-    diagnosis_revision: int,
-    scope_id: str,
-    goal_ids: set[str],
-) -> VerificationGoal:
-    if isinstance(proposal, VerificationGoal):
-        return proposal
-    index = len(goal_ids) + 1
-    goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
-    while goal_id in goal_ids:
-        index += 1
-        goal_id = f"goal:{case_id}:{diagnosis_revision}:{index}"
-    return proposal.bind(
-        goal_id=goal_id,
-        case_id=case_id,
-        diagnosis_revision=diagnosis_revision,
-        requested_scope_ref=scope_id,
-        evaluation_context_ref=f"eval:{case_id}",
-    )
 
 
 def _goal_reference_issue(
@@ -461,18 +436,10 @@ class VerificationRunner:
         ],
     ] = dataclass_field(default_factory=dict, init=False)
     def authorize(
-        self, turn: DiagnosisTurn, turn_revision: int, call: VerificationGoalProposal,
+        self, turn: DiagnosisTurn, goal: VerificationGoal, call: VerificationGoalProposal,
     ) -> VerificationWork | VerificationReport:
         session = self.session
         context = self.projector.pack()
-        goal = _bind_verification_goal(
-            call,
-            case_id=session.case.case_id,
-            diagnosis_revision=turn_revision,
-            scope_id=session.scope.scope_id,
-            goal_ids=session.goal_ids,
-        )
-
         def blocked(
             stop: str,
             reason: str,
@@ -669,11 +636,17 @@ class VerificationRunner:
             return blocked("BUDGET_EXCEEDED", str(exc))
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
-        session.trace.append(
-            "verification_assignment",
-            assembly.assignment.model_dump(mode="json"),
-            commit=session.persist_budget,
-        )
+        budget_revision = session.budget_revision
+        try:
+            session.trace.append(
+                "verification_assignment",
+                assembly.assignment.model_dump(mode="json"),
+                commit=session.persist_budget,
+            )
+        except Exception:
+            session.budget_revision = budget_revision
+            session.budget.release(assembly.assignment.budget.lease_ref)
+            raise
         session.goal_ids.add(goal.goal_id)
         session.assignment_hosts.append(assembly.host)
         assignment = assembly.assignment
@@ -708,19 +681,67 @@ class VerificationRunner:
         action: object,
     ) -> VerificationReport:
         session = self.session
-        committed, session.pending_verification = session.pending_verification, None
-        if committed is None or committed[0].action != action or committed[0].verification_goal is None:
+        turn = session.approved_turn
+        if turn is None or turn.action != action or turn.verification_goal is None:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
-        turn, revision = committed
+        if session.store is not None:
+            with session.store.transaction(write=False) as tx:
+                events = tx.diagnosis_events(session.case.case_id)
+                session.require_current_read_context(tx, ())
+        else:
+            events = tuple(session.trace.events)
+        accepted = next(
+            (event["payload"] for event in reversed(events) if event["kind"] == "diagnosis_turn"),
+            {},
+        )
+        goal_id = accepted.get("verification_goal_id")
+        revision = accepted.get("diagnosis_revision")
+        if (
+            not isinstance(goal_id, str) or type(revision) is not int
+            or accepted.get("scope_revision") != session.scope.revision
+            or accepted.get("verification_goal") != turn.verification_goal.model_dump(mode="json")
+            or accepted.get("action") != turn.action.model_dump(mode="json")
+        ):
+            raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
+        related_reports = {
+            event["payload"]["goal_id"]: event["payload"]
+            for event in events if event["kind"] == "verification_report"
+        }
+        result_ref = next((
+            event["payload"]["goal_id"] for event in reversed(events)
+            if event["kind"] == "verification_report_available"
+            and event["payload"].get("requested_goal_id") == goal_id
+        ), goal_id)
+        if result_ref in related_reports:
+            report = VerificationReport.model_validate(related_reports[result_ref])
+            if not set(report.evidence_refs) <= session.active_evidence_ids():
+                raise ContractViolation("VERIFICATION_REPORT_STALE")
+            return report
+        if any(
+            event["kind"] == "verification_requested" and event["payload"].get("goal_id") == goal_id
+            for event in events
+        ):
+            raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
+        if accepted.get("case_revision") != session.case.revision:
+            raise ContractViolation("VERIFICATION_TURN_STALE")
+        goal = turn.verification_goal.bind(
+            goal_id=goal_id,
+            case_id=session.case.case_id,
+            diagnosis_revision=revision,
+            requested_scope_ref=session.scope.scope_id,
+            evaluation_context_ref=f"eval:{session.case.case_id}",
+        )
         link = session.question_action
         session.trace.append("verification_requested", {
             "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
+            "goal_id": goal_id,
             "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
         })
-        work = self.authorize(turn, revision, turn.verification_goal)
+        work = self.authorize(turn, goal, turn.verification_goal)
         report = work if isinstance(work, VerificationReport) else await work.run()
         session.trace.append("verification_report_available", {
             "primitive": "REPORT", "task_type": "VERIFY", "diagnosis_revision": revision,
+            "requested_goal_id": goal_id,
             "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
             "status": report.status.value, "stop_reason": report.stop_reason,
         })
@@ -787,8 +808,6 @@ class _VerificationAssignmentSession:
             ),
             None,
         )
-
-        self.verifier_material = VerificationMaterialRegistry(self.assignment.assignment_ref)
 
         self.verifier_access = session.local_access(
             self.verifier_actor,
@@ -937,78 +956,39 @@ class _VerificationAssignmentSession:
                     proposal, self.assignment, self.host,
                 )
             ) if self.runner.scoping_runner is not None else None,
-        )
-
-        return VerificationWork(
-            self.assembly.assignment,
-            worker,
-            self.commit,
             started=lambda: session.trace.append(
                 "verification_started",
-                {
-                    "assignment_ref": self.assembly.assignment.assignment_ref,
-                },
+                {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id},
             ),
         )
+        return VerificationWork(self.assignment, worker, self.commit)
 
     def verifier_seconds(self) -> float:
         session = self.runner.session
         return min(session.read_seconds(), self.host.remaining_seconds(self.assignment))
 
     def permits_observation(self, row: ObservationRecord) -> bool:
-        return row.request is not None and self.host.permits_observation(
-            self.assignment, row.request
+        return (
+            row.request is not None and row.matches_request(row.request)
+            and self.host.permits_observation(self.assignment, row.request)
         )
 
-    def handoff_observation_ids(self) -> set[str]:
-        """Resolve explicit goal handoff references within the current case."""
-        session = self.runner.session
-        evidence_refs = set(self.goal.evidence_refs)
-        for _, finding in session.current_pairs():
-            if finding.finding_id in self.goal.finding_refs:
-                evidence_refs.update(finding.evidence_refs)
-        observations = {
-            evidence.observation_id
-            for evidence in session.ledger.active_for_case(session.case.case_id)
-            if evidence.evidence_id in evidence_refs
-        }
-        if session.store and self.goal.span_refs:
-            with session.store.transaction(write=False) as tx:
-                for ref in self.goal.span_refs:
-                    span = tx.span(session.case.case_id, ref)
-                    if span is not None:
-                        observations.add(span.observation_id)
-        return observations
-
-    def permits_raw(self, row: ObservationRecord) -> bool:
-        # Only a full-device grant permits a broad physical capture. Narrow
-        # grants admit registered versions solely when capture is exact.
+    def permits_raw(self, row: ObservationRecord, stream: OutputStream = "stdout") -> bool:
         session = self.runner.session
         return (
-            self.verifier_material.contains(row)
-            or self.assignment.granted_scope.contains_exact_target(
-                InvestigationTarget(device=row.device),
+            row.case_id == session.case.case_id
+            and row.status is ObservationStatus.SUCCEEDED
+            and self.permits_observation(row)
+            and self.observation_is_fresh(row)
+            and all(
+                expected is None or row.payload.get(name) == expected
+                for name, expected in session.epochs.model_dump().items()
             )
-            or (
-                row.case_id == session.case.case_id
-                and row.status is ObservationStatus.SUCCEEDED
-                and self.observation_is_fresh(row)
-                and all(
-                    expected is None or row.payload.get(name) == expected
-                    for name, expected in session.epochs.model_dump().items()
+            and (
+                self.assignment.granted_scope.contains_exact_target(
+                    InvestigationTarget(device=row.device)
                 )
-                and self.verifier_material.exact_capture(row)
-            )
-            or (
-                row.case_id == session.case.case_id
-                and row.status is ObservationStatus.SUCCEEDED
-                and self.permits_observation(row)
-                and all(
-                    expected is None or row.payload.get(name) == expected
-                    for name, expected in session.epochs.model_dump().items()
-                )
-                and self.verifier_material.exact_capture(row)
-                and row.observation_id in self.handoff_observation_ids()
+                or (stream == "stdout" and capture_is_exact(row))
             )
         )
 
@@ -1267,6 +1247,8 @@ class _VerificationAssignmentSession:
         feedback = payload.get("evidence_access_feedback")
         if self.verifier_access is not None:
             self.verifier_access.delivered(feedback, invocation)
+            if ref := self.verifier_access.delivered_inspected_evidence(feedback):
+                self.delivered_verifier_evidence.add(ref)
         context = payload.get("context", {})
         self.delivered_verifier_evidence.update(
             row["evidence_id"] for row in context.get("evidence_summary", [])
@@ -1372,17 +1354,27 @@ class _VerificationAssignmentSession:
                 ),
             ),
         )
-        raw_text_devices = (
-            sorted(
-                {
-                    target.device
-                    for target in self.assignment.granted_scope.targets
-                    if target == InvestigationTarget(device=target.device)
-                }
+        raw_sources = {
+            row.observation_id for row in self.visible_rows()
+            if self.verifier_access and self.verifier_access.archived_stdout_hint(
+                row.observation_id, include_incomplete=True,
+            ) is not None
+        }
+        raw_text_devices = sorted({
+            row.device for row in self.visible_rows() if row.observation_id in raw_sources
+        })
+        goal_material = {
+            row.evidence_id: (
+                "STRUCTURED" if row.fact.get("kind") != "raw_cli"
+                else "ARCHIVE_INSPECTABLE" if row.observation_id in raw_sources
+                else "RAW_CAPTURE_RESTRICTED_OR_UNAVAILABLE"
             )
-            if session.allow_model_raw_output
-            else []
-        )
+            for row in records if row.evidence_id in self.goal.evidence_refs or (
+                self.verifier_feedback and row.evidence_id in self.verifier_feedback.evidence_refs
+            )
+        }
+        for ref in self.goal.evidence_refs:
+            goal_material.setdefault(ref, "OUTSIDE_SCOPE_OR_STALE")
         self.projected_verifier_findings = {
             row.finding.finding_id: row.claim for row in result.finding_summary
         }
@@ -1425,14 +1417,14 @@ class _VerificationAssignmentSession:
                         "available": True,
                         "raw_text_authorized": bool(raw_text_devices),
                         "raw_text_devices": raw_text_devices,
+                        "goal_material_access": goal_material,
                         "normalized_config_devices": sorted(
                             self.assignment.normalized_config_devices
                         ),
                         "delivered_windows": self.verifier_access.delivered_windows(),
                         "remaining": self.verifier_access.remaining(),
                         "get_reasoning_graph": True,
-                        "get_relation": True,
-                        "list_relations": True,
+                        "query_topology": True,
                     }
                     if self.verifier_access
                     else {}
@@ -1520,12 +1512,13 @@ class _VerificationAssignmentSession:
             if session.store is not None:
                 with session.store.transaction(write=False) as tx:
                     session.require_current_read_context(tx, ())
-            cached = self.runner.read_coordinator.read_results.get(key)
+            previous = self.runner.read_coordinator.read_results.get(key)
+            cached = self.runner.read_coordinator.committed_read_feedback(admitted.request)
             source = next(
                 (
                     row
                     for row in reversed(session.committed_observations)
-                    if cached and row.observation_id == cached.observation_id
+                    if (latest := cached or previous) and row.observation_id == latest.observation_id
                 ),
                 None,
             )
@@ -1546,11 +1539,13 @@ class _VerificationAssignmentSession:
                 and cached.status.value == "SUCCEEDED"
                 and not cached.truncated
                 and (
-                    session.allow_model_raw_output
-                    and self.permits_raw(source)
-                    and key in self.runner.read_coordinator.raw_reads
-                    or cached.evidence_status is EvidenceReadStatus.ACQUIRED
-                    and key in self.runner.read_coordinator.read_evidence
+                    self.verifier_access is not None
+                    and self.verifier_access.archived_stdout_hint(source.observation_id) is not None
+                    or any(
+                        (record := session.ledger.get(ref)) is not None
+                        and record.fact.get("kind") != "raw_cli"
+                        for ref in cached.evidence_refs
+                    )
                 )
                 and set(cached.evidence_refs) <= session.active_evidence_ids()
             )
@@ -1587,7 +1582,13 @@ class _VerificationAssignmentSession:
                 if key in self.refreshed_queries:
                     raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
             elif key in self.attempted_queries and (source is None or fresh):
-                raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
+                retry_failed_read = (
+                    source is not None and source.status is not ObservationStatus.SUCCEEDED
+                    and bool(read.refresh_reason) and key not in self.refreshed_queries
+                )
+                if not retry_failed_read:
+                    raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
+                self.refreshed_queries.add(key)
             self.host.charge_read(self.assignment, admitted.request)
             self.attempted_queries.add(key)
             if complete and read.refresh_reason:
@@ -1631,16 +1632,6 @@ class _VerificationAssignmentSession:
             host=self.host,
         )
         assert session.read_feedback is not None
-        source = next(
-            (
-                row
-                for row in reversed(session.committed_observations)
-                if row.observation_id == session.read_feedback.observation_id
-            ),
-            None,
-        )
-        if source is not None and not session.read_feedback.reused:
-            self.verifier_material.register(admitted.request, source)
         self.verifier_feedback = session.read_feedback
         return self.verifier_feedback
 
@@ -1769,6 +1760,7 @@ class _VerificationAssignmentSession:
             else "verification_assessment_committed"
         )
         binding = {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id}
+        budget_revision = session.budget_revision
         try:
             session.trace.append(
                 event,
@@ -1786,6 +1778,7 @@ class _VerificationAssignmentSession:
                 authority=checkpoint.model_dump(mode="json", exclude={"knowledge"}),
             )
         except Exception as error:
+            session.budget_revision = budget_revision
             try:
                 session.trace.append(
                     "verification_persistence_error",
@@ -1819,7 +1812,6 @@ class _VerificationAssignmentSession:
                 tx, {ref for record in checkpoint.records for ref in record.grounding_span_refs}
             )
         self.persist_formal_material(tx)
-        session.persist_budget(tx)
         tx.register_relations(
             session.case.case_id,
             self.assembly.host.relations,
@@ -1828,6 +1820,7 @@ class _VerificationAssignmentSession:
         for finding in self.assembly.findings.all():
             tx.append_finding(session.case.case_id, finding)
         checkpoint.validate_commit(tx, report)
+        session.persist_budget(tx)
 
     def capture_checkpoint(
         self,
@@ -1884,30 +1877,31 @@ class _VerificationAssignmentSession:
 
         omitted = {"knowledge", "records"} if report else {"knowledge"}
         authority = checkpoint.model_dump(mode="json", exclude=omitted)
-        if report is None:
-            session.trace.append(
-                "verification_interrupted",
-                {
-                    "assignment_ref": self.assembly.assignment.assignment_ref,
-                    "reason_code": interruption,
-                    "obligations": [
-                        item.model_dump(mode="json")
-                        for item in self.assembly.host.obligations(self.assembly.assignment)
-                    ],
-                },
-                commit=persist_checkpoint,
-                authority=authority,
-            )
-            session.epistemic_commits.append(checkpoint)
-            return
-        session.trace.append(
-            "verification_report",
-            report.model_dump(mode="json"),
-            commit=persist_checkpoint,
-            authority=authority,
-        )
-        session.completed_reports[self.goal.goal_id] = report
+        budget_revision = session.budget_revision
+        try:
+            if report is None:
+                session.trace.append(
+                    "verification_interrupted",
+                    {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id,
+                     "reason_code": interruption, "obligations": [
+                         item.model_dump(mode="json")
+                         for item in self.host.obligations(self.assignment)
+                     ]},
+                    commit=persist_checkpoint,
+                    authority=authority,
+                )
+            else:
+                session.trace.append(
+                    "verification_report", report.model_dump(mode="json"),
+                    commit=persist_checkpoint, authority=authority,
+                )
+        except Exception:
+            session.budget_revision = budget_revision
+            raise
         session.epistemic_commits.append(checkpoint)
+        if report is None:
+            return
+        session.completed_reports[self.goal.goal_id] = report
         session.historical_findings.update(
             (finding.finding_id, finding) for finding in self.assembly.findings.all()
         )

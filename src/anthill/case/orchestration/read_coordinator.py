@@ -380,6 +380,13 @@ class DiagnosisReadCoordinator:
             session.read_feedback = feedback
             return False
 
+        if assignment is not None:
+            session.trace.append("verification_read_dispatching", {
+                "assignment_ref": assignment.assignment_ref,
+                "request_id": admitted.request.request_id,
+                "operation": admitted.request.operation,
+                "device": admitted.request.device,
+            })
         feedback, result = await admitted.execute(session.interpreter, remaining_seconds=seconds)
         session.uncommitted_read = feedback
         (observation,) = admitted.observations.all_for_case(session.case.case_id)
@@ -408,6 +415,14 @@ class DiagnosisReadCoordinator:
         if assignment is not None and host is not None:
             if physical_reads == 0:
                 host.refund_read(assignment)
+            session.trace.append("verification_read_returned", {
+                "assignment_ref": assignment.assignment_ref,
+                "request_id": admitted.request.request_id,
+                "observation_id": observation.observation_id,
+                "query_dispatched": observation.query_dispatched,
+                "physical_reads": physical_reads if observation.query_dispatched is not None else None,
+                "status": observation.status.value,
+            })
         else:
             session.budget.commit(admitted.lease, {BudgetResource.NETWORK_READ: physical_reads})
 
@@ -430,32 +445,37 @@ class DiagnosisReadCoordinator:
             if assignment is not None
             else "diagnosis_read"
         )
-        session.trace.append(
-            event,
-            {
-                **feedback.model_dump(mode="json"),
-                "role": role,
-                "delegation_id": admitted.request.task_ref,
-                "new_relation_refs": list(registered.added),
-                "network_revision": registered.view.revision,
-                "initiator": observation.initiator,
-                "executor": observation.executor,
-                "raw_archive_status": observation.raw_archive_status,
-                "raw_archive_error": observation.raw_archive_error,
-                "normalization_status": observation.normalization_status,
-                "normalization_error": observation.normalization_error,
-                "case_revision": successor.revision,
-                "scope_revision": session.scope.revision,
-                "task_revision": session.case.task.revision,
-                "epochs": session.epochs.model_dump(mode="json"),
-                "remaining_network_reads": (
-                    host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
-                    if host is not None and assignment is not None
-                    else session.budget.available(BudgetResource.NETWORK_READ)
-                ),
-            },
-            commit=persist_read,
-        )
+        budget_revision = session.budget_revision
+        try:
+            session.trace.append(
+                event,
+                {
+                    **feedback.model_dump(mode="json"),
+                    "role": role,
+                    "delegation_id": admitted.request.task_ref,
+                    "new_relation_refs": list(registered.added),
+                    "network_revision": registered.view.revision,
+                    "initiator": observation.initiator,
+                    "executor": observation.executor,
+                    "raw_archive_status": observation.raw_archive_status,
+                    "raw_archive_error": observation.raw_archive_error,
+                    "normalization_status": observation.normalization_status,
+                    "normalization_error": observation.normalization_error,
+                    "case_revision": successor.revision,
+                    "scope_revision": session.scope.revision,
+                    "task_revision": session.case.task.revision,
+                    "epochs": session.epochs.model_dump(mode="json"),
+                    "remaining_network_reads": (
+                        host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
+                        if host is not None and assignment is not None
+                        else session.budget.available(BudgetResource.NETWORK_READ)
+                    ),
+                },
+                commit=persist_read,
+            )
+        except Exception:
+            session.budget_revision = budget_revision
+            raise
         session.uncommitted_read = None
         session.committed_observations.append(observation)
         session.archive_failed |= observation.raw_archive_status == "FAILED"

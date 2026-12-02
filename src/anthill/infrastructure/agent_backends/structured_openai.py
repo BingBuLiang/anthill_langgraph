@@ -300,6 +300,7 @@ class OpenAIStructuredModel:
             raise AgentBackendUnavailable("Install the 'agents' extra for live diagnosis") from exc
 
         definition = self._roles.blueprint(role, model=self._model)
+        single_action = tools is not None and role in {"diagnosis.general", "diagnosis.verifier"}
         thinking_mode = None
         if is_deepseek_endpoint(self._base_url):
             thinking_mode = "enabled" if self._deepseek_thinking else "disabled"
@@ -342,6 +343,7 @@ class OpenAIStructuredModel:
                     timeout=httpx.Timeout(seconds, connect=min(CONNECT_TIMEOUT_SECONDS, seconds)),
                 ) as client,
             ):
+                provider_single_action = single_action and client.base_url.host == "api.openai.com"
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
@@ -405,9 +407,18 @@ class OpenAIStructuredModel:
                     "schema_sha256": sha256(schema_json.encode()).hexdigest(),
                     "payload_sha256": sha256(content).hexdigest(),
                     "input_component_bytes": sizes,
+                    **({"tool_schema_bytes": {
+                        tool["function"]["name"]: len(json.dumps(tool, separators=(",", ":")).encode())
+                        for tool in tools
+                    }} if tools is not None else {}),
                     "precharged": precharged,
                     "max_output_tokens": max_output_tokens,
                     "response_format": "json_object" if schema else "tools",
+                    "tool_call_policy": (
+                        "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
+                        else "HOST_SINGLE_ACTION" if single_action
+                        else "ROLE_BATCH" if tools is not None else None
+                    ),
                     "temperature": temperature,
                     "thinking_disabled": thinking_mode == "disabled",
                     "thinking_mode": thinking_mode,
@@ -428,13 +439,8 @@ class OpenAIStructuredModel:
                     messages=messages,
                     response_format={"type": "json_object"} if schema else NOT_GIVEN,
                     tools=tools if tools is not None else NOT_GIVEN,
-                    # Only OpenAI's documented endpoint is known to support this option.
-                    # Other OpenAI-compatible providers may reject unknown parameters.
-                    parallel_tool_calls=(
-                        False if tools is not None and role in {"diagnosis.general", "diagnosis.verifier"}
-                        and (self._base_url is None or urlsplit(self._base_url).hostname == "api.openai.com")
-                        else NOT_GIVEN
-                    ),
+                    # Unknown and DeepSeek endpoints use the Host's same single-action gate.
+                    parallel_tool_calls=False if provider_single_action else NOT_GIVEN,
                     max_tokens=max_output_tokens,
                     temperature=NOT_GIVEN if temperature is None else temperature,
                     extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,

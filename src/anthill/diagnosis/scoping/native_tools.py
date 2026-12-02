@@ -24,6 +24,8 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
 )
 
+from anthill.diagnosis.agents.native_tools import function_tool
+
 
 @dataclass(frozen=True)
 class ScopingToolAvailability:
@@ -95,9 +97,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        schema = model.model_json_schema()
-        schema["properties"].pop("kind", None)
-        schema["required"] = [key for key in schema.get("required", []) if key != "kind"]
+        schema = function_tool(name, model, description, "kind")["function"]["parameters"]
         if name in {"read_network", "read_cli"}:
             devices = availability.device_operations
             if name == "read_network":
@@ -139,6 +139,9 @@ def scoping_native_action(
         return ScopingInspectEvidence.model_validate({
             "kind": "INSPECT_EVIDENCE", "request": request.model_dump(),
         })
+    request = arguments.get("request")
+    if name == "inspect_evidence" and isinstance(request, dict) and request.get("operation") == "query_topology":
+        raise ValueError("Call query_topology directly")
     kind = _TOOLS[name][0]
     action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
     if name in {"read_network", "read_cli"}:

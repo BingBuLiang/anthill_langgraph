@@ -70,7 +70,7 @@ def test_incomplete_chains_are_bounded_independently_from_model_calls():
     assessment = project_assessment(grant, (), snapshot(()))
     tracker = InvestigationProgressTracker(2, 4, lambda _, origin: origin)
     action = InspectEvidenceAction.model_validate({
-        "kind": "INSPECT_EVIDENCE", "request": {"operation": "get_evidence", "evidence_id": "ev"},
+        "kind": "INSPECT_EVIDENCE", "request": {"operation": "inspect", "ref": "ev"},
     })
     for i in range(7):
         tracker.action(action, f"evidence action {i}")

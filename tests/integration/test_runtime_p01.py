@@ -65,7 +65,10 @@ def events(result, kind):
     return [row["payload"] for row in result.diagnosis_trace if row["kind"] == kind]
 
 
-async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG, extra_operations=()):
+async def run_case(
+    tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
+    extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
+):
     sdk = openai.AsyncOpenAI
 
     def client(**kwargs):
@@ -80,7 +83,7 @@ async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scop
     app = VerificationCaseApplication(
         environment=LabEnvironment(
             lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
-            docker_cli=str(_fake_docker(tmp_path, config=config)),
+            docker_cli=str(_fake_docker(tmp_path, config=config, bgp_summary=bgp_summary, bgp_peer=bgp_peer)),
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
@@ -89,7 +92,7 @@ async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scop
                                                           "READ_CLI", *extra_operations},
         ),
         model_factory=lambda trace: OpenAIStructuredModel(
-            trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
+            trace, api_key="fixture", base_url=base_url, model="fixture",
         ),
         quotas={
             BudgetResource.LLM_CALL: 16, BudgetResource.NETWORK_READ: 6,
@@ -276,6 +279,7 @@ async def test_native_open_to_rca_requires_independent_support(
         payload = json.loads(wire["messages"][-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
+        assert wire["parallel_tool_calls"] is False
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert "response_format" not in wire
             assert {"inspect_evidence", "evaluate", "report"} <= {
@@ -289,12 +293,24 @@ async def test_native_open_to_rca_requires_independent_support(
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(raw["observation_id"], "deny 5")["request"]})
             if verifier == 2:
                 assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
+                if relation == "unrelated":
+                    return tools_reply(
+                        "report", {"reason": "This reply must be rejected"},
+                        ("read_network", {"request": READ_ROUTE}),
+                    )
                 return tools_reply("invalid_tool", {})
             assert verifier == 3
             assert "evidence_access_feedback" not in payload
-            [feedback] = [msg for msg in wire["messages"] if msg["role"] == "tool"]
-            assert feedback["tool_call_id"] == "call-0"
-            assert json.loads(feedback["content"])["code"] == "TOOL_NOT_EXPOSED"
+            feedback = [msg for msg in wire["messages"] if msg["role"] == "tool"]
+            if relation == "unrelated":
+                assert [row["tool_call_id"] for row in feedback] == ["call-0", "call-1"]
+                assert {json.loads(row["content"])["code"] for row in feedback} == {
+                    "SINGLE_ACTION_REQUIRED",
+                }
+            else:
+                [reply] = feedback
+                assert reply["tool_call_id"] == "call-0"
+                assert json.loads(reply["content"])["code"] == "TOOL_NOT_EXPOSED"
             assessment = {"assessment": state, "explanation": "Scoped CE configuration evaluation"}
             if relation:
                 assessment["basis_refs"] = [raw["evidence_id"]]
@@ -344,6 +360,7 @@ async def test_native_open_to_rca_requires_independent_support(
             assert report["agent_assessment"]["status"] == state
             assert report["status"] == "UNRESOLVED" and not report.get("findings")
             if relation:
+                assert "update_hypotheses" in report["citation_guidance"]
                 [claim] = report["agent_assessment"]["basis_assessment_refs"]
                 if relation == "report":
                     assert "reasoning_graph" not in pack
@@ -376,7 +393,10 @@ async def test_native_open_to_rca_requires_independent_support(
         assert payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED"
         return tools_reply("abstain", {"reason": "Independent support for H is unavailable"})
 
-    result, store = await run_case(tmp_path, monkeypatch, provider)
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, base_url="https://api.openai.com/v1",
+    )
+    assert not events(result, "verification_read")
     assert verifier == 3, result.diagnosis_trace[-10:]
     received = events(result, "evidence_window_delivered")
     assert sum(row["actor"].startswith("assignment:") for row in received) == 1
@@ -548,9 +568,10 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
 async def test_native_verification_discovers_structure_and_resumes(tmp_path, monkeypatch, outside, collect):
     gda = hva = scoping = 0
     device = "OTHER" if outside else "CE"
+    basis = None
 
     def provider(request):
-        nonlocal gda, hva, scoping
+        nonlocal gda, hva, scoping, basis
         wire = json.loads(request.content)
         messages = wire["messages"]
         instructions = messages[0]["content"]
@@ -589,8 +610,17 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 })
             [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
             if collect and hva == 4:
+                material = payload["evidence_access_feedback"]
+                assert material["normalized_evidence"]["evidence_id"] == basis
+                assert material["normalized_evidence"]["fact"]["peers"][0]["peer"] == "192.0.2.6"
+                return tools_reply("evaluate", {"assessments": [{
+                    "assessment": "PROVISIONAL",
+                    "explanation": "The child observation identifies an established neighbor.",
+                    "basis_refs": [basis],
+                }]})
+            if collect and hva == 5:
                 assert feedback["status"] == "ADMITTED"
-                return tools_reply("report", {"reason": "A decisive neighborhood report is unavailable."})
+                return tools_reply("report", {"reason": "The neighbor was verified; its route dependency remains open."})
             if outside:
                 assert feedback["status"] == "REJECTED"
                 assert feedback["codes"] == ["DISCOVER_OUTSIDE_PARENT_SCOPE"]
@@ -598,10 +628,11 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 assert feedback["discovery_report"]["primitive"] == "REPORT"
                 assert feedback["discovery_report"]["unresolved"] == ["No applicable neighborhood report."]
             if collect:
-                return tools_reply("evaluate", {"assessments": [{
-                    "assessment": "UNDETERMINED",
-                    "explanation": "The scoped structural report leaves the dependency open.",
-                }]})
+                assert feedback["discovery_report"]["relation_refs"]
+                [record] = [row for row in payload["context"]["evidence_summary"]
+                            if row["fact"].get("peers")]
+                basis = record["evidence_id"]
+                return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": basis}})
             return tools_reply("report", {"reason": "The requested structure remains uncertain."})
         gda += 1
         if gda == 1:
@@ -617,20 +648,25 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 ],
             })
         payload = json.loads(messages[-1]["content"])
-        assert payload["feedback"]["agent_assessment"]["status"] == ("UNDETERMINED" if collect else None)
+        assert payload["feedback"]["agent_assessment"]["status"] == ("PROVISIONAL" if collect else None)
         return tools_reply("abstain", {"reason": "The independent investigation is unresolved."})
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider,
         extra_operations=("READ_BGP_PEER_STATUS",) if collect else (),
+        bgp_summary={
+            "vrfName": "default", "totalPeers": 1, "displayedPeers": 1, "as": 65000,
+            "routerId": "192.0.2.5",
+            "peers": {"192.0.2.6": {"remoteAs": 65001, "state": "Established"}},
+        },
     )
     assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
-    assert (gda, hva, scoping) == (3, 3 + collect, 0 if outside else 2 + collect)
+    assert (gda, hva, scoping) == (3, 3 + 2 * collect, 0 if outside else 2 + collect)
     started = events(result, "verification_started")
     with store.transaction(write=False) as tx:
         reports = tx.scoping_results(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
-    assert budget.used[BudgetResource.LLM_CALL] == 7 + scoping + collect
+    assert budget.used[BudgetResource.LLM_CALL] == 7 + scoping + 2 * collect
     if outside:
         assert not reports
     else:
@@ -795,3 +831,95 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
     assert report["primitive"] == "REPORT" and report["task_type"] == "DISCOVER"
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
+
+
+@pytest.mark.parametrize("already_collected, operation", [
+    (False, "config"), (True, "config"), (False, "peer"), (False, "route"),
+])
+async def test_narrow_assignment_reads_committed_bgp_material_before_report(
+    tmp_path, monkeypatch, already_collected, operation,
+):
+    """Exercise the archive admission used by a targeted HVA after a real tool read."""
+    gda = hva = 0
+    read = {"device": "CE", "operation": "READ_DEVICE_CONFIG",
+            "args": {"section": "bgp"}, "purpose": "Inspect attached routing policy"}
+    target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "prefix": PREFIX}
+    expect = "deny 5"
+    if operation == "peer":
+        read = {"device": "CE", "operation": "READ_BGP_PEER", "args": {"peer": "192.0.2.6"},
+                "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Check the live neighbor"}
+        target["peer"] = "192.0.2.6"
+        expect = "Established"
+    elif operation == "route":
+        read = READ_ROUTE
+        target["table"] = "loc_rib"
+        expect = PREFIX
+    else:
+        target["policy_name"] = "FROM-ISP"
+    observed = {}
+
+    def provider(request):
+        nonlocal gda, hva
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            hva += 1
+            if hva == 1 and not already_collected:
+                return tools_reply("read_network", {"request": read})
+            phase = hva if not already_collected else hva + 1
+            if phase == 2:
+                [row] = [row for row in payload["context"]["evidence_summary"]
+                         if row["fact"].get("kind") == "raw_cli"]
+                observed.update(row)
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "inspect", "ref": row["evidence_id"],
+                }})
+            if phase == 3:
+                feedback = payload["evidence_access_feedback"]
+                observed["access_status"] = feedback["status"]
+                observed["access_code"] = feedback.get("code")
+                if feedback["status"] != "OK":
+                    return tools_reply("report", {"reason": "The archive is unavailable."})
+                assert expect in feedback["windows"][0]["text"]
+                return tools_reply("evaluate", {"assessments": [{
+                    "assessment": "PROVISIONAL", "explanation": "The material establishes one necessary condition.",
+                    "basis_refs": [observed["evidence_id"]],
+                }]})
+            return tools_reply("report", {"reason": "The relevant configuration was evaluated."})
+        gda += 1
+        if gda == 1 and already_collected:
+            return tools_reply("read_network", {"request": read})
+        phase = gda - int(already_collected)
+        if phase == 1:
+            return tools_reply("update_hypotheses", {"hypotheses": [{
+                "ref": "H", "mechanism": "An attached filter affects the local route",
+                "rationale": "Check the policy attached to the session", "fault_targets": ["CE"],
+            }]})
+        if phase == 2:
+            return tools_reply("verify_open", {
+                "hypothesis_refs": ["H"], "question": "Does the import filter deny the route?",
+                "targets": [target],
+            })
+        observed["report"] = payload["feedback"]
+        return tools_reply("abstain", {"reason": "Controlled stop after verification."})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, extra_operations=("READ_BGP_PEER",) if operation == "peer" else (),
+        bgp_peer={"192.0.2.6": {
+            "bgpState": "Established", "addressFamilyInfo": {"ipv4Unicast": {}},
+        }},
+    )
+    committed = events(result, "verification_read_admitted")
+    assert len(committed) == int(not already_collected), result.diagnosis_trace[-15:]
+    assert observed["access_status"] == "OK", observed.get("access_code")
+    with store.transaction(write=False) as tx:
+        [row] = tx.observations(result.case_id)
+    assert row.observation_id == observed["observation_id"]
+    [assignment] = events(result, "verification_started")
+    assert (row.task_ref == assignment["assignment_ref"]) is not already_collected
+    assert any(event["actor"] == assignment["assignment_ref"] and event["observation_id"] == row.observation_id
+               for event in events(result, "evidence_window_delivered"))
+    [assessment] = observed["report"]["accepted_assessments"]
+    assert assessment["proposal"]["assessment"] == "PROVISIONAL"

@@ -1,19 +1,34 @@
-"""Assignment-local registration of newly committed observation versions."""
+"""Classify bounded captures using the committed request and adapter metadata."""
 
 from ipaddress import ip_network
 
-from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord
+from anthill.network.frr import READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG
 
 
-def _capture_is_exact(request: ReadRequest, observation: ObservationRecord) -> bool:
+def capture_is_exact(observation: ObservationRecord) -> bool:
     """Only admit captures whose physical view is known to match the grant.
 
     Structured route adapters can collect a peer or entire table and filter it
     afterwards. Their raw bytes must never inherit the filtered request's grant.
     Unknown capture types and missing metadata fail closed.
     """
-    if request.operation != "READ_BGP_ROUTE":
+    request = observation.request
+    if request is None or not observation.matches_request(request):
+        return False
+    if request.operation == READ_DEVICE_CONFIG:
+        return (
+            request.args == {"section": "bgp"}
+            and observation.payload.get("command") == "show running-config bgp"
+        )
+    if request.operation == READ_BGP_PEER:
+        return observation.payload.get("capture_scope") == {
+            "capture": "SINGLE_PEER_FAMILY",
+            "vrf": request.scope.vrf,
+            "afi_safi": request.scope.afi_safi,
+            "peer": request.args.get("peer"),
+        }
+    if request.operation != READ_BGP_ROUTE:
         return False
     capture = observation.payload.get("capture_scope")
     if not isinstance(capture, dict):
@@ -23,10 +38,16 @@ def _capture_is_exact(request: ReadRequest, observation: ObservationRecord) -> b
         network = ip_network(prefix, strict=True)
     except (ValueError, TypeError):
         return False
-    # A host lookup can only return the host route within the requested range.
-    if network.prefixlen != network.max_prefixlen:
-        return False
+    # A host lookup cannot include more specifics. Wider lookups need a proof
+    # that this committed stdout contained no additional route entry.
+    stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
+    contents_are_exact = (
+        stdout is not None and stdout.capture_complete is True and not stdout.truncated
+        and observation.payload.get("exact_prefix_stdout_digest") == stdout.digest
+    )
     return (
+        (network.prefixlen == network.max_prefixlen or contents_are_exact)
+        and
         isinstance(prefix, str)
         and request.args.get("semantics", "exact_prefix") == "exact_prefix"
         and capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS"
@@ -39,31 +60,3 @@ def _capture_is_exact(request: ReadRequest, observation: ObservationRecord) -> b
         and capture.get("afi_safi") == request.scope.afi_safi
         and capture.get("peer") is None
     )
-
-
-class VerificationMaterialRegistry:
-    def __init__(self, assignment_ref: str) -> None:
-        self.assignment_ref = assignment_ref
-        self._versions: dict[str, str] = {}
-
-    def register(self, request: ReadRequest, observation: ObservationRecord) -> None:
-        if (
-            request.task_ref != self.assignment_ref
-            or observation.request != request
-            or not observation.matches_request(request)
-            or not _capture_is_exact(request, observation)
-        ):
-            return
-        self._versions[observation.observation_id] = observation.model_dump_json()
-
-    def contains(self, observation: ObservationRecord) -> bool:
-        return self._versions.get(observation.observation_id) == observation.model_dump_json()
-
-    @staticmethod
-    def exact_capture(observation: ObservationRecord) -> bool:
-        request = observation.request
-        return (
-            request is not None
-            and observation.matches_request(request)
-            and _capture_is_exact(request, observation)
-        )

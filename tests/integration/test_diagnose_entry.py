@@ -2100,12 +2100,13 @@ async def test_p0a_direct_read_guards_and_feedback(
         assert not budget.reservations
         assert all(BudgetResource.NETWORK_READ not in amounts for amounts in budget.planned.values())
         assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
-        assert budget.used[BudgetResource.LLM_CALL] == 1
+        assert budget.used[BudgetResource.LLM_CALL] == 2
         assert not any(e["kind"] == "diagnosis_turn" for e in result.diagnosis_trace)
         return
     if mode == "commit-failure":
         assert result.status is CaseStatus.FAILED
-        assert len(reads) == 1 and len(budget.reservations) == 1
+        assert len(reads) == 1 and not budget.reservations
+        assert budget.used[BudgetResource.NETWORK_READ] == 1
         assert not observations and not evidence and not ledger.active_for_case(case_id)
         assert store.orphan_raw_digests(case_id) == store.raw_outputs(case_id).digests()
         assert store.orphan_raw_digests(case_id)
@@ -2354,11 +2355,11 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
             if rev == 10:
                 spans.append(reply["span"]["span_id"])
                 assert len(set(spans)) == 2 and not ctx.finding_summary
-                return inspect(operation="selected", span_id=spans[0])
+                return inspect(operation="inspect", ref=spans[0])
             if rev == 11:
                 assert reply["windows"][0]["observation_id"] == obs[0]
                 assert "10.1.120.2" in reply["windows"][0]["text"]
-                return inspect(operation="selected", span_id=spans[1])
+                return inspect(operation="inspect", ref=spans[1])
             if rev == 12:
                 assert reply["windows"][0]["observation_id"] == obs[1]
                 return inspect(operation="read", observation_ids=[obs[1]], stream="stdout",

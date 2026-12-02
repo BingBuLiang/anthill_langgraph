@@ -1142,6 +1142,8 @@ class TurnAdmissionService:
             scope_revision=context.investigation_scope.revision,
         )
         payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
+        if turn.verification_goal is not None:
+            payload["verification_goal_id"] = f"goal:{session.case.case_id}:{revision}:1"
         proposal = turn.decision_proposal
         projected = deepcopy(session.epistemic)
         candidate_result = None
@@ -1384,7 +1386,7 @@ class TurnAdmissionService:
                             read_request_id=admitted_read.request.request_id,
                             read_role="diagnosis.general",
                         )
-                    if isinstance(action, DelegateScopingAction):
+                    if isinstance(action, DelegateScopingAction) or turn.verification_goal is not None:
                         payload["case_revision"] = successor.revision
                     budget_before_commit = deepcopy(session.budget)
                     previous_budget_revision = session.budget_revision
@@ -1555,7 +1557,6 @@ class TurnAdmissionService:
         session.approved_turn = turn
         session.question_action = link
         session.latest_question_result = None
-        session.pending_verification = (turn, revision) if turn.verification_goal is not None else None
         session.pending_access = (
             action.request if isinstance(action, InspectEvidenceDiagnosisAction) else None
         )
@@ -1631,6 +1632,8 @@ class TurnAdmissionService:
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
         if session.access is not None:
             session.access.delivered(feedback, invocation)
+            if ref := session.access.delivered_inspected_evidence(feedback):
+                session.delivered_question_basis.add(ref)
             for state in self.handoff_states:
                 session.access.deliver_detached(state, invocation, sent={
                     "windows": payload.get("previously_delivered_windows", []),

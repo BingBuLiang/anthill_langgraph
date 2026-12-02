@@ -25,18 +25,15 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     EvidenceSpan,
-    GetEvidenceAction,
+    InspectMaterialAction,
     GetReasoningGraphAction,
-    GetRelationAction,
-    ListRelationsAction,
     QueryTopologyAction,
     ReadEvidenceAction,
-    ReconstructPathAction,
     RetainEvidenceAction,
     SearchEvidenceAction,
-    SelectedEvidenceAction,
     SelectStructureAction,
 )
+from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
@@ -49,7 +46,7 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-_TEXT_OPERATIONS = {"search", "read", "retain", "selected", "select_structure"}
+_TEXT_OPERATIONS = {"search", "read", "retain", "select_structure"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
 
@@ -89,7 +86,7 @@ class EvidenceAccess:
         relations: Callable[[], RelationProjection] | None = None,
         path_query: Callable[[PathGoal | None], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
-        permits_raw: Callable[[ObservationRecord], bool] | None = None,
+        permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         project_retained_text: bool = False,
         carry_delivered_text: bool = False,
         availability: Callable[[BudgetResource], int] | None = None,
@@ -203,8 +200,12 @@ class EvidenceAccess:
         self, observation_id: str, stream: OutputStream,
     ) -> tuple[ObservationRecord, RawOutputRef]:
         row, ref = self.store.authorized_raw_ref(self.case(), observation_id, stream)
-        if not self._admits(row) or (self.permits_raw is not None and not self.permits_raw(row)):
+        if not self._admits(row):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        if self.permits_raw is not None and not self.permits_raw(row, stream):
+            if self._epoch(row) == "HISTORICAL":
+                raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
+            raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
         return row, ref
 
     def archived_stdout_hint(
@@ -507,7 +508,7 @@ class EvidenceAccess:
         try:
             self._pending, self._feedback_origin = pending, origin
             self._feedback_epoch = original_epoch
-            if origin[1].operation in _TEXT_OPERATIONS:
+            if original_ref is not None:
                 if not self.allow_text:
                     raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
                 sources, _, _ = self._sources(origin[1])
@@ -573,26 +574,20 @@ class EvidenceAccess:
                 raise PermissionDenied("EVIDENCE_FEEDBACK_CASE_CHANGED")
             _, action, key, offset = origin
             inner = action.root
-            if inner.operation in _TEXT_OPERATIONS:
+            if self._feedback_raw_ref is not None:
                 result, size = self._prepare_raw_delivery(
                     action, feedback, invocation, quota, spent, redelivery=redelivery,
                 )
             elif isinstance(inner, GetReasoningGraphAction):
                 result = self._reasoning(inner)
-            elif isinstance(inner, GetEvidenceAction):
-                result = self._normalized(inner.evidence_id)
+            elif isinstance(inner, InspectMaterialAction):
+                result, observation_id, _ = self._inspect(inner)
+                if observation_id is not None:
+                    raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
             elif inner.operation == "list_observations":
                 result = self._inventory(action, key, offset)
-            elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
-                result = self._relation(action, key, offset)
             elif isinstance(inner, QueryTopologyAction):
                 result = self._topology(inner, key, offset)
-            elif isinstance(inner, ReconstructPathAction):
-                if self.path_query is None:
-                    raise ContractViolation("PATH_QUERY_UNAVAILABLE")
-                result = {"path_result": self.path_query(inner.path_goal).model_dump(
-                    mode="json", exclude_defaults=True,
-                )}
             else:
                 raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
         except _ACCESS_ERRORS as exc:
@@ -670,7 +665,7 @@ class EvidenceAccess:
                 or window.get("stream") != ref.stream
             ):
                 raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
-            if isinstance(action.root, SelectedEvidenceAction) and span is not None and (
+            if isinstance(action.root, InspectMaterialAction) and span is not None and (
                 (span.start_byte, span.end_byte) != (start, end)
                 or sha256(text.encode()).hexdigest() != span.slice_digest
             ):
@@ -789,12 +784,33 @@ class EvidenceAccess:
                 if len(text.encode()) <= 2048 and self.carry_delivered_text:
                     self._delivered_text[identity] = text
                     origin = self._feedback_origin
-                    if origin is not None and origin[1].operation == "read":
+                    if origin is not None and origin[1].operation in {"read", "inspect"}:
                         key = origin[1].model_dump_json(exclude_defaults=True)
                         self._delivered_reads.setdefault(key, set()).add(identity)
 
+    def delivered_inspected_evidence(self, feedback: object) -> str | None:
+        """Confirm the Evidence ID and its source bytes arrived in the invocation."""
+        if not isinstance(feedback, dict) or feedback.get("status") != "OK":
+            return None
+        ref = feedback.get("raw_evidence_ref")
+        origin = self._feedback_origin
+        if (
+            not isinstance(ref, str) or origin is None
+            or not isinstance(origin[1].root, InspectMaterialAction)
+            or ref != origin[1].root.ref or self._feedback_raw_ref is None
+        ):
+            return None
+        observation_id = self._feedback_observation_id(feedback)
+        if not isinstance(observation_id, str):
+            return None
+        delivered = self.delivered_answer_receipts(observation_id)
+        return ref if any(
+            window.get("receipt_id") in delivered for window in feedback.get("windows", ())
+            if isinstance(window, dict)
+        ) else None
+
     def reuse_delivered_read(self, action: EvidenceAction) -> bool:
-        if action.operation != "read":
+        if action.operation not in {"read", "inspect"}:
             return False
         refs = self._delivered_reads.get(action.model_dump_json(exclude_defaults=True))
         if not refs:
@@ -806,7 +822,7 @@ class EvidenceAccess:
         if not carried:
             return False
         self._feedback = {
-            "operation": "read", "status": "REJECTED", "code": "EVIDENCE_WINDOW_ALREADY_DELIVERED",
+            "operation": action.operation, "status": "REJECTED", "code": "EVIDENCE_WINDOW_ALREADY_DELIVERED",
             "delivered_windows": carried, "new_observation": False,
             "guidance": "Use the carried window as basis or investigate a different missing property.",
             "remaining": self.remaining(),
@@ -901,7 +917,39 @@ class EvidenceAccess:
             "next_cursor": self._cursor(key, 0, page[11][0]) if len(page) > 12 else None,
         }
 
-    def _normalized(self, evidence_id: str) -> dict[str, JsonValue]:
+    def _inspect(
+        self, action: InspectMaterialAction,
+    ) -> tuple[dict[str, JsonValue], str | None, EvidenceSpan | None]:
+        ref = action.ref
+        has_coordinates = action.stream is not None or action.byte_range is not None
+        if ref.startswith("span:"):
+            if has_coordinates:
+                raise ContractViolation("EVIDENCE_INSPECT_USE_SPAN_COORDINATES")
+            span = self._span(ref)
+            return {}, span.observation_id, span
+        if ref.startswith("obs:"):
+            return {}, ref, None
+        if ref.startswith("assess:"):
+            if has_coordinates:
+                raise ContractViolation("EVIDENCE_INSPECT_COORDINATES_REQUIRE_RAW_SOURCE")
+            result = self._reasoning(GetReasoningGraphAction.model_construct(refs=(ref,)))
+            graph = result["reasoning_graph"]
+            assert isinstance(graph, dict)
+            if not any(node["id"] == ref for node in graph.get("nodes", ())):
+                raise ReferenceIssue("ASSESSMENT", "NOT_FOUND", "ref", ref)
+            return result, None, None
+        record, origin, active = self._resolve_pool_evidence(ref)
+        if record.fact.get("kind") == "raw_cli":
+            require_reference(
+                "EVIDENCE", "ref", ref, exists=True,
+                applicable=active and self._epoch(origin) != "HISTORICAL",
+            )
+            return {"raw_evidence_ref": ref}, origin.observation_id, None
+        if has_coordinates:
+            raise ContractViolation("EVIDENCE_INSPECT_COORDINATES_REQUIRE_RAW_SOURCE")
+        return self._normalized(record, origin, active), None, None
+
+    def _resolve_pool_evidence(self, evidence_id: str) -> tuple[EvidenceRecord, ObservationRecord, bool]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
             if tx.get(case.case_id).task != case.task:
@@ -930,8 +978,9 @@ class EvidenceAccess:
         row, origin = resolve_evidence(
             case.case_id, "evidence_id", evidence_id, row, origin, permitted=permitted,
         )
-        if row.fact.get("kind") == "raw_cli":
-            raise ReferenceIssue("EVIDENCE", "WRONG_TYPE", "evidence_id", evidence_id)
+        return row, origin, active
+
+    def _normalized(self, row: EvidenceRecord, origin: ObservationRecord, active: bool) -> dict[str, JsonValue]:
         data = row.model_dump(mode="json", exclude={"fact"})
         # Bound the existing normalized fact projection separately from raw text.
         fact = row.fact
@@ -940,31 +989,6 @@ class EvidenceAccess:
         else:
             data["fact_omitted"] = True
         return {"normalized_evidence": data, "active": active, "epoch_match": self._epoch(origin)}
-
-    def _relation(self, action: EvidenceAction, key: str, offset: int) -> dict[str, JsonValue]:
-        if self.relations is None:
-            raise ContractViolation("RELATION_ACCESS_UNAVAILABLE")
-        projection = self.relations()
-        inner = action.root
-        if isinstance(inner, ListRelationsAction):
-            page = projection.inventory(
-                device=inner.device, relation_type=inner.relation_type, offset=offset,
-            )
-            return {
-                "relation_inventory": [row for row in page[:12]],
-                "next_cursor": self._cursor(key, 0, offset + 12) if len(page) > 12 else None,
-            }
-        assert isinstance(inner, GetRelationAction)
-        detail = projection.detail(inner.relation_ref, offset)
-        if detail is None:
-            raise ContractViolation("RELATION_NOT_AVAILABLE")
-        next_offset = offset + 4
-        more = (
-            detail.record_count > next_offset or detail.omitted_conflicts > 0
-            or detail.omitted_compositions > 0 or detail.omitted_selected_authority_refs > 0
-        )
-        cursor = self._cursor(key, 0, next_offset) if more else None
-        return {"relation_group": detail.model_dump(mode="json"), "next_cursor": cursor}
 
     def _topology(
         self, query: QueryTopologyAction, key: str, offset: int,
@@ -1035,6 +1059,7 @@ class EvidenceAccess:
         call = uuid4().hex
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
         self.discard_feedback()
+        observation_id = None
         try:
             if self.seconds() <= 0:
                 raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
@@ -1054,8 +1079,14 @@ class EvidenceAccess:
             sources: tuple[tuple[ObservationRecord, RawOutputRef], ...] = ()
             span = receipt = None
             capacity = 0
-            if op in _TEXT_OPERATIONS:
+            details: dict[str, JsonValue] = {}
+            if isinstance(inner, InspectMaterialAction):
+                details, observation_id, span = self._inspect(inner)
+                if observation_id is not None:
+                    sources = self._inspect_raw_sources(inner, observation_id, span)
+            elif op in _TEXT_OPERATIONS:
                 sources, span, receipt = self._sources(action)
+            if sources:
                 _, ref = sources[index]
                 current_digests = tuple(item.digest for _, item in sources)
                 if digests and current_digests != digests:
@@ -1074,8 +1105,6 @@ class EvidenceAccess:
                 elif self.project_retained_text and capacity:
                     quota[BudgetResource.MODEL_RAW_BYTES] = capacity
             candidate = None
-            path = None
-            details: dict[str, JsonValue]
             self.budget.reserve(call, quota)
             try:
                 if sources:
@@ -1083,27 +1112,18 @@ class EvidenceAccess:
                         if count:
                             spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
 
-                    details, size, candidate = self._read(
+                    window_result, size, candidate = self._read(
                         action, key, sources, span, receipt, index, offset, capacity, account,
                     )
+                    details.update(window_result)
                     if size:
                         spent[BudgetResource.MODEL_RAW_BYTES] = size
                 elif op == "list_observations":
                     details = self._inventory(action, key, offset)
-                elif isinstance(inner, ReconstructPathAction):
-                    if self.path_query is None:
-                        raise ContractViolation("PATH_QUERY_UNAVAILABLE")
-                    path = self.path_query(inner.path_goal)
-                    details = {"path_result": path.model_dump(mode="json", exclude_defaults=True)}
                 elif isinstance(inner, GetReasoningGraphAction):
                     details = self._reasoning(inner)
                 elif isinstance(inner, QueryTopologyAction):
                     details = self._topology(inner, key, offset)
-                elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
-                    details = self._relation(action, key, offset)
-                else:
-                    assert isinstance(inner, GetEvidenceAction)
-                    details = self._normalized(inner.evidence_id)
             finally:
                 self.budget.commit(call, spent)
 
@@ -1112,14 +1132,15 @@ class EvidenceAccess:
                 "operation": op, "status": "OK", "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
                 "windows": [r.audit(identity) for identity, r in self._pending.items()],
-                "observation_ids": list(getattr(inner, "observation_ids", ())),
-                "span_id": getattr(inner, "span_id", None), "case_revision": self.case().revision,
+                "observation_ids": [observation_id] if observation_id else list(getattr(inner, "observation_ids", ())),
+                "span_id": span.span_id if span else None, "case_revision": self.case().revision,
                 "relation_ref": getattr(inner, "relation_ref", None),
             }
 
             if isinstance(inner, GetReasoningGraphAction):
                 event["requested_refs"] = list(inner.refs)
-            if path is not None:
+            if "path_result" in details:
+                path = PathResult.model_validate(details["path_result"])
                 path_relation_refs: list[JsonValue] = list(dict.fromkeys(
                     ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs
                 ))
@@ -1155,6 +1176,17 @@ class EvidenceAccess:
                 "remaining": self.remaining(),
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
+            if code == "RAW_CAPTURE_OUTSIDE_ASSIGNMENT":
+                self._feedback["next_step"] = (
+                    "Inspect authorized structured evidence or choose an allowed read whose physical capture "
+                    "matches the assignment. Repeating the same query or changing archive coordinates "
+                    "does not authorize broader raw output."
+                )
+            elif code == "OBSERVATION_OUTSIDE_ASSIGNMENT":
+                self._feedback["next_step"] = (
+                    "Use an authorized observation from the assignment context. For other devices or "
+                    "selectors, request a separate grant from the parent."
+                )
             event = {
                 **{k: v for k, v in self._feedback.items() if k != "invalid_refs"},
                 "actor": self.actor, "action_id": call,
@@ -1162,7 +1194,7 @@ class EvidenceAccess:
                 # than logging arbitrary text or exposing rejected observations.
                 "observation_id_sha256": [
                     sha256(identity.encode()).hexdigest()
-                    for identity in getattr(inner, "observation_ids", ())
+                    for identity in ((observation_id,) if observation_id else getattr(inner, "observation_ids", ()))
                 ],
                 "usage": {
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
@@ -1177,7 +1209,7 @@ class EvidenceAccess:
         self._feedback = {
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
-        if op in {"retain", "selected"} and isinstance(event["span_id"], str):
+        if op in {"retain", "inspect"} and isinstance(event["span_id"], str):
             self.used_spans.add(event["span_id"])
         progress = self._progress(op, key, offset, index, details)
         return progress
@@ -1187,7 +1219,7 @@ class EvidenceAccess:
     ) -> bool:
         if op == "retain":
             return details["created"] is True
-        if op == "reconstruct_path":
+        if "path_result" in details:
             path = PathResult.model_validate(details["path_result"])
             signature = (
                 op, key, path.completeness,
@@ -1204,7 +1236,7 @@ class EvidenceAccess:
                 return False
             self._presented.add(signature)
             return True
-        if op in {"read", "search", "selected", "select_structure"} and self._pending:
+        if op in {"read", "search", "inspect", "select_structure"} and self._pending:
             markers = [
                 (row.observation_id, row.stream, row.start, row.end)
                 for row in self._pending.values()
@@ -1241,9 +1273,11 @@ class EvidenceAccess:
             if receipt is None:
                 raise ContractViolation("EVIDENCE_RECEIPT_NOT_DELIVERED")
             targets = ((receipt.observation_id, receipt.stream),)
-        elif isinstance(inner, SelectedEvidenceAction):
-            span = self._span(inner.span_id)
-            targets = ((span.observation_id, span.stream),)
+        elif isinstance(inner, InspectMaterialAction):
+            _, observation_id, span = self._inspect(inner)
+            if observation_id is None:
+                raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+            return self._inspect_raw_sources(inner, observation_id, span), span, None
         else:
             assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction))
             targets = tuple((oid, inner.stream) for oid in inner.observation_ids)
@@ -1251,6 +1285,14 @@ class EvidenceAccess:
             self._raw_ref(oid, stream) for oid, stream in targets
         )
         return sources, span, receipt
+
+    def _inspect_raw_sources(
+        self, action: InspectMaterialAction, observation_id: str, span: EvidenceSpan | None,
+    ) -> tuple[tuple[ObservationRecord, RawOutputRef], ...]:
+        if not self.allow_text:
+            raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+        row, raw_ref = self._raw_ref(observation_id, span.stream if span else action.stream or "stdout")
+        return ((row, raw_ref),)
 
     def _read(
         self, action: EvidenceAction, key: str,
@@ -1361,13 +1403,18 @@ class EvidenceAccess:
             window = read(byte_range=(span.start_byte, span.end_byte))
             if sha256(window.data).hexdigest() != span.slice_digest:
                 raise ContractViolation("EVIDENCE_SPAN_DIGEST_MISMATCH")
+        elif isinstance(inner, InspectMaterialAction):
+            bounds = inner.byte_range or (0, min(ref.captured_bytes, capacity))
+            if not ref.captured_bytes:
+                raise ContractViolation("EVIDENCE_ARCHIVE_STREAM_EMPTY")
+            window = read(byte_range=bounds)
         elif isinstance(inner, ReadEvidenceAction) and inner.byte_range:
             window = read(byte_range=inner.byte_range)
         else:
             assert isinstance(inner, ReadEvidenceAction)
             window = read(line=inner.line, before=inner.before, after=inner.after)
         result, used = self._window(row, ref, window, capacity)
-        return {"windows": [result], "span_id": getattr(inner, "span_id", None),
+        return {"windows": [result], "span_id": span.span_id if span else None,
                 "verified_bytes": ref.captured_bytes}, used, None
 
 

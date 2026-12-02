@@ -41,7 +41,7 @@ IMPORT_CONFIG = (
 )
 
 
-def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG) -> Path:
+def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_peer=None) -> Path:
     script = tmp_path / "fake_docker_p4a1.py"
     script.write_text(
         "#!/usr/bin/env python3\n"
@@ -49,6 +49,8 @@ def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG) -> Path:
         f"CE_IF = {CE_IF_OUT!r}\n"
         f"BGP_ROUTE = {BGP_ROUTE_OUT!r}\n"
         f"CONFIG = {config!r}\n"
+        f"BGP_SUMMARY = {bgp_summary!r}\n"
+        f"BGP_PEER = {bgp_peer!r}\n"
         "args = sys.argv[1:]\n"
         "if '--host' in args:\n"
         "    idx = args.index('--host')\n"
@@ -75,6 +77,10 @@ def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG) -> Path:
         "        sys.stdout.write(BGP_ROUTE)\n"
         "    elif 'running-config' in cli:\n"
         "        sys.stdout.write(CONFIG)\n"
+        "    elif 'summary' in cli and BGP_SUMMARY is not None:\n"
+        "        sys.stdout.write(json.dumps(BGP_SUMMARY))\n"
+        "    elif 'bgp' in cli and 'neighbors' in cli and BGP_PEER is not None:\n"
+        "        sys.stdout.write(json.dumps(BGP_PEER))\n"
         "    elif 'ospf neighbor' in cli:\n"
         "        sys.stdout.write(json.dumps({'ospf': {'192.0.2.1': 'Full'}}))\n"
         "    else:\n"

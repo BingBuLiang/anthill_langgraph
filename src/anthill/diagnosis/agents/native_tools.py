@@ -99,8 +99,35 @@ def argument_failure(exc: ValidationError, schema: dict) -> ModelCallFailed:
     )
 
 
+def referenced_definitions(schema: dict, definitions: dict) -> dict:
+    required: set[str] = set()
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.removeprefix("#/$defs/")
+                if name not in required:
+                    required.add(name)
+                    visit(definitions[name])
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(schema)
+    return {name: definitions[name] for name in sorted(required)}
+
+
 def function_tool(name: str, model: type[BaseModel], description: str, *bound_fields: str) -> dict:
     schema = model.model_json_schema()
+    if name == "inspect_evidence":
+        definitions = schema.pop("$defs")
+        request = definitions["EvidenceAction"]
+        variant = request["discriminator"]["mapping"].pop("query_topology")
+        request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") != variant]
+        schema["$defs"] = referenced_definitions(schema, definitions)
     for field in bound_fields:
         schema["properties"].pop(field, None)
     schema["required"] = [field for field in schema.get("required", ()) if field not in bound_fields]

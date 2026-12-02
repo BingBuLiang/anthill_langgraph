@@ -57,7 +57,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationReport,
 )
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
@@ -183,7 +183,6 @@ class DiagnosisSession:
     pending_skill_load: SkillLoadProposal | None = None
     pending_access: EvidenceAction | None = None
     pending_scoping: tuple[ScopingGoal, int, str] | None = None
-    pending_verification: tuple[DiagnosisTurn, int] | None = None
     question_action: QuestionActionLink | None = None
     latest_question_result: QuestionInvestigationResult | None = None
     question_report: VerificationReport | None = None
@@ -227,6 +226,7 @@ class DiagnosisSession:
 
         def fail(tx: DomainTransaction) -> None:
             tx.replace(self.case.advance(CaseStatus.FAILED), expected_revision=self.case.revision)
+            self.persist_budget(tx)
 
         self.trace.append("diagnosis_failed", details, commit=fail)
 
@@ -245,7 +245,7 @@ class DiagnosisSession:
         access_budget: BudgetLedger | None = None,
         carry_delivered_text: bool = False,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
-        permits_raw: Callable[[ObservationRecord], bool] | None = None,
+        permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
         relations: Callable[[], RelationProjection] | None = None,
         query_path: _QueryPath | None = None,

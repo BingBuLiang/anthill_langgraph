@@ -8,6 +8,7 @@ from subprocess import DEVNULL, SubprocessError, check_output
 
 from pydantic import JsonValue, TypeAdapter
 
+from anthill.case.budget import BudgetLedger
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel
@@ -143,6 +144,105 @@ class DiagnosisTrace:
         self.events.append(entry)
 
 
+def recover_verification_tasks(
+    events: tuple[dict[str, JsonValue], ...],
+    budget: BudgetLedger | None,
+    projection: dict | None,
+) -> list[dict[str, JsonValue]]:
+    """Derive interrupted work and recover reports from the existing diagnosis journal."""
+    tasks: dict[str, dict] = {}
+    assignments: dict[str, str] = {}
+    leases: dict[str, str] = {}
+    reads: dict[str, tuple[str, dict]] = {}
+    delivered: set[str] = set()
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = event["kind"]
+        ref = payload.get("assignment_ref")
+        goal_id = payload.get("goal_id") or assignments.get(ref)
+        if kind == "diagnosis_turn":
+            for previous in delivered:
+                tasks[previous]["parent_resumed"] = True
+            delivered.clear()
+            if isinstance(accepted := payload.get("verification_goal_id"), str):
+                tasks[accepted] = {
+                    "goal_id": accepted,
+                    "request": payload.get("verification_goal"),
+                    "state": "ACCEPTED",
+                }
+        elif kind == "verification_assignment":
+            goal = payload.get("goal")
+            if not isinstance(goal, dict) or not isinstance(ref, str):
+                continue
+            goal_id = goal["goal_id"]
+            assignments[ref] = goal_id
+            leases[goal_id] = payload["budget"]["lease_ref"]
+            tasks.setdefault(goal_id, {"goal_id": goal_id, "request": goal}).update(
+                assignment_ref=ref, state="ISSUED",
+            )
+        elif kind in {"verification_read_dispatching", "verification_read_returned"}:
+            if isinstance(goal_id, str) and isinstance(request_id := payload.get("request_id"), str):
+                reads[request_id] = (goal_id, {
+                    **payload,
+                    "state": "RETURNED_UNCOMMITTED" if kind == "verification_read_returned"
+                    else "DISPATCH_UNCONFIRMED",
+                })
+        elif kind in {"verification_read", "scoping_read"}:
+            request = payload.get("request")
+            if isinstance(request, dict):
+                reads.pop(request.get("request_id"), None)
+        elif kind == "verification_report_available" and isinstance(alias := payload.get("requested_goal_id"), str):
+            if isinstance(goal_id, str) and alias != goal_id and goal_id in tasks:
+                tasks[alias].update(
+                    state="REPORTED", assignment_ref=ref,
+                    reused_goal_id=goal_id, report=tasks[goal_id].get("report"),
+                )
+        elif isinstance(goal_id, str):
+            task = tasks.setdefault(goal_id, {"goal_id": goal_id})
+            if kind == "verification_started":
+                task["state"] = "INTERRUPTED"
+                task["started"] = True
+            elif kind in {"verification_assessment_committed", "verification_finding_committed"}:
+                task["assessment_refs"] = payload.get("assessment_refs", [])
+            elif kind == "verification_interrupted":
+                task.update(state="INTERRUPTED", interruption=payload.get("reason_code"))
+            elif kind == "verification_report":
+                task.update(state="REPORTED", assignment_ref=ref, report=payload)
+                task["assessment_refs"] = [
+                    record["assessment_id"] for record in payload.get("accepted_assessments", ())
+                ]
+            elif kind == "verification_report_delivered":
+                task.setdefault("delivery_invocations", []).append(payload.get("invocation"))
+                delivered.add(goal_id)
+
+    current_reports = {
+        row["assessment"]["goal_id"] for row in (projection or {}).get("open_assessments", ())
+        if row["feedback_reusable"]
+    }
+    for goal_id, operation in reads.values():
+        tasks[goal_id].setdefault("uncommitted_reads", []).append(operation)
+    for goal_id, task in tasks.items():
+        if task.get("report") is not None:
+            task["report_applicability"] = (
+                "CURRENT" if task.get("reused_goal_id", goal_id) in current_reports
+                else "HISTORICAL_OR_UNCHECKED"
+            )
+        if budget is None or (lease := leases.get(goal_id)) is None:
+            continue
+        if lease in budget.completed:
+            task["budget_settlement"] = "SETTLED"
+            task["resource_usage"] = {
+                resource.value: amount for resource, amount in budget.completed[lease].items()
+            }
+        elif lease in budget.reservations:
+            task["budget_settlement"] = "RECONCILIATION_REQUIRED"
+        elif lease in budget.released:
+            task["budget_settlement"] = "RELEASED"
+    return list(tasks.values())
+
+
 def recover_diagnosis_trace(
     store: SQLiteDomainStore, case_id: str, *,
     project: Callable[
@@ -177,11 +277,14 @@ def recover_diagnosis_trace(
         ] if result else []
         findings = tx.findings(case_id)
         budgets: dict[str, JsonValue] = {}
+        verification_budget = None
         for stage in ("DISCOVERY", "VERIFICATION"):
             try:
                 revision, budget = tx.budget(case_id, stage)
             except KeyError:
                 continue
+            if stage == "VERIFICATION":
+                verification_budget = budget
             budgets[stage] = {
                 "revision": revision,
                 "limits": {key.value: value for key, value in budget.limits.items()},
@@ -279,6 +382,7 @@ def recover_diagnosis_trace(
             ),
             "events": list(events),
             "verification_obligations": list(obligations.values()),
+            "verification_tasks": recover_verification_tasks(events, verification_budget, projection),
             "discovery_rounds": [
                 item.model_dump(mode="json") for item in tx.discovery_rounds(case_id)
             ],

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, inspect_stdout
 
@@ -49,10 +50,13 @@ OSPF_IFACE_OUTPUT = json.dumps(
 )
 
 
-class _ScriptedDiagnosisModel(StructuredModel):
+class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.general_step = 0
+        self.route_evidence = None
+        self.verifier_inspected = False
+        self.requested_initial_handoff = False
 
     async def propose(
         self,
@@ -61,12 +65,38 @@ class _ScriptedDiagnosisModel(StructuredModel):
         payload: object,
         schema: type[TModel],
     ) -> TModel:
+        if role == "diagnosis.verifier":
+            if self.route_evidence is None:
+                return schema.model_validate({"action": {
+                    "kind": "STOP", "reason": "The observed neighbor state warrants an interface check.",
+                }})
+            record = next(row for row in payload["context"]["evidence_summary"]
+                          if row["evidence_id"] == self.route_evidence)
+            if not self.verifier_inspected:
+                self.verifier_inspected = True
+                return schema.model_validate({"action": inspect_stdout(
+                    record["observation_id"], "10.10.10.0/24",
+                )})
+            assert "10.10.10.0/24" in payload["evidence_access_feedback"]["windows"][0]["text"]
+            return schema.model_validate({"action": {
+                "kind": "STOP", "reason": "CE's delivered Loc-RIB output contains the route.",
+                "assessment": {
+                    "assessment": "SUPPORTED", "basis_refs": [self.route_evidence],
+                    "explanation": "The route is present in the CE output.",
+                    "hypothesis_relations": [{
+                        "hypothesis_ref": "h_route", "relation": "SUPPORTS",
+                        "explanation": "The exact route appears in CE Loc-RIB.",
+                    }],
+                },
+            }})
         if role == "diagnosis.scoping":
             return schema.model_validate({
+                "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["ospf", "bgp"]},
                 "goal": {
                     "symptoms": [
                         {
                             "symptom_id": "sym-1",
+                            "object_hints": ["CE"],
                             "description": (
                                 "CE reports a BGP route; inspect nearby OSPF state as context."
                             ),
@@ -138,6 +168,14 @@ class _ScriptedDiagnosisModel(StructuredModel):
                 ),
             )
         elif step == 4:
+            if not self.requested_initial_handoff:
+                self.requested_initial_handoff = True
+                self.general_step -= 1
+                return schema.model_validate({"action": {
+                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_ospf_init"],
+                    "question": "What does CE's available adjacency output show?",
+                    "targets": [{"device": "CE"}],
+                }})
             # Second command in the same reviewed family -> zero new Capabilities/Schemas/Parsers
             turn = DiagnosisProposal(
                 hypotheses=(),
@@ -166,21 +204,33 @@ class _ScriptedDiagnosisModel(StructuredModel):
             return schema.model_validate({"action": inspect_stdout(
                 pack["read_feedback"]["observation_id"], "10.10.10.0/24",
             )})
-        else:
-            evidence = pack["evidence_summary"][0]
-            evidence_id = evidence["evidence_id"]
+        elif step == 7:
+            source = pack["read_feedback"]["observation_id"]
+            evidence = next(row for row in pack["evidence_summary"] if row["observation_id"] == source)
+            self.route_evidence = evidence["evidence_id"]
             return schema.model_validate({"hypotheses": [{
                 "ref": "h_route", "mechanism": "CE has the observed BGP route",
-                "rationale": "The route was observed on CE.",
-                "fault_targets": ["CE"],
-                "supports": [{"meaning": "Observed route", "basis_ids": [evidence_id]}],
+                "rationale": "The route was observed on CE.", "fault_targets": ["CE"],
+                "supports": [{"meaning": "Observed route", "basis_ids": [self.route_evidence]}],
+            }], "action": {
+                "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_route"],
+                "question": "Is the scoped CE Loc-RIB route present?",
+                "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                             "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}],
+            }})
+        else:
+            [claim] = payload["feedback"].current_assessment_refs
+            return schema.model_validate({"hypotheses": [{
+                "ref": "h_route", "supports": [{
+                    "meaning": "Independent review of the exact route.", "basis_ids": [claim],
+                }],
             }], "action": {
                 "kind": "CONCLUDE", "selected_hypotheses": ["h_route"],
                 "anchors": [{"hypothesis_ref": "h_route", "kind": "NON_CONFIGURATION",
-                             "device": "CE", "localization": "CE route or policy entry",
-                             "evidence_ref": evidence_id, "contribution": "Route observed"}],
+                             "device": "CE", "localization": "CE Loc-RIB entry for 10.10.10.0/24",
+                             "evidence_ref": self.route_evidence, "contribution": "Route observed"}],
                 "causal_adequacy": {"rationale": "The observed route supports the diagnosis.",
-                                    "evidence_refs": [evidence_id]},
+                                    "evidence_refs": [self.route_evidence]},
                 "explained_symptoms": ["sym-1"],
             }})
         return schema.model_validate(turn.model_dump(mode="json"))

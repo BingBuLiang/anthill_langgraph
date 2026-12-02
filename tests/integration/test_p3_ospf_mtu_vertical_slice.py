@@ -8,6 +8,7 @@ from typing import TypeVar
 
 import pytest
 from gda_fixtures import validate_scripted_turn
+from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
@@ -100,9 +101,10 @@ def _fake_ospf_mtu_docker(tmp_path: Path) -> Path:
     return script
 
 
-class _P3OspfScriptedModel(StructuredModel):
+class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
     def __init__(self) -> None:
         self.step = 0
+        self.requested_handoff = False
 
     async def propose(
         self,
@@ -111,13 +113,19 @@ class _P3OspfScriptedModel(StructuredModel):
         payload: object,
         schema: type[TModel],
     ) -> TModel:
+        if role == "diagnosis.verifier":
+            return schema.model_validate({"action": {
+                "kind": "STOP", "reason": "The adjacency output warrants reading interface parameters on both devices.",
+            }})
         if role == "diagnosis.scoping":
             return validate_scripted_turn(schema, payload, {
+                "scope_prior": {"observation_targets": ["CE", "ISP"], "protocol_domains": ["ospf"]},
                 "goal": {
                     "symptoms": [
                         {
                             "symptom_id": "sym-1",
                             "description": "OSPF adjacency between CE and ISP stuck in ExStart.",
+                            "object_hints": ["CE", "ISP"],
                         }
                     ]
                 },
@@ -194,6 +202,11 @@ class _P3OspfScriptedModel(StructuredModel):
                 ),
             )
         elif s == 6:
+            if self.requested_handoff:
+                return schema.model_validate({"action": {"kind": "READ_CLI", "request": {
+                    "device": "CE", "command": "show ip ospf interface json",
+                    "purpose": "Inspect CE OSPF interface MTU after the independent handoff.",
+                }}})
             # Read CE OSPF interface
             span_ce_neigh = pack["retained_spans"][0]["span_id"]
             turn = DiagnosisTurn(
@@ -395,6 +408,14 @@ class _P3OspfScriptedModel(StructuredModel):
             )
         data = {key: value for key, value in turn.model_dump(mode="json").items()
                 if key in schema.model_fields}
+        if s == 6:
+            self.requested_handoff = True
+            self.step -= 1
+            data["action"] = {
+                "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_mtu_mismatch", "h_auth_or_area"],
+                "question": "What does the existing CE OSPF adjacency output establish?",
+                "targets": [{"device": "CE"}],
+            }
         for hypothesis in data["hypotheses"]:
             hypothesis.pop("span_refs", None)
             for field in ("knowledge_refs", "interpretation_refs", "alternative_to", "finding_refs"):

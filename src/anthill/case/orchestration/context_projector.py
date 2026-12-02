@@ -929,9 +929,7 @@ class DiagnosisContextProjector:
                         "available": True,
                         "raw_text_authorized": session.allow_model_raw_output,
                         "remaining": projection_access.remaining(),
-                        "get_relation": True,
-                        "list_relations": True,
-                        "reconstruct_path": True,
+                        "query_topology": True,
                         "get_reasoning_graph": goal is None,
                     }
                     if projection_access
