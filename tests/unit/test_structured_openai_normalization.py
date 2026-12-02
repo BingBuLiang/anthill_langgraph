@@ -23,26 +23,14 @@ def test_ambiguous_and_non_object_proposals_are_rejected(raw, code):
     assert failure.value.detail[0]["retryable"]
 
 
-@pytest.mark.parametrize("raw, expected_kind", [
-    ('{"a":1,"a":2,"nested":[{"x":1,"x":3}]}', "DUPLICATE_KEY_LAST_VALUE"),
-    ('```json\n{"a":1,"a":2,"nested":[{"x":1,"x":3}]}\n```', "CODE_FENCE+DUPLICATE_KEY_LAST_VALUE"),
-    ('{"a":1,"a":2,"nested":[{"x":1,"x":3},],}', "TRAILING_COMMA+DUPLICATE_KEY_LAST_VALUE"),
-])
-def test_duplicate_repair_keeps_last_nested_values(raw, expected_kind):
-    cleaned, repair = _parse_model_json(raw, repair_duplicate_keys=True)
-    assert json.loads(cleaned) == {"a": 2, "nested": [{"x": 3}]}
-    assert repair == expected_kind
-
-
 @pytest.mark.parametrize("raw", [
-    '{"a":1,"a":2} trailing',
-    '{"a":1,"a":NaN}',
-    '{"a":1,"a":2',
-    '[{"a":1,"a":2}]',
+    '{"nested":[{"x":1,"x":3}]}',
+    '```json\n{"nested":[{"x":1,"x":3}]}\n```',
+    '{"nested":[{"x":1,"x":3},],}',
 ])
-def test_duplicate_repair_preserves_other_json_rejections(raw):
-    with pytest.raises(ModelCallFailed):
-        _parse_model_json(raw, repair_duplicate_keys=True)
+def test_nested_duplicate_keys_are_rejected_even_if_syntax_can_be_repaired(raw):
+    with pytest.raises(ModelCallFailed, match="duplicate_json_key"):
+        _parse_model_json(raw)
 
 
 def test_one_fenced_object_is_accepted():

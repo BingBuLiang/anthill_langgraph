@@ -1,24 +1,26 @@
 """Direct diagnosis resource and Evidence admission vertical slices."""
 
 import pytest
-from test_p4_a_1_vertical_slices import DirectRouteModel, _app
+from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
 
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
 @pytest.mark.asyncio
-async def test_direct_evidence_suffices_without_verification(tmp_path):
-    model = DirectRouteModel()
+async def test_independent_review_reuses_direct_evidence(tmp_path):
+    model = IndependentRouteModel()
     app, _ = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id="case:a4-direct", scenario_id="scenario:a4-direct", question="Does CE have the route?",
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert model.calls == 3
+    assert model.calls == 4
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert not any(row["kind"].startswith("verification_") for row in result.diagnosis_trace)
+    [report] = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"]
+    assert report["agent_assessment"]["status"] == "SUPPORTED"
+    assert report["investigation"]["physical_reads"] == 0
 
 
 @pytest.mark.asyncio

@@ -1,23 +1,32 @@
-"""Native GDA tool definitions translated into the existing Host proposal contract."""
+"""Expose and validate native GDA functions as concrete domain actions."""
 
 from __future__ import annotations
 
-import json
-
-from pydantic import ValidationError
-
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.validation import bounded_issues, invalid_output, schema_issue, schema_vocabulary
+from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
+from anthill.contracts.network import READ_CLI
+from anthill.diagnosis.agents.native_tools import (
+    exposed_tools,
+    function_tool,
+    tool_arguments,
+    tool_calls,
+    tool_failure,
+    validate_arguments,
+)
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
     DelegateScopingAction,
-    DiagnosisProposal,
+    DiagnosisAction,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
+    ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReassessAction,
     ReviseScopeAction,
+    UpdateCriticalUnknownsAction,
+    UpdateHypothesesAction,
+    UpdateInterpretationsAction,
+    UpdateQuestionDispositionsAction,
     VerifyFormalAction,
     VerifyOpenAction,
 )
@@ -31,7 +40,12 @@ _UPDATES = {
 }
 
 _ACTIONS = {
+    "update_hypotheses": UpdateHypothesesAction,
+    "update_critical_unknowns": UpdateCriticalUnknownsAction,
+    "update_interpretations": UpdateInterpretationsAction,
+    "update_question_dispositions": UpdateQuestionDispositionsAction,
     "read_network": ReadNetworkDiagnosisAction,
+    "read_cli": ReadCliDiagnosisAction,
     "inspect_evidence": InspectEvidenceDiagnosisAction,
     "load_skill": LoadSkillDiagnosisAction,
     "delegate_scoping": DelegateScopingAction,
@@ -85,173 +99,65 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         names.discard("verify_formal")
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
         names.discard("verify_open")
+    operations = payload.get("context_pack", {}).get("task_constraints", {}).get("allowed_operations", ())
+    if READ_CLI not in operations:
+        names.discard("read_cli")
     if availability.get("network_read_unavailable_reason"):
-        names.discard("read_network")
-    proposal_schema = DiagnosisProposal.model_json_schema()
+        names.difference_update({"read_network", "read_cli"})
     result = []
     if not payload.get("final_turn"):
-        for name, field in _UPDATES.items():
-            semantic_schema = {
-                "type": "object", "additionalProperties": False,
-                "properties": {field: proposal_schema["properties"][field]},
-                "required": [field],
-            }
-            semantic_schema["properties"][field]["minItems"] = 1
-            semantic_schema["$defs"] = _referenced_definitions(
-                semantic_schema, proposal_schema.get("$defs", {}),
-            )
-            parameters = _strip_descriptions(_compact_schema(semantic_schema))
-            if field == "hypotheses":
-                rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
-                rationale["description"] = (
-                    "Required with mechanism for a new hypothesis; omit to retain the existing rationale when revising. Null is invalid."
-                )
-                rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
-                rationale.pop("default", None)
-            description = f"Submit {field.replace('_', ' ')} for Host review and commit."
-            if field == "hypotheses":
-                description += (
-                    " Rivals must name other committed or same-batch hypotheses. "
-                    "Competition does not imply mutual exclusion; assess each hypothesis "
-                    "and its evidence applicability independently."
-                )
-            result.append({"type": "function", "function": {
-                "name": name, "description": description,
-                "parameters": parameters,
-            }})
+        if payload.get("context_pack", {}).get("evidence_access_options", {}).get("available"):
+            result.append(function_tool("query_topology", QueryTopologyAction, QueryTopologyAction.__doc__, "operation"))
     for name, model in _ACTIONS.items():
         if name not in names:
             continue
-        action_schema = model.model_json_schema()
-        action_schema["properties"].pop("kind", None)
-        action_schema["required"] = [
-            field for field in action_schema.get("required", []) if field != "kind"
-        ]
+        description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
+        action_schema = function_tool(name, model, description, "kind")["function"]["parameters"]
+        if field := _UPDATES.get(name):
+            action_schema["required"] = [field]
+            action_schema["properties"][field]["minItems"] = 1
+            action_schema["properties"][field].pop("default", None)
         definitions = action_schema.pop("$defs", {})
-        parameters = action_schema
-        parameters["$defs"] = _referenced_definitions(parameters, definitions)
-        result.append({"type": "function", "function": {"name": name,
-            "description": model.__doc__ or f"Propose {name.replace('_', ' ')} to the Host.",
-            "parameters": _strip_descriptions(_compact_schema(parameters))}})
+        action_schema["$defs"] = _referenced_definitions(action_schema, definitions)
+        parameters = _strip_descriptions(_compact_schema(action_schema))
+        if name == "update_hypotheses":
+            rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
+            rationale["description"] = (
+                "Required with mechanism for a new hypothesis; omit to retain the existing rationale when revising. Null is invalid."
+            )
+            rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
+            rationale.pop("default", None)
+            description += (
+                " Rivals must name other committed or same-batch hypotheses. "
+                "Competition does not imply mutual exclusion; assess each hypothesis "
+                "and its evidence applicability independently."
+            )
+        result.append({"type": "function", "function": {
+            "name": name, "description": description, "parameters": parameters,
+        }})
     return result
 
 
-def _object(pairs: list[tuple[str, object]]) -> dict:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate argument key")
-    return result
-
-
-_CUSTOM_CONSTRAINTS = {
-    "diagnosis_unique_fault_targets": "fault_targets must be unique.",
-    "diagnosis_duplicate_ref": "Use unique refs in this collection.",
-    "diagnosis_answered_requires_basis": "ANSWERED requires a non-empty answer and basis_refs.",
-    "diagnosis_scope_revision_empty": "Supply at least one proposed_targets or candidate_domains entry.",
-    "evidence_invalid_byte_range": "Use a non-empty byte range with 0 <= start < end.",
-    "evidence_duplicate_observation_ids": "Use distinct observation_ids.",
-    "evidence_query_too_long": "Keep the query within 256 UTF-8 bytes.",
-    "evidence_read_window_conflict": "Supply either byte_range or line, not both.",
-    "evidence_read_window_missing": "Supply either byte_range or line.",
-    "evidence_read_context_requires_line": "Context lines require line.",
-}
-
-
-def _validation_issues(exc: ValidationError) -> tuple[dict, ...]:
-    names, literals = schema_vocabulary(DiagnosisProposal.model_json_schema())
-    issues = []
-    for error in exc.errors(include_input=False, include_url=False):
-        error_type = error["type"]
-        context = error.get("ctx") or {}
-        path = ""
-        for part in error["loc"]:
-            if isinstance(part, int):
-                path += f"[{part}]"
-            else:
-                label = part if part in names or part in literals else "<field>"
-                path += ("." if path else "") + label
-        field = context.get("field")
-        if error_type in _CUSTOM_CONSTRAINTS and isinstance(field, str) and field in names:
-            path += ("." if path else "") + field
-        message = {
-            "missing": "Supply the required field.",
-            "extra_forbidden": "Remove the undeclared field.",
-            "string_type": "Supply a string.",
-            "int_type": "Supply an integer.",
-            "tuple_type": "Supply an array.",
-            "list_type": "Supply an array.",
-            "model_type": "Supply an object.",
-            "literal_error": "Use an allowed value from the schema.",
-            "enum": "Use an allowed value from the schema.",
-        }.get(error_type, _CUSTOM_CONSTRAINTS.get(error_type, "Check the field against the output schema."))
-        constraint = error_type
-        for kind, key, direction, unit in (
-            ("string_too_short", "min_length", "at least", "characters"),
-            ("string_too_long", "max_length", "at most", "characters"),
-            ("too_short", "min_length", "at least", "items"),
-            ("too_long", "max_length", "at most", "items"),
-            ("greater_than_equal", "ge", "at least", ""),
-            ("less_than_equal", "le", "at most", ""),
-            ("greater_than", "gt", "greater than", ""),
-            ("less_than", "lt", "less than", ""),
-        ):
-            limit = context.get(key)
-            if error_type == kind and type(limit) in (int, float):
-                constraint = f"{key}={limit}"
-                message = f"Supply {direction} {limit}{' ' + unit if unit else ''}."
-                break
-        issue = schema_issue(error_type, path or "$", message)
-        issue["constraint"] = constraint
-        issues.append(issue)
-    return bounded_issues(tuple(issues))
-
-
-def diagnosis_native_proposal(message: dict, tools: list[dict]) -> DiagnosisProposal:
-    """Parse one independently reviewed Host action."""
-    try:
-        calls = message.get("tool_calls")
-        if not isinstance(calls, list) or len(calls) != 1:
-            raise invalid_output((schema_issue(
-                "single_action_required", "tool_calls",
-                "Submit exactly one action per turn. Choose one available tool and submit it alone.",
-            ),))
-        ids = set()
-        semantic = None
-        action = None
-        for call in calls:
-            if not isinstance(call, dict) or call.get("type") != "function":
-                raise ValueError("invalid tool call")
-            call_id = call.get("id")
-            if not isinstance(call_id, str) or not call_id or call_id in ids:
-                raise ValueError("missing or duplicate tool call id")
-            ids.add(call_id)
-            function = call.get("function")
-            if not isinstance(function, dict):
-                raise ValueError("invalid function")
-            name = function.get("name")
-            available = {tool["function"]["name"] for tool in tools}
-            if name not in available:
-                raise ValueError(f"tool unavailable: {name!r}; available: {sorted(available)}")
-            def reject_constant(value: str) -> None:
-                raise ValueError(f"invalid JSON constant {value}")
-            args = json.loads(function.get("arguments", ""), object_pairs_hook=_object,
-                              parse_constant=reject_constant)
-            if not isinstance(args, dict):
-                raise ValueError("arguments must be an object")
-            if name in _UPDATES:
-                field = _UPDATES[name]
-                if set(args) != {field} or not isinstance(args[field], list) or not args[field]:
-                    raise ValueError(f"{name} requires a non-empty {field} list")
-                semantic = args
-                action = {"kind": name.upper()}
-            else:
-                if "kind" in args:
-                    raise ValueError("action kind is supplied by the Host")
-                action = {**args, "kind": name.upper()}
-        return DiagnosisProposal.model_validate({**(semantic or {}), "action": action})
-    except ModelCallFailed:
-        raise
-    except ValidationError as exc:
-        raise invalid_output(_validation_issues(exc)) from None
-    except (ValueError, TypeError) as exc:
-        raise ModelCallFailed(f"INVALID_MODEL_OUTPUT: {exc}") from None
+def diagnosis_native_action(message: dict, tools: list[dict]) -> DiagnosisAction:
+    """Parse one action for Host admission."""
+    calls = tool_calls(message)
+    if len(calls) != 1:
+        raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one diagnosis tool.")
+    name, args = tool_arguments(calls[0], exposed_tools(tools))
+    if name == "query_topology":
+        request = validate_arguments(QueryTopologyAction, args, operation=name)
+        return InspectEvidenceDiagnosisAction(request=EvidenceAction(request))
+    action = validate_arguments(_ACTIONS[name], args, kind=name.upper())
+    if field := _UPDATES.get(name):
+        rows = getattr(action, field)
+        if not rows:
+            raise tool_failure(
+                "INVALID_TOOL_ARGUMENTS", field, "Supply a non-empty array for this update.",
+                stage="TOOL_ARGUMENT_VALIDATION",
+            )
+        if field != "question_dispositions" and len({item.ref for item in rows}) != len(rows):
+            raise tool_failure(
+                "diagnosis_duplicate_ref", field, "Use unique refs in this collection.",
+                stage="TOOL_ARGUMENT_VALIDATION",
+            )
+    return action

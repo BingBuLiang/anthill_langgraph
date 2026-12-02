@@ -10,6 +10,8 @@ import pytest
 from test_direct_conclude_e2e import DirectConclusionModel
 from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app, inspect_stdout
 
+from native_tool_fixture import ScriptedVerificationFixture
+
 from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import HostPolicy
@@ -34,7 +36,7 @@ CONFIG = "route-map IMPORT deny 10\n match ip address prefix-list BLOCKED\n"
 NEIGHBOR_CAPTURE = json.dumps({"padding": "x" * 4200, "neighbor": "archived-peer"})
 
 
-class ConfigDiagnosis(DirectConclusionModel):
+class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
     inspect_call = 3
     verifier_calls = 0
 

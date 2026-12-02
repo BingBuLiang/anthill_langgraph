@@ -5,6 +5,8 @@ from gda_fixtures import validate_scripted_turn
 from test_p4_a_1_vertical_slices import _app, inspect_stdout
 from test_p4_a_2_vertical_slices import event_rows
 
+from native_tool_fixture import ScriptedVerificationFixture
+
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
 from anthill.contracts.enums import CaseStatus
@@ -82,10 +84,71 @@ class DirectConclusionModel:
         }})
 
 
+class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectConclusionModel):
+    requested = False
+    assessment_ref = None
+    checked = False
+
+    @property
+    def proposition(self):
+        return (
+            "The OSPF neighbor appears in Full state in the CE observation"
+            if self.cli else "The route is present"
+        )
+
+    async def propose(self, role, instructions, payload, schema):
+        query = "Full" if self.cli else "10.10.10.0/24"
+        if role == "diagnosis.verifier":
+            self.roles.append(role)
+            [source] = payload["context"]["evidence_summary"]
+            if not self.checked:
+                self.checked = True
+                return schema.model_validate({"action": inspect_stdout(source["observation_id"], query)})
+            assert any(query in row["text"] for row in payload["evidence_access_feedback"]["windows"])
+            return schema.model_validate({"action": {
+                "kind": "STOP", "reason": "The supplied observation answers the scoped question.",
+                "assessment": {
+                    "assessment": "SUPPORTED", "basis_refs": [source["evidence_id"]],
+                    "hypothesis_relations": [{
+                        "hypothesis_ref": "H", "relation": "SUPPORTS",
+                        "explanation": self.proposition,
+                    }],
+                    "explanation": "The delivered source directly shows the stated observation.",
+                },
+            }})
+        if role == "diagnosis.general" and self.calls == (3 if self.prior else 2) and not self.requested:
+            self.requested = True
+            targets = [{"device": "CE"}]
+            if not self.cli:
+                targets.append({"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                                "table": "loc_rib", "prefix": "10.10.10.0/24"})
+            return schema.model_validate({
+                **({} if self.prior else {"hypotheses": [{
+                    "ref": "H", "mechanism": self.proposition,
+                    "rationale": "Check what the captured CE output establishes.", "fault_targets": ["CE"],
+                }]}),
+                "action": {
+                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                    "question": self.proposition, "targets": targets,
+                },
+            })
+        turn = await super().propose(role, instructions, payload, schema)
+        if role != "diagnosis.general" or turn.action.kind != "CONCLUDE":
+            return turn
+        if self.assessment_ref is None:
+            self.assessment_ref = payload["feedback"].agent_assessment.basis_assessment_refs[0]
+        data = turn.model_dump(mode="json", exclude_unset=True)
+        data["hypotheses"] = [{
+            "ref": "H", "evidence_assessment": "SUPPORTED",
+            "supports": [{"meaning": self.proposition, "basis_ids": [self.assessment_ref]}],
+        }]
+        return schema.model_validate(data)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior", [False, True])
 async def test_direct_evidence_conclusion_persisted(tmp_path, prior):
-    model = DirectConclusionModel(prior=prior)
+    model = IndependentlyVerifiedConclusionModel(prior=prior)
     app, store = _app(tmp_path, model)
     outcome = await app.start(StartDiagnosisCommand(
         case_id="case:direct", scenario_id="scenario:direct", question="Does CE have the route?",
@@ -93,7 +156,7 @@ async def test_direct_evidence_conclusion_persisted(tmp_path, prior):
     ))
     assert outcome.status is CaseStatus.COMPLETED, outcome.diagnosis_trace[-8:]
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert "diagnosis.verifier" not in model.roles
+    assert "diagnosis.verifier" in model.roles
     with store.transaction(write=False) as tx:
         assert tx.get("case:direct").diagnosis_result == outcome.diagnosis_result
     turn = event_rows(outcome, "diagnosis_turn")[-1]
@@ -106,8 +169,8 @@ async def test_direct_evidence_conclusion_persisted(tmp_path, prior):
 
 
 @pytest.mark.asyncio
-async def test_raw_cli_evidence_can_conclude_without_verifier(tmp_path):
-    model = DirectConclusionModel(cli=True)
+async def test_raw_cli_evidence_can_close_after_independent_review(tmp_path):
+    model = IndependentlyVerifiedConclusionModel(cli=True)
     app, store = _app(tmp_path, model)
     outcome = await app.start(StartDiagnosisCommand(
         case_id="case:raw-direct", scenario_id="scenario:direct", question="Does CE have the route?",
@@ -115,7 +178,7 @@ async def test_raw_cli_evidence_can_conclude_without_verifier(tmp_path):
     ))
     assert outcome.status is CaseStatus.COMPLETED, outcome.diagnosis_trace[-8:]
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert "diagnosis.verifier" not in model.roles
+    assert "diagnosis.verifier" in model.roles
     with store.transaction(write=False) as tx:
         assert tx.evidence("case:raw-direct")[0].fact["kind"] == "raw_cli"
 

@@ -115,6 +115,46 @@ class RelationProjection:
                 ).model_copy(deep=True)
         return None
 
+    def topology_groups(
+        self, *, mode: str, device: str | None, relation_type: str | None,
+        historical: bool, offset: int, relation_ref: str | None,
+    ) -> tuple[StructuralRelationGroup, ...]:
+        def matches(group: ProjectedGroup) -> bool:
+            left, right = group.summary.source_object, group.summary.target_object
+            if device and not any(
+                endpoint.identity.get(key, "").upper() == device
+                for endpoint in (left, right) for key in ("device", "reported_device")
+            ):
+                return False
+            kind = group.summary.relation_type
+            spec = RELATION_SPECS.get(kind)
+            if mode == "GET_NEIGHBORS" and kind not in {
+                "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
+            }:
+                return False
+            if mode == "GET_DEPENDENCIES" and (
+                (spec is None or spec.kind.value != "CONFIG_DEPENDENCY")
+                and kind not in {"BGP_PEER_ON_DEVICE", "VRRP_INSTANCE_ON_INTERFACE",
+                                 "VLAN_CONFIGURED_ON_INTERFACE"}
+            ):
+                return False
+            return relation_type is None or kind == relation_type
+
+        if relation_ref:
+            detail = self.detail(relation_ref, offset)
+            return (detail,) if detail else ()
+        output = []
+        for group in islice((group for group in self.groups if matches(group) and (
+            historical or any(row.source.applicability is CURRENT for row in group.rows)
+        )), offset, offset + 13):
+            rows = group.rows if historical else tuple(
+                row for row in group.rows if row.source.applicability is CURRENT
+            )
+            output.append(summarize_group(
+                rows, group.summary.conflicting_relation_refs, group.summary.compositions,
+            ))
+        return tuple(output)
+
     def inventory(
         self,
         *,
@@ -148,6 +188,13 @@ class RelationProjection:
         )
 
 
+def object_within_devices(endpoint: ObjectRef, devices: frozenset[str]) -> bool:
+    return all(
+        value.upper() in devices for key, value in endpoint.identity.items()
+        if key in {"device", "reported_device", "reporter", "source_device", "target_device"}
+    )
+
+
 def project_relations(
     *,
     view: NetworkContextView,
@@ -160,6 +207,7 @@ def project_relations(
     inventories: Sequence[AttestedInventory] = (),
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     permits: Callable[[ObservationRecord], bool] | None = None,
+    devices: frozenset[str] | None = None,
     invalidations: Callable[[str], Sequence[EvidenceInvalidation]] | None = None,
     evaluated_at: datetime | None = None,
 ) -> RelationProjection:
@@ -494,6 +542,16 @@ def project_relations(
                     observation=root,
                 )
             )
+
+    if devices is not None:
+        rows = [
+            row for row in rows
+            if all(object_within_devices(endpoint, devices) for endpoint in (
+                row.left, row.right,
+                *((row.source.candidate.source_object, row.source.candidate.target_object)
+                  if row.source.candidate else ()),
+            ))
+        ]
 
     usable_evidence = (
         row

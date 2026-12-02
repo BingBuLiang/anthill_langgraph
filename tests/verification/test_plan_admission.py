@@ -618,7 +618,7 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
     from typing import cast
 
     from fixtures.config_evidence import sample_config_payload
-    from pydantic import BaseModel
+    from native_tool_fixture import native_call, native_payload
 
     from anthill.case.context_pack import ContextPack
     from anthill.case.orchestration.verification_host import VerificationHost
@@ -669,10 +669,8 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
     seen = []
 
     class Model:
-        async def propose[T: BaseModel](
-            self, role: str, instructions: str, payload: object, schema: type[T],
-        ) -> T:
-            assert isinstance(payload, dict)
+        async def propose_tools(self, role, instructions, messages, tools):
+            payload = native_payload(messages)
             assert role == "diagnosis.verifier"
             assert "For this experiment" not in instructions
             (capability,) = [
@@ -684,8 +682,8 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
             assert semantics["confirmation"] == "AWAITING_ATTESTATION"
             assert semantics["afi_safi"] == ["ipv4"]
             assert semantics["stages"] == ["bgp_import"]
-            assert payload["progress"].obligations == ()
-            return schema.model_validate({"action": {"kind": "EVALUATE", "claims": [policy()]}})
+            assert payload["progress"]["obligations"] == []
+            return native_call("evaluate", {"claims": [policy()]})
 
     context = Mock(spec=ContextPack)
     context.model_dump.return_value = {}

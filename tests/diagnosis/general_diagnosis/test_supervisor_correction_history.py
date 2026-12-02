@@ -170,7 +170,7 @@ async def test_missing_access_is_host_failure_without_retry():
 def test_span_feedback_only_discloses_authorized_retained_spans():
     turn = SimpleNamespace(
         hypotheses=(SimpleNamespace(ref="h1", span_refs=("invalid",)),),
-        candidate_interpretations=(), verify_call=None,
+        candidate_interpretations=(), verification_goal=None,
     )
     context = SimpleNamespace(
         evidence_summary=(),
@@ -195,7 +195,7 @@ def test_span_feedback_classifies_only_evidence_in_model_snapshot():
     turn = SimpleNamespace(
         hypotheses=(SimpleNamespace(ref="h1", span_refs=("current", "stale", "hidden", "unknown")),),
         candidate_interpretations=(SimpleNamespace(ref="ci", span_refs=("inactive",)),),
-        verify_call=None,
+        verification_goal=None,
     )
     context = SimpleNamespace(
         evidence_summary=(evidence("current"), evidence("stale", epoch=EpochMatch.MISMATCH),

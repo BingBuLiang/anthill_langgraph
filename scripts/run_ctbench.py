@@ -77,10 +77,17 @@ class CTBenchModel(OpenAIStructuredModel):
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T],
     ) -> T:
+        return await super().propose(
+            role, instructions + self._replay_guidance, payload, schema,
+        )
+
+    async def propose_tools(
+        self, role: str, instructions: str, messages: list[dict], tools: list[dict],
+    ) -> dict:
         call = verification_model_call.get() if role == "diagnosis.verifier" else None
         if call is None:
-            return await super().propose(
-                role, instructions + self._replay_guidance, payload, schema,
+            return await super().propose_tools(
+                role, instructions + self._replay_guidance, messages, tools,
             )
         original = call.instructions
 
@@ -89,7 +96,7 @@ class CTBenchModel(OpenAIStructuredModel):
 
         call.instructions = instructions_for_replay
         try:
-            return await super().propose(role, instructions, payload, schema)
+            return await super().propose_tools(role, instructions, messages, tools)
         finally:
             call.instructions = original
 

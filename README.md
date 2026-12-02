@@ -113,30 +113,12 @@ Supervisor 直接调用 Verifier。Host 审查目标、约束读取并提交结�
 当前 L4 实时验证覆盖精确 BGP Loc-RIB 前缀和已知邻居会话状态。遇到通告、策略绑定或
 策略求值等能力缺口时，诊断可能返回 `ABSTAINED`，并记录已验证的信息和剩余问题。
 
-## 从注册表创建独立 Agents SDK 实例
+## 模型后端
 
-安装可选依赖 `uv sync --extra agents`。使用仓库根目录的 `.env` 时，设置
-`OPENAI_API_KEY` 和 `OPENAI_BASE_URL`，再运行下面的代码。三种角色默认使用
-`deepseek-flash`。切换模型时可传入 `registry.blueprint(role_id, model="模型 ID")`。
-
-```python
-from dotenv import load_dotenv
-
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
-
-load_dotenv(".env")
-registry = AgentRoleRegistry.from_package()
-factory = OpenAIAgentsFactory()
-scoping = factory.build(registry.blueprint("diagnosis.scoping"))
-general = factory.build(registry.blueprint("diagnosis.general"))
-verifier = factory.build(registry.blueprint("diagnosis.verifier"))
-```
-
-注册表读取 `src/anthill/diagnosis/agents/definitions/` 顶层的 TOML，每份配置通过
-`prompt_file` 引用同目录的 Markdown 全文。子目录发布后可通过
-`AgentRoleRegistry.from_package(subdirectory="proposed_repair")` 单独加载。
-这段代码只构造 SDK 实例。角色预算保存在蓝图中，供执行层设置运行限制。
+使用 `uv sync --extra agents` 安装 OpenAI SDK。在 `.env` 中设置
+`OPENAI_API_KEY` 和 `OPENAI_BASE_URL` 后，通过 `diagnose --live-agents` 启动。
+角色定义由 `AgentRoleRegistry` 从 `src/anthill/diagnosis/agents/definitions/`
+加载。调查阶段通过 SDK 发送原生工具定义，Scoping 的任务解释使用单次结构化输出。
 
 ## 接入已部署的 Containerlab 实验
 

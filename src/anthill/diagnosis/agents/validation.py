@@ -162,7 +162,7 @@ def _safe_value_error_message(issue: dict, path: str) -> str:
 
 
 def validation_detail(
-    exc: ValidationError, schema: JsonValue = None,
+    exc: ValidationError, schema: JsonValue = None, *, redact_unknown: bool = False,
 ) -> tuple[dict[str, JsonValue], ...]:
     names, literals = schema_vocabulary(schema)
     public_labels = names | literals
@@ -181,7 +181,7 @@ def validation_detail(
                     known_host_field = (
                         path == "verify_hypothesis.goal" and item in VerificationGoal.model_fields
                     )
-                    safe_identifier = bool(_SAFE_KEY_RE.fullmatch(item))
+                    safe_identifier = not redact_unknown and bool(_SAFE_KEY_RE.fullmatch(item))
                     extra_field = item if (item in names or known_host_field or safe_identifier) else None
                     name = extra_field or "<extra>"
                 elif public_labels:
@@ -210,7 +210,7 @@ def validation_detail(
             safe_tag = (
                 raw_tag
                 if isinstance(raw_tag, str)
-                and (_SAFE_TAG_RE.fullmatch(raw_tag) or raw_tag in allowed_tags)
+                and ((not redact_unknown and _SAFE_TAG_RE.fullmatch(raw_tag)) or raw_tag in allowed_tags)
                 else None
             )
             tag_note = f"Invalid type '{safe_tag}'. " if safe_tag else ""
@@ -242,11 +242,22 @@ def validation_detail(
         elif error_type == "literal_error" and isinstance(expected := context.get("expected"), str):
             message = f"Use one of the allowed values for '{path}': {expected}."
             constraint = error_type
+        elif error_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:
+            bound, direction = {
+                "greater_than_equal": ("ge", "at least"), "less_than_equal": ("le", "at most"),
+                "greater_than": ("gt", "greater than"), "less_than": ("lt", "less than"),
+            }[error_type]
+            limit = context.get(bound)
+            constraint = f"{bound}={limit}"
+            message = f"Supply a number {direction} {limit}."
         elif error_type.startswith(_CUSTOM_PREFIXES):
             message = issue["msg"]  # Static templates from the proposal contracts.
             constraint = error_type
         elif error_type == "value_error":
-            message = _safe_value_error_message(issue, path)
+            message = (
+                f"Check field combinations and required values at '{path or '$'}'."
+                if redact_unknown else _safe_value_error_message(issue, path)
+            )
             constraint = error_type
         elif error_type in {"string_too_long", "too_long", "string_too_short", "too_short"}:
             upper = error_type.endswith("_long")

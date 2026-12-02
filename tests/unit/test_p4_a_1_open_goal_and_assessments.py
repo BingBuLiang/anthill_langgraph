@@ -31,17 +31,16 @@ from anthill.contracts.goals import (
     EvaluateAction,
     GoalResolutionStatus,
     VerificationGoal,
+    VerificationGoalProposal,
     VerificationPurpose,
     VerificationTurnProposal,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import (
     FakeVerificationPlanner,
     ModelVerificationPlanner,
 )
-from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.fake import FakeReadGateway
@@ -192,12 +191,10 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
     assert goal.critical_unknown_refs == ()
     assert goal.hypothesis_refs == ("h-mtu",)
 
-    call = VerificationCall(
-        goal={
-            "question": goal.question,
-            "purpose": "CONFIRM_MECHANISM",
-            "hypothesis_refs": ["h-mtu"],
-        },
+    call = VerificationGoalProposal(
+        question=goal.question,
+        purpose="CONFIRM_MECHANISM",
+        hypothesis_refs=["h-mtu"],
         requested_operation=None,
         targets=[{"device": "CE"}],
     )
@@ -678,21 +675,16 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         case=case, scope=scope, goal=goal, has_span=lambda ref: ref == "span:ce-mtu"
     )
     seen_instructions: list[str] = []
-    seen_schemas: list[type[BaseModel]] = []
+    seen_schemas: list[dict] = []
 
-    class _CapturingModel(StructuredModel):
-        async def propose(
-            self,
-            role: str,
-            instructions: str,
-            payload: object,
-            schema: type[TModel],
-        ) -> TModel:
+    from native_tool_fixture import native_call
+
+    class _CapturingModel:
+        async def propose_tools(self, role, instructions, messages, tools):
             seen_instructions.append(instructions)
-            seen_schemas.append(schema)
-            return schema.model_validate(
-                {"action": {
-                    "kind": "EVALUATE",
+            seen_schemas.extend(tool["function"] for tool in tools)
+            return native_call("evaluate",
+                {
                     "assessments": [
                         {
                             "statement": "CE eth0 MTU is 1500.",
@@ -702,7 +694,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
                             "explanation": "Grounded in span:ce-mtu.",
                         }
                     ],
-                }}
+                }
             )
 
     from anthill.case.context import initial_case_context
@@ -743,9 +735,9 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert "Never invent observations, selectors, references, permissions, or conclusions" in prompt_text
     assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))
     assert "Skill knowledge" in prompt_text
-    assert seen_schemas[0] is VerificationTurnProposal
-    schema = VerificationTurnProposal.model_json_schema()
-    assert "assessments" in schema["$defs"]["EvaluateAction"]["properties"]
+    schema = next(row["parameters"] for row in seen_schemas if row["name"] == "evaluate")
+    assert "assessments" in schema["properties"]
+    assert "kind" not in schema["properties"]
     assert "span_refs" in schema["$defs"]["AssessmentPremise"]["properties"]
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1

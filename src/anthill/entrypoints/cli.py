@@ -199,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _doctor() -> int:
     r"""打印 Python 与关键依赖版本，用于快速确认环境。"""
     print(f"Python: {sys.version.split()[0]}")
-    for name in ("pydantic", "langgraph", "python-dotenv"):
+    for name in ("pydantic", "openai", "python-dotenv"):
         try:
             print(f"{name}: {version(name)}")
         except PackageNotFoundError:

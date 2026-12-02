@@ -28,21 +28,26 @@ from anthill.contracts.goals import (
     AssessmentStop,
     DiscoverBindingAction,
     EvaluateAction,
+    GoalAnalysis,
     GoalAssessment,
     GoalResolutionStatus,
     InspectEvidenceAction,
+    InterpretGoalAction,
     LoadSkillAction,
     ObligationStatus,
     ReadCliAction,
     ReadNetworkAction,
+    RequestDiscoveryAction,
     RetryObligationAction,
     StopAction,
     VerificationAssignment,
     VerificationObligation,
     VerificationReferenceIssue,
     VerificationReport,
+    VerificationTurnProposal,
 )
 from anthill.contracts.network import ReadRequest
+from anthill.contracts.scoping import ScopingResult, result_candidates
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
 from anthill.diagnosis.hypothesis_verification.planner import (
@@ -80,6 +85,7 @@ class HypothesisVerificationAgent:
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
+        request_discovery: Callable[[RequestDiscoveryAction], Awaitable[ScopingResult]] | None = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be positive")
@@ -93,6 +99,7 @@ class HypothesisVerificationAgent:
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
+        self._request_discovery = request_discovery
         self._planner = planner
         self._host = host
         self._gateway = gateway
@@ -141,9 +148,7 @@ class HypothesisVerificationAgent:
                     raise ContractViolation("EVIDENCE_ACCESS_UNAVAILABLE")
                 result = self._inspect_evidence(action.request)
                 if isinstance(result, str):
-                    resource = result.endswith("_EXHAUSTED") or result in {
-                        "MODEL_RAW_OUTPUT_NOT_AUTHORIZED", "OBSERVATION_OUTSIDE_ASSIGNMENT",
-                    }
+                    resource = result.endswith("_EXHAUSTED")
                     return None, result, False, resource
                 return None, None, not result, False
             if self._investigate is None:
@@ -151,7 +156,7 @@ class HypothesisVerificationAgent:
             async with timeout(self._host.remaining_seconds(assignment)):
                 return await self._investigate(action), None, False, False
         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-            return None, str(exc), False, isinstance(exc, (BudgetExceeded, PermissionDenied))
+            return None, str(exc), False, isinstance(exc, BudgetExceeded)
 
     def _evaluation_without_read(
         self, admission: PlanAdmissionResult, action: EvaluateAction,
@@ -514,7 +519,7 @@ class HypothesisVerificationAgent:
                     acquisition_gaps.add(feedback.error_code)
                 if feedback.status is not ObservationStatus.SUCCEEDED:
                     issue = feedback.error_code or feedback.status.value
-                    resource = feedback.status is ObservationStatus.PERMISSION_DENIED
+                    resource = False
             elif isinstance(feedback, str):
                 tracker.skill_loads += int(feedback == "LOADED")
                 tracker.skill_reuses += int(feedback == "REUSED")
@@ -597,16 +602,19 @@ class HypothesisVerificationAgent:
                     break
                 except ModelCallFailed as exc:
                     gaps.add(exc.code)
-                    stop = "PLANNER_MODEL_FAILED"
+                    stop = exc.code
                     break
                 except ValueError as exc:
                     gaps.add(str(exc))
                     stop = "INVALID_PLAN"
                     break
 
-                action = proposal.action
+                action = proposal.action if isinstance(proposal, VerificationTurnProposal) else proposal
+                invocation = getattr(self._planner, "last_invocation", None)
                 outcome = "INTERRUPTED"
                 acquisition_status = None
+                discovery_report = None
+                failure_stage = None
                 action_codes: set[str] = set()
                 material_before = material_progress()
                 rejects_before = rejected_evaluations
@@ -623,9 +631,18 @@ class HypothesisVerificationAgent:
                 try:
                     self._host.authorize_turn(assignment)
                     self._check_action_context()
-                    if proposal.goal_analysis is not None:
+                    goal_analysis = (
+                        action if isinstance(action, InterpretGoalAction)
+                        else proposal.goal_analysis if isinstance(proposal, VerificationTurnProposal)
+                        else None
+                    )
+                    if goal_analysis is not None:
                         try:
-                            self._host.admit_goal_analysis(assignment, proposal.goal_analysis)
+                            self._host.admit_goal_analysis(
+                                assignment, GoalAnalysis.model_validate(
+                                    goal_analysis.model_dump(exclude={"kind"}),
+                                ),
+                            )
                         except ContractViolation as exc:
                             analysis_outcome = "REJECTED"
                             analysis_error = str(exc)
@@ -641,6 +658,9 @@ class HypothesisVerificationAgent:
                             )
                             self._commit_verification_progress()
                             checkpoint()
+                    if isinstance(action, InterpretGoalAction):
+                        outcome = "REJECTED" if analysis_error else "ADMITTED"
+                        continue
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
@@ -649,9 +669,39 @@ class HypothesisVerificationAgent:
                         )
                         if issue:
                             action_codes.add(issue)
+                            failure_stage = (
+                                "TOOL_EXECUTION" if acquisition_status else
+                                "RESOURCE_EXHAUSTION" if issue.endswith("_EXHAUSTED") else
+                                "HOST_ADMISSION"
+                            )
                         if boundary:
                             stop = boundary
                             break
+                        continue
+
+                    if isinstance(action, RequestDiscoveryAction):
+                        try:
+                            if self._request_discovery is None:
+                                raise PermissionDenied("DISCOVER_UNAVAILABLE")
+                            report = await self._request_discovery(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
+                            action_codes.add(str(exc))
+                            failure_stage = (
+                                "RESOURCE_EXHAUSTION" if isinstance(exc, BudgetExceeded)
+                                else "DELEGATION_ADMISSION"
+                            )
+                            outcome = "REJECTED"
+                        else:
+                            outcome = "EXECUTED"
+                            discovery_report = {
+                                "primitive": "REPORT", "task_type": "DISCOVER",
+                                "delegation_id": report.delegation_id,
+                                "outcome": report.outcome, "stop_reason": report.stop_reason,
+                                "summary": report.summary, "unresolved": report.unresolved,
+                                "limitations": report.limitations,
+                                "relation_refs": [row.relation_id for row in report.relations],
+                                "candidate_refs": [ref for ref, _ in result_candidates(report)],
+                            }
                         continue
 
                     if isinstance(action, DiscoverBindingAction):
@@ -872,6 +922,19 @@ class HypothesisVerificationAgent:
                             rejected_evaluations += 1
                         evaluation_rejection_gaps.update(gaps - prior_gaps)
                         evaluation_rejection_gaps.update(action_codes)
+                    if note_result := getattr(self._planner, "note_action_result", None):
+                        note_result({
+                            "status": outcome,
+                            "acquisition_status": acquisition_status,
+                            **({"stage": failure_stage or "HOST_ADMISSION",
+                                "retryable": failure_stage != "RESOURCE_EXHAUSTION"}
+                               if outcome == "REJECTED" else {}),
+                            **({"discovery_report": discovery_report} if discovery_report else {}),
+                            "codes": sorted({
+                                code for value in action_codes
+                                if fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code := value.split(":")[0])
+                            }),
+                        })
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes
@@ -887,7 +950,7 @@ class HypothesisVerificationAgent:
                             "goal_id": goal.goal_id,
                             "assignment_ref": assignment.assignment_ref,
                             "round": rounds,
-                            "call_id": proposal._model_call_id,
+                            "call_id": invocation,
                             "action_kind": action.kind,
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,

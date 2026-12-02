@@ -222,7 +222,7 @@ async def test_batch_revalidates_calls_and_read_budget():
                 ]}
             responses = messages[-4:-1]
             assert [row["tool_call_id"] for row in responses] == ["unauthorized", "first", "second"]
-            assert "authorized" in json.loads(responses[0]["content"])["error"]
+            assert json.loads(responses[0]["content"])["code"] == "TOOL_NOT_ADMITTED"
             assert json.loads(responses[1]["content"])["status"] == "executed"
             assert json.loads(responses[2]["content"])["feedback"]["code"] == "NO_BUDGET"
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
@@ -243,14 +243,21 @@ async def test_batch_revalidates_calls_and_read_budget():
     assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
 
 
-async def test_batch_failure_and_return_stops_later_calls():
+async def test_batch_report_must_be_last_and_invalid_batch_executes_nothing():
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
-            def call(id, name, args):
-                return {"id": id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
-            return {"role": "assistant", "tool_calls": [call("failure", "read_network", READ),
-                call("done", "return_result", {"unresolved": ["Peer"]}),
-                call("after", "read_network", READ)]}
+            def call(call_id, name, args):
+                return {"id": call_id, "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)}}
+            report = call("done", "return_result", {"unresolved": ["Peer"]})
+            results = [row for row in messages if row["role"] == "tool"]
+            if results:
+                assert [row["tool_call_id"] for row in results] == ["first", "done", "after"]
+                assert all(json.loads(row["content"])["code"] == "REPORT_MUST_BE_LAST" for row in results)
+                return {"role": "assistant", "tool_calls": [report]}
+            return {"role": "assistant", "tool_calls": [
+                call("first", "read_network", READ), report, call("after", "read_network", READ),
+            ]}
 
     seen = []
     async def read(proposal):
@@ -258,7 +265,7 @@ async def test_batch_failure_and_return_stops_later_calls():
         return False, {"code": "READ_FAILED"}
 
     (returned, stop, calls), events = await exercise(context(), Model(), read)
-    assert seen == ["CE"] and stop == "RETURN_RESULT" and calls == 1
+    assert not seen and stop == "RETURN_RESULT" and calls == 2
     assert returned.unresolved == ("Peer",)
     assert [event[1]["status"] for event in events if event[0] == "scoping_turn"] == ["REJECTED", "ACCEPTED"]
 
@@ -480,12 +487,12 @@ async def test_unavailable_view_is_not_exposed_or_dispatched():
         assert "read_network" not in tool_names(tools)
         return "read_network", READ
     def finish(messages, tools):
-        assert "unavailable" in json.loads(messages[-2]["content"])["error"]
+        assert json.loads(messages[-2]["content"])["code"] == "TOOL_NOT_EXPOSED"
         return "return_result", {"unresolved": ["Peer state"], "limitations": ["View unavailable"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls), events = await exercise(context(operations={}), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("View unavailable",)
-    assert events[1][1]["reason"]["code"] == "SCOPING_INVALID_MODEL_OUTPUT"
+    assert events[1][1]["reason"]["code"] == "TOOL_NOT_EXPOSED"
 
 
 async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
@@ -494,7 +501,7 @@ async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
         assert schema["properties"]["device"]["enum"] == ["CE"]
         return "read_network", {**READ, "device": "ISP"}
     def finish(messages, tools):
-        assert "authorized" in json.loads(messages[-2]["content"])["error"]
+        assert json.loads(messages[-2]["content"])["code"] == "TOOL_NOT_ADMITTED"
         return "return_result", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls), _ = await exercise(context(), model, no_read)

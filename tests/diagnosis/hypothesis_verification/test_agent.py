@@ -25,7 +25,7 @@ from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )
-from anthill.diagnosis.hypothesis_verification.tool import VerificationWork, VerifyHypothesisTool
+from anthill.diagnosis.hypothesis_verification.tool import VerificationWork
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -95,10 +95,10 @@ async def test_cancellation_closes_resources_and_records_interruption():
     assignment = Mock()
     commit = Mock()
     started = Mock()
-    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, agent, commit, started))
+    work = VerificationWork(assignment, agent, commit, started)
 
     with pytest.raises(CancelledError) as caught:
-        await tool(Mock())
+        await work.run()
     assert caught.value is cancellation
     started.assert_called_once_with()
     close_evidence.assert_called_once_with()
@@ -116,10 +116,10 @@ async def test_interruption_commit_preserves_worker_exception(commit_fails):
     commit_error = OSError("checkpoint unavailable")
     commit = Mock(side_effect=commit_error if commit_fails else None)
     assignment = Mock()
-    tool = VerifyHypothesisTool(lambda _: VerificationWork(assignment, worker, commit))
+    work = VerificationWork(assignment, worker, commit)
 
     with pytest.raises(OSError if commit_fails else AssertionError) as caught:
-        await tool(Mock())
+        await work.run()
 
     assert caught.value is (commit_error if commit_fails else original)
     if commit_fails:
@@ -134,10 +134,10 @@ async def test_report_commit_failure_propagates_without_interruption_commit():
     report = Mock()
     worker.run = AsyncMock(return_value=report)
     commit = Mock(side_effect=OSError("report transaction failed"))
-    tool = VerifyHypothesisTool(lambda _: VerificationWork(Mock(), worker, commit))
+    work = VerificationWork(Mock(), worker, commit)
 
     with pytest.raises(OSError, match="report transaction failed"):
-        await tool(Mock())
+        await work.run()
     commit.assert_called_once_with(report, None)
 
 
@@ -625,7 +625,7 @@ async def test_only_decisive_claims_are_required() -> None:
 async def test_model_planner_repairs_references_and_recovers_authorized_timeout() -> None:
     from typing import cast
 
-    from pydantic import BaseModel
+    from native_tool_fixture import native_action, native_payload
 
     from anthill.case.context_pack import ContextPack
     from anthill.contracts.enums import ObservationStatus
@@ -648,11 +648,8 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
     recorded = []
 
     class Model:
-        async def propose[T: BaseModel](
-            self, role: str, instructions: str, payload: object, schema: type[T],
-        ) -> T:
-            assert isinstance(payload, dict)
-            inputs = payload
+        async def propose_tools(self, role, instructions, messages, tools):
+            inputs = native_payload(messages)
             assert role == "diagnosis.verifier"
             assert "For this experiment" not in instructions
             capabilities = {
@@ -692,20 +689,18 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
                     **proposal_template, "claim": {**invalid_claim, "predicate": "SET_CONTAINS"},
                 })
                 with pytest.raises(ValueError):
-                    schema.model_validate(raw)
-                return schema.model_validate({
-                    "action": {**raw["action"], "claims": raw["action"]["claims"][:1]},
-                })
+                    VerificationTurnProposal.model_validate(raw)
+                return native_action({**raw["action"], "claims": raw["action"]["claims"][:1]})
             elif len(progress_history) == 2:
-                assert progress.reference_issues[0].invalid_refs == ("forged-finding",)
+                assert progress["reference_issues"][0]["invalid_refs"] == ["forged-finding"]
             else:
-                (blocked,) = progress.obligations
-                assert blocked.status is ObligationStatus.BLOCKED
-                assert any(event.reason_code == "TIMEOUT" for event in blocked.transitions)
+                (blocked,) = progress["obligations"]
+                assert blocked["status"] == "BLOCKED"
+                assert any(event["reason_code"] == "TIMEOUT" for event in blocked["transitions"])
                 raw = {"action": {
-                    "kind": "RETRY_OBLIGATION", "obligation_refs": [blocked.obligation_id],
+                    "kind": "RETRY_OBLIGATION", "obligation_refs": [blocked["obligation_id"]],
                 }}
-            return schema.model_validate(raw)
+            return native_action(raw["action"])
 
     context = Mock(spec=ContextPack)
     context.model_dump.return_value = {}
@@ -732,7 +727,7 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
         ObservationStatus.TIMED_OUT, ObservationStatus.SUCCEEDED,
     ]
     (completed,) = report.obligations
-    assert completed.obligation_id == progress_history[-1].obligations[0].obligation_id
+    assert completed.obligation_id == progress_history[-1]["obligations"][0]["obligation_id"]
     assert completed.finding_ref in report.current_finding_refs
     assert completed.status is ObligationStatus.DISCHARGED
     assert {"ADMITTED", "TIMEOUT", "RETRY_STARTED", "CURRENT_FINDING"} <= {

@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from anthill.contracts.evidence_access import (
-    GetRelationAction, ListRelationsAction, ReconstructPathAction,
+    QueryTopologyAction,
 )
 from anthill.contracts.scoping import (
     ScopingInspectEvidence,
@@ -41,14 +41,6 @@ class ScopingToolAvailability:
     skills_available: bool = False
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
-    path_available: bool = False
-
-
-_STRUCTURAL_TOOLS = {
-    "list_relations": (ListRelationsAction, "List available structural relations, optionally filtered by device or type."),
-    "get_relation": (GetRelationAction, "Inspect a structural relation and its sources."),
-    "reconstruct_path": (ReconstructPathAction, "Reconstruct a bounded structural path; this does not prove operational reachability."),
-}
 
 
 _TOOLS: dict[str, tuple[str, type[BaseModel], str]] = {
@@ -72,9 +64,7 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     if availability.evidence_available:
         names.add("inspect_evidence")
         if availability.relations_available:
-            names.update({"list_relations", "get_relation"})
-        if availability.path_available:
-            names.add("reconstruct_path")
+            names.add("query_topology")
     if availability.skills_available:
         names.add("load_skill")
     return names
@@ -120,14 +110,12 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": _compact_schema(schema),
         }})
-    for name, (model, description) in _STRUCTURAL_TOOLS.items():
-        if name not in enabled:
-            continue
-        schema = model.model_json_schema()
-        schema["properties"].pop("operation", None)
-        schema["required"] = [key for key in schema.get("required", []) if key != "operation"]
+    if "query_topology" in enabled:
+        schema = QueryTopologyAction.model_json_schema()
+        schema["properties"].pop("operation")
         definitions.append({"type": "function", "function": {
-            "name": name, "description": description, "parameters": _compact_schema(schema),
+            "name": "query_topology", "description": QueryTopologyAction.__doc__,
+            "parameters": _compact_schema(schema),
         }})
     return definitions
 
@@ -144,10 +132,10 @@ def scoping_native_action(
         raise ValueError(f"Scoping tool unavailable: {name}")
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
-    if name in _STRUCTURAL_TOOLS:
+    if name == "query_topology":
         if "operation" in arguments:
             raise ValueError("operation is supplied by the host")
-        request = _STRUCTURAL_TOOLS[name][0].model_validate({**arguments, "operation": name})
+        request = QueryTopologyAction.model_validate({**arguments, "operation": name})
         return ScopingInspectEvidence.model_validate({
             "kind": "INSPECT_EVIDENCE", "request": request.model_dump(),
         })

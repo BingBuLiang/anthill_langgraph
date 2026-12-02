@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from json import dumps, loads
 from math import isfinite
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.evidence_access import EvidenceAccess
@@ -26,6 +26,15 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.native_tools import (
+    argument_failure,
+    error_result,
+    exposed_tools,
+    tool_arguments,
+    tool_calls,
+    tool_failure,
+    tool_result,
+)
 from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
@@ -272,9 +281,20 @@ async def investigate_structure(
     audit: Callable[[str, dict[str, JsonValue]], None],
     limits: InitialScopingLimits | None = None,
     check_retry: Callable[[], None] = lambda: None,
+    charge_model_call: Callable[[], None] | None = None,
+    remaining_reads: Callable[[], int] | None = None,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
+
+    def reads_available() -> int:
+        if remaining_reads is not None:
+            return max(0, remaining_reads())
+        return min(
+            max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
+            max(0, max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads)),
+        )
+
     devices = {name.upper() for name in goal.boundary_devices}
     no_progress = accesses = calls = 0
     feedback: JsonValue | None = None
@@ -301,10 +321,7 @@ async def investigate_structure(
         prepared = access.take_feedback() if access else None
         if prepared is not None:
             context = context.model_copy(update={"evidence_access_feedback": prepared})
-        reads_left = min(
-            max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
-            max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads),
-        )
+        reads_left = reads_available()
         accesses_left = min(
             access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
             max_accesses - accesses,
@@ -361,7 +378,6 @@ async def investigate_structure(
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left > 0,
                     relations_available=bool(access and getattr(access, "relations", None) is not None),
-                    path_available=bool(access and getattr(access, "path_query", None) is not None),
                     skills_available=True,
                 )
                 # Preserve the complete latest tool exchange, including parallel calls.
@@ -404,6 +420,9 @@ async def investigate_structure(
                                                for item in row.get("windows", [])]}
                         for _, state in pending_tool_deliveries:
                             access.deliver_detached(state, invocation, sent=windows)
+                        for row in batch:
+                            if row.get("operation") == "query_topology":
+                                access.delivered(row, invocation)
                     sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
                     delivered_context = context.model_copy(update={"evidence_summary": tuple(
@@ -478,24 +497,34 @@ async def investigate_structure(
                             wire[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                     return wire
 
-                delivery = ModelDelivery(SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1)
+                delivery = ModelDelivery(
+                    SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
+                    charge=charge_model_call,
+                )
+                tools = scoping_native_tools(availability)
                 assistant = await invoke_with_delivery(
-                    agent.propose_tools(messages, scoping_native_tools(availability)),
+                    agent.propose_tools(messages, tools),
                     delivery, messages, managed=getattr(agent, "manages_model_delivery", False),
                     native=True,
                 )
                 pending_tool_deliveries = []
                 pending_hints = []
-                assistant_message = assistant
-                messages.append(assistant_message)
-                tool_calls = assistant.get("tool_calls") or []
-                if not isinstance(tool_calls, list) or not tool_calls:
-                    messages.pop()
-                    raise ModelCallFailed("INVALID_MODEL_OUTPUT: expected tool calls")
-                ids = [item.get("id") if isinstance(item, dict) else None for item in tool_calls]
-                if any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids):
-                    messages.pop()
-                    raise ModelCallFailed("INVALID_MODEL_OUTPUT: missing or duplicate tool call id")
+                calls_in_response = tool_calls(assistant)
+                messages.append(assistant)
+                exposed = exposed_tools(tools)
+                try:
+                    parsed = [tool_arguments(call, exposed) for call in calls_in_response]
+                    if any(name == "return_result" for name, _ in parsed[:-1]):
+                        raise tool_failure(
+                            "REPORT_MUST_BE_LAST", "tool_calls", "Put the Scoping report last in the batch.",
+                        )
+                except ModelCallFailed as exc:
+                    messages.extend(tool_result(call["id"], error_result(exc)) for call in calls_in_response)
+                    audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": error_result(exc)})
+                    no_progress += 1
+                    if no_progress >= max_no_progress:
+                        return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
+                    continue
         except TimeoutError:
             return None, "SCOPING_DEADLINE", calls
         except BudgetExceeded:
@@ -504,7 +533,7 @@ async def investigate_structure(
             if str(exc) == "LLM_CASE_DEADLINE":
                 return None, "SCOPING_DEADLINE", calls
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
-                return None, "SCOPING_MODEL_FAILED", calls
+                return None, exc.code, calls
             # The request may have reached the model even if its response was malformed.
             # Never replay sensitive tool content on a subsequent request.
             for message in messages:
@@ -526,18 +555,14 @@ async def investigate_structure(
             continue
         delivered_spans = ({span.span_id for span in access.spans(limit=None)
                             if access.delivered_span(span.span_id, substantive=True)} if access else set())
-        exposed_availability = availability
         batch_echo_bytes = 0
-        for tool_call in tool_calls:
+        for tool_call, (name, arguments) in zip(calls_in_response, parsed, strict=True):
             if seconds() <= 0:
                 return None, "SCOPING_DEADLINE", calls
             tool_id = tool_call["id"]
             context = pack()
             operations = context.authorized_investigation.get("network_read_operations_by_device", {})
-            reads_left = min(
-                max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
-                max(0, max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads)),
-            )
+            reads_left = reads_available()
             accesses_left = min(
                 access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
                 max(0, max_accesses - accesses),
@@ -550,7 +575,6 @@ async def investigate_structure(
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                 evidence_available=accesses_left > 0, skills_available=True,
                 relations_available=bool(access and getattr(access, "relations", None) is not None),
-                path_available=bool(access and getattr(access, "path_query", None) is not None),
             )
             progress = False
             feedback = None
@@ -558,24 +582,23 @@ async def investigate_structure(
             auto_state = None
             observation_id = None
             try:
-                function = tool_call.get("function")
-                if tool_call.get("type") != "function" or not isinstance(function, dict):
-                    raise ValueError("Invalid tool call type or function")
-                arguments = loads(function.get("arguments", ""))
-                if not isinstance(arguments, dict):
-                    raise ValueError("Tool arguments must be an object")
                 summary = arguments.get("summary")
-                if (function.get("name") == "return_result" and isinstance(summary, str)
+                if (name == "return_result" and isinstance(summary, str)
                         and len(summary) > SCOPING_SUMMARY_MAX):
                     logger.warning("Scoping summary truncated from %d to %d characters", len(summary), SCOPING_SUMMARY_MAX)
                     audit("scoping_warning", {"code": "SCOPING_SUMMARY_TRUNCATED", "original_length": len(summary), "limit": SCOPING_SUMMARY_MAX})
                     arguments = {**arguments, "summary": summary.strip()[:SCOPING_SUMMARY_MAX]}
-                scoping_native_action(function.get("name", ""), arguments, exposed_availability)
-                turn = scoping_native_action(function.get("name", ""), arguments, availability)
-            except (ValueError, TypeError) as exc:
-                feedback = _scoping_issue("SCOPING_INVALID_MODEL_OUTPUT", reason=str(exc))
-                messages.append({"role": "tool", "tool_call_id": tool_id,
-                                 "content": dumps({"error": str(exc)})})
+                turn = scoping_native_action(name, arguments, availability)
+            except (ValidationError, ValueError) as exc:
+                schema = next(tool["function"]["parameters"] for tool in tools
+                              if tool["function"]["name"] == name)
+                failure = (
+                    argument_failure(exc, schema) if isinstance(exc, ValidationError)
+                    else tool_failure("TOOL_NOT_ADMITTED", "$", "Check current Scoping permissions.",
+                                      stage="HOST_ADMISSION")
+                )
+                feedback = _scoping_issue(failure.code, reason=str(failure), detail=list(failure.detail))
+                messages.append(tool_result(tool_id, error_result(failure)))
                 audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
                 no_progress += 1
                 if no_progress >= max_no_progress:

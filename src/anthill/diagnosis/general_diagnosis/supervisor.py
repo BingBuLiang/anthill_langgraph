@@ -11,7 +11,6 @@ from pydantic_core import PydanticCustomError
 
 from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextPack, EpochMatch, HypothesisBasis
 from anthill.contracts.diagnosis import (
     AlternativeJudgment,
@@ -30,6 +29,8 @@ from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.goals import (
     EvidenceAssessment,
     ProposalText,
+    ScopingProposal,
+    VerificationGoalProposal,
     VerificationPurpose,
     VerificationReport,
     _AssessmentGoal,
@@ -46,7 +47,6 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
     _compact_context_capabilities,
 )
-from anthill.diagnosis.hypothesis_verification.tool import VerificationCall
 
 
 def _compact_verification_feedback(feedback: object) -> object:
@@ -321,18 +321,22 @@ class QuestionDisposition(StrictModel):
 
 class UpdateHypothesesAction(StrictModel):
     kind: Literal["UPDATE_HYPOTHESES"] = "UPDATE_HYPOTHESES"
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4, exclude=True)
 
 
 class UpdateCriticalUnknownsAction(StrictModel):
     kind: Literal["UPDATE_CRITICAL_UNKNOWNS"] = "UPDATE_CRITICAL_UNKNOWNS"
+    critical_unknowns: tuple[CriticalUnknown, ...] = Field(default=(), max_length=6, exclude=True)
 
 
 class UpdateInterpretationsAction(StrictModel):
     kind: Literal["UPDATE_INTERPRETATIONS"] = "UPDATE_INTERPRETATIONS"
+    candidate_interpretations: tuple[CandidateInterpretation, ...] = Field(default=(), max_length=8, exclude=True)
 
 
 class UpdateQuestionDispositionsAction(StrictModel):
     kind: Literal["UPDATE_QUESTION_DISPOSITIONS"] = "UPDATE_QUESTION_DISPOSITIONS"
+    question_dispositions: tuple[QuestionDisposition, ...] = Field(default=(), max_length=6, exclude=True)
 
 
 class ReassessAction(StrictModel):
@@ -357,13 +361,6 @@ class InspectEvidenceDiagnosisAction(StrictModel):
 class LoadSkillDiagnosisAction(StrictModel):
     kind: Literal["LOAD_SKILL"] = "LOAD_SKILL"
     request: SkillLoadProposal
-
-
-class ScopingProposal(StrictModel):
-    objective: ProposalText = Field(max_length=600)
-    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
-    structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
-    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
 
 
 class DelegateScopingAction(StrictModel):
@@ -575,11 +572,6 @@ class _DiagnosisTurnBase(StrictModel):
     def stop_reason(self) -> str | None:
         return self.action.reason if isinstance(self.action, AbstainAction) else None
 
-    @property
-    def verify_call(self) -> VerificationCall | None:
-        return None
-
-
     @model_validator(mode="after")
     def validate_refs(self) -> Self:
         for field, items in (
@@ -600,11 +592,7 @@ class DiagnosisTurn(_DiagnosisTurnBase):
 
     hypotheses: tuple[Hypothesis, ...] = Field(default=(), max_length=4)
     decision_proposal: DiagnosisDecisionProposal | None = None
-    bound_verification_call: VerificationCall | None = None
-
-    @property
-    def verify_call(self) -> VerificationCall | None:
-        return self.bound_verification_call
+    verification_goal: VerificationGoalProposal | None = None
 
 
 class DiagnosisProposal(_DiagnosisTurnBase):
@@ -620,7 +608,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
 
 VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ReviseScopeAction], Awaitable[str]]
-ReviewTurn = Callable[[DiagnosisProposal, int, str | None], JsonValue | None]
+ReviewTurn = Callable[[DiagnosisAction | DiagnosisProposal, int, str | None], JsonValue | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,6 +616,7 @@ class DiagnosisStop:
     code: str
     reason: str
     decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
+    failure_stage: str | None = None
 
 
 def hypothesis_basis_sets(
@@ -657,7 +646,7 @@ def invalid_hypothesis_basis(
 
 
 def unavailable_hypothesis_basis(
-    proposal: DiagnosisProposal, context: ContextPack,
+    proposal: DiagnosisProposal | UpdateHypothesesAction, context: ContextPack,
     delivered_findings: Collection[str] | None,
 ) -> dict[str, list[str]]:
     if not proposal.hypotheses:
@@ -711,7 +700,7 @@ class GeneralDiagnosisAgent:
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
-        previous: DiagnosisProposal | None = None
+        previous: DiagnosisProposal | UpdateHypothesesAction | None = None
         native_exchange: list[dict] = []
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
@@ -870,14 +859,21 @@ class GeneralDiagnosisAgent:
                     assert isinstance(wire, dict)
                     return project(evidence_retry(wire, retry_id))
 
+                def confirm(current: dict, _results: tuple[dict, ...], call_id: str) -> None:
+                    nonlocal feedback
+                    evidence_delivered(current, call_id)
+                    sent = current.get("feedback")
+                    if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
+                        if sent.get("goal_id") == feedback.goal_id:
+                            feedback = None
+
                 delivery = ModelDelivery(
-                    "diagnosis.general", invocation,
-                    lambda current, _, call_id: evidence_delivered(current, call_id),
+                    "diagnosis.general", invocation, confirm,
                     retry=retry if evidence_retry is not None else None,
                 )
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
-                        diagnosis_native_proposal,
+                        diagnosis_native_action,
                         diagnosis_native_tools,
                     )
                     payload["context_pack"] = _compact_diagnosis_view(
@@ -895,26 +891,24 @@ class GeneralDiagnosisAgent:
                         delivery, messages, managed=managed, native=True,
                     )
                     native_exchange = []
-                    calls = message.get("tool_calls") if isinstance(message, dict) else None
-                    if isinstance(calls, list):
-                        ids = [call.get("id") if isinstance(call, dict) else None for call in calls]
-                        if ids and all(isinstance(item, str) and item for item in ids) and len(
-                            set(ids)
-                        ) == len(ids):
-                            native_exchange = [
-                                {"role": "user", "content": "Previous diagnosis turn."}, message, *[
-                                {"role": "tool", "tool_call_id": call_id, "content": ""}
-                                for call_id in ids
-                            ]]
+                    from anthill.diagnosis.agents.native_tools import (
+                        error_result,
+                        tool_calls,
+                        tool_result,
+                    )
+                    calls = tool_calls(message)
                     try:
-                        turn = diagnosis_native_proposal(message, tools)
+                        turn = diagnosis_native_action(message, tools)
                     except ModelCallFailed as exc:
-                        for receipt in native_exchange[2:]:
-                            receipt["content"] = to_json({
-                                "status": "rejected", "reason": str(exc),
-                                **({"detail": list(exc.detail)} if exc.detail else {}),
-                            }).decode()
+                        native_exchange = [
+                            {"role": "user", "content": "Previous diagnosis action."}, message,
+                            *(tool_result(item["id"], error_result(exc)) for item in calls),
+                        ]
                         raise
+                    native_exchange = [
+                        {"role": "user", "content": "Previous diagnosis action."}, message,
+                        tool_result(calls[0]["id"], {}),
+                    ]
                 else:
                     turn = await invoke_with_delivery(
                         self._model.propose(
@@ -926,7 +920,7 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
             except ModelCallFailed as exc:
                 if str(exc).startswith("INVALID_MODEL_OUTPUT:"):
-                    admission_feedback = f"Repair the previous proposal. {exc}"
+                    admission_feedback = None if native_exchange else f"Correct the previous action. {exc}"
                     details = exc.detail or ({
                         "stage": "MODEL_SCHEMA_VALIDATION", "error_type": "INVALID_MODEL_OUTPUT",
                         "field_path": "$", "constraint": "output_schema",
@@ -937,14 +931,15 @@ class GeneralDiagnosisAgent:
                     continue
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
-                return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
+                return DiagnosisStop(exc.code, str(exc), failure_stage=exc.stage)
+            action = turn.action if isinstance(turn, DiagnosisProposal) else turn
             admission_feedback = review_turn(turn, revision, stop_code)
             if native_exchange:
                 from pydantic_core import to_json
                 receipt = {
                     "status": "rejected" if admission_feedback is not None else "admitted",
                     "committed": admission_feedback is None,
-                    "feedback": admission_feedback,
+                    "code": admission_feedback.get("code") if isinstance(admission_feedback, dict) else None,
                 }
                 for item in native_exchange[2:]:
                     item["content"] = to_json(receipt).decode()
@@ -972,16 +967,16 @@ class GeneralDiagnosisAgent:
                     "value": issue.get("value", issue.get("rejected_fault_targets", issue.get("invalid_refs"))),
                 }
                 candidate_key = None
-                if isinstance(turn.action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
-                    candidate_key = dumps(turn.action.request.model_dump(
+                if isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
+                    candidate_key = dumps(action.request.model_dump(
                         mode="json", include={"device", "operation", "scope", "args", "command"},
                     ), sort_keys=True)
-                if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
-                    candidate_key = dumps(turn.action.model_dump(
+                if isinstance(action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
+                    candidate_key = dumps(action.model_dump(
                         mode="json", include={"question_ref", "hypothesis_refs", "targets"},
                     ), sort_keys=True)
-                if isinstance(turn.action, ConcludeAction):
-                    candidate = turn.action
+                if isinstance(action, ConcludeAction):
+                    candidate = action
                     candidate_key = dumps({
                         "hypotheses": sorted(candidate.selected_hypotheses),
                         "anchors": sorted(
@@ -1003,7 +998,7 @@ class GeneralDiagnosisAgent:
                         ),
                     }, sort_keys=True)
                 if stop := reject(
-                    revision, (detail,), reason, stop_code, action_kind=turn.action.kind,
+                    revision, (detail,), reason, stop_code, action_kind=action.kind,
                     candidate_key=candidate_key,
                 ):
                     return stop
@@ -1017,8 +1012,7 @@ class GeneralDiagnosisAgent:
                 correction_history.clear()
                 consecutive_rejections = 0
                 repeat_counts.clear()
-            previous = turn
-            action = turn.action
+            previous = turn if isinstance(turn, (DiagnosisProposal, UpdateHypothesesAction)) else None
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
@@ -1064,6 +1058,6 @@ class GeneralDiagnosisAgent:
                 for item in native_exchange[2:]:
                     item["content"] = to_json({
                         "status": "admitted", "committed": True,
-                        "feedback": _compact_verification_feedback(feedback),
+                        **({"goal_id": feedback.goal_id} if isinstance(feedback, VerificationReport) else {}),
                     }).decode()
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

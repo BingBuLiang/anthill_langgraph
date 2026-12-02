@@ -203,6 +203,11 @@ async def run_diagnosis(
         relations=projector.read_relation_projection, query_path=projector.query_path,
     )
 
+    if session.access is not None:
+        session.access.topology_devices = lambda: frozenset(
+            device for device in session.scope.observation_targets if session.case.task.can_read(device)
+        )
+
     progress.known_context = progress.trusted_context(projector.pack())
 
     scoping_runner = ScopingRunner(
@@ -225,7 +230,7 @@ async def run_diagnosis(
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,
-            projector,
+            projector, scoping_runner,
         )
 
         stop = await GeneralDiagnosisAgent(model).run(

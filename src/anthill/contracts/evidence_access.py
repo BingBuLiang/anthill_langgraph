@@ -154,6 +154,37 @@ class ReconstructPathAction(StrictModel):
     path_goal: PathGoal | None = None
 
 
+class QueryTopologyAction(StrictModel):
+    """Look up committed or reported structural knowledge within the current scope."""
+    operation: Literal["query_topology"] = "query_topology"
+    mode: Literal[
+        "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
+        "FIND_PATH", "GET_RELATION_DETAIL",
+    ]
+    device: str | None = Field(default=None, max_length=120)
+    relation_type: str | None = Field(default=None, max_length=100)
+    relation_ref: str | None = Field(default=None, max_length=400)
+    path_goal: PathGoal | None = None
+    cursor: str | None = Field(default=None, max_length=80)
+    include_historical: bool = False
+
+    @model_validator(mode="after")
+    def validate_query(self) -> "QueryTopologyAction":
+        if (self.mode == "GET_RELATION_DETAIL") != bool(self.relation_ref):
+            raise ValueError("relation_ref is required only for GET_RELATION_DETAIL")
+        if (self.mode == "FIND_PATH") != (self.path_goal is not None):
+            raise ValueError("path_goal is required only for FIND_PATH")
+        if self.mode == "GET_NEIGHBORS" and not self.device:
+            raise ValueError("GET_NEIGHBORS requires a device")
+        if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL"} and (self.device or self.relation_type):
+            raise ValueError("Use the path goal or relation reference without extra filters")
+        if self.mode == "FIND_PATH" and (self.cursor or self.include_historical):
+            raise ValueError("FIND_PATH uses bounded current structural relationships")
+        if self.mode == "LIST_DEVICES" and (self.relation_type or self.include_historical):
+            raise ValueError("LIST_DEVICES accepts device and cursor filters")
+        return self
+
+
 class GetReasoningGraphAction(StrictModel):
     operation: Literal["get_reasoning_graph"] = "get_reasoning_graph"
     refs: tuple[ObservationId, ...] = Field(
@@ -173,7 +204,8 @@ EvidenceActionUnion = Annotated[
     | GetEvidenceAction
     | GetRelationAction
     | ListRelationsAction
-    | ReconstructPathAction,
+    | ReconstructPathAction
+    | QueryTopologyAction,
     Field(discriminator="operation"),
 ]
 

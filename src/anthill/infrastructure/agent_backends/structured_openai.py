@@ -1,4 +1,4 @@
-"""One bounded JSON-mode Chat Completions request per model proposal."""
+"""Bounded Chat Completions for structured output and native tool conversations."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, JsonValue, ValidationError
-from pydantic_core import to_json, to_jsonable_python
+from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
+from anthill.diagnosis.agents.native_tools import validate_tool_history
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
@@ -30,10 +30,6 @@ from anthill.diagnosis.agents.validation import validation_detail as _validation
 from anthill.diagnosis.general_diagnosis.supervisor import (
     _compact_diagnosis_view,
     _compact_verification_feedback,
-)
-from anthill.diagnosis.hypothesis_verification.planner import (
-    VerificationProgress,
-    _compact_assessment_records,
 )
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
@@ -136,39 +132,21 @@ def _escape_json_string_controls(raw: str) -> str:
     return "".join(result)
 
 
-def _parse_model_json(raw: str, *, repair_duplicate_keys: bool = False) -> tuple[str, str | None]:
-    """Accept complete JSON and apply the permitted repairs before schema validation."""
-    def parse(candidate: str) -> tuple[object, bool]:
-        duplicates = False
-
-        def last_value_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            nonlocal duplicates
-            obj = dict(pairs)
-            duplicates |= len(obj) != len(pairs)
-            return obj
-
-        value = json.loads(
-            candidate,
-            object_pairs_hook=last_value_object if repair_duplicate_keys else _unique_json_object,
-            parse_constant=_invalid_json_constant,
+def _parse_model_json(raw: str) -> tuple[str, str | None]:
+    """Accept one complete JSON object and apply bounded syntax repairs."""
+    def parse(candidate: str) -> object:
+        return json.loads(
+            candidate, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant,
         )
-        return value, duplicates
-
-    def repaired_json(candidate: str, value: object, duplicates: bool, kind: str | None) -> tuple[str, str | None]:
-        if duplicates:
-            return json.dumps(value, ensure_ascii=True), (
-                f"{kind}+DUPLICATE_KEY_LAST_VALUE" if kind else "DUPLICATE_KEY_LAST_VALUE"
-            )
-        return candidate, kind
 
     wrapper = re.fullmatch(r"[ \t\r\n]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t\r\n]*", raw, re.DOTALL)
     if wrapper is not None:
         raw = wrapper[1]
     try:
-        value, duplicates = parse(raw)
+        value = parse(raw)
         if not isinstance(value, dict):
             raise invalid_output((schema_issue("json_object_required", "$", "Return one JSON object."),))
-        return repaired_json(raw, value, duplicates, "CODE_FENCE" if wrapper else None)
+        return raw, "CODE_FENCE" if wrapper else None
     except RecursionError:
         raise invalid_output((schema_issue("json_invalid", "$", "JSON nesting is too deep."),)) from None
     except json.JSONDecodeError as original:
@@ -186,12 +164,12 @@ def _parse_model_json(raw: str, *, repair_duplicate_keys: bool = False) -> tuple
             candidates.append((_escape_json_string_controls(raw), "UNESCAPED_STRING_CONTROL"))
         for candidate, kind in candidates:
             try:
-                value, duplicates = parse(candidate)
+                value = parse(candidate)
                 if not isinstance(value, dict):
                     continue
             except (json.JSONDecodeError, RecursionError):
                 continue
-            return repaired_json(candidate, value, duplicates, kind)
+            return candidate, kind
         detail = schema_issue(
             "json_invalid", "$",
             "Return one complete JSON object with closed strings, arrays and objects.",
@@ -290,7 +268,8 @@ class OpenAIStructuredModel:
                 if (
                     exc.stage != "MODEL_TRANSPORT" or not exc.retryable
                     or (delivery is not None and delivery.confirmed)
-                    or attempt == retries or self.remaining_calls() <= 0
+                    or attempt == retries
+                    or ((delivery is None or delivery.charge is None) and self.remaining_calls() <= 0)
                     or self.remaining_seconds() <= delay
                 ):
                     raise
@@ -352,7 +331,6 @@ class OpenAIStructuredModel:
         confirming = False
         started = monotonic()
         raw = None
-        parsed_proposal = None
         json_repair_kind = None
         system = schema_json = ""
         content = b""
@@ -367,15 +345,6 @@ class OpenAIStructuredModel:
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
-                if (
-                    role == "diagnosis.verifier" and isinstance(payload, dict)
-                    and isinstance(payload.get("progress"), VerificationProgress)
-                ):
-                    progress_view = to_jsonable_python(payload["progress"])
-                    progress_view["admitted_assessments"] = _compact_assessment_records(
-                        progress_view["admitted_assessments"],
-                    )
-                    payload = {**payload, "progress": progress_view}
                 if role == "diagnosis.general" and isinstance(payload, dict):
                     context = payload.get("context_pack")
                     if isinstance(context, dict):
@@ -386,6 +355,8 @@ class OpenAIStructuredModel:
                             ),
                             "feedback": _compact_verification_feedback(payload.get("feedback")),
                         }
+                if tools is not None:
+                    validate_tool_history(payload)
                 content = to_json(payload)
                 wire_schema = _compact_schema(schema.model_json_schema()) if schema else tools
                 schema_json = json.dumps(wire_schema, separators=(",", ":"))
@@ -400,6 +371,9 @@ class OpenAIStructuredModel:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
                 quota = {BudgetResource.LLM_CALL: 1}
                 precharged = self._case_budget_bound and call is not None and call.precharged
+                if delivery is not None and delivery.role == role and delivery.charge is not None:
+                    delivery.charge()
+                    precharged = True
                 if not precharged:
                     self.budget.reserve(key, quota)
                     self.budget.commit(key, quota)
@@ -457,7 +431,7 @@ class OpenAIStructuredModel:
                     # Only OpenAI's documented endpoint is known to support this option.
                     # Other OpenAI-compatible providers may reject unknown parameters.
                     parallel_tool_calls=(
-                        False if tools is not None and role == "diagnosis.general"
+                        False if tools is not None and role in {"diagnosis.general", "diagnosis.verifier"}
                         and (self._base_url is None or urlsplit(self._base_url).hostname == "api.openai.com")
                         else NOT_GIVEN
                     ),
@@ -492,27 +466,26 @@ class OpenAIStructuredModel:
                 usage = _usage_tokens(completion_usage)
             raw = getattr(message, "content", None)
             if tools is not None:
-                if (choice is None or finish_reason not in {"stop", "tool_calls"}
-                        or getattr(choice.message, "refusal", None)
-                        or (finish_reason == "tool_calls" and not choice.message.tool_calls)):
+                if getattr(choice.message, "refusal", None) or finish_reason in {"length", "content_filter"}:
                     raise ModelCallFailed(
-                        "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
-                        retryable=finish_reason in {None, "stop"},
+                        "MODEL_TOOL_RESPONSE_INCOMPLETE",
+                        code="MODEL_TOOL_RESPONSE_INCOMPLETE", stage="TOOL_PROTOCOL",
                     )
-                outcome = "VALIDATED"
+                if isinstance(calls := getattr(message, "tool_calls", None), list) and len(calls) == 1:
+                    function = getattr(calls[0], "function", None)
+                    known = {tool["function"]["name"] for tool in tools}
+                    if getattr(function, "name", None) in known:
+                        action_kind = function.name
+                        raw = function.arguments
+                outcome = "RECEIVED"
                 return choice.message.model_dump(exclude_unset=True, exclude_none=True)
             if finish_reason != "stop" or not raw or getattr(choice.message, "refusal", None):
                 raise ModelCallFailed(
                     "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
                     retryable=finish_reason in {None, "stop"},
                 )
-            parsed_raw, json_repair_kind = _parse_model_json(
-                raw, repair_duplicate_keys=role == "diagnosis.verifier",
-            )
+            parsed_raw, json_repair_kind = _parse_model_json(raw)
             result = schema.model_validate(json.loads(parsed_raw))
-            if isinstance(result, VerificationTurnProposal):
-                action_kind = result.action.kind
-                parsed_proposal = result.model_dump(mode="json", exclude_unset=True)
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:
@@ -553,7 +526,7 @@ class OpenAIStructuredModel:
                 if self._debug is not None and role == "diagnosis.verifier":
                     debug = {"local_debug": self._debug.write_call(
                         binding, system, content, schema_json, raw,
-                        failure.detail if failure is not None else (), parsed_proposal,
+                        failure.detail if failure is not None else (),
                     )}
                 self._trace.append("llm_finished", {
                     **binding,

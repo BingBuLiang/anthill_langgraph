@@ -140,7 +140,7 @@ def finalize_diagnosis(
         CaseStatus.COMPLETED
         if session.formal_result is not None
         else CaseStatus.FAILED
-        if stop.code == "SUPERVISOR_MODEL_FAILED"
+        if stop.failure_stage is not None
         else CaseStatus.ABSTAINED
     )
 
@@ -383,6 +383,7 @@ def finalize_diagnosis(
             "reason": stop.reason,
             "status": status.value,
             "stop_code": stop.code,
+            **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
             "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": consecutive_rejections,

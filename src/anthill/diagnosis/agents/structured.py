@@ -49,6 +49,7 @@ class ModelDelivery:
     confirm: Callable[[dict, tuple[dict, ...], str], None]
     retry: Callable[[object, int], object] | None = None
     max_retries: int | None = None
+    charge: Callable[[], None] | None = None
     confirmed: bool = False
 
     def acknowledge(self, messages: Sequence[dict]) -> None:
@@ -160,7 +161,8 @@ class MeteredStructuredModel:
 
     @property
     def supports_native_tools(self) -> bool:
-        return callable(getattr(self._model, "propose_tools", None))
+        supported = getattr(self._model, "supports_native_tools", None)
+        return callable(getattr(self._model, "propose_tools", None)) if supported is None else supported
 
     async def propose_tools(
         self, role: str, instructions: str, messages: list[dict], tools: list[dict],
@@ -172,7 +174,16 @@ class MeteredStructuredModel:
         method = getattr(self._model, "propose_tools", None)
         if method is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
-        if self._native_budget is None:
+        call = verification_model_call.get() if role == "diagnosis.verifier" else None
+        if call is not None and self.manages_verification_dispatch:
+            call.project = self._model_payload
+        delivery = model_delivery.get()
+        delegated_charge = (
+            delivery.charge if delivery is not None and delivery.role == role else None
+        )
+        if self._native_budget is None and delegated_charge is not None:
+            delegated_charge()
+        elif self._native_budget is None and call is None:
             key = f"llm:{self._budget.used.get(BudgetResource.LLM_CALL, 0) + 1}"
             quota = {BudgetResource.LLM_CALL: 1}
             self._budget.reserve(key, quota)

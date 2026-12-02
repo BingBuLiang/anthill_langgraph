@@ -106,7 +106,17 @@ async def test_scoping_transport_failure_never_replays_sensitive_tool_result(mon
         **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
     trace = Trace()
     backend = OpenAIStructuredModel(trace, api_key="key", base_url="https://example.com", model="model")
-    messages = [{"role": "tool", "tool_call_id": "call", "content": "restricted text"}]
+    from native_tool_fixture import native_call
+
+    messages = [
+        native_call("read", {}, call_id="call"),
+        {"role": "tool", "tool_call_id": "call", "content": "restricted text"},
+    ]
+    with pytest.raises(ModelCallFailed, match="TOOL_RESULT_CORRELATION_INVALID"):
+        await backend.propose_tools(
+            "diagnosis.scoping", "instructions", [messages[0], {**messages[1], "tool_call_id": "wrong"}], [],
+        )
+    assert requests == []
     with pytest.raises(ModelCallFailed):
         await backend.propose_tools("diagnosis.scoping", "instructions", messages, [])
     assert len(requests) == 1

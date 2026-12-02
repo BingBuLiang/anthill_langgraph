@@ -7,8 +7,7 @@ from pathlib import Path
 from xml.etree.ElementTree import parse
 
 import pytest
-from test_direct_conclude_e2e import DirectConclusionModel
-from test_p4_a_1_vertical_slices import _app
+from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
@@ -137,6 +136,15 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
 
     async def propose_tools(self, role, _instructions, messages, tools):
         payload = json.loads(messages[-1]["content"])
+        if role == "diagnosis.general":
+            from native_tool_fixture import native_action
+
+            class Script:
+                @staticmethod
+                def model_validate(value):
+                    return native_action(value["action"])
+
+            return await propose(self, role, _instructions, payload, Script)
         assert role == "diagnosis.scoping"
         assert not payload["context_pack"].get("knowledge_slices")
         return {"role": "assistant", "content": None, "tool_calls": [{
@@ -226,15 +234,15 @@ def test_repair_only_stops_before_model_setup_without_completed_rca(
 async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
     case = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
 
-    class MissingFieldsFirst(DirectConclusionModel):
+    class MissingFieldsFirst(IndependentRouteModel):
         async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.general" and self.calls == 3:
+            if role == "diagnosis.general" and self.calls == 4:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "CTBENCH_ANSWER_FIELDS"
                 assert "fault_reason is required" in feedback["reason"]
             turn = await super().propose(role, instructions, payload, schema)
-            if role == "diagnosis.general" and self.calls == 4:
-                data = turn.model_dump(mode="json")
+            if role == "diagnosis.general" and self.calls == 5:
+                data = turn.model_dump(mode="json", exclude_unset=True)
                 data["action"]["anchors"][0].update({
                     "fault_reason": "INTERFACE IP ERROR", "fault_port": "Vlanif120",
                 })
@@ -252,7 +260,7 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
         requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert result.diagnosis_result is not None and model.calls == 4
+    assert result.diagnosis_result is not None and model.calls == 5
     assert runner._ctbench_answer(result.diagnosis_result, case.question) == (
         "CE;Vlanif120;interface IP error"
     )

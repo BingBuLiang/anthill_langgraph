@@ -5,7 +5,9 @@ import subprocess
 import sys
 
 import pytest
-from test_p4_a_1_vertical_slices import IMPORT_CONFIG, DirectRouteModel, _app, inspect_stdout
+from test_p4_a_1_vertical_slices import IMPORT_CONFIG, DirectRouteModel, IndependentRouteModel, _app, inspect_stdout
+
+from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -19,7 +21,7 @@ CASE = "case:p4a5-direct"
 
 @pytest.mark.asyncio
 async def test_direct_evidence_decision_survives_restart(tmp_path):
-    model = DirectRouteModel()
+    model = IndependentRouteModel()
     app, store = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
@@ -40,7 +42,7 @@ async def test_direct_evidence_decision_survives_restart(tmp_path):
     snapshot = await restarted.recover_diagnosis(CASE, current_epochs=epochs)
     assert snapshot["events"] == list(events)
     assert not snapshot["current_epistemic"]["verified_claims"]
-    assert not snapshot["current_epistemic"]["open_assessments"]
+    assert snapshot["current_epistemic"]["open_assessments"][0]["assessment"]["status"] == "SUPPORTED"
     process = subprocess.run(
         [sys.executable, "-c", """
 import asyncio, json, sys
@@ -76,7 +78,7 @@ print(json.dumps(asyncio.run(app.recover_diagnosis(
 async def test_identical_diagnosis_event_replay_rejects_conflicting_payload(tmp_path):
     from anthill.contracts.errors import ContractViolation
 
-    model = DirectRouteModel()
+    model = IndependentRouteModel()
     app, store = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
@@ -93,7 +95,7 @@ async def test_identical_diagnosis_event_replay_rejects_conflicting_payload(tmp_
         assert tx.diagnosis_events(CASE) == events
 
 
-class FourStateVerificationModel(DirectRouteModel):
+class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
     states = ("PROVISIONAL", "SUPPORTED", "REFUTED", "UNDETERMINED")
     proposition = "The route observation is sufficient to explain the CE symptom."
 
@@ -132,9 +134,9 @@ class FourStateVerificationModel(DirectRouteModel):
                 }
                 assessments = [local, direct]
             else:
-                prior = payload["progress"].admitted_assessments
-                premise = next(record for record in prior if not record.direct_goal_answer)
-                direct["requires_premise_refs"] = [premise.premise_id]
+                prior = payload["progress"]["admitted_assessments"]
+                premise = next(record for record in prior if not record["direct_goal_answer"])
+                direct["requires_premise_refs"] = [premise["premise_id"]]
                 assessments = [direct]
             return schema.model_validate({"action": {"kind": "EVALUATE", "assessments": assessments}})
         assert role == "diagnosis.general"
@@ -226,9 +228,9 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     nodes = {node["id"]: node for node in graph["nodes"] if node["kind"] == "assessment_record"}
     assert [nodes[row.assessment_id]["status"] for row in direct] == list(model.states)
     edges = {(edge["kind"], edge["source"], edge["target"]) for edge in graph["edges"]}
-    assert ("DEPENDS_ON", direct[-1].assessment_id, local.assessment_id) in edges
+    assert ("REQUIRES", direct[-1].assessment_id, local.assessment_id) in edges
     assert ("REVISED_FROM", direct[-1].assessment_id, direct[-2].assessment_id) in edges
-    assert ("DERIVED_FROM", direct[-1].assessment_id, model.evidence_id) in edges
+    assert ("GROUNDED_IN", direct[-1].assessment_id, model.evidence_id) in edges
 
     changed = await restarted.recover_diagnosis(
         CASE, current_epochs=epochs.model_copy(update={"config_epoch": "new-config"}),
@@ -250,7 +252,7 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
 async def test_previous_verification_checkpoint_is_rejected_without_rewriting_database(tmp_path):
     from anthill.contracts.errors import ContractViolation
 
-    app, store = _app(tmp_path, DirectRouteModel())
+    app, store = _app(tmp_path, IndependentRouteModel())
     result = await app.start(StartDiagnosisCommand(
         case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
         requested_read_devices=("CE", "ISP"),
@@ -273,11 +275,12 @@ async def test_previous_verification_checkpoint_is_rejected_without_rewriting_da
 async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, monkeypatch, final_state):
     import httpx
     import openai
-    from gda_fixtures import diagnosis_response
     from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _fake_docker
 
     from anthill.case.policies.resolution import HostPolicy
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+    from test_runtime_p01 import completion
+    from native_tool_fixture import native_action, native_call
 
     sdk_client = openai.AsyncOpenAI
     rows = []
@@ -290,8 +293,12 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
     def respond(request):
         nonlocal general, verifier, source_id
         wire = json.loads(request.content)
-        system, user = [row["content"] for row in wire["messages"]]
-        payload = json.loads(user)
+        messages = wire["messages"]
+        system = messages[0]["content"]
+        payload = json.loads(messages[-1]["content"])
+
+        def reply(name, arguments):
+            return completion(calls=native_call(name, arguments)["tool_calls"])
         rows.append((system, payload))
         if "Hypothesis Verification Agent" in system and system.startswith("# Hypothesis"):
             verifier += 1
@@ -300,6 +307,10 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
             assert option["scope"] == {key: target[key] for key in ("vrf", "afi_safi", "table")}
             assert option["args"] == {"prefix": target["prefix"]}
             if verifier == 1:
+                return reply("evaluate", '{"claims":[],"claims":[]}')
+            if verifier == 2:
+                [error] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+                assert error["detail"][0]["error_type"] == "duplicate_json_key"
                 content = {"action": {"kind": "EVALUATE", "assessments": [{
                     "assessment": "UNDETERMINED", "explanation": "No observation yet.",
                 }], "claims": [{
@@ -309,15 +320,13 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                               "scope": {"device": "CE"}, "args": {}},
                     "role": "AUXILIARY", "relevance": "Optionally check the local route.",
                 }]}}
-                content = json.dumps(content).replace('"kind": "EVALUATE"',
-                                                      '"kind": "STOP", "kind": "EVALUATE"', 1)
-            elif verifier == 2:
+            elif verifier == 3:
                 assert payload["progress"]["agent_assessment"]["status"] == "UNDETERMINED"
                 content = {"action": {"kind": "READ_NETWORK", "request": {
                     "device": option["device"], "operation": "READ_BGP_ROUTE",
                     "scope": option["scope"], "args": option["args"], "purpose": "Check the local route.",
                 }}}
-            elif verifier == 3:
+            elif verifier == 4:
                 [evidence] = payload["context"]["evidence_summary"]
                 assert "raw_text" not in evidence["fact"]
                 source_id = evidence["evidence_id"]
@@ -330,40 +339,39 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                                       "assessment": {"assessment": final_state, "basis_refs": [source_id],
                                                      "explanation": "The local route was checked.",
                                                      "limitations": ["Local RIB only."]}}}
-        elif system.startswith("# General Diagnosis Agent"):
+            action = content["action"]
+            return completion(calls=native_action(action)["tool_calls"])
+        if system.startswith("# General Diagnosis Agent"):
             general += 1
             if general == 1:
                 assert payload["decision_input"]["action_availability"]["VERIFY_OPEN"] == {
                     "available": True, "target_devices": ["CE"],
                 }
-                content = {"hypotheses": [{"ref": "H", "mechanism": "The routing view explains the symptom.",
-                                          "rationale": "Check the route."},
-                                          {"ref": "H2", "mechanism": "CE import policy suppresses the route.",
-                                           "rationale": "Policy can suppress an advertised prefix."}],
-                           "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
-                                      "question": "What does the local route observation establish?",
-                                      "expected_decision_impact": "Distinguish a missing route from a downstream problem.",
-                                      "targets": [target, {"device": "CE"}]}}
-            else:
+                return reply("update_hypotheses", {"hypotheses": [
+                    {"ref": "H", "mechanism": "The routing view explains the symptom.",
+                     "rationale": "Check the route."},
+                    {"ref": "H2", "mechanism": "CE import policy suppresses the route.",
+                     "rationale": "Policy can suppress an advertised prefix."},
+                ]})
+            if general == 2:
+                return reply("verify_open", {
+                    "hypothesis_refs": ["H"], "question": "What does the local route observation establish?",
+                    "expected_decision_impact": "Distinguish a missing route from a downstream problem.",
+                    "targets": [target, {"device": "CE"}],
+                })
+            if general == 3:
                 report = payload["feedback"]
                 assert report["agent_assessment"]["status"] == final_state
                 assert report["evidence_refs"] == [source_id]
                 assert report["stop_reason"] == "AGENT_STOPPED"
                 assert report["decision_impact"] == "Check the CE import configuration next."
                 assert payload["context_pack"]["reasoning_graph"]["nodes"]
-                content = {"hypotheses": [{"ref": "H2",
-                                          "rationale": report["decision_impact"]}],
-                           "action": {"kind": "ABSTAIN", "reason": "The broader mechanism remains open."}}
-            content = diagnosis_response(payload, content)
-        else:
-            assert "Scoping" in system
-            content = {"scope_prior": {"observation_targets": ["CE"]}}
-        return httpx.Response(200, json={
-            "id": "controlled", "object": "chat.completion", "created": 1, "model": "fixture",
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                "role": "assistant", "content": content if isinstance(content, str) else json.dumps(content),
-            }}],
-        })
+                return reply("update_hypotheses", {"hypotheses": [
+                    {"ref": "H2", "rationale": report["decision_impact"]},
+                ]})
+            return reply("abstain", {"reason": "The broader mechanism remains open."})
+        assert "Scoping" in system and "tools" not in wire
+        return completion(content={"scope_prior": {"observation_targets": ["CE"]}})
 
     def client(**kwargs):
         return sdk_client(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
@@ -384,12 +392,10 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
         requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert (general, verifier) == (2, 4)
-    repairs = [event["payload"] for event in result.diagnosis_trace
-               if event["kind"] == "llm_finished" and event["payload"].get("json_repaired")]
-    assert len(repairs) == 1
-    assert repairs[0]["json_repair_kind"] == "DUPLICATE_KEY_LAST_VALUE"
-    assert repairs[0]["action_kind"] == "EVALUATE"
+    assert (general, verifier) == (4, 5)
+    [error] = [event["payload"] for event in result.diagnosis_trace
+               if event["kind"] == "verification_model_failure"]
+    assert error["code"] == "duplicate_json_key"
     revised = next(row for row in result.context_pack.epistemic_state.hypotheses if row.ref == "H2")
     assert revised.rationale == "Check the CE import configuration next."
     with store.transaction(write=False) as tx:
@@ -412,10 +418,12 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
          "table": "loc_rib", "prefix": "10.10.10.0/24"},
     ]
 
-    class Model(DirectRouteModel):
+    class Model(ScriptedVerificationFixture, DirectRouteModel):
         verifier_calls = 0
         route_claim = None
         goal = None
+        policy_report = None
+        policy_window = None
 
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
@@ -455,6 +463,11 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                              "assessment": {"assessment": (
                                  "REFUTED" if is_policy and not policy_applies else "SUPPORTED"
                              ), "basis_refs": [evidence["evidence_id"]],
+                                 **({"hypothesis_relations": [{
+                                     "hypothesis_ref": "P",
+                                     "relation": "SUPPORTS" if policy_applies else "REFUTES",
+                                     "explanation": "The configured matching sequence determines the policy action.",
+                                 }]} if is_policy else {}),
                                             "explanation": "The delivered window contains the matching policy or route entry."}})
 
             self.calls += 1
@@ -465,7 +478,8 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                              "expected_decision_impact": "Distinguish total withdrawal from selective policy."},
                             hypotheses=[
                                 {"ref": "H", "mechanism": "Complete withdrawal", "rationale": "Possible source issue."},
-                                {"ref": "P", "mechanism": "Selective import policy", "rationale": "Possible import issue."},
+                                {"ref": "P", "mechanism": "Selective import policy",
+                                 "fault_targets": ["CE"], "rationale": "Possible import issue."},
                             ])
             if self.calls == 3:
                 report = payload["feedback"]
@@ -486,7 +500,9 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                                          "evidence_assessment": "REFUTED", "conflicts": [{
                                              "meaning": "A path was observed for the target.", "basis_ids": [self.route_claim],
                                          }]}])
-            report = payload["feedback"]
+            if self.calls == 5:
+                self.policy_report = payload["feedback"]
+            report = self.policy_report
             assert report.stop_reason == "AGENT_STOPPED" and report.goal_id != self.goal
             claim = report.agent_assessment.basis_assessment_refs[0]
             if not policy_applies:
@@ -498,9 +514,21 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
             assert report.decision_impact == "The deny sequence matches the prefix."
             config = next(row for row in pack["evidence_summary"] if row["evidence_id"] in report.evidence_refs)
             ref = config["evidence_id"]
+            if self.calls == 5:
+                return turn(inspect_stdout(config["observation_id"], "route-map"))
+            if self.calls == 6:
+                [self.policy_window, *_] = pack["evidence_access_feedback"]["windows"]
+                return turn({"kind": "INSPECT_EVIDENCE", "request": {
+                    "operation": "retain", "receipt_id": self.policy_window["receipt_id"],
+                }})
+            if self.calls == 7:
+                self.config_span = pack["evidence_access_feedback"]["span"]["span_id"]
+                route = next(row for row in pack["evidence_summary"] if row["evidence_id"] == self.evidence_id)
+                return turn(inspect_stdout(route["observation_id"], "10.10.10.0/24"))
             return turn({"kind": "CONCLUDE", "selected_hypotheses": ["P"],
                          "anchors": [{"hypothesis_ref": "P", "kind": "CONFIGURATION", "device": "CE",
                                       "localization": "CE import policy entry", "evidence_ref": ref,
+                                      "span_ref": self.config_span,
                                       "contribution": "IMPORT deny sequence 10 matches BLOCKED."}],
                          "causal_adequacy": {"rationale": "The applied import policy suppresses the matching path.",
                                              "evidence_refs": [ref]},
@@ -535,5 +563,5 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
     assert [row["investigation"]["physical_reads"] for row in reports] == [0, 1]
     reads = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
     assert len({row["observation_id"] for row in reads}) == 2
-    assert len({(row["observation_id"], row["start_byte"], row["end_byte"]) for row in reads}) == len(reads)
+    assert len({(row["actor"], row["observation_id"], row["start_byte"], row["end_byte"]) for row in reads}) == len(reads)
     assert not any(row["kind"] == "evidence_windows_carried" for row in events)

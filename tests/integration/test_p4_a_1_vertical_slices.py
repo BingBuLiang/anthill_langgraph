@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from gda_fixtures import validate_scripted_turn
 
+from native_tool_fixture import ScriptedVerificationFixture
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -160,16 +162,72 @@ class DirectRouteModel:
         }})
 
 
+class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
+    claim = None
+
+    async def propose(self, role, instructions, payload, schema):
+        if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
+            return await super().propose(role, instructions, payload, schema)
+        if role == "diagnosis.verifier":
+            self.roles.append(role)
+            evidence = payload["context"]["evidence_summary"][0]
+            if not self.claim:
+                self.claim = "inspected"
+                return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
+            return schema.model_validate({"action": {
+                "kind": "STOP", "reason": "The route was observed.",
+                "assessment": {
+                    "assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
+                    "hypothesis_relations": [{
+                        "hypothesis_ref": "H", "relation": "SUPPORTS",
+                        "explanation": "Supports the assigned route hypothesis.",
+                    }],
+                    "explanation": "The route is present in the delivered output.",
+                },
+            }})
+        self.calls += 1
+        pack = payload["context_pack"]
+        if self.calls == 2:
+            return schema.model_validate({
+                "hypotheses": [{"ref": "H", "mechanism": "The route is present",
+                                "rationale": "Check the local route", "fault_targets": ["CE"]}],
+                "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                           "question": "Is the local route present?", "targets": [
+                               {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                                "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}]},
+            })
+        evidence = pack["evidence_summary"][0]
+        self.evidence_id = evidence["evidence_id"]
+        if self.calls == 3:
+            report = payload["feedback"]
+            self.claim = report.agent_assessment.basis_assessment_refs[0]
+            assert any(node["id"] == self.claim for node in pack["reasoning_graph"]["nodes"])
+            return schema.model_validate({"action": inspect_stdout(
+                evidence["observation_id"], "10.10.10.0/24",
+            )})
+        return schema.model_validate({
+            "hypotheses": [{"ref": "H", "rationale": "The scoped observation supports this hypothesis.",
+                            "evidence_assessment": "SUPPORTED", "supports": [
+                                {"meaning": "Route observed", "basis_ids": [self.claim]}]}],
+            "action": {"kind": "CONCLUDE", "selected_hypotheses": ["H"],
+                       "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
+                                    "localization": "CE route or policy entry", "evidence_ref": evidence["evidence_id"],
+                                    "contribution": "Route observed"}],
+                       "causal_adequacy": {"rationale": "Route explains observation",
+                                           "evidence_refs": [evidence["evidence_id"]]},
+                       "explained_symptoms": ["s1"]},
+        })
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [False, True])
 async def test_direct_evidence_decision_and_invalid_basis(tmp_path, invalid):
-    model = DirectRouteModel(invalid=invalid)
+    model = DirectRouteModel(invalid=True) if invalid else IndependentRouteModel()
     app, _ = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id="case:p4a1", scenario_id="scen:p4a1", question="Does CE have the route?",
         requested_read_devices=("CE", "ISP"),
     ))
-    assert "diagnosis.verifier" not in model.roles
+    assert ("diagnosis.verifier" in model.roles) is not invalid
     if invalid:
         assert result.status is CaseStatus.ABSTAINED
         assert result.diagnosis_result is None

@@ -214,58 +214,13 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
         _parse_model_json(raw)
 
 
-@pytest.mark.parametrize("role, raw, accepted", [
-    ("diagnosis.verifier", '{"value":1,"value":2}', True),
-    ("diagnosis.general", '{"value":1,"value":2}', False),
-    ("diagnosis.verifier", '{"value":1,"value":"invalid"}', False),
-])
-async def test_duplicate_key_repair_is_verifier_only_and_schema_checked(monkeypatch, role, raw, accepted):
-    from pydantic import BaseModel
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
-
-    openai = pytest.importorskip("openai")
-
-    class Proposal(BaseModel):
-        value: int
-
-    class Client:
-        def __init__(self, **_):
-            self.chat = SimpleNamespace(completions=self)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            pass
-
-        async def create(self, **_):
-            return SimpleNamespace(
-                _request_id=None, id="response", usage=None,
-                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
-                    content=raw, refusal=None,
-                ))],
-            )
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
-    trace = DiagnosisTrace("case:duplicate", None)
-    backend = OpenAIStructuredModel(trace, api_key="test", base_url=None, model="fixture")
-    if accepted:
-        assert (await backend.propose(role, "", {}, Proposal)).value == 2
-    else:
-        with pytest.raises(ModelCallFailed):
-            await backend.propose(role, "", {}, Proposal)
-    [finished] = model_rows(trace, "llm_finished")
-    assert finished["json_repaired"] == (role == "diagnosis.verifier")
-    assert finished["json_repair_kind"] == (
-        "DUPLICATE_KEY_LAST_VALUE" if role == "diagnosis.verifier" else None
-    )
-    assert (finished["outcome"] == "VALIDATED") == accepted
-
-
 async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch):
     import httpx
 
-    from anthill.contracts.goals import VerificationTurnProposal
+    from anthill.contracts.goals import EvaluateAction, StopAction
+    from anthill.diagnosis.agents.native_tools import function_tool, tool_arguments, tool_calls
+    from anthill.diagnosis.hypothesis_verification.native_tools import verification_native_action
+    from native_tool_fixture import native_call
     from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
     openai = pytest.importorskip("openai")
@@ -286,11 +241,8 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         return httpx.Response(200, json={
             "id": "completion", "object": "chat.completion", "created": 1,
             "model": "fixture", "choices": [{
-                "index": 0, "finish_reason": "stop", "message": {
-                    "role": "assistant", "content": json.dumps({
-                        "action": {"kind": "EVALUATE", "assessments": assessments},
-                    }),
-                },
+                "index": 0, "finish_reason": "tool_calls",
+                "message": native_call("evaluate", {"assessments": assessments}),
             }],
         })
 
@@ -305,21 +257,28 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     model = OpenAIStructuredModel(
         DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
     )
-    parsed = await model.propose("diagnosis.verifier", role.instructions, {"goal": "A scoped proposition."}, VerificationTurnProposal)
-    assert [item.assessment for item in parsed.action.assessments] == [
-        item["assessment"] for item in assessments
+    tools = [
+        function_tool("evaluate", EvaluateAction, "Submit assessments.", "kind"),
+        function_tool("report", StopAction, "Return a report.", "kind"),
     ]
+    response = await model.propose_tools(
+        "diagnosis.verifier", role.instructions,
+        [{"role": "user", "content": "A scoped proposition."}], tools,
+    )
+    call, = tool_calls(response)
+    parsed = verification_native_action(*tool_arguments(call, {"evaluate", "report"}))
+    assert [item.assessment for item in parsed.assessments] == [item["assessment"] for item in assessments]
     [request] = requests
-    system = request["messages"][0]["content"]
-    prompt, _, schema = system.partition("\nOutput JSON Schema:\n")
-    wire = json.loads(schema)["$defs"]
+    assert "response_format" not in request
+    schemas = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
+    evaluate = schemas["evaluate"]["$defs"]
     for form in ("AssessmentPremise", "DirectAssessment"):
-        assert wire[form]["properties"]["assessment"]["enum"] == states
+        assert evaluate[form]["properties"]["assessment"]["enum"] == states
+    prompt = request["messages"][0]["content"]
     assert all(f"**{state}**" in prompt for state in states)
-    assert "DirectAssessment" in wire
-    assert "assessment" in wire["StopAction"]["properties"]
+    assert "assessment" in schemas["report"]["properties"]
     for old_field in ("necessity", "alternative_group", "coverage_explanation"):
-        assert old_field not in wire["AssessmentPremise"]["properties"]
+        assert old_field not in evaluate["AssessmentPremise"]["properties"]
 
 
 async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_state(monkeypatch):

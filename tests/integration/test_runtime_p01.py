@@ -65,7 +65,7 @@ def events(result, kind):
     return [row["payload"] for row in result.diagnosis_trace if row["kind"] == kind]
 
 
-async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None):
+async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG, extra_operations=()):
     sdk = openai.AsyncOpenAI
 
     def client(**kwargs):
@@ -80,13 +80,13 @@ async def run_case(tmp_path, monkeypatch, provider, *, quotas=None, initial_scop
     app = VerificationCaseApplication(
         environment=LabEnvironment(
             lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
-            docker_cli=str(_fake_docker(tmp_path, config=CONFIG)),
+            docker_cli=str(_fake_docker(tmp_path, config=config)),
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
         host_policy=HostPolicy(
             readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE", "READ_DEVICE_CONFIG",
-                                                          "READ_CLI"},
+                                                          "READ_CLI", *extra_operations},
         ),
         model_factory=lambda trace: OpenAIStructuredModel(
             trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
@@ -164,7 +164,9 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
     assert result.status == CaseStatus.ABSTAINED, result.rendered_answer
     assert len(requests) == 5
     corrections = events(result, "diagnosis_correction")
-    assert corrections[0]["detail"][0]["stage"] == "MODEL_SCHEMA_VALIDATION"
+    assert corrections[0]["detail"][0]["stage"] == (
+        "TOOL_PROTOCOL" if invalid == "multiple" else "TOOL_ARGUMENT_VALIDATION"
+    )
     received = events(result, "evidence_window_delivered")
     if invalid == "cropped":
         assert not received
@@ -274,18 +276,25 @@ async def test_native_open_to_rca_requires_independent_support(
         payload = json.loads(wire["messages"][-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
-        if "tools" not in wire:
+        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            assert "response_format" not in wire
+            assert {"inspect_evidence", "evaluate", "report"} <= {
+                tool["function"]["name"] for tool in wire["tools"]
+            }
             verifier += 1
             assert payload["investigation_mode"] == "OPEN"
             raw = next(row for row in payload["context"]["evidence_summary"]
                        if row["fact"].get("kind") == "raw_cli")
             if verifier == 1:
-                return completion(content={"action": inspect_stdout(raw["observation_id"], "deny 5")})
+                return tools_reply("inspect_evidence", {"request": inspect_stdout(raw["observation_id"], "deny 5")["request"]})
             if verifier == 2:
                 assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
-                return completion(content={"action": {"kind": "INVALID"}})
+                return tools_reply("invalid_tool", {})
             assert verifier == 3
-            assert "schema_feedback" in payload and "evidence_access_feedback" not in payload
+            assert "evidence_access_feedback" not in payload
+            [feedback] = [msg for msg in wire["messages"] if msg["role"] == "tool"]
+            assert feedback["tool_call_id"] == "call-0"
+            assert json.loads(feedback["content"])["code"] == "TOOL_NOT_EXPOSED"
             assessment = {"assessment": state, "explanation": "Scoped CE configuration evaluation"}
             if relation:
                 assessment["basis_refs"] = [raw["evidence_id"]]
@@ -294,9 +303,7 @@ async def test_native_open_to_rca_requires_independent_support(
                     "relation": "SUPPORTS" if relation in {"unrelated", "stale", "report"} else relation,
                     "explanation": "Evaluate the assigned mechanism",
                 }]
-            return completion(content={"action": {
-                "kind": "STOP", "reason": "Evaluation complete", "assessment": assessment,
-            }})
+            return tools_reply("report", {"reason": "Evaluation complete", "assessment": assessment})
 
         general += 1
         pack = payload["context_pack"]
@@ -457,14 +464,18 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
         payload = json.loads(wire["messages"][-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
-        if "tools" not in wire:
+        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            assert "response_format" not in wire
+            assert {"inspect_evidence", "evaluate", "report"} <= {
+                tool["function"]["name"] for tool in wire["tools"]
+            }
             verifier += 1
             if verifier == 1:
-                return completion(content={"action": {"kind": "EVALUATE", "assessments": [{
+                return tools_reply("evaluate", {"assessments": [{
                     "statement": "CE applies the policy", "assessment": "SUPPORTED",
                     "evidence_refs": [raw_ref], "explanation": "Check CE",
-                }]}})
-            return completion(content={"action": {"kind": "STOP", "reason": "No delivered raw text"}})
+                }]})
+            return tools_reply("report", {"reason": "No delivered raw text"})
 
         general += 1
         if general == 1:
@@ -531,3 +542,256 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
     assert issue["field"] == "action.assessments[0].evidence_refs"
     assert issue["invalid_refs"] == [raw_ref] and issue["reference_source"]
     assert len(events(result, "evidence_window_delivered")) == 1
+
+
+@pytest.mark.parametrize(("outside", "collect"), [(False, False), (False, True), (True, False)])
+async def test_native_verification_discovers_structure_and_resumes(tmp_path, monkeypatch, outside, collect):
+    gda = hva = scoping = 0
+    device = "OTHER" if outside else "CE"
+
+    def provider(request):
+        nonlocal gda, hva, scoping
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        instructions = messages[0]["content"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if instructions.startswith("# Scoping Agent"):
+            scoping += 1
+            assert not outside
+            assert "request_discovery" not in {tool["function"]["name"] for tool in wire["tools"]}
+            if scoping == 1:
+                return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
+            [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            if scoping == 2:
+                assert tool["evidence_access_feedback"]["devices"] == ["CE"]
+                if collect:
+                    return tools_reply("read_network", {
+                        "device": "CE", "operation": "READ_BGP_PEER_STATUS",
+                        "scope": {"vrf": "default", "afi_safi": "ipv4"},
+                        "purpose": "Look for BGP neighbor evidence relevant to the structure gap.",
+                    })
+            return tools_reply("return_result", {"unresolved": ["No applicable neighborhood report."]})
+        if instructions.startswith("# Hypothesis Verification Agent"):
+            hva += 1
+            payload = json.loads(messages[-1]["content"])
+            if hva == 1:
+                return tools_reply("query_topology", {"mode": "GET_NEIGHBORS", "device": "CE"})
+            if hva == 2:
+                feedback = payload["evidence_access_feedback"]
+                assert feedback["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE"
+                assert not feedback["relations"]
+                return tools_reply("request_discovery", {
+                    "objective": "Check the structural neighborhood of the target.",
+                    "known_objects": [{"object_type": "DEVICE", "identity": {"device": device}}],
+                    "boundary_devices": [device], "structural_unknowns": ["Known adjacencies"],
+                    "expected_result": "Determine which dependency remains unverified.",
+                })
+            [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+            if collect and hva == 4:
+                assert feedback["status"] == "ADMITTED"
+                return tools_reply("report", {"reason": "A decisive neighborhood report is unavailable."})
+            if outside:
+                assert feedback["status"] == "REJECTED"
+                assert feedback["codes"] == ["DISCOVER_OUTSIDE_PARENT_SCOPE"]
+            else:
+                assert feedback["discovery_report"]["primitive"] == "REPORT"
+                assert feedback["discovery_report"]["unresolved"] == ["No applicable neighborhood report."]
+            if collect:
+                return tools_reply("evaluate", {"assessments": [{
+                    "assessment": "UNDETERMINED",
+                    "explanation": "The scoped structural report leaves the dependency open.",
+                }]})
+            return tools_reply("report", {"reason": "The requested structure remains uncertain."})
+        gda += 1
+        if gda == 1:
+            return tools_reply("update_hypotheses", {"hypotheses": [{
+                "ref": "H", "mechanism": "A local dependency is unavailable.",
+                "rationale": "The device has no usable route.", "fault_targets": ["CE"],
+            }]})
+        if gda == 2:
+            return tools_reply("verify_open", {
+                "question": "Does CE depend on a neighboring device for the route?",
+                "hypothesis_refs": ["H"], "targets": [
+                    {"device": "CE", "vrf": "default", "afi_safi": "ipv4"} if collect else {"device": "CE"},
+                ],
+            })
+        payload = json.loads(messages[-1]["content"])
+        assert payload["feedback"]["agent_assessment"]["status"] == ("UNDETERMINED" if collect else None)
+        return tools_reply("abstain", {"reason": "The independent investigation is unresolved."})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider,
+        extra_operations=("READ_BGP_PEER_STATUS",) if collect else (),
+    )
+    assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
+    assert (gda, hva, scoping) == (3, 3 + collect, 0 if outside else 2 + collect)
+    started = events(result, "verification_started")
+    with store.transaction(write=False) as tx:
+        reports = tx.scoping_results(result.case_id)
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used[BudgetResource.LLM_CALL] == 7 + scoping + collect
+    if outside:
+        assert not reports
+    else:
+        [report] = reports
+        assert report.parent_assignment_ref == started[0]["assignment_ref"]
+        assert report.budget_used == {
+            "LLM_CALL": 2 + collect, "EVIDENCE_ACCESS": 1,
+            **({"NETWORK_READ": 1} if collect else {}),
+        }
+    assert len(events(result, "topology_delivered")) == (1 if outside else 2)
+    assert len(events(result, "scoping_read")) == int(collect)
+    assert budget.used.get(BudgetResource.NETWORK_READ, 0) == int(collect)
+
+
+@pytest.mark.parametrize("disposition", ["deny", "permit"])
+async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monkeypatch, disposition):
+    general = verifier = 0
+    hypothesis = {"ref": "H", "mechanism": "CE rejects the target prefix under FROM-ISP.",
+                  "rationale": "The reported symptom is consistent with import filtering."}
+    needle = f"route-map FROM-ISP {disposition} 5"
+    expected = "SUPPORTED" if disposition == "deny" else "REFUTED"
+
+    def provider(request):
+        nonlocal general, verifier
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            verifier += 1
+            if verifier == 1:
+                return tools_reply("read_network", {"request": {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                    "args": {"section": "bgp"}, "purpose": "Inspect the applicable import rule.",
+                }})
+            if verifier == 2:
+                source = next(row for row in payload["context"]["evidence_summary"]
+                              if row.get("fact", {}).get("kind") == "raw_cli")
+                return tools_reply("inspect_evidence", {"request": inspect_stdout(
+                    source["observation_id"], "route-map FROM-ISP",
+                )["request"]})
+            if verifier == 3:
+                window = next(row for row in payload["evidence_access_feedback"]["windows"]
+                              if needle in row["text"])
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "retain", "receipt_id": window["receipt_id"],
+                }})
+            ref = payload["evidence_access_feedback"]["span"]["span_id"]
+            relation = "SUPPORTS" if expected == "SUPPORTED" else "REFUTES"
+            statement = f"The matched sequence is configured to {disposition} the prefix."
+            return tools_reply("report", {"reason": "The matched configured action answers the request.",
+                "assessment": {"assessment": expected, "explanation": statement, "basis_refs": [ref],
+                    "basis_relations": [{"source_ref": ref, "relation": relation, "explanation": statement}],
+                    "hypothesis_relations": [{"hypothesis_ref": "H", "relation": relation,
+                                               "explanation": statement}]}})
+        general += 1
+        if general == 1:
+            return tools_reply("update_hypotheses", {"hypotheses": [hypothesis]})
+        if general == 2:
+            return tools_reply("verify_open", {
+                "question": "Does the configured FROM-ISP rule reject the target prefix?",
+                "targets": [{"device": "CE"}], "hypothesis_refs": ["H"],
+                "expected_decision_impact": "Choose between import filtering and an upstream cause.",
+            })
+        if general == 3:
+            report = payload["feedback"]
+            assert report["agent_assessment"]["status"] == expected
+            [assessment] = report["accepted_assessments"]
+            assert needle not in json.dumps(report)
+            label = "supports" if expected == "SUPPORTED" else "conflicts"
+            return tools_reply("update_hypotheses", {"hypotheses": [{
+                "ref": "H", "evidence_assessment": expected,
+                label: [{"meaning": "Independent configured rule assessment.",
+                         "basis_ids": [assessment["assessment_id"]]}],
+            }]})
+        return tools_reply("abstain", {"reason": (
+            "Investigate operational application of the import rule." if expected == "SUPPORTED"
+            else "Investigate upstream route advertisement."
+        )})
+
+    config = CONFIG.replace("route-map FROM-ISP deny 5", needle)
+    result, _ = await run_case(tmp_path, monkeypatch, provider, config=config)
+    assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert (general, verifier) == (4, 4), result.diagnosis_trace[-8:]
+    [row] = result.context_pack.epistemic_state.hypotheses
+    assert row.evidence_assessment == expected
+    basis = row.supports if expected == "SUPPORTED" else row.conflicts
+    [report] = events(result, "verification_report")
+    assert basis[0].basis_ids[0] == report["agent_assessment"]["basis_assessment_refs"][0]
+    assert len(events(result, "verification_report_delivered")) == 1
+    assert ("operational application" if expected == "SUPPORTED" else "upstream route") in events(result, "diagnosis_stopped")[-1]["reason"]
+
+
+async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, monkeypatch):
+    general = scoping = 0
+    candidate_type = "IMPORT_POLICY_NEIGHBOR_LEAD"
+    received = []
+
+    def provider(request):
+        nonlocal general, scoping
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if messages[0]["content"].startswith("# Scoping Agent"):
+            scoping += 1
+            if scoping == 1:
+                return tools_reply("read_network", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                    "args": {"section": "bgp"}, "purpose": "Identify configured neighbor bindings.",
+                })
+            [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            feedback = tool["evidence_access_feedback"]
+            if scoping == 2:
+                window = next(row for row in feedback["windows"] if "neighbor" in row["text"])
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "retain", "receipt_id": window["receipt_id"],
+                }})
+            span = feedback["span"]["span_id"]
+            return tools_reply("return_result", {
+                "unresolved": ["Operational binding verification remains open."],
+                "candidates": [{
+                    "source_object": {"object_type": "DEVICE", "identity": {"device": "CE"}},
+                    "target_object": {"object_type": "BGP_PEER", "identity": {
+                        "device": "CE", "peer": "192.0.2.6",
+                    }},
+                    "relation_type": candidate_type,
+                    "interpretation": "A neighbor declaration is present in the BGP configuration.",
+                    "conditions": ["Check the operational binding separately."],
+                    "span_refs": [span],
+                }],
+            })
+        general += 1
+        if general in {1, 3}:
+            return tools_reply("query_topology", {"mode": "GET_RELATIONS", "relation_type": candidate_type})
+        feedback = payload["context_pack"]["evidence_access_feedback"]
+        if general == 2:
+            assert feedback["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE"
+            return tools_reply("delegate_scoping", {"goal": {
+                "objective": "Find the configured BGP neighbor on CE.",
+                "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
+                "structural_unknowns": ["The configured BGP neighbor is unknown."],
+                "boundary_devices": ["CE"], "expected_result": "Report the configured neighbor and source.",
+            }})
+        received.append(feedback)
+        [relation] = feedback["relations"]
+        [source] = relation["sources"]
+        assert source["origin"] == "AGENT_PROPOSED"
+        assert source["applicability"] == "CURRENT"
+        assert source["disposition"] == "UNVERIFIED"
+        assert source["record_ref"].startswith("candidate:")
+        assert source["span_refs"]
+        return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status == CaseStatus.ABSTAINED, json.dumps(received) if received else result.diagnosis_trace[-11:]
+    assert (general, scoping) == (4, 3), result.diagnosis_trace[-11:]
+    assert len(events(result, "topology_delivered")) == 2
+    [report] = events(result, "scoping_result")
+    assert report["primitive"] == "REPORT" and report["task_type"] == "DISCOVER"
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(result.case_id)) == 1

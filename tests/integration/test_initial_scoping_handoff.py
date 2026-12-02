@@ -563,7 +563,7 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
 
 async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_docker):
     def bad_command(payload):
-        assert payload["admission_feedback"]["code"] == "SCOPING_INVALID_MODEL_OUTPUT"
+        assert payload["admission_feedback"]["code"] == "TOOL_NOT_ADMITTED"
         return {"read_cli": {"device": "CE", "command": "configure terminal", "purpose": "Denied"}}
 
     def reject_summary(payload):

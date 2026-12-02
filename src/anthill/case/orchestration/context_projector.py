@@ -51,8 +51,10 @@ from anthill.contracts.goals import (
     GoalAssessment,
     VerificationAssignment,
 )
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     RelationApplicability,
     ScopingGoal,
@@ -62,6 +64,7 @@ from anthill.contracts.scoping import (
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
 )
+from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
@@ -101,8 +104,10 @@ class ScopingContext:
             with session.store.transaction(write=False) as tx:
                 session.committed_observations = list(tx.observations(session.case.case_id))
                 scoping.history.extend(tx.scoping_results(session.case.case_id))
-            if scoping.history:
-                scoping.result = scoping.history[-1]
+            scoping.result = next(
+                (row for row in reversed(scoping.history) if row.parent_assignment_ref is None),
+                None,
+            )
         return scoping
 
     history: list[ScopingResult] = dataclass_field(default_factory=list)
@@ -130,6 +135,7 @@ class DiagnosisContextProjector:
         *,
         permitted: Callable[[ObservationRecord], bool] | None = None,
         role_access: EvidenceAccess | None = None,
+        devices: frozenset[str] | None = None,
     ) -> RelationProjection:
         session = self.session
         inventories = ()
@@ -161,6 +167,7 @@ class DiagnosisContextProjector:
             capabilities=session.capabilities,
             inventories=inventories,
             permits=permitted or session.permits_relation_source,
+            devices=devices,
             invalidations=session.ledger.invalidations,
             findings=findings,
         )
@@ -168,7 +175,10 @@ class DiagnosisContextProjector:
     def read_relation_projection(self) -> RelationProjection:
         session = self.session
         session.refresh_projection_evidence()
-        return self.structural_projection(session.current_pairs())
+        return self.structural_projection(
+            session.current_pairs(),
+            devices=frozenset(device for device in session.scope.observation_targets if session.case.task.can_read(device)),
+        )
 
     def query_path(
         self,
@@ -640,6 +650,8 @@ class DiagnosisContextProjector:
         skills: SkillSessionState | None = None,
         role_access: EvidenceAccess | None = None,
         take_skill_feedback: bool = False,
+        scope: InvestigationScope | None = None,
+        permitted: Callable[[ObservationRecord], bool] | None = None,
     ) -> ContextPack:
         session = self.session
         session.refresh_projection_evidence()
@@ -676,7 +688,24 @@ class DiagnosisContextProjector:
             if goal
             else ()
         )
-        projection = self.structural_projection(pairs)
+        observations = tuple(
+            row for row in session.committed_observations if permitted is None or permitted(row)
+        )
+        ledger = session.ledger
+        if permitted is not None:
+            allowed_observations = {row.observation_id for row in observations}
+            ledger = InMemoryEvidenceLedger()
+            for row in session.ledger.active_for_case(session.case.case_id):
+                if source_observation_ids((row,)) <= allowed_observations:
+                    ledger.append_once(row)
+            pairs = tuple(
+                (claim, finding) for claim, finding in pairs
+                if finding.evidence_refs and all(ledger.get(ref) is not None for ref in finding.evidence_refs)
+            )
+        projection = self.structural_projection(
+            pairs, permitted=permitted, role_access=role_access,
+            devices=scope.devices if scope is not None else None,
+        )
         state_skills = skills or session.skill_state
         state_skills.protocol_domains = frozenset(session.scope.protocol_domains)
         state_skills.update_active_hypotheses(
@@ -703,6 +732,8 @@ class DiagnosisContextProjector:
             ),
         )
         feedback = session.read_feedback
+        if permitted is not None and feedback is not None and feedback.observation_id not in allowed_observations:
+            feedback = None
         if feedback is not None and projection_access is not None:
             feedback = feedback.model_copy(
                 update={
@@ -713,17 +744,17 @@ class DiagnosisContextProjector:
             )
         result = build_context_pack(
             case=session.case,
-            scope=session.scope,
+            scope=scope or session.scope,
             context=session.case_context,
             network_view=session.network_context,
-            ledger=session.ledger,
+            ledger=ledger,
             capabilities=session.capabilities,
             budget=session.budget,
             budget_stage="VERIFICATION",
             epochs=session.epochs,
             findings=pairs,
             read_feedback=feedback,
-            observations=session.committed_observations,
+            observations=observations,
             relation_projection=projection,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
@@ -735,7 +766,7 @@ class DiagnosisContextProjector:
             retained_spans=projection_access.spans() if projection_access else (),
             discovery=(
                 session.discovery
-                if session.discovery is not None
+                if permitted is None and session.discovery is not None
                 and session.discovery.scope == session.scope
                 and session.discovery.context == session.case_context
                 and session.discovery.network_view == session.network_context
@@ -1095,7 +1126,7 @@ class DiagnosisContextProjector:
             }
         allowed_reads = sorted(
             session.case.task.allowed_operations
-            & session.capabilities.operations - session.case.task.denied_operations
+            & (session.capabilities.operations | {READ_CLI}) - session.case.task.denied_operations
         )
         read_unavailable = (
             "GDA_READS_AWAIT_FIRST_HANDOFF"

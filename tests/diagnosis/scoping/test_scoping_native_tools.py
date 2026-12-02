@@ -80,41 +80,40 @@ def test_evidence_and_return_keep_existing_contract_validation():
     assert result.kind == "RETURN_RESULT"
 
 
-def test_structural_tools_follow_view_and_budget_availability():
-    state = ScopingToolAvailability({}, evidence_available=True, relations_available=True, path_available=True)
-    assert names(state) >= {"list_relations", "get_relation", "reconstruct_path"}
-    schemas = {t["function"]["name"]: t["function"]["parameters"] for t in scoping_native_tools(state)}
-    assert "relation_ref" in schemas["get_relation"]["required"]
-    assert "path_goal" in schemas["reconstruct_path"]["properties"]
-    assert "operation" not in schemas["list_relations"]["properties"]
+def test_topology_follows_view_and_budget_availability():
+    state = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
+    assert "query_topology" in names(state)
+    assert not names(state) & {"list_relations", "get_relation", "reconstruct_path"}
+    function = next(t["function"] for t in scoping_native_tools(state)
+                    if t["function"]["name"] == "query_topology")
+    assert "mode" in function["parameters"]["required"]
+    assert "path_goal" in function["parameters"]["properties"]
+    assert "operation" not in function["parameters"]["properties"]
     for unavailable in (
         ScopingToolAvailability({}, evidence_available=True),
-        ScopingToolAvailability({}, relations_available=True, path_available=True),
+        ScopingToolAvailability({}, relations_available=True),
     ):
-        assert not names(unavailable) & {"list_relations", "get_relation", "reconstruct_path"}
+        assert "query_topology" not in names(unavailable)
         with pytest.raises(ValueError, match="unavailable"):
-            scoping_native_action("reconstruct_path", {}, unavailable)
-    assert names(ScopingToolAvailability({}, evidence_available=True, path_available=True)) >= {"reconstruct_path"}
-    assert "list_relations" not in names(ScopingToolAvailability({}, evidence_available=True, path_available=True))
+            scoping_native_action("query_topology", {}, unavailable)
 
 
-def test_structural_tools_use_existing_evidence_contract():
-    state = ScopingToolAvailability({}, evidence_available=True, relations_available=True, path_available=True)
-    for name, args in (
-        ("list_relations", {"device": "CE", "cursor": "next"}),
-        ("get_relation", {"relation_ref": "rel:1"}),
-        ("reconstruct_path", {}),
+def test_topology_query_uses_shared_evidence_access():
+    state = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
+    for args in (
+        {"mode": "GET_RELATIONS", "device": "CE", "cursor": "next"},
+        {"mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
     ):
-        action = scoping_native_action(name, args, state)
+        action = scoping_native_action("query_topology", args, state)
         assert action.kind == "INSPECT_EVIDENCE"
-        assert action.request.operation == name
+        assert action.request.operation == "query_topology"
     goal = {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
             "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}}, "max_hops": 3}
-    path = scoping_native_action("reconstruct_path", {"path_goal": goal}, state)
+    path = scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": goal}, state)
     assert path.request.root.path_goal.max_hops == 3
     with pytest.raises(ValidationError):
-        scoping_native_action("get_relation", {}, state)
+        scoping_native_action("query_topology", {"mode": "GET_RELATION_DETAIL"}, state)
     with pytest.raises(ValidationError):
-        scoping_native_action("reconstruct_path", {"path_goal": {"kind": "TOPOLOGICAL"}}, state)
+        scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": {"kind": "TOPOLOGICAL"}}, state)
     with pytest.raises(ValueError, match="operation"):
-        scoping_native_action("list_relations", {"operation": "reconstruct_path"}, state)
+        scoping_native_action("query_topology", {"operation": "reconstruct_path"}, state)

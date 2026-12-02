@@ -26,10 +26,13 @@ import pytest
 from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
+from native_tool_fixture import ScriptedVerificationFixture
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.goals import VerificationGoal
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextPack
@@ -1134,7 +1137,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
     case_id = "case:supervisor"
     selector = {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
 
-    class Model:
+    class Model(ScriptedVerificationFixture):
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T]
         ) -> T:
@@ -1325,7 +1328,7 @@ async def test_goal_reference_repair_and_result_reuse(
     ledger = InMemoryEvidenceLedger()
     monkeypatch.setattr("anthill.case.application.InMemoryEvidenceLedger", lambda: ledger)
 
-    class Model:
+    class Model(ScriptedVerificationFixture):
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T]
         ) -> T:
@@ -1333,36 +1336,40 @@ async def test_goal_reference_repair_and_result_reuse(
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
             if role == "diagnosis.verifier":
-                goal = payload["goal"]
-                verifier_calls.append(goal.goal_id)
-                assert tuple(goal.hypothesis_refs) == (("H1",) if goal.diagnosis_revision == 1 else ("H2",))
-                assert tuple(goal.critical_unknown_refs) == (("U1",) if goal.diagnosis_revision == 1 else ("U2",))
-                if goal.diagnosis_revision == 1:
-                    assert not goal.finding_refs and not goal.evidence_refs
-                else:
-                    assert not goal.finding_refs and goal.evidence_refs
-                refs = list(goal.critical_unknown_refs)
-                assert payload["allowed_addresses_refs"] == sorted(goal.plan_addressable_refs)
+                wire_goal = payload["goal"]
+                assert "goal_id" not in wire_goal and "diagnosis_revision" not in wire_goal
                 events = recover_diagnosis_trace(store, case_id)["events"]
                 assert isinstance(events, list)
+                bound_goal = next(event["payload"]["goal"] for event in reversed(events)
+                                  if event["kind"] == "verification_assignment")
+                goal = VerificationGoal.model_validate(bound_goal)
+                verifier_calls.append(goal.goal_id)
+                assert tuple(wire_goal["hypothesis_refs"]) == (
+                    ("H1",) if goal.diagnosis_revision == 1 else ("H2",)
+                )
+                assert tuple(wire_goal["critical_unknown_refs"]) == (
+                    ("U1",) if goal.diagnosis_revision == 1 else ("U2",)
+                )
+                if goal.diagnosis_revision == 1:
+                    assert not wire_goal["finding_refs"] and not wire_goal["evidence_refs"]
+                else:
+                    assert not wire_goal["finding_refs"] and wire_goal["evidence_refs"]
+                refs = list(wire_goal["critical_unknown_refs"])
+                assert payload["allowed_addresses_refs"] == sorted(goal.plan_addressable_refs)
                 assert any(
-                    isinstance(event, dict)
-                    and event["kind"] == "diagnosis_turn"
-                    and isinstance(event["payload"], dict)
+                    event["kind"] == "diagnosis_turn"
                     and event["payload"]["diagnosis_revision"] == goal.diagnosis_revision
                     for event in events
                 )
                 if goal.diagnosis_revision == 2:
-                    evidence_ref = goal.evidence_refs[0]
+                    evidence_ref = wire_goal["evidence_refs"][0]
                     if verifier_calls.count(goal.goal_id) == 1:
                         refs.append(evidence_ref)
                     else:
-                        (issue,) = payload["progress"].reference_issues
-                        assert issue.field == "action.claims[0].addresses_refs"
-                        assert issue.invalid_refs == (evidence_ref,)
-                        assert (
-                            issue.retryable and "allowed_addresses_refs" in issue.reference_source
-                        )
+                        (issue,) = payload["progress"]["reference_issues"]
+                        assert issue["field"] == "action.claims[0].addresses_refs"
+                        assert issue["invalid_refs"] == [evidence_ref]
+                        assert issue["retryable"] and "allowed_addresses_refs" in issue["reference_source"]
                         assert len([call for call in fake_docker.calls() if call[2] == "exec"]) == 1
                 return validate_scripted_turn(schema, payload,
                     {"action": {
@@ -1532,7 +1539,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
     store = SQLiteDomainStore(tmp_path / "diagnosis.sqlite")
     case_id = "case:fault-target"
 
-    class Model:
+    class Model(ScriptedVerificationFixture):
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T]
         ) -> T:

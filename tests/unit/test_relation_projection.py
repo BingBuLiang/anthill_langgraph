@@ -86,7 +86,7 @@ def inventory(*aliases, ref="inventory:laboratory"):
     )
 
 
-def project_lldp(observations, inventories=(), epochs=EPOCHS):
+def project_lldp(observations, inventories=(), epochs=EPOCHS, *, devices=None):
     capabilities = containerlab_capabilities()
     interpreter = ObservationInterpreter(capabilities)
     ledger = InMemoryEvidenceLedger()
@@ -106,6 +106,7 @@ def project_lldp(observations, inventories=(), epochs=EPOCHS):
         capabilities=capabilities,
         epochs=epochs,
         inventories=inventories,
+        devices=devices,
     )
 
 
@@ -669,3 +670,25 @@ def test_p1_candidate_only_path_stays_partial_and_unverified():
     assert hop.candidate_conditions == ("Confirm the connection.",)
     assert not any(row.trusted for group in projection.groups for row in group.rows)
     assert result.operational_status == "UNVERIFIED"
+
+
+
+def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
+    observation = lldp("A", "a1", "B", "b1")
+    view, visible = project_lldp((observation,), devices=frozenset({"A", "B"}))
+    ref = view.relations[0].relation_id
+    query = dict(mode="GET_NEIGHBORS", device="A", relation_type=None, offset=0,
+                 relation_ref=None, historical=False)
+    [group] = visible.topology_groups(**query)
+    assert group.sources[0].record_ref == ref
+    assert group.sources[0].applicability == "CURRENT"
+    _, narrow = project_lldp((observation,), devices=frozenset({"A"}))
+    assert not narrow.topology_groups(**query)
+    assert narrow.detail(ref) is None
+    _, changed = project_lldp(
+        (observation,), epochs=ContextEpochs(config_epoch="C2", state_epoch="S2"),
+        devices=frozenset({"A", "B"}),
+    )
+    assert not changed.topology_groups(**query)
+    [historical] = changed.topology_groups(**(query | {"historical": True}))
+    assert historical.sources[0].applicability == "STALE"

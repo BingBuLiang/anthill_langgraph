@@ -7,16 +7,16 @@ Case budget ledger, and Gateway. A deserialized assignment is never proof of aut
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import AwareDatetime, Field, PrivateAttr, StringConstraints, model_validator
+from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import Coverage, EvaluationContext
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
 CausalScope = Literal[
@@ -96,8 +96,10 @@ class _AssessmentGoal(StrictModel):
     causal_scope: CausalScope | None = None
 
 class VerificationGoalProposal(_AssessmentGoal):
-    """Agent-facing verification proposal; Host binds internal IDs, scope, and revision."""
+    """Verification intent and selected targets. The Host binds IDs and authority."""
 
+    requested_operation: Ref | None = Field(default=None, max_length=80)
+    targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
     question: str = Field(min_length=1)
     purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
     hypothesis_refs: tuple[Ref, ...] = ()
@@ -610,13 +612,6 @@ class StopAction(StrictModel):
     )
 
 
-VerificationAction = Annotated[
-    ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
-    | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction,
-    Field(discriminator="kind"),
-]
-
-
 class GoalAnalysis(StrictModel):
     """Verifier's explicit interpretation of the unchanged assigned proposition."""
 
@@ -625,10 +620,33 @@ class GoalAnalysis(StrictModel):
     rationale: Ref
 
 
-class VerificationTurnProposal(StrictModel):
-    """One action and optional explicit analysis of the assigned proposition."""
+class ScopingProposal(StrictModel):
+    objective: ProposalText = Field(max_length=600)
+    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
+    structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
+    expected_result: ProposalText | None = Field(default=None, max_length=600)
 
-    _model_call_id: str | None = PrivateAttr(default=None)
+
+class RequestDiscoveryAction(ScopingProposal):
+    kind: Literal["REQUEST_DISCOVERY"]
+    expected_result: ProposalText = Field(max_length=600)
+
+
+class InterpretGoalAction(GoalAnalysis):
+    kind: Literal["INTERPRET_GOAL"]
+
+
+VerificationAction = Annotated[
+    ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
+    | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction | InterpretGoalAction
+    | RequestDiscoveryAction,
+    Field(discriminator="kind"),
+]
+
+
+class VerificationTurnProposal(StrictModel):
+    """Scripted verification input for the deterministic plan entry point."""
 
     action: VerificationAction
     goal_analysis: GoalAnalysis | None = Field(

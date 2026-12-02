@@ -160,6 +160,7 @@ class DiagnosisReadCoordinator:
         *,
         role: str = "diagnosis.general",
         task_ref: str | None = None,
+        available_reads: int | None = None,
     ) -> AdmittedDiagnosisRead:
         session = self.session
         observations = InMemoryObservationStore()
@@ -188,7 +189,7 @@ class DiagnosisReadCoordinator:
                 )
                 raise ContractViolation(f"{exc}: {fields}") from exc
             raise
-        return self.bind_reusable_read(admitted, proposal.refresh_reason)
+        return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 
     def prepare_cli_read(
         self,
@@ -279,6 +280,8 @@ class DiagnosisReadCoordinator:
         self,
         admitted: AdmittedDiagnosisRead,
         refresh_reason: str | None,
+        *,
+        available_reads: int | None = None,
     ) -> AdmittedDiagnosisRead:
         session = self.session
         key = diagnosis_read_key(admitted.request, session.epochs)
@@ -308,10 +311,9 @@ class DiagnosisReadCoordinator:
             ):
                 raise DiagnosisReadAlreadyObserved(reusable.evidence_refs)
             return replace(admitted, reused_from=reusable)
-        if (
-            session.budget is not None
-            and session.budget.available(BudgetResource.NETWORK_READ) <= 0
-        ):
+        if available_reads is None:
+            available_reads = session.budget.available(BudgetResource.NETWORK_READ)
+        if available_reads <= 0:
             raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
         return admitted
 
@@ -351,10 +353,10 @@ class DiagnosisReadCoordinator:
             )
             session.uncommitted_read = None
             event = (
-                "verification_observation_reused"
-                if assignment is not None
-                else "scoping_read_reused"
+                "scoping_read_reused"
                 if role == SCOPING_ROLE
+                else "verification_observation_reused"
+                if assignment is not None
                 else "diagnosis_read_reused"
             )
             session.trace.append(
@@ -422,10 +424,10 @@ class DiagnosisReadCoordinator:
             session.persist_budget(tx)
 
         event = (
-            "verification_read"
-            if assignment is not None
-            else "scoping_read"
+            "scoping_read"
             if role == SCOPING_ROLE
+            else "verification_read"
+            if assignment is not None
             else "diagnosis_read"
         )
         session.trace.append(

@@ -763,7 +763,10 @@ class DomainTransaction:
         return tuple(
             ScopingResult.model_validate({
                 key: value for key, value in loads(row["result"]).items()
-                if key not in {"parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs"}
+                if key not in {
+                    "parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs",
+                    "primitive", "task_type",
+                }
             })
             for row in rows
         )

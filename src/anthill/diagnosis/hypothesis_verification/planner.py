@@ -6,7 +6,8 @@ from hashlib import sha256
 from typing import Protocol
 from uuid import uuid4
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
+from pydantic_core import to_json, to_jsonable_python
 
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.context_pack import ContextPack
@@ -21,6 +22,7 @@ from anthill.contracts.goals import (
     InvestigationProgress,
     ReadNetworkAction,
     RetryObligationAction,
+    VerificationAction,
     VerificationAssignment,
     VerificationGoal,
     VerificationObligation,
@@ -28,6 +30,14 @@ from anthill.contracts.goals import (
     VerificationTurnProposal,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.native_tools import (
+    error_result,
+    exposed_tools,
+    tool_arguments,
+    tool_calls,
+    tool_failure,
+    tool_result,
+)
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     ModelDelivery,
@@ -36,7 +46,11 @@ from anthill.diagnosis.agents.structured import (
     invoke_with_delivery,
     verification_model_call,
 )
-from anthill.diagnosis.agents.validation import bounded_issues, invalid_output, validation_detail
+from anthill.diagnosis.agents.validation import bounded_issues
+from anthill.diagnosis.hypothesis_verification.native_tools import (
+    verification_native_action,
+    verification_native_tools,
+)
 from anthill.verification.checkers.runtime import VerificationRuntime
 
 
@@ -111,7 +125,7 @@ class PlannerExhausted(Exception):
 class VerificationPlanner(Protocol):
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationTurnProposal: ...
+    ) -> VerificationAction | VerificationTurnProposal: ...
 
 
 class FakeVerificationPlanner:
@@ -162,6 +176,8 @@ class ModelVerificationPlanner:
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
         read_targets: Callable[[], dict[str, list[dict]]] = dict,
         formal_requested: bool = True,
+        discovery_available: bool = False,
+        evidence_available: bool = True,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -181,6 +197,8 @@ class ModelVerificationPlanner:
         self._remaining_case_resources = remaining_case_resources
         self._read_targets = read_targets
         self._formal_requested = formal_requested
+        self._discovery_available = discovery_available
+        self._evidence_available = evidence_available
         self._record = record
         self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
@@ -190,10 +208,22 @@ class ModelVerificationPlanner:
         self._charge_carried_windows = charge_carried_windows
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
+        self._exchange: list[dict] = []
+        self._pending_call: tuple[dict, str] | None = None
+        self.last_invocation: str | None = None
+
+    def note_action_result(self, result: dict) -> None:
+        if self._pending_call is not None:
+            message, call_id = self._pending_call
+            self._exchange = [
+                {"role": "user", "content": "Previous verification action."},
+                message, tool_result(call_id, result),
+            ]
+            self._pending_call = None
 
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationTurnProposal:
+    ) -> VerificationAction:
         if (goal.case_id, goal.goal_id) != (
             self._assignment.goal.case_id, self._assignment.goal.goal_id,
         ):
@@ -210,6 +240,14 @@ class ModelVerificationPlanner:
             "case_id": goal.case_id, "goal_id": goal.goal_id,
             "assignment_ref": self._assignment.assignment_ref, "round": progress.rounds,
         }
+        dispatch_tools = getattr(self._model, "propose_tools", None)
+        if dispatch_tools is None:
+            raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED", code="MODEL_TOOLS_UNSUPPORTED")
+        tools = verification_native_tools(
+            self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
+            evidence=self._evidence_available,
+        )
+        exposed = exposed_tools(tools)
         try:
             feedback = self._evidence_input()
 
@@ -239,7 +277,8 @@ class ModelVerificationPlanner:
                     payload["previously_delivered_windows"] = carried
                 if correction:
                     payload["schema_feedback"] = correction
-                return payload
+                project = getattr(self._model, "project_payload", lambda value: value)
+                return [*self._exchange, {"role": "user", "content": to_json(project(payload)).decode()}]
 
             def dispatch() -> None:
                 self._check_dispatch()
@@ -259,41 +298,54 @@ class ModelVerificationPlanner:
                 )
                 instructions = ""
                 token = verification_model_call.set(call)
-                delivery = ModelDelivery(
-                    "diagnosis.verifier", call.call_id,
-                    lambda current, _, invocation: self._evidence_delivered(current, invocation),
-                )
+                def confirm(current: dict, results: tuple[dict, ...], invocation: str) -> None:
+                    self._evidence_delivered(current, invocation)
+                    for result in results:
+                        report = result.get("discovery_report")
+                        if isinstance(report, dict) and "delegation_id" in report:
+                            self._record("scoping_report_delivered", {
+                                **binding, "invocation": invocation,
+                                "delegation_id": report["delegation_id"],
+                                "outcome": report.get("outcome"),
+                            })
+
+                delivery = ModelDelivery("diagnosis.verifier", call.call_id, confirm)
                 try:
-                    payload = None
+                    messages = []
                     if not getattr(self._model, "manages_verification_dispatch", False):
-                        payload = prepare()
+                        messages = prepare()
                         instructions = call.instructions()
                         dispatch()
                         call.dispatched = True
-                    project = getattr(self._model, "project_payload", lambda value: value)
-                    proposal = await invoke_with_delivery(
-                        self._model.propose(
-                            "diagnosis.verifier", instructions, payload, VerificationTurnProposal,
-                        ),
-                        delivery, project(payload),
-                        managed=getattr(self._model, "manages_model_delivery", False),
+                    response = await invoke_with_delivery(
+                        dispatch_tools("diagnosis.verifier", instructions, messages, tools),
+                        delivery, messages,
+                        managed=getattr(self._model, "manages_model_delivery", False), native=True,
                     )
-                except (ModelCallFailed, ValidationError) as exc:
+                    self._exchange = []
+                    calls = tool_calls(response)
+                    try:
+                        if len(calls) != 1:
+                            raise tool_failure(
+                                "SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one verification tool.",
+                            )
+                        name, arguments = tool_arguments(calls[0], exposed)
+                        action = verification_native_action(name, arguments)
+                    except ModelCallFailed as failure:
+                        self._exchange = [
+                            {"role": "user", "content": "Previous verification action."}, response,
+                            *(tool_result(item["id"], error_result(failure)) for item in calls),
+                        ]
+                        raise
+                    self._pending_call = response, calls[0]["id"]
+                except ModelCallFailed as failure:
                     actual_calls += int(call.dispatched)
-                    if isinstance(exc, ValidationError):
-                        failure = invalid_output(validation_detail(
-                            exc, VerificationTurnProposal.model_json_schema(),
-                        ))
-                    else:
-                        failure = exc
                     if delivery.confirmed:
                         feedback = None
                     detail = bounded_issues(failure.detail)
                     is_schema = bool(detail) and all(
-                        issue.get("stage") == "MODEL_SCHEMA_VALIDATION" for issue in detail
+                        issue.get("stage") in {"TOOL_PROTOCOL", "TOOL_ARGUMENT_VALIDATION"} for issue in detail
                     )
-                    if is_schema and failure.code != "INVALID_MODEL_OUTPUT":
-                        failure = invalid_output(detail)
                     stage = failure.stage
                     signature = _issue_signature(detail) if is_schema else None
                     retryable = (
@@ -315,7 +367,7 @@ class ModelVerificationPlanner:
                     self._record("verification_model_failure", {
                         **binding, "call_id": call.call_id, "attempt": attempt,
                         "stage": stage,
-                        "code": "INVALID_MODEL_OUTPUT" if is_schema else failure.code,
+                        "code": failure.code,
                         "detail": list(detail), "signature": signature, "decision": decision,
                         "retryable": retryable,
                         "actual_calls": actual_calls, "corrections": len(corrections),
@@ -326,7 +378,7 @@ class ModelVerificationPlanner:
                         "remaining_case_resources": dict(self._remaining_case_resources()),
                     })
                     if decision == "CORRECT_SCHEMA" and signature is not None:
-                        corrections[signature] = _correction_hint(detail)
+                        corrections[signature] = "" if self._exchange else _correction_hint(detail)
                         continue
                     if decision == "RETRY_TRANSPORT":
                         transport_retried = True
@@ -351,10 +403,10 @@ class ModelVerificationPlanner:
                     verification_model_call.reset(token)
                 self._record("verification_plan", {
                     **binding, "call_id": call.call_id, "attempt": attempt,
-                    "action": self._trace_action(proposal),
+                    "action": self._trace_action(action),
                 })
-                proposal._model_call_id = call.call_id
-                return proposal
+                self.last_invocation = call.call_id
+                return action
             raise PlannerExhausted  # pragma: no cover
         finally:
             self._evidence_cleanup()
@@ -377,8 +429,11 @@ class ModelVerificationPlanner:
             }
         else:
             payload_claims = {}
+        goal_view = goal.model_dump(mode="json", exclude={
+            "case_id", "goal_id", "diagnosis_revision", "scope_revision",
+        })
         payload: dict[str, object] = {
-            "goal": goal,
+            "goal": goal_view,
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
             "executable_read_targets": self._read_targets(),
@@ -407,6 +462,11 @@ class ModelVerificationPlanner:
             "candidate_interpretations": self._candidate_interpretations(),
             "verification_capabilities": self._capabilities(),
         }
+        progress_view = to_jsonable_python(payload["progress"])
+        progress_view["admitted_assessments"] = _compact_assessment_records(
+            progress_view["admitted_assessments"],
+        )
+        payload["progress"] = progress_view
         if payload_claims:
             payload["progress_finding_claims"] = payload_claims
         if discovery := policy_binding_discovery(self._assignment):
@@ -415,8 +475,7 @@ class ModelVerificationPlanner:
             }
         return payload
 
-    def _trace_action(self, proposal: VerificationTurnProposal) -> dict[str, JsonValue]:
-        action = proposal.action
+    def _trace_action(self, action: VerificationAction) -> dict[str, JsonValue]:
         projection: dict[str, JsonValue] = {"kind": action.kind}
         if isinstance(action, InspectEvidenceAction):
             # Omit request coordinates, selectors and evidence access material.
@@ -437,7 +496,7 @@ class ModelVerificationPlanner:
     def _correction_text(corrections: dict[str, str]) -> str:
         if not corrections:
             return ""
-        return "\n".join(corrections.values())
+        return "\n".join(filter(None, corrections.values()))
 
     def _capabilities(self) -> list[dict[str, object]]:
         installed = self._runtime.checker_ids
@@ -492,7 +551,7 @@ def _issue_signature(issues: tuple[dict[str, JsonValue], ...]) -> str:
 
 
 def _correction_hint(issues: tuple[dict[str, JsonValue], ...]) -> str:
-    return "MODEL_SCHEMA_VALIDATION rejected the proposal.\n" + "\n".join(
+    return "The previous function call was rejected.\n" + "\n".join(
         f"- {issue.get('field_path', '$')} ({issue.get('constraint', 'schema')}): "
         f"{issue.get('message', 'Follow the declared action schema.')}"
         for issue in issues

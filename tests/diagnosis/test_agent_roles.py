@@ -4,7 +4,6 @@ import pytest
 
 from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.infrastructure.agent_backends.openai_agents import OpenAIAgentsFactory
 
 ROLE_VERSIONS = {
     "diagnosis.scoping": 10,
@@ -176,26 +175,6 @@ prompt_file = "prompt.md"
     (repair / "duplicate.toml").write_text(config, encoding="utf-8")
     with pytest.raises(InvalidRoleConfiguration, match="Duplicate role ID"):
         AgentRoleRegistry.from_package(subdirectory="proposed_repair")
-
-
-def test_factory_builds_all_registered_roles(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("agents")
-    from agents import Agent, OpenAIChatCompletionsModel
-
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1")
-    registry = AgentRoleRegistry.from_package()
-    factory = OpenAIAgentsFactory()
-
-    for role_id in ROLE_VERSIONS:
-        blueprint = registry.blueprint(role_id)
-        agent = factory.build(blueprint)
-        assert isinstance(agent, Agent)
-        assert agent.name == blueprint.name
-        assert agent.instructions == blueprint.instructions
-        assert isinstance(agent.model, OpenAIChatCompletionsModel)
-        assert agent.model.model == blueprint.model
-        assert agent.tools == []
 
 
 def test_static_knowledge_routes_are_rejected(tmp_path: Path) -> None:

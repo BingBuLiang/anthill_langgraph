@@ -4,7 +4,7 @@ import pytest
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.native_tools import (
-    diagnosis_native_proposal,
+    diagnosis_native_action,
     diagnosis_native_tools,
 )
 
@@ -17,19 +17,19 @@ def call(name, args):
 
 def test_native_updates_are_independent_actions():
     tools = diagnosis_native_tools({})
-    proposal = diagnosis_native_proposal(call("update_hypotheses", {
+    proposal = diagnosis_native_action(call("update_hypotheses", {
         "hypotheses": [{"ref": "h1", "mechanism": "m", "rationale": "r"}],
     }), tools)
-    assert proposal.action.kind == "UPDATE_HYPOTHESES"
+    assert proposal.kind == "UPDATE_HYPOTHESES"
     assert proposal.hypotheses[0].ref == "h1"
-    unknown = diagnosis_native_proposal(call("update_critical_unknowns", {
+    unknown = diagnosis_native_action(call("update_critical_unknowns", {
         "critical_unknowns": [{"ref": "q", "question": "Why?", "hypothesis_refs": ["h1"]}],
     }), tools)
-    assert unknown.action.kind == "UPDATE_CRITICAL_UNKNOWNS"
+    assert unknown.kind == "UPDATE_CRITICAL_UNKNOWNS"
     with pytest.raises(ModelCallFailed, match="non-empty"):
-        diagnosis_native_proposal(call("update_hypotheses", {"hypotheses": []}), tools)
+        diagnosis_native_action(call("update_hypotheses", {"hypotheses": []}), tools)
     with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_proposal(call("update_diagnosis", {}), tools)
+        diagnosis_native_action(call("update_diagnosis", {}), tools)
 
 
 def test_semantic_schema_appears_only_in_its_update_tool():
@@ -53,9 +53,9 @@ def test_exposure_and_single_action_are_enforced():
         "conclude", "abstain",
     }
     with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_proposal(call("reassess", {}), tools)
+        diagnosis_native_action(call("reassess", {}), tools)
     with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_proposal(call("update_hypotheses", {
+        diagnosis_native_action(call("update_hypotheses", {
             "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r"}],
         }), tools)
     message = call("abstain", {"reason": "unknown"})
@@ -63,9 +63,9 @@ def test_exposure_and_single_action_are_enforced():
     second["id"] = "call-2"
     message["tool_calls"].append(second)
     with pytest.raises(ModelCallFailed) as exc:
-        diagnosis_native_proposal(message, tools)
-    assert exc.value.detail[0]["error_type"] == "single_action_required"
-    assert "exactly one action" in exc.value.detail[0]["message"]
+        diagnosis_native_action(message, tools)
+    assert exc.value.detail[0]["error_type"] == "SINGLE_ACTION_REQUIRED"
+    assert "exactly one diagnosis tool" in exc.value.detail[0]["message"]
 
 
 def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
@@ -76,7 +76,7 @@ def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
     assert "read_network" in names
     assert "read_cli" not in names
     with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_proposal(call("read_cli", {}), tools)
+        diagnosis_native_action(call("read_cli", {}), tools)
     legacy = DiagnosisProposal.model_validate({"action": {"kind": "READ_CLI", "request": {
         "device": "CE", "command": "show version", "purpose": "inspect device",
     }}})
@@ -110,28 +110,28 @@ def test_wire_schemas_have_resolvable_references():
 
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
-    ("abstain", {}, "action.ABSTAIN.reason", "missing", "required"),
-    ("abstain", {"reason": "x" * 1201}, "action.ABSTAIN.reason", "string_too_long", "1200"),
+    ("abstain", {}, "reason", "missing", "required"),
+    ("abstain", {"reason": "x" * 1201}, "reason", "string_too_long", "1200"),
     ("revise_scope", {"base_revision": -1, "rationale": "test"},
-     "action.REVISE_SCOPE.base_revision", "greater_than_equal", "0"),
+     "base_revision", "greater_than_equal", "0"),
     ("update_hypotheses", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
      "hypotheses[0].fault_targets", "diagnosis_unique_fault_targets", "unique"),
 ])
 def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, constraint):
     with pytest.raises(ModelCallFailed) as exc:
-        diagnosis_native_proposal(call(name, args), diagnosis_native_tools({}))
+        diagnosis_native_action(call(name, args), diagnosis_native_tools({}))
     detail = next(item for item in exc.value.detail if item["error_type"] == error_type)
     assert detail["field_path"] == path
     assert constraint in detail["message"]
-    assert exc.value.stage == "MODEL_SCHEMA_VALIDATION"
+    assert exc.value.stage == "TOOL_ARGUMENT_VALIDATION"
     assert exc.value.retryable
 
 
 def test_validation_feedback_never_includes_unknown_keys_or_input_values():
     secret = "API_KEY_PRIVATE_123"
     with pytest.raises(ModelCallFailed) as exc:
-        diagnosis_native_proposal(call("abstain", {"reason": secret, secret: secret}), diagnosis_native_tools({}))
-    assert exc.value.detail[0]["field_path"] == "action.ABSTAIN.<field>"
+        diagnosis_native_action(call("abstain", {"reason": secret, secret: secret}), diagnosis_native_tools({}))
+    assert exc.value.detail[0]["field_path"] == "<extra>"
     assert secret not in str(exc.value)
     assert secret not in json.dumps(exc.value.detail)
 
@@ -209,8 +209,8 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     assert result.code == "ABSTAIN"
     payload = json.loads(conversations[1][-1]["content"])
     detail = payload["admission_correction"]["detail"][0]
-    assert detail["error_type"] == "single_action_required"
-    assert "exactly one action" in detail["message"]
+    assert detail["error_type"] == "SINGLE_ACTION_REQUIRED"
+    assert "exactly one diagnosis tool" in detail["message"]
     assert "private input" not in json.dumps(detail)
     for receipt in conversations[1][2:4]:
         assert json.loads(receipt["content"])["detail"][0] == detail
@@ -243,7 +243,7 @@ async def test_native_turn_uses_host_admission_before_dispatch():
             return call("abstain", {"reason": "Blocked"})
 
     def review(turn, revision, stop_code):
-        reviewed.append(turn.action.kind)
+        reviewed.append(turn.kind)
         if revision == 0:
             return {"code": "DENIED", "reason": "Not authorized"}
         return None

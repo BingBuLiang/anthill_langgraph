@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
-from pydantic import BaseModel, JsonValue, ValidationError
+from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import ContextPack
@@ -14,12 +14,14 @@ from anthill.contracts.enums import BudgetResource, NegativeProofStatus
 from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationGoal,
-    VerificationTurnProposal,
+    VerificationAction,
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.validation import invalid_output, schema_issue
+from anthill.diagnosis.agents.native_tools import tool_failure
+from anthill.diagnosis.agents.validation import schema_issue
+from native_tool_fixture import native_call, native_feedback, native_payload
 from anthill.diagnosis.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
@@ -35,8 +37,7 @@ READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 
 
 def proposal_dict() -> dict:
-    return {"action": {
-        "kind": "EVALUATE",
+    return {
         "claims": [
             {
                 "role": "DECISIVE",
@@ -57,7 +58,7 @@ def proposal_dict() -> dict:
                 },
             }
         ],
-    }}
+    }
 
 
 def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]:
@@ -68,6 +69,7 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
             question="Is the route present?",
             goal=DiagnosisGoal.single_symptom("route missing"),
             readable_devices=frozenset({"CE"}),
+            allowed_operations=frozenset({READ_BGP_ROUTE}),
         ),
     )
     scope = InvestigationScope(
@@ -104,6 +106,7 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
         granted_scope=scope,
         requested_operations=registry.operations,
         host_authorized_operations=registry.operations,
+        observation_operations=registry.operations,
         installed_operations=registry.operations,
         case_budget=budget,
         quotas=limits,
@@ -142,7 +145,7 @@ def build_planner(
     return planner
 
 
-async def _propose_once(planner: ModelVerificationPlanner) -> VerificationTurnProposal:
+async def _propose_once(planner: ModelVerificationPlanner) -> VerificationAction:
     goal = VerificationGoal.model_validate(
         {
             "goal_id": "goal",
@@ -166,13 +169,12 @@ class SuccessOnSecondAttempt:
         self.calls: list[tuple[str, object]] = []
         self.records = []
 
-    async def propose(self, role: str, instructions: str, payload: object, schema) -> BaseModel:
-        self.calls.append((instructions, payload))
+    async def propose_tools(self, role, instructions, messages, tools):
+        self.calls.append((instructions, messages))
+        arguments = proposal_dict()
         if len(self.calls) == 1:
-            raise invalid_output((schema_issue(
-                "missing", "action.EVALUATE.claims[0].claim", "Supply the claim.",
-            ),))
-        return schema.model_validate(proposal_dict())
+            arguments["claims"][0].pop("claim")
+        return native_call("evaluate", arguments)
 
 
 async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
@@ -182,16 +184,17 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
 
     proposal = await _propose_once(planner)
 
-    assert proposal.action.kind == "EVALUATE"
+    assert proposal.kind == "EVALUATE"
     # Packaged system prompt stays stable; schema repair belongs in the payload.
     assert len(model.calls) == 2
     first_instructions, first_payload = model.calls[0]
     second_instructions, second_payload = model.calls[1]
     assert first_instructions == second_instructions
-    assert "schema_feedback" not in first_payload
-    assert "schema_feedback" in second_payload
-    assert "action.EVALUATE.claims[0].claim (missing): Supply the claim." in second_payload["schema_feedback"]
-    assert "Submit one schema-valid action" not in second_payload["schema_feedback"]
+    assert not native_feedback(first_payload)
+    issue = native_feedback(second_payload)
+    assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert issue["detail"][0]["field_path"] == "claims[0].claim"
+    assert second_payload[-2]["tool_call_id"] == "fixture-call"
     (failure_event, failure), (plan_event, plan) = planner.events
     assert failure_event == "verification_model_failure"
     assert failure["decision"] == "CORRECT_SCHEMA"
@@ -207,10 +210,9 @@ async def test_retry_rebuilds_payload_without_widening_permissions() -> None:
     await _propose_once(planner)
 
     assert len(model.calls) == 2
-    first_payload, second_payload = model.calls[0][1], model.calls[1][1]
+    first_payload, second_payload = (native_payload(messages) for _, messages in model.calls)
     assert isinstance(first_payload, dict) and isinstance(second_payload, dict)
-    stable = {key: value for key, value in second_payload.items() if key != "schema_feedback"}
-    assert first_payload == stable
+    assert first_payload == second_payload
     assert first_payload["allowed_operations"] == [READ_BGP_ROUTE]
     assert first_payload["exact_targets"] == [
         {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
@@ -224,9 +226,9 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
             self.calls = 0
             self.records = []
 
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
-            raise invalid_output((schema_issue("missing", "action.request", "Supply request."),))
+            return native_call("report", {})
 
     assignment, runtime, context = harness()
     model = AlwaysFails()
@@ -247,7 +249,7 @@ async def test_disabled_retries_fail_immmediately() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
             raise ModelCallFailed("INCOMPLETE_MODEL_RESPONSE")
 
@@ -265,7 +267,7 @@ async def test_terminal_failure_is_not_retried() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
             raise ModelCallFailed("LLM_CASE_DEADLINE")
 
@@ -279,30 +281,22 @@ async def test_terminal_failure_is_not_retried() -> None:
     assert model.calls == 1
 
 
-async def test_raw_pydantic_validation_error_is_retried() -> None:
-    """后端未把 Schema 失败转成 ModelCallFailed 时，原生 ValidationError 也要有界重试。"""
+async def test_invalid_function_arguments_are_retried() -> None:
+    class InvalidArguments:
+        calls = 0
 
-    class RawValidation:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def propose(self, role: str, instructions: str, payload: object, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
-            if self.calls == 1:
-                # 模拟一次野生的 pydantic ValidationError（缺 schema 必需字段）。
-                raise ValidationError.from_exception_data(
-                    "VerificationTurnProposal",
-                    [{"type": "missing", "loc": ("action",), "input": {}}],
-                )
-            return schema.model_validate(proposal_dict())
+            return (
+                native_call("report", '{"reason":"a","reason":"b"}') if self.calls == 1
+                else native_call("evaluate", proposal_dict())
+            )
 
-    assignment, runtime, context = harness()
-    model = RawValidation()
-    planner = build_planner(model, assignment, runtime, context)
-
-    proposal = await _propose_once(planner)
-    assert proposal.action.kind == "EVALUATE"
+    model = InvalidArguments()
+    planner = build_planner(model, *harness())
+    assert (await _propose_once(planner)).kind == "EVALUATE"
     assert model.calls == 2
+    assert planner.events[0][1]["detail"][0]["error_type"] == "duplicate_json_key"
 
 
 async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
@@ -314,9 +308,9 @@ async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
-            raise invalid_output((schema_issue("missing", "action.role", "Supply role."),))
+            return native_call("report", {"reason": ""})
 
     model = StableFailure()
     planner = build_planner(model, assignment, runtime, context, structured_retries=3)
@@ -376,13 +370,15 @@ async def test_validator_identity_drives_real_planner_stop(responses, decisions)
     calls = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
             calls.append(instructions)
-            return schema.model_validate(responses[len(calls) - 1])
+            args = {**responses[len(calls) - 1]["action"]}
+            name = args.pop("kind").lower()
+            return native_call("report" if name == "stop" else name, args)
 
     planner = build_planner(Model(), *harness(), structured_retries=2)
     if decisions[-1] == "CORRECT_SCHEMA":
-        assert (await _propose_once(planner)).action.kind == "STOP"
+        assert (await _propose_once(planner)).kind == "STOP"
         assert len(calls) == 3
     else:
         with pytest.raises(ModelCallFailed, match="INVALID_MODEL_OUTPUT"):
@@ -402,8 +398,11 @@ async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
     replies = iter([(first, second), (second, first, second)])
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
-            raise invalid_output(next(replies))
+        async def propose_tools(self, role, instructions, messages, tools):
+            exc = tool_failure("INVALID_TOOL_ARGUMENTS", "$", "Check tool arguments.",
+                               stage="TOOL_ARGUMENT_VALIDATION")
+            exc.detail = tuple({**issue, "stage": exc.stage} for issue in next(replies))
+            raise exc
 
     planner = build_planner(Model(), *harness(), structured_retries=2)
     with pytest.raises(ModelCallFailed):
@@ -458,7 +457,7 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
 
 
 
-async def test_verifier_fake_receives_typed_progress_and_compacted_context():
+async def test_verifier_wire_receives_compacted_progress_and_context():
     from anthill.contracts.goals import AssessmentPremise, AssessmentRecord
 
     assignment, runtime, context = harness()
@@ -481,9 +480,9 @@ async def test_verifier_fake_receives_typed_progress_and_compacted_context():
     payloads = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
-            payloads.append(payload)
-            return schema.model_validate({"action": {"kind": "STOP", "reason": "Finished."}})
+        async def propose_tools(self, role, instructions, messages, tools):
+            payloads.append(native_payload(messages))
+            return native_call("report", {"reason": "Finished."})
 
     planner = build_planner(Model(), assignment, runtime, context)
     progress = VerificationProgress(rounds=1, findings=(), gaps=(), admitted_assessments=records)
@@ -492,11 +491,10 @@ async def test_verifier_fake_receives_typed_progress_and_compacted_context():
     parameters = payload["context"]["available_capabilities"][0]["parameters"]
     assert "description" not in parameters
     assert parameters["properties"]["prefix"]["minLength"] == 1
-    assert isinstance(payload["progress"], VerificationProgress)
-    assert payload["progress"].admitted_assessments == records
-    assert all(
-        isinstance(row, AssessmentRecord) for row in payload["progress"].admitted_assessments
-    )
+    assert [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]] == [
+        row.assessment_id for row in records
+    ]
+    assert all("assignment_ref" not in row for row in payload["progress"]["admitted_assessments"])
     assert progress.admitted_assessments == records
     assert payload["allowed_operations"] == sorted(assignment.allowed_operations)
 

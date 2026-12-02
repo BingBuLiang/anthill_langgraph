@@ -82,10 +82,12 @@ from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ConcludeAction,
     DelegateScopingAction,
+    DiagnosisAction,
     DiagnosisProposal,
     DiagnosisTurn,
     Hypothesis,
     HypothesisAdmissionIssue,
+    HypothesisUpdate,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
@@ -94,9 +96,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     VerifyOpenAction,
     hypothesis_basis_sets,
     invalid_hypothesis_basis,
-)
-from anthill.diagnosis.hypothesis_verification.tool import (
-    VerificationCall,
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -171,8 +170,8 @@ def _span_reference_verdict(
         for name in ("hypotheses", "candidate_interpretations")
         for index, item in enumerate(getattr(turn, name))
     ]
-    if turn.verify_call is not None:
-        fields.append(("verify_call.goal.span_refs", None, turn.verify_call.goal.span_refs))
+    if turn.verification_goal is not None:
+        fields.append(("verification_goal.span_refs", None, turn.verification_goal.span_refs))
     model_pack = model_context if model_context is not None else context
     model_evidence = {row.evidence_id: row for row in model_pack.evidence_summary}
     current_evidence = {row.evidence_id: row for row in context.evidence_summary}
@@ -262,11 +261,12 @@ class _HypothesisUpdateViolation(ContractViolation):
 
 
 def _bind_hypothesis_updates(
-    proposal: DiagnosisProposal,
+    proposal: DiagnosisProposal | DiagnosisTurn,
     previous: Mapping[str, HypothesisSnapshot],
     context: ContextPack,
     delivered_findings: Collection[str] | None = None,
     *,
+    hypothesis_updates: tuple[HypothesisUpdate, ...] = (),
     claim_material: Mapping[str, tuple[str, ...]] | None = None,
     delivered_claims: Collection[str] = (),
     check_basis: Callable[[str, str], None] | None = None,
@@ -288,9 +288,11 @@ def _bind_hypothesis_updates(
         row.ref: set(row.unavailable_assessment_basis)
         for row in getattr(context.epistemic_state, "hypotheses", ())
     }
+    if isinstance(proposal, DiagnosisProposal):
+        hypothesis_updates = proposal.hypotheses
     # Validate the entire batch before constructing any accepted updates.
-    known_hypotheses = set(previous) | {update.ref for update in proposal.hypotheses}
-    for index, update in enumerate(proposal.hypotheses):
+    known_hypotheses = set(previous) | {update.ref for update in hypothesis_updates}
+    for index, update in enumerate(hypothesis_updates):
         if "rivals" in update.model_fields_set:
             invalid = set(update.rivals) - known_hypotheses
             if update.ref in update.rivals:
@@ -305,7 +307,7 @@ def _bind_hypothesis_updates(
                     invalid_refs=sorted(invalid),
                 )
     hypotheses = []
-    for index, update in enumerate(proposal.hypotheses):
+    for index, update in enumerate(hypothesis_updates):
         prior = previous.get(update.ref)
         data = {
             field: getattr(prior, field)
@@ -424,7 +426,9 @@ def _bind_hypothesis_updates(
                 )
                 for ref_field, available in (
                     ("evidence_refs", current_evidence),
-                    ("span_refs", current_spans),
+                    # A delivered assessment carries its own grounding. Copy only spans
+                    # independently delivered to GDA into the GDA hypothesis snapshot.
+                    ("span_refs", visible_spans),
                 ):
                     explicit = visible_evidence if ref_field == "evidence_refs" else visible_spans
                     data[ref_field] = tuple(
@@ -618,7 +622,7 @@ class TurnAdmissionService:
     validate_conclusion: Callable[[DiagnosisResult], None] | None
     bind_delivered_route_input: Callable[
         [
-            VerificationCall,
+            VerificationGoalProposal,
             tuple[str, ...],
             set[str],
             CaseRecord,
@@ -626,7 +630,7 @@ class TurnAdmissionService:
             InMemoryEvidenceLedger,
             ContextEpochs,
         ],
-        VerificationCall,
+        VerificationGoalProposal,
     ]
     admission_state: dict[str, JsonValue] = dataclass_field(
         default_factory=lambda: {"consecutive_rejections": 0},
@@ -846,8 +850,17 @@ class TurnAdmissionService:
         return [*dispositions, *pending_dispositions], relevant_results
 
     def review_turn(
-        self, turn: DiagnosisProposal, revision: int, required_stop: str | None
+        self, incoming: DiagnosisAction | DiagnosisProposal, revision: int, required_stop: str | None
     ) -> JsonValue | None:
+        if isinstance(incoming, DiagnosisProposal):
+            turn = incoming
+        else:
+            turn = DiagnosisTurn(
+                action=incoming,
+                critical_unknowns=getattr(incoming, "critical_unknowns", ()),
+                candidate_interpretations=getattr(incoming, "candidate_interpretations", ()),
+                question_dispositions=getattr(incoming, "question_dispositions", ()),
+            )
         session = self.session
         context = self.projector.pack()
         if isinstance(
@@ -921,6 +934,7 @@ class TurnAdmissionService:
                 previous_snapshots,
                 context,
                 session.delivered_question_basis,
+                hypothesis_updates=getattr(incoming, "hypotheses", ()),
                 claim_material=claim_material,
                 delivered_claims=session.delivered_claims,
                 check_basis=lambda ref, field: self.check_hypothesis_basis(ref, field, claim_material),
@@ -948,23 +962,21 @@ class TurnAdmissionService:
                     for row in proposal_context.evidence_summary
                     if row.active and row.epoch_match is EpochMatch.MATCH
                 )
-                call = VerificationCall(
-                    goal=VerificationGoalProposal(
-                        question=action.question,
-                        purpose=action.purpose,
-                        **(
-                            {"expected_decision_impact": action.expected_decision_impact}
-                            if isinstance(action, VerifyOpenAction)
-                            else {}
-                        ),
-                        hypothesis_refs=action.hypothesis_refs,
-                        assessment_scope=action.assessment_scope,
-                        causal_scope=action.causal_scope,
-                        parent_goal_ref=action.parent_goal_ref,
-                        critical_unknown_refs=(action.question_ref,) if action.question_ref else (),
-                        evidence_refs=evidence,
-                        span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
+                request = VerificationGoalProposal(
+                    question=action.question,
+                    purpose=action.purpose,
+                    **(
+                        {"expected_decision_impact": action.expected_decision_impact}
+                        if isinstance(action, VerifyOpenAction)
+                        else {}
                     ),
+                    hypothesis_refs=action.hypothesis_refs,
+                    assessment_scope=action.assessment_scope,
+                    causal_scope=action.causal_scope,
+                    parent_goal_ref=action.parent_goal_ref,
+                    critical_unknown_refs=(action.question_ref,) if action.question_ref else (),
+                    evidence_refs=evidence,
+                    span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
                     requested_operation=(
                         action.requested_operation
                         if isinstance(action, VerifyFormalAction)
@@ -972,8 +984,8 @@ class TurnAdmissionService:
                     ),
                     targets=action.targets,
                 )
-                call = self.bind_delivered_route_input(
-                    call,
+                request = self.bind_delivered_route_input(
+                    request,
                     evidence,
                     session.delivered_question_basis,
                     session.case,
@@ -981,7 +993,7 @@ class TurnAdmissionService:
                     session.ledger,
                     session.epochs,
                 )
-                turn = turn.model_copy(update={"bound_verification_call": call})
+                turn = turn.model_copy(update={"verification_goal": request})
             if isinstance(turn.action, ConcludeAction):
                 assert self.projector.model_snapshot is not None
                 turn = turn.model_copy(
@@ -1186,8 +1198,8 @@ class TurnAdmissionService:
                     )
                 if isinstance(action, DelegateScopingAction):
                     goal = ScopingGoal(
-                        **action.goal.model_dump(),
-                        expected_result=action.goal.objective,
+                        **action.goal.model_dump(exclude={"expected_result"}),
+                        expected_result=action.goal.expected_result or action.goal.objective,
                         hypothesis_refs=tuple(sorted(projected.hypothesis_refs))[:4],
                     )
                     goal = goal.model_copy(update={"path_goal": derive_path_goal(goal)})
@@ -1543,7 +1555,7 @@ class TurnAdmissionService:
         session.approved_turn = turn
         session.question_action = link
         session.latest_question_result = None
-        session.pending_verification = (turn, revision) if turn.verify_call is not None else None
+        session.pending_verification = (turn, revision) if turn.verification_goal is not None else None
         session.pending_access = (
             action.request if isinstance(action, InspectEvidenceDiagnosisAction) else None
         )
@@ -1708,6 +1720,12 @@ class TurnAdmissionService:
                 node["id"] for node in graph.get("nodes", []) if node["kind"] == "assessment_record"
             )
         if isinstance(report := payload.get("feedback"), dict):
+            goal_id = report.get("goal_id")
+            if isinstance(goal_id, str) and "assignment_ref" in report and "stop_reason" in report:
+                session.trace.append("verification_report_delivered", {
+                    "goal_id": goal_id, "assignment_ref": report.get("assignment_ref"),
+                    "status": report.get("status"), "invocation": invocation,
+                })
             session.delivered_claims.update(
                 row["assessment_id"] for row in report.get("accepted_assessments", [])
                 if row.get("proposal") and "assessment_id" in row

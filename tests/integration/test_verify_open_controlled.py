@@ -1,6 +1,8 @@
 """Controlled VERIFY_OPEN handoff through assessment and diagnosis."""
 
-from test_p4_a_1_vertical_slices import DirectRouteModel, _app, inspect_stdout
+from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
+
+from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.case.policies.resolution import HostPolicy
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -8,61 +10,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
 async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
-    class Model(DirectRouteModel):
-        claim = None
-
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
-                return await super().propose(role, instructions, payload, schema)
-            if role == "diagnosis.verifier":
-                evidence = payload["context"]["evidence_summary"][0]
-                if not self.claim:
-                    self.claim = "inspected"
-                    return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
-                return schema.model_validate({"action": {
-                    "kind": "STOP", "reason": "The route was observed.",
-                    "assessment": {
-                        "assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
-                        "hypothesis_relations": [{
-                            "hypothesis_ref": "H", "relation": "SUPPORTS",
-                            "explanation": "Supports the assigned route hypothesis.",
-                        }],
-                        "explanation": "The route is present in the delivered output.",
-                    },
-                }})
-            self.calls += 1
-            pack = payload["context_pack"]
-            if self.calls == 2:
-                return schema.model_validate({
-                    "hypotheses": [{"ref": "H", "mechanism": "The route is present",
-                                    "rationale": "Check the local route", "fault_targets": ["CE"]}],
-                    "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
-                               "question": "Is the local route present?", "targets": [
-                                   {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                                    "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}]}, 
-                })
-            evidence = pack["evidence_summary"][0]
-            if self.calls == 3:
-                report = payload["feedback"]
-                self.claim = report.agent_assessment.basis_assessment_refs[0]
-                assert any(node["id"] == self.claim for node in pack["reasoning_graph"]["nodes"])
-                return schema.model_validate({"action": inspect_stdout(
-                    evidence["observation_id"], "10.10.10.0/24",
-                )})
-            return schema.model_validate({
-                "hypotheses": [{"ref": "H", "rationale": "The scoped observation supports this hypothesis.",
-                                "evidence_assessment": "SUPPORTED", "supports": [
-                                    {"meaning": "Route observed", "basis_ids": [self.claim]}]}],
-                "action": {"kind": "CONCLUDE", "selected_hypotheses": ["H"],
-                           "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
-                                        "localization": "CE route or policy entry", "evidence_ref": evidence["evidence_id"],
-                                        "contribution": "Route observed"}],
-                           "causal_adequacy": {"rationale": "Route explains observation",
-                                               "evidence_refs": [evidence["evidence_id"]]},
-                           "explained_symptoms": ["s1"]},
-            })
-
-    model = Model()
+    model = IndependentRouteModel()
     app, store = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id="case:open-nonconfig", scenario_id="scenario:open-nonconfig",
@@ -128,7 +76,7 @@ async def test_native_independent_updates_commit_and_reject_atomically(tmp_path)
 
 
 async def test_open_verifier_cannot_read_denied_operation(tmp_path):
-    class Model:
+    class Model(ScriptedVerificationFixture):
         general = 0
         verifier = 0
 
@@ -164,7 +112,9 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path):
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
     assert model.verifier >= 1, result.diagnosis_trace
     actions = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_action_result"]
-    assert any(row["action_kind"] == "READ_CLI" and row["outcome"] != "SUCCEEDED" for row in actions), actions
+    assert not any(row["action_kind"] == "READ_CLI" for row in actions)
+    assert any(row["kind"] == "verification_model_failure"
+               and row["payload"]["code"] == "TOOL_NOT_EXPOSED" for row in result.diagnosis_trace)
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")

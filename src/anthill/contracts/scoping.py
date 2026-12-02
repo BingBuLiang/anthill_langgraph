@@ -126,6 +126,7 @@ class ScopingResult(StrictModel):
     """Host-bound snapshot of one investigation and its committed sources."""
 
     delegation_id: str
+    parent_assignment_ref: str | None = None
     goal: ScopingGoal
     outcome: Literal["ANSWERED", "PARTIAL", "BLOCKED"]
     stop_reason: str

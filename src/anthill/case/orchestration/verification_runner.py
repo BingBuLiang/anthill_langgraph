@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import TypeAdapter, ValidationError
@@ -28,6 +29,7 @@ from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
+from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
@@ -84,6 +86,7 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
@@ -92,9 +95,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.diagnosis.hypothesis_verification.tool import (
-    VerificationCall,
     VerificationWork,
-    VerifyHypothesisTool,
 )
 from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -108,6 +109,7 @@ from anthill.network.capabilities import (
 )
 from anthill.network.context import register_relations
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.relation_projection import RelationProjection
 from anthill.verification.predicates import build_first_registry
 
@@ -242,13 +244,13 @@ def _goal_reference_issue(
 
 
 def _route_input_issue(
-    call: VerificationCall,
+    call: VerificationGoalProposal,
     case: CaseRecord,
     scope: InvestigationScope,
     ledger: InMemoryEvidenceLedger,
     epochs: ContextEpochs,
 ) -> VerificationReferenceIssue | None:
-    ref = call.goal.route_input_evidence_ref
+    ref = call.route_input_evidence_ref
     if ref is None:
         return None
 
@@ -362,14 +364,14 @@ def _route_input_issue(
 
 
 def _bind_delivered_route_input(
-    call: VerificationCall,
+    call: VerificationGoalProposal,
     candidate_refs: tuple[str, ...],
     delivered_refs: set[str],
     case: CaseRecord,
     scope: InvestigationScope,
     ledger: InMemoryEvidenceLedger,
     epochs: ContextEpochs,
-) -> VerificationCall:
+) -> VerificationGoalProposal:
     """Bind only a uniquely applicable route already delivered to the proposer."""
     if (
         call.requested_operation != READ_DEVICE_CONFIG
@@ -378,35 +380,23 @@ def _bind_delivered_route_input(
             target.prefix is None or target.stage not in {"bgp_import", "bgp_export"}
             for target in call.targets
         )
-        or call.goal.route_input_evidence_ref is not None
+        or call.route_input_evidence_ref is not None
     ):
         return call
     matches = []
     for ref in dict.fromkeys(candidate_refs):
         if ref not in delivered_refs:
             continue
-        candidate = call.model_copy(
-            update={
-                "goal": call.goal.model_copy(
-                    update={"route_input_evidence_ref": ref},
-                )
-            }
-        )
+        candidate = call.model_copy(update={"route_input_evidence_ref": ref})
         if _route_input_issue(candidate, case, scope, ledger, epochs) is None:
             matches.append(ref)
     if len(matches) != 1:
         return call
-    return call.model_copy(
-        update={
-            "goal": call.goal.model_copy(
-                update={"route_input_evidence_ref": matches[0]},
-            )
-        }
-    )
+    return call.model_copy(update={"route_input_evidence_ref": matches[0]})
 
 
-def _goal_key(call: VerificationCall, context: ContextPack) -> tuple[object, ...]:
-    goal = call.goal
+def _goal_key(call: VerificationGoalProposal, context: ContextPack) -> tuple[object, ...]:
+    goal = call
     return (
         context.investigation_scope.revision,
         context.task_constraints.revision,
@@ -454,6 +444,7 @@ class VerificationRunner:
     installed_operations: frozenset[str]
     operations: frozenset[str]
     projector: DiagnosisContextProjector
+    scoping_runner: ScopingRunner | None = None
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = (
         dataclass_field(
             default_factory=dict,
@@ -469,21 +460,13 @@ class VerificationRunner:
             dict[BudgetResource, int],
         ],
     ] = dataclass_field(default_factory=dict, init=False)
-    tool: VerifyHypothesisTool = dataclass_field(init=False)
-
-    def __post_init__(self) -> None:
-        self.tool = VerifyHypothesisTool(self.authorize)
-
-    def authorize(self, call: VerificationCall) -> VerificationWork | VerificationReport:
+    def authorize(
+        self, turn: DiagnosisTurn, turn_revision: int, call: VerificationGoalProposal,
+    ) -> VerificationWork | VerificationReport:
         session = self.session
-        committed = session.pending_verification
-        session.pending_verification = None
-        if committed is None or committed[0].verify_call != call:
-            raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
-        turn, turn_revision = committed
         context = self.projector.pack()
         goal = _bind_verification_goal(
-            call.goal,
+            call,
             case_id=session.case.case_id,
             diagnosis_revision=turn_revision,
             scope_id=session.scope.scope_id,
@@ -725,12 +708,22 @@ class VerificationRunner:
         action: object,
     ) -> VerificationReport:
         session = self.session
-        if session.pending_verification is None or session.pending_verification[0].action != action:
+        committed, session.pending_verification = session.pending_verification, None
+        if committed is None or committed[0].action != action or committed[0].verification_goal is None:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
-        call = session.pending_verification[0].verify_call
-        assert call is not None
+        turn, revision = committed
         link = session.question_action
-        report = await self.tool(call)
+        session.trace.append("verification_requested", {
+            "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
+            "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
+        })
+        work = self.authorize(turn, revision, turn.verification_goal)
+        report = work if isinstance(work, VerificationReport) else await work.run()
+        session.trace.append("verification_report_available", {
+            "primitive": "REPORT", "task_type": "VERIFY", "diagnosis_revision": revision,
+            "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
+            "status": report.status.value, "stop_reason": report.stop_reason,
+        })
         session.question_report = None
         if link is not None and link.action == "VERIFY":
             session.question_report = report
@@ -762,7 +755,7 @@ class _VerificationAssignmentSession:
         self,
         runner: VerificationRunner,
         assembly: "_Assembly",
-        call: VerificationCall,
+        call: VerificationGoalProposal,
         goal: VerificationGoal,
         context: ContextPack,
         addressed: tuple[CriticalUnknownStateSummary, ...],
@@ -856,6 +849,8 @@ class _VerificationAssignmentSession:
 
 
         if self.verifier_access is not None:
+            self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
+            self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.relations = lambda: self.verifier_relations(
                 self.verifier_findings()
             )
@@ -909,6 +904,8 @@ class _VerificationAssignmentSession:
             remaining_case_resources=self.remaining_case_resources,
             read_targets=lambda: self.host.executable_read_targets(self.assignment),
             formal_requested=self.call.requested_operation is not None,
+            discovery_available=self.runner.scoping_runner is not None,
+            evidence_available=self.verifier_access is not None,
         )
         # Material identity is used for progress accounting only. Admission
         # and A.3 applicability continue to use their original authority IDs.
@@ -935,6 +932,11 @@ class _VerificationAssignmentSession:
             record_action=session.trace.append,
             check_action_context=self.check_verifier_context,
             close_evidence=discard_feedback,
+            request_discovery=(
+                lambda proposal: self.runner.scoping_runner.discover_for_verification(
+                    proposal, self.assignment, self.host,
+                )
+            ) if self.runner.scoping_runner is not None else None,
         )
 
         return VerificationWork(
@@ -1296,6 +1298,15 @@ class _VerificationAssignmentSession:
         ):
             self.knowledge_deliveries.append(self.projected_knowledge)
 
+    def verifier_path(self, goal: PathGoal | None) -> PathResult:
+        if goal is None:
+            raise ContractViolation("PATH_GOAL_REQUIRED")
+        return reconstruct_path(
+            goal, self.verifier_relations(self.verifier_findings()),
+            self.runner.projector.current_path_evidence,
+            deadline=monotonic() + max(0, self.verifier_seconds()),
+        ).model_copy(update={"case_revision": self.runner.session.case.revision})
+
     def verifier_relations(
         self,
         pairs: Sequence[tuple[AtomicClaim, VerificationFinding]],
@@ -1304,6 +1315,7 @@ class _VerificationAssignmentSession:
             pairs,
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
+            devices=self.assignment.granted_scope.devices,
         )
 
     def verifier_pack(self) -> ContextPack:
@@ -1982,22 +1994,13 @@ class _VerificationAssignmentSession:
                 # assignment, including evidence the verifier just acquired.
                 # Later material changes still produce a different identity.
                 completed_context = self.runner.projector.pack()
-                completed_call = self.call.model_copy(
-                    update={
-                        "goal": self.call.goal.model_copy(
-                            update={
-                                "evidence_refs": tuple(
-                                    row.evidence_id
-                                    for row in completed_context.evidence_summary
-                                    if row.active and row.epoch_match is EpochMatch.MATCH
-                                ),
-                                "span_refs": tuple(
-                                    row.span_id for row in completed_context.retained_spans[:8]
-                                ),
-                            }
-                        )
-                    }
-                )
+                completed_call = self.call.model_copy(update={
+                    "evidence_refs": tuple(
+                        row.evidence_id for row in completed_context.evidence_summary
+                        if row.active and row.epoch_match is EpochMatch.MATCH
+                    ),
+                    "span_refs": tuple(row.span_id for row in completed_context.retained_spans[:8]),
+                })
                 completed_key = _goal_key(completed_call, completed_context)
                 self.runner.completed_open_goals[completed_key] = (
                     report,

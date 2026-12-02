@@ -73,7 +73,7 @@ def test_doctor_reports_python_and_packages(capsys) -> None:
     out = capsys.readouterr().out
     assert out.startswith("Python: ")
     assert "pydantic: " in out
-    assert "langgraph: " in out
+    assert "openai: " in out
 
 
 def test_pipeline_options_run_without_subcommand(tmp_path, capsys, monkeypatch) -> None:

@@ -29,6 +29,7 @@ from anthill.contracts.evidence_access import (
     GetReasoningGraphAction,
     GetRelationAction,
     ListRelationsAction,
+    QueryTopologyAction,
     ReadEvidenceAction,
     ReconstructPathAction,
     RetainEvidenceAction,
@@ -39,8 +40,9 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.relations import RELATION_SPECS
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
-from anthill.network.relation_projection import RelationProjection
+from anthill.network.relation_projection import RelationProjection, object_within_devices
 
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: 64,
@@ -106,6 +108,7 @@ class EvidenceAccess:
         self.relations = relations
         self.reasoning_graph = reasoning_graph
         self.path_query = path_query
+        self.topology_devices: Callable[[], frozenset[str]] | None = None
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
         self.project_retained_text = project_retained_text
@@ -582,6 +585,8 @@ class EvidenceAccess:
                 result = self._inventory(action, key, offset)
             elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
                 result = self._relation(action, key, offset)
+            elif isinstance(inner, QueryTopologyAction):
+                result = self._topology(inner, key, offset)
             elif isinstance(inner, ReconstructPathAction):
                 if self.path_query is None:
                     raise ContractViolation("PATH_QUERY_UNAVAILABLE")
@@ -739,6 +744,12 @@ class EvidenceAccess:
         if not isinstance(feedback, dict):
             return
         windows = feedback.get("windows")
+        if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
+            self.trace.append("topology_delivered", {
+                "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
+                "mode": feedback.get("mode"),
+                "result_sha256": sha256(dumps(feedback, sort_keys=True).encode()).hexdigest(),
+            })
         if not isinstance(windows, list):
             return
         for window in windows:
@@ -955,6 +966,67 @@ class EvidenceAccess:
         cursor = self._cursor(key, 0, next_offset) if more else None
         return {"relation_group": detail.model_dump(mode="json"), "next_cursor": cursor}
 
+    def _topology(
+        self, query: QueryTopologyAction, key: str, offset: int,
+    ) -> dict[str, JsonValue]:
+        if self.topology_devices is None or self.relations is None:
+            raise ContractViolation("TOPOLOGY_UNAVAILABLE")
+        devices = self.topology_devices()
+        device = query.device.upper() if query.device else None
+        if device and device not in devices:
+            raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
+        coverage = "CURRENT_CASE_STRUCTURAL_KNOWLEDGE"
+        if query.path_goal is not None:
+            if not all(object_within_devices(obj, devices) for obj in (
+                query.path_goal.start, query.path_goal.target,
+            ) if obj is not None):
+                raise PermissionDenied("TOPOLOGY_PATH_OUTSIDE_SCOPE")
+            if self.path_query is None:
+                raise ContractViolation("PATH_QUERY_UNAVAILABLE")
+            path = self.path_query(query.path_goal)
+            return {
+                "mode": query.mode, "coverage": coverage, "path_kind": query.path_goal.kind.value,
+                "interpretation": "Structural relationships only. Forwarding requires separate evidence.",
+                "path_result": path.model_dump(mode="json", exclude_defaults=True),
+            }
+        if query.mode == "LIST_DEVICES":
+            rows = sorted({device} if device else devices)
+            return {
+                "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
+                "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
+            }
+        groups = self.relations().topology_groups(
+            mode=query.mode, device=device,
+            relation_type=query.relation_type.upper() if query.relation_type else None,
+            historical=query.include_historical, offset=offset, relation_ref=query.relation_ref,
+        )
+        if query.relation_ref:
+            more = bool(groups and (
+                groups[0].record_count > offset + 4 or groups[0].omitted_conflicts
+                or groups[0].omitted_compositions or groups[0].omitted_selected_authority_refs
+            ))
+            page_size = 4
+        else:
+            more = len(groups) > 12
+            page_size = 12
+        return {
+            "mode": query.mode,
+            "coverage": coverage,
+            "gap": None if groups else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            "relations": [
+                {
+                    **group.model_dump(mode="json", exclude_defaults=True),
+                    "direction": (
+                        ("DIRECTED" if spec.directed else "UNDIRECTED")
+                        if (spec := RELATION_SPECS.get(group.relation_type)) is not None
+                        else "PROPOSED_SOURCE_TO_TARGET"
+                    ),
+                }
+                for group in groups[:12]
+            ],
+            "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
+        }
+
     def execute(self, action: EvidenceAction) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
@@ -1025,6 +1097,8 @@ class EvidenceAccess:
                     details = {"path_result": path.model_dump(mode="json", exclude_defaults=True)}
                 elif isinstance(inner, GetReasoningGraphAction):
                     details = self._reasoning(inner)
+                elif isinstance(inner, QueryTopologyAction):
+                    details = self._topology(inner, key, offset)
                 elif isinstance(inner, (GetRelationAction, ListRelationsAction)):
                     details = self._relation(action, key, offset)
                 else:

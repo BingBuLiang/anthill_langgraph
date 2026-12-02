@@ -28,6 +28,9 @@ Hypotheses may be proposed before verification. Avoid premature commitment and c
 
 Choose investigations according to their potential to change the diagnosis.
 
+Use `query_topology` when known neighbors, bindings, or structural paths affect a decision.
+Use `delegate_scoping` for a specific structural question that the current knowledge cannot answer.
+
 Use `READ_NETWORK` directly for quick initial orientation when baseline state is missing. Delegate hypothesis testing, causal-contribution checks (e.g., whether a configured policy actually drops the prefix at runtime, or where a route disappears between peers), and discrimination among leading hypotheses to Hypothesis Verification through `VERIFY_OPEN`.
 
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.

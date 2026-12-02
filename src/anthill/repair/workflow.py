@@ -157,6 +157,9 @@ async def _run_loop(
         payload = {
             **handoff.context,
             "operator": operator,
+            "primitive": "HANDOFF",
+            "source_role": "diagnosis.general",
+            "target_role": "repair.synthesis",
             "citable_evidence_refs": sorted(handoff.delivered_refs),
             "additional_historical_evidence": history,
             "candidate_revision": pinned_revision or None,

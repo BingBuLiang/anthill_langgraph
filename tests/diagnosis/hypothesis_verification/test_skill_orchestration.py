@@ -2,6 +2,8 @@
 
 import json
 
+from native_tool_fixture import ScriptedVerificationFixture
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -53,7 +55,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     calls = []
     general = []
 
-    class Model:
+    class Model(ScriptedVerificationFixture):
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
@@ -137,7 +139,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
                 assert "OSPF neighbors progress" in row["content"]
                 return schema.model_validate({"action": {"kind": "INVALID"}})
             elif step == 5:
-                assert "schema_feedback" in payload
+                assert payload["tool_feedback"]["code"] == "TOOL_NOT_EXPOSED"
                 assert payload["context"]["skill_feedback"]["status"] == "LOADED"
                 assert any(
                     "OSPF neighbors progress" in row["content"]
@@ -174,10 +176,10 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     # Catalog lookup, a missing skill, and a successful load do not spend a
     # verifier network read; model calls and the deadline remain enforced.
     progress = [call["progress"] for call in calls]
-    assert len({p.remaining_budget["NETWORK_READ"] for p in progress[:4]}) == 1
-    assert progress[0].remaining_budget["LLM_CALL"] > progress[3].remaining_budget["LLM_CALL"]
-    assert all(p.remaining_seconds > 0 for p in progress)
-    assert all(a.remaining_seconds >= b.remaining_seconds for a, b in zip(progress, progress[1:]))
+    assert len({p["remaining_budget"]["NETWORK_READ"] for p in progress[:4]}) == 1
+    assert progress[0]["remaining_budget"]["LLM_CALL"] > progress[3]["remaining_budget"]["LLM_CALL"]
+    assert all(p["remaining_seconds"] > 0 for p in progress)
+    assert all(a["remaining_seconds"] >= b["remaining_seconds"] for a, b in zip(progress, progress[1:]))
     assert all(call["goal"] == calls[0]["goal"] for call in calls)
     events = [
         row

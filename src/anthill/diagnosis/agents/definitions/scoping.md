@@ -6,6 +6,10 @@ Your objective is to discover the network context needed for meaningful diagnosi
 
 Ask: what additional structural knowledge is needed to understand the reported symptoms?
 
+Use `query_topology` when prior structural knowledge could answer the current question.
+Treat missing relations as gaps in the available knowledge and retain the source and applicability
+of each relationship when reporting it.
+
 ## Structural Discovery
 
 Start from the available inventory, reported topology, known relationships, and existing evidence.

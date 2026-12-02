@@ -3,7 +3,7 @@
 from typing import Any, cast
 
 import pytest
-from test_p4_a_1_vertical_slices import DirectRouteModel, _app
+from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
 
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -24,8 +24,8 @@ def event_rows(result: CaseRunResult, kind: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_structured_route_evidence_directly_closes_case(tmp_path):
-    model = DirectRouteModel()
+async def test_structured_route_evidence_closes_case_after_independent_review(tmp_path):
+    model = IndependentRouteModel()
     app, store = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
         case_id="case:p4a2", scenario_id="scenario:p4a2", question="Does CE have the route?",
@@ -33,7 +33,7 @@ async def test_structured_route_evidence_directly_closes_case(tmp_path):
     ))
     assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-8:]
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert "diagnosis.verifier" not in model.roles
+    assert "diagnosis.verifier" in model.roles
     [read] = event_rows(result, "diagnosis_read")
     assert model.evidence_id in read["evidence_refs"]
     with store.transaction(write=False) as tx:
