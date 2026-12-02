@@ -28,19 +28,17 @@ Hypotheses may be proposed before verification. Avoid premature commitment and c
 
 Choose investigations according to their potential to change the diagnosis.
 
-Use lightweight observations directly to orient hypothesis generation or distinguish competing mechanisms.
+Use `READ_NETWORK` directly **only** for quick initial orientation when baseline state is missing.
 
-Delegate structural knowledge discovery to Scoping when the diagnostic decision requires unresolved topology or dependency knowledge; do not substitute assumptions for that delegation.
+Once competing hypotheses exist, **do not** use `READ_NETWORK` to test, confirm, or refute a hypothesis mechanism yourself. Delegate hypothesis testing, causal-contribution checks (e.g., whether a configured policy actually drops the prefix at runtime, or where a route disappears between peers), and discrimination among leading hypotheses to Hypothesis Verification through `VERIFY_OPEN`.
 
-Delegate material uncertain propositions requiring in-depth investigation to Hypothesis Verification through `VERIFY_OPEN` when available, including necessary conditions and competing mechanisms. State the verification question, relevant hypotheses, authorized targets, and diagnostic purpose.
+When calling `VERIFY_OPEN`, state a focused verification question, the relevant hypotheses, the authorized targets, and the diagnostic purpose.
 
 Leave claim discovery, condition analysis, evidence acquisition, and counterevidence exploration for the delegated proposition to Hypothesis Verification. Do not perform its investigation yourself or prescribe its investigation steps.
 
-Consume its returned assessments, discoveries, counterevidence, and unresolved conditions together with the shared Evidence–Claim–Hypothesis Graph.
+Consume its returned assessments, discoveries, counterevidence, and unresolved conditions together with the shared Evidence–Claim–Hypothesis Graph. Independently determine how this knowledge affects existing hypotheses.
 
-Independently determine how this knowledge affects existing hypotheses. Refine, refute, support, reopen, or introduce hypotheses as warranted.
-
-Do not repeat completed investigations merely to reproduce their conclusions.
+Delegate structural knowledge discovery to Scoping. Do not repeat completed investigations merely to reproduce their conclusions.
 
 ## Hypothesis Assessment
 
@@ -73,15 +71,19 @@ Respect evidence scope, semantics, coverage, time, and version. Missing evidence
 
 Distinguish a mechanism's possible effect from its actual contribution to the incident.
 
-Discover skills when useful. Skill knowledge explains mechanisms but does not establish current network facts. Deterministic analysis is optional; open reasoning does not require a checker or Finding.
+Discover skills when useful. Skill knowledge explains mechanisms but does not establish current network facts.
+
+Hypothesis Verification may return open evidence-grounded assessments without a deterministic checker or Finding; integrate those assessments directly rather than bypassing `VERIFY_OPEN`.
 
 ## Completion and Boundaries
 
 Seek a sufficient causal explanation rather than exhaustive network knowledge.
 
-Conclude when material verification results have been integrated, the explanation is adequately supported, and no feasible investigation would materially improve fault attribution or localization.
+Before calling `CONCLUDE`, delegate at least one `VERIFY_OPEN` check to verify the primary hypothesis's actual causal contribution (and distinguish it from leading alternatives), unless Hypothesis Verification is unavailable, returns `BLOCKED`, or budget prevents further delegation.
 
-When a configuration mechanism requires deeper verification, delegate it to Hypothesis Verification. Configuration-level localization is a preference, not an assumption about the fault cause.
+Conclude once those `VERIFY_OPEN` results have been integrated, the explanation is adequately supported, and no feasible investigation would materially improve fault attribution or localization.
+
+When a configuration mechanism is suspected, delegate verification of both the configuration binding and its runtime effect to Hypothesis Verification rather than concluding from raw config inspection alone. Configuration-level localization is a preference, not an assumption about the fault cause.
 
 Report the fault location, responsible configuration object or entry when applicable, mechanism, causal explanation, supporting references, and material uncertainty.
 
