@@ -214,6 +214,54 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
         _parse_model_json(raw)
 
 
+@pytest.mark.parametrize("role, raw, accepted", [
+    ("diagnosis.verifier", '{"value":1,"value":2}', True),
+    ("diagnosis.general", '{"value":1,"value":2}', False),
+    ("diagnosis.verifier", '{"value":1,"value":"invalid"}', False),
+])
+async def test_duplicate_key_repair_is_verifier_only_and_schema_checked(monkeypatch, role, raw, accepted):
+    from pydantic import BaseModel
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    openai = pytest.importorskip("openai")
+
+    class Proposal(BaseModel):
+        value: int
+
+    class Client:
+        def __init__(self, **_):
+            self.chat = SimpleNamespace(completions=self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def create(self, **_):
+            return SimpleNamespace(
+                _request_id=None, id="response", usage=None,
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                    content=raw, refusal=None,
+                ))],
+            )
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    trace = DiagnosisTrace("case:duplicate", None)
+    backend = OpenAIStructuredModel(trace, api_key="test", base_url=None, model="fixture")
+    if accepted:
+        assert (await backend.propose(role, "", {}, Proposal)).value == 2
+    else:
+        with pytest.raises(ModelCallFailed):
+            await backend.propose(role, "", {}, Proposal)
+    [finished] = model_rows(trace, "llm_finished")
+    assert finished["json_repaired"] == (role == "diagnosis.verifier")
+    assert finished["json_repair_kind"] == (
+        "DUPLICATE_KEY_LAST_VALUE" if role == "diagnosis.verifier" else None
+    )
+    assert (finished["outcome"] == "VALIDATED") == accepted
+
+
 async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch):
     import httpx
 

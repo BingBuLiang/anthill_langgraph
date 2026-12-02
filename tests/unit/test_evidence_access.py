@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from sqlite3 import IntegrityError
 
@@ -69,6 +70,20 @@ def perform(session, **params):
 def read(session, oid, start, end):
     return perform(session, operation="read", observation_ids=[oid], stream="stdout",
                    byte_range=(start, end))
+
+
+def test_rejected_read_audits_target_without_raw_content(archive):
+    record, open_access, _, _ = archive
+    record("obs:restricted", b"private raw content")
+    session = open_access()
+    session.permits_raw = lambda _: False
+    feedback = read(session, "obs:restricted", 0, 5)
+    assert feedback["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
+    event = session.trace.events[-1]["payload"]
+    assert event["observation_id_sha256"] == [sha256(b"obs:restricted").hexdigest()]
+    assert "obs:restricted" not in str(event)
+    assert "private raw content" not in str(event)
+    assert "observation_id_sha256" not in feedback
 
 
 def test_carried_full_delivered_windows_are_bounded_and_revalidated(archive):

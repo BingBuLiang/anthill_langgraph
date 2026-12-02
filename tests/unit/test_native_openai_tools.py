@@ -67,6 +67,33 @@ async def test_native_tool_roundtrip_and_budget(monkeypatch):
     assert trace.events[1][1]["finish_reason"] == "tool_calls"
 
 
+@pytest.mark.parametrize("base_url,role,expected", [
+    (None, "diagnosis.general", False),
+    ("https://api.openai.com/v1", "diagnosis.general", False),
+    ("https://api.openai.com/v1", "diagnosis.scoping", None),
+    ("https://api.deepseek.com", "diagnosis.general", None),
+    ("https://example.com/v1", "diagnosis.general", None),
+])
+async def test_parallel_tool_calls_only_on_supported_single_action_path(monkeypatch, base_url, role, expected):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "result", "object": "chat.completion",
+            "created": 1, "model": "model", "choices": [{"index": 0,
+                "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}]})
+
+    real_client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real_client(
+        **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    backend = OpenAIStructuredModel(Trace(), api_key="key", base_url=base_url, model="model")
+    await backend.propose_tools(role, "instructions", [{"role": "user", "content": "go"}], [])
+    if expected is None:
+        assert "parallel_tool_calls" not in requests[0]
+    else:
+        assert requests[0]["parallel_tool_calls"] is expected
+
+
 async def test_scoping_transport_failure_never_replays_sensitive_tool_result(monkeypatch):
     requests = []
 

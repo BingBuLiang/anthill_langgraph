@@ -888,7 +888,10 @@ class GeneralDiagnosisAgent:
                         turn = diagnosis_native_proposal(message, tools)
                     except ModelCallFailed as exc:
                         for receipt in native_exchange[2:]:
-                            receipt["content"] = to_json({"status": "rejected", "reason": str(exc)}).decode()
+                            receipt["content"] = to_json({
+                                "status": "rejected", "reason": str(exc),
+                                **({"detail": list(exc.detail)} if exc.detail else {}),
+                            }).decode()
                         raise
                 else:
                     turn = await self._model.propose(

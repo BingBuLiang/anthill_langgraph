@@ -7,6 +7,7 @@ import json
 from pydantic import ValidationError
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.validation import bounded_issues, invalid_output, schema_issue, schema_vocabulary
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
@@ -14,7 +15,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisProposal,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
-    ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReassessAction,
     ReviseScopeAction,
@@ -32,7 +32,6 @@ _UPDATES = {
 
 _ACTIONS = {
     "read_network": ReadNetworkDiagnosisAction,
-    "read_cli": ReadCliDiagnosisAction,
     "inspect_evidence": InspectEvidenceDiagnosisAction,
     "load_skill": LoadSkillDiagnosisAction,
     "delegate_scoping": DelegateScopingAction,
@@ -88,7 +87,6 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         names.discard("verify_open")
     if availability.get("network_read_unavailable_reason"):
         names.discard("read_network")
-        names.discard("read_cli")
     proposal_schema = DiagnosisProposal.model_json_schema()
     result = []
     if not payload.get("final_turn"):
@@ -145,12 +143,78 @@ def _object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+_CUSTOM_CONSTRAINTS = {
+    "diagnosis_unique_fault_targets": "fault_targets must be unique.",
+    "diagnosis_duplicate_ref": "Use unique refs in this collection.",
+    "diagnosis_answered_requires_basis": "ANSWERED requires a non-empty answer and basis_refs.",
+    "diagnosis_scope_revision_empty": "Supply at least one proposed_targets or candidate_domains entry.",
+    "evidence_invalid_byte_range": "Use a non-empty byte range with 0 <= start < end.",
+    "evidence_duplicate_observation_ids": "Use distinct observation_ids.",
+    "evidence_query_too_long": "Keep the query within 256 UTF-8 bytes.",
+    "evidence_read_window_conflict": "Supply either byte_range or line, not both.",
+    "evidence_read_window_missing": "Supply either byte_range or line.",
+    "evidence_read_context_requires_line": "Context lines require line.",
+}
+
+
+def _validation_issues(exc: ValidationError) -> tuple[dict, ...]:
+    names, literals = schema_vocabulary(DiagnosisProposal.model_json_schema())
+    issues = []
+    for error in exc.errors(include_input=False, include_url=False):
+        error_type = error["type"]
+        context = error.get("ctx") or {}
+        path = ""
+        for part in error["loc"]:
+            if isinstance(part, int):
+                path += f"[{part}]"
+            else:
+                label = part if part in names or part in literals else "<field>"
+                path += ("." if path else "") + label
+        field = context.get("field")
+        if error_type in _CUSTOM_CONSTRAINTS and isinstance(field, str) and field in names:
+            path += ("." if path else "") + field
+        message = {
+            "missing": "Supply the required field.",
+            "extra_forbidden": "Remove the undeclared field.",
+            "string_type": "Supply a string.",
+            "int_type": "Supply an integer.",
+            "tuple_type": "Supply an array.",
+            "list_type": "Supply an array.",
+            "model_type": "Supply an object.",
+            "literal_error": "Use an allowed value from the schema.",
+            "enum": "Use an allowed value from the schema.",
+        }.get(error_type, _CUSTOM_CONSTRAINTS.get(error_type, "Check the field against the output schema."))
+        constraint = error_type
+        for kind, key, direction, unit in (
+            ("string_too_short", "min_length", "at least", "characters"),
+            ("string_too_long", "max_length", "at most", "characters"),
+            ("too_short", "min_length", "at least", "items"),
+            ("too_long", "max_length", "at most", "items"),
+            ("greater_than_equal", "ge", "at least", ""),
+            ("less_than_equal", "le", "at most", ""),
+            ("greater_than", "gt", "greater than", ""),
+            ("less_than", "lt", "less than", ""),
+        ):
+            limit = context.get(key)
+            if error_type == kind and type(limit) in (int, float):
+                constraint = f"{key}={limit}"
+                message = f"Supply {direction} {limit}{' ' + unit if unit else ''}."
+                break
+        issue = schema_issue(error_type, path or "$", message)
+        issue["constraint"] = constraint
+        issues.append(issue)
+    return bounded_issues(tuple(issues))
+
+
 def diagnosis_native_proposal(message: dict, tools: list[dict]) -> DiagnosisProposal:
     """Parse one independently reviewed Host action."""
     try:
         calls = message.get("tool_calls")
         if not isinstance(calls, list) or len(calls) != 1:
-            raise ValueError("submit exactly one action")
+            raise invalid_output((schema_issue(
+                "single_action_required", "tool_calls",
+                "Submit exactly one action per turn. Choose one available tool and submit it alone.",
+            ),))
         ids = set()
         semantic = None
         action = None
@@ -185,5 +249,9 @@ def diagnosis_native_proposal(message: dict, tools: list[dict]) -> DiagnosisProp
                     raise ValueError("action kind is supplied by the Host")
                 action = {**args, "kind": name.upper()}
         return DiagnosisProposal.model_validate({**(semantic or {}), "action": action})
-    except (ValueError, TypeError, ValidationError) as exc:
+    except ModelCallFailed:
+        raise
+    except ValidationError as exc:
+        raise invalid_output(_validation_issues(exc)) from None
+    except (ValueError, TypeError) as exc:
         raise ModelCallFailed(f"INVALID_MODEL_OUTPUT: {exc}") from None

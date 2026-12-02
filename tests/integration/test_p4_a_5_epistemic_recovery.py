@@ -300,9 +300,6 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
             assert option["scope"] == {key: target[key] for key in ("vrf", "afi_safi", "table")}
             assert option["args"] == {"prefix": target["prefix"]}
             if verifier == 1:
-                content = '{"action":{"kind":"STOP","kind":"EVALUATE"}}'
-            elif verifier == 2:
-                assert "duplicate_json_key" in payload["schema_feedback"]
                 content = {"action": {"kind": "EVALUATE", "assessments": [{
                     "assessment": "UNDETERMINED", "explanation": "No observation yet.",
                 }], "claims": [{
@@ -312,13 +309,15 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                               "scope": {"device": "CE"}, "args": {}},
                     "role": "AUXILIARY", "relevance": "Optionally check the local route.",
                 }]}}
-            elif verifier == 3:
+                content = json.dumps(content).replace('"kind": "EVALUATE"',
+                                                      '"kind": "STOP", "kind": "EVALUATE"', 1)
+            elif verifier == 2:
                 assert payload["progress"]["agent_assessment"]["status"] == "UNDETERMINED"
                 content = {"action": {"kind": "READ_NETWORK", "request": {
                     "device": option["device"], "operation": "READ_BGP_ROUTE",
                     "scope": option["scope"], "args": option["args"], "purpose": "Check the local route.",
                 }}}
-            elif verifier == 4:
+            elif verifier == 3:
                 [evidence] = payload["context"]["evidence_summary"]
                 assert "raw_text" not in evidence["fact"]
                 source_id = evidence["evidence_id"]
@@ -385,7 +384,12 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
         requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert (general, verifier) == (2, 5)
+    assert (general, verifier) == (2, 4)
+    repairs = [event["payload"] for event in result.diagnosis_trace
+               if event["kind"] == "llm_finished" and event["payload"].get("json_repaired")]
+    assert len(repairs) == 1
+    assert repairs[0]["json_repair_kind"] == "DUPLICATE_KEY_LAST_VALUE"
+    assert repairs[0]["action_kind"] == "EVALUATE"
     revised = next(row for row in result.context_pack.epistemic_state.hypotheses if row.ref == "H2")
     assert revised.rationale == "Check the CE import configuration next."
     with store.transaction(write=False) as tx:

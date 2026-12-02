@@ -26,7 +26,7 @@ During subsequent scoping, investigate the assigned structural question.
 
 Continue while effective authorized investigations could resolve important structural gaps.
 
-Return the established context, unresolved dependencies, limitations, and useful investigation suggestions.
+In the return_result summary, aim for 500–800 characters and never exceed 1200 characters. Include a four-line topology, key findings, investigation boundaries, and what remains unverified; mark unknown topology as unknown. Identify reported, observed, and inferred information accurately; illustrative examples are not facts about this case. Return unresolved dependencies, limitations, and useful investigation suggestions in the appropriate fields.
 
 Keep unverified candidates distinct from established relationships.
 

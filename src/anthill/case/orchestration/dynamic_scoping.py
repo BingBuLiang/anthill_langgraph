@@ -4,6 +4,7 @@ from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from json import dumps, loads
+import logging
 from math import isfinite
 
 from pydantic import JsonValue
@@ -60,6 +61,8 @@ def _scoping_context_view(context: ContextPack) -> dict:
 
 
 SCOPING_ROLE = "diagnosis.scoping"
+logger = logging.getLogger(__name__)
+SCOPING_SUMMARY_MAX = 1800
 MAX_READS = 4
 MAX_ACCESSES = 12
 MAX_NO_PROGRESS = 2
@@ -514,6 +517,12 @@ async def investigate_structure(
                 arguments = loads(function.get("arguments", ""))
                 if not isinstance(arguments, dict):
                     raise ValueError("Tool arguments must be an object")
+                summary = arguments.get("summary")
+                if (function.get("name") == "return_result" and isinstance(summary, str)
+                        and len(summary) > SCOPING_SUMMARY_MAX):
+                    logger.warning("Scoping summary truncated from %d to %d characters", len(summary), SCOPING_SUMMARY_MAX)
+                    audit("scoping_warning", {"code": "SCOPING_SUMMARY_TRUNCATED", "original_length": len(summary), "limit": SCOPING_SUMMARY_MAX})
+                    arguments = {**arguments, "summary": summary.strip()[:SCOPING_SUMMARY_MAX]}
                 scoping_native_action(function.get("name", ""), arguments, exposed_availability)
                 turn = scoping_native_action(function.get("name", ""), arguments, availability)
             except (ValueError, TypeError) as exc:

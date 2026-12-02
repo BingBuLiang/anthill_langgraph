@@ -958,13 +958,56 @@ class _VerificationAssignmentSession:
             self.assignment, row.request
         )
 
+    def handoff_observation_ids(self) -> set[str]:
+        """Resolve explicit goal handoff references within the current case."""
+        session = self.runner.session
+        evidence_refs = set(self.goal.evidence_refs)
+        for _, finding in session.current_pairs():
+            if finding.finding_id in self.goal.finding_refs:
+                evidence_refs.update(finding.evidence_refs)
+        observations = {
+            evidence.observation_id
+            for evidence in session.ledger.active_for_case(session.case.case_id)
+            if evidence.evidence_id in evidence_refs
+        }
+        if session.store and self.goal.span_refs:
+            with session.store.transaction(write=False) as tx:
+                for ref in self.goal.span_refs:
+                    span = tx.span(session.case.case_id, ref)
+                    if span is not None:
+                        observations.add(span.observation_id)
+        return observations
+
     def permits_raw(self, row: ObservationRecord) -> bool:
         # Only a full-device grant permits a broad physical capture. Narrow
         # grants admit registered versions solely when capture is exact.
-        return self.verifier_material.contains(
-            row
-        ) or self.assignment.granted_scope.contains_exact_target(
-            InvestigationTarget(device=row.device),
+        session = self.runner.session
+        return (
+            self.verifier_material.contains(row)
+            or self.assignment.granted_scope.contains_exact_target(
+                InvestigationTarget(device=row.device),
+            )
+            or (
+                row.case_id == session.case.case_id
+                and row.status is ObservationStatus.SUCCEEDED
+                and self.observation_is_fresh(row)
+                and all(
+                    expected is None or row.payload.get(name) == expected
+                    for name, expected in session.epochs.model_dump().items()
+                )
+                and self.verifier_material.exact_capture(row)
+            )
+            or (
+                row.case_id == session.case.case_id
+                and row.status is ObservationStatus.SUCCEEDED
+                and self.permits_observation(row)
+                and all(
+                    expected is None or row.payload.get(name) == expected
+                    for name, expected in session.epochs.model_dump().items()
+                )
+                and self.verifier_material.exact_capture(row)
+                and row.observation_id in self.handoff_observation_ids()
+            )
         )
 
     def observation_is_fresh(self, row: ObservationRecord, now: datetime | None = None) -> bool:

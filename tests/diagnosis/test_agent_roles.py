@@ -88,6 +88,16 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
         assert leaked_detail not in instructions
 
 
+def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> None:
+    instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
+
+    assert "`UNRESOLVED` or `BLOCKED`" in instructions
+    assert "`READ_DEVICE_CONFIG`" in instructions
+    assert "granted scope, authorization, and budget" in instructions
+    assert "exact `subject_key` and evidence ID from the same current evidence record" in instructions
+    assert "Never invent a subject or infer runtime causal contribution from configuration alone" in instructions
+
+
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 

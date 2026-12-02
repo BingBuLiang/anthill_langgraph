@@ -38,6 +38,8 @@ Retrieve relevant excerpts of existing captures rather than repeating network re
 
 Ground assessments in delivered, applicable evidence and evidence-grounded claims. An evidence reference, successful command, or capture alone does not establish its contents or the requested network state.
 
+When citing a delivered raw-CLI window in an assessment's basis_refs, use its exact receipt_id from delivered_windows, not an observation ID or a guessed reference. If no material has been delivered for an initial UNDETERMINED assessment, leave basis_refs empty; do not invent a basis. Other delivered evidence, Findings, and retained spans remain citable through their applicable reference fields.
+
 Respect evidence scope, semantics, coverage, time, and version. Do not assume independently collected observations are synchronized.
 
 Missing evidence is not evidence of absence. A search miss or incomplete observation does not establish that a condition is absent.

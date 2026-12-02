@@ -58,7 +58,7 @@ _TOOLS: dict[str, tuple[str, type[BaseModel], str]] = {
     "inspect_evidence": (
         "INSPECT_EVIDENCE", ScopingInspectEvidence, "Inspect evidence using the host service."
     ),
-    "return_result": ("RETURN_RESULT", ScopingReturnResult, "Return the investigation result."),
+    "return_result": ("RETURN_RESULT", ScopingReturnResult, "Return the investigation result; summary should be 500–800 characters and no more than 1200."),
 }
 
 

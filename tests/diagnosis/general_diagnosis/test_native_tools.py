@@ -62,11 +62,28 @@ def test_exposure_and_single_action_are_enforced():
     second = call("conclude", {})["tool_calls"][0]
     second["id"] = "call-2"
     message["tool_calls"].append(second)
-    with pytest.raises(ModelCallFailed, match="exactly one"):
+    with pytest.raises(ModelCallFailed) as exc:
         diagnosis_native_proposal(message, tools)
+    assert exc.value.detail[0]["error_type"] == "single_action_required"
+    assert "exactly one action" in exc.value.detail[0]["message"]
 
 
-def test_read_gate_hides_both_physical_read_tools_only():
+def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+
+    tools = diagnosis_native_tools({})
+    names = {item["function"]["name"] for item in tools}
+    assert "read_network" in names
+    assert "read_cli" not in names
+    with pytest.raises(ModelCallFailed, match="unavailable"):
+        diagnosis_native_proposal(call("read_cli", {}), tools)
+    legacy = DiagnosisProposal.model_validate({"action": {"kind": "READ_CLI", "request": {
+        "device": "CE", "command": "show version", "purpose": "inspect device",
+    }}})
+    assert legacy.action.kind == "READ_CLI"
+
+
+def test_read_gate_hides_physical_read_tool_only():
     tools = diagnosis_native_tools({"decision_input": {"action_availability": {
         "network_read_unavailable_reason": "GDA_READS_AWAIT_FIRST_HANDOFF",
     }}})
@@ -90,6 +107,113 @@ def test_wire_schemas_have_resolvable_references():
                 for child in value:
                     visit(child)
         visit(schema)
+
+
+@pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
+    ("abstain", {}, "action.ABSTAIN.reason", "missing", "required"),
+    ("abstain", {"reason": "x" * 1201}, "action.ABSTAIN.reason", "string_too_long", "1200"),
+    ("revise_scope", {"base_revision": -1, "rationale": "test"},
+     "action.REVISE_SCOPE.base_revision", "greater_than_equal", "0"),
+    ("update_hypotheses", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
+     "hypotheses[0].fault_targets", "diagnosis_unique_fault_targets", "unique"),
+])
+def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, constraint):
+    with pytest.raises(ModelCallFailed) as exc:
+        diagnosis_native_proposal(call(name, args), diagnosis_native_tools({}))
+    detail = next(item for item in exc.value.detail if item["error_type"] == error_type)
+    assert detail["field_path"] == path
+    assert constraint in detail["message"]
+    assert exc.value.stage == "MODEL_SCHEMA_VALIDATION"
+    assert exc.value.retryable
+
+
+def test_validation_feedback_never_includes_unknown_keys_or_input_values():
+    secret = "API_KEY_PRIVATE_123"
+    with pytest.raises(ModelCallFailed) as exc:
+        diagnosis_native_proposal(call("abstain", {"reason": secret, secret: secret}), diagnosis_native_tools({}))
+    assert exc.value.detail[0]["field_path"] == "action.ABSTAIN.<field>"
+    assert secret not in str(exc.value)
+    assert secret not in json.dumps(exc.value.detail)
+
+
+async def test_validation_failure_reaches_retry_without_input_values():
+    from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+
+    conversations = []
+    secret = "PRIVATE_SECRET_123"
+
+    class Pack:
+        finding_summary = ()
+        case_id = "case:test"
+        available_capabilities = ()
+
+        def model_dump(self, **kwargs):
+            return {}
+
+    class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            conversations.append(messages)
+            if len(conversations) == 1:
+                return call("abstain", {"reason": secret * 100, secret: secret})
+            return call("abstain", {"reason": "Blocked"})
+
+    async def dispatch(action):
+        raise AssertionError("unexpected dispatch")
+
+    result = await GeneralDiagnosisAgent(Model(), max_turns=3).run(
+        context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
+        review_turn=lambda *args: None, required_stop=lambda: None,
+    )
+    assert result.code == "ABSTAIN"
+    correction = json.loads(conversations[1][-1]["content"])["admission_correction"]
+    assert {item["error_type"] for item in correction["detail"]} == {
+        "extra_forbidden", "string_too_long",
+    }
+    receipt = json.loads(conversations[1][2]["content"])
+    assert receipt["detail"] == correction["detail"]
+    assert secret not in json.dumps(correction)
+    assert secret not in json.dumps(receipt)
+
+
+async def test_multiple_actions_send_safe_correction_to_next_turn():
+    from anthill.diagnosis.general_diagnosis.supervisor import GeneralDiagnosisAgent
+
+    conversations = []
+
+    class Pack:
+        finding_summary = ()
+        case_id = "case:test"
+        available_capabilities = ()
+
+        def model_dump(self, **kwargs):
+            return {}
+
+    class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            conversations.append(messages)
+            if len(conversations) == 1:
+                message = call("abstain", {"reason": "private input"})
+                second = call("conclude", {})["tool_calls"][0]
+                second["id"] = "call-2"
+                message["tool_calls"].append(second)
+                return message
+            return call("abstain", {"reason": "Blocked"})
+
+    async def dispatch(action):
+        raise AssertionError("unexpected dispatch")
+
+    result = await GeneralDiagnosisAgent(Model(), max_turns=3).run(
+        context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
+        review_turn=lambda *args: None, required_stop=lambda: None,
+    )
+    assert result.code == "ABSTAIN"
+    payload = json.loads(conversations[1][-1]["content"])
+    detail = payload["admission_correction"]["detail"][0]
+    assert detail["error_type"] == "single_action_required"
+    assert "exactly one action" in detail["message"]
+    assert "private input" not in json.dumps(detail)
+    for receipt in conversations[1][2:4]:
+        assert json.loads(receipt["content"])["detail"][0] == detail
 
 
 async def test_native_turn_uses_host_admission_before_dispatch():

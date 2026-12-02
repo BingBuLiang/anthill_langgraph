@@ -1037,6 +1037,12 @@ class EvidenceAccess:
             }
             event = {
                 **self._feedback, "actor": self.actor, "action_id": call,
+                # Identifiers are model-supplied strings, so fingerprint them rather
+                # than logging arbitrary text or exposing rejected observations.
+                "observation_id_sha256": [
+                    sha256(identity.encode()).hexdigest()
+                    for identity in getattr(inner, "observation_ids", ())
+                ],
                 "usage": {
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
                 },

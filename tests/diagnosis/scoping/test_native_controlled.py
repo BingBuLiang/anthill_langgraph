@@ -424,6 +424,28 @@ async def test_native_messages_keep_one_projected_snapshot():
     assert stop == "RETURN_RESULT" and calls == 4 and returned.unresolved == ("Peer",)
 
 
+async def test_oversized_summary_is_truncated_and_warning_recorded(caplog):
+    model = ScriptedNativeModel([invoke("return_result", {"summary": "证" * 2001, "unresolved": ["Peer"]})])
+    (returned, stop, _), events = await exercise(context(), model, no_read)
+    assert stop == "RETURN_RESULT" and returned.summary == "证" * 1800
+    assert "Scoping summary truncated from 2001 to 1800" in caplog.text
+    assert ("scoping_warning", {"code": "SCOPING_SUMMARY_TRUNCATED", "original_length": 2001, "limit": 1800}) in events
+    schema = model.rounds[0][1]
+    result_tool = next(tool for tool in schema if tool["function"]["name"] == "return_result")
+    summary_schema = result_tool["function"]["parameters"]["properties"]["summary"]
+    assert "500–800" in summary_schema["description"] and "1200" in summary_schema["description"]
+
+
+async def test_truncation_does_not_bypass_other_field_validation():
+    model = ScriptedNativeModel([
+        invoke("return_result", {"summary": "证" * 2001, "unresolved": ["Peer"], "unexpected": True}),
+        invoke("return_result", {"unresolved": ["Peer"]}),
+    ])
+    (returned, stop, calls), events = await exercise(context(), model, no_read)
+    assert stop == "RETURN_RESULT" and calls == 2 and returned.summary is None
+    assert any(event[1].get("status") == "REJECTED" for event in events)
+
+
 async def test_existing_evidence_is_cited_without_new_reads():
     def finish(messages, tools):
         payload = json.loads(messages[-1]["content"])

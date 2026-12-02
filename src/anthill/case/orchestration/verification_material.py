@@ -58,3 +58,12 @@ class VerificationMaterialRegistry:
 
     def contains(self, observation: ObservationRecord) -> bool:
         return self._versions.get(observation.observation_id) == observation.model_dump_json()
+
+    @staticmethod
+    def exact_capture(observation: ObservationRecord) -> bool:
+        request = observation.request
+        return (
+            request is not None
+            and observation.matches_request(request)
+            and _capture_is_exact(request, observation)
+        )

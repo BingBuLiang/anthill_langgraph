@@ -135,16 +135,39 @@ def _escape_json_string_controls(raw: str) -> str:
     return "".join(result)
 
 
-def _parse_model_json(raw: str) -> tuple[str, str | None]:
-    """Accept complete JSON or repair an unambiguous syntax issue without changing values."""
+def _parse_model_json(raw: str, *, repair_duplicate_keys: bool = False) -> tuple[str, str | None]:
+    """Accept complete JSON and apply the permitted repairs before schema validation."""
+    def parse(candidate: str) -> tuple[object, bool]:
+        duplicates = False
+
+        def last_value_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal duplicates
+            obj = dict(pairs)
+            duplicates |= len(obj) != len(pairs)
+            return obj
+
+        value = json.loads(
+            candidate,
+            object_pairs_hook=last_value_object if repair_duplicate_keys else _unique_json_object,
+            parse_constant=_invalid_json_constant,
+        )
+        return value, duplicates
+
+    def repaired_json(candidate: str, value: object, duplicates: bool, kind: str | None) -> tuple[str, str | None]:
+        if duplicates:
+            return json.dumps(value, ensure_ascii=True), (
+                f"{kind}+DUPLICATE_KEY_LAST_VALUE" if kind else "DUPLICATE_KEY_LAST_VALUE"
+            )
+        return candidate, kind
+
     wrapper = re.fullmatch(r"[ \t\r\n]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t\r\n]*", raw, re.DOTALL)
     if wrapper is not None:
         raw = wrapper[1]
     try:
-        value = json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant)
+        value, duplicates = parse(raw)
         if not isinstance(value, dict):
             raise invalid_output((schema_issue("json_object_required", "$", "Return one JSON object."),))
-        return raw, "CODE_FENCE" if wrapper else None
+        return repaired_json(raw, value, duplicates, "CODE_FENCE" if wrapper else None)
     except RecursionError:
         raise invalid_output((schema_issue("json_invalid", "$", "JSON nesting is too deep."),)) from None
     except json.JSONDecodeError as original:
@@ -162,15 +185,12 @@ def _parse_model_json(raw: str) -> tuple[str, str | None]:
             candidates.append((_escape_json_string_controls(raw), "UNESCAPED_STRING_CONTROL"))
         for candidate, kind in candidates:
             try:
-                value = json.loads(
-                    candidate, object_pairs_hook=_unique_json_object,
-                    parse_constant=_invalid_json_constant,
-                )
+                value, duplicates = parse(candidate)
                 if not isinstance(value, dict):
                     continue
             except (json.JSONDecodeError, RecursionError):
                 continue
-            return candidate, kind
+            return repaired_json(candidate, value, duplicates, kind)
         detail = schema_issue(
             "json_invalid", "$",
             "Return one complete JSON object with closed strings, arrays and objects.",
@@ -420,6 +440,13 @@ class OpenAIStructuredModel:
                     ),
                     response_format={"type": "json_object"} if schema else NOT_GIVEN,
                     tools=tools if tools is not None else NOT_GIVEN,
+                    # Only OpenAI's documented endpoint is known to support this option.
+                    # Other OpenAI-compatible providers may reject unknown parameters.
+                    parallel_tool_calls=(
+                        False if tools is not None and role == "diagnosis.general"
+                        and (self._base_url is None or urlsplit(self._base_url).hostname == "api.openai.com")
+                        else NOT_GIVEN
+                    ),
                     max_tokens=max_output_tokens,
                     temperature=NOT_GIVEN if temperature is None else temperature,
                     extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,
@@ -446,7 +473,9 @@ class OpenAIStructuredModel:
                     "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT",
                     retryable=finish_reason in {None, "stop"},
                 )
-            parsed_raw, json_repair_kind = _parse_model_json(raw)
+            parsed_raw, json_repair_kind = _parse_model_json(
+                raw, repair_duplicate_keys=role == "diagnosis.verifier",
+            )
             result = schema.model_validate(json.loads(parsed_raw))
             if isinstance(result, VerificationTurnProposal):
                 action_kind = result.action.kind
