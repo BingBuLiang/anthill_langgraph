@@ -21,8 +21,14 @@ async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
                     return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
                 return schema.model_validate({"action": {
                     "kind": "STOP", "reason": "The route was observed.",
-                    "assessment": {"assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
-                                   "explanation": "The route is present in the delivered output."},
+                    "assessment": {
+                        "assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
+                        "hypothesis_relations": [{
+                            "hypothesis_ref": "H", "relation": "SUPPORTS",
+                            "explanation": "Supports the assigned route hypothesis.",
+                        }],
+                        "explanation": "The route is present in the delivered output.",
+                    },
                 }})
             self.calls += 1
             pack = payload["context_pack"]
@@ -35,17 +41,21 @@ async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
                                    {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                                     "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}]}, 
                 })
-            report = payload["feedback"]
-            self.claim = report.agent_assessment.basis_assessment_refs[0]
-            assert any(node["id"] == self.claim for node in pack["reasoning_graph"]["nodes"])
             evidence = pack["evidence_summary"][0]
+            if self.calls == 3:
+                report = payload["feedback"]
+                self.claim = report.agent_assessment.basis_assessment_refs[0]
+                assert any(node["id"] == self.claim for node in pack["reasoning_graph"]["nodes"])
+                return schema.model_validate({"action": inspect_stdout(
+                    evidence["observation_id"], "10.10.10.0/24",
+                )})
             return schema.model_validate({
                 "hypotheses": [{"ref": "H", "rationale": "The scoped observation supports this hypothesis.",
                                 "evidence_assessment": "SUPPORTED", "supports": [
                                     {"meaning": "Route observed", "basis_ids": [self.claim]}]}],
                 "action": {"kind": "CONCLUDE", "selected_hypotheses": ["H"],
                            "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
-                                        "subject_key": evidence["subject_key"], "evidence_ref": evidence["evidence_id"],
+                                        "localization": "CE route or policy entry", "evidence_ref": evidence["evidence_id"],
                                         "contribution": "Route observed"}],
                            "causal_adequacy": {"rationale": "Route explains observation",
                                                "evidence_refs": [evidence["evidence_id"]]},

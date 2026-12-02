@@ -498,7 +498,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only(status) -> Non
         assert len(res.rejected_assessments) == 1
         assert res.rejected_assessments[0].code == "SKILL_ONLY_ASSESSMENT_REJECTED"
 
-        # 2. Non-existent span -> rejected (INVALID_SPAN_REFERENCE)
+        # 2. Non-existent span -> rejected (EVIDENCE_SPAN_NOT_FOUND)
         res2 = host.admit(
             assignment,
             EvaluateAction.model_validate(
@@ -516,7 +516,7 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only(status) -> Non
             ),
         )
         assert not res2.accepted_assessments
-        assert res2.rejected_assessments[0].code == "INVALID_SPAN_REFERENCE"
+        assert res2.rejected_assessments[0].code == "EVIDENCE_SPAN_NOT_FOUND"
 
         # 3. Valid span + valid knowledge -> accepted with Host-bound authority='agent'
         res3 = host.admit(

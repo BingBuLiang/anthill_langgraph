@@ -34,6 +34,7 @@ from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
 )
 from anthill.case.orchestration.verification_material import VerificationMaterialRegistry
+from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.case import CaseRecord
@@ -827,7 +828,6 @@ class _VerificationAssignmentSession:
 
         self.delivered_verifier_evidence: set[str] = set()
         self.delivered_verifier_findings: dict[str, AtomicClaim] = {}
-        self.projected_verifier_evidence: tuple[str, ...] = ()
         self.projected_verifier_findings: dict[str, AtomicClaim] = {}
 
         self.host.set_assessment_context(
@@ -838,7 +838,8 @@ class _VerificationAssignmentSession:
             else None,
             delivered_evidence_refs=lambda: self.delivered_verifier_evidence,
             delivered_finding_claims=lambda: self.delivered_verifier_findings,
-            evidence_refs=lambda: tuple(row.evidence_id for row in self.visible_evidence()),
+            resolve_evidence=self.resolve_assessment_evidence,
+            resolve_span=self.resolve_assessment_span,
             available_finding_ids=lambda: tuple(
                 finding.finding_id for _, finding in self.verifier_findings()
             ),
@@ -853,7 +854,6 @@ class _VerificationAssignmentSession:
         self.projected_knowledge: tuple[str, ...] = ()
         self.knowledge_deliveries: list[tuple[str, ...]] = []
 
-        self.projected_verifier_raw: dict[str, str] = {}
 
         if self.verifier_access is not None:
             self.verifier_access.relations = lambda: self.verifier_relations(
@@ -1021,6 +1021,28 @@ class _VerificationAssignmentSession:
     def visible_rows(self) -> tuple[ObservationRecord, ...]:
         session = self.runner.session
         return tuple(row for row in session.committed_observations if self.permits_observation(row))
+
+    def resolve_assessment_evidence(self, ref: str, field: str) -> None:
+        session = self.runner.session
+        session.refresh_projection_evidence()
+        record = session.ledger.get(ref)
+        source = next((row for row in session.committed_observations if record is not None
+                       and row.observation_id == record.observation_id), None)
+        special_input = ref == self.input_ref and self.input_source is not None
+        if special_input:
+            source = self.input_source
+        resolve_evidence(
+            session.case.case_id, field, ref, record, source, epochs=session.epochs,
+            active=(not session.ledger.invalidations(ref) and source is not None
+                    and self.observation_is_fresh(source)),
+            permitted=lambda row: special_input or self.permits_observation(row),
+            delivered=ref in self.delivered_verifier_evidence,
+        )
+
+    def resolve_assessment_span(self, ref: str, field: str) -> None:
+        if self.verifier_access is None:
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+        self.verifier_access.resolve_span(ref, field, delivered=True)
 
     def visible_evidence(self) -> tuple[EvidenceRecord, ...]:
         session = self.runner.session
@@ -1239,24 +1261,36 @@ class _VerificationAssignmentSession:
             material_issues=issues,
         )
 
-    def note_verifier_delivery(self, feedback: object, invocation: str) -> None:
+    def note_verifier_delivery(self, payload: dict, invocation: str) -> None:
+        feedback = payload.get("evidence_access_feedback")
         if self.verifier_access is not None:
             self.verifier_access.delivered(feedback, invocation)
-        self.delivered_verifier_evidence.update(self.projected_verifier_evidence)
-        if self.verifier_access is not None:
-            self.delivered_verifier_evidence.update(
-                ref
-                for ref, observation in self.projected_verifier_raw.items()
-                if self.verifier_access.delivered_answer_receipts(observation)
-            )
-        self.delivered_verifier_findings.update(self.projected_verifier_findings)
+        context = payload.get("context", {})
+        self.delivered_verifier_evidence.update(
+            row["evidence_id"] for row in context.get("evidence_summary", [])
+            if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
+            and (fact := row.get("fact"))
+            and (fact.get("kind") != "raw_cli" or (
+                self.verifier_access
+                and self.verifier_access.delivered_answer_receipts(row["observation_id"])
+            ))
+        )
+        sent_findings = {
+            row["finding"]["finding_id"] for row in context.get("finding_summary", [])
+        } | {
+            row["finding_id"] for row in payload.get("progress", {}).get("findings", [])
+            if row["finding_id"] in payload.get("progress_finding_claims", {})
+        }
+        self.delivered_verifier_findings.update(
+            (ref, claim) for ref, claim in self.projected_verifier_findings.items()
+            if ref in sent_findings
+        )
         if isinstance(feedback, dict) and feedback.get("active") is True:
             normalized = feedback.get("normalized_evidence")
-            if isinstance(normalized, dict) and isinstance(
-                ref := normalized.get("evidence_id"), str
-            ):
-                self.delivered_verifier_evidence.add(ref)
-        if self.projected_knowledge and (
+            if (isinstance(normalized, dict) and normalized.get("fact")
+                    and feedback.get("epoch_match") != "HISTORICAL"):
+                self.delivered_verifier_evidence.add(normalized["evidence_id"])
+        if context.get("knowledge_slices") and self.projected_knowledge and (
             not self.knowledge_deliveries
             or self.knowledge_deliveries[-1] != self.projected_knowledge
         ):
@@ -1336,22 +1370,6 @@ class _VerificationAssignmentSession:
             )
             if session.allow_model_raw_output
             else []
-        )
-        self.projected_verifier_raw = {
-            row.evidence_id: row.observation_id
-            for row in result.evidence_summary
-            if row.active
-            and row.epoch_match is not EpochMatch.MISMATCH
-            and row.fact.get("kind") == "raw_cli"
-        }
-        self.projected_verifier_evidence = tuple(
-            row.evidence_id
-            for row in result.evidence_summary
-            if row.fact.get("kind") != "raw_cli"
-            or (
-                self.verifier_access
-                and self.verifier_access.delivered_answer_receipts(row.observation_id)
-            )
         )
         self.projected_verifier_findings = {
             row.finding.finding_id: row.claim for row in result.finding_summary

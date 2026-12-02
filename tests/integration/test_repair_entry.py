@@ -36,8 +36,30 @@ NEIGHBOR_CAPTURE = json.dumps({"padding": "x" * 4200, "neighbor": "archived-peer
 
 class ConfigDiagnosis(DirectConclusionModel):
     inspect_call = 3
+    verifier_calls = 0
 
     async def propose(self, role, instructions, payload, schema):
+        if role == "diagnosis.verifier":
+            self.verifier_calls += 1
+            evidence = next(
+                row for row in payload["context"]["evidence_summary"]
+                if row["evidence_id"] == self.config_ref
+            )
+            if self.verifier_calls == 1:
+                return schema.model_validate({
+                    "action": inspect_stdout(evidence["observation_id"], "route-map"),
+                })
+            return schema.model_validate({"action": {
+                "kind": "STOP", "reason": "Checked the CE import policy.",
+                "assessment": {
+                    "assessment": "SUPPORTED", "basis_refs": [self.config_ref],
+                    "explanation": "The configuration contains the matching deny entry.",
+                    "hypothesis_relations": [{
+                        "hypothesis_ref": "H", "relation": "SUPPORTS",
+                        "explanation": "The applied import policy accounts for the missing route.",
+                    }],
+                },
+            }})
         if role == "diagnosis.general" and self.calls < 2:
             self.calls += 1
             if self.calls == 1:
@@ -50,6 +72,19 @@ class ConfigDiagnosis(DirectConclusionModel):
                 "device": "ISP", "command": "show ip ospf neighbor json",
                 "purpose": "Check a neighboring device",
             }}})
+        if role == "diagnosis.general" and self.calls == 3:
+            self.calls += 1
+            return schema.model_validate({
+                "hypotheses": [{
+                    "ref": "H", "mechanism": "The CE import policy filters the missing route",
+                    "rationale": "The CE configuration contains a deny entry", "fault_targets": ["CE"],
+                }],
+                "action": {
+                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                    "question": "Does the CE import policy deny the route?",
+                    "targets": [{"device": "CE"}],
+                },
+            })
         if role == "diagnosis.general":
             # Keep the existing scripted conclusion helper focused on the RCA evidence.
             pack = payload["context_pack"]
@@ -65,8 +100,14 @@ class ConfigDiagnosis(DirectConclusionModel):
             evidence = payload["context_pack"]["evidence_summary"][0]
             return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "route-map")})
         body = proposal.model_dump(mode="json")
+        [claim] = payload["feedback"].agent_assessment.basis_assessment_refs
+        body["hypotheses"] = [{
+            "ref": "H", "rationale": "The independent CE assessment supports this mechanism",
+            "supports": [{"meaning": "The CE import policy denies the route", "basis_ids": [claim]}],
+        }]
         body["action"]["anchors"][0].update({
-            "kind": "CONFIGURATION", "contribution": "Observed import policy",
+            "kind": "CONFIGURATION", "localization": "CE route-map IMPORT deny 10",
+            "contribution": "Observed import policy",
         })
         return schema.model_validate(body)
 

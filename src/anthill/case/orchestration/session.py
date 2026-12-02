@@ -302,7 +302,11 @@ class DiagnosisSession:
         if observation.request is None:
             return False
         try:
-            ReadPermissionPolicy(set(self.case.task.allowed_operations)).check(
+            ReadPermissionPolicy(
+                set(self.case.task.allowed_operations),
+                allowed_config_sections=set(self.case.task.allowed_config_sections),
+                denied_config_sections=set(self.case.task.denied_config_sections),
+            ).check(
                 self.case.task,
                 observation.request,
             )
@@ -336,6 +340,14 @@ class DiagnosisSession:
             row.evidence_id for row in tx.evidence(self.case.case_id)
         }:
             raise ContractViolation("DIAGNOSIS_READ_EVIDENCE_CHANGED")
+
+    def require_current_model_context(self) -> None:
+        if self.store is None:
+            return
+        with self.store.transaction(write=False) as tx:
+            if tx.get(self.case.case_id) != self.case:
+                raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+            self.require_current_read_context(tx, ())
 
     def load_skill(
         self,

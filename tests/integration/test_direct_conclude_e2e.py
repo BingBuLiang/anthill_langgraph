@@ -13,6 +13,9 @@ from anthill.contracts.enums import CaseStatus
 def test_conclusion_schema_uses_evidence_references():
     for model in (FaultAnchor, DecisionBasis, AlternativeJudgment):
         assert "finding_refs" not in model.model_json_schema()["properties"]
+    schema = FaultAnchor.model_json_schema()
+    assert "localization" in schema["required"]
+    assert "subject_key" not in schema["properties"]
 
 
 class DirectConclusionModel:
@@ -70,7 +73,7 @@ class DirectConclusionModel:
         return schema.model_validate({"hypotheses": [] if self.prior else [hyp], "action": {
             "kind": "CONCLUDE", "selected_hypotheses": ["H"],
             "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
-                         "subject_key": evidence["subject_key"], "evidence_ref": self.evidence_id,
+                         "localization": "CE route or policy entry", "evidence_ref": self.evidence_id,
                          "contribution": "Route observed"}],
             "causal_adequacy": {
                 "rationale": "Route explains observation", "evidence_refs": [basis],
@@ -127,7 +130,7 @@ async def test_invalid_decision_evidence_is_rejected(tmp_path):
     ))
     assert outcome.status is CaseStatus.ABSTAINED
     assert any(
-        "INVALID_DECISION_EVIDENCE" in row["reason"]
+        "EVIDENCE_NOT_FOUND" in row["reason"]
         for row in event_rows(outcome, "diagnosis_turn_rejected")
     )
     assert outcome.diagnosis_result is None
@@ -249,7 +252,7 @@ async def test_route_capture_cannot_be_used_as_configuration_anchor(tmp_path):
     class MissingConfiguration(DirectConclusionModel):
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.general" and self.calls == 3:
-                assert payload["admission_feedback"]["code"] == "CONFIGURATION_ANCHOR_SOURCE_REQUIRED"
+                assert payload["admission_feedback"]["code"] == "CONFIGURATION_ANCHOR_WRONG_SOURCE"
                 return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "No configuration sampled."}})
             proposal = await super().propose(role, instructions, payload, schema)
             if role == "diagnosis.general" and proposal.action.kind == "CONCLUDE":
@@ -266,4 +269,4 @@ async def test_route_capture_cannot_be_used_as_configuration_anchor(tmp_path):
     assert result.status is CaseStatus.ABSTAINED
     assert result.diagnosis_result is None
     [rejection] = event_rows(result, "diagnosis_turn_rejected")
-    assert rejection["admission_issue"]["code"] == "CONFIGURATION_ANCHOR_SOURCE_REQUIRED"
+    assert rejection["admission_issue"]["code"] == "CONFIGURATION_ANCHOR_WRONG_SOURCE"

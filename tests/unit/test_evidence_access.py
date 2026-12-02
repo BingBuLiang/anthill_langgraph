@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
@@ -133,7 +134,7 @@ def test_detached_feedback_preserves_each_window_until_delivery(archive):
     ids = [state[0]["windows"][0]["receipt_id"] for state in states]
     assert all(identity not in session.receipts for identity in ids)
     for state in states:
-        session.deliver_detached(state, "scoping:2")
+        session.deliver_detached(state, "scoping:2", sent=state[0])
     assert all(identity in session.receipts for identity in ids)
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
 
@@ -149,7 +150,7 @@ def test_detached_feedback_rechecks_revoked_raw_permission(archive):
     checked = session.revalidate_detached(state)
     assert checked[0]["status"] == "REJECTED"
     assert not checked[1]
-    session.deliver_detached(checked, "scoping:2")
+    session.deliver_detached(checked, "scoping:2", sent=checked[0])
     assert not session.receipts
 
 
@@ -165,7 +166,7 @@ def test_detached_feedback_is_not_acknowledged_by_later_rejection(archive):
         "stream": "stdout", "byte_range": [0, 5]}))
     assert session.rejection_code is not None
     assert identity not in session.receipts
-    session.deliver_detached(state, "scoping:2")
+    session.deliver_detached(state, "scoping:2", sent=state[0])
     assert identity in session.receipts
 
 
@@ -217,6 +218,7 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
     record("obs:one", data)
     record("obs:two", data)
     first, second = open_access(), open_access(actor="verifier")
+    first.epochs = second.epochs = ContextEpochs(config_epoch="old")
 
     def delivered_window(session, oid):
         feedback = read(session, oid, 0, len(data))
@@ -226,6 +228,14 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
     receipt = delivered_window(first, "obs:one")
     assert perform(second, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
     first_span = perform(first, operation="retain", receipt_id=receipt, byte_range=(0, 16))["span"]
+    span_id = first_span["span_id"]
+    assert second.has_span(span_id)
+    with pytest.raises(ReferenceIssue, match="EVIDENCE_SPAN_NOT_DELIVERED"):
+        second.resolve_span(span_id, "span_refs", delivered=True)
+    second.permits_observation = lambda _: False
+    with pytest.raises(ReferenceIssue, match="EVIDENCE_SPAN_OUTSIDE_SCOPE"):
+        second.resolve_span(span_id, "span_refs", delivered=True)
+    second.permits_observation = None
     second_receipt = delivered_window(second, "obs:one")
     same = perform(second, operation="retain", receipt_id=second_receipt, byte_range=(0, 16))
     assert same["span"]["span_id"] == first_span["span_id"] and not same["created"]

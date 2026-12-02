@@ -1,11 +1,12 @@
 """Structural admission of a Diagnosis Agent's version-bound conclusion."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from hashlib import sha256
 from json import dumps
 
 from pydantic import ValidationError
 
+from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -13,10 +14,16 @@ from anthill.contracts.context_pack import (
     EpistemicStateSummary,
     EpochMatch,
 )
-from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult
-from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
+from anthill.contracts.diagnosis import (
+    DiagnosisDecisionProposal,
+    DiagnosisResult,
+    FaultAnchor,
+    FaultAnchorBinding,
+)
+from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.goals import AssessmentRecord
 from anthill.contracts.network import READ_CLI
@@ -94,6 +101,47 @@ def require_independent_assessments(
         ), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
 
 
+def bind_fault_anchor(
+    anchor: FaultAnchor, row: EvidenceRecord, source: ObservationRecord, field: str,
+    resolve_span: Callable[[str, str], tuple[EvidenceSpan, ObservationRecord]] | None = None,
+) -> FaultAnchorBinding:
+    """Bind source identity from Evidence already resolved for this diagnosis."""
+    if anchor.kind == "CONFIGURATION":
+        if source.device.casefold() != anchor.device.casefold():
+            raise ReferenceIssue(
+                "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH",
+                f"{field}.device", row.evidence_id,
+            )
+        if not (
+            (row.origin is EvidenceOrigin.EXPLICIT_CONFIG and row.source_span is not None)
+            or source.operation == READ_DEVICE_CONFIG
+            or (source.operation == READ_CLI
+                and source.payload.get("command_family") == "running_config_daemon")
+        ):
+            raise ReferenceIssue("CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence_ref", row.evidence_id)
+    span = None
+    if anchor.span_ref is not None:
+        span_field = f"{field}.span_ref"
+        if resolve_span is None:
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", span_field, anchor.span_ref)
+        span, origin = resolve_span(anchor.span_ref, span_field)
+        if origin.observation_id != source.observation_id or span.stream != "stdout":
+            raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", span_field, anchor.span_ref)
+    return FaultAnchorBinding(
+        evidence_id=row.evidence_id,
+        observation_id=source.observation_id,
+        subject_key=row.subject_key,
+        origin=row.origin,
+        operation=source.operation,
+        version=row.version,
+        config_path=row.source_span,
+        source_config_digest=row.source_config_digest,
+        stdout_digest=next((ref.digest for ref in source.raw_output_refs
+                            if ref.stream == "stdout"), None),
+        span=span,
+    )
+
+
 def admit_conclusion(
     case: CaseRecord,
     turn: DiagnosisTurn,
@@ -102,6 +150,12 @@ def admit_conclusion(
     decision_input: DiagnosisDecisionInput,
     evidence: Mapping[str, EvidenceRecord],
     observations: Mapping[str, ObservationRecord],
+    *,
+    is_active: Callable[[str], bool] = lambda _: True,
+    permitted: Callable[[ObservationRecord], bool] = lambda _: True,
+    delivered: Callable[[str], bool] = lambda _: True,
+    claim_evidence: frozenset[str] = frozenset(),
+    resolve_span: Callable[[str, str], tuple[EvidenceSpan, ObservationRecord]] | None = None,
 ) -> DiagnosisResult:
     """Accept current evidence references without judging the agent's causal interpretation."""
     proposal = turn.decision_proposal
@@ -125,43 +179,47 @@ def admit_conclusion(
         except ValidationError as exc:
             raise ContractViolation(f"INVALID_COMMITTED_HYPOTHESIS: {ref}") from exc
     chosen = tuple(hypotheses[ref] for ref in proposal.selected_hypotheses)
-    current = {
-        ref: row for ref, row in evidence.items()
-        if row.case_id == case.case_id
-        and context.target_epochs.config_epoch is not None
-        and row.version.config_epoch == context.target_epochs.config_epoch
-        and (source := observations.get(row.observation_id)) is not None
-        and source.case_id == case.case_id and source.status is ObservationStatus.SUCCEEDED
-    }
-    for row in chosen:
-        _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
-        _require(
-            set(row.evidence_refs) <= current.keys(),
-            "INVALID_HYPOTHESIS_EVIDENCE",
-            f"{row.ref}: {sorted(set(row.evidence_refs) - current.keys())}",
+    current: dict[str, EvidenceRecord] = {}
+
+    def resolve(ref: str, field: str, *, from_claim: bool = False):
+        row = evidence.get(ref)
+        row, source = resolve_evidence(
+            case.case_id, field, ref, row, observations.get(row.observation_id) if row else None,
+            active=context.target_epochs.config_epoch is not None and is_active(ref),
+            epochs=context.target_epochs, strict_epochs=True, permitted=permitted,
+            delivered=delivered(ref) or (from_claim and ref in claim_evidence),
         )
+        current[ref] = row
+        return row, source
+
+    for index, row in enumerate(chosen):
+        _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
+        for ref in row.evidence_refs:
+            resolve(ref, f"selected_hypotheses[{index}].evidence_refs", from_claim=True)
     validate_conclusion_selection(proposal)
     findings = {
         row.finding.finding_id: row.finding
         for row in context.finding_summary
         if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
         and row.finding.assertion_truth.value in {"TRUE", "FALSE"}
-        and set(row.finding.evidence_refs) <= current.keys()
     }
-    judgments = (proposal.causal_adequacy, *proposal.alternatives, *proposal.contradictions)
+    judgments = [
+        ("causal_adequacy", proposal.causal_adequacy),
+        *((f"alternatives[{i}]", row) for i, row in enumerate(proposal.alternatives)),
+        *((f"contradictions[{i}]", row) for i, row in enumerate(proposal.contradictions)),
+    ]
     cited_evidence = set()
     cited_findings = set()
-    for judgment in judgments:
+    for field, judgment in judgments:
         if judgment is not None:
-            cited_evidence.update(judgment.evidence_refs)
+            for ref in judgment.evidence_refs:
+                resolve(ref, f"action.{field}.evidence_refs")
+                cited_evidence.add(ref)
     cited_findings.update(ref for row in proposal.contradictions for ref in row.finding_refs)
-    for alternative in proposal.alternatives:
+    for index, alternative in enumerate(proposal.alternatives):
         if alternative.anchor_evidence_ref:
+            resolve(alternative.anchor_evidence_ref, f"action.alternatives[{index}].anchor_evidence_ref")
             cited_evidence.add(alternative.anchor_evidence_ref)
-    _require(
-        cited_evidence <= current.keys(), "INVALID_DECISION_EVIDENCE",
-        str(sorted(cited_evidence - current.keys())),
-    )
     _require(
         cited_findings <= findings.keys(), "INVALID_DECISION_FINDING",
         str(sorted(cited_findings - findings.keys())),
@@ -195,26 +253,16 @@ def admit_conclusion(
         ". ".join(details) + ".",
     )
     anchor_evidence = {anchor.evidence_ref for anchor in proposal.anchors}
-    _require(
-        anchor_evidence <= current.keys(),
-        "INVALID_ANCHOR_EVIDENCE",
-        str(sorted(anchor_evidence - current.keys())),
-    )
-    for anchor in proposal.anchors:
-        if anchor.kind == "CONFIGURATION":
-            row = current[anchor.evidence_ref]
-            source = observations[row.observation_id]
-            _require(
-                source.device.casefold() == anchor.device.casefold() and row.subject_key == anchor.subject_key
-                and (
-                    row.origin is EvidenceOrigin.EXPLICIT_CONFIG
-                    or source.operation == READ_DEVICE_CONFIG
-                    or (source.operation == READ_CLI
-                        and source.payload.get("command_family") == "running_config_daemon")
-                ),
-                "CONFIGURATION_ANCHOR_SOURCE_REQUIRED",
-                "Cite current configuration evidence from the anchored device and its evidence subject.",
-            )
+    bindings = {}
+    for index, anchor in enumerate(proposal.anchors):
+        field = f"action.anchors[{index}].evidence_ref"
+        row, source = resolve(anchor.evidence_ref, field)
+        bindings[anchor.hypothesis_ref] = bind_fault_anchor(
+            anchor, row, source, f"action.anchors[{index}]", resolve_span,
+        )
+    for ref in cited_findings:
+        for basis in findings[ref].evidence_refs:
+            resolve(basis, "action.contradictions.finding_refs", from_claim=True)
     used_evidence = (
         {ref for row in chosen for ref in row.evidence_refs} | cited_evidence | anchor_evidence
         | {ref for finding in cited_findings for ref in findings[finding].evidence_refs}
@@ -224,16 +272,16 @@ def admit_conclusion(
         case_revision=case.revision + 1,
         proposal=proposal,
         localization={
-            row.ref: row.most_specific_localization or anchors[row.ref].subject_key
+            row.ref: anchors[row.ref].localization if anchors[row.ref].kind == "CONFIGURATION"
+            else row.most_specific_localization or anchors[row.ref].localization
             for row in chosen
         },
         mechanisms={row.ref: row.mechanism for row in chosen},
         configuration_sources={
-            anchor.hypothesis_ref: record.source_span
-            for anchor in anchors.values()
-            if (record := evidence.get(anchor.evidence_ref)) is not None
-            and record.source_span is not None
+            ref: binding.config_path for ref, binding in bindings.items()
+            if anchors[ref].kind == "CONFIGURATION" and binding.config_path is not None
         },
+        anchor_bindings=bindings,
         fault_reasons={
             anchor.hypothesis_ref: reason
             for anchor in anchors.values()

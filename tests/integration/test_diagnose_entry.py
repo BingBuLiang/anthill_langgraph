@@ -1983,7 +1983,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                             "explained_symptoms": ["symptom:1"],
                             "causal_adequacy": {"rationale": "No grounded basis.", "evidence_refs": ["f"]},
                             "anchors": [{
-                                "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
+                                "hypothesis_ref": "missing", "device": "CE", "localization": "Observed device state",
                                 "evidence_ref": "e", "kind": "NON_CONFIGURATION",
                                 "contribution": "Unproven.",
                             }],
@@ -1997,7 +1997,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                             "rationale": "No grounded basis.", "evidence_refs": ["f"],
                         },
                         "anchors": [{
-                            "hypothesis_ref": "missing", "device": "CE", "subject_key": "s",
+                            "hypothesis_ref": "missing", "device": "CE", "localization": "Observed device state",
                             "evidence_ref": "e", "kind": "NON_CONFIGURATION",
                             "contribution": "Unproven.",
                         }],

@@ -63,7 +63,7 @@ async def test_invalid_conclusion_recovers_with_evidence_and_preserves_state(tmp
     assert outcome.status is CaseStatus.COMPLETED, outcome.rendered_answer
     assert model.attempts == 2
     assert model.saw_pruned
-    assert any("INVALID_DECISION_EVIDENCE" in row["reason"]
+    assert any("EVIDENCE_NOT_FOUND" in row["reason"]
                for row in event_rows(outcome, "diagnosis_turn_rejected"))
     assert outcome.diagnosis_result.evidence_ids == (model.evidence_id,)
     assert recover_diagnosis_trace(store, "case:partd:recover")["hypothesis_state"] is not None

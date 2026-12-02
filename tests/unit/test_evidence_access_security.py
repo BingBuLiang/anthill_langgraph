@@ -1,6 +1,6 @@
 r"""EvidenceAccess 安全失败路径的行为级回归（SDO-P0.1 / 审计 R-04）。
 
-审计报告指出：`EVIDENCE_SPAN_NOT_COMMITTED`、`EVIDENCE_SPAN_SOURCE_CHANGED`、
+审计报告指出：`EVIDENCE_SPAN_NOT_FOUND`、`EVIDENCE_SPAN_RANGE_MISMATCH`、
 `EVIDENCE_SPAN_DIGEST_MISMATCH`、`EVIDENCE_RECEIPT_CONTENT_CHANGED`、
 `EVIDENCE_RETAIN_TEXT_BOUNDARY`、`EVIDENCE_CURSOR_SOURCE_CHANGED` 六个错误码在
 `tests/` 中引用数为 0。防御代码存在但从未被触发，等于从未被验证。
@@ -368,7 +368,7 @@ def test_forged_span_id_is_rejected(archive) -> None:
     record("obs:forged", b"alpha beta gamma")
     session = access()
     assert perform(session, operation="selected", span_id="span:" + "0" * 64)["code"] == (
-        "EVIDENCE_SPAN_NOT_COMMITTED"
+        "EVIDENCE_SPAN_NOT_FOUND"
     )
 
 
@@ -388,7 +388,7 @@ def test_span_source_change_is_rejected(archive, monkeypatch) -> None:
     monkeypatch.setattr(store, "authorized_raw_ref", drifted)
     # 来源引用已不是当初留证的那份归档 → 旧 Span 不得被静默消费。
     assert perform(session, operation="selected", span_id=span["span_id"])["code"] == (
-        "EVIDENCE_SPAN_SOURCE_CHANGED"
+        "EVIDENCE_SPAN_RANGE_MISMATCH"
     )
 
 
@@ -464,7 +464,7 @@ def test_span_access_is_case_local(archive) -> None:
 
     cross = access(case_record=other)
     assert perform(cross, operation="selected", span_id=span["span_id"])["code"] == (
-        "EVIDENCE_SPAN_NOT_COMMITTED"
+        "EVIDENCE_SPAN_NOT_FOUND"
     )
     cross_read = perform(
         cross, operation="read", observation_ids=[observation.observation_id],

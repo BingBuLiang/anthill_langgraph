@@ -164,7 +164,7 @@ def test_closure_skips_historical_ordinary_questions_without_backfill(scenario: 
             "causal_adequacy": {"evidence_refs": ["ev:1"], "rationale": "Session Active."},
             "anchors": [{
                 "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
-                "subject_key": "CE/bgp_peer/192.0.2.6", "evidence_ref": "ev:1",
+                "localization": "CE BGP peer 192.0.2.6", "evidence_ref": "ev:1",
                 "contribution": "Peer Active.",
             }],
             "alternatives": [{"hypothesis_ref": "H2", "disposition": "REFUTED", "evidence_refs": ["ev:1"], "rationale": "Contradicted by observation."}],
@@ -292,7 +292,7 @@ def test_necessary_superseded_question_is_separate_from_structural_admission() -
             "causal_adequacy": {"evidence_refs": ["ev:1"], "rationale": "Session Active."},
             "anchors": [{
                 "hypothesis_ref": "H1", "kind": "NON_CONFIGURATION", "device": "CE",
-                "subject_key": "CE/bgp_peer/192.0.2.6", "evidence_ref": "ev:1",
+                "localization": "CE BGP peer 192.0.2.6", "evidence_ref": "ev:1",
                 "contribution": "Peer Active.",
             }],
         },

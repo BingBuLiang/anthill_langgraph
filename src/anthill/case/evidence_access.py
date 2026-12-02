@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.references import ReferenceIssue, require_reference, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
@@ -32,8 +33,8 @@ from anthill.contracts.evidence_access import (
     ReconstructPathAction,
     RetainEvidenceAction,
     SearchEvidenceAction,
-    SelectStructureAction,
     SelectedEvidenceAction,
+    SelectStructureAction,
 )
 from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
@@ -163,15 +164,34 @@ class EvidenceAccess:
             return None
 
     def _span(self, span_id: str) -> EvidenceSpan:
+        return self.resolve_span(span_id, "span_id", current=False)[0]
+
+    def resolve_span(
+        self, span_id: str, field: str, *, current: bool = True, delivered: bool = False,
+    ) -> tuple[EvidenceSpan, ObservationRecord]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
             span = tx.span(case.case_id, span_id)
-        if span is None:
-            raise ContractViolation("EVIDENCE_SPAN_NOT_COMMITTED")
-        _, ref = self._raw_ref(span.observation_id, span.stream)
-        if ref.digest != span.blob_digest:
-            raise ContractViolation("EVIDENCE_SPAN_SOURCE_CHANGED")
-        return span
+        require_reference("EVIDENCE_SPAN", field, span_id, exists=span is not None)
+        assert span is not None
+        if not self.allow_text:
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, span_id)
+        try:
+            row, ref = self._raw_ref(span.observation_id, span.stream)
+        except PermissionDenied:
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, span_id) from None
+        except (ContractViolation, UnsupportedCapability) as exc:
+            if str(exc) == "RAW_OUTPUT_CASE_CONTEXT_MISMATCH":
+                raise
+            raise ReferenceIssue("EVIDENCE_SPAN", "SOURCE_UNAVAILABLE", field, span_id) from None
+        if ref.digest != span.blob_digest or span.end_byte > ref.captured_bytes:
+            raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", field, span_id)
+        require_reference(
+            "EVIDENCE_SPAN", field, span_id, exists=True,
+            applicable=not current or self._epoch(row) != "HISTORICAL",
+            delivered=not delivered or self._delivered(span, row, substantive=True),
+        )
+        return span, row
 
     def _admits(self, row: ObservationRecord) -> bool:
         return self.permits_observation is None or self.permits_observation(row)
@@ -205,11 +225,11 @@ class EvidenceAccess:
         }
 
     def delivered_span(self, span_id: str, *, substantive: bool = False) -> bool:
-        span = self.visible_span(span_id)
-        if span is None:
+        try:
+            span, row = self.resolve_span(span_id, "span_id")
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return False
-        row, _ = self._raw_ref(span.observation_id, span.stream)
-        return self._epoch(row) != "HISTORICAL" and self._delivered(span, row, substantive)
+        return self._delivered(span, row, substantive)
 
     def _delivered(
         self, span: EvidenceSpan, row: ObservationRecord, substantive: bool,
@@ -241,10 +261,7 @@ class EvidenceAccess:
                 if self._epoch(row) != "HISTORICAL" and ref.digest == span.blob_digest:
                     return row
                 return None
-            span = self._span(span_id)
-            row, _ = self._raw_ref(span.observation_id, span.stream)
-            if not self._delivered(span, row, substantive=True):
-                return None
+            span, row = self.resolve_span(span_id, "span_refs", delivered=True)
             window = self.store.read_raw_output(
                 self.case(), span.observation_id, span.stream,
                 byte_range=(span.start_byte, span.end_byte),
@@ -474,7 +491,9 @@ class EvidenceAccess:
         self._feedback_epoch = None
         return state
 
-    def revalidate_detached(self, state):
+    def revalidate_detached(
+        self, state, invocation: str = "scoping:dispatch", *, redelivery: bool = False,
+    ):
         """Recheck authorization and archive identity immediately before tool dispatch."""
         feedback, pending, origin, original_ref, original_epoch = state
         if origin is None or feedback.get("status") != "OK":
@@ -502,7 +521,9 @@ class EvidenceAccess:
                 ):
                     raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
                 self._feedback_raw_ref = source[1]
-            prepared = self.prepare_delivery(feedback, "scoping:dispatch", False)
+            prepared = self.prepare_delivery(feedback, invocation, redelivery)
+            if redelivery:
+                self.dispatch_redelivery(invocation)
             return prepared, dict(self._pending), origin, original_ref, original_epoch
         except _ACCESS_ERRORS as exc:
             rejected = {"operation": feedback.get("operation"), "status": "REJECTED",
@@ -513,13 +534,13 @@ class EvidenceAccess:
                 old_pending, old_origin, old_ref, old_epoch,
             )
 
-    def deliver_detached(self, state, invocation: str) -> None:
+    def deliver_detached(self, state, invocation: str, *, sent: object) -> None:
         feedback, pending, origin, _, _ = state
         old_pending, old_origin = self._pending, self._feedback_origin
         try:
             self._pending = pending
             self._feedback_origin = origin
-            self.delivered(feedback, invocation)
+            self.delivered(sent, invocation)
         finally:
             self._pending, self._feedback_origin = old_pending, old_origin
 
@@ -714,7 +735,7 @@ class EvidenceAccess:
         return None
 
     def delivered(self, feedback: object, invocation: str) -> None:
-        """Acknowledge only windows in an actual, successful StructuredModel invocation."""
+        """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
             return
         windows = feedback.get("windows")
@@ -726,7 +747,7 @@ class EvidenceAccess:
             identity = window.get("receipt_id")
             if not isinstance(identity, str) or identity not in self._pending:
                 continue
-            receipt = self._pending.pop(identity)
+            receipt = self._pending[identity]
             text = window.get("text")
             if (
                 not isinstance(text, str)
@@ -737,12 +758,21 @@ class EvidenceAccess:
                 or sha256(text.encode()).hexdigest() != receipt.slice_digest
             ):
                 continue
+            if identity in self.receipts:
+                self._pending.pop(identity, None)
+                continue
             substantive = _substantive_text(text)
             self.trace.append("evidence_window_delivered", {
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
                 "case_revision": self.case().revision, "substantive": substantive,
+                "epoch_match": receipt.epoch_match,
+                **{
+                    name: value for name, value in zip(ContextEpochs.model_fields, receipt.epochs)
+                    if isinstance(value, str)
+                },
             })
             self.receipts[identity] = receipt
+            self._pending.pop(identity, None)
             if substantive:
                 self._substantive_receipts.add(identity)
                 if len(text.encode()) <= 2048 and self.carry_delivered_text:
@@ -863,19 +893,34 @@ class EvidenceAccess:
     def _normalized(self, evidence_id: str) -> dict[str, JsonValue]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
+            if tx.get(case.case_id).task != case.task:
+                raise ReferenceIssue("EVIDENCE", "OUTSIDE_SCOPE", "evidence_id", evidence_id)
             row = next(
                 (item for item in tx.evidence(case.case_id, include_invalid=True)
                  if item.evidence_id == evidence_id), None,
             )
-            if row is None or row.fact.get("kind") == "raw_cli":
-                raise ContractViolation("NORMALIZED_EVIDENCE_NOT_FOUND")
-            origin = tx.observation(case.case_id, row.observation_id)
-            active = not tx.invalidations(case.case_id, row.evidence_id)
-        if origin is None or origin.request is None or not self._admits(origin):
-            raise ContractViolation("NORMALIZED_EVIDENCE_SOURCE_UNAVAILABLE")
-        ReadPermissionPolicy(
+            origin = tx.observation(case.case_id, row.observation_id) if row else None
+            active = not tx.invalidations(case.case_id, evidence_id)
+        policy = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations),
-        ).check(case.task, origin.request)
+            set(case.task.allowed_config_sections), set(case.task.denied_config_sections),
+        )
+
+        def permitted(source: ObservationRecord) -> bool:
+            if source.request is None or not self._admits(source):
+                return False
+            try:
+                policy.check(case.task, source.request)
+            except _ACCESS_ERRORS:
+                return False
+            return True
+
+        # Historical facts remain inspectable with status and epoch labels.
+        row, origin = resolve_evidence(
+            case.case_id, "evidence_id", evidence_id, row, origin, permitted=permitted,
+        )
+        if row.fact.get("kind") == "raw_cli":
+            raise ReferenceIssue("EVIDENCE", "WRONG_TYPE", "evidence_id", evidence_id)
         data = row.model_dump(mode="json", exclude={"fact"})
         # Bound the existing normalized fact projection separately from raw text.
         fact = row.fact
@@ -1034,9 +1079,11 @@ class EvidenceAccess:
             self._feedback = {
                 "operation": op, "status": "REJECTED", "code": code,
                 "remaining": self.remaining(),
+                **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
             event = {
-                **self._feedback, "actor": self.actor, "action_id": call,
+                **{k: v for k, v in self._feedback.items() if k != "invalid_refs"},
+                "actor": self.actor, "action_id": call,
                 # Identifiers are model-supplied strings, so fingerprint them rather
                 # than logging arbitrary text or exposing rejected observations.
                 "observation_id_sha256": [
@@ -1256,6 +1303,8 @@ def _substantive_text(text: str) -> bool:
 
 def _access_code(exc: Exception) -> str:
     # Only fixed/typed reason codes leave the Host. Never echo output or search terms.
+    if isinstance(exc, ReferenceIssue):
+        return exc.code
     reason = str(exc)
     if reason.isascii() and reason.replace("_", "").isalnum() and len(reason) <= 96:
         return reason

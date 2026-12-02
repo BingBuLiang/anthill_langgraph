@@ -1,6 +1,7 @@
 """Bounded, read-only projection of a committed diagnosis and its archived evidence."""
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from json import dumps
 from typing import cast
 
@@ -8,10 +9,12 @@ from pydantic import JsonValue
 
 from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.references import resolve_evidence
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
-from anthill.contracts.enums import CaseStatus, ObservationStatus
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
@@ -91,7 +94,18 @@ class DiagnosisHandoff:
         if offset >= stdout.captured_bytes:
             return None, "OFFSET_OUT_OF_RANGE"
         try:
-            if byte_offset is None and (span := evidence.source_span) is not None:
+            bound_span = next((
+                binding.span for binding in self.result.anchor_bindings.values()
+                if binding.evidence_id == evidence.evidence_id and binding.span is not None
+            ), None)
+            if byte_offset is None and bound_span is not None:
+                window = self.store.read_raw_output(
+                    self.case, observation.observation_id, "stdout",
+                    byte_range=(bound_span.start_byte, bound_span.end_byte),
+                )
+                if sha256(window.data).hexdigest() != bound_span.slice_digest:
+                    return None, "ARCHIVED_STDOUT_SPAN_MISMATCH"
+            elif byte_offset is None and (span := evidence.source_span) is not None:
                 window = self.store.read_raw_output(
                     self.case, observation.observation_id, "stdout", line=span.raw_line_start,
                     after=min(20, span.raw_line_end - span.raw_line_start),
@@ -217,30 +231,47 @@ def load_handoff(
     ordered_refs = dict.fromkeys((*rca_refs, *evidence))
     permissions = ReadPermissionPolicy(
         set(case.task.allowed_operations), set(case.task.denied_operations),
+        set(case.task.allowed_config_sections), set(case.task.denied_config_sections),
     )
+    def permitted(origin: ObservationRecord) -> bool:
+        request = origin.request
+        if request is None or (request.task_ref or "").startswith("repair:"):
+            return False
+        if not origin.matches_request(request):
+            return False
+        try:
+            permissions.check(case.task, request)
+        except DomainError:
+            return False
+        return True
+
     materials = {}
+    bindings = {binding.evidence_id: binding for binding in result.anchor_bindings.values()}
     for ref in ordered_refs:
         row = evidence.get(ref)
-        if (
-            row is None or result.config_epoch is None
-            or row.version.config_epoch != result.config_epoch
-        ):
+        try:
+            row, origin = resolve_evidence(
+                case_id, "evidence_ref", ref, row,
+                observations.get(row.observation_id) if row else None,
+                active=result.config_epoch is not None, strict_epochs=True,
+                epochs=ContextEpochs(config_epoch=result.config_epoch), permitted=permitted,
+            )
+        except ContractViolation:
             continue
         if ref in result.evidence_versions and row.version != result.evidence_versions[ref]:
             continue
-        origin = observations.get(row.observation_id)
-        if (
-            origin is None or origin.status is not ObservationStatus.SUCCEEDED
-            or origin.request is None
-            or (origin.request.task_ref or "").startswith("repair:")
-        ):
-            continue
-        if not origin.matches_request(origin.request):
-            continue
-        try:
-            permissions.check(case.task, origin.request)
-        except DomainError:
-            continue
+        if binding := bindings.get(ref):
+            source = _source(row, origin)
+            if (
+                row.subject_key != binding.subject_key or row.origin != binding.origin
+                or origin.observation_id != binding.observation_id
+                or origin.operation != binding.operation or row.version != binding.version
+                or row.source_span != binding.config_path
+                or source["source_config_digest"] != binding.source_config_digest
+                or next((raw.digest for raw in origin.raw_output_refs if raw.stream == "stdout"),
+                        None) != binding.stdout_digest
+            ):
+                continue
         materials[ref] = (row, origin)
         if len(materials) >= EVIDENCE_INDEX_LIMIT:
             break
@@ -255,8 +286,13 @@ def load_handoff(
         "diagnosis": {
             "conclusion": result.localization,
             "configuration_anchors": [
-                anchor.model_dump(mode="json") for anchor in result.proposal.anchors
-                if anchor.kind == "CONFIGURATION"
+                {
+                    **anchor.model_dump(mode="json"),
+                    **({"source": binding.model_dump(mode="json")}
+                       if (binding := result.anchor_bindings.get(anchor.hypothesis_ref))
+                       and anchor.evidence_ref in materials else {}),
+                }
+                for anchor in result.proposal.anchors if anchor.kind == "CONFIGURATION"
             ],
             "other_anchors": [
                 anchor.model_dump(mode="json") for anchor in result.proposal.anchors
@@ -299,12 +335,13 @@ def load_handoff(
     for anchor in result.proposal.anchors:
         if anchor.kind != "CONFIGURATION":
             continue
-        locator = (anchor.fault_port or anchor.subject_key).casefold()
+        locator = (anchor.fault_port or anchor.localization).casefold()
         for item in initial:
             projection = item.get("capture_projection")
             window = item.get("raw_window")
             if (
                 str(item["device"]).casefold() == anchor.device.casefold()
+                and item["evidence_ref"] == anchor.evidence_ref
                 and isinstance(projection, dict)
                 and str(projection.get("interface", "")).casefold() == locator
                 and isinstance(projection.get("start_line"), int)
@@ -318,6 +355,10 @@ def load_handoff(
         if anchor.kind == "CONFIGURATION"
         and anchor.hypothesis_ref not in result.configuration_sources
         and anchor.hypothesis_ref not in delivered_config
+        and not (
+            (binding := result.anchor_bindings.get(anchor.hypothesis_ref)) is not None
+            and binding.span is not None and anchor.evidence_ref in materials
+        )
     ]
     if unlocated:
         gaps.append({

@@ -24,6 +24,7 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
+from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -118,7 +119,6 @@ class DiagnosisContextProjector:
     general_scoping: ScopingResult | None = None
     general_questions: list[JsonValue] = dataclass_field(default_factory=list)
     general_question_result: QuestionInvestigationResult | None = None
-    general_basis: set[str] = dataclass_field(default_factory=set)
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
     general_scoping_candidates: tuple[str, ...] = ()
@@ -217,11 +217,17 @@ class DiagnosisContextProjector:
                 continue
             outcomes[outcome.goal_id] = outcome
             applicable = set(outcome.applicable_assessment_refs)
-            rows = {
-                row.premise_id: row
-                for row in source_host.current_assessments(source_assignment)
-                if row.assessment_id in applicable
-            }
+            rows = {}
+            for row in source_host.current_assessments(source_assignment):
+                try:
+                    resolve_assessment(
+                        self.session.case.case_id, "assessment_refs", row.assessment_id, row,
+                        permitted=row.assignment_ref == source_assignment.assignment_ref,
+                        applicable=row.assessment_id in applicable,
+                    )
+                except ReferenceIssue:
+                    continue
+                rows[row.premise_id] = row
             while True:
                 available = {
                     ref: row
@@ -973,28 +979,6 @@ class DiagnosisContextProjector:
             and source.candidate is not None
         )
         self.general_question_result = context.question_result
-        self.general_basis = (
-            {
-                row.evidence_id
-                for row in context.evidence_summary
-                if row.active
-                and row.epoch_match is not EpochMatch.MISMATCH
-                and (
-                    row.fact.get("kind") != "raw_cli"
-                    or (
-                        session.access
-                        and session.access.delivered_answer_receipts(row.observation_id)
-                    )
-                )
-            }
-            | {row.finding.finding_id for row in context.finding_summary}
-            | {
-                row.span_id
-                for row in context.retained_spans
-                if session.access is not None
-                and session.access.delivered_span(row.span_id, substantive=True)
-            }
-        )
         self.general_questions = [
             {"question_id": row.question_id, "ref": row.ref, "disposition": row.disposition}
             for row in context.epistemic_state.critical_unknowns

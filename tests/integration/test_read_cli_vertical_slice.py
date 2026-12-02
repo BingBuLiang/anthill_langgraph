@@ -177,7 +177,7 @@ class _ScriptedDiagnosisModel(StructuredModel):
             }], "action": {
                 "kind": "CONCLUDE", "selected_hypotheses": ["h_route"],
                 "anchors": [{"hypothesis_ref": "h_route", "kind": "NON_CONFIGURATION",
-                             "device": "CE", "subject_key": evidence["subject_key"],
+                             "device": "CE", "localization": "CE route or policy entry",
                              "evidence_ref": evidence_id, "contribution": "Route observed"}],
                 "causal_adequacy": {"rationale": "The observed route supports the diagnosis.",
                                     "evidence_refs": [evidence_id]},

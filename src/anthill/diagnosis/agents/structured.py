@@ -1,14 +1,16 @@
 """Structured proposal boundary shared by the three diagnosis roles."""
 
 from asyncio import timeout
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
+from json import JSONDecodeError, loads
 from time import monotonic
 from typing import Any, Protocol
 
 from pydantic import BaseModel
+from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
@@ -16,6 +18,63 @@ from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
 CASE_MODEL_CALL_LIMIT = 28
 CASE_MODEL_SECONDS = 480
+
+
+def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
+    """Read only the current Host user payload and Host tool results from the wire."""
+    current = {}
+    results = []
+    for message in messages:
+        role = message.get("role")
+        if role not in {"user", "tool"}:
+            continue
+        if role == "user":
+            current = {}
+        try:
+            data = loads(message["content"])
+        except (KeyError, TypeError, JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            if role == "user":
+                current = data
+            else:
+                results.append(data)
+    return current, tuple(results)
+
+
+@dataclass
+class ModelDelivery:
+    role: str
+    invocation: str
+    confirm: Callable[[dict, tuple[dict, ...], str], None]
+    retry: Callable[[object, int], object] | None = None
+    max_retries: int | None = None
+    confirmed: bool = False
+
+    def acknowledge(self, messages: Sequence[dict]) -> None:
+        if not self.confirmed:
+            self.confirm(*request_material(messages), self.invocation)
+            self.confirmed = True
+
+
+model_delivery: ContextVar[ModelDelivery | None] = ContextVar("model_delivery", default=None)
+
+
+async def invoke_with_delivery[T](
+    request: Awaitable[T], delivery: ModelDelivery, payload: object, *,
+    managed: bool, native: bool = False,
+) -> T:
+    token = model_delivery.set(delivery)
+    try:
+        response = await request
+        if not managed:
+            # In-process model doubles have no Provider envelope. Only a returned
+            # response acknowledges the exact projected input supplied to the double.
+            messages = payload if native else [{"role": "user", "content": to_json(payload)}]
+            delivery.acknowledge(messages)
+        return response
+    finally:
+        model_delivery.reset(token)
 
 
 @dataclass
@@ -89,6 +148,10 @@ class MeteredStructuredModel:
     @property
     def manages_verification_dispatch(self) -> bool:
         return getattr(self._model, "manages_verification_dispatch", False)
+
+    @property
+    def manages_model_delivery(self) -> bool:
+        return getattr(self._model, "manages_model_delivery", False)
 
     def remaining_seconds(self) -> float:
         local = max(0.0, self._deadline - monotonic())

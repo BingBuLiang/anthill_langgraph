@@ -168,7 +168,7 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
             self.pending = {"status": "OK", "windows": [{"text": "x" * row.byte_range[1]}]}
         def detach_feedback(self): return self.pending, {}, None
         def revalidate_detached(self, state): return state
-        def deliver_detached(self, state, invocation): self.receipts.append(state[0])
+        def deliver_detached(self, state, invocation, *, sent): self.receipts.append(state[0])
 
     access = Access()
     class Model:
@@ -306,7 +306,7 @@ async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_cita
             number = len(ledger.completed) + 1
             ledger.reserve(str(number), {BudgetResource.EVIDENCE_ACCESS: 1})
             ledger.commit(str(number), {BudgetResource.EVIDENCE_ACCESS: 1})
-            self.staged = ({"status": "OK", "normalized_evidence": {"evidence_id": f"ev:{number}"},
+            self.staged = ({"status": "OK", "normalized_evidence": {"evidence_id": f"ev:{number}", "fact": {"name": "peer"}},
                             "active": True, "epoch_match": "MATCH"}, {}, None)
             current[0] = current[0].model_copy(update={"evidence_summary": (fresh,)})
             return True
@@ -315,7 +315,7 @@ async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_cita
             return result
         def revalidate_detached(self, state):
             return state
-        def deliver_detached(self, state, invocation):
+        def deliver_detached(self, state, invocation, *, sent):
             self.deliveries.append(state[0]["normalized_evidence"]["evidence_id"])
 
     access = Access()

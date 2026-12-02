@@ -153,7 +153,7 @@ class DirectRouteModel:
         return schema.model_validate({"hypotheses": [hypothesis], "action": {
             "kind": "CONCLUDE", "selected_hypotheses": ["H"],
             "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
-                         "subject_key": evidence["subject_key"], "evidence_ref": self.evidence_id,
+                         "localization": "CE route or policy entry", "evidence_ref": self.evidence_id,
                          "contribution": "Route observed"}],
             "causal_adequacy": {"rationale": "Route explains observation", "evidence_refs": [basis]},
             "explained_symptoms": ["s1"],
@@ -173,7 +173,7 @@ async def test_direct_evidence_decision_and_invalid_basis(tmp_path, invalid):
     if invalid:
         assert result.status is CaseStatus.ABSTAINED
         assert result.diagnosis_result is None
-        assert any("INVALID_DECISION_EVIDENCE" in str(row["payload"]) for row in result.diagnosis_trace
+        assert any("EVIDENCE_NOT_FOUND" in str(row["payload"]) for row in result.diagnosis_trace
                    if row["kind"] == "diagnosis_turn_rejected")
     else:
         assert result.status is CaseStatus.COMPLETED

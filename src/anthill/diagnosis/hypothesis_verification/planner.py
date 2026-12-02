@@ -30,8 +30,10 @@ from anthill.contracts.goals import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
+    ModelDelivery,
     StructuredModel,
     VerificationModelCall,
+    invoke_with_delivery,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import bounded_issues, invalid_output, validation_detail
@@ -257,6 +259,10 @@ class ModelVerificationPlanner:
                 )
                 instructions = ""
                 token = verification_model_call.set(call)
+                delivery = ModelDelivery(
+                    "diagnosis.verifier", call.call_id,
+                    lambda current, _, invocation: self._evidence_delivered(current, invocation),
+                )
                 try:
                     payload = None
                     if not getattr(self._model, "manages_verification_dispatch", False):
@@ -264,8 +270,13 @@ class ModelVerificationPlanner:
                         instructions = call.instructions()
                         dispatch()
                         call.dispatched = True
-                    proposal = await self._model.propose(
-                        "diagnosis.verifier", instructions, payload, VerificationTurnProposal,
+                    project = getattr(self._model, "project_payload", lambda value: value)
+                    proposal = await invoke_with_delivery(
+                        self._model.propose(
+                            "diagnosis.verifier", instructions, payload, VerificationTurnProposal,
+                        ),
+                        delivery, project(payload),
+                        managed=getattr(self._model, "manages_model_delivery", False),
                     )
                 except (ModelCallFailed, ValidationError) as exc:
                     actual_calls += int(call.dispatched)
@@ -275,6 +286,8 @@ class ModelVerificationPlanner:
                         ))
                     else:
                         failure = exc
+                    if delivery.confirmed:
+                        feedback = None
                     detail = bounded_issues(failure.detail)
                     is_schema = bool(detail) and all(
                         issue.get("stage") == "MODEL_SCHEMA_VALIDATION" for issue in detail
@@ -336,7 +349,6 @@ class ModelVerificationPlanner:
                     raise
                 finally:
                     verification_model_call.reset(token)
-                self._evidence_delivered(prepared, call.call_id)
                 self._record("verification_plan", {
                     **binding, "call_id": call.call_id, "attempt": attempt,
                     "action": self._trace_action(proposal),

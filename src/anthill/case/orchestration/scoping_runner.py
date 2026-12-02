@@ -270,6 +270,11 @@ class _ScopingPass:
             relations=self.runner.projector.read_relation_projection,
             query_path=self.runner.projector.query_path,
         )
+        if self.child_access is not None:
+            self.child_access.permits_observation = (
+                lambda row: row.device.upper() in self.boundary_devices
+                and session.permits_relation_source(row)
+            )
         self.initial_relations = {row.relation_id for row in session.network_context.relations}
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
@@ -303,6 +308,7 @@ class _ScopingPass:
             access=self.child_access,
             budget=session.budget,
             limits=self.limits,
+            check_retry=session.require_current_model_context,
             active_evidence_ids=session.active_evidence_ids,
             remaining_calls=self.runner.model_calls_remaining,
             seconds=self.seconds,

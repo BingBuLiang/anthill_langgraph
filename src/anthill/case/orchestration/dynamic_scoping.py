@@ -1,10 +1,10 @@
 """Host admission and bounded dispatch for the existing Scoping Agent."""
 
+import logging
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from json import dumps, loads
-import logging
 from math import isfinite
 
 from pydantic import JsonValue
@@ -14,9 +14,9 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.enums import BudgetResource, ObjectType
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.paths import PathGoal, PathKind
 from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
 from anthill.contracts.scoping import (
@@ -26,9 +26,13 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
-    ScopingToolAvailability, _compact_schema, scoping_native_action, scoping_native_tools,
+    ScopingToolAvailability,
+    _compact_schema,
+    scoping_native_action,
+    scoping_native_tools,
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
@@ -267,6 +271,7 @@ async def investigate_structure(
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
     limits: InitialScopingLimits | None = None,
+    check_retry: Callable[[], None] = lambda: None,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
@@ -285,7 +290,7 @@ async def investigate_structure(
     max_no_progress = limits.max_no_progress if limits else MAX_NO_PROGRESS
     reserved_calls = 3 if limits else 1
     reserved_reads = INITIAL_DIAGNOSIS_READ_RESERVE if limits else 0
-    for _ in range(max_rounds):
+    while calls < max_rounds:
         if seconds() <= 0:
             return None, "SCOPING_DEADLINE", calls
         remaining = remaining_calls()
@@ -384,8 +389,103 @@ async def investigate_structure(
                         )
                         message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
-                assistant = await agent.propose_tools(messages, scoping_native_tools(availability))
-                pending_deliveries_for_refs = [state for _, state in pending_tool_deliveries]
+                invocation = f"{delegation_id}:{calls}"
+                delivered_context = context
+
+                def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
+                    nonlocal delivered_context
+                    wire = current.get("context_pack", {})
+                    direct = wire.get("evidence_access_feedback")
+                    batch = [row["evidence_access_feedback"] for row in tool_results
+                             if isinstance(row.get("evidence_access_feedback"), dict)]
+                    if access:
+                        access.delivered(direct, invocation)
+                        windows = {"windows": [item for row in batch
+                                               for item in row.get("windows", [])]}
+                        for _, state in pending_tool_deliveries:
+                            access.deliver_detached(state, invocation, sent=windows)
+                    sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
+                                     if row.get("fact")}
+                    delivered_context = context.model_copy(update={"evidence_summary": tuple(
+                        row for row in context.evidence_summary if row.evidence_id in sent_evidence
+                    )})
+                    retrieved.update(
+                        row.evidence_id for row in delivered_context.evidence_summary
+                        if row.active and row.epoch_match is EpochMatch.MATCH
+                        and row.fact.get("kind") != "raw_cli"
+                    )
+                    observed.update(row["observation_id"] for row in wire.get("observation_summary", []))
+                    for sent in ([direct] if isinstance(direct, dict) else []) + batch:
+                        expanded = sent.get("relation_group")
+                        if isinstance(expanded, dict):
+                            prior_candidates.update(
+                                row["record_ref"] for row in expanded.get("sources", [])
+                                if row.get("candidate") and "record_ref" in row
+                            )
+                        normalized = sent.get("normalized_evidence")
+                        if (
+                            isinstance(normalized, dict) and normalized.get("fact")
+                            and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
+                        ):
+                            retrieved.add(normalized["evidence_id"])
+                        for key in ("observations", "windows"):
+                            observed.update(row["observation_id"] for row in sent.get(key, [])
+                                            if "observation_id" in row)
+                    if wire.get("knowledge_slices"):
+                        audit("scoping_knowledge_delivered", {
+                            "invocation": invocation,
+                            "knowledge_refs": [SkillSessionState.canonical_ref(item)
+                                               for item in context.knowledge_slices],
+                        })
+
+                def retry(wire: object, _attempt: int) -> object:
+                    nonlocal calls, pending_tool_deliveries
+                    left = remaining_calls()
+                    if calls >= max_rounds or (left is not None and left <= reserved_calls):
+                        raise ModelCallFailed("SCOPING_MODEL_RETRY_LIMIT")
+                    try:
+                        check_retry()
+                    except ContractViolation as exc:
+                        raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED") from exc
+                    latest = pack()
+                    if any(getattr(latest, field) != getattr(context, field) for field in (
+                        "task_constraints", "investigation_scope", "target_epochs",
+                        "authorized_investigation", "observation_summary", "evidence_summary",
+                        "retained_spans", "network_context",
+                    )):
+                        raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED")
+                    assert isinstance(wire, list)
+                    calls += 1
+                    invocation = f"{delegation_id}:{calls}"
+                    delivery.invocation = invocation
+                    if access:
+                        refreshed = []
+                        for index, (message, state) in enumerate(pending_tool_deliveries):
+                            state = access.revalidate_detached(
+                                state, f"{invocation}:tool:{index}", redelivery=True,
+                            )
+                            content = loads(message["content"])
+                            content["evidence_access_feedback"] = state[0]
+                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                            refreshed.append((message, state))
+                        pending_tool_deliveries = refreshed
+                        if prepared is not None:
+                            current = loads(wire[-1]["content"])
+                            current["context_pack"]["evidence_access_feedback"] = access.prepare_delivery(
+                                prepared, invocation, True,
+                            )
+                            access.dispatch_redelivery(invocation)
+                            wire[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
+                    return wire
+
+                delivery = ModelDelivery(SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1)
+                assistant = await invoke_with_delivery(
+                    agent.propose_tools(messages, scoping_native_tools(availability)),
+                    delivery, messages, managed=getattr(agent, "manages_model_delivery", False),
+                    native=True,
+                )
+                pending_tool_deliveries = []
+                pending_hints = []
                 assistant_message = assistant
                 messages.append(assistant_message)
                 tool_calls = assistant.get("tool_calls") or []
@@ -396,12 +496,6 @@ async def investigate_structure(
                 if any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids):
                     messages.pop()
                     raise ModelCallFailed("INVALID_MODEL_OUTPUT: missing or duplicate tool call id")
-                if access:
-                    access.delivered(prepared, f"{delegation_id}:{calls}")
-                    for _, state in pending_tool_deliveries:
-                        access.deliver_detached(state, f"{delegation_id}:{calls}")
-                    pending_tool_deliveries = []
-                    pending_hints = []
         except TimeoutError:
             return None, "SCOPING_DEADLINE", calls
         except BudgetExceeded:
@@ -430,53 +524,6 @@ async def investigate_structure(
             if no_progress >= max_no_progress:
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
-        if context.knowledge_slices:
-            audit("scoping_knowledge_delivered", {
-                "invocation": f"{delegation_id}:{calls}",
-                "knowledge_refs": [
-                    SkillSessionState.canonical_ref(item)
-                    for item in context.knowledge_slices
-                ],
-            })
-        observed.update(row.observation_id for row in context.observation_summary)
-        if prepared:
-            expanded = prepared.get("relation_group")
-            if isinstance(expanded, dict) and isinstance(sources := expanded.get("sources"), list):
-                prior_candidates.update(
-                    ref for row in sources if isinstance(row, dict) and row.get("candidate")
-                    and isinstance(ref := row.get("record_ref"), str)
-                )
-            normalized = prepared.get("normalized_evidence")
-            if (
-                isinstance(normalized, dict) and prepared.get("active") is True
-                and prepared.get("epoch_match") == "MATCH"
-                and isinstance(evidence_id := normalized.get("evidence_id"), str)
-            ):
-                retrieved.add(evidence_id)
-            for key in ("observations", "windows"):
-                rows = prepared.get(key)
-                if isinstance(rows, list):
-                    observed.update(
-                        ref for row in rows if isinstance(row, dict)
-                        and isinstance(ref := row.get("observation_id"), str)
-                    )
-        for state in pending_deliveries_for_refs:
-            batch_feedback = state[0]
-            normalized = batch_feedback.get("normalized_evidence")
-            if (isinstance(normalized, dict) and batch_feedback.get("active") is True
-                    and batch_feedback.get("epoch_match") == "MATCH"
-                    and isinstance(evidence_id := normalized.get("evidence_id"), str)):
-                retrieved.add(evidence_id)
-            expanded = batch_feedback.get("relation_group")
-            if isinstance(expanded, dict) and isinstance(sources := expanded.get("sources"), list):
-                prior_candidates.update(ref for row in sources if isinstance(row, dict)
-                    and row.get("candidate") and isinstance(ref := row.get("record_ref"), str))
-            for key in ("observations", "windows"):
-                rows = batch_feedback.get(key)
-                if isinstance(rows, list):
-                    observed.update(ref for row in rows if isinstance(row, dict)
-                                    and isinstance(ref := row.get("observation_id"), str))
-        delivered_context = context
         delivered_spans = ({span.span_id for span in access.spans(limit=None)
                             if access.delivered_span(span.span_id, substantive=True)} if access else set())
         exposed_availability = availability

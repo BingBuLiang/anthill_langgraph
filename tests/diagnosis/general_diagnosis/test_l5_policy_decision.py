@@ -296,7 +296,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
                         "hypothesis_ref": "H",
                         "kind": "CONFIGURATION",
                         "device": DEVICE,
-                        "subject_key": entry.subject_key,
+                        "localization": "route-map IMPORT-UPLINK deny 5",
                         "evidence_ref": entry.evidence_id,
                         "contribution": "The entry rejects the peer's prefix.",
                         "destination": DESTINATION,
@@ -437,7 +437,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
 
     # An anchor may cite a different current record than the hypothesis itself.
     anchor = turn.decision_proposal.anchors[0].model_copy(
-        update={"evidence_ref": binding.evidence_id, "subject_key": binding.subject_key}
+        update={"evidence_ref": binding.evidence_id, "localization": "BGP neighbor import binding"}
     )
     anchor_turn = turn.model_copy(update={
         "decision_proposal": turn.decision_proposal.model_copy(update={"anchors": (anchor,)})
@@ -446,8 +446,28 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
     assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
     assert anchored.evidence_versions[binding.evidence_id] == binding.version
+    assert anchored.anchor_bindings["H"].subject_key == binding.subject_key
+    assert anchored.anchor_bindings["H"].config_path == binding.source_span
+    assert anchored.localization["H"] == "BGP neighbor import binding"
     anchor_only_turn = anchor_turn.model_copy(update={"decision_proposal":
         anchor_turn.decision_proposal.model_copy(update={"contradictions": ()})})
+    for gate, code in (
+        ({"delivered": lambda ref: ref != binding.evidence_id}, "EVIDENCE_NOT_DELIVERED"),
+        ({"is_active": lambda ref: ref != binding.evidence_id}, "EVIDENCE_STALE"),
+        ({"permitted": lambda source: source.observation_id != binding.observation_id},
+         "EVIDENCE_OUTSIDE_SCOPE"),
+    ):
+        with pytest.raises(ContractViolation, match=code) as error:
+            admit_conclusion(case, anchor_only_turn, pack, EpistemicStateSummary(), precheck,
+                             records, observations, **gate)
+        assert error.value.feedback()["field_path"] == "action.anchors[0].evidence_ref"
+    wrong_device = anchor.model_copy(update={"device": "unrelated"})
+    mismatched = anchor_only_turn.model_copy(update={"decision_proposal":
+        anchor_only_turn.decision_proposal.model_copy(update={"anchors": (wrong_device,)})})
+    with pytest.raises(ContractViolation, match="CONFIGURATION_ANCHOR_DEVICE_MISMATCH") as error:
+        admit_conclusion(case, mismatched, pack, EpistemicStateSummary(), precheck,
+                         records, observations)
+    assert error.value.feedback()["field_path"] == "action.anchors[0].device"
     for invalid_records, invalid_observations in (
         ({key: value for key, value in records.items() if key != binding.evidence_id}, observations),
         (records, {key: value for key, value in observations.items() if key != binding.observation_id}),
@@ -458,13 +478,13 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
             update={"status": ObservationStatus.FAILED},
         )}),
     ):
-        with pytest.raises(ContractViolation, match="INVALID_ANCHOR_EVIDENCE"):
+        with pytest.raises(ContractViolation, match="EVIDENCE_(NOT_FOUND|SOURCE_UNAVAILABLE|STALE)"):
             admit_conclusion(case, anchor_only_turn, pack, EpistemicStateSummary(), precheck,
                              invalid_records, invalid_observations)
 
     for refs, code in (
         ((), "HYPOTHESIS_EVIDENCE_REQUIRED"),
-        (("ev:missing",), "INVALID_HYPOTHESIS_EVIDENCE"),
+        (("ev:missing",), "EVIDENCE_NOT_FOUND"),
     ):
         invalid_turn = turn.model_copy(
             update={"hypotheses": (turn.hypotheses[0].model_copy(update={"evidence_refs": refs}),)}

@@ -200,7 +200,7 @@ def test_direct_evidence_conclusion_renders_without_findings(snapshot):
     })
     anchor = FaultAnchor(
         hypothesis_ref="H1", kind="CONFIGURATION", device="edge-b",
-        subject_key="policy-7", evidence_ref="E1", contribution="filtering",
+        localization="policy-7", evidence_ref="E1", contribution="filtering",
     )
     snapshot.result = snapshot.result.model_copy(update={
         "proposal": snapshot.result.proposal.model_copy(update={

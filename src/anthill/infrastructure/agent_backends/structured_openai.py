@@ -22,6 +22,7 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
+    model_delivery,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
@@ -212,6 +213,7 @@ class ModelTrace(Protocol):
 
 class OpenAIStructuredModel:
     manages_verification_dispatch = True
+    manages_model_delivery = True
 
     def __init__(
         self,
@@ -265,7 +267,7 @@ class OpenAIStructuredModel:
         must carry their original tool_call_id; replay the returned assistant message
         unchanged, including reasoning_content when the provider supplies it.
         """
-        if role == "diagnosis.scoping":
+        if role == "diagnosis.scoping" and model_delivery.get() is None:
             return await self._propose_once(role, instructions, messages, None, tools=tools)
         return await self._retry_call(role, instructions, messages, None, tools=tools)
 
@@ -273,7 +275,13 @@ class OpenAIStructuredModel:
         self, role: str, instructions: str, payload: object, schema: type[BaseModel] | None,
         *, tools: list[dict] | None = None,
     ):
-        retries = 0 if role == "diagnosis.verifier" else TRANSPORT_RETRIES
+        delivery = model_delivery.get()
+        retries = (
+            0 if role == "diagnosis.verifier" or (delivery and delivery.retry is None)
+            else TRANSPORT_RETRIES
+        )
+        if delivery and delivery.max_retries is not None:
+            retries = min(retries, delivery.max_retries)
         for attempt in range(retries + 1):
             try:
                 return await self._propose_once(role, instructions, payload, schema, tools=tools)
@@ -281,6 +289,7 @@ class OpenAIStructuredModel:
                 delay = 2 ** attempt
                 if (
                     exc.stage != "MODEL_TRANSPORT" or not exc.retryable
+                    or (delivery is not None and delivery.confirmed)
                     or attempt == retries or self.remaining_calls() <= 0
                     or self.remaining_seconds() <= delay
                 ):
@@ -290,6 +299,8 @@ class OpenAIStructuredModel:
                     "code": exc.code, "remaining_calls": self.remaining_calls(),
                 })
                 await sleep(delay)
+                if delivery and delivery.retry:
+                    payload = delivery.retry(payload, attempt + 1)
         raise AssertionError("unreachable")
 
     async def _propose_once(
@@ -322,6 +333,9 @@ class OpenAIStructuredModel:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         key = call.call_id if call else f"llm:{self._call_count + 1}"
         binding: dict[str, JsonValue] = {"call_id": key}
+        delivery = model_delivery.get()
+        if delivery is not None and delivery.role == role:
+            binding["invocation"] = delivery.invocation
         if call:
             binding.update(
                 case_id=call.case_id, goal_id=call.goal_id,
@@ -335,6 +349,7 @@ class OpenAIStructuredModel:
         finish_reason = None
         action_kind = None
         dispatched = False
+        confirming = False
         started = monotonic()
         raw = None
         parsed_proposal = None
@@ -429,15 +444,14 @@ class OpenAIStructuredModel:
                 dispatched = True
                 if call:
                     call.dispatched = True
+                messages = [{"role": "system", "content": system}]
+                if tools is not None:
+                    messages.extend(payload)
+                else:
+                    messages.append({"role": "user", "content": content.decode()})
                 completion = await client.chat.completions.create(
                     model=definition.model,
-                    messages=(
-                        [{"role": "system", "content": system}, *payload]
-                        if tools is not None else [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": content.decode()},
-                        ]
-                    ),
+                    messages=messages,
                     response_format={"type": "json_object"} if schema else NOT_GIVEN,
                     tools=tools if tools is not None else NOT_GIVEN,
                     # Only OpenAI's documented endpoint is known to support this option.
@@ -451,13 +465,32 @@ class OpenAIStructuredModel:
                     temperature=NOT_GIVEN if temperature is None else temperature,
                     extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,
                 )
-            request_id = _provider_id_digest(completion._request_id)
-            response_id = _provider_id_digest(completion.id)
-            if completion.usage is not None:
-                usage = _usage_tokens(completion.usage)
-            choice = completion.choices[0] if completion.choices else None
-            finish_reason = choice.finish_reason if choice is not None else None
-            raw = choice.message.content if choice is not None else None
+            request_id = _provider_id_digest(getattr(completion, "_request_id", None))
+            completion_id = getattr(completion, "id", None)
+            response_id = _provider_id_digest(completion_id)
+            choices = getattr(completion, "choices", None)
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = getattr(choice, "message", None)
+            finish_reason = getattr(choice, "finish_reason", None)
+            if delivery is not None and delivery.role == role:
+                trusted = (
+                    isinstance(completion_id, str) and bool(completion_id.strip())
+                    and getattr(completion, "object", None) == "chat.completion"
+                    and getattr(message, "role", None) == "assistant"
+                    and finish_reason in {
+                        "stop", "tool_calls", "length", "content_filter", "function_call",
+                    }
+                )
+                if not trusted:
+                    raise ModelCallFailed(
+                        "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT", retryable=True,
+                    )
+                confirming = True
+                delivery.acknowledge(messages)
+                confirming = False
+            if completion_usage := getattr(completion, "usage", None):
+                usage = _usage_tokens(completion_usage)
+            raw = getattr(message, "content", None)
             if tools is not None:
                 if (choice is None or finish_reason not in {"stop", "tool_calls"}
                         or getattr(choice.message, "refusal", None)
@@ -483,7 +516,7 @@ class OpenAIStructuredModel:
             outcome = "VALIDATED"
             return result
         except ValidationError as exc:
-            if not dispatched:
+            if not dispatched or confirming:
                 raise
             failure = invalid_output(_validation_detail(exc, json.loads(schema_json)))
             raise failure from None
@@ -510,7 +543,7 @@ class OpenAIStructuredModel:
             )
             raise failure from None
         except Exception:
-            if not dispatched:
+            if not dispatched or confirming:
                 raise
             failure = ModelCallFailed("MODEL_CLIENT_ERROR", code="MODEL_CLIENT_ERROR")
             raise failure from None
@@ -545,7 +578,7 @@ class OpenAIStructuredModel:
 
 
 def _provider_id_digest(value: str | None) -> str | None:
-    return sha256(value.encode()).hexdigest() if value is not None else None
+    return sha256(value.encode()).hexdigest() if isinstance(value, str) else None
 
 
 

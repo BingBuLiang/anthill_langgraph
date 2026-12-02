@@ -195,6 +195,10 @@ class ModelScopingAgent:
     def max_investigation_turns(self) -> int:
         return self._role.max_turns
 
+    @property
+    def manages_model_delivery(self) -> bool:
+        return getattr(self._model, "manages_model_delivery", False)
+
     def project_payload(self, payload: object) -> object:
         project = getattr(self._model, "project_payload", None)
         return project(payload) if project is not None else payload

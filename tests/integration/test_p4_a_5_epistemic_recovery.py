@@ -500,7 +500,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
             ref = config["evidence_id"]
             return turn({"kind": "CONCLUDE", "selected_hypotheses": ["P"],
                          "anchors": [{"hypothesis_ref": "P", "kind": "CONFIGURATION", "device": "CE",
-                                      "subject_key": config["subject_key"], "evidence_ref": ref,
+                                      "localization": "CE import policy entry", "evidence_ref": ref,
                                       "contribution": "IMPORT deny sequence 10 matches BLOCKED."}],
                          "causal_adequacy": {"rationale": "The applied import policy suppresses the matching path.",
                                              "evidence_refs": [ref]},

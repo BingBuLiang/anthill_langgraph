@@ -142,7 +142,7 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
             }]}], "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
 
     def stop(payload):
-        assert payload["admission_feedback"]["code"] == "INVALID_HYPOTHESIS_BASIS"
+        assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_DELIVERED"
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Raw access denied."}}
 
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
@@ -150,5 +150,5 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
                              protocol="ospf", raw_allowed=False)
     rejected = event_rows(result, "diagnosis_turn_rejected")
-    assert len(rejected) == 1 and "INVALID_HYPOTHESIS_BASIS" in rejected[0]["reason"]
+    assert len(rejected) == 1 and "EVIDENCE_NOT_DELIVERED" in rejected[0]["reason"]
     assert not event_rows(result, "evidence_window_delivered")

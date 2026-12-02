@@ -623,7 +623,7 @@ def render_diagnosis_result(
             for anchor in anchors
         )
     details = [
-        f"Anchor {anchor.hypothesis_ref}: {anchor.device} / {anchor.subject_key} "
+        f"Anchor {anchor.hypothesis_ref}: {anchor.device} / {anchor.localization} "
         f"(Evidence ID: {anchor.evidence_ref})"
         for anchor in anchors
     ]

@@ -12,7 +12,7 @@ from anthill.contracts.evidence import VersionAnchor
 def fixture_result():
     anchor = FaultAnchor(
         hypothesis_ref="H", kind="CONFIGURATION", device="edge-b",
-        subject_key="policy-7", evidence_ref="ev:1", contribution="filtering",
+        localization="policy-7", evidence_ref="ev:1", contribution="filtering",
     )
     return DiagnosisResult(
         case_id="case:test", case_revision=1,

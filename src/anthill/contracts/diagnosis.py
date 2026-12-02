@@ -6,27 +6,48 @@ from pydantic import Field, JsonValue, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import DiagnosisDecision
+from anthill.contracts.enums import DiagnosisDecision, EvidenceOrigin
 from anthill.contracts.evidence import ConfigPath, VersionAnchor
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
 
 
 class FaultAnchor(StrictModel):
-    """Use the exact Evidence subject and slice, or a specific observed-state subject."""
+    """Agent's localization of a specific configuration entry or observed state."""
 
     hypothesis_ref: Text
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = Field(
         description="CONFIGURATION requires a configuration source from the anchored device. Use NON_CONFIGURATION for an observed-state subject.",
     )
     device: Text
-    subject_key: Text
+    localization: Text = Field(
+        description="Specific configuration object or observed state in operator-facing terms.",
+    )
     evidence_ref: Text
+    span_ref: Text | None = Field(
+        default=None, description="Optional delivered stdout span from the same Evidence observation.",
+    )
     contribution: Text
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
+
+
+class FaultAnchorBinding(StrictModel):
+    """Authoritative provenance of a Host-admitted FaultAnchor."""
+
+    evidence_id: str
+    observation_id: str
+    subject_key: str
+    origin: EvidenceOrigin
+    operation: str
+    version: VersionAnchor
+    config_path: ConfigPath | None = None
+    source_config_digest: str | None = None
+    stdout_digest: str | None = None
+    span: EvidenceSpan | None = None
 
 
 class DecisionBasis(StrictModel):
@@ -152,9 +173,28 @@ class DiagnosisResult(StrictModel):
     localization: dict[str, str]
     mechanisms: dict[str, str]
     configuration_sources: dict[str, ConfigPath] = {}
+    anchor_bindings: dict[str, FaultAnchorBinding] = {}
     fault_reasons: dict[str, str] = {}
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
     config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_historical_anchors(cls, value: object) -> object:
+        # Old SQLite results used subject_key in the embedded proposal. Decode only
+        # saved results here, without admitting the legacy field in model proposals.
+        if not isinstance(value, dict) or not isinstance(proposal := value.get("proposal"), dict):
+            return value
+        if not isinstance(saved := proposal.get("anchors", ()), (tuple, list)):
+            return value
+        anchors = []
+        for anchor in saved:
+            if isinstance(anchor, dict) and "subject_key" in anchor:
+                anchor = dict(anchor)
+                subject = anchor.pop("subject_key")
+                anchor.setdefault("localization", subject)
+            anchors.append(anchor)
+        return {**value, "proposal": {**proposal, "anchors": anchors}}

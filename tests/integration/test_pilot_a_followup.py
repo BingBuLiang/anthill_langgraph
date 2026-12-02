@@ -306,7 +306,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 "action": {
                     "kind": "CONCLUDE", "selected_hypotheses": ["H1"],
                     "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
-                                 "device": "CE", "subject_key": evidence["subject_key"],
+                                 "device": "CE", "localization": "CE route or policy entry",
                                  "evidence_ref": evidence_id, "contribution": "Route absent"}],
                     "causal_adequacy": {"rationale": "The route is absent on CE.",
                                         "evidence_refs": [evidence_id]},

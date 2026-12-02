@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
-from json import dumps
+from json import dumps, loads
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
@@ -41,7 +41,7 @@ from anthill.contracts.scopes import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, invoke_with_delivery
 from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
     _compact_context_capabilities,
@@ -702,6 +702,7 @@ class GeneralDiagnosisAgent:
         delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
+        evidence_retry: Callable[[dict, str], dict] | None = None,
         carry_evidence: Callable[
             [dict[str, JsonValue] | None, str], list[dict[str, JsonValue]]
         ] = lambda *_: [],
@@ -820,11 +821,12 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
+            invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
-                carried = carry_evidence(evidence_feedback, f"diagnosis:{revision}")
+                carried = carry_evidence(evidence_feedback, invocation)
                 payload = {
                         "decision_input": decision_input(pack),
                         **({"previously_delivered_windows": carried} if carried else {}),
@@ -855,6 +857,24 @@ class GeneralDiagnosisAgent:
                 native = getattr(self._model, "supports_native_tools", None)
                 if native is None:
                     native = callable(getattr(self._model, "propose_tools", None))
+                project = getattr(self._model, "project_payload", lambda value: value)
+                managed = getattr(self._model, "manages_model_delivery", False)
+
+                def retry(wire: object, attempt: int) -> object:
+                    assert evidence_retry is not None
+                    retry_id = f"{invocation}:retry:{attempt}"
+                    delivery.invocation = retry_id
+                    if isinstance(wire, list):
+                        current = evidence_retry(loads(wire[-1]["content"]), retry_id)
+                        return [*wire[:-1], {**wire[-1], "content": dumps(project(current))}]
+                    assert isinstance(wire, dict)
+                    return project(evidence_retry(wire, retry_id))
+
+                delivery = ModelDelivery(
+                    "diagnosis.general", invocation,
+                    lambda current, _, call_id: evidence_delivered(current, call_id),
+                    retry=retry if evidence_retry is not None else None,
+                )
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         diagnosis_native_proposal,
@@ -866,11 +886,13 @@ class GeneralDiagnosisAgent:
                     payload["feedback"] = _compact_verification_feedback(payload["feedback"])
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
-                    project = getattr(self._model, "project_payload", lambda value: value)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
-                    message = await self._model.propose_tools(
-                        "diagnosis.general", self._instructions, messages, tools,
+                    message = await invoke_with_delivery(
+                        self._model.propose_tools(
+                            "diagnosis.general", self._instructions, messages, tools,
+                        ),
+                        delivery, messages, managed=managed, native=True,
                     )
                     native_exchange = []
                     calls = message.get("tool_calls") if isinstance(message, dict) else None
@@ -894,8 +916,11 @@ class GeneralDiagnosisAgent:
                             }).decode()
                         raise
                 else:
-                    turn = await self._model.propose(
-                        "diagnosis.general", self._instructions, payload, DiagnosisProposal,
+                    turn = await invoke_with_delivery(
+                        self._model.propose(
+                            "diagnosis.general", self._instructions, payload, DiagnosisProposal,
+                        ),
+                        delivery, project(payload), managed=managed,
                     )
             except BudgetExceeded:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
@@ -913,7 +938,6 @@ class GeneralDiagnosisAgent:
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop("SUPERVISOR_MODEL_FAILED", str(exc))
-            evidence_delivered(evidence_feedback, f"diagnosis:{revision}")
             admission_feedback = review_turn(turn, revision, stop_code)
             if native_exchange:
                 from pydantic_core import to_json
@@ -961,7 +985,7 @@ class GeneralDiagnosisAgent:
                     candidate_key = dumps({
                         "hypotheses": sorted(candidate.selected_hypotheses),
                         "anchors": sorted(
-                            (anchor.hypothesis_ref, anchor.kind, anchor.device, anchor.subject_key,
+                            (anchor.hypothesis_ref, anchor.kind, anchor.device, anchor.localization,
                              anchor.evidence_ref, anchor.destination or "")
                             for anchor in candidate.anchors
                         ),

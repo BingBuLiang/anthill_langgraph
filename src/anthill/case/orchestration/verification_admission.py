@@ -22,6 +22,7 @@ from anthill.case.orchestration.assessment_projection import (
     premise_addresses_scope,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.references import ReferenceIssue, require_reference
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.enums import (
@@ -288,7 +289,8 @@ def admit_verification_plan(
     available_interpretation_refs: Collection[str] | None = None,
     grounded_interpretation_refs: Collection[str] | None = None,
     assessment_history: tuple[AssessmentRecord, ...] = (),
-    assessment_evidence_refs: Collection[str] | None = None,
+    resolve_assessment_evidence: Callable[[str, str], None] | None = None,
+    resolve_assessment_span: Callable[[str, str], None] | None = None,
     assessment_finding_check: Callable[[AssessmentPremise], bool] | None = None,
     assessment_span_basis: Callable[[str], bool] | None = None,
     assessment_window: Callable[[str], str] | None = None,
@@ -535,7 +537,8 @@ def admit_verification_plan(
     accepted_items, rejected_assessments = _admit_assessments(
         action.assessments,
         history=assessment_history,
-        evidence_refs=assessment_evidence_refs,
+        resolve_evidence=resolve_assessment_evidence,
+        resolve_span=resolve_assessment_span,
         finding_check=assessment_finding_check,
         span_basis=assessment_span_basis,
         assessment_window=assessment_window,
@@ -573,7 +576,8 @@ def _admit_assessments(
     candidates: list[DirectAssessment | AssessmentPremise],
     *,
     history: tuple[AssessmentRecord, ...],
-    evidence_refs: Collection[str] | None,
+    resolve_evidence: Callable[[str, str], None] | None,
+    resolve_span: Callable[[str, str], None] | None,
     finding_check: Callable[[AssessmentPremise], bool] | None,
     span_basis: Callable[[str], bool] | None,
     assessment_window: Callable[[str], str] | None,
@@ -604,9 +608,6 @@ def _admit_assessments(
         record.evidence_id: record for record in default_evidence
         if record.case_id == case.case_id
     }
-    case_evidence_ids = set(case_evidence)
-    if evidence_refs is not None:
-        case_evidence_ids = case_evidence_ids & set(evidence_refs)
     delivered_evidence_ids = set(delivered_evidence_refs or ())
     delivered_claims = delivered_finding_claims or {}
     previous = {row.premise_id: row for row in history if row.premise_id is not None}
@@ -656,7 +657,10 @@ def _admit_assessments(
 
         refs = item.basis_refs
         if refs:
-            cited_evidence = tuple(ref for ref in refs if ref in delivered_evidence_ids)
+            cited_evidence = tuple(
+                ref for ref in refs
+                if ref in delivered_evidence_ids or ref in case_evidence or ref.startswith("ev:")
+            )
             cited_findings = tuple(ref for ref in refs if ref in delivered_claims)
             cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
             cited_interpretations = tuple(ref for ref in refs if ref in interp_ids)
@@ -760,46 +764,28 @@ def _admit_assessments(
                 index,
             ))
             continue
-        if invalid_spans := tuple(sorted(ref for ref in item.span_refs if not _span_valid(ref))):
-            rejected.append(
-                AdmissionIssue(
-                    "INVALID_SPAN_REFERENCE",
-                    "Span references must be committed and accessible to this Verifier.",
-                    index,
-                    reference_issue=VerificationReferenceIssue(
-                        field=f"action.assessments[{index}].span_refs",
-                        code="INVALID_SPAN_REFERENCE",
-                        invalid_refs=invalid_spans,
-                        reference_source="committed EvidenceSpans accessible to this assignment",
-                    ),
-                )
-            )
-            continue
-
-        if invalid_ev := tuple(sorted(set(item.evidence_refs) - case_evidence_ids)):
-            rejected.append(
-                AdmissionIssue(
-                    "INVALID_EVIDENCE_REFERENCE",
-                    "Evidence references must be active in the current Case.",
-                    index,
-                    reference_issue=VerificationReferenceIssue(
-                        field=f"action.assessments[{index}].evidence_refs",
-                        code="INVALID_EVIDENCE_REFERENCE",
-                        invalid_refs=invalid_ev,
-                        reference_source="active EvidenceRecords in the current Case",
-                    ),
-                )
-            )
-            continue
-        if undelivered := tuple(sorted(set(item.evidence_refs) - delivered_evidence_ids)):
+        try:
+            field = f"action.assessments[{index}].span_refs"
+            for ref in item.span_refs:
+                if resolve_span is not None:
+                    resolve_span(ref, field)
+                else:
+                    require_reference("EVIDENCE_SPAN", field, ref, exists=_span_valid(ref))
+            field = f"action.assessments[{index}].evidence_refs"
+            for ref in item.evidence_refs:
+                if resolve_evidence is not None:
+                    resolve_evidence(ref, field)
+                else:
+                    require_reference(
+                        "EVIDENCE", field, ref, exists=ref in case_evidence,
+                        delivered=ref in delivered_evidence_ids,
+                    )
+        except ReferenceIssue as exc:
             rejected.append(AdmissionIssue(
-                "EVIDENCE_NOT_DELIVERED",
-                "Use an Evidence ID delivered in context.evidence_summary or fetch its fact.",
-                index,
+                exc.code, exc.guidance, index,
                 reference_issue=VerificationReferenceIssue(
-                    field=f"action.assessments[{index}].evidence_refs",
-                    code="EVIDENCE_NOT_DELIVERED", invalid_refs=undelivered,
-                    reference_source="context.evidence_summary or delivered normalized evidence",
+                    field=exc.field, code=exc.code, invalid_refs=(exc.ref,),
+                    reference_source=exc.guidance,
                 ),
             ))
             continue

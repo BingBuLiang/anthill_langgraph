@@ -40,6 +40,7 @@ from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
 )
+from anthill.case.references import ReferenceIssue, resolve_assessment, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord, SymptomType, TaskContract
 from anthill.contracts.context_pack import (
@@ -71,11 +72,13 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.goals import (
     VerificationGoalProposal,
 )
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ConcludeAction,
     DelegateScopingAction,
@@ -266,6 +269,7 @@ def _bind_hypothesis_updates(
     *,
     claim_material: Mapping[str, tuple[str, ...]] | None = None,
     delivered_claims: Collection[str] = (),
+    check_basis: Callable[[str, str], None] | None = None,
 ) -> DiagnosisTurn:
     """Apply only explicit candidate edits, and retire inherited stale references."""
     visible_findings, available_basis, visible_evidence = hypothesis_basis_sets(
@@ -363,7 +367,7 @@ def _bind_hypothesis_updates(
                 before.basis_ids != after.basis_ids
                 for before, after in zip(data.get(field, ()), bindings, strict=True)
             )
-            for item in getattr(update, field):
+            for binding_index, item in enumerate(getattr(update, field)):
                 refs = []
                 for ref in item.basis_ids:
                     if ref.startswith("obs:"):
@@ -385,6 +389,9 @@ def _bind_hypothesis_updates(
                         if candidates:
                             ref = candidates[0]
                     refs.append(ref)
+                if check_basis is not None:
+                    for ref in refs:
+                        check_basis(ref, f"hypotheses[{index}].{field}[{binding_index}].basis_ids")
                 invalid = (
                     invalid_hypothesis_basis(
                         refs,
@@ -913,9 +920,10 @@ class TurnAdmissionService:
                 turn,
                 previous_snapshots,
                 context,
-                self.projector.general_basis & session.delivered_question_basis,
+                session.delivered_question_basis,
                 claim_material=claim_material,
                 delivered_claims=session.delivered_claims,
+                check_basis=lambda ref, field: self.check_hypothesis_basis(ref, field, claim_material),
             )
             if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
                 action = turn.action
@@ -1006,6 +1014,7 @@ class TurnAdmissionService:
                 "committed": False,
                 "committed_hypothesis_refs": _sorted_json_list(previous_snapshots),
                 **(exc.feedback if isinstance(exc, _HypothesisUpdateViolation) else {}),
+                **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
             session.trace.append(
                 "diagnosis_turn_rejected",
@@ -1293,11 +1302,16 @@ class TurnAdmissionService:
                         ready,
                         {
                             row.evidence_id: row
-                            for row in session.ledger.active_for_case(session.case.case_id)
-                            if row.fact.get("kind") != "raw_cli"
-                            or row.evidence_id in session.delivered_question_basis | claim_evidence
+                            for row in session.ledger.all_for_case(session.case.case_id)
                         },
                         {row.observation_id: row for row in session.committed_observations},
+                        is_active=lambda ref: not session.ledger.invalidations(ref),
+                        permitted=self.permits_general_source,
+                        delivered=session.delivered_question_basis.__contains__,
+                        claim_evidence=frozenset(claim_evidence),
+                        resolve_span=(
+                            lambda ref, field: session.access.resolve_span(ref, field, delivered=True)
+                        ) if session.access else None,
                     )
                     records, _ = self.projector.assessment_records(
                         session.completed_assessments.values()
@@ -1426,6 +1440,8 @@ class TurnAdmissionService:
                 }
                 if cli_issue is not None:
                     feedback.update(cli_issue)
+                if isinstance(exc, ReferenceIssue):
+                    feedback.update(exc.feedback())
                 if activity is not None and feedback["code"] in {
                     "READ_NOT_AUTHORIZED",
                     "PERMISSION_DENIED",
@@ -1538,10 +1554,49 @@ class TurnAdmissionService:
         session.epistemic = projected
         return None
 
-    def note_general_delivery(self, feedback: object, invocation: str) -> None:
+    def permits_general_source(self, row: ObservationRecord) -> bool:
         session = self.session
+        return session.scope.observes(row.device) and session.permits_relation_source(row)
+
+    def check_hypothesis_basis(
+        self, ref: str, field: str, current_claims: Mapping[str, tuple[str, ...]],
+    ) -> None:
+        session = self.session
+        if ref.startswith("span:"):
+            if session.access is None:
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            session.access.resolve_span(ref, field, delivered=True)
+            return
+        if ref.startswith("assess:"):
+            record = next((
+                row
+                for host, assignment in session.completed_assessments.values()
+                for row in host.assessments(assignment)
+                if row.assessment_id == ref
+            ), None)
+            resolve_assessment(
+                session.case.case_id, field, ref, record, applicable=ref in current_claims,
+                delivered=ref in session.delivered_claims,
+            )
+            return
+        row = session.ledger.get(ref)
+        if row is not None or ref.startswith("ev:"):
+            origin = next((origin for origin in session.committed_observations if row is not None
+                           and origin.observation_id == row.observation_id), None)
+            resolve_evidence(
+                session.case.case_id, field, ref, row, origin, epochs=session.epochs,
+                active=not session.ledger.invalidations(ref), permitted=self.permits_general_source,
+                delivered=ref in session.delivered_question_basis,
+            )
+
+    def note_general_delivery(self, payload: dict, invocation: str) -> None:
+        session = self.session
+        wire = payload.get("context_pack", {})
+        feedback = wire.get("evidence_access_feedback")
         if (
             self.projector.general_scoping is not None
+            and (wire.get("scoping_result") or {}).get("delegation_id")
+            == self.projector.general_scoping.delegation_id
             and self.projector.general_scoping.delegation_id != self.scoping.delivered_scoping_id
         ):
             session.trace.append(
@@ -1549,7 +1604,7 @@ class TurnAdmissionService:
                 {
                     "delegation_id": self.projector.general_scoping.delegation_id,
                     "case_revision": session.case.revision,
-                    "diagnosis_revision": int(invocation.removeprefix("diagnosis:")),
+                    "diagnosis_revision": int(invocation.split(":")[1]),
                     "network_revision": session.network_context.revision,
                     "invocation": invocation,
                     "relation_refs": [
@@ -1565,7 +1620,9 @@ class TurnAdmissionService:
         if session.access is not None:
             session.access.delivered(feedback, invocation)
             for state in self.handoff_states:
-                session.access.deliver_detached(state, invocation)
+                session.access.deliver_detached(state, invocation, sent={
+                    "windows": payload.get("previously_delivered_windows", []),
+                })
             self.handoff_states.clear()
         if self.projector.general_knowledge:
             session.trace.append(
@@ -1583,7 +1640,11 @@ class TurnAdmissionService:
                     "questions": self.projector.general_questions,
                 },
             )
-        if self.projector.general_question_result is not None:
+        if (
+            self.projector.general_question_result is not None
+            and (wire.get("question_result") or {}).get("link", {}).get("action_ref")
+            == self.projector.general_question_result.link.action_ref
+        ):
             session.delivered_question_results.add(
                 self.projector.general_question_result.link.action_ref
             )
@@ -1617,25 +1678,41 @@ class TurnAdmissionService:
                     ),
                 },
             )
-        if session.access is not None and self.projector.model_context is not None:
-            self.projector.general_basis.update(
-                row.evidence_id
-                for row in self.projector.model_context.evidence_summary
-                if row.active
-                and row.epoch_match is not EpochMatch.MISMATCH
-                and row.fact.get("kind") == "raw_cli"
-                and session.access.delivered_answer_receipts(row.observation_id)
+        # Config groups share fields but include a distinct Evidence ID per entry.
+        evidence_rows = [
+            ({**row["common"], **entry, "fact": {
+                **row["common"].get("fact", {}), **entry.get("fact", {}),
+            }} if row.get("group_type") == "shared_config_evidence" else entry)
+            for row in wire.get("evidence_summary", [])
+            for entry in (row["evidence"] if row.get("group_type") == "shared_config_evidence"
+                          else [row])
+        ]
+        general_basis = {
+            row["evidence_id"] for row in evidence_rows
+            if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
+            and (fact := row.get("fact"))
+            and (fact.get("kind") != "raw_cli" or (
+                session.access and session.access.delivered_answer_receipts(row["observation_id"])
+            ))
+        }
+        general_basis.update(
+            row["finding"]["finding_id"] for row in wire.get("finding_summary", [])
+        )
+        if session.access:
+            general_basis.update(
+                row["span_id"] for row in wire.get("retained_spans", [])
+                if session.access.delivered_span(row["span_id"], substantive=True)
             )
-        if (
-            self.projector.model_context is not None
-            and self.projector.model_context.reasoning_graph is not None
-        ):
+        if graph := wire.get("reasoning_graph"):
             session.delivered_claims.update(
-                node.id
-                for node in self.projector.model_context.reasoning_graph.nodes
-                if node.kind == "assessment_record"
+                node["id"] for node in graph.get("nodes", []) if node["kind"] == "assessment_record"
             )
-        session.delivered_question_basis.update(self.projector.general_basis)
+        if isinstance(report := payload.get("feedback"), dict):
+            session.delivered_claims.update(
+                row["assessment_id"] for row in report.get("accepted_assessments", [])
+                if row.get("proposal") and "assessment_id" in row
+            )
+        session.delivered_question_basis.update(general_basis)
         if session.access is not None and isinstance(feedback, dict):
             if isinstance(graph := feedback.get("reasoning_graph"), dict):
                 session.delivered_claims.update(
@@ -1651,8 +1728,60 @@ class TurnAdmissionService:
             if isinstance(normalized, dict) and isinstance(
                 ref := normalized.get("evidence_id"), str
             ):
-                if feedback.get("active") and feedback.get("epoch_match") != "HISTORICAL":
+                if (
+                    feedback.get("active") and feedback.get("epoch_match") != "HISTORICAL"
+                    and normalized.get("fact")
+                ):
                     session.delivered_question_basis.add(ref)
+        if session.access is not None:
+            session.access.discard_feedback()
+
+    def take_general_evidence(self) -> dict[str, JsonValue] | None:
+        access = self.session.access
+        if access and (feedback := access.take_feedback()) is not None:
+            return access.prepare_delivery(feedback, "diagnosis", False)
+        return None
+
+    def retry_general_evidence(self, payload: dict, invocation: str) -> dict:
+        session = self.session
+        try:
+            session.require_current_model_context()
+        except ContractViolation as exc:
+            raise ModelCallFailed("DIAGNOSIS_RETRY_CONTEXT_CHANGED") from exc
+        current = self.projector.pack()
+        snapshot = (
+            session.case.revision, session.scope.revision,
+            evidence_version(session.epochs, session.ledger.active_for_case(session.case.case_id)),
+        )
+        original = self.projector.model_context
+        if (
+            snapshot != self.projector.model_snapshot or original is None
+            or current.authorized_investigation != original.authorized_investigation
+            or current.observation_summary != original.observation_summary
+            or current.evidence_summary != original.evidence_summary
+            or current.retained_spans != original.retained_spans
+        ):
+            raise ModelCallFailed("DIAGNOSIS_RETRY_CONTEXT_CHANGED")
+        access = session.access
+        if access is None:
+            return payload
+        wire = dict(payload["context_pack"])
+        feedback = wire.get("evidence_access_feedback")
+        if feedback is not None:
+            feedback = access.prepare_delivery(feedback, invocation, True)
+            access.dispatch_redelivery(invocation)
+            wire["evidence_access_feedback"] = feedback
+        windows = access.carried_windows(feedback, require_distinct_devices=True)
+        access.dispatch_carried_windows(invocation, windows)
+        self.handoff_states = [
+            access.revalidate_detached(state, f"{invocation}:handoff:{index}", redelivery=True)
+            for index, state in enumerate(self.handoff_states)
+        ]
+        for state in self.handoff_states:
+            windows.extend(state[0].get("windows", []))
+        if windows or "previously_delivered_windows" in payload:
+            payload = {**payload, "previously_delivered_windows": windows}
+        return {**payload, "context_pack": wire}
 
     def carry_general_evidence(
         self,

@@ -201,7 +201,8 @@ class VerificationHost:
         self._available_interpretation_refs = available_interpretation_refs
         self._grounded_interpretation_refs = grounded_interpretation_refs
         self._available_knowledge_refs = available_knowledge_refs
-        self._assessment_evidence_refs: Callable[[], Collection[str]] | None = None
+        self._resolve_assessment_evidence: Callable[[str, str], None] | None = None
+        self._resolve_assessment_span: Callable[[str, str], None] | None = None
         self._assessment_finding_check: Callable[[AssessmentPremise], bool] | None = None
         self._interpretation_span_refs: Callable[[], Mapping[str, Collection[str]]] | None = None
         self._interpretation_basis_digests: Callable[[], Mapping[str, str]] | None = None
@@ -439,7 +440,8 @@ class VerificationHost:
         available_interpretation_refs: Callable[[], Collection[str]] | None = None,
         grounded_interpretation_refs: Callable[[], Collection[str]] | None = None,
         available_knowledge_refs: Callable[[], Collection[str]] | None = None,
-        evidence_refs: Callable[[], Collection[str]] | None = None,
+        resolve_evidence: Callable[[str, str], None] | None = None,
+        resolve_span: Callable[[str, str], None] | None = None,
         finding_check: Callable[[AssessmentPremise], bool] | None = None,
         span_basis: Callable[[str], bool] | None = None,
         assessment_window: Callable[[str], str] | None = None,
@@ -452,7 +454,8 @@ class VerificationHost:
         ] | None = None,
     ) -> None:
         """Bind Host-authoritative context callbacks for AssessmentPremise admission."""
-        self._assessment_evidence_refs = evidence_refs
+        self._resolve_assessment_evidence = resolve_evidence
+        self._resolve_assessment_span = resolve_span
         self._assessment_finding_check = finding_check
         self._assessment_span_basis = span_basis
         self._assessment_window = assessment_window
@@ -593,9 +596,8 @@ class VerificationHost:
             ),
             lease_usage=self._usage[assignment.budget.lease_ref],
             assessment_history=self.assessments(assignment),
-            assessment_evidence_refs=(
-                self._assessment_evidence_refs() if self._assessment_evidence_refs else None
-            ),
+            resolve_assessment_evidence=self._resolve_assessment_evidence,
+            resolve_assessment_span=self._resolve_assessment_span,
             assessment_finding_check=self._assessment_finding_check,
             assessment_span_basis=self._assessment_span_basis,
             assessment_window=self._assessment_window,

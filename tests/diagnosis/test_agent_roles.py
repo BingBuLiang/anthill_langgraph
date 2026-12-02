@@ -94,8 +94,8 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
     assert "`UNRESOLVED` or `BLOCKED`" in instructions
     assert "`READ_DEVICE_CONFIG`" in instructions
     assert "granted scope, authorization, and budget" in instructions
-    assert "exact `subject_key` and evidence ID from the same current evidence record" in instructions
-    assert "Never invent a subject or infer runtime causal contribution from configuration alone" in instructions
+    assert "its exact Evidence ID and use `localization`" in instructions
+    assert "Never invent a configuration entry or infer runtime causal contribution from configuration alone" in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:

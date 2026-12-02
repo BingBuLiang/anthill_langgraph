@@ -53,7 +53,7 @@ async def test_invalid_evidence_cannot_close_case(tmp_path):
     ))
     assert result.status is CaseStatus.ABSTAINED
     assert result.diagnosis_result is None
-    assert any("INVALID_DECISION_EVIDENCE" in row["reason"]
+    assert any("EVIDENCE_NOT_FOUND" in row["reason"]
                for row in event_rows(result, "diagnosis_turn_rejected"))
     assert "diagnosis.verifier" not in model.roles
     with store.transaction(write=False) as tx:
