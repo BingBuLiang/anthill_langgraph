@@ -14,10 +14,10 @@ from anthill.diagnosis.agents.native_tools import (
     exposed_tools,
     function_tool,
     referenced_definitions,
-    select_native_action,
     tool_calls,
     tool_failure,
     validate_arguments,
+    validate_native_actions,
 )
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
@@ -28,12 +28,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
-    ReassessAction,
     ReviseScopeAction,
-    UpdateCriticalUnknownsAction,
-    UpdateHypothesesAction,
-    UpdateInterpretationsAction,
-    UpdateQuestionDispositionsAction,
+    SubmitReasoningUpdate,
     VerifyFormalAction,
     VerifyOpenAction,
 )
@@ -57,18 +53,8 @@ def independent_pool_query(action: DiagnosisAction) -> bool:
     return request.operation in _POOL_EVIDENCE_OPERATIONS
 
 
-_UPDATES = {
-    "update_hypotheses": "hypotheses",
-    "update_critical_unknowns": "critical_unknowns",
-    "update_interpretations": "candidate_interpretations",
-    "update_question_dispositions": "question_dispositions",
-}
-
 _ACTIONS = {
-    "update_hypotheses": UpdateHypothesesAction,
-    "update_critical_unknowns": UpdateCriticalUnknownsAction,
-    "update_interpretations": UpdateInterpretationsAction,
-    "update_question_dispositions": UpdateQuestionDispositionsAction,
+    "submit_reasoning_update": SubmitReasoningUpdate,
     "read_network": ReadNetworkDiagnosisAction,
     "read_cli": ReadCliDiagnosisAction,
     "inspect_evidence": InspectEvidenceDiagnosisAction,
@@ -77,7 +63,6 @@ _ACTIONS = {
     "revise_scope": ReviseScopeAction,
     "verify_open": VerifyOpenAction,
     "verify_formal": VerifyFormalAction,
-    "reassess": ReassessAction,
     "conclude": ConcludeAction,
     "abstain": AbstainAction,
 }
@@ -125,62 +110,91 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             result.append(base_native_tool(name))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
-        action_schema = function_tool(name, model, description, "kind")["function"]["parameters"]
-        if field := _UPDATES.get(name):
-            action_schema["required"] = [field]
-            action_schema["properties"][field]["minItems"] = 1
-            action_schema["properties"][field].pop("default", None)
+        bound = () if model is SubmitReasoningUpdate else ("kind",)
+        action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = _strip_descriptions(compact_schema(action_schema))
-        if name == "update_hypotheses":
-            rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
-            rationale["description"] = (
-                "Required with mechanism for a new hypothesis; omit to retain the existing rationale when revising. Null is invalid."
-            )
-            rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
-            rationale.pop("default", None)
-            description += (
-                " Submit up to four additions or revisions per call. Omitted hypotheses remain "
-                "in the Case. Rivals must name other committed or same-batch hypotheses. "
-                "Competition does not imply mutual exclusion; assess each hypothesis "
-                "and its evidence applicability independently."
-            )
+        if model is SubmitReasoningUpdate:
+            parameters["anyOf"] = [
+                {"required": [field], "properties": {field: {"minItems": 1}}}
+                for field in model.model_fields
+            ]
+            for field, hint in {
+                "rationale": "Required with mechanism for new hypotheses. Omit to retain.",
+                "basis_refs": "Neutral delivered sources; omit to retain or [] to clear.",
+                "supports": "Directional support with reasons and delivered basis IDs; omit to retain or [] to clear.",
+                "conflicts": "Directional counterevidence with reasons and delivered basis IDs; omit to retain or [] to clear.",
+                "necessary_question_refs": "Questions explicitly required to conclude this hypothesis.",
+            }.items():
+                parameters["$defs"]["HypothesisUpdate"]["properties"][field]["description"] = hint
         result.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
     return result
 
 
-def diagnosis_native_action(
-    message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
-    first_action: bool = False,
-    case_id: str | None = None, capabilities: CapabilityRegistry | None = None,
-) -> DiagnosisAction:
-    """Select at most one action for Host admission."""
-    return select_native_action(
-        tool_calls(message), exposed_tools(tools), bind_diagnosis_action,
-        first_action=first_action, role="diagnosis", audit=audit,
-        case_id=case_id, capabilities=capabilities,
+NativeDiagnosisCall = DiagnosisAction | SubmitReasoningUpdate
+
+
+def _check_reasoning_batch(
+    actions: tuple[NativeDiagnosisCall, ...], *, allow_pool_queries: bool,
+) -> None:
+    cognition = [action for action in actions if isinstance(action, SubmitReasoningUpdate)]
+    companions = [action for action in actions if not isinstance(action, SubmitReasoningUpdate)]
+    if len(cognition) == 1:
+        if len(companions) == 1 and isinstance(companions[0], (ConcludeAction, AbstainAction)):
+            return
+        if allow_pool_queries and 1 <= len(companions) <= POOL_BATCH_LIMIT and all(
+            independent_pool_query(action) for action in companions
+        ):
+            for action in companions:
+                request = action.request.root
+                selectors = (
+                    *getattr(request, "observation_ids", ()), *getattr(request, "refs", ()),
+                    getattr(request, "cursor", None), getattr(request, "relation_ref", None),
+                    getattr(request, "ref", None),
+                )
+                if any(ref and ref.startswith("local:") for ref in selectors):
+                    raise tool_failure(
+                        "POOL_BATCH_LOCAL_REFERENCE", "tool_calls",
+                        "Pool queries must use selectors available before the response.",
+                    )
+            return
+    raise tool_failure(
+        "SINGLE_ACTION_REQUIRED", "tool_calls",
+        "Combine one reasoning update with independent Pool queries or one terminal decision.",
     )
 
 
-def bind_diagnosis_action(name: str, args: dict) -> DiagnosisAction:
+def diagnosis_native_actions(
+    calls: list[dict], tools: list[dict], *, audit: Callable[[dict], None] | None = None,
+    first_action: bool = False, case_id: str | None = None,
+    capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
+) -> tuple[NativeDiagnosisCall, ...]:
+    special = {"submit_reasoning_update", "conclude", "abstain"}
+    return validate_native_actions(
+        calls, exposed_tools(tools), bind_diagnosis_action,
+        first_action=first_action, role="diagnosis", audit=audit,
+        case_id=case_id, capabilities=capabilities,
+        check_batch=(
+            lambda actions: _check_reasoning_batch(actions, allow_pool_queries=allow_pool_queries)
+        ) if first_action and any(call["function"]["name"] in special for call in calls) else None,
+    )
+
+
+def diagnosis_native_action(
+    message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
+) -> NativeDiagnosisCall:
+    """Bind a single GDA function."""
+    return diagnosis_native_actions(tool_calls(message), tools, audit=audit)[0]
+
+
+def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
     if name == "query_topology":
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name](request=base_native_request(name, args))
-    action = validate_arguments(_ACTIONS[name], args, kind=name.upper())
-    if field := _UPDATES.get(name):
-        rows = getattr(action, field)
-        if not rows:
-            raise tool_failure(
-                "INVALID_TOOL_ARGUMENTS", field, "Supply a non-empty array for this update.",
-                stage="TOOL_ARGUMENT_VALIDATION",
-            )
-        if field != "question_dispositions" and len({item.ref for item in rows}) != len(rows):
-            raise tool_failure(
-                "diagnosis_duplicate_ref", field, "Use unique refs in this collection.",
-                stage="TOOL_ARGUMENT_VALIDATION",
-            )
-    return action
+    if name == "submit_reasoning_update":
+        return validate_arguments(SubmitReasoningUpdate, args)
+    return validate_arguments(_ACTIONS[name], args, kind=name.upper())

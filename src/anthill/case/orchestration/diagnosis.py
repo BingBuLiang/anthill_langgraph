@@ -265,6 +265,10 @@ async def run_diagnosis(
                 actions, calls, revision, invocation,
             ),
             review_turn=admission.review_turn,
+            review_reasoning=lambda delta, revision, stop, call, defer: admission.review_reasoning(
+                delta, revision, stop, call, defer_progress=defer,
+            ),
+            review_native_decision=admission.review_native_decision,
             required_stop=progress.required_stop,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
             delivered_hypothesis_findings=lambda: session.delivered_question_basis,

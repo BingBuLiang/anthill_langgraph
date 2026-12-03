@@ -24,26 +24,27 @@ from time import monotonic, sleep
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-from pydantic import BaseModel
-
 from native_tool_fixture import ScriptedVerificationFixture
+from pydantic import BaseModel
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.goals import VerificationGoal
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.goals import VerificationGoal
 from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteResponse
 from anthill.network.environment import LabEnvironment
+
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 LAB = "ebgp-evidence-p0"
 ENDPOINT = "ssh://server4"
@@ -2441,7 +2442,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
 
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
-            from json import loads, dumps
+            from json import dumps, loads
             payload = loads(messages[-1]["content"])
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
@@ -2454,20 +2455,15 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     proposal = await self.propose(role, instructions, scripted_payload, DiagnosisProposal)
                     result = proposal.model_dump(mode="json", exclude_none=True)
                     action = result.pop("action")
-                    self.pending_general = [
-                        (name, {field: result[field]}) for field, name in (
-                            ("hypotheses", "update_hypotheses"),
-                            ("critical_unknowns", "update_critical_unknowns"),
-                            ("candidate_interpretations", "update_interpretations"),
-                            ("question_dispositions", "update_question_dispositions"),
-                        ) if result.get(field)
-                    ]
+                    from gda_fixtures import native_reasoning_delta
+                    delta = native_reasoning_delta(payload, result)
+                    self.pending_general = [("submit_reasoning_update", delta)] if delta else []
                     name = action.pop("kind").lower()
                     self.pending_general.append((name, action))
                 name, data = self.pending_general.pop(0)
                 if name in {"read_network", "load_skill"}:
                     data = data["request"]
-                if name.startswith("update_"):
+                if name == "submit_reasoning_update":
                     self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
             else:
                 result = await self.propose(role, instructions, payload, dict)
@@ -2645,7 +2641,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
 
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
-            from json import loads, dumps
+            from json import dumps, loads
             payload = loads(messages[-1]["content"])
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
@@ -2658,20 +2654,15 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     proposal = await self.propose(role, instructions, scripted_payload, DiagnosisProposal)
                     result = proposal.model_dump(mode="json", exclude_none=True)
                     action = result.pop("action")
-                    self.pending_general = [
-                        (name, {field: result[field]}) for field, name in (
-                            ("hypotheses", "update_hypotheses"),
-                            ("critical_unknowns", "update_critical_unknowns"),
-                            ("candidate_interpretations", "update_interpretations"),
-                            ("question_dispositions", "update_question_dispositions"),
-                        ) if result.get(field)
-                    ]
+                    from gda_fixtures import native_reasoning_delta
+                    delta = native_reasoning_delta(payload, result)
+                    self.pending_general = [("submit_reasoning_update", delta)] if delta else []
                     name = action.pop("kind").lower()
                     self.pending_general.append((name, action))
                 name, data = self.pending_general.pop(0)
                 if name in {"read_network", "load_skill"}:
                     data = data["request"]
-                if name.startswith("update_"):
+                if name == "submit_reasoning_update":
                     self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
             else:
                 result = await self.propose(role, instructions, payload, dict)

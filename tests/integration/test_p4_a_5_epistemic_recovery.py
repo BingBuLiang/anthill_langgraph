@@ -5,9 +5,14 @@ import subprocess
 import sys
 
 import pytest
-from test_p4_a_1_vertical_slices import IMPORT_CONFIG, DirectRouteModel, IndependentRouteModel, _app, inspect_stdout
-
 from native_tool_fixture import ScriptedVerificationFixture
+from test_p4_a_1_vertical_slices import (
+    IMPORT_CONFIG,
+    DirectRouteModel,
+    IndependentRouteModel,
+    _app,
+    inspect_stdout,
+)
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -15,6 +20,8 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
 from anthill.network.environment import LabEnvironment
+
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 CASE = "case:p4a5-direct"
 
@@ -275,12 +282,12 @@ async def test_previous_verification_checkpoint_is_rejected_without_rewriting_da
 async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, monkeypatch, final_state):
     import httpx
     import openai
+    from native_tool_fixture import native_action, native_call
     from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _fake_docker
+    from test_runtime_p01 import completion
 
     from anthill.case.policies.resolution import HostPolicy
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-    from test_runtime_p01 import completion
-    from native_tool_fixture import native_action, native_call
 
     sdk_client = openai.AsyncOpenAI
     rows = []
@@ -347,10 +354,10 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 assert payload["decision_input"]["action_availability"]["VERIFY_OPEN"] == {
                     "available": True, "target_devices": ["CE"],
                 }
-                return reply("update_hypotheses", {"hypotheses": [
-                    {"ref": "H", "mechanism": "The routing view explains the symptom.",
+                return reply("submit_reasoning_update", {"hypotheses": [
+                    {"ref": "local:H", "mechanism": "The routing view explains the symptom.",
                      "rationale": "Check the route."},
-                    {"ref": "H2", "mechanism": "CE import policy suppresses the route.",
+                    {"ref": "local:H2", "mechanism": "CE import policy suppresses the route.",
                      "rationale": "Policy can suppress an advertised prefix."},
                 ]})
             if general == 2:
@@ -366,7 +373,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 assert report["stop_reason"] == "AGENT_STOPPED"
                 assert report["decision_impact"] == "Check the CE import configuration next."
                 assert payload["context_pack"]["reasoning_graph"]["nodes"]
-                return reply("update_hypotheses", {"hypotheses": [
+                return reply("submit_reasoning_update", {"hypotheses": [
                     {"ref": "H2", "rationale": report["decision_impact"]},
                 ]})
             return reply("abstain", {"reason": "The broader mechanism remains open."})

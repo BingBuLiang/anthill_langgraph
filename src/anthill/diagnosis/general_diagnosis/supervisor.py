@@ -1,7 +1,7 @@
 """Bounded diagnosis supervisor. Its tools return Host-reviewed data."""
 
 from collections import Counter
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from json import dumps, loads
 from typing import Annotated, Literal, Self
@@ -52,6 +52,7 @@ from anthill.network.capabilities import CapabilityRegistry
 
 def _compact_verification_feedback(
     feedback: object, applicable: Collection[str] | None = None,
+    directional: Collection[str] = (),
 ) -> object:
     if not isinstance(feedback, VerificationReport):
         return feedback
@@ -82,10 +83,11 @@ def _compact_verification_feedback(
             if sources:
                 row["provenance_only"] = sources
         result["current_assessment_refs"] = [row["assessment_id"] for row in records]
+        result["directional_assessment_refs"] = sorted(set(result["current_assessment_refs"]) & set(directional))
         result["citation_guidance"] = (
-            "Cite a current Assessment ID in update_hypotheses supports or conflicts. Basis relation "
-            "sources and provenance_only are trace references. Direct material and configuration "
-            "anchors require your own authorized delivery."
+            "Use directional_assessment_refs for submit_reasoning_update supports or conflicts. "
+            "Other current assessments can describe unresolved conditions or serve as neutral basis. "
+            "Direct material and configuration anchors require your own authorized delivery."
         )
     if judgment := feedback.agent_assessment:
         view = judgment.model_dump(mode="json", exclude_defaults=True, include={
@@ -115,6 +117,14 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
     if isinstance(state, dict):
         unknowns = state.get("critical_unknowns")
         if isinstance(unknowns, list):
+            necessary = {
+                ref for hypothesis in state.get("hypotheses", ()) for ref in hypothesis.get("necessary_unknown_refs", ())
+            }
+            pending = {
+                row["question_ref"] for row in (decision_view or {}).get("investigation_focus", {}).get(
+                    "pending_question_results", ()
+                )
+            } if isinstance(decision_view, dict) else set()
             state["critical_unknowns"] = [
                 {key: value for key, value in item.items() if key in {
                     "ref", "question", "disposition", "answer", "answer_basis_refs",
@@ -122,6 +132,8 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
                 }} if isinstance(item, dict) and item.get("disposition") == "ANSWERED"
                 else item
                 for item in unknowns
+                if not isinstance(item, dict) or item.get("disposition") != "DROPPED"
+                or item.get("ref") in necessary | pending
             ]
     return _compact_config_evidence(pack_view)
 
@@ -222,11 +234,14 @@ class Hypothesis(StrictModel):
     ref: ProposalText = Field(max_length=64)
     mechanism: ProposalText | None = Field(default=None, max_length=600)
     rationale: ProposalText | None = Field(default=None, max_length=800)
-    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED", "STOPPED"] | None = None
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
     knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
-    interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    interpretation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=24)
+    interpretation_revisions: tuple[tuple[str, int], ...] = ()
+    bind_interpretation_refs: tuple[str, ...] = ()
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     fault_targets: tuple[ProposalText, ...] = Field(
         default=(),
         max_length=10,
@@ -309,7 +324,7 @@ class HypothesisUpdate(StrictModel):
         default=None, max_length=800,
         description="Required for a new hypothesis; omit to retain the rationale of an existing hypothesis. Null is invalid.",
     )
-    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED", "STOPPED"] | None = None
     fault_targets: tuple[ProposalText, ...] = Field(default=(), max_length=10)
     supports: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
     conflicts: tuple[HypothesisBasis, ...] = Field(default=(), max_length=8)
@@ -317,6 +332,8 @@ class HypothesisUpdate(StrictModel):
         default=(), max_length=8,
         description="Unresolved conditions for this hypothesis. Omit to retain the current list. An empty list clears it.",
     )
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    necessary_question_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     rivals: tuple[ProposalText, ...] = Field(
         default=(), max_length=4,
         description="Refs of competing hypotheses. Omit to retain the current list. An empty list clears it.",
@@ -385,28 +402,41 @@ class QuestionDisposition(StrictModel):
         return self
 
 
-class UpdateHypothesesAction(StrictModel):
-    kind: Literal["UPDATE_HYPOTHESES"] = "UPDATE_HYPOTHESES"
-    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4, exclude=True)
+class RecordReasoningAction(StrictModel):
+    """Journal marker for a cognition-only turn."""
+
+    kind: Literal["SUBMIT_REASONING_UPDATE"] = "SUBMIT_REASONING_UPDATE"
 
 
-class UpdateCriticalUnknownsAction(StrictModel):
-    kind: Literal["UPDATE_CRITICAL_UNKNOWNS"] = "UPDATE_CRITICAL_UNKNOWNS"
-    critical_unknowns: tuple[CriticalUnknown, ...] = Field(default=(), max_length=6, exclude=True)
+class InterpretationUpdate(StrictModel):
+    ref: ProposalText = Field(max_length=64)
+    statement: ProposalText = Field(max_length=1200)
+    basis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+    hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] | None = None
+    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=6)
+    knowledge_refs: tuple[ProposalText, ...] = Field(default=(), max_length=6)
+    unresolved_preconditions: tuple[ProposalText, ...] = Field(default=(), max_length=6)
+    supersedes_ref: ProposalText | None = Field(default=None, max_length=64)
 
 
-class UpdateInterpretationsAction(StrictModel):
-    kind: Literal["UPDATE_INTERPRETATIONS"] = "UPDATE_INTERPRETATIONS"
-    candidate_interpretations: tuple[CandidateInterpretation, ...] = Field(default=(), max_length=8, exclude=True)
+class SubmitReasoningUpdate(StrictModel):
+    """Commit new or revised reasoning together. Use local:<name> for new entities and committed refs for edits."""
 
+    interpretations: tuple[InterpretationUpdate, ...] = Field(default=(), max_length=8)
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4)
+    questions: tuple[CriticalUnknown, ...] = Field(default=(), max_length=6)
+    question_updates: tuple[QuestionDisposition, ...] = Field(default=(), max_length=6)
 
-class UpdateQuestionDispositionsAction(StrictModel):
-    kind: Literal["UPDATE_QUESTION_DISPOSITIONS"] = "UPDATE_QUESTION_DISPOSITIONS"
-    question_dispositions: tuple[QuestionDisposition, ...] = Field(default=(), max_length=6, exclude=True)
-
-
-class ReassessAction(StrictModel):
-    kind: Literal["REASSESS"] = "REASSESS"
+    @model_validator(mode="after")
+    def check_delta(self) -> Self:
+        collections = (self.interpretations, self.hypotheses, self.questions)
+        if not any((*collections, self.question_updates)):
+            raise PydanticCustomError("empty_reasoning_update", "Supply a non-empty reasoning update.")
+        refs = [row.ref for rows in collections for row in rows]
+        if len(refs) != len(set(refs)):
+            raise PydanticCustomError("diagnosis_duplicate_ref", "Declare each ref at most once.")
+        return self
 
 
 class ReadNetworkDiagnosisAction(StrictModel):
@@ -580,11 +610,7 @@ class AbstainAction(StrictModel):
 
 DiagnosisAction = Annotated[
     ReadNetworkDiagnosisAction
-    | UpdateHypothesesAction
-    | UpdateCriticalUnknownsAction
-    | UpdateInterpretationsAction
-    | UpdateQuestionDispositionsAction
-    | ReassessAction
+    | RecordReasoningAction
     | ReadCliDiagnosisAction
     | InspectEvidenceDiagnosisAction
     | LoadSkillDiagnosisAction
@@ -598,11 +624,7 @@ DiagnosisAction = Annotated[
 ]
 
 _NEXT_ACTION_BY_KIND = {
-    "UPDATE_HYPOTHESES": NextAction.UPDATE_HYPOTHESES,
-    "UPDATE_CRITICAL_UNKNOWNS": NextAction.UPDATE_CRITICAL_UNKNOWNS,
-    "UPDATE_INTERPRETATIONS": NextAction.UPDATE_INTERPRETATIONS,
-    "UPDATE_QUESTION_DISPOSITIONS": NextAction.UPDATE_QUESTION_DISPOSITIONS,
-    "REASSESS": NextAction.REASSESS,
+    "SUBMIT_REASONING_UPDATE": NextAction.SUBMIT_REASONING_UPDATE,
     "VERIFY_OPEN": NextAction.VERIFY,
     "VERIFY_FORMAL": NextAction.VERIFY,
     "REVISE_SCOPE": NextAction.REVISE_SCOPE,
@@ -662,14 +684,9 @@ class DiagnosisTurn(_DiagnosisTurnBase):
 
 
 class DiagnosisProposal(_DiagnosisTurnBase):
-    """Model-facing single-turn proposal: Semantic Revision + Single Action."""
+    """Structured proposals used by the Host and deterministic model fixtures."""
 
-    hypotheses: tuple[HypothesisUpdate, ...] = Field(
-        default=(), max_length=4,
-        description=(
-            "Omit to use unchanged hypotheses; submit new or revised hypotheses through the update tool."
-        ),
-    )
+    hypotheses: tuple[HypothesisUpdate, ...] = Field(default=(), max_length=4)
 
 
 VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
@@ -713,7 +730,7 @@ def invalid_hypothesis_basis(
 
 
 def unavailable_hypothesis_basis(
-    proposal: DiagnosisProposal | UpdateHypothesesAction, context: ContextPack,
+    proposal: DiagnosisProposal, context: ContextPack,
     delivered_findings: Collection[str] | None,
 ) -> dict[str, list[str]]:
     if not proposal.hypotheses:
@@ -769,6 +786,14 @@ class GeneralDiagnosisAgent:
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str], list[dict]
         ] | None = None,
+        review_reasoning: Callable[
+            [SubmitReasoningUpdate, int, str | None, tuple[str, str], bool],
+            tuple[dict[str, str], JsonValue | None],
+        ] | None = None,
+        review_native_decision: Callable[
+            [ConcludeAction | AbstainAction, int, str | None, tuple[str, str], Mapping[str, str]],
+            JsonValue | None,
+        ] | None = None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
@@ -776,7 +801,7 @@ class GeneralDiagnosisAgent:
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_batch: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
-        previous: DiagnosisProposal | UpdateHypothesesAction | None = None
+        previous: DiagnosisProposal | None = None
         native = getattr(self._model, "supports_native_tools", None)
         if native is None:
             native = callable(getattr(self._model, "propose_tools", None))
@@ -978,6 +1003,9 @@ class GeneralDiagnosisAgent:
                             feedback = None
 
                 pool_calls = ()
+                reasoning_call = None
+                receipts = {}
+                selected_index = 0
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
                     allow_pool_batch=(
@@ -990,7 +1018,7 @@ class GeneralDiagnosisAgent:
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         POOL_BATCH_LIMIT,
-                        bind_diagnosis_action,
+                        diagnosis_native_actions,
                         diagnosis_native_tools,
                         independent_pool_query,
                     )
@@ -1002,7 +1030,10 @@ class GeneralDiagnosisAgent:
                         inputs.pop("current_hva_assessment_ids", None)
                         if isinstance(inputs, dict) else None
                     )
-                    payload["feedback"] = _compact_verification_feedback(payload["feedback"], applicable)
+                    directional = inputs.pop("directional_hva_assessment_ids", ()) if isinstance(inputs, dict) else ()
+                    payload["feedback"] = _compact_verification_feedback(
+                        payload["feedback"], applicable, directional,
+                    )
                     _compact_reasoning_graph(payload["context_pack"], payload["feedback"])
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
@@ -1026,50 +1057,59 @@ class GeneralDiagnosisAgent:
                     )
                     native_exchange = []
                     from anthill.diagnosis.agents.native_tools import (
-                        exposed_tools,
                         rejected_exchange,
                         skipped_native_calls,
                         tool_calls,
                         tool_result,
-                        validate_native_actions,
                     )
                     calls = tool_calls(message)
                     try:
-                        actions = validate_native_actions(
-                            calls, exposed_tools(tools), bind_diagnosis_action, role="diagnosis",
+                        actions = diagnosis_native_actions(
+                            calls, tools,
                             audit=lambda data: record_tool_arguments({
-                                "invocation": invocation, **data,
+                                "invocation": delivery.invocation, **data,
                             }), first_action=self._first_action_batch,
                             case_id=pack.case_id, capabilities=self._capabilities,
+                            allow_pool_queries=delivery.allow_pool_batch,
                         )
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
-                    if delivery.allow_pool_batch and len(actions) > 1 and all(
-                        independent_pool_query(action) for action in actions
+                    pool = []
+                    for index, (call, action) in enumerate(zip(calls, actions, strict=True)):
+                        call_id, name = call["id"], call["function"]["name"]
+                        if isinstance(action, SubmitReasoningUpdate):
+                            reasoning_call = index, call_id, action
+                        elif independent_pool_query(action):
+                            pool.append((call_id, name, action))
+                    if pool and delivery.allow_pool_batch and (
+                        len(pool) == len(actions) > 1
+                        or reasoning_call is not None and len(pool) + 1 == len(actions)
                     ):
-                        pool_calls = tuple(
-                            (call["id"], call["function"]["name"], action)
-                            for call, action in zip(calls[:POOL_BATCH_LIMIT], actions, strict=False)
-                        )
-                        skipped = [
-                            {"call_id": call["id"], "tool": call["function"]["name"],
-                             "status": "SKIPPED", "executed": False, "code": "POOL_BATCH_LIMIT"}
-                            for call in calls[POOL_BATCH_LIMIT:]
-                        ]
+                        pool_calls = tuple(pool[:POOL_BATCH_LIMIT])
+                        receipts.update({
+                            call_id: {
+                                "call_id": call_id, "tool": name, "status": "SKIPPED",
+                                "executed": False, "code": "POOL_BATCH_LIMIT",
+                            }
+                            for call_id, name, _ in pool[POOL_BATCH_LIMIT:]
+                        })
+                    elif reasoning_call is not None:
+                        selected_index = 1 - reasoning_call[0] if len(actions) == 2 else reasoning_call[0]
+                        turn = actions[selected_index]
                     else:
                         turn = actions[0]
                         skipped = skipped_native_calls(calls)
+                        receipts.update({row["call_id"]: row for row in skipped})
                         if skipped:
                             record_tool_batch({
-                                "role": "diagnosis.general", "invocation": invocation,
+                                "role": "diagnosis.general", "invocation": delivery.invocation,
                                 "selected_call_id": calls[0]["id"], "skipped": skipped,
                             })
-                        native_exchange = [
-                            {"role": "user", "content": "Previous diagnosis action."}, message,
-                            tool_result(calls[0]["id"], {}),
-                            *(tool_result(row["call_id"], row) for row in skipped),
-                        ]
+                    native_exchange = [
+                        {"role": "user", "content": "Previous diagnosis action."}, message,
+                        *(tool_result(call["id"], receipts.get(call["id"], {})) for call in calls),
+                    ]
                 else:
                     if not managed and delivery.prepare is not None:
                         from pydantic_core import to_json
@@ -1106,41 +1146,99 @@ class GeneralDiagnosisAgent:
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop(exc.code, str(exc), failure_stage=exc.stage)
-            if pool_calls:
+            local_refs = {}
+            reasoning_issue = None
+            if reasoning_call is not None:
+                index, call_id, delta = reasoning_call
+                if review_reasoning is None:
+                    raise RuntimeError("Reasoning admission is unavailable")
+                local_refs, reasoning_issue = review_reasoning(
+                    delta, revision, stop_code, (delivery.invocation, call_id), bool(pool_calls),
+                )
+                if isinstance(reasoning_issue, str):
+                    reasoning_issue = {"code": reasoning_issue.partition(":")[0], "reason": reasoning_issue}
+                receipts[call_id] = {
+                    "call_id": call_id, "tool": "submit_reasoning_update",
+                    "status": "ADMITTED" if reasoning_issue is None else "REJECTED",
+                    "executed": False, "committed": reasoning_issue is None,
+                    **({"local_refs": local_refs} if reasoning_issue is None else {
+                        "issue": reasoning_issue, "code": reasoning_issue.get("code"),
+                    }),
+                }
+                if reasoning_issue is not None:
+                    receipts.update({
+                        call["id"]: {
+                            "call_id": call["id"], "tool": call["function"]["name"],
+                            "status": "SKIPPED", "executed": False, "code": "REASONING_REJECTED",
+                        }
+                        for call in calls if call["id"] != call_id
+                    })
+                    turn = RecordReasoningAction()
+                    selected_index = index
+
+            if pool_calls and reasoning_issue is None:
                 assert execute_pool_batch is not None
-                results = [*execute_pool_batch(pool_calls, revision, delivery.invocation), *skipped]
-                record_tool_batch({
-                    "role": "diagnosis.general", "invocation": delivery.invocation,
-                    "policy": "HOST_ORDERED_POOL_BATCH", "response_calls": len(calls),
-                    "executed": sum(row["executed"] for row in results),
-                    "rejected": sum(row["status"] == "REJECTED" for row in results),
-                    "skipped": [row for row in results if row["status"] == "SKIPPED"],
-                    "results": results,
-                })
-                native_exchange = [
-                    {"role": "user", "content": "Previous diagnosis action."}, message,
-                    *(tool_result(row["call_id"], row) for row in results),
-                ]
+                results = execute_pool_batch(pool_calls, revision, delivery.invocation)
+                receipts.update({row["call_id"]: row for row in results})
+
+            if pool_calls or reasoning_call is not None:
+                for index, call in enumerate(calls):
+                    if call["id"] in receipts:
+                        native_exchange[index + 2] = tool_result(call["id"], receipts[call["id"]])
+
+            if pool_calls or reasoning_call is not None and len(calls) > 1:
+                if pool_calls or reasoning_issue is not None:
+                    results = [receipts[call["id"]] for call in calls]
+                    record_tool_batch({
+                        "role": "diagnosis.general", "invocation": delivery.invocation,
+                        "policy": "HOST_ORDERED_POOL_BATCH" if reasoning_call is None else "COGNITION_FIRST",
+                        "response_calls": len(calls), "executed": sum(row["executed"] for row in results),
+                        "rejected": sum(row["status"] == "REJECTED" for row in results),
+                        "skipped": [row for row in results if row["status"] == "SKIPPED"],
+                        "results": results,
+                    })
+            if pool_calls and reasoning_issue is None:
                 previous = feedback = admission_feedback = correction = None
                 if consecutive_rejections:
                     record_correction({
-                        "diagnosis_revision": revision, "consecutive_rejections": 0,
-                        "accepted": True,
+                        "diagnosis_revision": revision, "consecutive_rejections": 0, "accepted": True,
                     })
                     correction_history.clear()
                     consecutive_rejections = 0
                     repeat_counts.clear()
                 continue
+
+            if isinstance(turn, SubmitReasoningUpdate):
+                turn = RecordReasoningAction()
             action = turn.action if isinstance(turn, DiagnosisProposal) else turn
-            admission_feedback = review_turn(turn, revision, stop_code)
-            if native_exchange:
-                from pydantic_core import to_json
+            if reasoning_issue is not None or isinstance(action, RecordReasoningAction) and reasoning_call is not None:
+                admission_feedback = reasoning_issue
+            elif native and isinstance(action, (ConcludeAction, AbstainAction)) and review_native_decision is not None:
+                admission_feedback = review_native_decision(
+                    action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]), local_refs,
+                )
+            else:
+                admission_feedback = review_turn(turn, revision, stop_code)
+            if native_exchange and not (reasoning_call is not None and isinstance(action, RecordReasoningAction)):
+                call_id = calls[selected_index]["id"]
                 receipt = {
                     "status": "rejected" if admission_feedback is not None else "admitted",
                     "committed": admission_feedback is None,
                     "code": admission_feedback.get("code") if isinstance(admission_feedback, dict) else None,
+                    **({"issue": admission_feedback} if admission_feedback is not None else {}),
                 }
-                native_exchange[2]["content"] = to_json(receipt).decode()
+                native_exchange[selected_index + 2] = tool_result(call_id, receipt)
+                if reasoning_call is not None:
+                    receipts[call_id] = {
+                        **receipt, "call_id": call_id, "tool": calls[selected_index]["function"]["name"],
+                        "status": receipt["status"].upper(), "executed": False,
+                        **({"issue": admission_feedback} if admission_feedback is not None else {}),
+                    }
+                    record_tool_batch({
+                        "role": "diagnosis.general", "invocation": delivery.invocation,
+                        "policy": "COGNITION_FIRST", "response_calls": len(calls),
+                        "results": [receipts[call["id"]] for call in calls],
+                    })
             if admission_feedback is not None:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
@@ -1210,7 +1308,7 @@ class GeneralDiagnosisAgent:
                 correction_history.clear()
                 consecutive_rejections = 0
                 repeat_counts.clear()
-            previous = turn if isinstance(turn, (DiagnosisProposal, UpdateHypothesesAction)) else None
+            previous = turn if isinstance(turn, DiagnosisProposal) else None
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
@@ -1245,15 +1343,13 @@ class GeneralDiagnosisAgent:
                     raise RuntimeError("Scoping dispatcher is unavailable")
                 await delegate_scoping(action.goal)
                 feedback = None
-            elif isinstance(action, (ReassessAction, UpdateHypothesesAction,
-                                     UpdateCriticalUnknownsAction, UpdateInterpretationsAction,
-                                     UpdateQuestionDispositionsAction)):
+            elif isinstance(action, RecordReasoningAction):
                 feedback = None
             elif isinstance(action, AbstainAction):
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
-            if native_exchange:
+            if native_exchange and reasoning_call is None:
                 from pydantic_core import to_json
-                native_exchange[2]["content"] = to_json({
+                native_exchange[selected_index + 2]["content"] = to_json({
                     "status": "admitted", "committed": True,
                     **({"goal_id": feedback.goal_id} if isinstance(feedback, VerificationReport) else {}),
                 }).decode()

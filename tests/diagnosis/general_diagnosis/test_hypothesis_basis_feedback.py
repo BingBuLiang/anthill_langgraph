@@ -154,7 +154,7 @@ def test_directional_evidence_keeps_roles_and_expires_without_rewriting_history(
             "supports": [{"meaning": "positive reading", "basis_ids": ["ev:positive"]}],
             "conflicts": [{"meaning": "counterexample", "basis_ids": ["ev:negative"]}],
         }],
-        "action": {"kind": "REASSESS"},
+        "action": {"kind": "SUBMIT_REASONING_UPDATE"},
     }
     pack = NS(finding_summary=[], evidence_summary=[evidence("ev:positive"), evidence("ev:negative")],
               retained_spans=[], epistemic_state=NS(critical_unknowns=[]))
@@ -167,7 +167,7 @@ def test_directional_evidence_keeps_roles_and_expires_without_rewriting_history(
     assert prior.conflicts[0].meaning == "counterexample"
     assert prior.unresolved_preconditions == ()
     revision = DiagnosisProposal.model_validate({
-        "hypotheses": [{"ref": "h", "rationale": "New rationale"}], "action": {"kind": "REASSESS"},
+        "hypotheses": [{"ref": "h", "rationale": "New rationale"}], "action": {"kind": "SUBMIT_REASONING_UPDATE"},
     })
     assert _bind_hypothesis_updates(revision, {"h": prior}, pack).hypotheses[0].evidence_assessment == assessment
     cleared = revision.model_copy(update={"hypotheses": (
@@ -184,3 +184,29 @@ def test_directional_evidence_keeps_roles_and_expires_without_rewriting_history(
     )})
     with pytest.raises(ContractViolation, match="HYPOTHESIS_ASSESSMENT_REQUIRES_EVIDENCE"):
         _bind_hypothesis_updates(revision, {"h": prior}, pack)
+
+
+def test_current_undetermined_hva_is_neutral_context_without_directional_basis():
+    from anthill.case.orchestration.turn_admission import TurnAdmissionService
+    from anthill.case.references import ReferenceIssue
+
+    ref = "assess:fixture"
+    current = NS(
+        assessment_id=ref, case_id="case:fixture", proposal=NS(assessment="UNDETERMINED")
+    )
+    session = NS(
+        case=NS(case_id="case:fixture"),
+        completed_assessments={"g": (NS(assessments=lambda _: [current]), object())},
+        delivered_claims={ref},
+    )
+    host = NS(
+        session=session,
+        projector=NS(assessment_records=lambda _: ({ref: current}, {})),
+    )
+    check = TurnAdmissionService.check_hypothesis_basis
+    with pytest.raises(ReferenceIssue, match="ASSESSMENT_NO_DIRECTIONAL_BASIS"):
+        check(host, ref, "hypotheses[0].conflicts[0].basis_ids", {})
+    check(host, ref, "hypotheses[0].basis_refs", {}, neutral=True)
+    host.projector.assessment_records = lambda _: ({}, {})
+    with pytest.raises(ReferenceIssue, match="ASSESSMENT_STALE"):
+        check(host, ref, "hypotheses[0].conflicts[0].basis_ids", {})

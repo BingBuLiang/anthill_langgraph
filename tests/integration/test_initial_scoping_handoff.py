@@ -24,6 +24,8 @@ from anthill.network.containerlab import ContainerlabTopology
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER_STATUS
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+
 CLI = "show ip ospf neighbor json"
 BGP_CLI = "show bgp vrf default ipv4 unicast summary json"
 RAW = '{"neighbors":{"10.0.0.2":[{"nbrState":"Init/DROther","ifaceName":"eth0"}]}}'
@@ -74,14 +76,10 @@ class Model:
                 result = proposal(payload) if callable(proposal) else proposal
                 result = diagnosis_response(payload, await result if isawaitable(result) else result)
                 action = dict(result.pop("action"))
-                for field, name in (
-                    ("hypotheses", "update_hypotheses"),
-                    ("critical_unknowns", "update_critical_unknowns"),
-                    ("candidate_interpretations", "update_interpretations"),
-                    ("question_dispositions", "update_question_dispositions"),
-                ):
-                    if result.get(field):
-                        self.pending_general.append((name, {field: result.pop(field)}))
+                from gda_fixtures import native_reasoning_delta
+                delta = native_reasoning_delta(payload, result)
+                if delta:
+                    self.pending_general.append(("submit_reasoning_update", delta))
                 name = action.pop("kind").lower()
                 self.pending_general.append((name, action))
             name, args = self.pending_general.pop(0)

@@ -373,13 +373,15 @@ class HypothesisAssessmentAudit(StrictModel):
 class HypothesisStateSummary(StrictModel):
     """Case projection of an admitted hypothesis, its material and revision history."""
 
-    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED"] | None = None
+    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED", "STOPPED"] | None = None
     ref: str
     assessment: str
     rationale: str = ""
     mechanism: str = ""
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
+    basis_refs: tuple[str, ...] = ()
+    interpretation_refs: tuple[str, ...] = ()
     fault_targets: tuple[str, ...] = ()
     explanation_status: str | None = None
     unresolved_preconditions: tuple[str, ...] = ()
@@ -438,6 +440,18 @@ class CriticalUnknownStateSummary(StrictModel):
     last_revision: int = 0
 
 
+class CandidateInterpretationView(StrictModel):
+    ref: str
+    statement: str
+    basis_refs: tuple[str, ...]
+    hypothesis_refs: tuple[str, ...] = ()
+    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] | None = None
+    target_objects: tuple[str, ...] = ()
+    knowledge_refs: tuple[str, ...] = ()
+    unresolved_preconditions: tuple[str, ...] = ()
+    supersedes_ref: str | None = None
+
+
 class EpistemicStateSummary(StrictModel):
     r"""L4-P1 Case 级持久认识状态投影（宿主侧确定性累加）。
 
@@ -446,6 +460,7 @@ class EpistemicStateSummary(StrictModel):
     """
 
     hypotheses: tuple[HypothesisStateSummary, ...] = ()
+    interpretations: tuple[CandidateInterpretationView, ...] = ()
     critical_unknowns: tuple[CriticalUnknownStateSummary, ...] = ()
 
 

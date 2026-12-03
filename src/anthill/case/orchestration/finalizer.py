@@ -211,7 +211,9 @@ def finalize_diagnosis(
     _interps_json = [
         row
         for row in session.epistemic.interpretations()
-        if session.epistemic.interpretation_is_current(row["ref"], row["revision"])
+        if session.epistemic.interpretation_is_current(
+            row["ref"], row["revision"], projector.interpretation_source_is_current,
+        )
     ]
     projected_knowledge = {
         session.skill_state.canonical_ref(item): item

@@ -43,6 +43,8 @@ class HypothesisSnapshot:
     span_refs: tuple[str, ...] = ()
     knowledge_refs: tuple[str, ...] = ()
     interpretation_refs: tuple[str, ...] = ()
+    interpretation_revisions: tuple[tuple[str, int], ...] = ()
+    basis_refs: tuple[str, ...] = ()
     evidence_assessment: EvidenceAssessment | None = None
     supports: tuple[HypothesisBasis, ...] = ()
     conflicts: tuple[HypothesisBasis, ...] = ()
@@ -52,9 +54,11 @@ def project_hypothesis_basis(
     row: HypothesisStateSummary, is_current: Callable[[str], bool],
 ) -> HypothesisStateSummary:
     """Attenuate the current view while keeping accepted revisions intact."""
-    ref_fields = ("evidence_refs", "span_refs")
-    refs = {ref for field in ref_fields for ref in getattr(row, field)}
-    refs.update(ref for basis in (*row.supports, *row.conflicts) for ref in basis.basis_ids)
+    ref_fields = ("evidence_refs", "span_refs", "basis_refs")
+    directional = set(row.evidence_refs) | set(row.span_refs) | {
+        ref for basis in (*row.supports, *row.conflicts) for ref in basis.basis_ids
+    }
+    refs = directional | set(row.basis_refs) | set(row.interpretation_refs)
     current = {ref for ref in refs if is_current(ref)}
     lost = refs - current
     if not lost:
@@ -63,16 +67,18 @@ def project_hypothesis_basis(
         field: tuple(ref for ref in getattr(row, field) if ref in current)
         for field in ref_fields
     }
+    update["interpretation_refs"] = tuple(ref for ref in row.interpretation_refs if ref in current)
     for direction in ("supports", "conflicts"):
         update[direction] = tuple(
             basis.model_copy(update={"basis_ids": tuple(ref for ref in basis.basis_ids if ref in current)})
             for basis in getattr(row, direction)
         )
-    if row.evidence_assessment in {"SUPPORTED", "REFUTED", "PROVISIONAL"}:
-        update["evidence_assessment"] = None
-        update["unavailable_assessment_basis"] = tuple(sorted(lost))
-    if row.explanation_status in {"ADEQUATE", "CONTRADICTED"}:
-        update["explanation_status"] = "INCOMPLETE"
+    if lost_directional := lost & directional:
+        if row.evidence_assessment in {"SUPPORTED", "REFUTED", "PROVISIONAL"}:
+            update["evidence_assessment"] = None
+            update["unavailable_assessment_basis"] = tuple(sorted(lost_directional))
+        if row.explanation_status in {"ADEQUATE", "CONTRADICTED"}:
+            update["explanation_status"] = "INCOMPLETE"
     return row.model_copy(update=update)
 
 
@@ -86,11 +92,12 @@ class CandidateInterpretationSnapshot:
     depends_on_interpretations: tuple[str, ...]
     knowledge_refs: tuple[str, ...]
     hypothesis_refs: tuple[str, ...]
-    relation_to_hypothesis: str
+    relation_to_hypothesis: str | None
     unresolved_preconditions: tuple[str, ...]
     revision: int
     dependency_revisions: tuple[tuple[str, int], ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    supersedes_ref: str | None = None
 
 
 _INTERPRETATION = TypeAdapter(CandidateInterpretationSnapshot)
@@ -143,13 +150,16 @@ class EpistemicState:
         self._hypotheses: dict[str, _HypothesisTrack] = {}
         self._critical_unknowns: dict[str, _CriticalUnknownTrack] = {}
         self._interpretations: dict[str, CandidateInterpretationSnapshot] = {}
+        self.superseded_interpretations: set[str] = set()
         self.interpretation_history: dict[tuple[str, int], CandidateInterpretationSnapshot] = {}
 
     @property
     def interpretation_refs(self) -> frozenset[str]:
-        return frozenset(self._interpretations)
+        return frozenset(self._interpretations.keys() - self.superseded_interpretations)
 
-    def interpretation_is_current(self, ref: str, revision: int) -> bool:
+    def interpretation_is_current(
+        self, ref: str, revision: int, source_current: Callable[[str], bool] = lambda _: True,
+    ) -> bool:
         pending = [(ref, revision)]
         visited = set()
         while pending:
@@ -159,7 +169,8 @@ class EpistemicState:
             visited.add(identity)
             row = self._interpretations.get(identity[0])
             if (
-                row is None or row.revision != identity[1]
+                row is None or row.ref in self.superseded_interpretations or row.revision != identity[1]
+                or not all(source_current(source) for source in (*row.evidence_refs, *row.span_refs))
                 or len(row.dependency_revisions) != len(row.depends_on_interpretations)
             ):
                 return False
@@ -181,6 +192,7 @@ class EpistemicState:
                 "relation_to_hypothesis": item.relation_to_hypothesis,
                 "unresolved_preconditions": list(item.unresolved_preconditions),
                 "revision": item.revision,
+                **({"supersedes_ref": item.supersedes_ref} if item.supersedes_ref else {}),
             }
             for item in self._interpretations.values()
         )
@@ -202,11 +214,13 @@ class EpistemicState:
             unknowns = turn.get("critical_unknowns", ())
             interps = turn.get("candidate_interpretations", ())
             dispositions = turn.get("question_dispositions", ())
+            cognition_only = turn.get("next_action") == "SUBMIT_REASONING_UPDATE"
         else:
             hypotheses = turn.hypotheses
             unknowns = turn.critical_unknowns
             interps = getattr(turn, "candidate_interpretations", ())
             dispositions = getattr(turn, "question_dispositions", ())
+            cognition_only = getattr(getattr(turn, "action", None), "kind", None) == "SUBMIT_REASONING_UPDATE"
         self._record_questions(unknowns, dispositions, revision)
         declared = {}
         for interp in interps:
@@ -222,8 +236,9 @@ class EpistemicState:
                     depends_on_interpretations=tuple(interp.get("depends_on_interpretations", ())),
                     knowledge_refs=tuple(interp.get("knowledge_refs", ())),
                     hypothesis_refs=tuple(interp.get("hypothesis_refs", ())),
-                    relation_to_hypothesis=str(interp.get("relation_to_hypothesis") or "INDICATES"),
+                    relation_to_hypothesis=interp.get("relation_to_hypothesis", "INDICATES"),
                     unresolved_preconditions=tuple(interp.get("unresolved_preconditions", ())),
+                    supersedes_ref=interp.get("supersedes_ref"),
                     revision=revision,
                 )
             else:
@@ -240,17 +255,35 @@ class EpistemicState:
                     hypothesis_refs=tuple(interp.hypothesis_refs),
                     relation_to_hypothesis=interp.relation_to_hypothesis,
                     unresolved_preconditions=tuple(interp.unresolved_preconditions),
+                    supersedes_ref=interp.supersedes_ref,
                     revision=revision,
                 )
             if iref in declared and declared[iref] != snap:
                 raise ContractViolation(f"Conflicting declarations of interpretation: {iref}")
             declared[iref] = snap
-        available = self._interpretations | declared
-        for ref, snapshot in declared.items():
-            snapshot = replace(snapshot, dependency_revisions=tuple(
-                (parent, available[parent].revision)
-                for parent in snapshot.depends_on_interpretations if parent in available
-            ))
+        available = self._interpretations.copy()
+        # Resolve parents first so a repeated declaration keeps its original revision.
+        pending = declared.copy()
+        while pending:
+            ready = [ref for ref, row in pending.items()
+                     if not set(row.depends_on_interpretations).intersection(pending)]
+            if not ready:
+                raise ContractViolation("CYCLIC_INTERPRETATION_DEPENDENCY")
+            for ref in ready:
+                row = pending.pop(ref)
+                prior = available.get(ref)
+                snapshot = replace(row, dependency_revisions=tuple(
+                    (parent, available[parent].revision)
+                    for parent in row.depends_on_interpretations if parent in available
+                ), supersedes_ref=row.supersedes_ref or (prior.supersedes_ref if prior else None))
+                if prior is not None and replace(snapshot, revision=prior.revision) == prior:
+                    continue
+                available[ref] = snapshot
+        for ref, snapshot in available.items():
+            if self._interpretations.get(ref) == snapshot:
+                continue
+            if snapshot.supersedes_ref:
+                self.superseded_interpretations.add(snapshot.supersedes_ref)
             identity = (ref, revision)
             prior = self.interpretation_history.get(identity)
             if prior is not None and prior != snapshot:
@@ -319,6 +352,14 @@ class EpistemicState:
                 tuple(hypothesis.get("interpretation_refs", ())) if isinstance(hypothesis, dict)
                 else tuple(getattr(hypothesis, "interpretation_refs", ()))
             )
+            get = hypothesis.get if isinstance(hypothesis, dict) else (
+                lambda key, default, row=hypothesis: getattr(row, key, default)
+            )
+            basis_refs = tuple(get("basis_refs", ()))
+            interpretation_revisions = dict(get("interpretation_revisions", ()))
+            for binding in get("bind_interpretation_refs", ()):
+                interpretation_revisions[binding] = self._interpretations[binding].revision
+            interpretation_revisions = tuple(sorted(interpretation_revisions.items()))
             evidence_assessment = (
                 hypothesis.get("evidence_assessment")
                 if isinstance(hypothesis, dict)
@@ -327,7 +368,7 @@ class EpistemicState:
             track = self._hypotheses.get(ref)
             previous = track.current if track is not None else None
             changed = previous is None or (
-                previous.assessment != assessment
+                (previous.assessment != assessment and not cognition_only)
                 or previous.rationale != rationale
                 or previous.investigation_priority != investigation_priority
                 or previous.mechanism != mechanism
@@ -336,6 +377,8 @@ class EpistemicState:
                 or previous.span_refs != span_refs
                 or previous.knowledge_refs != knowledge_refs
                 or previous.interpretation_refs != interpretation_refs
+                or previous.basis_refs != basis_refs
+                or previous.interpretation_revisions != interpretation_revisions
                 or previous.fault_targets != fault_targets
                 or previous.explanation_status != explanation_status
                 or previous.unresolved_preconditions != unresolved_preconditions
@@ -360,6 +403,8 @@ class EpistemicState:
                     span_refs=span_refs,
                     knowledge_refs=knowledge_refs,
                     interpretation_refs=interpretation_refs,
+                    interpretation_revisions=interpretation_revisions,
+                    basis_refs=basis_refs,
                     fault_targets=fault_targets,
                     explanation_status=explanation_status,
                     unresolved_preconditions=unresolved_preconditions,
@@ -386,7 +431,17 @@ class EpistemicState:
         self, unknowns: Iterable[Any], dispositions: Iterable[Any], revision: int,
     ) -> None:
         pending: dict[str, _CriticalUnknownTrack] = {}
-        for unknown in unknowns:
+        declarations = list(unknowns)
+        if any((row.get("supersedes_ref") if isinstance(row, dict) else getattr(row, "supersedes_ref", None)) for row in declarations):
+            by_ref = {(row["ref"] if isinstance(row, dict) else row.ref): row for row in declarations}
+            declarations = []
+            while by_ref:
+                ready = [ref for ref, row in by_ref.items()
+                         if (row.get("supersedes_ref") if isinstance(row, dict) else getattr(row, "supersedes_ref", None)) not in by_ref]
+                if not ready:
+                    raise ContractViolation("CYCLIC_QUESTION_SUPERSEDES")
+                declarations.extend(by_ref.pop(ref) for ref in ready)
+        for unknown in declarations:
             if isinstance(unknown, dict):
                 ref = unknown["ref"]
                 question = unknown["question"]
@@ -407,7 +462,7 @@ class EpistemicState:
                     prior_track = pending.get(supersedes_ref) or self._critical_unknowns.get(
                         supersedes_ref
                     )
-                    if prior_track is None or supersedes_ref == ref:
+                    if prior_track is None or supersedes_ref == ref or prior_track.superseded_by:
                         raise ContractViolation(
                             f"INVALID_SUPERSEDES_QUESTION_REF: {supersedes_ref}"
                         )
@@ -459,13 +514,16 @@ class EpistemicState:
                 raise ContractViolation(f"INVALID_QUESTION_DISPOSITION_REF: {ref}")
             seen.add(ref)
             if data["outcome"] in {"ANSWERED", "OPEN", "DROPPED"}:
-                pending[ref] = replace(
+                if track.superseded_by:
+                    raise ContractViolation(f"QUESTION_SUPERSEDED: {ref}")
+                updated = replace(
                     track, disposition=data["outcome"], disposition_reason=data["reason"],
                     answer=data.get("answer") if data["outcome"] == "ANSWERED" else None,
                     answer_basis_refs=tuple(data.get("basis_refs", ()))
                     if data["outcome"] == "ANSWERED" else (),
-                    last_revision=revision,
                 )
+                if updated != track:
+                    pending[ref] = replace(updated, last_revision=revision)
         self._critical_unknowns.update(pending)
 
     def record_question_dispositions(
@@ -530,6 +588,8 @@ class EpistemicState:
                 mechanism=track.current.mechanism,
                 evidence_refs=track.current.evidence_refs,
                 span_refs=track.current.span_refs,
+                basis_refs=track.current.basis_refs,
+                interpretation_refs=track.current.interpretation_refs,
                 fault_targets=track.current.fault_targets,
                 explanation_status=(
                     "INCOMPLETE"

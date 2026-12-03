@@ -10,6 +10,8 @@ from test_runtime_p05 import PEER_TARGET, _goal, _hypothesis, _read_peer
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+
 CONFIG_READ = {
     "device": "CE",
     "operation": "READ_DEVICE_CONFIG",
@@ -270,7 +272,9 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
             "unexposed": ("unknown_read", {}),
             "business_write": ("evaluate", {"assessments": [{}]})
             if role == "verifier"
-            else ("update_hypotheses", {"hypotheses": []}),
+            else ("submit_reasoning_update", {"hypotheses": [{
+                "ref": "local:h", "mechanism": "An unverified cause", "rationale": "Fixture",
+            }]}),
             "delegate": ("request_discovery" if role == "verifier" else "verify_open", {}),
             "terminal": ("report" if role == "verifier" else "abstain", {"reason": "Stop."}),
             "retain": (
@@ -453,18 +457,18 @@ async def test_rivals_are_atomic_and_correction_lists_legal_refs(tmp_path, monke
         if gda == 1:
             return _hypothesis()
         first = {
-            "ref": "H1",
+            "ref": "local:H1",
             "mechanism": "A local policy filters the route",
             "rationale": "The local route is missing",
         }
         second = {
-            "ref": "H2",
+            "ref": "local:H2",
             "mechanism": "A remote policy filters the route",
             "rationale": "The route may be missing upstream",
         }
         if gda == 2:
             return tools_reply(
-                "update_hypotheses",
+                "submit_reasoning_update",
                 {
                     "hypotheses": [
                         first,
@@ -483,10 +487,10 @@ async def test_rivals_are_atomic_and_correction_lists_legal_refs(tmp_path, monke
             assert issue["available_rival_refs"] == ["H", "H1"]
             assert payload["committed_hypothesis_refs"] == ["H"]
             return tools_reply(
-                "update_hypotheses",
+                "submit_reasoning_update",
                 {
                     "hypotheses": [
-                        {**first, "rivals": ["H2", "H"]},
+                        {**first, "rivals": ["local:H2", "H"]},
                         second,
                     ]
                 },

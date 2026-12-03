@@ -38,3 +38,43 @@ def validate_scripted_turn(schema, payload, data):
     if schema is DiagnosisProposal:
         data = diagnosis_response(payload, data)
     return schema.model_validate(data)
+
+
+def native_reasoning_delta(payload, proposal):
+    """Convert a scripted semantic turn into a native delta using the fixture's named refs."""
+    state = payload.get("context_pack", {}).get("epistemic_state", {})
+    names = ("hypotheses", "critical_unknowns", "candidate_interpretations")
+    fresh = {
+        row["ref"]: "local:" + row["ref"].replace(":", ".")
+        for field, current in zip(names, (*names[:2], "interpretations"), strict=True)
+        for row in proposal.get(field, ())
+        if row["ref"] not in {entity["ref"] for entity in state.get(current, ())}
+    }
+
+    def alias(ref):
+        return fresh.get(ref, ref)
+
+    delta = {}
+    for source, target in zip(
+        (*names, "question_dispositions"),
+        ("hypotheses", "questions", "interpretations", "question_updates"),
+        strict=True,
+    ):
+        for raw in proposal.get(source, ()):
+            row = dict(raw)
+            for field in ("ref", "question_ref", "supersedes_ref"):
+                if row.get(field):
+                    row[field] = alias(row[field])
+            for field in ("hypothesis_refs", "rivals", "basis_refs", "necessary_question_refs"):
+                if field in row:
+                    row[field] = [alias(ref) for ref in row[field]]
+            if target == "interpretations":
+                row["statement"] = row.pop("claim_text")
+                row["basis_refs"] = [
+                    alias(ref)
+                    for key in ("evidence_refs", "span_refs", "depends_on_interpretations")
+                    for ref in row.pop(key, ())
+                ]
+                row.pop("kind", None)
+            delta.setdefault(target, []).append(row)
+    return delta

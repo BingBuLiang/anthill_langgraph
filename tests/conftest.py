@@ -95,3 +95,12 @@ def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     monkeypatch.setenv("FAKE_DOCKER_SCENARIO", str(scenario))
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
     return FakeDocker(binary, scenario, log)
+
+
+@pytest.fixture
+def named_reasoning_refs(monkeypatch):
+    """Keep named entities in older scripted scenarios that assert those identities."""
+    from anthill.case.orchestration import reasoning_update
+
+    monkeypatch.setattr(reasoning_update, "_allocate_ref",
+                        lambda case, call, kind, alias: alias.removeprefix("local:"))

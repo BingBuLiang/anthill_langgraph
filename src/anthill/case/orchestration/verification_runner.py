@@ -1096,11 +1096,13 @@ class _VerificationAssignmentSession:
 
     def goal_interpretations(self) -> dict[str, dict]:
         session = self.runner.session
+        evidence = {row.evidence_id for row in self.visible_evidence()}
         rows = tuple(
             row
             for row in session.epistemic.interpretations()
             if set(row["hypothesis_refs"]).intersection(self.goal.hypothesis_refs)
             and session.epistemic.interpretation_is_current(row["ref"], row["revision"])
+            and set(row["evidence_refs"]) <= evidence
             and all(
                 self.verifier_access and self.verifier_access.has_span(ref)
                 for ref in row["span_refs"]
@@ -1439,6 +1441,7 @@ class _VerificationAssignmentSession:
             update={
                 "epistemic_state": delegated.model_copy(
                     update={
+                        "interpretations": (),
                         "hypotheses": tuple(
                             HypothesisStateSummary(
                                 ref=row.ref,

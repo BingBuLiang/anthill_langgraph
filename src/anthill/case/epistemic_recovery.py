@@ -329,7 +329,6 @@ def recover_epistemic_projection(
     projections = {}
     all_spans = {span.span_id: span for span in tx.spans(case_id, limit=-1)}
     current_spans: set[str] = set()
-    current_interpretations: set[tuple[str, int]] = set()
     projected: list[dict[str, Any]] = []
     aggregate_seconds = 0.0
     try:
@@ -450,9 +449,6 @@ def recover_epistemic_projection(
         aggregate_seconds += perf_counter() - before
         current_spans.update(spans)
         if assignment_current:
-            current_interpretations.update(
-                (ref, checkpoint.interpretation_revisions[ref]) for ref in interpretations
-            )
             projections[result.goal_id] = result
         stop = report.investigation.assessment_stop if report and report.investigation else None
         reasons: list[str] = []
@@ -535,19 +531,27 @@ def recover_epistemic_projection(
         except RawOutputError:
             return False
 
+    interpretation_rows = state.interpretations()
+    interpretation_versions = {}
+    for row in interpretation_rows:
+        if state.interpretation_is_current(row["ref"], row["revision"], question_basis_current):
+            interpretation_versions[row["ref"]] = row["revision"]
+    current_interpretations = set(interpretation_versions.items())
+
     state.refresh_question_answers(question_basis_current)
     summary = state.summary()
-    hypothesis_rows = [
-        project_hypothesis_basis(row, lambda ref: (
+    hypothesis_rows = []
+    for row in summary.hypotheses:
+        pins = dict(state._hypotheses[row.ref].current.interpretation_revisions)
+        hypothesis_rows.append(project_hypothesis_basis(row, lambda ref, pins=pins: (
             ref in current_findings
             or ((record := assessments.get(ref)) is not None
                 and (projected := projections.get(record.goal_id)) is not None
                 and ref in projected.applicable_assessment_refs)
+            or (ref in interpretation_versions and pins.get(ref) == interpretation_versions[ref])
             or (question_basis_current(ref) if ref in all_spans
                 else evidence_issue(ref, freshness_seconds, open_assessment=True) is None)
-        )).model_dump(mode="json")
-        for row in summary.hypotheses
-    ]
+        )).model_dump(mode="json"))
     graph = build_explanation_graph(
         case_id=case_id, revision=scope.revision,
         evidence_version=evidence_version(
@@ -567,7 +571,7 @@ def recover_epistemic_projection(
         evidence=[row.model_dump(mode="json") for row in historical],
         spans=[row.model_dump(mode="json") for row in all_spans.values()],
         interpretations=[
-            row for row in state.interpretations()
+            row for row in interpretation_rows
             if (row["ref"], row["revision"]) in current_interpretations
         ],
         knowledge_slices=[
@@ -611,7 +615,7 @@ def recover_epistemic_projection(
             all_spans[ref].model_dump(mode="json") for ref in sorted(current_spans)
         ],
         "candidate_interpretations": [
-            row for row in state.interpretations()
+            row for row in interpretation_rows
             if (row["ref"], row["revision"]) in current_interpretations
         ],
         "open_assessments": projected,

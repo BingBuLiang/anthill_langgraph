@@ -10,6 +10,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 @pytest.mark.parametrize("window", [
     "accepted", "issued", "physical", "observation", "assessment",
@@ -96,8 +97,8 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
 
         gda += 1
         if gda == 1:
-            return tools_reply("update_hypotheses", {"hypotheses": [{
-                "ref": "H", "mechanism": "Import policy affects prefix propagation",
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": "local:H", "mechanism": "Import policy affects prefix propagation",
                 "rationale": "The local route is missing", "fault_targets": ["CE"],
             }]})
         if gda == 2:

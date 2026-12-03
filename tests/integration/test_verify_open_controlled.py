@@ -1,13 +1,14 @@
 """Controlled VERIFY_OPEN handoff through assessment and diagnosis."""
 
-from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
-
+import pytest
 from native_tool_fixture import ScriptedVerificationFixture
+from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 
 from anthill.case.policies.resolution import HostPolicy
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
     model = IndependentRouteModel()
@@ -48,16 +49,16 @@ async def test_native_independent_updates_commit_and_reject_atomically(tmp_path)
             payload = json.loads(messages[-1]["content"])
             self.packs.append(payload)
             if self.general == 1:
-                return call("update_hypotheses", {"hypotheses": [
-                    {"ref": "bad", "mechanism": "Bad candidate"}]})
+                return call("submit_reasoning_update", {"hypotheses": [
+                    {"ref": "local:bad", "mechanism": "Bad candidate"}]})
             if self.general == 2:
                 assert payload["admission_feedback"]["code"] == "HYPOTHESIS_DESCRIPTION_REQUIRED"
-                return call("update_hypotheses", {"hypotheses": [
-                    {"ref": "H", "mechanism": "Policy blocks route", "rationale": "Route is missing"}]})
+                return call("submit_reasoning_update", {"hypotheses": [
+                    {"ref": "local:H", "mechanism": "Policy blocks route", "rationale": "Route is missing"}]})
             if self.general == 3:
                 assert [h["ref"] for h in payload["context_pack"]["epistemic_state"]["hypotheses"]] == ["H"]
-                return call("update_critical_unknowns", {"critical_unknowns": [
-                    {"ref": "Q", "question": "Does policy block the route?", "hypothesis_refs": ["H"]}]})
+                return call("submit_reasoning_update", {"questions": [
+                    {"ref": "local:Q", "question": "Does policy block the route?", "hypothesis_refs": ["H"]}]})
             return call("abstain", {"reason": "The policy is not yet verified."})
 
     model = Model()
@@ -72,7 +73,7 @@ async def test_native_independent_updates_commit_and_reject_atomically(tmp_path)
     with store.transaction(write=False) as tx:
         assert tx.get(result.case_id).status is CaseStatus.ABSTAINED
     admitted = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "diagnosis_turn"]
-    assert {"UPDATE_HYPOTHESES", "UPDATE_CRITICAL_UNKNOWNS"} <= {row["next_action"] for row in admitted}
+    assert sum(row["next_action"] == "SUBMIT_REASONING_UPDATE" for row in admitted) == 2
 
 
 async def test_open_verifier_cannot_read_denied_operation(tmp_path):

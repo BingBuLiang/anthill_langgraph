@@ -150,8 +150,10 @@ class CandidateInterpretation(StrictModel):
     depends_on_interpretations: tuple[Text, ...] = Field(default=(), max_length=6)
     knowledge_refs: tuple[Text, ...] = Field(default=(), max_length=6)
     hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
-    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] = "INDICATES"
+    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] | None = "INDICATES"
     unresolved_preconditions: tuple[Text, ...] = Field(default=(), max_length=6)
+
+    supersedes_ref: Text | None = Field(default=None, max_length=64)
 
 
 class DiagnosisDecisionProposal(StrictModel):

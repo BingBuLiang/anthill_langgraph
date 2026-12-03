@@ -9,6 +9,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 PEER_TARGET = {
     "device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "adj_rib_out",
@@ -31,8 +32,8 @@ def _goal(target=PEER_TARGET):
 
 
 def _hypothesis():
-    return tools_reply("update_hypotheses", {"hypotheses": [{
-        "ref": "H", "mechanism": "Export filtering prevents route receipt",
+    return tools_reply("submit_reasoning_update", {"hypotheses": [{
+        "ref": "local:H", "mechanism": "Export filtering prevents route receipt",
         "rationale": "Check the advertised view.",
     }]})
 
@@ -122,7 +123,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             [assessment] = payload["feedback"]["accepted_assessments"]
             seen["assessment_id"] = assessment["assessment_id"]
             assert assessment["proposal"]["assessment"] == "PROVISIONAL"
-            return tools_reply("update_hypotheses", {"hypotheses": [{
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "H", "evidence_assessment": "PROVISIONAL",
                 "conflicts": [{"meaning": "The assigned peer view had the target route.",
                                "basis_ids": [seen["assessment_id"]]}],
@@ -270,7 +271,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         if general == 1:
             return _hypothesis()
         if general <= 3:
-            return tools_reply("update_hypotheses", {"hypotheses": [{
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "H", "rationale": f"Revision {general} of an unverified explanation.",
             }]})
         payload = json.loads(wire["messages"][-1]["content"])
@@ -281,7 +282,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
     result, _ = await run_case(tmp_path, monkeypatch, provider)
     assert general == 4 and result.status is CaseStatus.ABSTAINED
     steps = [row for row in events(result, "diagnosis_progress")
-             if row["outcome"] == "UPDATE_HYPOTHESES"]
+             if row["outcome"] == "SUBMIT_REASONING_UPDATE"]
     assert [step["consecutive_no_progress"] for step in steps] == [1, 2, 3]
     assert all(step["changes"] == [] for step in steps)
 

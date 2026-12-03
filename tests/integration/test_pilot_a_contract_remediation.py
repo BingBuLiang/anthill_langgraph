@@ -58,6 +58,8 @@ from anthill.network.capabilities import (
 from anthill.network.context import initial_network_context
 from anthill.network.environment import LabEnvironment
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+
 _TIME = datetime(2026, 11, 27, tzinfo=UTC)
 _LAB = "ebgp-evidence-p0"
 _ENDPOINT = "unix:///tmp/anthill-docker.sock"
@@ -351,13 +353,13 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             if rev == 1:
                 return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})
             if rev == 2:
-                return native_call("update_hypotheses", {"hypotheses": [{
-                    "ref": "H1", "mechanism": "Route missing on CE.",
+                return native_call("submit_reasoning_update", {"hypotheses": [{
+                    "ref": "local:H1", "mechanism": "Route missing on CE.",
                     "rationale": "The delivered local route lookup supports a scoped investigation.",
                     "supports": [{"meaning": "Observed route lookup.", "basis_ids": [row["evidence_id"]]}],
                 }]})
             if rev == 3:
-                return native_call("update_hypotheses", {"hypotheses": [{
+                return native_call("submit_reasoning_update", {"hypotheses": [{
                     "ref": "H1", "investigation_priority": "PRIMARY",
                     "rationale": "The upstream cause needs investigation.",
                 }]})

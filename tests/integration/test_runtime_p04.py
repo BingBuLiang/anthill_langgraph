@@ -5,6 +5,7 @@ import json
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 def raw_call(name, arguments):
     return completion(calls=[{
@@ -55,8 +56,8 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
             return tools_reply("report", {"reason": "Operational contribution remains open."})
         general += 1
         if general == 1:
-            return tools_reply("update_hypotheses", {"hypotheses": [{
-                "ref": "H", "mechanism": "The configured import rule affects reachability",
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": "local:H", "mechanism": "The configured import rule affects reachability",
                 "rationale": "The target route is missing.",
             }]})
         if general == 2:

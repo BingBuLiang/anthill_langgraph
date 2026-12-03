@@ -15,36 +15,35 @@ def call(name, args):
     }}]}
 
 
-def test_native_updates_are_independent_actions():
+def test_native_reasoning_delta_combines_declarations():
     tools = diagnosis_native_tools({})
-    proposal = diagnosis_native_action(call("update_hypotheses", {
-        "hypotheses": [{"ref": "h1", "mechanism": "m", "rationale": "r"}],
+    proposal = diagnosis_native_action(call("submit_reasoning_update", {
+        "hypotheses": [{"ref": "local:h1", "mechanism": "m", "rationale": "r"}],
+        "questions": [{"ref": "local:q", "question": "Why?", "hypothesis_refs": ["local:h1"]}],
     }), tools)
-    assert proposal.kind == "UPDATE_HYPOTHESES"
-    assert proposal.hypotheses[0].ref == "h1"
-    unknown = diagnosis_native_action(call("update_critical_unknowns", {
-        "critical_unknowns": [{"ref": "q", "question": "Why?", "hypothesis_refs": ["h1"]}],
-    }), tools)
-    assert unknown.kind == "UPDATE_CRITICAL_UNKNOWNS"
-    with pytest.raises(ModelCallFailed, match="non-empty"):
-        diagnosis_native_action(call("update_hypotheses", {"hypotheses": []}), tools)
-    with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_action(call("update_diagnosis", {}), tools)
+    assert proposal.hypotheses[0].ref == "local:h1"
+    assert proposal.questions[0].hypothesis_refs == ("local:h1",)
+    with pytest.raises(ModelCallFailed) as empty:
+        diagnosis_native_action(call("submit_reasoning_update", {"hypotheses": []}), tools)
+    assert empty.value.detail[0]["error_type"] == "empty_reasoning_update"
+    for retired in ("update_hypotheses", "update_interpretations", "update_critical_unknowns",
+                    "update_question_dispositions", "reassess"):
+        with pytest.raises(ModelCallFailed, match="unavailable"):
+            diagnosis_native_action(call(retired, {}), tools)
 
 
 def test_semantic_schema_appears_only_in_its_update_tool():
     tools = diagnosis_native_tools({})
-    update = next(t["function"] for t in tools if t["function"]["name"] == "update_hypotheses")
+    update = next(t["function"] for t in tools if t["function"]["name"] == "submit_reasoning_update")
     rationale = update["parameters"]["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
-    assert "Required" in rationale["description"] and "omit" in rationale["description"]
-    assert "same-batch" in update["description"]
-    assert "independently" in update["description"]
+    assert "Required" in rationale["description"] and "omit" in rationale["description"].lower()
+    assert "local:<name>" in update["description"]
     verify = next(t["function"] for t in tools if t["function"]["name"] == "verify_open")
     assert "in-depth investigation" in verify["description"]
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
-        assert ("hypotheses" in properties) == (function["name"] == "update_hypotheses")
+        assert ("hypotheses" in properties) == (function["name"] == "submit_reasoning_update")
 
 
 def test_exposure_and_single_action_are_enforced():
@@ -55,11 +54,11 @@ def test_exposure_and_single_action_are_enforced():
     with pytest.raises(ModelCallFailed, match="unavailable"):
         diagnosis_native_action(call("reassess", {}), tools)
     with pytest.raises(ModelCallFailed, match="unavailable"):
-        diagnosis_native_action(call("update_hypotheses", {
+        diagnosis_native_action(call("submit_reasoning_update", {
             "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r"}],
         }), tools)
     message = call("abstain", {"reason": "unknown"})
-    second = call("conclude", {})["tool_calls"][0]
+    second = call("abstain", {"reason": "another decision"})["tool_calls"][0]
     second["id"] = "call-2"
     message["tool_calls"].append(second)
     with pytest.raises(ModelCallFailed) as exc:
@@ -90,7 +89,7 @@ def test_read_gate_hides_physical_read_tool_only():
     names = {item["function"]["name"] for item in tools}
     assert not {"read_network", "read_cli"} & names
     assert {"inspect_evidence", "load_skill", "delegate_scoping", "verify_open",
-            "update_hypotheses"} <= names
+            "submit_reasoning_update"} <= names
 
 
 def test_wire_schemas_have_resolvable_references():
@@ -111,11 +110,11 @@ def test_wire_schemas_have_resolvable_references():
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
     ("abstain", {}, "reason", "missing", "required"),
-    ("update_hypotheses", {"hypotheses": [{"ref": "H", "mechanism": "x" * 601}]},
+    ("submit_reasoning_update", {"hypotheses": [{"ref": "H", "mechanism": "x" * 601}]},
      "hypotheses[0].mechanism", "string_too_long", "600"),
     ("revise_scope", {"base_revision": -1, "rationale": "test"},
      "base_revision", "greater_than_equal", "0"),
-    ("update_hypotheses", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
+    ("submit_reasoning_update", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
      "hypotheses[0].fault_targets", "diagnosis_unique_fault_targets", "unique"),
 ])
 def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, constraint):
@@ -155,7 +154,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                return call("update_hypotheses", {
+                return call("submit_reasoning_update", {
                     "hypotheses": [{"ref": "H", "mechanism": secret * 100}],
                     secret: secret,
                 })
@@ -197,7 +196,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
             conversations.append(messages)
             if len(conversations) == 1:
                 message = call("abstain", {"reason": "private input"})
-                second = call("conclude", {})["tool_calls"][0]
+                second = call("abstain", {"reason": "another decision"})["tool_calls"][0]
                 second["id"] = "call-2"
                 message["tool_calls"].append(second)
                 return message
@@ -214,7 +213,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     payload = json.loads(conversations[1][-1]["content"])
     detail = payload["admission_correction"]["detail"][0]
     assert detail["error_type"] == "SINGLE_ACTION_REQUIRED"
-    assert "Choose one diagnosis tool" in detail["message"]
+    assert "one terminal decision" in detail["message"]
     assert "private input" not in json.dumps(detail)
     for receipt in conversations[1][2:4]:
         assert json.loads(receipt["content"])["detail"][0] == detail

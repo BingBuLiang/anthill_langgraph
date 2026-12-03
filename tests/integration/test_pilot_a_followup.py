@@ -37,6 +37,8 @@ from anthill.network.capabilities import READ_DEVICE_CONFIG
 from anthill.network.containerlab import ContainerlabTopology, DockerExecTransport
 from anthill.network.environment import ContainerlabSession, LabEnvironment
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+
 _LAB = "ebgp-evidence-p0"
 _ENDPOINT = "unix:///tmp/anthill-docker.sock"
 _ENGINE_ID = "engine:pilot-a-followup"
@@ -304,8 +306,8 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             if rev == 1:
                 return native_call("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
             if rev == 2:
-                return native_call("update_hypotheses", {"hypotheses": [{
-                    "ref": "H1", "mechanism": "Route missing on CE.",
+                return native_call("submit_reasoning_update", {"hypotheses": [{
+                    "ref": "local:H1", "mechanism": "Route missing on CE.",
                     "rationale": "The exact local lookup returned an empty route collection.",
                     "fault_targets": ["CE"],
                     "supports": [{"meaning": "Observed local route lookup.", "basis_ids": [ref]}],
@@ -317,7 +319,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 })
             if rev == 4:
                 [claim] = payload["feedback"]["current_assessment_refs"]
-                return native_call("update_hypotheses", {"hypotheses": [{
+                return native_call("submit_reasoning_update", {"hypotheses": [{
                     "ref": "H1", "supports": [{
                         "meaning": "The independent lookup assessment supports the local mechanism.",
                         "basis_ids": [ref, claim],

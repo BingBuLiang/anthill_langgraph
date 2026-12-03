@@ -28,6 +28,7 @@ from anthill.case.orchestration.verification_host import (
 from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
+    CandidateInterpretationView,
     CapabilitySummary,
     ContextPack,
     ContextPackFocus,
@@ -381,11 +382,38 @@ class DiagnosisContextProjector:
             if valid and len(selected.keys() | closure.keys()) <= 8:
                 selected.update(closure)
         selected_goals = {row.goal_id for row in selected.values()}
-        if refs and not set(refs) <= (hypotheses.keys() | selected_goals | selected.keys()):
+        interpretations = {}
+        if refs and assignment is None:
+            current = self.current_epistemic()
+            eligible = {row.ref for row in current.interpretations}
+            interpretations = {
+                row["ref"]: row for row in session.epistemic.interpretations()
+                if row["ref"] in eligible and set(row["evidence_refs"]) <= evidence.keys()
+                and set(row["span_refs"]) <= spans.keys()
+            }
+            pending = list(set(refs) & interpretations.keys())
+            pending.extend(ref for key in refs if key in hypotheses for ref in hypotheses[key].interpretation_refs)
+            relevant = set()
+            while pending:
+                ref = pending.pop()
+                if ref not in interpretations or ref in relevant:
+                    continue
+                relevant.add(ref)
+                pending.extend(interpretations[ref]["depends_on_interpretations"])
+            interpretations = {ref: row for ref, row in interpretations.items() if ref in relevant}
+            while incomplete := {
+                ref for ref, row in interpretations.items()
+                if not set(row["depends_on_interpretations"]) <= interpretations.keys()
+            }:
+                for ref in incomplete:
+                    del interpretations[ref]
+        if refs and not set(refs) <= (hypotheses.keys() | selected_goals | selected.keys() | interpretations.keys()):
             raise ContractViolation("REASONING_REF_NOT_CURRENT_OR_VISIBLE")
         hypothesis_refs = {
             ref for goal_id in selected_goals for ref in bound.get(goal_id, ())
-        } | set(refs)
+        } | set(refs) | {
+            href for row in interpretations.values() for href in row["hypothesis_refs"]
+        }
         if assignment:
             hypothesis_refs.update(assignment.goal.hypothesis_refs)
         else:
@@ -460,6 +488,7 @@ class DiagnosisContextProjector:
             for ref in (
                 *row["evidence_refs"],
                 *row["span_refs"],
+                *row["basis_refs"],
                 *(
                     ref
                     for binding in (*row["supports"], *row["conflicts"])
@@ -467,6 +496,9 @@ class DiagnosisContextProjector:
                 ),
             )
         }
+        cited.update(
+            source for row in interpretations.values() for source in (*row["evidence_refs"], *row["span_refs"])
+        )
         cited.update(
             basis
             for ref, row in findings.items()
@@ -497,6 +529,7 @@ class DiagnosisContextProjector:
                 for ref, row in findings.items()
                 if ref in cited
             ],
+            interpretations=interpretations.values(),
             assessment_records=(row for ref, row in records.items() if ref in selected),
             open_assessments=projected_goals,
         )
@@ -557,6 +590,21 @@ class DiagnosisContextProjector:
                 material[ref] = tuple(sorted(basis))
         return material
 
+    def interpretation_source_is_current(self, ref: str) -> bool:
+        session = self.session
+        if not self.question_basis_is_current(ref, frozenset(), verify_span=True):
+            return False
+        row = session.ledger.get(ref)
+        if row is None:
+            return ref.startswith("span:")
+        return any(
+            source.observation_id == row.observation_id and session.scope.observes(source.device)
+            for source in session.committed_observations
+        ) and (
+            row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
+            or session.access is not None and session.access.projection_is_current(row)
+        )
+
     def current_epistemic(self) -> EpistemicStateSummary:
         session = self.session
         applicable_findings = frozenset(
@@ -565,7 +613,9 @@ class DiagnosisContextProjector:
             if finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
         )
         summary = session.epistemic.summary(
-            current_answer_basis=lambda ref: self.question_basis_is_current(ref, applicable_findings),
+            current_answer_basis=lambda ref: self.question_basis_is_current(
+                ref, applicable_findings, verify_span=True,
+            ),
         )
         valid_evidence = {
             item.evidence_id
@@ -584,26 +634,40 @@ class DiagnosisContextProjector:
             if set(finding.evidence_refs) <= valid_evidence
         }
         current_claims, _ = self.assessment_records(session.completed_assessments.values())
-        return summary.model_copy(
-            update={
-                "hypotheses": tuple(
-                    project_hypothesis_basis(
-                        row,
-                        lambda ref: (
-                            ref in current_claims
-                            or ref in valid_findings
-                            or ref in valid_evidence
-                            or (
-                                ref.startswith("span:")
-                                and session.access is not None
-                                and session.access.assessment_span_source(ref) is not None
-                            )
-                        ),
-                    )
-                    for row in summary.hypotheses
-                )
-            }
-        )
+        interpretations = {
+            row["ref"]: row for row in session.epistemic.interpretations()
+            if session.epistemic.interpretation_is_current(
+                row["ref"], row["revision"], self.interpretation_source_is_current,
+            )
+        }
+        hypotheses = []
+        for row in summary.hypotheses:
+            pins = dict(session.epistemic._hypotheses[row.ref].current.interpretation_revisions)
+            hypotheses.append(project_hypothesis_basis(
+                row,
+                lambda ref, pins=pins: (
+                    ref in current_claims
+                    or ref in valid_findings
+                    or ref in valid_evidence
+                    or (ref in interpretations and pins.get(ref) == interpretations[ref]["revision"])
+                    or (ref.startswith("span:") and session.access is not None
+                        and session.access.assessment_span_source(ref) is not None)
+                ),
+            ))
+        return summary.model_copy(update={
+            "hypotheses": tuple(hypotheses),
+            "interpretations": tuple(CandidateInterpretationView(
+                ref=row["ref"],
+                statement=row["claim_text"],
+                basis_refs=(*row["evidence_refs"], *row["span_refs"], *row["depends_on_interpretations"]),
+                hypothesis_refs=row["hypothesis_refs"],
+                relation_to_hypothesis=row["relation_to_hypothesis"],
+                target_objects=row["target_objects"],
+                knowledge_refs=row["knowledge_refs"],
+                unresolved_preconditions=row["unresolved_preconditions"],
+                supersedes_ref=row.get("supersedes_ref"),
+            ) for row in interpretations.values()),
+        })
 
     def current_direct_assessment(self, ref: str) -> bool:
         session = self.session
@@ -731,6 +795,8 @@ class DiagnosisContextProjector:
         pairs = session.current_pairs()
         active_ids = session.active_evidence_ids()
         state = self.current_epistemic()
+        if goal is not None:
+            state = state.model_copy(update={"interpretations": ()})
         declared_evidence = tuple(
             ref for row in state.hypotheses for ref in row.evidence_refs if ref in active_ids
         )
@@ -1160,9 +1226,10 @@ class DiagnosisContextProjector:
             decision.pop(field, None)
         records, _ = self.assessment_records(session.completed_assessments.values())
         decision["current_hva_assessment_ids"] = sorted(records)
+        material = self.shared_claim_material(context) if records else {}
+        decision["directional_hva_assessment_ids"] = sorted(material)
         decision["conclusion_readiness"] = {}
         if context.epistemic_state.hypotheses:
-            material = self.shared_claim_material(context) if records else {}
             revisions = {key: dict(value) for key, value in session.hypothesis_bindings.items()}
             for hypothesis in context.epistemic_state.hypotheses:
                 refs = independent_assessment_refs(

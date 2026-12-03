@@ -581,6 +581,9 @@ def _usage_tokens(usage: CompletionUsage) -> dict[str, JsonValue]:
         reported: dict[str, JsonValue] = {
             name: value for name in names if type(value := getattr(details, name, None)) is int
         }
+        if group == "prompt_tokens_details" and "cached_tokens" not in reported:
+            if type(cached := getattr(usage, "prompt_cache_hit_tokens", None)) is int:
+                reported["cached_tokens"] = cached
         if reported:
             counters[group] = reported
     return counters

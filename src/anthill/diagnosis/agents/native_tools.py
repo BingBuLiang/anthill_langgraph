@@ -182,7 +182,6 @@ def exposed_tools(tools: list[dict]) -> set[str]:
 
 _BATCH_READ_TOOLS = {"read_network", "read_cli", "load_skill", "inspect_evidence", "query_topology"}
 _BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
-_BATCH_HYPOTHESIS_THEN_VERIFY = ("update_hypotheses", "verify_open")
 
 
 def select_native_action[T](
@@ -201,6 +200,7 @@ def validate_native_actions[T](
     calls: list[dict], exposed: set[str], bind: Callable[[str, dict], T], *,
     first_action: bool, role: str, audit: Callable[[dict], None] | None = None,
     case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
+    check_batch: Callable[[tuple[T, ...]], None] | None = None,
 ) -> tuple[T, ...]:
     """Bind the complete, protocol-valid response before any Host admission."""
     if len(calls) == 1:
@@ -209,10 +209,7 @@ def validate_native_actions[T](
     names = tuple(call["function"]["name"] for call in calls)
     require_exposed(names, exposed)
     rejection = f"Received {', '.join(names)}. Choose one {role} tool and wait for its result."
-    if not first_action or not (
-        all(name in _BATCH_READ_TOOLS for name in names)
-        or names == _BATCH_HYPOTHESIS_THEN_VERIFY
-    ):
+    if not first_action or (check_batch is None and not all(name in _BATCH_READ_TOOLS for name in names)):
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 
     actions = []
@@ -242,7 +239,10 @@ def validate_native_actions[T](
                     stage="TOOL_ARGUMENT_VALIDATION",
                 ) from None
         actions.append(action)
-    return tuple(actions)
+    result = tuple(actions)
+    if check_batch is not None:
+        check_batch(result)
+    return result
 
 
 def skipped_native_calls(calls: list[dict]) -> list[dict]:

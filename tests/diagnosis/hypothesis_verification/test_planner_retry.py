@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
+from native_tool_fixture import native_call, native_feedback, native_payload
 from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
@@ -12,16 +13,15 @@ from anthill.case.orchestration.verification_admission import issue_verification
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus
 from anthill.contracts.goals import (
+    VerificationAction,
     VerificationAssignment,
     VerificationGoal,
-    VerificationAction,
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import tool_failure
 from anthill.diagnosis.agents.validation import schema_issue
-from native_tool_fixture import native_call, native_feedback, native_payload
 from anthill.diagnosis.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
@@ -515,7 +515,7 @@ def test_general_feedback_projects_only_current_assessment_records():
         rounds=1, accepted_assessments=records, current_assessment_refs=("a0", "a1"),
     )
     before = report.model_dump(mode="json")
-    projected = _compact_verification_feedback(report)
+    projected = _compact_verification_feedback(report, directional=("a1",))
     assert [row["assessment_id"] for row in projected["accepted_assessments"]] == [
         row.assessment_id for row in records[:2]
     ]
@@ -523,4 +523,6 @@ def test_general_feedback_projects_only_current_assessment_records():
         row.proposal.model_dump(mode="json", exclude_defaults=True) for row in records[:2]
     ]
     assert projected["current_assessment_refs"] == ["a0", "a1"]
+    assert projected["directional_assessment_refs"] == ["a1"]
+    assert "neutral basis" in projected["citation_guidance"]
     assert report.model_dump(mode="json") == before

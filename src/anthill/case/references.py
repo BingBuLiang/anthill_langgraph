@@ -19,6 +19,10 @@ _GUIDANCE = {
     "DEVICE_MISMATCH": "Use configuration evidence from the device named in this anchor.",
     "NOT_DELIVERED": "Use INSPECT_EVIDENCE to retrieve the fact or archive window before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
+    "NO_DIRECTIONAL_BASIS": (
+        "Use this assessment as neutral context or keep the question open. Cite an applicable "
+        "directional assessment or delivered evidence for supports or conflicts."
+    ),
     "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
     "WRONG_TYPE": "Use a reference of the type required by this field.",
 }

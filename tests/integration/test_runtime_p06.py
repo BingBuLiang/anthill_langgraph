@@ -8,12 +8,13 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
+pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 @pytest.mark.parametrize("strict", [False, True])
-async def test_hypothesis_then_delegation_selects_at_most_one(tmp_path, monkeypatch, strict):
+async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, monkeypatch, strict):
     gda = hva = 0
     hypothesis = {
-        "ref": "H", "mechanism": "A BGP policy filters the prefix.",
+        "ref": "local:H", "mechanism": "A BGP policy filters the prefix.",
         "rationale": "The scoped report is compatible with filtering.",
     }
     goal = {
@@ -34,28 +35,25 @@ async def test_hypothesis_then_delegation_selects_at_most_one(tmp_path, monkeypa
         gda += 1
         if gda == 1:
             assert "parallel_tool_calls" not in wire
-            return tools_reply("update_hypotheses", {"hypotheses": [hypothesis]}, ("verify_open", goal))
+            return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]}, ("verify_open", goal))
         if gda == 2:
             receipts = [(row["tool_call_id"], json.loads(row["content"]))
                         for row in messages if row["role"] == "tool"]
             assert [call_id for call_id, _ in receipts] == ["call-0", "call-1"]
-            if strict:
-                assert [row["code"] for _, row in receipts] == ["SINGLE_ACTION_REQUIRED"] * 2
-                assert not payload["committed_hypothesis_refs"]
-                return tools_reply("abstain", {"reason": "No admitted hypothesis."})
-            assert receipts[0][1]["committed"]
-            assert receipts[1][1]["status"] == "SKIPPED"
-            assert receipts[1][1]["executed"] is False
-            assert payload["committed_hypothesis_refs"] == ["H"]
+            assert [row["code"] for _, row in receipts] == ["SINGLE_ACTION_REQUIRED"] * 2
+            assert not payload["committed_hypothesis_refs"]
             assert hva == 0
+            return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]})
+        if gda == 3:
+            assert payload["committed_hypothesis_refs"] == ["H"]
             return tools_reply("verify_open", goal)
         assert payload["feedback"]["stop_reason"] == "AGENT_STOPPED"
         return tools_reply("abstain", {"reason": "No grounded mechanism."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=not strict)
     assert result.status is CaseStatus.ABSTAINED
-    assert len(events(result, "verification_requested")) == int(not strict)
-    assert len(events(result, "native_tool_batch")) == int(not strict)
+    assert len(events(result, "verification_requested")) == 1
+    assert not events(result, "native_tool_batch")
     budget = recover_diagnosis_trace(store, result.case_id)["budgets"]["VERIFICATION"]
     assert budget["used"]["LLM_CALL"] == 1 + gda + hva
     assert not budget["pending_leases"]

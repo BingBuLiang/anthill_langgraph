@@ -529,6 +529,15 @@ def build_explanation_graph(
                 applicability="CURRENT" if decisive else "HISTORICAL",
             ))
 
+    interp_list = [_as_mapping(item) for item in interpretations]
+    interp_ids = {str(item.get("ref") or "") for item in interp_list if item.get("ref")}
+    basis_types = {
+        **dict.fromkeys(evidence_ids, "evidence"),
+        **dict.fromkeys(span_ids, "evidence_span"),
+        **dict.fromkeys(decisive_ids, "finding"),
+        **dict.fromkeys(assessment_ids, "assessment_record"),
+        **dict.fromkeys(interp_ids, "candidate_interpretation"),
+    }
     all_hypothesis_refs = {
         str(item.get("ref"))
         for item in hypotheses
@@ -554,24 +563,26 @@ def build_explanation_graph(
                 },
             )
         )
+        for basis_ref in hypothesis.get("basis_refs") or ():
+            if basis_kind := basis_types.get(basis_ref):
+                edges.append(ExplanationEdge(
+                    kind=ExplanationEdgeKind.DEPENDS_ON, source_kind="hypothesis", source=ref,
+                    target_kind=basis_kind, target=basis_ref, authority="agent",
+                    producer_ref=producer, produced_at_revision=revision,
+                ))
         for field, edge_kind in (
             ("supports", ExplanationEdgeKind.SUPPORTS), ("conflicts", ExplanationEdgeKind.WEAKENS),
         ):
             for basis in hypothesis.get(field) or ():
                 basis = _as_mapping(basis)
                 for basis_ref in basis.get("basis_ids") or ():
-                    if basis_ref in evidence_ids:
-                        basis_kind = "evidence"
-                    elif basis_ref in span_ids:
-                        basis_kind = "evidence_span"
-                    elif basis_ref in decisive_ids:
-                        basis_kind = "finding"
-                    elif basis_ref in assessment_ids:
-                        basis_kind = "assessment_record"
-                    else:
+                    if not (basis_kind := basis_types.get(basis_ref)):
                         continue
+                    kind = edge_kind
+                    if basis_kind == "candidate_interpretation":
+                        kind = ExplanationEdgeKind.INDICATES if field == "supports" else ExplanationEdgeKind.COUNTERINDICATES
                     edges.append(ExplanationEdge(
-                        kind=edge_kind, source_kind=basis_kind, source=basis_ref,
+                        kind=kind, source_kind=basis_kind, source=basis_ref,
                         target_kind="hypothesis", target=ref,
                         authority="agent", basis_refs=(basis_ref,),
                         rationale=basis.get("meaning"), producer_ref=producer,
@@ -609,8 +620,6 @@ def build_explanation_graph(
                     )
                 )
 
-    interp_list = [_as_mapping(item) for item in interpretations]
-    interp_ids = {str(item.get("ref") or "") for item in interp_list if item.get("ref")}
     for interp in interp_list:
         iref = str(interp.get("ref") or "")
         if not iref:
@@ -694,7 +703,7 @@ def build_explanation_graph(
             else ExplanationEdgeKind.INDICATES
         )
         for href in interp.get("hypothesis_refs") or ():
-            if href in all_hypothesis_refs:
+            if href in all_hypothesis_refs and interp.get("relation_to_hypothesis", "INDICATES"):
                 edges.append(
                     ExplanationEdge(
                         kind=rel_kind,
@@ -788,6 +797,7 @@ def build_explanation_graph(
                         produced=revision, current=True, kind=kind,
                     )
     previous_versions: dict[str, str] = {}
+    replaced = {row.ref: versioned[row.ref, row.revision] for row in interpretation_history}
     for row in interpretation_history:
         source = versioned[row.ref, row.revision]
         current = (row.ref, row.revision) in current_interpretations
@@ -797,7 +807,7 @@ def build_explanation_graph(
                      "applicability": "CURRENT" if current else "HISTORICAL"},
         ))
         producer = _agent_producer(row.ref, row.revision, revision)
-        if previous := previous_versions.get(row.ref):
+        if previous := previous_versions.get(row.ref) or replaced.get(row.supersedes_ref):
             candidate_edge(
                 "candidate_interpretation_revision", source,
                 "candidate_interpretation_revision",
@@ -812,12 +822,14 @@ def build_explanation_graph(
                 "candidate_interpretation_revision",
                     versioned[identity], producer=producer, produced=row.revision, current=current,
                 )
-        for ref in row.span_refs:
-            if ref in span_ids:
-                candidate_edge(
-                    "candidate_interpretation_revision", source, "evidence_span", ref,
-                    producer=producer, produced=row.revision, current=current,
-                )
+        for refs, ids, kind in ((row.span_refs, span_ids, "evidence_span"),
+                                (row.evidence_refs, evidence_ids, "evidence")):
+            for ref in refs:
+                if ref in ids:
+                    candidate_edge(
+                        "candidate_interpretation_revision", source, kind, ref,
+                        producer=producer, produced=row.revision, current=current,
+                    )
         for ref in row.knowledge_refs:
             if ref in knowledge_ids:
                 candidate_edge(
