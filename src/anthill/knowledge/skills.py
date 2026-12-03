@@ -405,12 +405,14 @@ class SkillSessionState:
             "omitted_knowledge_slices": self._omitted_slices,
         }
 
-    def _catalog_entry(self, meta: SkillMetadata) -> SkillCatalogEntry:
+    def _catalog_entry(
+        self, meta: SkillMetadata, protocol_domains: Collection[str] | None = None,
+    ) -> SkillCatalogEntry:
         app_status, _ = evaluate_applicability(
             meta,
             platforms=self.platforms,
             platform_versions=self.platform_versions,
-            protocol_domains=self.protocol_domains,
+            protocol_domains=self.protocol_domains if protocol_domains is None else protocol_domains,
         )
         loaded_sections = tuple(
             sec for (sid, sec) in self._active_slices if sid == meta.skill_id
@@ -429,12 +431,14 @@ class SkillSessionState:
             loaded_sections=loaded_sections,
         )
 
-    def _relevance_score(self, meta: SkillMetadata) -> tuple[int, str]:
+    def _relevance_score(
+        self, meta: SkillMetadata, protocol_domains: Collection[str],
+    ) -> tuple[int, str]:
         app_status, _ = evaluate_applicability(
             meta,
             platforms=self.platforms,
             platform_versions=self.platform_versions,
-            protocol_domains=self.protocol_domains,
+            protocol_domains=protocol_domains,
         )
         score = 0
         if app_status == "PLATFORM_MISMATCH":
@@ -443,23 +447,30 @@ class SkillSessionState:
             score += 5
         elif app_status == "PLATFORM_AGNOSTIC":
             score += 3
-        if set(meta.topics) & self.protocol_domains:
+        if set(meta.topics).intersection(protocol_domains):
             score += 4
         return (-score, meta.skill_id)
 
-    def catalog(self) -> tuple[tuple[SkillCatalogEntry, ...], int]:
-        metas = sorted(self.registry.all_metadata(), key=self._relevance_score)
-        visible = tuple(self._catalog_entry(m) for m in metas[: self.max_catalog_entries])
+    def catalog(
+        self, *, protocol_domains: Collection[str] | None = None,
+    ) -> tuple[tuple[SkillCatalogEntry, ...], int]:
+        domains = self.protocol_domains if protocol_domains is None else protocol_domains
+        metas = sorted(self.registry.all_metadata(), key=lambda meta: self._relevance_score(meta, domains))
+        visible = tuple(self._catalog_entry(m, domains) for m in metas[: self.max_catalog_entries])
         omitted = max(0, len(metas) - len(visible))
         return visible, omitted
 
-    def slices(self) -> tuple[tuple[KnowledgeSlice, ...], int]:
+    def slices(
+        self, *, active_hypotheses: Collection[str] | None = None,
+    ) -> tuple[tuple[KnowledgeSlice, ...], int]:
         ordered = []
         for key in self._lru_order:
             s = self._active_slices.get(key)
             if s is not None:
-                refs = tuple(sorted(self._hypothesis_refs_by_key.get(key, set())))
-                ordered.append(s.model_copy(update={"referenced_by_hypotheses": refs}))
+                refs = self._hypothesis_refs_by_key.get(key, set())
+                if active_hypotheses is not None:
+                    refs = refs.intersection(active_hypotheses)
+                ordered.append(s.model_copy(update={"referenced_by_hypotheses": tuple(sorted(refs))}))
         return tuple(ordered), self._omitted_slices
 
     def take_feedback(self) -> SkillLoadFeedback | None:

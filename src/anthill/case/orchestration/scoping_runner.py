@@ -262,9 +262,10 @@ class ScopingRunner:
         ):
             raise BudgetExceeded("DISCOVER_PARENT_BUDGET")
         goal = ScopingGoal(
-            **proposal.model_dump(exclude={"kind", "boundary_devices"}),
+            **proposal.model_dump(exclude={"kind", "boundary_devices", "expected_result"}),
             boundary_devices=tuple(sorted(devices)),
             hypothesis_refs=assignment.goal.hypothesis_refs,
+            expected_result=proposal.expected_result or proposal.objective,
         )
         validate_scoping_goal(goal, session.case.task, session.known_hypotheses, set(), set(), set(), None)
         return await _ScopingPass(self, goal, None, None, parent=(assignment, host)).run()
@@ -362,7 +363,7 @@ class _ScopingPass:
             agent=ModelScopingAgent(self.runner.model),
             delegation_id=self.delegation_id,
             goal=self.goal,
-            pack=lambda: self.child_pack(take_skill_feedback=True),
+            pack=self.prepare_model_pack,
             read=self.child_read,
             load_skill=self.child_load,
             access=self.child_access,
@@ -377,6 +378,7 @@ class _ScopingPass:
             audit=self.audit,
             charge_model_call=self.charge_model_call if self.parent else None,
             remaining_reads=(lambda: self.parent_budget(BudgetResource.NETWORK_READ)) if self.parent else None,
+            current_read_operations=self.read_operations,
         )
         rows = session.committed_observations[self.first_observation :]
         observation_ids = {row.observation_id for row in rows}
@@ -595,8 +597,6 @@ class _ScopingPass:
         ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
     def relation_projection(self) -> RelationProjection:
-        session = self.runner.session
-        session.refresh_projection_evidence()
         return self.runner.projector.structural_projection(
             (), permitted=self.permits_observation, role_access=self.child_access,
             devices=frozenset(self.boundary_devices),
@@ -639,6 +639,28 @@ class _ScopingPass:
             },
         )
 
+    def prepare_model_pack(self) -> ContextPack:
+        self.runner.session.refresh_projection_evidence()
+        return self.child_pack(take_skill_feedback=True)
+
+    def read_operations(self) -> dict[str, list[str]]:
+        session = self.runner.session
+        allowed = session.case.task.allowed_operations - session.case.task.denied_operations
+        if self.parent is not None:
+            allowed &= self.parent[0].observation_operations & {
+                READ_LLDP_NEIGHBORS, READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_VRRP_STATUS,
+            }
+        return {
+            device: sorted(
+                operation
+                for operation in allowed & (session.capabilities.operations | {READ_CLI})
+                if session.inventory.device_capabilities.get(device, {}).get(operation)
+                is not DeviceCapabilityApplicability.UNSUPPORTED
+            )
+            for device in sorted(self.boundary_devices & session.inventory.devices)
+            if session.case.task.can_read(device)
+        }
+
     def child_pack(self, *, take_skill_feedback: bool = False) -> ContextPack:
         session = self.runner.session
         observed = {
@@ -663,21 +685,7 @@ class _ScopingPass:
             permitted=self.permits_observation if self.parent else None,
         )
         state = context.epistemic_state
-        allowed = session.case.task.allowed_operations - session.case.task.denied_operations
-        if self.parent is not None:
-            allowed &= self.parent[0].observation_operations & {
-                READ_LLDP_NEIGHBORS, READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_VRRP_STATUS,
-            }
-        executable = {
-            device: sorted(
-                operation
-                for operation in allowed & (session.capabilities.operations | {READ_CLI})
-                if session.inventory.device_capabilities.get(device, {}).get(operation)
-                is not DeviceCapabilityApplicability.UNSUPPORTED
-            )
-            for device in sorted(self.boundary_devices & session.inventory.devices)
-            if session.case.task.can_read(device)
-        }
+        executable = self.read_operations()
         return context.model_copy(
             update={
                 "epistemic_state": state.model_copy(
@@ -700,6 +708,7 @@ class _ScopingPass:
                 ),
                 "authorized_investigation": {
                     "network_read_operations_by_device": executable,
+                    "network_view_capabilities": session.network_view_capabilities(self.permits_observation),
                     "allowed_config_sections": sorted(session.case.task.allowed_config_sections),
                     "denied_config_sections": sorted(session.case.task.denied_config_sections),
                 },
@@ -716,9 +725,7 @@ class _ScopingPass:
         evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
         try:
             operation = read.operation if isinstance(read, DiagnosisReadProposal) else READ_CLI
-            if operation not in context.authorized_investigation.get(
-                "network_read_operations_by_device", {},
-            ).get(read.device.upper(), ()):
+            if operation not in self.read_operations().get(read.device.upper(), ()):
                 raise PermissionDenied("DISCOVER_OPERATION_NOT_AUTHORIZED")
             if (
                 self.parent_action_id is not None
@@ -740,7 +747,6 @@ class _ScopingPass:
             else:
                 admitted = self.runner.read_coordinator.prepare_cli_read(
                     read,
-                    context,
                     self.child_hypotheses,
                     self.seconds(),
                     role=SCOPING_ROLE,
@@ -803,7 +809,9 @@ class _ScopingPass:
             host.charge_read(
                 assignment, admitted.request.model_copy(update={"task_ref": assignment.assignment_ref}),
             )
-        previously_known = self.runner.progress.trusted_context(context)
+        previously_known = self.runner.progress.trusted_context(
+            permitted=self.permits_observation, relations=self.relation_projection(),
+        )
         fresh_raw = await self.runner.read_coordinator.commit_read(
             admitted, SCOPING_ROLE, self.seconds(),
             assignment=self.parent[0] if self.parent else None,
@@ -844,7 +852,9 @@ class _ScopingPass:
             self.read_limitations.append("RAW_CLI_EMPTY_STDOUT")
         return (
             fresh_raw
-            or bool(self.runner.progress.trusted_context(self.child_pack()) - previously_known),
+            or bool(self.runner.progress.trusted_context(
+                permitted=self.permits_observation, relations=self.relation_projection(),
+            ) - previously_known),
             None,
             observation.observation_id,
         )

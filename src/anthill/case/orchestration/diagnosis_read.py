@@ -8,7 +8,7 @@ from anthill.case.admission import reservation_key
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextEpochs, ContextPack, EpochMatch, ReadFeedback
+from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
 from anthill.contracts.enums import BudgetResource, EvidenceReadStatus, ObservationStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, ObservationProcessingError
@@ -107,24 +107,19 @@ def admit_diagnosis_read(
     *,
     case: CaseRecord,
     proposal: DiagnosisReadProposal,
-    context: ContextPack,
+    visible_evidence_ids: Collection[str],
     hypothesis_refs: Collection[str],
     budget: BudgetLedger | None,
     gateway: GatekeepingReadGateway,
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
-    active_evidence_ids: frozenset[str],
-    read_evidence: dict[tuple[str, str | None, str | None], tuple[str, ...]],
     task_ref: str | None = None,
 ) -> AdmittedDiagnosisRead:
     if remaining_seconds is not None and remaining_seconds <= 0:
         raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
     if not set(proposal.hypothesis_refs) <= set(hypothesis_refs):
         raise ContractViolation("DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS")
-    if not set(proposal.evidence_refs) <= {
-        row.evidence_id for row in context.evidence_summary
-        if row.active and row.epoch_match is not EpochMatch.MISMATCH
-    }:
+    if not set(proposal.evidence_refs) <= set(visible_evidence_ids):
         raise ContractViolation("DIAGNOSIS_READ_INVALID_EVIDENCE_REF")
     request = bind_unique_afi(ReadRequest(
         case_id=case.case_id,
@@ -151,13 +146,11 @@ def admit_cli_read(
     *,
     case: CaseRecord,
     proposal: CliReadProposal,
-    context: ContextPack,
     hypothesis_refs: Collection[str],
     budget: BudgetLedger | None,
     gateway: GatekeepingReadGateway,
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
-    raw_reads: dict[tuple[str, str | None, str | None], str],
     task_ref: str | None = None,
 ) -> AdmittedDiagnosisRead:
     """Validate and admit a general-purpose `read_cli` proposal."""

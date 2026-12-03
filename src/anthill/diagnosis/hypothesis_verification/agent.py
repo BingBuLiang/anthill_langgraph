@@ -32,7 +32,6 @@ from anthill.contracts.goals import (
     GoalAssessment,
     GoalResolutionStatus,
     InspectEvidenceAction,
-    InterpretGoalAction,
     LoadSkillAction,
     ObligationStatus,
     ReadCliAction,
@@ -615,6 +614,14 @@ class HypothesisVerificationAgent:
                     break
                 except ModelCallFailed as exc:
                     gaps.add(exc.code)
+                    if (
+                        closing_reason is None
+                        and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
+                        and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
+                        and rounds < self._max_rounds
+                    ):
+                        closing_reason = exc.code
+                        continue
                     stop = exc.code
                     break
                 except ValueError as exc:
@@ -645,8 +652,7 @@ class HypothesisVerificationAgent:
                     self._host.authorize_turn(assignment)
                     self._check_action_context()
                     goal_analysis = (
-                        action if isinstance(action, InterpretGoalAction)
-                        else proposal.goal_analysis if isinstance(proposal, VerificationTurnProposal)
+                        proposal.goal_analysis if isinstance(proposal, VerificationTurnProposal)
                         else None
                     )
                     if goal_analysis is not None:
@@ -671,9 +677,6 @@ class HypothesisVerificationAgent:
                             )
                             self._commit_verification_progress()
                             checkpoint()
-                    if isinstance(action, InterpretGoalAction):
-                        outcome = "REJECTED" if analysis_error else "ADMITTED"
-                        continue
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
@@ -1056,6 +1059,8 @@ class HypothesisVerificationAgent:
             item.finding_id for item in current if item.assertion_truth is TruthValue.INCONSISTENT
         )
         admitted_assessments = self._host.assessments(assignment)
+        current_assessments = self._host.current_assessments(assignment)
+        applicable_assessments = set(assessment.applicable_assessment_refs) if assessment else set()
         open_assessment_status = (
             "ADMITTED"
             if admitted_assessments
@@ -1096,6 +1101,11 @@ class HypothesisVerificationAgent:
                         else set())
                 | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
                 | _finding_gaps(current)
+                | {
+                    condition for row in current_assessments
+                    if row.assessment_id in applicable_assessments
+                    for condition in row.proposal.unresolved_conditions
+                }
             )),
             contradiction_refs=contradictions,
             observation_refs=tuple(dict.fromkeys(observations)),
@@ -1108,7 +1118,7 @@ class HypothesisVerificationAgent:
             })),
             accepted_assessments=admitted_assessments,
             current_assessment_refs=tuple(
-                row.assessment_id for row in self._host.current_assessments(assignment)
+                row.assessment_id for row in current_assessments
             ),
             rejected_assessments=tuple(rejected_assessment_issues),
             open_assessment_status=open_assessment_status,

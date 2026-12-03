@@ -284,15 +284,14 @@ class ModelVerificationPlanner:
 
             total = 1 + self._structured_retries
             for attempt in range(1, total + 1):
-                if self._assignment_resources(progress).get("LLM_CALL") == 1:
+                resources = self._assignment_resources(progress)
+                if resources.get("LLM_CALL") == 1:
                     progress = replace(progress, closing_reason=progress.closing_reason or "BUDGET_EXCEEDED")
                 tools = verification_native_tools(
                     self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
-                    evidence=self._evidence_available, closing=progress.closing_reason is not None,
-                    interpreted=progress.goal_analysis is not None or any(
-                        gap.startswith("GOAL_ANALYSIS_CONFLICTS_WITH_ASSIGNED_GOAL")
-                        for gap in progress.gaps
-                    ),
+                    evidence=self._evidence_available and resources.get("EVIDENCE_ACCESS") != 0,
+                    closing=progress.closing_reason is not None,
+                    network_reads=resources.get("NETWORK_READ") != 0,
                 )
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
@@ -336,12 +335,21 @@ class ModelVerificationPlanner:
                             raise tool_failure(
                                 "SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one verification tool.",
                             )
-                        name, arguments = tool_arguments(calls[0], exposed)
-                        action = verification_native_action(name, arguments)
+                        name, arguments = tool_arguments(
+                            calls[0], exposed,
+                            audit=lambda data: self._record("native_tool_arguments", {
+                                **binding, "invocation": call.call_id, **data,
+                            }),
+                        )
+                        action = verification_native_action(
+                            name, arguments, admitted=progress.admitted_assessments,
+                        )
                     except ModelCallFailed as failure:
                         self._exchange = [
                             {"role": "user", "content": "Previous verification action."}, response,
-                            *(tool_result(item["id"], error_result(failure)) for item in calls),
+                            *(tool_result(item["id"], error_result(
+                                failure, tool=item["function"]["name"],
+                            )) for item in calls),
                         ]
                         raise
                     self._pending_call = response, calls[0]["id"]
@@ -424,7 +432,9 @@ class ModelVerificationPlanner:
         return self._remaining_assignment_resources()
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
-        context = self._context.model_dump(mode="json", exclude_defaults=True)
+        context = self._context.model_dump(
+            mode="json", exclude_defaults=True, exclude={"budget_stage", "hypothesis_lineage"},
+        )
         own_findings = {row.finding_id for row in progress.findings}
         if own_findings and (summaries := context.get("finding_summary")):
             context["finding_summary"] = [
@@ -446,10 +456,10 @@ class ModelVerificationPlanner:
             "executable_read_targets": self._read_targets(),
             "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
             "action_contract": (
-                "EVALUATE can check current material. Use independent authorized reads for additional "
-                "evidence. STOP can return a final assessment or retain the accepted assessment."
+                "Use evaluate on current material and authorized reads for missing evidence. "
+                "Use report to return the accepted assessment or submit a final Goal assessment."
                 if not self._formal_requested else
-                "Formal completion requires discharged obligations. STOP records any outstanding work."
+                "Formal completion requires discharged obligations. Use report for outstanding work."
             ),
             "allow_decisive_claims": self._assignment.allow_decisive_claims,
             "exact_targets": [
@@ -471,7 +481,11 @@ class ModelVerificationPlanner:
         }
         progress_view = to_jsonable_python(payload["progress"])
         progress_view["admitted_assessments"] = _compact_assessment_records(
-            progress_view["admitted_assessments"],
+            [
+                row.model_dump(mode="json", exclude_defaults=True)
+                | {"direct_goal_answer": row.direct_goal_answer}
+                for row in progress.admitted_assessments
+            ],
         )
         payload["progress"] = progress_view
         if progress.closing_reason:

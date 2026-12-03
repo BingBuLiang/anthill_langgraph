@@ -13,6 +13,7 @@ from anthill.contracts.context_pack import (
     ContextPack,
     EpistemicStateSummary,
     EpochMatch,
+    HypothesisStateSummary,
 )
 from anthill.contracts.diagnosis import (
     DiagnosisDecisionProposal,
@@ -72,33 +73,47 @@ def require_independent_assessments(
     projected: EpistemicStateSummary,
 ) -> None:
     """Require a delivered, applicable positive HVA record explicitly supporting each candidate."""
-    delivered_refs = set(delivered)
-    history = {row.ref: row for row in projected.hypotheses}
     for hypothesis in selected:
-        support_refs = {ref for link in hypothesis.supports for ref in link.basis_ids}
-        eligible = support_refs & delivered_refs & records.keys() & material.keys()
-        _require(any(
-            bool(material[ref])
-            and records[ref].proposal.assessment == "SUPPORTED"
-            and any(
-                relation.hypothesis_ref == hypothesis.ref and relation.relation == "SUPPORTS"
-                for relation in records[ref].proposal.hypothesis_relations
-            )
-            and not any(
-                relation.hypothesis_ref == hypothesis.ref and relation.relation != "SUPPORTS"
-                for relation in records[ref].proposal.hypothesis_relations
-            )
-            and bindings.get(records[ref].assignment_ref, {}).get(hypothesis.ref)
-            == (" ".join(hypothesis.mechanism.split()), frozenset(hypothesis.fault_targets))
-            and hypothesis.ref in history
-            and hypothesis.ref in binding_revisions.get(records[ref].assignment_ref, {})
-            and not any(
-                audit.revision > binding_revisions[records[ref].assignment_ref][hypothesis.ref]
-                and (audit.mechanism_changed or audit.fault_targets_changed)
-                for audit in history[hypothesis.ref].audits
-            )
-            for ref in eligible
-        ), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
+        cited = {ref for link in hypothesis.supports for ref in link.basis_ids}
+        eligible = independent_assessment_refs(
+            hypothesis, records, delivered, material, bindings, binding_revisions, projected,
+        )
+        _require(cited.intersection(eligible), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
+
+
+def independent_assessment_refs(
+    hypothesis: Hypothesis | HypothesisStateSummary,
+    records: Mapping[str, AssessmentRecord],
+    delivered: Iterable[str],
+    material: Mapping[str, tuple[str, ...]],
+    bindings: Mapping[str, Mapping[str, tuple[str, frozenset[str]]]],
+    binding_revisions: Mapping[str, Mapping[str, int]],
+    projected: EpistemicStateSummary,
+) -> set[str]:
+    history = next((row for row in projected.hypotheses if row.ref == hypothesis.ref), None)
+    if history is None:
+        return set()
+    return {
+        ref for ref in set(delivered) & records.keys() & material.keys()
+        if material[ref]
+        and (record := records[ref]).proposal.assessment == "SUPPORTED"
+        and any(
+            relation.hypothesis_ref == hypothesis.ref and relation.relation == "SUPPORTS"
+            for relation in record.proposal.hypothesis_relations
+        )
+        and not any(
+            relation.hypothesis_ref == hypothesis.ref and relation.relation != "SUPPORTS"
+            for relation in record.proposal.hypothesis_relations
+        )
+        and bindings.get(record.assignment_ref, {}).get(hypothesis.ref)
+        == (" ".join(hypothesis.mechanism.split()), frozenset(hypothesis.fault_targets))
+        and (bound_revision := binding_revisions.get(record.assignment_ref, {}).get(hypothesis.ref))
+        is not None
+        and not any(
+            audit.revision > bound_revision and (audit.mechanism_changed or audit.fault_targets_changed)
+            for audit in history.audits
+        )
+    }
 
 
 def bind_fault_anchor(

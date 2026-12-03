@@ -862,14 +862,17 @@ class TurnAdmissionService:
                 question_dispositions=getattr(incoming, "question_dispositions", ()),
             )
         session = self.session
-        context = self.projector.pack()
+        session.refresh_projection_evidence()
+        session.refresh_obligations()
+        current_version = evidence_version(
+            session.epochs, session.ledger.active_for_case(session.case.case_id),
+        )
         if isinstance(
             turn.action,
             (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction),
         ):
             if self.projector.model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
-            current = self.projector.decision_input(context)
             authoritative_revision = session.case.revision
             if session.store is not None:
                 with session.store.transaction(write=False) as tx:
@@ -877,7 +880,7 @@ class TurnAdmissionService:
             for field, proposed, actual in (
                 ("CASE_REVISION", self.projector.model_snapshot[0], authoritative_revision),
                 ("SCOPE_REVISION", self.projector.model_snapshot[1], session.scope.revision),
-                ("EVIDENCE_VERSION", self.projector.model_snapshot[2], current.evidence_version),
+                ("EVIDENCE_VERSION", self.projector.model_snapshot[2], current_version),
             ):
                 if proposed != actual:
                     if field == "CASE_REVISION":
@@ -892,6 +895,19 @@ class TurnAdmissionService:
                         },
                     )
                     return {"stage": "HOST_ADMISSION", "code": reason, "reason": reason}
+        context = self.projector.model_context
+        if context is None or self.projector.model_snapshot != (
+            session.case.revision, session.scope.revision, current_version,
+        ):
+            context = self.projector.pack()
+        else:
+            current_ids = {finding.finding_id for _, finding in session.current_pairs()}
+            context = context.model_copy(update={
+                "epistemic_state": self.projector.current_epistemic(),
+                "finding_summary": tuple(
+                    row for row in context.finding_summary if row.finding.finding_id in current_ids
+                ),
+            })
         try:
             pending_dispositions, disposition_result_refs = self.accept_question_dispositions(
                 turn,
@@ -916,7 +932,6 @@ class TurnAdmissionService:
             )
             return feedback
         turn = turn.model_copy(update={"question_dispositions": ()})
-        context = self.projector.pack()
         if self.projector.model_context is not None:
             turn = _bind_interpretation_evidence_refs(
                 turn, context, self.projector.model_context, session.access
@@ -1194,7 +1209,6 @@ class TurnAdmissionService:
                 if isinstance(action, ReadCliDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_cli_read(
                         action.request,
-                        context,
                         set(projected.hypothesis_refs),
                         session.read_seconds(),
                     )
@@ -1765,6 +1779,7 @@ class TurnAdmissionService:
 
     def retry_general_evidence(self, payload: dict, invocation: str) -> dict:
         session = self.session
+        session.refresh_projection_evidence()
         try:
             session.require_current_model_context()
         except ContractViolation as exc:
@@ -1808,6 +1823,7 @@ class TurnAdmissionService:
         self,
         feedback: dict[str, JsonValue] | None,
         invocation: str,
+        context: ContextPack,
     ) -> list[dict[str, JsonValue]]:
         session = self.session
         if session.access is None or session.read_seconds() <= 0:
@@ -1820,7 +1836,6 @@ class TurnAdmissionService:
         self.handoff_states.clear()
         if feedback is not None or self.projector.scoping.result is None:
             return windows
-        context = self.projector.pack()
         applicable = {
             row.observation_id
             for row in context.evidence_summary

@@ -6,17 +6,17 @@ from json import dumps
 
 from pydantic import JsonValue
 
+from anthill.case.context_pack import _epoch_match
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.contracts.context_pack import (
-    ContextPack,
-    EpochMatch,
-)
+from anthill.contracts.context_pack import EpochMatch
 from anthill.contracts.enums import (
     BudgetResource,
 )
 from anthill.contracts.scoping import (
     RelationApplicability,
 )
+from anthill.contracts.observations import ObservationRecord
+from anthill.network.relation_projection import RelationProjection
 
 MAX_NO_PROGRESS = 3
 
@@ -24,7 +24,7 @@ MAX_NO_PROGRESS = 3
 @dataclass
 class ProgressAndStallTracker:
     session: DiagnosisSession
-    pack: Callable[[], ContextPack]
+    relation_projection: Callable[[], RelationProjection]
     stalled_actions: dict[tuple[str, str], dict[str, JsonValue]] = field(default_factory=dict)
     stalled_devices: tuple[str, ...] = ()
     consecutive_stalls: int = 0
@@ -103,7 +103,17 @@ class ProgressAndStallTracker:
             "If evidence identifies a next hop outside the current scope, propose a scope revision."
         )
 
-    def trusted_context(self, context: ContextPack) -> set[tuple[str, str]]:
+    def trusted_context(
+        self, *,
+        permitted: Callable[[ObservationRecord], bool] | None = None,
+        relations: RelationProjection | None = None,
+    ) -> set[tuple[str, str]]:
+        session = self.session
+        observation_ids = {
+            row.observation_id for row in session.committed_observations
+            if (permitted or session.permits_relation_source)(row)
+        }
+        projection = self.relation_projection() if relations is None else relations
         return {
             (
                 "object",
@@ -118,13 +128,15 @@ class ProgressAndStallTracker:
                     sort_keys=True,
                 ),
             )
-            for item in context.evidence_summary
-            if item.active and item.epoch_match is EpochMatch.MATCH
+            for item in session.ledger.active_for_case(session.case.case_id)
+            if item.observation_id in observation_ids
+            and _epoch_match(item.version, session.epochs) is EpochMatch.MATCH
         } | {
-            ("relation", item.relation.relation_id)
-            for item in context.network_context.relevant_relations
-            if item.epoch_match is EpochMatch.MATCH
-            and item.applicability is RelationApplicability.CURRENT
+            ("relation", row.record.relation_id)
+            for group in projection.groups for row in group.rows
+            if row.record is not None
+            and row.source.applicability is RelationApplicability.CURRENT
+            and _epoch_match(row.record.version_anchor, session.epochs) is EpochMatch.MATCH
         }
 
     def record_progress(
@@ -137,8 +149,7 @@ class ProgressAndStallTracker:
         outcome: str = "SCOPE_REVIEW",
     ) -> None:
         session = self.session
-        context = self.pack()
-        trusted = self.trusted_context(context)
+        trusted = self.trusted_context()
         gaps = {(session.scope.revision, gap) for gap in capability_gaps}
         changes: list[JsonValue] = [
             code

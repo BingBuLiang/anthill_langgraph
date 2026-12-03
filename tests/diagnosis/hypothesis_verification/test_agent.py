@@ -721,7 +721,7 @@ async def test_model_planner_repairs_references_and_recovers_authorized_timeout(
     report = await host.delegate(assignment.assignment_ref, agent)
 
     assert report.status is GoalResolutionStatus.ANSWERED
-    assert len(recorded) == 3
+    assert sum(kind == "verification_plan" for kind, _ in recorded) == 3
     assert host.budget.used[BudgetResource.NETWORK_READ] == 2
     assert [obs.status for obs in observations.all_for_case("case")] == [
         ObservationStatus.TIMED_OUT, ObservationStatus.SUCCEEDED,

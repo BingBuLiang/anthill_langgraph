@@ -49,19 +49,49 @@ from anthill.diagnosis.hypothesis_verification.planner import (
 )
 
 
-def _compact_verification_feedback(feedback: object) -> object:
+def _compact_verification_feedback(
+    feedback: object, applicable: Collection[str] | None = None,
+) -> object:
     if not isinstance(feedback, VerificationReport):
         return feedback
-    result = feedback.model_dump(mode="json", exclude_defaults=True)
-    records = [row.model_dump(mode="json") for row in feedback.accepted_assessments]
+    result = feedback.model_dump(mode="json", exclude_defaults=True, include={
+        "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
+        "unresolved_conditions", "current_finding_refs", "evidence_reason_codes", "decision_impact",
+    })
+    current = set(feedback.current_assessment_refs)
+    if applicable is not None:
+        current.intersection_update(applicable)
+    records = [
+        row.model_dump(mode="json", exclude_defaults=True)
+        for row in feedback.accepted_assessments if row.assessment_id in current
+    ]
     if records:
         result["accepted_assessments"] = _compact_assessment_records(records)
-    if feedback.current_assessment_refs:
+        for row in result["accepted_assessments"]:
+            proposal = row["proposal"]
+            sources = {}
+            for field in ("span_refs", "evidence_refs", "finding_refs", "interpretation_refs", "knowledge_refs"):
+                if refs := proposal.pop(field, None):
+                    sources[field] = refs
+            if refs := row.pop("grounding_span_refs", None):
+                sources["grounding_span_refs"] = refs
+            if sources:
+                row["provenance_only"] = sources
+        result["current_assessment_refs"] = [row["assessment_id"] for row in records]
         result["citation_guidance"] = (
-            "Use a relevant current_assessment_refs ID in update_hypotheses supports or conflicts. "
-            "Inspect an underlying HVA window yourself before citing it or using it as an RCA anchor. "
-            "A configuration anchor requires a separately delivered configuration span from that device."
+            "Cite a current Assessment ID in update_hypotheses supports or conflicts. Basis relation "
+            "sources and provenance_only are trace references. Direct material and configuration "
+            "anchors require your own authorized delivery."
         )
+    if judgment := feedback.agent_assessment:
+        view = judgment.model_dump(mode="json", exclude_defaults=True, include={
+            "statement", "scope", "causal_scope", "status", "basis_assessment_refs",
+            "explanation", "limitations", "reason_codes",
+        })
+        if not set(judgment.basis_assessment_refs) <= current:
+            view.update(status=None, basis_assessment_refs=[])
+            view.pop("explanation", None)
+        result["agent_assessment"] = view
     return result
 
 
@@ -513,7 +543,7 @@ class AbstainAction(StrictModel):
     """Stop diagnosis with an explicit grounded limitation and optional follow-up."""
 
     kind: Literal["ABSTAIN"] = "ABSTAIN"
-    reason: ProposalText = Field(max_length=1200)
+    reason: ProposalText = Field(description="Summarize the unresolved limitation and why it blocks a grounded conclusion.")
     blocking_unknown_refs: tuple[ProposalText, ...] = ()
     follow_up: ProposalText | None = None
 
@@ -623,6 +653,7 @@ class DiagnosisStop:
     reason: str
     decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
     failure_stage: str | None = None
+    interaction_error: str | None = None
 
 
 def hypothesis_basis_sets(
@@ -699,12 +730,13 @@ class GeneralDiagnosisAgent:
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         evidence_retry: Callable[[dict, str], dict] | None = None,
         carry_evidence: Callable[
-            [dict[str, JsonValue] | None, str], list[dict[str, JsonValue]]
+            [dict[str, JsonValue] | None, str, ContextPack], list[dict[str, JsonValue]]
         ] = lambda *_: [],
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
+        record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisProposal | UpdateHypothesesAction | None = None
         native_exchange: list[dict] = []
@@ -821,7 +853,7 @@ class GeneralDiagnosisAgent:
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
-                carried = carry_evidence(evidence_feedback, invocation)
+                carried = carry_evidence(evidence_feedback, invocation, pack)
                 payload = {
                         "decision_input": decision_input(pack),
                         **({"previously_delivered_windows": carried} if carried else {}),
@@ -885,9 +917,19 @@ class GeneralDiagnosisAgent:
                     payload["context_pack"] = _compact_diagnosis_view(
                         payload["context_pack"], payload["decision_input"],
                     )
-                    payload["feedback"] = _compact_verification_feedback(payload["feedback"])
+                    inputs = payload["decision_input"]
+                    applicable = (
+                        inputs.pop("current_hva_assessment_ids", None)
+                        if isinstance(inputs, dict) else None
+                    )
+                    payload["feedback"] = _compact_verification_feedback(payload["feedback"], applicable)
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
+                    if payload["final_turn"]:
+                        payload["required_next_action"] = (
+                            "Call one exposed terminal tool. Use abstain when the available "
+                            "assessments and configuration grounding cannot support a conclusion."
+                        )
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
                     message = await invoke_with_delivery(
@@ -904,11 +946,17 @@ class GeneralDiagnosisAgent:
                     )
                     calls = tool_calls(message)
                     try:
-                        turn = diagnosis_native_action(message, tools)
+                        turn = diagnosis_native_action(
+                            message, tools, audit=lambda data: record_tool_arguments({
+                                "invocation": invocation, **data,
+                            }),
+                        )
                     except ModelCallFailed as exc:
                         native_exchange = [
                             {"role": "user", "content": "Previous diagnosis action."}, message,
-                            *(tool_result(item["id"], error_result(exc)) for item in calls),
+                            *(tool_result(item["id"], error_result(
+                                exc, tool=item["function"]["name"],
+                            )) for item in calls),
                         ]
                         raise
                     native_exchange = [
@@ -926,6 +974,15 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
             except ModelCallFailed as exc:
                 if str(exc).startswith("INVALID_MODEL_OUTPUT:"):
+                    if stop_code is not None and remaining_calls() == 0:
+                        record_correction({
+                            "diagnosis_revision": revision, "retryable": False,
+                            "remaining_llm_calls": 0, "detail": list(exc.detail),
+                        })
+                        return DiagnosisStop(
+                            "LLM_CALL_BUDGET_EXHAUSTED", "No valid terminal tool call before the budget was exhausted.",
+                            interaction_error=exc.code,
+                        )
                     admission_feedback = None if native_exchange else f"Correct the previous action. {exc}"
                     details = exc.detail or ({
                         "stage": "MODEL_SCHEMA_VALIDATION", "error_type": "INVALID_MODEL_OUTPUT",

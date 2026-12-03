@@ -17,7 +17,7 @@ from pydantic_core import to_json
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
-from anthill.diagnosis.agents.native_tools import validate_tool_history
+from anthill.diagnosis.agents.native_tools import _remove_json_trailing_commas, validate_tool_history
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
@@ -84,32 +84,6 @@ def _invalid_json_constant(_: str) -> None:
     raise invalid_output((schema_issue(
         "json_invalid", "$", "Use valid JSON values without Infinity or NaN.",
     ),))
-
-
-def _remove_json_trailing_commas(raw: str) -> str:
-    """Remove commas before closing delimiters outside strings, without completing JSON."""
-    result: list[str] = []
-    in_string = False
-    escaped = False
-    for index, char in enumerate(raw):
-        if in_string:
-            result.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-            result.append(char)
-        elif (char == "," and next((c for c in reversed(result) if not c.isspace()), "")
-              not in {"", "{", "[", ",", ":"}
-              and raw[index + 1:].lstrip().startswith(("}", "]"))):
-            continue
-        else:
-            result.append(char)
-    return "".join(result)
 
 
 _OBJECT_MEMBER = re.compile(r'"(?:[^"\\]|\\.)*"\s*:')
@@ -344,6 +318,12 @@ class OpenAIStructuredModel:
                 ) as client,
             ):
                 provider_single_action = single_action and client.base_url.host == "api.openai.com"
+                terminal_tools = bool(single_action and tools) and all(
+                    tool["function"]["name"] in {"conclude", "abstain", "report"} for tool in tools
+                )
+                provider_requires_terminal_tool = terminal_tools and (
+                    provider_single_action or thinking_mode == "disabled"
+                )
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
@@ -441,6 +421,7 @@ class OpenAIStructuredModel:
                     tools=tools if tools is not None else NOT_GIVEN,
                     # Unknown and DeepSeek endpoints use the Host's same single-action gate.
                     parallel_tool_calls=False if provider_single_action else NOT_GIVEN,
+                    tool_choice="required" if provider_requires_terminal_tool else NOT_GIVEN,
                     max_tokens=max_output_tokens,
                     temperature=NOT_GIVEN if temperature is None else temperature,
                     extra_body={"thinking": {"type": thinking_mode}} if thinking_mode else None,

@@ -700,7 +700,7 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
     )
     report = await worker_host.delegate(assignment.assignment_ref, worker)
 
-    assert len(seen) == len(adapter.calls) == 1
+    assert sum(event == "verification_plan" for event, _ in seen) == len(adapter.calls) == 1
     assert report.status is GoalResolutionStatus.ANSWERED
     (obligation,) = report.obligations
     assert obligation.status is ObligationStatus.DISCHARGED

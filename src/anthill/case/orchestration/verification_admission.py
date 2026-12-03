@@ -237,7 +237,9 @@ def stable_assessment_id(
     payload = json.dumps(
         [
             case_id, goal_id, assignment_ref,
-            proposal.model_dump(mode="json", exclude={"basis_refs"}),
+            proposal.model_dump(mode="json", exclude=(
+                {"basis_refs"} if proposal.unresolved_conditions else {"basis_refs", "unresolved_conditions"}
+            )),
             *([True] if direct_goal_answer else []),
         ],
         sort_keys=True,
@@ -667,7 +669,11 @@ def _admit_assessments(
             cited_findings = tuple(ref for ref in refs if ref in delivered_claims)
             cited_spans = tuple(ref for ref in refs if ref.startswith("span:"))
             cited_interpretations = tuple(ref for ref in refs if ref in interp_ids)
-            resolved = {*cited_evidence, *cited_findings, *cited_spans, *cited_interpretations}
+            cited_knowledge = tuple(ref for ref in refs if ref in knowledge_ids)
+            resolved = {
+                *cited_evidence, *cited_findings, *cited_spans, *cited_interpretations,
+                *cited_knowledge,
+            }
             item = item.model_copy(update={
                 "evidence_refs": tuple(dict.fromkeys((*item.evidence_refs, *cited_evidence))),
                 "finding_refs": tuple(dict.fromkeys((*item.finding_refs, *cited_findings))),
@@ -675,6 +681,7 @@ def _admit_assessments(
                 "interpretation_refs": tuple(dict.fromkeys(
                     (*item.interpretation_refs, *cited_interpretations)
                 )),
+                "knowledge_refs": tuple(dict.fromkeys((*item.knowledge_refs, *cited_knowledge))),
                 "basis_refs": tuple(ref for ref in refs if ref not in resolved),
             })
 

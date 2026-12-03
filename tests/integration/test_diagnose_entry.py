@@ -2465,6 +2465,8 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     name = action.pop("kind").lower()
                     self.pending_general.append((name, action))
                 name, data = self.pending_general.pop(0)
+                if name in {"read_network", "load_skill"}:
+                    data = data["request"]
                 if name.startswith("update_"):
                     self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
             else:
@@ -2667,6 +2669,8 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     name = action.pop("kind").lower()
                     self.pending_general.append((name, action))
                 name, data = self.pending_general.pop(0)
+                if name in {"read_network", "load_skill"}:
+                    data = data["request"]
                 if name.startswith("update_"):
                     self.semantic_turns = getattr(self, "semantic_turns", 0) + 1
             else:

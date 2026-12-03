@@ -1,10 +1,11 @@
 import pytest
 from pydantic import ValidationError
 
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
-    _compact_schema,
     scoping_native_tools,
 )
 
@@ -23,7 +24,7 @@ def test_schema_compaction_preserves_named_members_and_constraints():
         },
         "required": ["title"], "additionalProperties": False,
     }
-    compact = _compact_schema(source)
+    compact = compact_schema(source)
     assert compact == {
         "properties": {
             "title": {"type": "string", "minLength": 1},
@@ -111,9 +112,11 @@ def test_topology_query_uses_shared_evidence_access():
             "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}}, "max_hops": 3}
     path = scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": goal}, state)
     assert path.request.root.path_goal.max_hops == 3
-    with pytest.raises(ValidationError):
+    with pytest.raises(ModelCallFailed):
         scoping_native_action("query_topology", {"mode": "GET_RELATION_DETAIL"}, state)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ModelCallFailed):
         scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": {"kind": "TOPOLOGICAL"}}, state)
-    with pytest.raises(ValueError, match="operation"):
+    with pytest.raises(ModelCallFailed) as failure:
         scoping_native_action("query_topology", {"operation": "reconstruct_path"}, state)
+    assert failure.value.code == "HOST_BOUND_FIELD"
+    assert failure.value.detail[0]["field_path"] == "operation"

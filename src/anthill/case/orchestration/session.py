@@ -57,6 +57,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationReport,
 )
+from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
@@ -70,6 +71,7 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.capabilities import (
+    READ_BGP_ROUTE,
     CapabilityRegistry,
 )
 from anthill.network.context import NetworkContextView
@@ -278,6 +280,11 @@ class DiagnosisSession:
         )
 
     def current_pairs(self) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
+        return tuple(
+            (claim, finding) for claim, finding, applies in self.current.values() if applies()
+        )
+
+    def refresh_obligations(self) -> None:
         revised: list[JsonValue] = [
             item.model_dump(mode="json")
             for host in self.assignment_hosts
@@ -285,9 +292,6 @@ class DiagnosisSession:
         ]
         if revised:
             self.trace.append("verification_obligations_revised", {"obligations": revised})
-        return tuple(
-            (claim, finding) for claim, finding, applies in self.current.values() if applies()
-        )
 
     def active_evidence_ids(self) -> frozenset[str]:
         return frozenset(
@@ -313,6 +317,63 @@ class DiagnosisSession:
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return False
         return True
+
+    @staticmethod
+    def _pre_policy_view_key(request: ReadRequest) -> tuple[str, str, str, str] | None:
+        peer = request.args.get("peer")
+        if (
+            request.operation != READ_BGP_ROUTE
+            or request.scope.table != "adj_rib_in_pre_policy"
+            or not isinstance(peer, str)
+            or not request.scope.afi_safi
+        ):
+            return None
+        return request.device, request.scope.vrf or "default", request.scope.afi_safi, peer
+
+    def pre_policy_view_status(
+        self, *, permitted: Callable[[ObservationRecord], bool] | None = None,
+    ) -> dict[tuple[str, str, str, str], str]:
+        """Current capabilities derived from attested, committed view observations."""
+        status = {}
+        for row in self.committed_observations:
+            if (
+                row.request is None or (key := self._pre_policy_view_key(row.request)) is None
+                or row.truncated or not (permitted or self.permits_relation_source)(row)
+                or any(
+                    expected is not None and row.payload.get(epoch) != expected
+                    for epoch, expected in self.epochs.model_dump().items()
+                )
+            ):
+                continue
+            if row.normalization_error == "BGP_PRE_POLICY_VIEW_UNAVAILABLE":
+                status[key] = "UNSUPPORTED"
+            elif row.normalization_status == "READY":
+                status[key] = "SUPPORTED"
+        return status
+
+    def network_view_capabilities(
+        self, permitted: Callable[[ObservationRecord], bool] | None = None,
+    ) -> list[dict[str, JsonValue]]:
+        return [
+            {
+                "device": device, "operation": READ_BGP_ROUTE, "table": "adj_rib_in_pre_policy",
+                "vrf": vrf, "afi_safi": family, "peer": peer, "status": status,
+            }
+            for (device, vrf, family, peer), status in list(
+                self.pre_policy_view_status(permitted=permitted).items()
+            )[-12:]
+        ]
+
+    def require_available_network_view(self, request: ReadRequest) -> None:
+        if (
+            (key := self._pre_policy_view_key(request)) is not None
+            and self.pre_policy_view_status().get(key) == "UNSUPPORTED"
+        ):
+            raise UnsupportedCapability(
+                "BGP_PRE_POLICY_VIEW_UNAVAILABLE: the current peer and family require "
+                "inbound soft reconfiguration. Use an authorized post-policy view or compare "
+                "the upstream advertised view with the local RIB and applicable configuration."
+            )
 
     def refresh_projection_evidence(self) -> None:
         if self.store is not None:

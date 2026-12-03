@@ -67,10 +67,10 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1:
-                return tools_reply("read_network", {"request": {
+                return tools_reply("read_network", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
                     "args": {"section": "bgp"}, "purpose": "Review the BGP import policy",
-                }})
+                })
             if hva == 2:
                 [record] = [row for row in payload["context"]["evidence_summary"]
                             if row["fact"].get("kind") == "raw_cli"]

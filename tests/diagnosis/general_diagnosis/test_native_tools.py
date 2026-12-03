@@ -111,7 +111,8 @@ def test_wire_schemas_have_resolvable_references():
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
     ("abstain", {}, "reason", "missing", "required"),
-    ("abstain", {"reason": "x" * 1201}, "reason", "string_too_long", "1200"),
+    ("update_hypotheses", {"hypotheses": [{"ref": "H", "mechanism": "x" * 601}]},
+     "hypotheses[0].mechanism", "string_too_long", "600"),
     ("revise_scope", {"base_revision": -1, "rationale": "test"},
      "base_revision", "greater_than_equal", "0"),
     ("update_hypotheses", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
@@ -154,7 +155,10 @@ async def test_validation_failure_reaches_retry_without_input_values():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                return call("abstain", {"reason": secret * 100, secret: secret})
+                return call("update_hypotheses", {
+                    "hypotheses": [{"ref": "H", "mechanism": secret * 100}],
+                    secret: secret,
+                })
             return call("abstain", {"reason": "Blocked"})
 
     async def dispatch(action):

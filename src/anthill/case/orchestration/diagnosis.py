@@ -78,6 +78,7 @@ from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
+    ContextPack,
 )
 from anthill.contracts.diagnosis import (
     DiagnosisResult,
@@ -184,7 +185,7 @@ async def run_diagnosis(
     symptom_types = {symptom.symptom_type for symptom in session.case.task.goal.symptoms}
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
     scoping = ScopingContext.restore(session)
-    progress = ProgressAndStallTracker(session, lambda: projector.pack())
+    progress = ProgressAndStallTracker(session, lambda: projector.read_relation_projection())
     read_coordinator = DiagnosisReadCoordinator(
         session, progress, read_gateway, persist_material, read_wall_time_seconds,
     )
@@ -208,7 +209,7 @@ async def run_diagnosis(
             device for device in session.scope.observation_targets if session.case.task.can_read(device)
         )
 
-    progress.known_context = progress.trusted_context(projector.pack())
+    progress.known_context = progress.trusted_context()
 
     scoping_runner = ScopingRunner(
         session, projector, progress, read_coordinator, model, probe_gw,
@@ -223,9 +224,7 @@ async def run_diagnosis(
 
     try:
         if session.access is not None:
-            session.access.reasoning_graph = lambda refs: projector.reasoning_graph(
-                projector.pack(), refs=refs,
-            )
+            session.access.reasoning_graph = lambda refs: projector.reasoning_graph(refs=refs)
         await scoping_runner.initialize_scoping()
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
@@ -233,8 +232,13 @@ async def run_diagnosis(
             projector, scoping_runner,
         )
 
+        def prepare_diagnosis_input() -> ContextPack:
+            session.refresh_projection_evidence()
+            session.refresh_obligations()
+            return projector.supervisor_pack()
+
         stop = await GeneralDiagnosisAgent(model).run(
-            context_pack=projector.supervisor_pack,
+            context_pack=prepare_diagnosis_input,
             verify_hypothesis=verification.execute_verification,
             verification_operations=verification_operations,
             revise_scope=actions.review_scope,
@@ -244,6 +248,7 @@ async def run_diagnosis(
             inspect_evidence=actions.inspect_evidence,
             delegate_scoping=scoping_runner.delegate_scoping,
             evidence_input=admission.take_general_evidence,
+            record_tool_arguments=lambda payload: trace.append("native_tool_arguments", payload),
             evidence_delivered=admission.note_general_delivery,
             evidence_retry=admission.retry_general_evidence,
             carry_evidence=admission.carry_general_evidence,

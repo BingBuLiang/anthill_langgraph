@@ -501,7 +501,19 @@ class EpistemicState:
             track.latest_investigation = result
 
     # ------------------------------------------------------------------ #
-    def summary(self) -> EpistemicStateSummary:
+    def summary(
+        self, *, current_answer_basis: Callable[[str], bool] | None = None,
+    ) -> EpistemicStateSummary:
+        questions = tuple(
+            replace(
+                track, disposition="OPEN", disposition_reason="ANSWER_BASIS_NO_LONGER_APPLICABLE",
+                answer=None, answer_basis_refs=(),
+            )
+            if current_answer_basis is not None and track.disposition == "ANSWERED" and not (
+                track.answer_basis_refs and all(current_answer_basis(ref) for ref in track.answer_basis_refs)
+            ) else track
+            for track in self._critical_unknowns.values()
+        )
         # Represent each undirected rivalry once, without changing declaration history.
         rivals: dict[str, set[str]] = {ref: set() for ref in self._hypotheses}
         for ref, track in self._hypotheses.items():
@@ -523,7 +535,7 @@ class EpistemicState:
                     "INCOMPLETE"
                     if track.current.explanation_status == "ADEQUATE" and any(
                         unknown.disposition == "OPEN" and track.ref in unknown.hypothesis_refs
-                        for unknown in self._critical_unknowns.values()
+                        for unknown in questions
                     )
                     else track.current.explanation_status
                 ),
@@ -562,9 +574,7 @@ class EpistemicState:
                 first_revision=track.first_revision,
                 last_revision=track.last_revision,
             )
-            for track in sorted(
-                self._critical_unknowns.values(), key=lambda t: t.ref
-            )
+            for track in sorted(questions, key=lambda t: t.ref)
         )
         return EpistemicStateSummary(
             hypotheses=hypotheses, critical_unknowns=unknowns

@@ -23,6 +23,8 @@ def native_payload(messages: list[dict]) -> dict:
 
 def native_action(action: dict) -> dict:
     name = action["kind"].lower()
+    if name in {"read_network", "load_skill"}:
+        return native_call(name, action["request"])
     return native_call("report" if name == "stop" else name, {
         key: value for key, value in action.items() if key != "kind"
     })

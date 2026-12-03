@@ -1,12 +1,17 @@
 """Shared validation and replay for provider-native function calls."""
 
-from json import loads
+from collections.abc import Callable
+from hashlib import sha256
+from json import JSONDecodeError, loads
 from math import isfinite
 from re import fullmatch
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_json
 
+from anthill.contracts.diagnosis import DiagnosisReadProposal, SkillLoadProposal
+from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
+from anthill.contracts.goals import InspectEvidenceAction
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.validation import schema_issue, validation_detail
 
@@ -57,22 +62,98 @@ def _finite_number(value: str) -> float:
     return number
 
 
-def tool_arguments(call: dict, exposed: set[str]) -> tuple[str, dict]:
+def _remove_json_trailing_commas(raw: str) -> str:
+    """Remove commas before closing delimiters outside strings, without completing JSON."""
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(raw):
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+            result.append(char)
+        elif (char == "," and next((c for c in reversed(result) if not c.isspace()), "")
+              not in {"", "{", "[", ",", ":"}
+              and raw[index + 1:].lstrip().startswith(("}", "]"))):
+            continue
+        else:
+            result.append(char)
+    return "".join(result)
+
+
+_MAX_REPAIR_BYTES = 65_536
+
+
+def _parse_arguments(raw: str) -> object:
+    return loads(raw, object_pairs_hook=_unique_object,
+                 parse_constant=_finite_number, parse_float=_finite_number)
+
+
+def tool_arguments(
+    call: dict, exposed: set[str], *, audit: Callable[[dict], None] | None = None,
+) -> tuple[str, dict]:
     function = call["function"]
     name = function["name"]
     if name not in exposed:
         raise tool_failure("TOOL_NOT_EXPOSED", "function.name", "The tool is unavailable for this turn. Choose an exposed tool.")
+    raw = function["arguments"]
+    original = raw.encode(errors="surrogatepass")
+    repair_attempted = False
+    repaired: bytes | None = None
+    outcome = "PARSED"
     try:
-        arguments = loads(function["arguments"], object_pairs_hook=_unique_object,
-                          parse_constant=_finite_number, parse_float=_finite_number)
-    except ModelCallFailed:
+        try:
+            arguments = _parse_arguments(raw)
+        except JSONDecodeError as exc:
+            arguments = None
+            repair_attempted = len(original) <= _MAX_REPAIR_BYTES
+            if repair_attempted:
+                candidate = _remove_json_trailing_commas(raw)
+                if candidate != raw:
+                    try:
+                        arguments = _parse_arguments(candidate)
+                    except JSONDecodeError:
+                        pass
+                    else:
+                        repaired = candidate.encode(errors="surrogatepass")
+            if repaired is None:
+                raise tool_failure(
+                    "json_invalid", "$",
+                    f"Invalid JSON at line {exc.lineno}, column {exc.colno}. "
+                    "The action was not executed. Resend a complete JSON object matching the "
+                    "exposed tool or choose another available action.",
+                    stage="TOOL_ARGUMENT_VALIDATION",
+                ) from None
+        if not isinstance(arguments, dict):
+            raise tool_failure("ARGUMENT_OBJECT_REQUIRED", "$", "Supply an argument object.",
+                               stage="TOOL_ARGUMENT_VALIDATION")
+    except ModelCallFailed as exc:
+        outcome = exc.code
         raise
     except (ValueError, RecursionError):
-        raise tool_failure("json_invalid", "$", "Supply valid JSON with finite numbers.",
-                           stage="TOOL_ARGUMENT_VALIDATION") from None
-    if not isinstance(arguments, dict):
-        raise tool_failure("ARGUMENT_OBJECT_REQUIRED", "$", "Supply an argument object.",
-                           stage="TOOL_ARGUMENT_VALIDATION")
+        outcome = "json_invalid"
+        raise tool_failure(
+            outcome, "$", "Supply a JSON object with finite numbers and bounded nesting. "
+            "The action was not executed. Correct the arguments or choose an available action.",
+            stage="TOOL_ARGUMENT_VALIDATION",
+        ) from None
+    finally:
+        if audit is not None:
+            audit({
+                "tool": name, "call_id": call["id"], "parse_outcome": outcome,
+                "argument_bytes": len(original), "argument_sha256": sha256(original).hexdigest(),
+                "repair_attempted": repair_attempted,
+                "repair_kind": "TRAILING_COMMA" if repaired is not None else None,
+                "repaired_argument_bytes": len(repaired) if repaired is not None else None,
+                "repaired_argument_sha256": sha256(repaired).hexdigest() if repaired is not None else None,
+            })
     return name, arguments
 
 
@@ -136,13 +217,67 @@ def function_tool(name: str, model: type[BaseModel], description: str, *bound_fi
     }}
 
 
+def compact_schema(value: object, *, named_members: bool = False):
+    """Trim presentation text while preserving schema constraints and field names."""
+    if isinstance(value, list):
+        return [compact_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            item if not named_members and key in {"default", "const", "enum"}
+            else compact_schema(item, named_members=not named_members and key in {
+                "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+            })
+        )
+        for key, item in value.items()
+        if named_members or key not in {"title", "examples"}
+    }
+
+
+_BASE_TOOLS = {
+    "read_network": (
+        DiagnosisReadProposal, "Read an authorized device and operation. Use refresh_reason only when a fresh sample is needed.",
+    ),
+    "load_skill": (SkillLoadProposal, "Discover or load a relevant skill."),
+    "inspect_evidence": (InspectEvidenceAction, "Inspect authorized evidence or query the reasoning graph."),
+    "query_topology": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
+}
+
+
+def base_native_tool(name: str) -> dict:
+    model, description = _BASE_TOOLS[name]
+    bound = {"query_topology": ("operation",), "inspect_evidence": ("kind",)}.get(name, ())
+    tool = function_tool(name, model, description, *bound)
+    schema = compact_schema(tool["function"]["parameters"])
+    if name == "query_topology":
+        schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."
+    if name == "read_network":
+        schema["$defs"]["ReadScope"]["description"] = "Optional VRF, address family and table or view."
+    tool["function"]["parameters"] = schema
+    return tool
+
+
+def base_native_request(name: str, arguments: dict):
+    model, _ = _BASE_TOOLS[name]
+    if name == "query_topology":
+        return EvidenceAction(validate_arguments(QueryTopologyAction, arguments, operation=name))
+    if name == "inspect_evidence":
+        action = validate_arguments(InspectEvidenceAction, arguments, kind="INSPECT_EVIDENCE")
+        if action.request.operation == "query_topology":
+            raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Call query_topology directly.")
+        return action.request
+    return validate_arguments(model, arguments)
+
+
 def tool_result(call_id: str, result: dict) -> dict:
     return {"role": "tool", "tool_call_id": call_id, "content": to_json(result).decode()}
 
 
-def error_result(exc: ModelCallFailed) -> dict:
+def error_result(exc: ModelCallFailed, *, tool: str | None = None) -> dict:
     return {"status": "REJECTED", "code": exc.code, "stage": exc.stage,
-            "retryable": exc.retryable, "detail": list(exc.detail)}
+            "retryable": exc.retryable, "detail": list(exc.detail),
+            **({"tool": tool, "executed": False} if tool is not None else {})}
 
 
 

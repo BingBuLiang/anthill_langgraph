@@ -195,7 +195,7 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
     assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
     assert issue["detail"][0]["field_path"] == "claims[0].claim"
     assert second_payload[-2]["tool_call_id"] == "fixture-call"
-    (failure_event, failure), (plan_event, plan) = planner.events
+    (failure_event, failure), (plan_event, plan) = [row for row in planner.events if row[0] != "native_tool_arguments"]
     assert failure_event == "verification_model_failure"
     assert failure["decision"] == "CORRECT_SCHEMA"
     assert plan_event == "verification_plan"
@@ -239,7 +239,7 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
 
     # 默认“首次 + 1 次纠正”= 恰 2 次调用；不再无界。
     assert model.calls == 2
-    assert [row["decision"] for _, row in planner.events] == [
+    assert [row["decision"] for kind, row in planner.events if kind == "verification_model_failure"] == [
         "CORRECT_SCHEMA", "REPEATED_SCHEMA_ERROR",
     ]
 
@@ -296,7 +296,7 @@ async def test_invalid_function_arguments_are_retried() -> None:
     planner = build_planner(model, *harness())
     assert (await _propose_once(planner)).kind == "EVALUATE"
     assert model.calls == 2
-    assert planner.events[0][1]["detail"][0]["error_type"] == "duplicate_json_key"
+    assert next(row for kind, row in planner.events if kind == "verification_model_failure")["detail"][0]["error_type"] == "duplicate_json_key"
 
 
 async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
@@ -339,9 +339,9 @@ def test_negative_retries_are_rejected() -> None:
     ),
     (
         [
-            {"action": {"kind": "READ_NETWORK", "request": {}}},
-            {"action": {"kind": "READ_NETWORK", "request": {"purpose": "Observation"}}},
-            {"action": {"kind": "READ_NETWORK", "request": {"operation": "ABC"}}},
+            {"action": {"kind": "READ_NETWORK"}},
+            {"action": {"kind": "READ_NETWORK", "purpose": "Observation"}},
+            {"action": {"kind": "READ_NETWORK", "operation": "ABC"}},
             {"action": {"kind": "STOP", "reason": "Beyond hard bound."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA", "ATTEMPT_LIMIT"],
@@ -355,12 +355,12 @@ def test_negative_retries_are_rejected() -> None:
     ),
     (
         [
-            {"action": {"kind": "READ_NETWORK", "request": {
+            {"action": {"kind": "READ_NETWORK",
                 "device": "CE", "operation": READ_BGP_ROUTE, "purpose": "Investigate.",
-            }, "sampling_intent": "STATE_CHANGE"}},
-            {"action": {"kind": "READ_NETWORK", "request": {
+                "scope": {"unknown_scope_field": "value"}}},
+            {"action": {"kind": "READ_NETWORK",
                 "device": "CE", "operation": READ_BGP_ROUTE, "purpose": "Investigate.",
-            }, "investigation_refs": ["premise:existing"], "material_gap": "Explain evidence gap."}},
+                "investigation_refs": ["premise:existing"]}},
             {"action": {"kind": "STOP", "reason": "Legal stop."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],
@@ -499,7 +499,7 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
     assert payload["allowed_operations"] == sorted(assignment.allowed_operations)
 
 
-def test_general_feedback_preserves_complete_assessment_records():
+def test_general_feedback_projects_only_current_assessment_records():
     from anthill.contracts.goals import AssessmentPremise, AssessmentRecord, VerificationReport
     from anthill.diagnosis.general_diagnosis.supervisor import _compact_verification_feedback
 
@@ -519,10 +519,10 @@ def test_general_feedback_preserves_complete_assessment_records():
     before = report.model_dump(mode="json")
     projected = _compact_verification_feedback(report)
     assert [row["assessment_id"] for row in projected["accepted_assessments"]] == [
-        row.assessment_id for row in records
+        row.assessment_id for row in records[:2]
     ]
     assert [row["proposal"] for row in projected["accepted_assessments"]] == [
-        row.proposal.model_dump(mode="json") for row in records
+        row.proposal.model_dump(mode="json", exclude_defaults=True) for row in records[:2]
     ]
     assert projected["current_assessment_refs"] == ["a0", "a1"]
     assert report.model_dump(mode="json") == before

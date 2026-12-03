@@ -130,7 +130,7 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
                 direct["requires_premise_refs"] = ["assessments[0]"]
                 local = {
                     "statement": "A route was observed on CE.", "assessment": "SUPPORTED",
-                    "evidence_refs": [self.evidence_id], "explanation": "The active route is present.",
+                    "basis_refs": [self.evidence_id], "explanation": "The active route is present.",
                 }
                 assessments = [local, direct]
             else:
@@ -362,7 +362,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
             if general == 3:
                 report = payload["feedback"]
                 assert report["agent_assessment"]["status"] == final_state
-                assert report["evidence_refs"] == [source_id]
+                assert report["accepted_assessments"][0]["provenance_only"]["evidence_refs"] == [source_id]
                 assert report["stop_reason"] == "AGENT_STOPPED"
                 assert report["decision_impact"] == "Check the CE import configuration next."
                 assert payload["context_pack"]["reasoning_graph"]["nodes"]

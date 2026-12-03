@@ -442,6 +442,7 @@ class AssessmentPremise(StrictModel):
     causal_link: CausalLinkProposal | None = None
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    unresolved_conditions: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
     @model_validator(mode="after")
     def unique_refs(self) -> Self:
@@ -486,6 +487,7 @@ class DirectAssessment(StrictModel):
     causal_link: CausalLinkProposal | None = None
     explanation: ProposalText
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    unresolved_conditions: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
 class AssessmentRecord(StrictModel):
@@ -520,46 +522,14 @@ class VerificationReferenceIssue(StrictModel):
     reference_source: Ref
 
 
-class InvestigationOutcome(StrictModel):
-    observation: ProposalText
-    impact: ProposalText
-
-
-class _ReadInvestigationAction[Request: (DiagnosisReadProposal, CliReadProposal)](StrictModel):
-    request: Request
-    sampling_intent: Literal["TIME_SERIES", "STATE_CHANGE", "CONFLICT"] | None = None
-    material_gap: ProposalText | None = None
-    expected_outcomes: tuple[InvestigationOutcome, ...] = Field(default=(), max_length=4)
-
-    @model_validator(mode="after")
-    def validate_investigation(self) -> Self:
-        if self.sampling_intent and not self.request.refresh_reason:
-            raise PydanticCustomError(
-                "verification_sampling_requires_refresh",
-                "A sampling intent requires a refresh reason", {"field": "request.refresh_reason"},
-            )
-        if self.sampling_intent and (
-            self.material_gap or self.expected_outcomes
-        ):
-            if (
-                not self.material_gap or len(self.expected_outcomes) < 2
-                or len({item.observation.strip() for item in self.expected_outcomes}) < 2
-                or len({item.impact.strip() for item in self.expected_outcomes}) < 2
-            ):
-                raise PydanticCustomError(
-                    "verification_investigation_distinct_outcomes",
-                    "Describe the material gap and at least two distinct outcomes",
-                    {"field": "expected_outcomes"},
-                )
-        return self
-
-
-class ReadNetworkAction(_ReadInvestigationAction[DiagnosisReadProposal]):
+class ReadNetworkAction(StrictModel):
     kind: Literal["READ_NETWORK"]
+    request: DiagnosisReadProposal
 
 
-class ReadCliAction(_ReadInvestigationAction[CliReadProposal]):
+class ReadCliAction(StrictModel):
     kind: Literal["READ_CLI"]
+    request: CliReadProposal
 
 
 class InspectEvidenceAction(StrictModel):
@@ -630,16 +600,11 @@ class ScopingProposal(StrictModel):
 
 class RequestDiscoveryAction(ScopingProposal):
     kind: Literal["REQUEST_DISCOVERY"]
-    expected_result: ProposalText = Field(max_length=600)
-
-
-class InterpretGoalAction(GoalAnalysis):
-    kind: Literal["INTERPRET_GOAL"]
 
 
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
-    | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction | InterpretGoalAction
+    | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction
     | RequestDiscoveryAction,
     Field(discriminator="kind"),
 ]

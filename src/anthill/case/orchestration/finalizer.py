@@ -384,6 +384,7 @@ def finalize_diagnosis(
             "status": status.value,
             "stop_code": stop.code,
             **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
+            **({"interaction_error": stop.interaction_error} if stop.interaction_error else {}),
             "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": consecutive_rejections,

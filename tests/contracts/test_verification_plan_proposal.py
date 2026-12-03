@@ -72,27 +72,13 @@ def test_invalid_turns(raw) -> None:
 
 
 @pytest.mark.parametrize("read", [NETWORK, CLI])
-def test_read_local_investigation_constraints(read) -> None:
-    outcomes = [
-        {"observation": "up", "impact": "supports"},
-        {"observation": "down", "impact": "refutes"},
-    ]
-    valid = {
-        **read, "request": {**read["request"], "refresh_reason": "Compare time samples"},
-        "sampling_intent": "TIME_SERIES", "material_gap": "Unknown peer state",
-        "expected_outcomes": outcomes,
-    }
-    VerificationTurnProposal.model_validate({"action": valid})
-    for action in (
-        {**valid, "request": read["request"]},
-        {**valid, "request": {**valid["request"], "purpose": ""}},
-        {**valid, "material_gap": None},
-        {**valid, "expected_outcomes": [outcomes[0]] * 2},
-        {**valid, "expected_outcomes": [outcomes[0], {**outcomes[1], "impact": "supports"}]},
-        {**valid, "expected_outcomes": outcomes * 3},
-    ):
-        with pytest.raises(ValidationError):
-            VerificationTurnProposal.model_validate({"action": action})
+def test_read_refresh_requires_a_non_empty_reason_when_given(read):
+    action = {**read, "request": {**read["request"], "refresh_reason": "Compare time samples"}}
+    VerificationTurnProposal.model_validate({"action": action})
+    with pytest.raises(ValidationError):
+        VerificationTurnProposal.model_validate({
+            "action": {**read, "request": {**read["request"], "refresh_reason": ""}},
+        })
 
 
 @pytest.mark.parametrize("form", ["AssessmentPremise", "DirectAssessment"])

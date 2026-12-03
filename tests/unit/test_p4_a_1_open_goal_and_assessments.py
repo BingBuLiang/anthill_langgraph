@@ -689,7 +689,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
                         {
                             "statement": "CE eth0 MTU is 1500.",
                             "assessment": "SUPPORTED",
-                            "span_refs": ["span:ce-mtu"],
+                            "basis_refs": ["span:ce-mtu"],
                             "addresses_refs": ["h-mtu"],
                             "explanation": "Grounded in span:ce-mtu.",
                         }
@@ -738,7 +738,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     schema = next(row["parameters"] for row in seen_schemas if row["name"] == "evaluate")
     assert "assessments" in schema["properties"]
     assert "kind" not in schema["properties"]
-    assert "span_refs" in schema["$defs"]["AssessmentPremise"]["properties"]
+    assert "basis_refs" in schema["$defs"]["EvaluationIntent"]["properties"]
     assert report.open_assessment_status == "ADMITTED"
     assert len(report.accepted_assessments) == 1
     assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"

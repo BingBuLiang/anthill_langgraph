@@ -13,9 +13,6 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from anthill.contracts.evidence_access import (
-    QueryTopologyAction,
-)
 from anthill.contracts.scoping import (
     ScopingInspectEvidence,
     ScopingLoadSkill,
@@ -24,7 +21,9 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
 )
 
-from anthill.diagnosis.agents.native_tools import function_tool
+from anthill.diagnosis.agents.native_tools import (
+    base_native_request, base_native_tool, compact_schema, function_tool,
+)
 
 
 @dataclass(frozen=True)
@@ -72,24 +71,6 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
-def _compact_schema(value: Any, *, named_members: bool = False) -> Any:
-    """Remove presentation-only metadata while preserving all schema constraints."""
-    if isinstance(value, list):
-        return [_compact_schema(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    return {
-        key: (
-            item if not named_members and key in {"default", "const", "enum", "examples"}
-            else _compact_schema(item, named_members=not named_members and key in {
-                "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-            })
-        )
-        for key, item in value.items()
-        if named_members or key not in {"title", "examples"}
-    }
-
-
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -97,26 +78,27 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        schema = function_tool(name, model, description, "kind")["function"]["parameters"]
-        if name in {"read_network", "read_cli"}:
-            devices = availability.device_operations
+        if name in {"read_network", "load_skill", "inspect_evidence"}:
+            tool = base_native_tool(name)
             if name == "read_network":
-                devices = {device: ops for device, ops in devices.items() if ops}
-                schema["properties"]["operation"]["enum"] = sorted(set().union(*devices.values()))
+                properties = tool["function"]["parameters"]["properties"]
+                devices = {device: ops for device, ops in availability.device_operations.items() if ops}
+                properties["operation"]["enum"] = sorted(set().union(*devices.values()))
+                properties["device"]["enum"] = sorted(devices)
+            definitions.append(tool)
+            continue
+        schema = function_tool(name, model, description, "kind")["function"]["parameters"]
+        if name == "read_cli":
+            devices = availability.device_operations
             if name == "read_cli" and availability.cli_devices is not None:
                 devices = {device: ops for device, ops in devices.items()
                            if device in availability.cli_devices}
             schema["properties"]["device"]["enum"] = sorted(devices)
         definitions.append({"type": "function", "function": {
-            "name": name, "description": description, "parameters": _compact_schema(schema),
+            "name": name, "description": description, "parameters": compact_schema(schema),
         }})
     if "query_topology" in enabled:
-        schema = QueryTopologyAction.model_json_schema()
-        schema["properties"].pop("operation")
-        definitions.append({"type": "function", "function": {
-            "name": "query_topology", "description": QueryTopologyAction.__doc__,
-            "parameters": _compact_schema(schema),
-        }})
+        definitions.append(base_native_tool("query_topology"))
     return definitions
 
 
@@ -132,17 +114,13 @@ def scoping_native_action(
         raise ValueError(f"Scoping tool unavailable: {name}")
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
-    if name == "query_topology":
-        if "operation" in arguments:
-            raise ValueError("operation is supplied by the host")
-        request = QueryTopologyAction.model_validate({**arguments, "operation": name})
-        return ScopingInspectEvidence.model_validate({
-            "kind": "INSPECT_EVIDENCE", "request": request.model_dump(),
-        })
-    request = arguments.get("request")
-    if name == "inspect_evidence" and isinstance(request, dict) and request.get("operation") == "query_topology":
-        raise ValueError("Call query_topology directly")
+    if name in {"query_topology", "inspect_evidence"}:
+        return ScopingInspectEvidence(
+            kind="INSPECT_EVIDENCE", request=base_native_request(name, dict(arguments)),
+        )
     kind = _TOOLS[name][0]
+    if name in {"read_network", "load_skill"}:
+        arguments = base_native_request(name, dict(arguments)).model_dump()
     action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
     if name in {"read_network", "read_cli"}:
         device = action.device

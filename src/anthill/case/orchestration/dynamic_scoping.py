@@ -28,6 +28,7 @@ from anthill.contracts.scoping import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
     argument_failure,
+    compact_schema,
     error_result,
     exposed_tools,
     tool_arguments,
@@ -39,7 +40,6 @@ from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_deliv
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
-    _compact_schema,
     scoping_native_action,
     scoping_native_tools,
 )
@@ -48,10 +48,16 @@ from anthill.network.frr import READ_LLDP_NEIGHBORS
 
 
 def _scoping_context_view(context: ContextPack) -> dict:
-    view = context.model_dump(mode="json", exclude_defaults=True)
+    view = context.model_dump(mode="json", exclude_defaults=True, exclude={
+        "hypothesis_lineage": True,
+        "epistemic_state": {
+            "hypotheses": {"__all__": {"audits", "revisions"}},
+            "critical_unknowns": {"__all__": {"questions"}},
+        },
+    })
     for capability in view.get("available_capabilities", []):
         if "parameters" in capability:
-            capability["parameters"] = _compact_schema(capability["parameters"])
+            capability["parameters"] = compact_schema(capability["parameters"])
     # This host bookkeeping stage does not describe the Scoping assignment.
     view.pop("budget_stage", None)
     network = view.get("network_context", {})
@@ -283,6 +289,7 @@ async def investigate_structure(
     check_retry: Callable[[], None] = lambda: None,
     charge_model_call: Callable[[], None] | None = None,
     remaining_reads: Callable[[], int] | None = None,
+    current_read_operations: Callable[[], dict[str, list[str]]] | None = None,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
@@ -513,7 +520,12 @@ async def investigate_structure(
                 messages.append(assistant)
                 exposed = exposed_tools(tools)
                 try:
-                    parsed = [tool_arguments(call, exposed) for call in calls_in_response]
+                    parsed = [tool_arguments(
+                        call, exposed,
+                        audit=lambda data: audit("native_tool_arguments", {
+                            "invocation": invocation, **data,
+                        }),
+                    ) for call in calls_in_response]
                     if any(name == "return_result" for name, _ in parsed[:-1]):
                         raise tool_failure(
                             "REPORT_MUST_BE_LAST", "tool_calls", "Put the Scoping report last in the batch.",
@@ -560,8 +572,10 @@ async def investigate_structure(
             if seconds() <= 0:
                 return None, "SCOPING_DEADLINE", calls
             tool_id = tool_call["id"]
-            context = pack()
-            operations = context.authorized_investigation.get("network_read_operations_by_device", {})
+            operations = (
+                current_read_operations() if current_read_operations is not None
+                else context.authorized_investigation.get("network_read_operations_by_device", {})
+            )
             reads_left = reads_available()
             accesses_left = min(
                 access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
@@ -593,7 +607,8 @@ async def investigate_structure(
                 schema = next(tool["function"]["parameters"] for tool in tools
                               if tool["function"]["name"] == name)
                 failure = (
-                    argument_failure(exc, schema) if isinstance(exc, ValidationError)
+                    exc if isinstance(exc, ModelCallFailed)
+                    else argument_failure(exc, schema) if isinstance(exc, ValidationError)
                     else tool_failure("TOOL_NOT_ADMITTED", "$", "Check current Scoping permissions.",
                                       stage="HOST_ADMISSION")
                 )

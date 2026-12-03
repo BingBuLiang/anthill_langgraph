@@ -52,7 +52,7 @@ Retrieve relevant excerpts of existing captures rather than repeating network re
 
 Ground assessments in delivered, applicable evidence and evidence-grounded claims. An evidence reference, successful command, or capture alone does not establish its contents or the requested network state.
 
-When citing a delivered raw-CLI window in an assessment's basis_refs, use its exact receipt_id from delivered_windows, not an observation ID or a guessed reference. If no material has been delivered for an initial UNDETERMINED assessment, leave basis_refs empty; do not invent a basis. Other delivered evidence, Findings, and retained spans remain citable through their applicable reference fields.
+Use `basis_refs` for delivered Evidence, Findings, retained spans and exact receipt IDs from delivered windows. An observation ID cannot stand for its raw text. For an ungrounded UNDETERMINED assessment, leave the basis empty. Use `statement` for a local proposition, `premise_ref` to revise an admitted premise, or omit both to assess the assigned Goal. A local proposition can have its own causal scope. Record what remains unresolved under `unresolved_conditions`.
 
 Respect evidence scope, semantics, coverage, time, and version. Do not assume independently collected observations are synchronized.
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
+from collections.abc import Callable
+
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.native_tools import (
+    base_native_request,
+    base_native_tool,
+    compact_schema,
     exposed_tools,
     function_tool,
     referenced_definitions,
@@ -31,7 +35,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     VerifyFormalAction,
     VerifyOpenAction,
 )
-from anthill.diagnosis.scoping.native_tools import _compact_schema
 
 _UPDATES = {
     "update_hypotheses": "hypotheses",
@@ -75,6 +78,12 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     names = set(_ACTIONS)
     if payload.get("final_turn"):
         names &= {"conclude", "abstain"}
+        readiness = decision.get("conclusion_readiness")
+        if readiness is not None and not any(
+            row.get("e_gate") == "SATISFIED" and not row.get("unresolved_necessary_conditions")
+            for row in readiness.values()
+        ):
+            names.discard("conclude")
     if not payload.get("formal_verification_operations"):
         names.discard("verify_formal")
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
@@ -87,9 +96,12 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     result = []
     if not payload.get("final_turn"):
         if payload.get("context_pack", {}).get("evidence_access_options", {}).get("available"):
-            result.append(function_tool("query_topology", QueryTopologyAction, QueryTopologyAction.__doc__, "operation"))
+            result.append(base_native_tool("query_topology"))
     for name, model in _ACTIONS.items():
         if name not in names:
+            continue
+        if name in {"read_network", "load_skill", "inspect_evidence"}:
+            result.append(base_native_tool(name))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
         action_schema = function_tool(name, model, description, "kind")["function"]["parameters"]
@@ -99,7 +111,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             action_schema["properties"][field].pop("default", None)
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
-        parameters = _strip_descriptions(_compact_schema(action_schema))
+        parameters = _strip_descriptions(compact_schema(action_schema))
         if name == "update_hypotheses":
             rationale = parameters["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
             rationale["description"] = (
@@ -118,18 +130,18 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     return result
 
 
-def diagnosis_native_action(message: dict, tools: list[dict]) -> DiagnosisAction:
+def diagnosis_native_action(
+    message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
+) -> DiagnosisAction:
     """Parse one action for Host admission."""
     calls = tool_calls(message)
     if len(calls) != 1:
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one diagnosis tool.")
-    name, args = tool_arguments(calls[0], exposed_tools(tools))
+    name, args = tool_arguments(calls[0], exposed_tools(tools), audit=audit)
     if name == "query_topology":
-        request = validate_arguments(QueryTopologyAction, args, operation=name)
-        return InspectEvidenceDiagnosisAction(request=EvidenceAction(request))
-    if name == "inspect_evidence" and isinstance(args.get("request"), dict):
-        if args["request"].get("operation") == "query_topology":
-            raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Call query_topology directly.")
+        return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
+    if name in {"read_network", "load_skill", "inspect_evidence"}:
+        return _ACTIONS[name](request=base_native_request(name, args))
     action = validate_arguments(_ACTIONS[name], args, kind=name.upper())
     if field := _UPDATES.get(name):
         rows = getattr(action, field)

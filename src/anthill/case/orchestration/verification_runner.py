@@ -875,10 +875,12 @@ class _VerificationAssignmentSession:
             )
             self.verifier_access.reasoning_graph = lambda refs: (
                 self.runner.projector.reasoning_graph(
-                    self.verifier_pack(),
                     refs=refs,
                     assignment=self.assignment,
                     host=self.host,
+                    material=self.visible_evidence(),
+                    visible_spans=self.verifier_access.spans(),
+                    visible_findings=tuple(finding for _, finding in self.verifier_findings()),
                 )
             )
         discard_feedback = (
@@ -1028,7 +1030,6 @@ class _VerificationAssignmentSession:
 
     def visible_evidence(self) -> tuple[EvidenceRecord, ...]:
         session = self.runner.session
-        session.refresh_projection_evidence()
         observations = {
             row.observation_id
             for row in self.visible_rows()
@@ -1145,7 +1146,6 @@ class _VerificationAssignmentSession:
         now: datetime,
     ) -> AssessmentContext:
         session = self.runner.session
-        session.refresh_projection_evidence()
         applicable = (
             session.case.case_id == self.goal.case_id
             and session.case.task.revision == self.assignment.granted_scope.task_contract_revision
@@ -1379,6 +1379,13 @@ class _VerificationAssignmentSession:
             row.finding.finding_id: row.claim for row in result.finding_summary
         }
         delegated = self.runner.projector.current_epistemic()
+        assigned_refs = set(self.goal.hypothesis_refs)
+        relevant_refs = assigned_refs | {
+            row.ref for row in delegated.hypotheses if assigned_refs.intersection(row.alternative_to)
+        } | {
+            ref for row in delegated.hypotheses if row.ref in assigned_refs
+            for ref in row.alternative_to
+        }
         result = result.model_copy(
             update={
                 "epistemic_state": delegated.model_copy(
@@ -1391,14 +1398,15 @@ class _VerificationAssignmentSession:
                                 rationale=row.rationale,
                                 evidence_assessment=row.evidence_assessment,
                                 last_revision=row.last_revision,
+                                unresolved_preconditions=row.unresolved_preconditions,
                                 alternative_to=tuple(
                                     ref
                                     for ref in row.alternative_to
-                                    if ref in self.goal.hypothesis_refs
+                                    if ref in relevant_refs
                                 ),
                             )
                             for row in delegated.hypotheses
-                            if row.ref in self.goal.hypothesis_refs
+                            if row.ref in relevant_refs
                         ),
                         "critical_unknowns": (),
                     }
@@ -1407,6 +1415,11 @@ class _VerificationAssignmentSession:
         )
         return result.model_copy(
             update={
+                "authorized_investigation": {
+                    "network_view_capabilities": session.network_view_capabilities(
+                        lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
+                    ),
+                },
                 "reasoning_graph": (
                     self.runner.projector.reasoning_graph(result, assignment=self.assignment)
                     if session.completed_assessments
@@ -1477,37 +1490,34 @@ class _VerificationAssignmentSession:
             gateway = self.runner.read_coordinator.read_gateway(
                 session.case, observations, self.verifier_role
             )
-            context = self.verifier_pack()
+            session.refresh_projection_evidence()
             seconds = self.verifier_seconds()
             if isinstance(action, ReadCliAction):
                 admitted = admit_cli_read(
                     case=session.case,
                     proposal=action.request,
-                    context=context,
                     hypothesis_refs=self.goal.hypothesis_refs,
                     budget=None,
                     gateway=gateway,
                     observations=observations,
                     remaining_seconds=seconds,
-                    raw_reads={},
                     task_ref=self.assignment.assignment_ref,
                 )
             else:
                 admitted = admit_diagnosis_read(
                     case=session.case,
                     proposal=action.request,
-                    context=context,
+                    visible_evidence_ids={row.evidence_id for row in self.visible_evidence()},
                     hypothesis_refs=self.goal.hypothesis_refs,
                     budget=None,
                     gateway=gateway,
                     observations=observations,
                     remaining_seconds=seconds,
-                    read_evidence={},
-                    active_evidence_ids=session.active_evidence_ids(),
                     task_ref=self.assignment.assignment_ref,
                 )
             if not self.host.permits_observation(self.assignment, admitted.request):
                 raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+            session.require_available_network_view(admitted.request)
             key = diagnosis_read_key(admitted.request, session.epochs)
             if session.store is not None:
                 with session.store.transaction(write=False) as tx:
@@ -1568,17 +1578,6 @@ class _VerificationAssignmentSession:
                         }
                     )
                     return self.verifier_feedback
-                conflict_inquiry = (
-                    action.sampling_intent == "CONFLICT"
-                    and bool(action.material_gap)
-                    and bool(action.expected_outcomes)
-                )
-                if action.sampling_intent not in {"TIME_SERIES", "STATE_CHANGE"} and (
-                    not conflict_inquiry
-                ):
-                    raise ContractViolation(
-                        "REFRESH_REQUIRES_TEMPORAL_PLAN_OR_EXPLICIT_CONFLICT_INQUIRY",
-                    )
                 if key in self.refreshed_queries:
                     raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
             elif key in self.attempted_queries and (source is None or fresh):
@@ -1617,11 +1616,7 @@ class _VerificationAssignmentSession:
                 "goal_id": self.goal.goal_id,
                 "request": admitted.request.model_dump(mode="json"),
                 "purpose": read.purpose,
-                "sampling_intent": action.sampling_intent,
-                "material_gap": action.material_gap,
-                "expected_outcomes": [
-                    row.model_dump(mode="json") for row in action.expected_outcomes
-                ],
+                "refresh_reason": read.refresh_reason,
             },
         )
         await self.runner.read_coordinator.commit_read(
@@ -1687,6 +1682,7 @@ class _VerificationAssignmentSession:
 
     def authorize_verifier_model_call(self) -> None:
         self.check_verifier_dispatch()
+        self.runner.session.refresh_projection_evidence()
         if self.host.remaining_budget(self.assignment).get(BudgetResource.LLM_CALL.value, 0) <= 0:
             raise BudgetExceeded(BudgetResource.LLM_CALL.value)
 

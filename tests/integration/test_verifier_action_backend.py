@@ -217,9 +217,9 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
 async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch):
     import httpx
 
-    from anthill.contracts.goals import EvaluateAction, StopAction
+    from anthill.contracts.goals import StopAction
     from anthill.diagnosis.agents.native_tools import function_tool, tool_arguments, tool_calls
-    from anthill.diagnosis.hypothesis_verification.native_tools import verification_native_action
+    from anthill.diagnosis.hypothesis_verification.native_tools import EvaluationBatch, verification_native_action
     from native_tool_fixture import native_call
     from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
@@ -258,7 +258,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
     )
     tools = [
-        function_tool("evaluate", EvaluateAction, "Submit assessments.", "kind"),
+        function_tool("evaluate", EvaluationBatch, "Submit assessments."),
         function_tool("report", StopAction, "Return a report.", "kind"),
     ]
     response = await model.propose_tools(
@@ -272,17 +272,16 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     assert "response_format" not in request
     schemas = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
     evaluate = schemas["evaluate"]["$defs"]
-    for form in ("AssessmentPremise", "DirectAssessment"):
-        assert evaluate[form]["properties"]["assessment"]["enum"] == states
+    assert evaluate["EvaluationIntent"]["properties"]["assessment"]["enum"] == states
     prompt = request["messages"][0]["content"]
     assert all(f"**{state}**" in prompt for state in states)
     assert "assessment" in schemas["report"]["properties"]
     for old_field in ("necessity", "alternative_group", "coverage_explanation"):
-        assert old_field not in evaluate["AssessmentPremise"]["properties"]
+        assert old_field not in evaluate["EvaluationIntent"]["properties"]
 
 
 async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_state(monkeypatch):
-    from anthill.contracts.goals import GoalAssessment, VerificationReport
+    from anthill.contracts.goals import AssessmentPremise, AssessmentRecord, GoalAssessment, VerificationReport
     from anthill.diagnosis.agents.registry import AgentRoleRegistry
     from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
@@ -319,12 +318,24 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
         status="SUPPORTED", plan_revision=1, basis_assessment_refs=("assess:1",),
         explanation="The captured table contains the route.", limitations=("CE only",),
     )
+    from datetime import UTC, datetime
+
+    record = AssessmentRecord(
+        assessment_id="assess:1", goal_id=assessment.goal_id, case_id=assessment.case_id,
+        assignment_ref=assessment.assignment_ref, producer_ref=assessment.assignment_ref,
+        case_revision=1, scope_revision=0, admitted_at=datetime(2026, 12, 2, tzinfo=UTC),
+        proposal=AssessmentPremise(
+            statement=assessment.statement, assessment="SUPPORTED", explanation=assessment.explanation,
+            evidence_refs=("ev:route",),
+        ),
+    )
     feedback = VerificationReport(
         case_id=assessment.case_id, goal_id=assessment.goal_id,
         assignment_ref=assessment.assignment_ref, status="UNRESOLVED",
         answer=assessment.explanation, decision_impact="Check another hop",
         goal_question=assessment.statement, stop_reason="AGENT_STOPPED", rounds=2,
         evidence_refs=("ev:route",), agent_assessment=assessment,
+        accepted_assessments=(record,), current_assessment_refs=(record.assessment_id,),
     )
     monkeypatch.setattr(openai, "AsyncOpenAI", Client)
     role = AgentRoleRegistry.from_package().blueprint("diagnosis.general")
@@ -358,6 +369,6 @@ async def test_general_wire_receives_verification_basis_and_uses_own_hypothesis_
     assert delivered["decision_input"]["hypotheses"] == [{"ref": "H1"}]
     assert delivered["feedback"]["goal_question"] == assessment.statement
     assert delivered["feedback"]["status"] == "UNRESOLVED"
-    assert delivered["feedback"]["evidence_refs"] == ["ev:route"]
+    assert delivered["feedback"]["accepted_assessments"][0]["provenance_only"] == {"evidence_refs": ["ev:route"]}
     assert delivered["feedback"]["agent_assessment"]["status"] == "SUPPORTED"
     assert delivered["feedback"]["agent_assessment"]["limitations"] == ["CE only"]

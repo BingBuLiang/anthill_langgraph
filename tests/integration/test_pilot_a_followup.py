@@ -293,12 +293,12 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             pack = payload["context_pack"]
             target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
             if rev == 0:
-                return native_call("read_network", {"request": {
+                return native_call("read_network", {
                     "device": "CE", "operation": "READ_BGP_ROUTE",
                     "scope": {key: target[key] for key in ("vrf", "afi_safi", "table")},
                     "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
                     "purpose": "Check CE's local route for the destination.",
-                }})
+                })
             [record] = pack["evidence_summary"]
             ref = record["evidence_id"]
             if rev == 1:

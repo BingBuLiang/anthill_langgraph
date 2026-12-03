@@ -7,10 +7,11 @@ from time import monotonic
 
 from pydantic import JsonValue
 
-from anthill.case.context_pack import build_context_pack
+from anthill.case.context_pack import _epoch_match, build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
+    independent_assessment_refs,
 )
 from anthill.case.orchestration.epistemic_state import (
     project_hypothesis_basis,
@@ -44,6 +45,7 @@ from anthill.contracts.errors import (
     ContractViolation,
 )
 from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.explanation import DiagnosisDecisionInput, ExplanationGraphSummary
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -174,7 +176,6 @@ class DiagnosisContextProjector:
 
     def read_relation_projection(self) -> RelationProjection:
         session = self.session
-        session.refresh_projection_evidence()
         return self.structural_projection(
             session.current_pairs(),
             devices=frozenset(device for device in session.scope.observation_targets if session.case.task.can_read(device)),
@@ -252,29 +253,63 @@ class DiagnosisContextProjector:
 
     def reasoning_graph(
         self,
-        context: ContextPack,
+        context: ContextPack | None = None,
         *,
         refs: Collection[str] = (),
         assignment: VerificationAssignment | None = None,
         host: VerificationHost | None = None,
+        material: Sequence[EvidenceRecord] | None = None,
+        visible_spans: Sequence[EvidenceSpan] | None = None,
+        visible_findings: Sequence[VerificationFinding] | None = None,
     ) -> ExplanationGraphSummary:
         session = self.session
         sources = list(session.completed_assessments.values())
         if assignment is not None and host is not None:
             sources.append((host, assignment))
         records, outcomes = self.assessment_records(sources)
-        evidence = {
-            row.evidence_id: row
-            for row in context.evidence_summary
-            if row.active and row.epoch_match is not EpochMatch.MISMATCH
-        }
-        spans = {row.span_id: row for row in context.retained_spans}
-        findings = {
-            row.finding.finding_id: row
-            for row in context.finding_summary
-            if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-        }
-        hypotheses = {row.ref: row for row in context.epistemic_state.hypotheses}
+        if context is not None:
+            evidence = {
+                row.evidence_id: row for row in context.evidence_summary
+                if row.active and row.epoch_match is not EpochMatch.MISMATCH
+            }
+            spans = {row.span_id: row for row in context.retained_spans}
+            findings = {
+                row.finding.finding_id: row.finding for row in context.finding_summary
+                if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
+            }
+            hypotheses = {row.ref: row for row in context.epistemic_state.hypotheses}
+        else:
+            if assignment is not None and (
+                material is None or visible_spans is None or visible_findings is None
+            ):
+                raise ValueError("Assignment graph requires authorized material")
+            if material is None:
+                observations = {
+                    row.observation_id for row in session.committed_observations
+                    if session.permits_relation_source(row)
+                }
+                material = tuple(
+                    row for row in session.ledger.active_for_case(session.case.case_id)
+                    if row.observation_id in observations
+                )
+            evidence = {
+                row.evidence_id: row for row in material
+                if _epoch_match(row.version, session.epochs) is not EpochMatch.MISMATCH
+            }
+            if visible_spans is None:
+                visible_spans = session.access.spans() if session.access else ()
+            spans = {row.span_id: row for row in visible_spans}
+            if visible_findings is None:
+                visible_findings = tuple(finding for _, finding in session.current_pairs())
+            findings = {
+                row.finding_id: row for row in visible_findings
+                if _epoch_match(row.evaluation, session.epochs) is EpochMatch.MATCH
+                and set(row.evidence_refs) <= evidence.keys()
+            }
+            hypotheses = {
+                row.ref: row for row in self.current_epistemic().hypotheses
+                if assignment is None or row.ref in assignment.goal.hypothesis_refs
+            }
         bound = {target.goal.goal_id: target.goal.hypothesis_refs for _, target in sources}
         permitted = {
             ref: row
@@ -419,7 +454,7 @@ class DiagnosisContextProjector:
             basis
             for ref, row in findings.items()
             if ref in cited
-            for basis in row.finding.evidence_refs
+            for basis in row.evidence_refs
         )
         return build_explanation_graph(
             case_id=session.case.case_id,
@@ -440,7 +475,7 @@ class DiagnosisContextProjector:
             ],
             spans=[row.model_dump(mode="json") for ref, row in spans.items() if ref in cited],
             findings=[
-                row.finding.model_dump(mode="json") | {"epoch_match": "MATCH"}
+                row.model_dump(mode="json") | {"epoch_match": "MATCH"}
                 for ref, row in findings.items()
                 if ref in cited
             ],
@@ -511,10 +546,9 @@ class DiagnosisContextProjector:
             for _, finding in session.current_pairs()
             if finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
         )
-        session.epistemic.refresh_question_answers(
-            lambda ref: self.question_basis_is_current(ref, applicable_findings),
+        summary = session.epistemic.summary(
+            current_answer_basis=lambda ref: self.question_basis_is_current(ref, applicable_findings),
         )
-        summary = session.epistemic.summary()
         valid_evidence = {
             item.evidence_id
             for item in session.ledger.active_for_case(session.case.case_id)
@@ -654,7 +688,6 @@ class DiagnosisContextProjector:
         permitted: Callable[[ObservationRecord], bool] | None = None,
     ) -> ContextPack:
         session = self.session
-        session.refresh_projection_evidence()
         pairs = session.current_pairs()
         active_ids = session.active_evidence_ids()
         state = self.current_epistemic()
@@ -707,12 +740,12 @@ class DiagnosisContextProjector:
             devices=scope.devices if scope is not None else None,
         )
         state_skills = skills or session.skill_state
-        state_skills.protocol_domains = frozenset(session.scope.protocol_domains)
-        state_skills.update_active_hypotheses(
-            goal.hypothesis_refs if goal else session.known_hypotheses,
+        skill_catalog, omitted_skills = state_skills.catalog(
+            protocol_domains=session.scope.protocol_domains,
         )
-        skill_catalog, omitted_skills = state_skills.catalog()
-        knowledge_slices, omitted_knowledge_slices = state_skills.slices()
+        knowledge_slices, omitted_knowledge_slices = state_skills.slices(
+            active_hypotheses=goal.hypothesis_refs if goal else session.known_hypotheses,
+        )
         projection_access = role_access if goal else session.access
         focus = ContextPackFocus(
             object_hints=goal_hints,
@@ -851,6 +884,7 @@ class DiagnosisContextProjector:
                 if goal is None
                 else None,
                 "authorized_investigation": {
+                    "network_view_capabilities": session.network_view_capabilities(permitted),
                     "readable_devices": sorted(
                         session.case.task.readable_devices - session.case.task.denied_read_devices
                     ),
@@ -1055,6 +1089,29 @@ class DiagnosisContextProjector:
         )
         for field in ("case_revision", "scope_revision", "evidence_version"):
             decision.pop(field, None)
+        records, _ = self.assessment_records(session.completed_assessments.values())
+        decision["current_hva_assessment_ids"] = sorted(records)
+        decision["conclusion_readiness"] = {}
+        if context.epistemic_state.hypotheses:
+            material = self.shared_claim_material(context) if records else {}
+            revisions = {key: dict(value) for key, value in session.hypothesis_bindings.items()}
+            for hypothesis in context.epistemic_state.hypotheses:
+                refs = independent_assessment_refs(
+                    hypothesis, records, session.delivered_claims, material,
+                    session.assessment_hypothesis_meanings, revisions, context.epistemic_state,
+                )
+                cited = {ref for basis in hypothesis.supports for ref in basis.basis_ids}
+                decision["conclusion_readiness"][hypothesis.ref] = {
+                    "eligible_hva_support_refs": sorted(refs),
+                    "cited_hva_support_refs": sorted(refs & cited),
+                    "e_gate": "SATISFIED" if refs & cited else "REQUIRES_CITED_HVA_SUPPORT",
+                    "unresolved_necessary_conditions": sorted(
+                        set(hypothesis.necessary_unknown_refs) - {
+                            row.ref for row in context.epistemic_state.critical_unknowns
+                            if row.disposition == "ANSWERED"
+                        }
+                    ),
+                }
         questions = context.epistemic_state.critical_unknowns
         latest = context.question_result
         decision["investigation_focus"] = {

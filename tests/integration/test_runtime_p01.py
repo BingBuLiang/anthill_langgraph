@@ -134,7 +134,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         pack = payload["context_pack"]
         match len(requests):
             case 1:
-                return tools_reply("read_network", {"request": READ_ROUTE})
+                return tools_reply("read_network", READ_ROUTE)
             case 2:
                 [row] = pack["evidence_summary"]
                 material.update(row)
@@ -200,7 +200,7 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
         pack = payload["context_pack"]
         turns.append(payload)
         if len(turns) == 1:
-            return tools_reply("read_network", {"request": READ_ROUTE})
+            return tools_reply("read_network", READ_ROUTE)
         [row] = pack["evidence_summary"]
 
         def read(low, high):
@@ -324,10 +324,10 @@ async def test_native_open_to_rca_requires_independent_support(
         general += 1
         pack = payload["context_pack"]
         if general == 1:
-            return tools_reply("read_network", {"request": {
+            return tools_reply("read_network", {
                 "device": "CE", "operation": "READ_DEVICE_CONFIG",
                 "args": {"section": "bgp"}, "purpose": "Inspect BGP configuration",
-            }})
+            })
         if relation == "stale" and general == 7:
             issue = payload["admission_feedback"]
             assert issue["code"] == "ASSESSMENT_STALE" and issue["invalid_refs"] == [claim]
@@ -493,13 +493,13 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             if verifier == 1:
                 return tools_reply("evaluate", {"assessments": [{
                     "statement": "CE applies the policy", "assessment": "SUPPORTED",
-                    "evidence_refs": [raw_ref], "explanation": "Check CE",
+                    "basis_refs": [raw_ref], "explanation": "Check CE",
                 }]})
             return tools_reply("report", {"reason": "No delivered raw text"})
 
         general += 1
         if general == 1:
-            return tools_reply("read_network", {"request": READ_ROUTE})
+            return tools_reply("read_network", READ_ROUTE)
         rows = payload["context_pack"]["evidence_summary"]
         if general == 2:
             [route] = rows
@@ -508,10 +508,10 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
                 "request": inspect_stdout(route["observation_id"], PREFIX)["request"],
             })
         if general == 3:
-            return tools_reply("read_network", {"request": {
+            return tools_reply("read_network", {
                 "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
                 "purpose": "Find the configuration",
-            }})
+            })
         if general == 4:
             raw_ref = next(row["evidence_id"] for row in rows
                            if row.get("fact", {}).get("kind") == "raw_cli"
@@ -699,10 +699,10 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             if verifier == 1:
-                return tools_reply("read_network", {"request": {
+                return tools_reply("read_network", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
                     "args": {"section": "bgp"}, "purpose": "Inspect the applicable import rule.",
-                }})
+                })
             if verifier == 2:
                 source = next(row for row in payload["context"]["evidence_summary"]
                               if row.get("fact", {}).get("kind") == "raw_cli")
@@ -867,7 +867,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1 and not already_collected:
-                return tools_reply("read_network", {"request": read})
+                return tools_reply("read_network", read)
             phase = hva if not already_collected else hva + 1
             if phase == 2:
                 [row] = [row for row in payload["context"]["evidence_summary"]
@@ -890,7 +890,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
             return tools_reply("report", {"reason": "The relevant configuration was evaluated."})
         gda += 1
         if gda == 1 and already_collected:
-            return tools_reply("read_network", {"request": read})
+            return tools_reply("read_network", read)
         phase = gda - int(already_collected)
         if phase == 1:
             return tools_reply("update_hypotheses", {"hypotheses": [{

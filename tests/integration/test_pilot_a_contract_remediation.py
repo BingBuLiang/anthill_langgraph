@@ -341,12 +341,12 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             pack = payload["context_pack"]
             rev = payload["diagnosis_revision"]
             if rev == 0:
-                return native_call("read_network", {"request": {
+                return native_call("read_network", {
                     "device": "CE", "operation": "READ_BGP_ROUTE",
                     "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
                     "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
                     "purpose": "Check CE Loc-RIB before forming a hypothesis.",
-                }})
+                })
             [row] = pack["evidence_summary"]
             if rev == 1:
                 return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})

@@ -26,6 +26,7 @@ from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextPack,
+    EpochMatch,
     ReadFeedback,
 )
 from anthill.contracts.diagnosis import (
@@ -168,14 +169,15 @@ class DiagnosisReadCoordinator:
             admitted = admit_diagnosis_read(
                 case=session.case,
                 proposal=proposal,
-                context=context,
+                visible_evidence_ids={
+                    row.evidence_id for row in context.evidence_summary
+                    if row.active and row.epoch_match is not EpochMatch.MISMATCH
+                },
                 hypothesis_refs=hypothesis_refs,
                 budget=None,
                 gateway=self.read_gateway(session.case, observations, role),
                 observations=observations,
                 remaining_seconds=seconds,
-                read_evidence=self.read_evidence,
-                active_evidence_ids=session.active_evidence_ids(),
                 task_ref=task_ref,
             )
         except ContractViolation as exc:
@@ -189,12 +191,12 @@ class DiagnosisReadCoordinator:
                 )
                 raise ContractViolation(f"{exc}: {fields}") from exc
             raise
+        session.require_available_network_view(admitted.request)
         return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 
     def prepare_cli_read(
         self,
         proposal: CliReadProposal,
-        context: ContextPack,
         hypothesis_refs: set[str],
         seconds: float,
         *,
@@ -206,13 +208,11 @@ class DiagnosisReadCoordinator:
         admitted = admit_cli_read(
             case=session.case,
             proposal=proposal,
-            context=context,
             hypothesis_refs=hypothesis_refs,
             budget=None,
             gateway=self.read_gateway(session.case, observations, role),
             observations=observations,
             remaining_seconds=seconds,
-            raw_reads=self.raw_reads,
             task_ref=task_ref,
         )
         return self.bind_reusable_read(admitted, proposal.refresh_reason)

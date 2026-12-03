@@ -85,6 +85,8 @@ class Model:
                 name = action.pop("kind").lower()
                 self.pending_general.append((name, action))
             name, args = self.pending_general.pop(0)
+            if name in {"read_network", "load_skill"}:
+                args = args["request"]
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "turn", "type": "function", "function": {
                     "name": name, "arguments": dumps(args)},
@@ -384,7 +386,6 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         return {"inspect_evidence": {"operation": "retain", "receipt_id": window["receipt_id"]}}
 
     def finish(payload):
-        pack = payload["context_pack"]
         span = model.tool_feedback["span"]["span_id"]
         return {
             "return_result": {
