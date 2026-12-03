@@ -272,6 +272,21 @@ class DiagnosisContextProjector:
                 row.evidence_id: row for row in context.evidence_summary
                 if row.active and row.epoch_match is not EpochMatch.MISMATCH
             }
+            # REPORT applicability uses its current committed source independently
+            # of the ordinary evidence summary's relevance filters.
+            if session.access is not None:
+                grounding_refs = {ref for row in records.values() for ref in row.proposal.evidence_refs}
+                active = session.active_evidence_ids()
+                scoped_sources = {row.observation_id for row in session.committed_observations
+                                  if session.scope.observes(row.device)}
+                for ref in (grounding_refs & active) - evidence.keys():
+                    record = session.ledger.get(ref)
+                    if (
+                        record is not None and record.fact.get("kind") == "bgp_peer_prefix_projection"
+                        and record.observation_id in scoped_sources
+                        and session.access.projection_is_current(record)
+                    ):
+                        evidence[ref] = record
             spans = {row.span_id: row for row in context.retained_spans}
             findings = {
                 row.finding.finding_id: row.finding for row in context.finding_summary
@@ -725,11 +740,19 @@ class DiagnosisContextProjector:
             row for row in session.committed_observations if permitted is None or permitted(row)
         )
         ledger = session.ledger
-        if permitted is not None:
+        if permitted is not None or any(
+            row.fact.get("kind") == "bgp_peer_prefix_projection"
+            for row in session.ledger.active_for_case(session.case.case_id)
+        ):
             allowed_observations = {row.observation_id for row in observations}
+            access = role_access if goal else session.access
             ledger = InMemoryEvidenceLedger()
             for row in session.ledger.active_for_case(session.case.case_id):
-                if source_observation_ids((row,)) <= allowed_observations:
+                if (
+                    source_observation_ids((row,)) <= allowed_observations
+                    and (row.fact.get("kind") != "bgp_peer_prefix_projection"
+                         or access is not None and access.projection_is_current(row))
+                ):
                     ledger.append_once(row)
             pairs = tuple(
                 (claim, finding) for claim, finding in pairs
@@ -1203,7 +1226,7 @@ class DiagnosisContextProjector:
                 "available": bool(
                     verification_devices
                     and not session.archive_failed
-                    and session.budget.available(BudgetResource.LLM_CALL) > 1
+                    and session.budget.available(BudgetResource.LLM_CALL) > 2
                 ),
                 "target_devices": verification_devices,
             },

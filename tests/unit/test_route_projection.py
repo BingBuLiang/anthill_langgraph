@@ -9,7 +9,7 @@ from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.network.capabilities import BgpRouteCapability
 from anthill.network.frr import compile_read
-from anthill.network.route_projection import project_bgp_route
+from anthill.network.route_projection import project_bgp_route, project_peer_route
 from fixtures.route_evidence import (
     ACCEPTED_Q_RAW, ADVERTISED_RAW, LOC_RIB_RAW, RECEIVED_RAW,
     RECEIVED_LIST_VARIANT_RAW, SOFT_RECONFIG_WARNING_RAW, BAD_PEER_WARNING_RAW,
@@ -122,3 +122,36 @@ def test_digest_and_capture_scope_are_bound():
         project_bgp_route(request, obs, raw + b" ")
     with pytest.raises(ContractViolation):
         project_bgp_route(request, obs.model_copy(update={"payload": {}}), raw)
+
+
+@pytest.mark.parametrize("body", [
+    b'{"advertisedRoutes":{"10.0.0.0/24":{},"10.0.0.0/24":{}}}',
+    b'{"advertisedRoutes":{},"totalPrefixCounter":NaN}',
+    {"advertisedRoutes": {"10.0.0.0/24": {"network": "203.0.113.0/24"}}},
+    {"advertisedRoutes": {"10.0.0.0/24": {"neighbor": "192.0.2.99"}}},
+    {"advertisedRoutes": {"2001:db8::/64": {}}},
+    {"advertisedRoutes": {}, "vrfName": "blue"},
+    {"advertisedRoutes": {}, "view": "adj_rib_in_pre_policy"},
+    {"advertisedRoutes": {"10.0.0.0/24": [[{"weight": 0}]]}},
+    {"advertisedRoutes": {"10.0.0.0/24": {"warnings": ["partial output"]}}},
+])
+def test_scoped_peer_projection_rejects_untrusted_capture(body):
+    request, observation, raw = capture("adj_rib_out", body)
+    with pytest.raises(ContractViolation):
+        project_peer_route(request, observation, raw)
+
+
+@pytest.mark.parametrize("counter,presence", [(None, "INDETERMINATE"), (0, "NOT_OBSERVED_IN_VIEW")])
+def test_peer_projection_presence_is_separate_from_capture_complete(counter, presence):
+    body = {"advertisedRoutes": {}}
+    if counter is not None:
+        body["totalPrefixCounter"] = counter
+    request, observation, raw = capture("adj_rib_out", body)
+    assert project_peer_route(request, observation, raw)["presence"] == presence
+
+
+@pytest.mark.parametrize("complete", [None, False])
+def test_peer_projection_requires_trusted_complete_stream(complete):
+    request, observation, raw = capture("adj_rib_out", {"advertisedRoutes": {}}, complete=complete)
+    with pytest.raises(ContractViolation):
+        project_peer_route(request, observation, raw)

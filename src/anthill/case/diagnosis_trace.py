@@ -72,7 +72,7 @@ def derive_trace_action_tag(kind: str, payload: dict[str, JsonValue]) -> str | N
     if kind == "diagnosis_correction":
         return "DIAGNOSIS.RECOVER"
     if kind == "diagnosis_stopped":
-        return "DIAGNOSIS.ABSTAIN" if payload.get("status") == "ABSTAINED" else None
+        return "DIAGNOSIS.ABSTAIN" if payload.get("terminal_action") == "ABSTAIN" else None
     if kind != "diagnosis_turn":
         return None
 

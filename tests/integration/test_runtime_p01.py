@@ -68,6 +68,7 @@ def events(result, kind):
 async def run_case(
     tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
+    peer_view=None, peer_stderr="",
 ):
     sdk = openai.AsyncOpenAI
 
@@ -83,7 +84,8 @@ async def run_case(
     app = VerificationCaseApplication(
         environment=LabEnvironment(
             lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
-            docker_cli=str(_fake_docker(tmp_path, config=config, bgp_summary=bgp_summary, bgp_peer=bgp_peer)),
+            docker_cli=str(_fake_docker(tmp_path, config=config, bgp_summary=bgp_summary, bgp_peer=bgp_peer,
+                                       peer_view=peer_view, peer_stderr=peer_stderr)),
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,

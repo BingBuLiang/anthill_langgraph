@@ -310,6 +310,14 @@ class RawOutputStore:
             raise RawOutputError("RAW_OUTPUT_STRUCTURE_KIND_INVALID")
         return data, start, end
 
+    def read_capture(
+        self, digest: str, size: int, *, account: Callable[[int], None],
+    ) -> bytes:
+        """Read a bounded, digest-verified capture for trusted parsing."""
+        if not 0 < size <= MAX_CAPTURE_BYTES:
+            raise RawOutputError("RAW_OUTPUT_INVALID_RANGE")
+        return self._verified(digest, size, account)
+
     def read_range(
         self, digest: str, size: int, start: int, end: int, *,
         account: Callable[[int], None] | None = None,

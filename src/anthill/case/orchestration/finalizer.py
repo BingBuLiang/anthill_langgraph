@@ -87,6 +87,7 @@ def _build_certainty_disclaimer(
     if all_codes & {
         "INVESTIGATION_BUDGET_EXHAUSTED",
         "LLM_CALL_BUDGET_EXHAUSTED",
+        "LLM_LAST_CALL",
         "BUDGET_EXCEEDED",
         "VERIFICATION_BUDGET_EXHAUSTED",
         "SUPERVISOR_TURN_LIMIT",
@@ -135,6 +136,7 @@ def finalize_diagnosis(
     persist_material: Callable[
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
+    failure_already_persisted: bool = False,
 ) -> CaseRunResult:
     status = (
         CaseStatus.COMPLETED
@@ -290,6 +292,7 @@ def finalize_diagnosis(
         else tuple(sorted(fallback_blockers))
     )
     partial: dict[str, JsonValue] = {
+        "stop_code": stop.code,
         "decision_stop_code": (
             stop.code
             if session.approved_turn
@@ -383,9 +386,15 @@ def finalize_diagnosis(
             "reason": stop.reason,
             "status": status.value,
             "stop_code": stop.code,
+            "terminal_action": (
+                session.approved_turn.action.kind
+                if session.approved_turn and isinstance(
+                    session.approved_turn.action, (AbstainAction, ConcludeAction)
+                ) else None
+            ),
             **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
             **({"interaction_error": stop.interaction_error} if stop.interaction_error else {}),
-            "partial_diagnosis": partial if status is CaseStatus.ABSTAINED else None,
+            "partial_diagnosis": partial if status is not CaseStatus.COMPLETED else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": consecutive_rejections,
             "verification_budget_used": {
@@ -401,7 +410,10 @@ def finalize_diagnosis(
             "explanation_graph": _explanation_graph.model_dump(mode="json"),
             "l5_input": _l5_input.model_dump(mode="json"),
         },
-        commit=persist_stop if session.formal_result is None else session.persist_budget,
+        commit=(
+            None if failure_already_persisted else
+            persist_stop if session.formal_result is None else session.persist_budget
+        ),
     )
     return CaseRunResult(
         case_id=session.case.case_id,
@@ -412,7 +424,7 @@ def finalize_diagnosis(
             else f"diagnosis-trace:{session.case.case_id}"
         ),
         diagnosis_result=session.formal_result,
-        partial_diagnosis=partial if status is CaseStatus.ABSTAINED else None,
+        partial_diagnosis=partial if status is not CaseStatus.COMPLETED else None,
         rendered_answer=(
             render_diagnosis_result(
                 session.formal_result, session.case.task.output_spec, session.case.task

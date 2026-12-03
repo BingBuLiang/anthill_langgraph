@@ -7,14 +7,102 @@ from __future__ import annotations
 
 import hashlib
 import json
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
+from math import isfinite
+from re import fullmatch
 
 from anthill.contracts.enums import ObservationStatus, PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import ReadRequest, bgp_route_selection
 from anthill.contracts.observations import ObservationRecord
-from anthill.network.capabilities import BgpRouteCapability, BgpRouteResponse
+from anthill.network.capabilities import BgpRouteCapability, BgpRouteResponse, BgpRouteScope
 from anthill.network.frr import compile_read
+
+PEER_PROJECTION_VERSION = "frr-peer-exact-v1"
+# This local startup diagnostic says nothing about execution of the BGP query.
+_VTYSH_STARTUP = b"% Can't open configuration file /etc/frr/vtysh.conf due to 'No such file or directory'.\n"
+_VTYSH_STARTUP_DIGEST = hashlib.sha256(_VTYSH_STARTUP).hexdigest()
+
+
+def _reject() -> None:
+    raise ContractViolation("untrusted or invalid BGP route capture")
+
+
+def _peer_paths(paths: list[dict], scope: BgpRouteScope) -> list[dict]:
+    """Return typed fields only, with no free-form or neighboring route data."""
+    result = []
+    for path in paths:
+        identities = {
+            "addrPrefix": str(scope.prefix.network_address),
+            "network": str(scope.prefix),
+            "prefixLen": scope.prefix.prefixlen,
+            "peerId": str(scope.peer),
+            "peer": str(scope.peer),
+            "neighbor": str(scope.peer),
+            "afi": scope.afi_safi,
+            "afi_safi": scope.afi_safi,
+            "vrfName": scope.vrf,
+            "vrf": scope.vrf,
+            "view": scope.table,
+            "table": scope.table,
+        }
+        for field, expected in identities.items():
+            if field in path and (type(path[field]) is not type(expected) or path[field] != expected):
+                _reject()
+        if "prefix" in path and path["prefix"] not in (str(scope.prefix), identities["addrPrefix"]):
+            _reject()
+        row = {}
+        for key in ("valid", "bestpath", "multipath"):
+            if key in path:
+                if type(path[key]) is not bool:
+                    _reject()
+                row[key] = path[key]
+        for key in ("weight", "metric", "localPref"):
+            if key in path:
+                if type(path[key]) is not int or not 0 <= path[key] <= 2**32 - 1:
+                    _reject()
+                row[key] = path[key]
+        if "path" in path:
+            value = path["path"]
+            if not isinstance(value, str) or not fullmatch(r"[0-9., {}()\[\]]*", value):
+                _reject()
+            row["as_path"] = value
+        for key, choices in (("bgpOriginCode", ("i", "e", "?")), ("origin", ("IGP", "EGP", "incomplete"))):
+            if key in path:
+                if path[key] not in choices:
+                    _reject()
+                row[key] = path[key]
+        if "appliedStatusSymbols" in path:
+            symbols = path["appliedStatusSymbols"]
+            if not isinstance(symbols, dict) or any(
+                key not in "sdh*>=irSR" or len(key) != 1 or type(value) is not bool
+                for key, value in symbols.items()
+            ):
+                _reject()
+            row["appliedStatusSymbols"] = symbols
+        if "nextHop" in path:
+            row["next_hop"] = _next_hop(path["nextHop"], None)
+        if "nexthops" in path:
+            next_hops = path["nexthops"]
+            if not isinstance(next_hops, list) or any(not isinstance(hop, dict) for hop in next_hops):
+                _reject()
+            row["next_hops"] = [
+                _next_hop(hop.get("ip"), hop.get("afi")) for hop in next_hops
+            ]
+        result.append(row)
+    return result
+
+
+def _next_hop(value: object, afi: object) -> str:
+    if not isinstance(value, str) or "%" in value:
+        _reject()
+    try:
+        address = ip_address(value)
+    except ValueError:
+        _reject()
+    if afi is not None and afi != f"ipv{address.version}":
+        _reject()
+    return str(address)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -24,6 +112,13 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
             raise ValueError("duplicate JSON key")
         result[key] = value
     return result
+
+
+def _finite_number(value: str) -> float:
+    parsed = float(value)
+    if not isfinite(parsed):
+        raise ValueError("non-finite JSON number")
+    return parsed
 
 
 def _has_warning(value: object) -> bool:
@@ -44,7 +139,10 @@ def exact_loc_rib_stdout(request: ReadRequest, raw: bytes) -> bool:
         return False
     try:
         prefix = ip_network(request.args.get("prefix"), strict=True)
-        result = json.loads(raw, object_pairs_hook=_unique_object)
+        result = json.loads(
+            raw, object_pairs_hook=_unique_object,
+            parse_constant=_finite_number, parse_float=_finite_number,
+        )
     except (ValueError, TypeError, RecursionError):
         return False
     if not isinstance(result, dict) or _has_warning(result):
@@ -73,9 +171,26 @@ def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw:
     Complete coverage requires both a complete stream and an explicit matching
     FRR prefix count. An uncounted valid capture can still provide a witness.
     """
-    def reject() -> None:
-        raise ContractViolation("untrusted or invalid BGP route capture")
+    result, _ = _project_bgp_route(request, observation, raw)
+    return result
 
+
+def project_peer_route(request: ReadRequest, observation: ObservationRecord, raw: bytes) -> dict:
+    response, paths = _project_bgp_route(request, observation, raw, peer_projection=True)
+    return {
+        "selection": response["scope"],
+        "paths": paths,
+        "presence": ("OBSERVED" if paths else
+                     "NOT_OBSERVED_IN_VIEW" if response["completeness"] == "COMPLETE" else
+                     "INDETERMINATE"),
+        "completeness": response["completeness"],
+    }
+
+
+def _project_bgp_route(
+    request: ReadRequest, observation: ObservationRecord, raw: bytes, *, peer_projection: bool = False,
+) -> tuple[dict, list[dict]]:
+    reject = _reject
     if (request.operation != "READ_BGP_ROUTE" or observation.request != request
             or not observation.matches_request(request)
             or observation.status is not ObservationStatus.SUCCEEDED
@@ -90,18 +205,31 @@ def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw:
     capture = command.capture_scope()
     if (scope.semantics is not PrefixQuerySemantics.EXACT_PREFIX
             or capture["capture"] not in {"PREFIX_AND_MORE_SPECIFICS", "PEER_VIEW"}
+            or (peer_projection and capture["capture"] != "PEER_VIEW")
             or observation.payload.get("capture_scope") != capture):
         reject()
     refs = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
     if (len(refs) != 1 or refs[0].truncated or refs[0].capture_complete is False
+            or (peer_projection and refs[0].capture_complete is not True)
             or refs[0].captured_bytes != len(raw)
             or refs[0].digest != hashlib.sha256(raw).hexdigest()):
         reject()
     stderr = [ref for ref in observation.raw_output_refs if ref.stream == "stderr"]
-    if len(stderr) > 1 or any(ref.truncated or ref.captured_bytes for ref in stderr):
+    if len(stderr) > 1 or any(
+        ref.truncated or ref.capture_complete is not True or (
+            ref.captured_bytes and not (
+                peer_projection and ref.digest == _VTYSH_STARTUP_DIGEST
+                and ref.captured_bytes == len(_VTYSH_STARTUP)
+            )
+        )
+        for ref in stderr
+    ):
         reject()
     try:
-        result = json.loads(raw, object_pairs_hook=_unique_object)
+        result = json.loads(
+            raw, object_pairs_hook=_unique_object,
+            parse_constant=_finite_number, parse_float=_finite_number,
+        )
     except (ValueError, UnicodeDecodeError, RecursionError):
         reject()
     if not isinstance(result, dict) or _has_warning(result):
@@ -113,8 +241,21 @@ def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw:
     rows = result.get(key)
     if not isinstance(rows, dict):
         reject()
+    if peer_projection:
+        metadata = {
+            "bgpTableVersion", "bgpLocalRouterId", "defaultLocPrf", "localAS", "bgpStatusCodes",
+            "bgpOriginCodes", "totalPrefixCounter", "filteredPrefixCounter", "vrfId", "vrfName",
+            "tableVersion", "routerId",
+        }
+        selectors = {"peer": str(scope.peer), "neighbor": str(scope.peer),
+                     "afi": scope.afi_safi, "view": scope.table}
+        if result.keys() - {key} - metadata - selectors.keys() or any(
+            name in result and result[name] != expected for name, expected in selectors.items()
+        ):
+            reject()
     found = False
     ambiguous_selection = False
+    projected_paths = []
     for prefix, row in rows.items():
         try:
             network = ip_network(prefix, strict=True)
@@ -144,6 +285,8 @@ def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw:
             selected = True
         if network == scope.prefix and selected:
             found = True
+        if peer_projection and network == scope.prefix:
+            projected_paths = _peer_paths(paths, scope)
     count = result.get("totalPrefixCounter")
     if count is not None and (type(count) is not int or count < 0):
         reject()
@@ -159,6 +302,6 @@ def project_bgp_route(request: ReadRequest, observation: ObservationRecord, raw:
         "state_epoch": observation.payload.get("state_epoch"),
     }
     try:
-        return BgpRouteResponse.model_validate(payload).model_dump(mode="json")
+        return BgpRouteResponse.model_validate(payload).model_dump(mode="json"), projected_paths
     except ValueError as exc:
         raise ContractViolation("invalid projected BGP route") from exc

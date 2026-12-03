@@ -88,7 +88,7 @@ def _remove_json_trailing_commas(raw: str) -> str:
     return "".join(result)
 
 
-_MAX_REPAIR_BYTES = 65_536
+_MAX_ARGUMENT_BYTES = 65_536
 
 
 def _parse_arguments(raw: str) -> object:
@@ -109,20 +109,24 @@ def tool_arguments(
     repaired: bytes | None = None
     outcome = "PARSED"
     try:
+        if len(original) > _MAX_ARGUMENT_BYTES:
+            raise tool_failure(
+                "TOOL_ARGUMENTS_TOO_LARGE", "$", "Submit a smaller tool payload.",
+                stage="TOOL_ARGUMENT_VALIDATION",
+            )
         try:
             arguments = _parse_arguments(raw)
         except JSONDecodeError as exc:
             arguments = None
-            repair_attempted = len(original) <= _MAX_REPAIR_BYTES
-            if repair_attempted:
-                candidate = _remove_json_trailing_commas(raw)
-                if candidate != raw:
-                    try:
-                        arguments = _parse_arguments(candidate)
-                    except JSONDecodeError:
-                        pass
-                    else:
-                        repaired = candidate.encode(errors="surrogatepass")
+            repair_attempted = True
+            candidate = _remove_json_trailing_commas(raw)
+            if candidate != raw:
+                try:
+                    arguments = _parse_arguments(candidate)
+                except JSONDecodeError:
+                    pass
+                else:
+                    repaired = candidate.encode(errors="surrogatepass")
             if repaired is None:
                 raise tool_failure(
                     "json_invalid", "$",
@@ -279,6 +283,24 @@ def error_result(exc: ModelCallFailed, *, tool: str | None = None) -> dict:
             "retryable": exc.retryable, "detail": list(exc.detail),
             **({"tool": tool, "executed": False} if tool is not None else {})}
 
+
+def rejected_exchange(label: str, message: dict, calls: list[dict], exc: ModelCallFailed) -> list[dict]:
+    """Keep legal IDs while avoiding a replay of rejected, oversized content."""
+    replay = []
+    remaining = _MAX_ARGUMENT_BYTES
+    for call in calls:
+        function = call["function"]
+        size = len(function["arguments"].encode(errors="surrogatepass"))
+        if size > remaining:
+            function = {**function, "arguments": "{}"}
+        else:
+            remaining -= size
+        replay.append({**call, "function": function})
+    return [
+        {"role": "user", "content": label},
+        {"role": message["role"], "tool_calls": replay},
+        *(tool_result(call["id"], error_result(exc, tool=call["function"]["name"])) for call in calls),
+    ]
 
 
 def validate_tool_history(messages: list[dict]) -> None:

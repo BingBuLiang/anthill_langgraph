@@ -13,7 +13,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 
 @pytest.mark.parametrize("window", [
     "accepted", "issued", "physical", "observation", "assessment",
-    "report", "delivered", "settlement", "replay", "last_call", "no_start",
+    "report", "delivered", "settlement", "replay", "last_call", "report_only",
 ])
 async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
     original_append = DiagnosisTrace.append
@@ -56,7 +56,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
 
     gda = hva = 0
     material = None
-    limits = {"last_call": 8, "no_start": 5}
+    limits = {"last_call": 8, "report_only": 5}
 
     def provider(request):
         nonlocal gda, hva, material
@@ -66,6 +66,9 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
         payload = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
+            if window == "report_only":
+                assert payload["available_tools"] == ["report"]
+                return tools_reply("report", {"reason": "No investigation call remains."})
             if hva == 1:
                 return tools_reply("read_network", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
@@ -141,9 +144,11 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
         assert task["resource_usage"]["LLM_CALL"] == 4
     else:
         assert task["state"] == "REPORTED", recovered["hypothesis_state"]
-        if window == "no_start":
+        if window == "report_only":
             assert task["report"]["stop_reason"] == "BUDGET_EXCEEDED"
-            assert not task.get("started") and hva == 0
+            assert task.get("started") and hva == 1
+            assert task["resource_usage"] == {"LLM_CALL": 1}
+            assert task["report"]["accepted_assessments"] == []
         else:
             [assessment] = task["report"]["accepted_assessments"]
             assert assessment["proposal"]["assessment"] == "PROVISIONAL"

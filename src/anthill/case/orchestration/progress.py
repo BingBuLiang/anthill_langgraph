@@ -8,7 +8,8 @@ from pydantic import JsonValue
 
 from anthill.case.context_pack import _epoch_match
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.contracts.context_pack import EpochMatch
+from anthill.contracts.context_pack import EpistemicStateSummary, EpochMatch
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.enums import (
     BudgetResource,
 )
@@ -32,11 +33,13 @@ class ProgressAndStallTracker:
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
     known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
     known_context: set[tuple[str, str]] = field(default_factory=set)
+    known_knowledge: set[tuple[object, ...]] = field(default_factory=set)
 
     def stall_scope(self) -> str:
         session = self.session
         return dumps(
-            [session.case.task.revision, session.epochs.config_epoch, session.epochs.state_epoch]
+            [session.case.task.revision, session.scope.revision,
+             session.epochs.config_epoch, session.epochs.state_epoch]
         )
 
     def stall_key(self, identity: dict[str, JsonValue]) -> tuple[str, str]:
@@ -109,9 +112,11 @@ class ProgressAndStallTracker:
         relations: RelationProjection | None = None,
     ) -> set[tuple[str, str]]:
         session = self.session
-        observation_ids = {
-            row.observation_id for row in session.committed_observations
-            if (permitted or session.permits_relation_source)(row)
+        observations = {
+            row.observation_id: row for row in session.committed_observations
+            if session.scope.observes(row.device)
+            and row.status is ObservationStatus.SUCCEEDED
+            and (permitted or session.permits_relation_source)(row)
         }
         projection = self.relation_projection() if relations is None else relations
         return {
@@ -129,14 +134,52 @@ class ProgressAndStallTracker:
                 ),
             )
             for item in session.ledger.active_for_case(session.case.case_id)
-            if item.observation_id in observation_ids
+            if item.observation_id in observations
+            and item.fact.get("kind") not in {"raw_cli", "bgp_peer_prefix_projection"}
             and _epoch_match(item.version, session.epochs) is EpochMatch.MATCH
         } | {
-            ("relation", row.record.relation_id)
+            ("relation", dumps(row.record.model_dump(mode="json", include={
+                "relation_type", "source_object", "target_object",
+            }), sort_keys=True))
             for group in projection.groups for row in group.rows
             if row.record is not None
             and row.source.applicability is RelationApplicability.CURRENT
             and _epoch_match(row.record.version_anchor, session.epochs) is EpochMatch.MATCH
+        } | {
+            ("archive", dumps([row.device, row.operation, row.request.scope.model_dump(mode="json"),
+                               row.request.args, ref.digest], sort_keys=True))
+            for row in observations.values()
+            if row.request is not None and session.allow_model_raw_output
+            and row.normalization_error is None
+            and all(expected is None or row.payload.get(name) == expected
+                    for name, expected in session.epochs.model_dump().items())
+            for ref in row.raw_output_refs
+            if ref.stream == "stdout" and ref.capture_complete is True
+            and not ref.truncated and ref.captured_bytes
+        }
+
+    @staticmethod
+    def committed_revisions(
+        before: EpistemicStateSummary, after: EpistemicStateSummary,
+    ) -> set[tuple[object, ...]]:
+        old_questions = {row.ref: row for row in before.critical_unknowns}
+        return {
+            ("hypothesis_basis", row.ref, ref)
+            for row in after.hypotheses
+            for item in (*row.supports, *row.conflicts) for ref in item.basis_ids
+            if ref not in row.unavailable_assessment_basis
+        } | {
+            ("competitor", *sorted((row.ref, ref)))
+            for row in after.hypotheses for ref in row.alternative_to
+        } | {
+            ("necessary_condition", row.ref, row.disposition, tuple(sorted(row.answer_basis_refs)))
+            for row in after.critical_unknowns
+            if row.ref in {ref for hyp in after.hypotheses for ref in hyp.necessary_unknown_refs}
+            and row.ref in old_questions
+            and (
+                row.disposition == "ANSWERED" and row.answer_basis_refs
+                or row.disposition == "OPEN" and old_questions[row.ref].disposition == "ANSWERED"
+            )
         }
 
     def record_progress(
@@ -146,17 +189,21 @@ class ProgressAndStallTracker:
         new_material: bool = False,
         capability_gaps: tuple[str, ...] = (),
         formal_result_key: tuple[object, ...] | None = None,
+        committed_knowledge: set[tuple[object, ...]] | None = None,
         outcome: str = "SCOPE_REVIEW",
     ) -> None:
         session = self.session
         trusted = self.trusted_context()
-        gaps = {(session.scope.revision, gap) for gap in capability_gaps}
+        gaps = {(session.case.task.revision, gap) for gap in capability_gaps}
+        knowledge = committed_knowledge or set()
+        new_context = trusted - self.known_context
         changes: list[JsonValue] = [
             code
             for code, changed in (
-                ("SCOPE_CHANGED", scope_changed),
                 ("NEW_EVIDENCE_ACCESS", new_material),
-                ("NEW_TRUSTED_CONTEXT", bool(trusted - self.known_context)),
+                ("NEW_TRUSTED_CONTEXT", bool(new_context)),
+                ("NEW_STRUCTURE", any(kind == "relation" for kind, _ in new_context)),
+                ("NEW_COMMITTED_KNOWLEDGE", bool(knowledge - self.known_knowledge)),
                 (
                     "FORMAL_RESULT_AVAILABLE",
                     formal_result_key is not None
@@ -167,14 +214,16 @@ class ProgressAndStallTracker:
             if changed
         ]
         if outcome != "INVALID_REFERENCE":
-            self.no_progress = 0 if changes else self.no_progress + 1
+            self.no_progress = 0 if changes or scope_changed else self.no_progress + 1
         self.known_context.update(trusted)
+        self.known_knowledge.update(knowledge)
         if formal_result_key is not None:
             self.known_formal_results.add(formal_result_key)
         self.known_gaps.update(gaps)
         session.trace.append(
             "diagnosis_progress",
-            {"outcome": outcome, "changes": changes, "consecutive_no_progress": self.no_progress},
+            {"outcome": outcome, "changes": changes, "scope_changed": scope_changed,
+             "consecutive_no_progress": self.no_progress},
         )
 
     def required_stop(self) -> str | None:

@@ -1,6 +1,5 @@
 """Host admission and bounded dispatch for the existing Scoping Agent."""
 
-import logging
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
@@ -30,6 +29,7 @@ from anthill.diagnosis.agents.native_tools import (
     argument_failure,
     compact_schema,
     error_result,
+    rejected_exchange,
     exposed_tools,
     tool_arguments,
     tool_calls,
@@ -80,8 +80,6 @@ def _scoping_context_view(context: ContextPack) -> dict:
 
 
 SCOPING_ROLE = "diagnosis.scoping"
-logger = logging.getLogger(__name__)
-SCOPING_SUMMARY_MAX = 1800
 MAX_READS = 4
 MAX_ACCESSES = 12
 MAX_NO_PROGRESS = 2
@@ -531,7 +529,9 @@ async def investigate_structure(
                             "REPORT_MUST_BE_LAST", "tool_calls", "Put the Scoping report last in the batch.",
                         )
                 except ModelCallFailed as exc:
-                    messages.extend(tool_result(call["id"], error_result(exc)) for call in calls_in_response)
+                    messages[-1:] = rejected_exchange(
+                        "Previous Scoping actions.", assistant, calls_in_response, exc,
+                    )[1:]
                     audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": error_result(exc)})
                     no_progress += 1
                     if no_progress >= max_no_progress:
@@ -596,12 +596,6 @@ async def investigate_structure(
             auto_state = None
             observation_id = None
             try:
-                summary = arguments.get("summary")
-                if (name == "return_result" and isinstance(summary, str)
-                        and len(summary) > SCOPING_SUMMARY_MAX):
-                    logger.warning("Scoping summary truncated from %d to %d characters", len(summary), SCOPING_SUMMARY_MAX)
-                    audit("scoping_warning", {"code": "SCOPING_SUMMARY_TRUNCATED", "original_length": len(summary), "limit": SCOPING_SUMMARY_MAX})
-                    arguments = {**arguments, "summary": summary.strip()[:SCOPING_SUMMARY_MAX]}
                 turn = scoping_native_action(name, arguments, availability)
             except (ValidationError, ValueError) as exc:
                 schema = next(tool["function"]["parameters"] for tool in tools
@@ -613,7 +607,7 @@ async def investigate_structure(
                                       stage="HOST_ADMISSION")
                 )
                 feedback = _scoping_issue(failure.code, reason=str(failure), detail=list(failure.detail))
-                messages.append(tool_result(tool_id, error_result(failure)))
+                messages.append(tool_result(tool_id, error_result(failure, tool=name)))
                 audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
                 no_progress += 1
                 if no_progress >= max_no_progress:

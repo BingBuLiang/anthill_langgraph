@@ -38,13 +38,11 @@ _VRRP_NODES = ("CORE_SW_01", "CORE_SW_02", "AGG_SW_01")
 _OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})
 
 
-def test_scoping_return_result_accepts_a_1800_character_summary():
-    payload = {"kind": "RETURN_RESULT", "summary": "证" * 1800, "unresolved": ["Peer state"]}
+def test_scoping_return_result_preserves_long_summary():
+    payload = {"kind": "RETURN_RESULT", "summary": "证" * 2001, "unresolved": ["Peer state"]}
     result = ScopingReturnResult.model_validate(payload)
     assert isinstance(result, ScopingReturnResult)
     assert result.summary == payload["summary"]
-    with pytest.raises(ValidationError, match="1800 characters"):
-        ScopingReturnResult.model_validate({**payload, "summary": "证" * 1801})
 
 
 def question(name: str) -> str:

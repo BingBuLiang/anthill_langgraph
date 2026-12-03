@@ -1390,10 +1390,10 @@ class VerificationCaseApplication:
         }
         if live:
             calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
-            if calls < 3:
-                raise BudgetExceeded("VERIFICATION_REQUIRES_INVESTIGATION_AND_PARENT_FOLLOW_UP")
-            # Leave enough calls for the parent to use the report and make a decision.
-            # With three calls left, two fund bounded verification and one funds GDA.
+            if calls < 2:
+                raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
+            # Two calls can fund a report using existing material and a parent decision.
+            # A third call adds one investigation or independent evaluation opportunity.
             parent_calls = 2 if calls >= 4 else 1
             local_quotas[BudgetResource.LLM_CALL] = min(calls - parent_calls, 2 * calls // 3)
         if not local_quotas:

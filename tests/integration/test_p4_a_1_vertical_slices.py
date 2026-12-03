@@ -41,7 +41,8 @@ IMPORT_CONFIG = (
 )
 
 
-def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_peer=None) -> Path:
+def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_peer=None,
+                 peer_view=None, peer_stderr="") -> Path:
     script = tmp_path / "fake_docker_p4a1.py"
     script.write_text(
         "#!/usr/bin/env python3\n"
@@ -51,6 +52,8 @@ def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_
         f"CONFIG = {config!r}\n"
         f"BGP_SUMMARY = {bgp_summary!r}\n"
         f"BGP_PEER = {bgp_peer!r}\n"
+        f"PEER_VIEW = {peer_view!r}\n"
+        f"PEER_STDERR = {peer_stderr!r}\n"
         "args = sys.argv[1:]\n"
         "if '--host' in args:\n"
         "    idx = args.index('--host')\n"
@@ -73,6 +76,9 @@ def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_
         "    cli = args[-1]\n"
         "    if 'interface' in cli:\n"
         "        sys.stdout.write(CE_IF)\n"
+        "    elif 'advertised-routes' in cli and PEER_VIEW is not None:\n"
+        "        sys.stdout.buffer.write(PEER_VIEW)\n"
+        "        sys.stderr.write(PEER_STDERR)\n"
         "    elif '10.10.10.0/24' in cli:\n"
         "        sys.stdout.write(BGP_ROUTE)\n"
         "    elif 'running-config' in cli:\n"

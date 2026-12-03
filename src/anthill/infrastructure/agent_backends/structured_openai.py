@@ -352,6 +352,8 @@ class OpenAIStructuredModel:
                 if self.remaining_seconds() <= 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
                 quota = {BudgetResource.LLM_CALL: 1}
+                if call:
+                    call.on_dispatch()
                 precharged = self._case_budget_bound and call is not None and call.precharged
                 if delivery is not None and delivery.role == role and delivery.charge is not None:
                     delivery.charge()
@@ -359,8 +361,6 @@ class OpenAIStructuredModel:
                 if not precharged:
                     self.budget.reserve(key, quota)
                     self.budget.commit(key, quota)
-                if call:
-                    call.on_dispatch()
                 feedback = (
                     payload.get("evidence_access_feedback") if isinstance(payload, dict) else None
                 )

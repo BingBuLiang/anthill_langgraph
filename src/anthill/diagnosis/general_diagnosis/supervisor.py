@@ -56,6 +56,7 @@ def _compact_verification_feedback(
         return feedback
     result = feedback.model_dump(mode="json", exclude_defaults=True, include={
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
+        "closing_reason", "interaction_error",
         "unresolved_conditions", "current_finding_refs", "evidence_reason_codes", "decision_impact",
     })
     current = set(feedback.current_assessment_refs)
@@ -739,6 +740,9 @@ class GeneralDiagnosisAgent:
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisProposal | UpdateHypothesesAction | None = None
+        native = getattr(self._model, "supports_native_tools", None)
+        if native is None:
+            native = callable(getattr(self._model, "propose_tools", None))
         native_exchange: list[dict] = []
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
@@ -746,6 +750,7 @@ class GeneralDiagnosisAgent:
         correction_history: list[dict[str, JsonValue]] = []
         repeat_counts: Counter[frozenset[str]] = Counter()
         consecutive_rejections = 0
+        closing_after_rejection: str | None = None
         remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
 
@@ -754,7 +759,7 @@ class GeneralDiagnosisAgent:
             stop_code: str | None, *, action_kind: str | None = None,
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
-            nonlocal consecutive_rejections, correction, admission_feedback
+            nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
             consecutive_rejections += 1
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
@@ -779,6 +784,11 @@ class GeneralDiagnosisAgent:
             )
             repeated = prior_repeats >= max_repeats
             remaining = remaining_calls()
+            exhausted = repeated or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS
+            closing = (
+                native and exhausted and stop_code is None and remaining is not None
+                and remaining > 0 and revision + 1 < self._max_turns
+            )
             retryable = (
                 not repeated and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
@@ -794,6 +804,7 @@ class GeneralDiagnosisAgent:
                     0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
                 ) if retryable else 0,
                 "remaining_llm_calls": remaining,
+                **({"closing_reason": "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"} if closing else {}),
                 "detail": list(details),
             }
             if action_blocked and action_kind is not None:
@@ -821,7 +832,15 @@ class GeneralDiagnosisAgent:
             record_correction(correction)
             if retryable:
                 return None
-            if repeated or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS:
+            if closing:
+                closing_after_rejection = "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+                return None
+            if stop_code is not None:
+                return DiagnosisStop(
+                    "LLM_CALL_BUDGET_EXHAUSTED" if remaining == 0 else stop_code, reason,
+                    interaction_error=str(details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"),
+                )
+            if exhausted:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
             if remaining == 0:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", reason)
@@ -837,7 +856,7 @@ class GeneralDiagnosisAgent:
                 unavailable_hypothesis_basis(previous, pack, delivered_hypothesis_findings())
                 if previous else {}
             )
-            stop_code = required_stop()
+            stop_code = closing_after_rejection or required_stop()
             if stop_code is None and revision == self._max_turns - 1:
                 stop_code = "SUPERVISOR_TURN_LIMIT"
             remaining = remaining_calls()
@@ -881,9 +900,6 @@ class GeneralDiagnosisAgent:
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                         "formal_verification_operations": sorted(verification_operations),
                     }
-                native = getattr(self._model, "supports_native_tools", None)
-                if native is None:
-                    native = callable(getattr(self._model, "propose_tools", None))
                 project = getattr(self._model, "project_payload", lambda value: value)
                 managed = getattr(self._model, "manages_model_delivery", False)
 
@@ -925,7 +941,13 @@ class GeneralDiagnosisAgent:
                     payload["feedback"] = _compact_verification_feedback(payload["feedback"], applicable)
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
+                    payload["available_tools"] = [tool["function"]["name"] for tool in tools]
                     if payload["final_turn"]:
+                        if isinstance(admission := payload["admission_feedback"], dict):
+                            payload["admission_feedback"] = {
+                                key: value for key, value in admission.items()
+                                if key not in {"next_step", "next_step_guidance", "resubmission"}
+                            }
                         payload["required_next_action"] = (
                             "Call one exposed terminal tool. Use abstain when the available "
                             "assessments and configuration grounding cannot support a conclusion."
@@ -940,7 +962,7 @@ class GeneralDiagnosisAgent:
                     )
                     native_exchange = []
                     from anthill.diagnosis.agents.native_tools import (
-                        error_result,
+                        rejected_exchange,
                         tool_calls,
                         tool_result,
                     )
@@ -952,12 +974,7 @@ class GeneralDiagnosisAgent:
                             }),
                         )
                     except ModelCallFailed as exc:
-                        native_exchange = [
-                            {"role": "user", "content": "Previous diagnosis action."}, message,
-                            *(tool_result(item["id"], error_result(
-                                exc, tool=item["function"]["name"],
-                            )) for item in calls),
-                        ]
+                        native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
                     native_exchange = [
                         {"role": "user", "content": "Previous diagnosis action."}, message,

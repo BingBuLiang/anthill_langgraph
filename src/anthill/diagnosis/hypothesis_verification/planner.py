@@ -31,7 +31,7 @@ from anthill.contracts.goals import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
-    error_result,
+    rejected_exchange,
     exposed_tools,
     tool_arguments,
     tool_calls,
@@ -237,6 +237,7 @@ class ModelVerificationPlanner:
         feedback: dict[str, JsonValue] | None = None
         prepared: dict[str, JsonValue] | None = None
         carried: list[dict[str, JsonValue]] = []
+        confirmed = False
         binding = {
             "case_id": goal.case_id, "goal_id": goal.goal_id,
             "assignment_ref": self._assignment.assignment_ref, "round": progress.rounds,
@@ -263,11 +264,13 @@ class ModelVerificationPlanner:
                 )
                 if prepared is not None and prepared.get("status") == "REJECTED":
                     feedback = prepared
-                self._before_model_call()
-                call.precharged = True
                 payload = self._payload(goal, progress)
+                payload["available_tools"] = sorted(exposed)
                 if prepared is not None:
-                    payload["evidence_access_feedback"] = prepared
+                    payload["evidence_access_feedback"] = (
+                        {key: value for key, value in prepared.items() if key != "next_step"}
+                        if progress.closing_reason else prepared
+                    )
                 carried = self._carried_windows(prepared)
                 if carried:
                     payload["previously_delivered_windows"] = carried
@@ -281,6 +284,8 @@ class ModelVerificationPlanner:
                 if attempt > 1 and prepared is not None:
                     self._evidence_dispatch(call.call_id)
                 self._charge_carried_windows(call.call_id, carried)
+                self._before_model_call()
+                call.precharged = True
 
             total = 1 + self._structured_retries
             for attempt in range(1, total + 1):
@@ -305,6 +310,8 @@ class ModelVerificationPlanner:
                 instructions = ""
                 token = verification_model_call.set(call)
                 def confirm(current: dict, results: tuple[dict, ...], invocation: str) -> None:
+                    nonlocal confirmed
+                    confirmed = True
                     self._evidence_delivered(current, invocation)
                     for result in results:
                         report = result.get("discovery_report")
@@ -345,12 +352,7 @@ class ModelVerificationPlanner:
                             name, arguments, admitted=progress.admitted_assessments,
                         )
                     except ModelCallFailed as failure:
-                        self._exchange = [
-                            {"role": "user", "content": "Previous verification action."}, response,
-                            *(tool_result(item["id"], error_result(
-                                failure, tool=item["function"]["name"],
-                            )) for item in calls),
-                        ]
+                        self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
                         raise
                     self._pending_call = response, calls[0]["id"]
                 except ModelCallFailed as failure:
@@ -369,6 +371,8 @@ class ModelVerificationPlanner:
                     )
                     if not retryable:
                         decision = "TERMINAL_FAILURE"
+                    elif self._assignment_resources(progress).get("LLM_CALL") == 0:
+                        decision = "NO_REMAINING_CALLS"
                     elif signature is not None and signature in corrections:
                         decision = "REPEATED_SCHEMA_ERROR"
                     elif attempt >= total:
@@ -424,7 +428,8 @@ class ModelVerificationPlanner:
                 return action
             raise PlannerExhausted  # pragma: no cover
         finally:
-            self._evidence_cleanup()
+            if confirmed:
+                self._evidence_cleanup()
 
     def _assignment_resources(self, progress: VerificationProgress) -> dict[str, int]:
         if self._remaining_assignment_resources is None:

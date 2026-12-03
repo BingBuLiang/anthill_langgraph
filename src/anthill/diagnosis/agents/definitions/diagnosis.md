@@ -36,6 +36,7 @@ Use `READ_NETWORK` directly for quick initial orientation when baseline state is
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
 
 When calling `VERIFY_OPEN`, state a focused verification question, the relevant hypotheses, the authorized targets, and the diagnostic purpose.
+Use the remaining resources and existing evidence to choose a question whose answer could distinguish competing mechanisms. A short assignment can assess existing material or one unresolved condition.
 
 Leave claim discovery, condition analysis, evidence acquisition, and counterevidence exploration for the delegated proposition to Hypothesis Verification. Do not perform its investigation yourself or prescribe its investigation steps.
 

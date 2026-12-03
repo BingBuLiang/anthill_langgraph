@@ -101,16 +101,23 @@ class EvaluationBatch(StrictModel):
         return self
 
 
+class ReportIntent(StopAction):
+    assessments: list[EvaluationIntent] = Field(
+        default_factory=list, max_length=16,
+        description="Optional final overall or local judgments using the same references as evaluate.",
+    )
+
+
 _ACTIONS = {
     "read_network": (ReadNetworkAction, "Acquire an authorized structured observation."),
     "read_cli": (ReadCliAction, "Acquire an authorized read-only CLI observation."),
     "inspect_evidence": (InspectEvidenceAction, "Find material, inspect an Evidence, Observation, Span or Assessment ref, or read a raw archive range."),
     "load_skill": (LoadSkillAction, "Discover or load a relevant skill."),
-    "evaluate": (EvaluationBatch, "Assess the Goal or a local proposition. Cite delivered basis and declare its polarity. A necessary condition can reference an earlier assessments[n] in this batch."),
+    "evaluate": (EvaluationBatch, "Commit an evidence-backed local judgment when it is ready, even if other conditions remain open. Cite delivered basis and its polarity. A necessary condition can reference an earlier assessments[n] in this batch."),
     "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
     "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request Scoping to discover missing structure within this assignment."),
-    "report": (StopAction, "Return the verification report and any final evaluation."),
+    "report": (ReportIntent, "Return the work completed, remaining gaps, and optional final grounded evaluations."),
 }
 
 
@@ -169,18 +176,27 @@ def verification_native_action(
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name][0](kind=name.upper(), request=base_native_request(name, arguments))
-    if name == "evaluate":
+    if name in {"evaluate", "report"}:
         from pydantic import ValidationError
 
         from anthill.diagnosis.agents.native_tools import argument_failure
 
-        batch = validate_arguments(EvaluationBatch, arguments)
+        if name == "report":
+            batch = validate_arguments(ReportIntent, arguments, kind="STOP")
+        else:
+            batch = validate_arguments(EvaluationBatch, arguments)
         try:
+            if isinstance(batch, ReportIntent):
+                return StopAction(
+                    kind="STOP", reason=batch.reason, decision_impact=batch.decision_impact,
+                    assessment=batch.assessment,
+                    assessments=[item.bind(admitted) for item in batch.assessments],
+                )
             return EvaluateAction(
                 kind="EVALUATE", claims=batch.claims,
                 assessments=[item.bind(admitted) for item in batch.assessments],
             )
         except ValidationError as exc:
-            raise argument_failure(exc, EvaluationBatch.model_json_schema()) from None
+            raise argument_failure(exc, type(batch).model_json_schema()) from None
     model, _ = _ACTIONS[name]
     return validate_arguments(model, arguments, kind="STOP" if name == "report" else name.upper())

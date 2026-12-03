@@ -572,7 +572,7 @@ class RetryObligationAction(StrictModel):
 class StopAction(StrictModel):
     kind: Literal["STOP"]
     decision_impact: ProposalText | None = Field(
-        default=None, max_length=600,
+        default=None,
         description="Optional diagnostic implication or next investigation suggested by the accepted findings and assessments.",
     )
     reason: ProposalText = Field(description="State why the evidence answers the assignment or further investigation is ineffective.")
@@ -580,6 +580,13 @@ class StopAction(StrictModel):
         default=None,
         description="Optional overall evaluation to admit before stopping. Omit to stop with the current assessment. A rejected evaluation leaves the investigation open.",
     )
+    assessments: list[DirectAssessment | AssessmentPremise] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def one_evaluation_form(self) -> Self:
+        if self.assessment is not None and self.assessments:
+            raise ValueError("Use assessment or assessments.")
+        return self
 
 
 class GoalAnalysis(StrictModel):
@@ -682,6 +689,8 @@ class VerificationReport(VerificationGoalResult):
     """Goal-level summary of committed findings, gaps and acquisition outcomes."""
 
     stop_reason: Ref
+    closing_reason: Ref | None = None
+    interaction_error: Ref | None = None
     goal_question: Ref | None = None
     rounds: int = Field(ge=0)
     unresolved_conditions: tuple[Ref, ...] = ()

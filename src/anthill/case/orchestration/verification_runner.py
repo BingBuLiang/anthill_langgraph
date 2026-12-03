@@ -819,6 +819,7 @@ class _VerificationAssignmentSession:
             permits_observation=self.permits_observation,
             permits_raw=self.permits_raw,
             observation_is_fresh=self.observation_is_fresh,
+            project_peer_captures=True,
         )
         # The registry and immutable documents are shared. Delivery history and active
         # context belong to the current actor.
@@ -892,7 +893,7 @@ class _VerificationAssignmentSession:
             self.host.runtime,
             self.context,
             record=session.trace.append,
-            evidence_input=self.verifier_access.take_feedback
+            evidence_input=(lambda: self.verifier_access.take_feedback(consume=False))
             if self.verifier_access
             else lambda: None,
             evidence_delivered=self.note_verifier_delivery,
@@ -1018,7 +1019,10 @@ class _VerificationAssignmentSession:
         resolve_evidence(
             session.case.case_id, field, ref, record, source, epochs=session.epochs,
             active=(not session.ledger.invalidations(ref) and source is not None
-                    and self.observation_is_fresh(source)),
+                    and self.observation_is_fresh(source)
+                    and (record is None or record.fact.get("kind") != "bgp_peer_prefix_projection"
+                         or self.verifier_access is not None
+                         and self.verifier_access.projection_is_current(record))),
             permitted=lambda row: special_input or self.permits_observation(row),
             delivered=ref in self.delivered_verifier_evidence,
         )
@@ -1056,6 +1060,8 @@ class _VerificationAssignmentSession:
                 or session.epochs.state_epoch is None
                 or row.version.state_epoch == session.epochs.state_epoch
             )
+            and (row.fact.get("kind") != "bgp_peer_prefix_projection"
+                 or self.verifier_access is not None and self.verifier_access.projection_is_current(row))
         )
 
     def verifier_findings(self) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
@@ -1699,10 +1705,22 @@ class _VerificationAssignmentSession:
     def progress_material_key(self, ref: str, origin: str) -> str:
         session = self.runner.session
         if evidence := session.ledger.get(ref):
+            fact = evidence.fact
+            if fact.get("kind") == "bgp_peer_prefix_projection":
+                fact = {key: value for key, value in fact.items() if key != "archive_digest"}
+            if fact.get("kind") == "raw_cli":
+                source = next((row for row in session.committed_observations
+                               if row.observation_id == evidence.observation_id), None)
+                if source is not None and source.request is not None:
+                    return repr((
+                        diagnosis_read_key(source.request, session.epochs),
+                        tuple((item.stream, item.digest, item.capture_complete)
+                              for item in source.raw_output_refs if item.stream == "stdout"),
+                    ))
             return dumps(
                 (
                     evidence.subject_key,
-                    evidence.fact,
+                    fact,
                     evidence.coverage.model_dump(mode="json"),
                     evidence.capability,
                     evidence.parser_version,
@@ -2001,12 +2019,26 @@ class _VerificationAssignmentSession:
                         for resource in session.budget.limits
                     },
                 )
+        material_sources = (
+            report.agent_assessment.material_observation_refs if report.agent_assessment else {}
+        )
+        committed_knowledge = {
+            ("claim", item.claim_id)
+            for item in report.obligations
+        }
+        hypothesis_refs = tuple(sorted(self.goal.hypothesis_refs))
+        for item in report.accepted_assessments:
+            if item.assessment_id not in report.current_assessment_refs:
+                continue
+            basis = {
+                self.material_identity(ref, material_sources.get(ref, ref))
+                for ref in (*item.grounding_span_refs, *item.proposal.evidence_refs,
+                            *item.proposal.finding_refs)
+            }
+            committed_knowledge.update(("assessment_basis", hypothesis_refs, ref) for ref in basis)
         self.runner.progress.record_progress(
             formal_result_key=formal_result_key,
-            new_material=(
-                report.investigation is not None
-                and report.investigation.material_progress_cycles > 0
-            ),
+            committed_knowledge=committed_knowledge,
             capability_gaps=tuple(
                 f"{self.call.requested_operation or 'OPEN_ASSESSMENT'}:{code}"
                 for code in capability_reasons

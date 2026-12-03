@@ -27,9 +27,8 @@ class InvestigationProgressTracker:
         self._chain_limit = chain_limit
         self._material_identity = material_identity
         self._known_relevant: set[str] = set()
-        self._seen_updates: set[tuple[str, str, str]] = set()
-        self._seen_material: set[tuple[str, str]] = set()
-        self._previous: dict[tuple[str, str], frozenset[str]] = {}
+        self._seen_updates: set[tuple[str, str]] = set()
+        self._seen_material: set[str] = set()
         self._actions: set[tuple[str, str]] = set()
         self._boundaries: dict[tuple[str, str], InvestigationFeedback] = {}
         self._planned = False
@@ -112,7 +111,6 @@ class InvestigationProgressTracker:
     ) -> None:
         started = perf_counter()
         changes: set[str] = set()
-        updates: dict[tuple[str, str], set[str]] = {}
         applicable = set(assessment.applicable_assessment_refs)
         for row in records:
             premise = row.premise_id
@@ -124,19 +122,16 @@ class InvestigationProgressTracker:
                 for ref in (*row.grounding_span_refs, *item.evidence_refs, *item.finding_refs)
             }
             label = item.assessment
-            updates.setdefault((premise, label), set()).update(material)
             for basis in material:
-                token = (premise, label, basis)
-                shared = (label, basis)
+                token = (premise, basis)
                 if (
-                    token not in self._seen_updates and (premise, label) not in self._previous
-                    and (premise in self._known_relevant or shared not in self._seen_material)
+                    token not in self._seen_updates
+                    and (premise in self._known_relevant or basis not in self._seen_material)
                 ):
                     changes.add(f"{label}:{premise}")
                 self._seen_updates.add(token)
-                self._seen_material.add(shared)
+                self._seen_material.add(basis)
 
-        self._previous = {key: frozenset(value) for key, value in updates.items()}
         # An unresolved declaration alone cannot create a new credit bucket for
         # a basis already credited to another premise with the same judgment.
         initial_plan = adjudicated and not self._planned and bool(records)

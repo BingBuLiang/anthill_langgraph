@@ -67,8 +67,8 @@ class StructuralCandidate(StrictModel):
 class ScopingReturnResult(StrictModel):
     kind: Literal["RETURN_RESULT"]
     summary: ProposalText | None = Field(
-        default=None, max_length=1800,
-        description="Aim for 500–800 characters, strictly at most 1200. Include a four-line topology, key findings, boundaries and unverified items; mark unknown topology as unknown. Distinguish reported, observed and inferred information; do not treat illustrative examples as facts.",
+        default=None,
+        description="Summarize the topology, key findings, boundaries and unverified items. Distinguish reported, observed and inferred information.",
     )
     relation_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=16,

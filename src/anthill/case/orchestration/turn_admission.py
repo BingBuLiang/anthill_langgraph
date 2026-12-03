@@ -1578,7 +1578,16 @@ class TurnAdmissionService:
             action.request if isinstance(action, LoadSkillDiagnosisAction) else None
         )
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
+        before = session.epistemic.summary()
         session.epistemic = projected
+        if action.kind in {
+            "REASSESS", "UPDATE_HYPOTHESES", "UPDATE_CRITICAL_UNKNOWNS",
+            "UPDATE_INTERPRETATIONS", "UPDATE_QUESTION_DISPOSITIONS",
+        }:
+            self.progress.record_progress(
+                outcome=action.kind,
+                committed_knowledge=self.progress.committed_revisions(before, projected.summary()),
+            )
         return None
 
     def permits_general_source(self, row: ObservationRecord) -> bool:
@@ -1738,15 +1747,17 @@ class TurnAdmissionService:
             )
         if isinstance(report := payload.get("feedback"), dict):
             goal_id = report.get("goal_id")
+            assessment_refs = [
+                row["assessment_id"] for row in report.get("accepted_assessments", [])
+                if row.get("proposal") and "assessment_id" in row
+            ]
             if isinstance(goal_id, str) and "assignment_ref" in report and "stop_reason" in report:
                 session.trace.append("verification_report_delivered", {
                     "goal_id": goal_id, "assignment_ref": report.get("assignment_ref"),
                     "status": report.get("status"), "invocation": invocation,
+                    "assessment_refs": assessment_refs,
                 })
-            session.delivered_claims.update(
-                row["assessment_id"] for row in report.get("accepted_assessments", [])
-                if row.get("proposal") and "assessment_id" in row
-            )
+            session.delivered_claims.update(assessment_refs)
         session.delivered_question_basis.update(general_basis)
         if session.access is not None and isinstance(feedback, dict):
             if isinstance(graph := feedback.get("reasoning_graph"), dict):
@@ -1773,7 +1784,7 @@ class TurnAdmissionService:
 
     def take_general_evidence(self) -> dict[str, JsonValue] | None:
         access = self.session.access
-        if access and (feedback := access.take_feedback()) is not None:
+        if access and (feedback := access.take_feedback(consume=False)) is not None:
             return access.prepare_delivery(feedback, "diagnosis", False)
         return None
 

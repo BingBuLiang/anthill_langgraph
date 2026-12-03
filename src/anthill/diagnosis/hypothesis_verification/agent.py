@@ -278,6 +278,7 @@ class HypothesisVerificationAgent:
         new_evidence = False
         stop = "ROUND_LIMIT"
         closing_reason: str | None = None
+        interaction_error: str | None = None
         decision_impact = goal.expected_decision_impact
 
         def evaluate(
@@ -614,6 +615,7 @@ class HypothesisVerificationAgent:
                     break
                 except ModelCallFailed as exc:
                     gaps.add(exc.code)
+                    interaction_error = exc.code
                     if (
                         closing_reason is None
                         and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
@@ -622,7 +624,11 @@ class HypothesisVerificationAgent:
                     ):
                         closing_reason = exc.code
                         continue
-                    stop = exc.code
+                    stop = (
+                        closing_reason or "BUDGET_EXCEEDED"
+                        if self._host.remaining_budget(assignment).get("LLM_CALL") == 0
+                        else exc.code
+                    )
                     break
                 except ValueError as exc:
                     gaps.add(str(exc))
@@ -637,7 +643,7 @@ class HypothesisVerificationAgent:
                 failure_stage = None
                 action_codes: set[str] = set()
                 material_before = material_progress()
-                rejects_before = rejected_evaluations
+                rejects_before = rejected_evaluations + stalled_access
                 admission = PlanAdmissionResult(goal_id=goal.goal_id)
                 analysis_before = self._host.goal_analysis(assignment)
                 analysis_outcome = None
@@ -694,7 +700,7 @@ class HypothesisVerificationAgent:
                             if closing_reason or calls is None:
                                 stop = issue or boundary
                                 break
-                            closing_reason = issue or boundary
+                            closing_reason = boundary
                         continue
 
                     if isinstance(action, RequestDiscoveryAction):
@@ -758,27 +764,34 @@ class HypothesisVerificationAgent:
                         continue
 
                     if isinstance(action, StopAction):
-                        if action.assessment is not None:
+                        final_assessments = (
+                            [action.assessment] if action.assessment is not None else action.assessments
+                        )
+                        if final_assessments:
                             admission = self._host.admit(assignment, EvaluateAction(
-                                kind="EVALUATE", assessments=[action.assessment],
+                                kind="EVALUATE", assessments=final_assessments,
                             ))
                             self._commit_verification_progress()
-                            evaluate(admission, stopping=True)
+                            evaluate(admission, stopping=action.assessment is not None)
                             if admission.plan_error or not admission.accepted_assessments:
                                 action_codes.update(item.code for item in admission.rejected_assessments)
                                 if admission.plan_error:
                                     action_codes.add(admission.plan_error.code)
                                     gaps.add(admission.plan_error.reason)
                                 outcome = "REJECTED"
+                                if closing_reason:
+                                    interaction_error = "REPORT_ASSESSMENT_REJECTED"
                                 rejected_evaluations += 1
                                 continue
+                            action_codes.update(item.code for item in admission.rejected_assessments)
                             checkpoint(adjudicated=True)
                         gaps.add(action.reason)
                         if action.decision_impact is not None:
                             decision_impact = action.decision_impact
                         outcome = "STOPPED"
                         stop = ("GOAL_ANSWERED" if self._formal_requested and formal_answered
-                                else closing_reason or "AGENT_STOPPED")
+                                else "BUDGET_EXCEEDED" if closing_reason == "BUDGET_EXCEEDED"
+                                else "AGENT_STOPPED")
                         break
 
                     retry_refs = None
@@ -944,6 +957,10 @@ class HypothesisVerificationAgent:
                         note_result({
                             "status": outcome,
                             "acquisition_status": acquisition_status,
+                            "committed": bool(admission.accepted or admission.accepted_assessments),
+                            **({"accepted_assessment_refs": [
+                                row.assessment_id for row in admission.accepted_assessments
+                            ]} if admission.accepted_assessments else {}),
                             **({"stage": failure_stage or "HOST_ADMISSION",
                                 "retryable": failure_stage != "RESOURCE_EXHAUSTION"}
                                if outcome == "REJECTED" else {}),
@@ -981,7 +998,8 @@ class HypothesisVerificationAgent:
                             "aggregation_gaps": list(assessment.reason_codes) if assessment else [],
                             "material_progress": advanced,
                             "rejections_before": rejects_before,
-                            "rejections_after": rejected_evaluations,
+                            "rejections_after": rejected_evaluations + stalled_access,
+                            "access_stalls": stalled_access,
                             "claim_admission": [
                                 {"index": item.index, "code": "ADMITTED", "ref": item.claim_id}
                                 for item in admission.accepted
@@ -1088,6 +1106,8 @@ class HypothesisVerificationAgent:
             decision_impact=decision_impact,
             reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),
             stop_reason=stop,
+            closing_reason=closing_reason,
+            interaction_error=interaction_error,
             rounds=rounds,
             finding_refs=tuple(findings),
             current_finding_refs=tuple(item.finding_id for item in current),

@@ -83,9 +83,6 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.diagnosis import (
     DiagnosisResult,
 )
-from anthill.contracts.enums import (
-    CaseStatus,
-)
 from anthill.contracts.errors import (
     ContractViolation,
 )
@@ -95,6 +92,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
+    DiagnosisStop,
     GeneralDiagnosisAgent,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -222,6 +220,7 @@ async def run_diagnosis(
         model_calls_remaining, symptom_types, validate_conclusion, _bind_delivered_route_input,
     )
 
+    failure_already_persisted = False
     try:
         if session.access is not None:
             session.access.reasoning_graph = lambda refs: projector.reasoning_graph(refs=refs)
@@ -267,11 +266,9 @@ async def run_diagnosis(
             session.persist_failure(exc)
         except (SQLiteError, ContractViolation):
             raise exc from None
-        return CaseRunResult(
-            case_id=session.case.case_id,
-            status=CaseStatus.FAILED,
-            rendered_answer=f"FAILED: {exc}",
-            diagnosis_trace=tuple(session.trace.events),
+        failure_already_persisted = True
+        stop = DiagnosisStop(
+            "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
         )
 
     return finalize_diagnosis(
@@ -279,4 +276,5 @@ async def run_diagnosis(
         no_progress=progress.no_progress,
         consecutive_rejections=admission.admission_state["consecutive_rejections"],
         persist_material=persist_material,
+        failure_already_persisted=failure_already_persisted,
     )

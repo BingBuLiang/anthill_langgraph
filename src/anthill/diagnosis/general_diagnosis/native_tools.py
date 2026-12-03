@@ -87,7 +87,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     if not payload.get("formal_verification_operations"):
         names.discard("verify_formal")
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
-        names.discard("verify_open")
+        names.difference_update({"verify_open", "verify_formal"})
     operations = payload.get("context_pack", {}).get("task_constraints", {}).get("allowed_operations", ())
     if READ_CLI not in operations:
         names.discard("read_cli")
@@ -120,7 +120,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             rationale["anyOf"] = [item for item in rationale["anyOf"] if item.get("type") != "null"]
             rationale.pop("default", None)
             description += (
-                " Rivals must name other committed or same-batch hypotheses. "
+                " Submit up to four additions or revisions per call. Omitted hypotheses remain "
+                "in the Case. Rivals must name other committed or same-batch hypotheses. "
                 "Competition does not imply mutual exclusion; assess each hypothesis "
                 "and its evidence applicability independently."
             )
