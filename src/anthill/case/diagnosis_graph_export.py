@@ -12,9 +12,10 @@ from tempfile import NamedTemporaryFile
 
 from anthill.case.diagnosis_graph_svg import render_svg
 from anthill.case.diagnosis_visualization import DiagnosisGraphSnapshot
+from anthill.case.orchestration.explanation_graph import project_causal_links
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.contracts.explanation import ExplanationGraphSummary
+from anthill.contracts.explanation import ExplanationEdgeKind, ExplanationGraphSummary
 
 VIEWS = ("diagnostic_reasoning", "fault_causal")
 MANIFEST = "diagnosis_graph_exports.json"
@@ -45,6 +46,12 @@ def load_snapshot(db_path: Path, case_id: str) -> DiagnosisGraphSnapshot:
         if not isinstance(graph_data := terminal.get("explanation_graph"), dict):
             raise ContractViolation("DIAGNOSIS_TERMINAL_GRAPH_NOT_FOUND")
         graph = ExplanationGraphSummary.model_validate(graph_data)
+        if not any(row.kind is ExplanationEdgeKind.CAUSES for row in graph.edges):
+            symptoms, links = project_causal_links(graph.nodes, case.task.goal.symptoms)
+            if links:
+                graph = graph.model_copy(update={
+                    "nodes": (*graph.nodes, *symptoms), "edges": (*graph.edges, *links),
+                })
         observations = tx.observations(case_id)
         evidence = tx.evidence(case_id, include_invalid=True)
         invalidations = defaultdict(list)

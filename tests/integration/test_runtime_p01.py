@@ -68,7 +68,7 @@ def events(result, kind):
 async def run_case(
     tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
-    peer_view=None, peer_stderr="", first_read_batch=False, devices=("CE",),
+    peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",),
 ):
     sdk = openai.AsyncOpenAI
 
@@ -89,7 +89,7 @@ async def run_case(
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
-        first_read_batch=first_read_batch,
+        first_action_batch=first_action_batch,
         host_policy=HostPolicy(
             readable_devices=set(devices), allowed_operations={"READ_BGP_ROUTE", "READ_DEVICE_CONFIG",
                                                           "READ_CLI", *extra_operations},
@@ -322,7 +322,7 @@ async def test_native_open_to_rca_requires_independent_support(
                     "relation": "SUPPORTS" if relation in {"unrelated", "stale", "report"} else relation,
                     "explanation": "Evaluate the assigned mechanism",
                 }]
-            return tools_reply("report", {"reason": "Evaluation complete", "assessment": assessment})
+            return tools_reply("report", {"reason": "Evaluation complete", "assessments": [assessment]})
 
         general += 1
         pack = payload["context_pack"]
@@ -722,10 +722,10 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
             relation = "SUPPORTS" if expected == "SUPPORTED" else "REFUTES"
             statement = f"The matched sequence is configured to {disposition} the prefix."
             return tools_reply("report", {"reason": "The matched configured action answers the request.",
-                "assessment": {"assessment": expected, "explanation": statement, "basis_refs": [ref],
+                "assessments": [{"assessment": expected, "explanation": statement, "basis_refs": [ref],
                     "basis_relations": [{"source_ref": ref, "relation": relation, "explanation": statement}],
                     "hypothesis_relations": [{"hypothesis_ref": "H", "relation": relation,
-                                               "explanation": statement}]}})
+                                               "explanation": statement}]}]})
         general += 1
         if general == 1:
             return tools_reply("update_hypotheses", {"hypotheses": [hypothesis]})

@@ -28,6 +28,7 @@ class ExplanationEdgeKind(StrEnum):
     REFUTES = "REFUTES"
     REQUIRES = "REQUIRES"
     ASSESSED_AS = "ASSESSED_AS"
+    CAUSES = "CAUSES"
     ALTERNATIVE_TO = "ALTERNATIVE_TO"
     REVISED_FROM = "REVISED_FROM"
     GROUNDED_IN = "GROUNDED_IN"
@@ -51,6 +52,7 @@ ExplanationEntityKind = Literal[
     "atomic_claim",
     "assessment_record",
     "goal_assessment",
+    "reported_symptom",
 ]
 
 

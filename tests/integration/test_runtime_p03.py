@@ -88,7 +88,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                 if window == "last_call":
                     assert [tool["function"]["name"] for tool in wire["tools"]] == ["report"]
                     assert payload["closing_reason"] == "BUDGET_EXCEEDED"
-                    return tools_reply("report", {"reason": "Resource boundary", "assessment": evaluation})
+                    return tools_reply("report", {"reason": "Resource boundary", "assessments": [evaluation]})
                 return tools_reply("evaluate", {"assessments": [evaluation]})
             if window == "assessment":
                 return httpx.Response(401, json={"error": {"message": "injected report generation failure"}})

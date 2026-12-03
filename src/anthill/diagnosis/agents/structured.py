@@ -16,7 +16,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
-CASE_MODEL_CALL_LIMIT = 28
+CASE_MODEL_CALL_LIMIT = 36
 CASE_MODEL_SECONDS = 480
 
 

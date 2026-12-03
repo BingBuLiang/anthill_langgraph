@@ -11,8 +11,8 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import to_json
 
 from anthill.contracts.diagnosis import DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
+from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.goals import InspectEvidenceAction
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.validation import schema_issue, validation_detail
@@ -31,7 +31,9 @@ def tool_failure(code: str, path: str, message: str, *, stage: str = "TOOL_PROTO
 
 def tool_calls(message: dict) -> list[dict]:
     """Validate replay-critical fields before executing any member of a batch."""
-    calls = message.get("tool_calls") if isinstance(message, dict) else None
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        raise tool_failure("INVALID_TOOL_ENVELOPE", "role", "Return an assistant function-call message.")
+    calls = message.get("tool_calls")
     if not isinstance(calls, list) or not calls:
         raise tool_failure("TOOL_CALL_REQUIRED", "tool_calls", "Choose an exposed tool.")
     seen = set()
@@ -101,13 +103,21 @@ def _parse_arguments(raw: str) -> object:
                  parse_constant=_finite_number, parse_float=_finite_number)
 
 
+def require_exposed(names: tuple[str, ...], exposed: set[str]) -> None:
+    if any(name not in exposed for name in names):
+        raise tool_failure(
+            "TOOL_NOT_EXPOSED", "function.name",
+            "The requested function is unavailable. Choose from available_tools for the current execution phase. "
+            "If only a terminal tool is exposed, return the completed work and unresolved gaps.",
+        )
+
+
 def tool_arguments(
     call: dict, exposed: set[str], *, audit: Callable[[dict], None] | None = None,
 ) -> tuple[str, dict]:
     function = call["function"]
     name = function["name"]
-    if name not in exposed:
-        raise tool_failure("TOOL_NOT_EXPOSED", "function.name", "The tool is unavailable for this turn. Choose an exposed tool.")
+    require_exposed((name,), exposed)
     raw = function["arguments"]
     original = raw.encode(errors="surrogatepass")
     repair_attempted = False
@@ -172,20 +182,25 @@ def exposed_tools(tools: list[dict]) -> set[str]:
 
 _BATCH_READ_TOOLS = {"read_network", "inspect_evidence", "query_topology"}
 _BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
+_BATCH_HYPOTHESIS_THEN_VERIFY = ("update_hypotheses", "verify_open")
 
 
 def select_native_action[T](
     calls: list[dict], exposed: set[str], bind: Callable[[str, dict], T], *,
-    first_read: bool, role: str, audit: Callable[[dict], None] | None = None,
+    first_action: bool, role: str, audit: Callable[[dict], None] | None = None,
     case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
 ) -> T:
     """Validate all calls before returning the first action to normal Host admission."""
     if len(calls) == 1:
         return bind(*tool_arguments(calls[0], exposed, audit=audit))
 
-    rejection = f"Choose exactly one {role} tool."
-    allowed = exposed & _BATCH_READ_TOOLS
-    if not first_read or any(call["function"]["name"] not in allowed for call in calls):
+    names = tuple(call["function"]["name"] for call in calls)
+    require_exposed(names, exposed)
+    rejection = f"Choose exactly one {role} tool and wait for its result before submitting another."
+    if not first_action or not (
+        all(name in _BATCH_READ_TOOLS for name in names)
+        or names == _BATCH_HYPOTHESIS_THEN_VERIFY
+    ):
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 
     actions = []
@@ -215,12 +230,12 @@ def select_native_action[T](
     return actions[0]
 
 
-def skipped_read_calls(calls: list[dict]) -> list[dict]:
+def skipped_native_calls(calls: list[dict]) -> list[dict]:
     return [
         {
             "call_id": call["id"], "tool": call["function"]["name"],
-            "status": "SKIPPED", "executed": False, "code": "FIRST_READ_ONLY",
-            "next_step": "Submit this read separately if it is still needed.",
+            "status": "SKIPPED", "executed": False, "code": "FIRST_ACTION_ONLY",
+            "next_step": "Review the first result and submit this action separately if still needed.",
         }
         for call in calls[1:]
     ]
@@ -282,22 +297,41 @@ def function_tool(name: str, model: type[BaseModel], description: str, *bound_fi
     }}
 
 
-def compact_schema(value: object, *, named_members: bool = False):
+def compact_schema(
+    value: object, *, named_members: bool = False, description_limit: int | None = None,
+):
     """Trim presentation text while preserving schema constraints and field names."""
     if isinstance(value, list):
-        return [compact_schema(item) for item in value]
+        return [compact_schema(item, description_limit=description_limit) for item in value]
     if not isinstance(value, dict):
         return value
     return {
         key: (
             item if not named_members and key in {"default", "const", "enum"}
-            else compact_schema(item, named_members=not named_members and key in {
-                "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-            })
+            else compact_schema(
+                item, description_limit=description_limit,
+                named_members=not named_members and key in {
+                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+                },
+            )
         )
         for key, item in value.items()
-        if named_members or key not in {"title", "examples"}
+        if named_members or (
+            key not in {"title", "examples"}
+            and not (key == "description" and description_limit is not None
+                     and isinstance(item, str) and len(item) > description_limit)
+        )
     }
+
+
+def compact_context_capabilities(context: dict[str, object]) -> dict[str, object]:
+    if isinstance(capabilities := context.get("available_capabilities"), list):
+        context["available_capabilities"] = [
+            {**item, "parameters": compact_schema(item["parameters"], description_limit=200)}
+            if isinstance(item, dict) and "parameters" in item else item
+            for item in capabilities
+        ]
+    return context
 
 
 _BASE_TOOLS = {

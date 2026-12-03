@@ -63,6 +63,16 @@ class Receipt:
     raw_ref: RawOutputRef
     epoch_match: str
     epochs: tuple[object, ...]
+    task_revision: int
+
+    def covers(self, other: "Receipt") -> bool:
+        return (
+            self.task_revision == other.task_revision
+            and self.observation_id == other.observation_id
+            and self.stream == other.stream
+            and self.blob_digest == other.blob_digest
+            and self.start <= other.start < other.end <= self.end
+        )
 
     def audit(self, identity: str) -> dict[str, JsonValue]:
         return {
@@ -818,6 +828,7 @@ class EvidenceAccess:
         if not isinstance(feedback, dict):
             return
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
+            self._presented.add(("peer_projection", self.case().task.revision, fact["evidence_id"]))
             self.trace.append("evidence_projection_delivered", {
                 "actor": self.actor, "invocation": invocation,
                 "evidence_id": fact["evidence_id"], "observation_id": fact["observation_id"],
@@ -941,6 +952,7 @@ class EvidenceAccess:
                 row.observation_id, ref.stream, window.start_byte, end,
                 ref.digest, sha256(data).hexdigest(), ref, self._epoch(row),
                 tuple(row.payload.get(key) for key in ContextEpochs.model_fields),
+                self.case().task.revision,
             )
         return {
             "observation_id": row.observation_id, "stream": ref.stream, "text": text,
@@ -1388,11 +1400,9 @@ class EvidenceAccess:
         if op == "retain":
             return details["created"] is True
         if (row := self._projected_feedback(details)) is not None:
-            fact = {key: value for key, value in row["fact"].items() if key != "archive_digest"}
-            marker = ("peer_projection", dumps(fact, sort_keys=True))
-            novel = marker not in self._presented
-            self._presented.add(marker)
-            return novel
+            return (
+                "peer_projection", self.case().task.revision, row["evidence_id"],
+            ) not in self._presented
         if op == "list_observations" or (op == "search" and not self._pending):
             return False
         if "path_result" in details:
@@ -1413,26 +1423,13 @@ class EvidenceAccess:
             self._presented.add(signature)
             return True
         if op in {"read", "search", "inspect", "select_structure"} and self._pending:
-            markers = [
-                (row.blob_digest, row.stream, row.start, row.end)
-                for row in self._pending.values()
-            ]
-        else:
-            markers = [(op, key, offset, index)]
-        novel = False
-        for marker in markers:
-            if isinstance(marker[1], str) and marker[1] in {"stdout", "stderr"}:
-                oid, stream, start, end = marker
-                covered = any(
-                    len(old) == 4 and old[:2] == (oid, stream)
-                    and isinstance(old[2], int) and isinstance(old[3], int)
-                    and old[2] <= start <= end <= old[3]
-                    for old in self._presented
-                )
-            else:
-                covered = marker in self._presented
-            novel |= not covered
-            self._presented.add(marker)
+            return any(
+                not any(delivered.covers(pending) for delivered in self.receipts.values())
+                for pending in self._pending.values()
+            )
+        marker = (op, self.case().task.revision, key, offset, index)
+        novel = marker not in self._presented
+        self._presented.add(marker)
         return novel
 
     def _sources(

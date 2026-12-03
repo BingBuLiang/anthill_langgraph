@@ -508,3 +508,38 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     assert [row["invocation"] for row in events] == ["llm:success", "llm:other"]
     with store.transaction(write=False) as tx:
         assert tx.span(case.case_id, span) is not None
+
+
+def test_identical_window_bytes_are_new_for_each_observation_until_delivered(archive):
+    record, open_access, _, _ = archive
+    data = (b"No matching route in this view. " * 5)[:146]
+    first = record("obs:10.10.10.0/24", data)
+    second = record("obs:10.20.20.0/24", data)
+    assert first.raw_output_refs[0].digest == second.raw_output_refs[0].digest
+    session = open_access(actor="assignment:one")
+
+    def stage(observation):
+        action = EvidenceAction.model_validate({
+            "operation": "read", "observation_ids": [observation.observation_id],
+            "stream": "stdout", "byte_range": [0, len(data)],
+        })
+        novel = session.execute(action)
+        feedback = session.take_feedback()
+        assert feedback["status"] == "OK"
+        return novel, feedback
+
+    novel, dropped = stage(first)
+    assert novel
+    novel, delivered = stage(first)
+    assert novel
+    assert dropped["windows"][0]["receipt_id"] != delivered["windows"][0]["receipt_id"]
+    session.delivered(delivered, "first-dispatch")
+    assert stage(first)[0] is False
+
+    novel, delivered = stage(second)
+    assert novel
+    session.delivered(delivered, "second-dispatch")
+    assert stage(second)[0] is False
+    receipts = list(session.receipts.values())
+    assert len(receipts) == 2 and receipts[0].slice_digest == receipts[1].slice_digest
+    assert receipts[0].observation_id != receipts[1].observation_id

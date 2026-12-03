@@ -137,13 +137,13 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
 
 def diagnosis_native_action(
     message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
-    first_read: bool = False,
+    first_action: bool = False,
     case_id: str | None = None, capabilities: CapabilityRegistry | None = None,
 ) -> DiagnosisAction:
     """Select at most one action for Host admission."""
     return select_native_action(
         tool_calls(message), exposed_tools(tools), bind_diagnosis_action,
-        first_read=first_read, role="diagnosis", audit=audit,
+        first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
     )
 

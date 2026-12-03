@@ -27,10 +27,10 @@ from anthill.contracts.scoping import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
     argument_failure,
-    compact_schema,
+    compact_context_capabilities,
     error_result,
-    rejected_exchange,
     exposed_tools,
+    rejected_exchange,
     tool_arguments,
     tool_calls,
     tool_failure,
@@ -45,6 +45,7 @@ from anthill.diagnosis.scoping.native_tools import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.relation_projection import object_within_devices
 
 
 def _scoping_context_view(context: ContextPack) -> dict:
@@ -55,9 +56,7 @@ def _scoping_context_view(context: ContextPack) -> dict:
             "critical_unknowns": {"__all__": {"questions"}},
         },
     })
-    for capability in view.get("available_capabilities", []):
-        if "parameters" in capability:
-            capability["parameters"] = compact_schema(capability["parameters"])
+    compact_context_capabilities(view)
     # This host bookkeeping stage does not describe the Scoping assignment.
     view.pop("budget_stage", None)
     network = view.get("network_context", {})
@@ -213,6 +212,8 @@ def scoping_return_issue(
     active: frozenset[str],
     prior_candidates: set[str],
     delivered_spans: set[str] | None = None,
+    *,
+    boundary_devices: frozenset[str],
 ) -> dict[str, JsonValue] | None:
     relations = _eligible_relation_refs(context)
     candidates = {
@@ -249,6 +250,19 @@ def scoping_return_issue(
          candidates, "Cite a delivered candidate ID once per proposal or omit revises for a new candidate."),
     )
     issues: list[JsonValue] = []
+    for index, candidate in enumerate(result.candidates):
+        if not any(object_within_devices(endpoint, boundary_devices) for endpoint in (
+            candidate.source_object, candidate.target_object,
+        )):
+            issues.append({
+                "code": "SCOPING_CANDIDATE_OUTSIDE_BOUNDARY",
+                "field_path": f"candidates[{index}]",
+                "invalid_refs": [],
+                "available_refs": sorted(boundary_devices),
+                "allowed_corrections": [
+                    "Anchor the relation to an endpoint within the delegation. An external endpoint remains an unverified lead.",
+                ],
+            })
     for code, field, invalid, available, correction in checks:
         if invalid:
             issues.append({
@@ -364,8 +378,10 @@ async def investigate_structure(
                     "remaining_seconds": max(0, seconds()),
                     "return_eligible_relation_refs": sorted(_eligible_relation_refs(context)),
                     "return_guidance": (
-                        "Use relation_refs for checked relations. Put reported topology in the summary as a lead. Use candidates only for sourced structural "
-                        "interpretations. Observation refs locate collection records. Report unresolved "
+                        "Use relation_refs for checked relations. Put reported topology in the summary as a lead. "
+                        "If delivered configuration or raw spans suggest a relationship, submit a candidate "
+                        "with its endpoints, cited sources and conditions even when no checked relation or "
+                        "direct capability is available. Observation refs locate collection records. Report unresolved "
                         "questions, limitations and suggested steps independently. Continue if an "
                         "available investigation could resolve a material structural gap."
                     ),
@@ -617,7 +633,7 @@ async def investigate_structure(
             if action == "RETURN_RESULT":
                 feedback = scoping_return_issue(
                     turn, delivered_context, access, observed, retrieved, active_evidence_ids(), prior_candidates,
-                    delivered_spans,
+                    delivered_spans, boundary_devices=frozenset(devices),
                 )
                 if feedback is None:
                     audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})

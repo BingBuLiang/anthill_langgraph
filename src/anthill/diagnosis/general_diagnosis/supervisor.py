@@ -41,11 +41,11 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.diagnosis.agents.native_tools import compact_context_capabilities
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, invoke_with_delivery
 from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
-    _compact_context_capabilities,
 )
 from anthill.network.capabilities import CapabilityRegistry
 
@@ -58,8 +58,10 @@ def _compact_verification_feedback(
     result = feedback.model_dump(mode="json", exclude_defaults=True, include={
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
         "closing_reason", "interaction_error",
-        "unresolved_conditions", "current_finding_refs", "evidence_reason_codes", "decision_impact",
+        "unresolved_conditions", "limitations", "current_finding_refs", "evidence_reason_codes",
+        "decision_impact",
     })
+    result["execution_outcome"] = feedback.execution_outcome
     current = set(feedback.current_assessment_refs)
     if applicable is not None:
         current.intersection_update(applicable)
@@ -98,7 +100,7 @@ def _compact_verification_feedback(
 
 
 def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
-    _compact_context_capabilities(pack_view)
+    compact_context_capabilities(pack_view)
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict) and isinstance(hypotheses := state.get("hypotheses"), list):
         proposal_names = {"unresolved_preconditions": "unknowns", "alternative_to": "rivals"}
@@ -710,14 +712,14 @@ MAX_CONSECUTIVE_REJECTIONS = 6
 class GeneralDiagnosisAgent:
     def __init__(
         self, model: StructuredModel, *, max_turns: int | None = None,
-        first_read_batch: bool = False,
+        first_action_batch: bool = True,
         capabilities: CapabilityRegistry | None = None,
     ) -> None:
         self._model = model
         definition = AgentRoleRegistry.from_package().get("diagnosis.general")
         self._instructions = definition.instructions
         self._max_turns = definition.max_turns if max_turns is None else max_turns
-        self._first_read_batch = first_read_batch
+        self._first_action_batch = first_action_batch
         self._capabilities = capabilities
 
     async def run(
@@ -935,7 +937,7 @@ class GeneralDiagnosisAgent:
                 )
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
-                        diagnosis_native_action,
+                        bind_diagnosis_action,
                         diagnosis_native_tools,
                     )
                     payload["context_pack"] = _compact_diagnosis_view(
@@ -950,12 +952,8 @@ class GeneralDiagnosisAgent:
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
                     payload["available_tools"] = [tool["function"]["name"] for tool in tools]
+                    payload["execution_phase"] = "TERMINAL_ONLY" if payload["final_turn"] else "INVESTIGATION"
                     if payload["final_turn"]:
-                        if isinstance(admission := payload["admission_feedback"], dict):
-                            payload["admission_feedback"] = {
-                                key: value for key, value in admission.items()
-                                if key not in {"next_step", "next_step_guidance", "resubmission"}
-                            }
                         payload["required_next_action"] = (
                             "Call one exposed terminal tool. Use abstain when the available "
                             "assessments and configuration grounding cannot support a conclusion."
@@ -970,23 +968,26 @@ class GeneralDiagnosisAgent:
                     )
                     native_exchange = []
                     from anthill.diagnosis.agents.native_tools import (
+                        exposed_tools,
                         rejected_exchange,
-                        skipped_read_calls,
+                        select_native_action,
+                        skipped_native_calls,
                         tool_calls,
                         tool_result,
                     )
                     calls = tool_calls(message)
                     try:
-                        turn = diagnosis_native_action(
-                            message, tools, audit=lambda data: record_tool_arguments({
+                        turn = select_native_action(
+                            calls, exposed_tools(tools), bind_diagnosis_action, role="diagnosis",
+                            audit=lambda data: record_tool_arguments({
                                 "invocation": invocation, **data,
-                            }), first_read=self._first_read_batch,
+                            }), first_action=self._first_action_batch,
                             case_id=pack.case_id, capabilities=self._capabilities,
                         )
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
-                    skipped = skipped_read_calls(calls)
+                    skipped = skipped_native_calls(calls)
                     if skipped:
                         record_tool_batch({
                             "role": "diagnosis.general", "invocation": invocation,

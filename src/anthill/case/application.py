@@ -330,7 +330,7 @@ class VerificationCaseApplication:
         delegated_scoping_seconds: float = SCOPING_SECONDS,
         gate_gda_reads_until_first_handoff: bool = True,
         trace_action_tags: bool = False,
-        first_read_batch: bool = False,
+        first_action_batch: bool = True,
         validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
@@ -357,7 +357,7 @@ class VerificationCaseApplication:
         self._delegated_scoping_seconds = delegated_scoping_seconds
         self._gate_gda_reads_until_first_handoff = gate_gda_reads_until_first_handoff
         self._trace_action_tags = trace_action_tags
-        self._first_read_batch = first_read_batch
+        self._first_action_batch = first_action_batch
         self._validate_conclusion = validate_conclusion
         directory = (
             semantics_directory if semantics_directory is not None
@@ -426,7 +426,7 @@ class VerificationCaseApplication:
                 "scenario_id": command.scenario_id,
                 "runtime": runtime_source_identity(),
                 "llm_call_limit": case_budget.limits[BudgetResource.LLM_CALL],
-                "first_read_batch": self._first_read_batch,
+                "first_action_batch": self._first_action_batch,
                 "semantics_profiles": {
                     profile.profile_id: profile.digest
                     for profile in self._semantics_profiles.all_profiles()
@@ -922,7 +922,7 @@ class VerificationCaseApplication:
                 initial_scoping=self._initial_scoping,
                 delegated_scoping_seconds=self._delegated_scoping_seconds,
                 gate_gda_reads_until_first_handoff=self._gate_gda_reads_until_first_handoff,
-                first_read_batch=self._first_read_batch,
+                first_action_batch=self._first_action_batch,
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,

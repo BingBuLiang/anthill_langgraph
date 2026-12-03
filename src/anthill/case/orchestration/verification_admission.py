@@ -370,7 +370,7 @@ def admit_verification_plan(
             rejected.append(
                 AdmissionIssue(
                     "INVALID_GOAL_REFERENCE",
-                    "Use an assigned hypothesis, critical unknown, or causal link in allowed_addresses_refs.",
+                    "Use an assigned hypothesis or critical unknown in allowed_addresses_refs.",
                     index,
                     reference_issue=VerificationReferenceIssue(
                         field=f"action.claims[{index}].addresses_refs",
@@ -578,7 +578,7 @@ def admit_verification_plan(
 
 
 def _admit_assessments(
-    candidates: list[DirectAssessment | AssessmentPremise],
+    candidates: list[DirectAssessment | AssessmentPremise | VerificationReferenceIssue],
     *,
     history: tuple[AssessmentRecord, ...],
     resolve_evidence: Callable[[str, str], None] | None,
@@ -636,6 +636,11 @@ def _admit_assessments(
 
     batch_premises: dict[str, str] = {}
     for index, candidate in enumerate(candidates):
+        if isinstance(candidate, VerificationReferenceIssue):
+            rejected.append(AdmissionIssue(
+                candidate.code, candidate.reference_source, index, reference_issue=candidate,
+            ))
+            continue
         direct = isinstance(candidate, DirectAssessment)
         if isinstance(candidate, DirectAssessment):
             item = AssessmentPremise(
@@ -743,10 +748,13 @@ def _admit_assessments(
                     index,
                 ))
                 continue
-            if link.source_ref not in item.addresses_refs or not assignment.allow_decisive_claims:
+            if link.source_ref not in item.addresses_refs or not (
+                assignment.allow_decisive_claims
+                or goal.causal_scope == "ACTUAL_FAULT_CONTRIBUTION"
+            ):
                 rejected.append(AdmissionIssue(
                     "CAUSAL_LINK_NOT_AUTHORIZED",
-                    "A causal link must address an assigned hypothesis with decisive authority.",
+                    "Address the assigned hypothesis in an actual-fault investigation or an assignment with decisive authority.",
                     index,
                 ))
                 continue
@@ -755,7 +763,7 @@ def _admit_assessments(
             rejected.append(
                 AdmissionIssue(
                     "INVALID_GOAL_REFERENCE",
-                    "Use an assigned hypothesis, critical unknown, or causal link in allowed_addresses_refs.",
+                    "Use an assigned hypothesis or critical unknown in allowed_addresses_refs.",
                     index,
                     reference_issue=VerificationReferenceIssue(
                         field=f"action.assessments[{index}].addresses_refs",

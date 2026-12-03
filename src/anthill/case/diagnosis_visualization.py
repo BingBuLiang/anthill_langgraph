@@ -580,31 +580,21 @@ class DiagnosisGraphSnapshot:
                 )
 
         edges = []
-        symptom_ids = {
-            symptom["symptom_id"]
-            for symptom in (self.case.get("task", {}).get("goal") or {}).get("symptoms", ())
-        }
-        for record in graph_nodes.values():
-            if record.kind != "assessment_record" or record.status != "SUPPORTED":
+        for link in self.graph.edges:
+            if (link.kind is not ExplanationEdgeKind.CAUSES or link.applicability != "CURRENT"
+                    or link.source not in roots):
                 continue
-            if (record.payload.get("applicability") != "CURRENT"
-                    or record.payload.get("binding_current") is not True):
-                continue
-            proposal = record.payload.get("proposal") or {}
-            link = proposal.get("causal_link") or {}
-            source, target = link.get("source_ref"), link.get("target_ref")
-            relations = link.get("basis_relations") or []
-            if source not in roots or target not in symptom_ids or not any(
-                relation.get("relation") == "SUPPORTS" for relation in relations
-            ):
-                continue
-            if node_id("hypothesis", source) not in graph_nodes:
-                continue
+            record = graph_nodes.get(node_id("assessment_record", link.basis_refs[0]))
+            proposal = (record.payload.get("proposal") or {}) if record is not None else {}
+            original = {
+                "assessment_ref": link.basis_refs[0],
+                "mechanism": link.rationale,
+                "basis_relations": (proposal.get("causal_link") or {}).get("basis_relations", []),
+            }
             edges.append(edge(
-                node_id("hypothesis", source), node_id("reported_symptom", target), "CAUSES",
-                original={"assessment_ref": record.id, "mechanism": link.get("mechanism"),
-                          "basis_relations": relations},
-                refs=[ref("assessment_record", record.id)], status="SUPPORTED",
+                node_id("hypothesis", link.source), node_id("reported_symptom", link.target), "CAUSES",
+                original=original,
+                refs=[ref("assessment_record", link.basis_refs[0])], status="SUPPORTED",
             ))
 
         gap = (

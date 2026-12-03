@@ -196,12 +196,6 @@ def _goal_reference_issue(
             "subject_key in the active, epoch-matched context_pack.evidence_summary",
         ),
         (
-            "causal_link_refs",
-            goal.causal_link_refs,
-            set(),
-            "omit causal_link_refs when no causal link registry is supplied",
-        ),
-        (
             "parent_goal_ref",
             (goal.parent_goal_ref,) if goal.parent_goal_ref else (),
             goal_ids,
@@ -385,7 +379,6 @@ def _goal_key(call: VerificationGoalProposal, context: ContextPack) -> tuple[obj
         goal.purpose,
         tuple(sorted(goal.hypothesis_refs)),
         tuple(sorted(goal.critical_unknown_refs)),
-        tuple(sorted(getattr(goal, "causal_link_refs", ()))),
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(goal.evidence_refs)),
@@ -420,7 +413,7 @@ class VerificationRunner:
     operations: frozenset[str]
     projector: DiagnosisContextProjector
     scoping_runner: ScopingRunner | None = None
-    first_read_batch: bool = False
+    first_action_batch: bool = True
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = (
         dataclass_field(
             default_factory=dict,
@@ -608,7 +601,6 @@ class VerificationRunner:
                             "accepted_assessments": (),
                             "current_assessment_refs": (),
                             "rejected_assessments": (),
-                            "open_assessment_status": "NONE",
                             "agent_assessment": None,
                             "goal_analysis": None,
                             "goal_analysis_history": (),
@@ -714,7 +706,7 @@ class VerificationRunner:
             and event["payload"].get("requested_goal_id") == goal_id
         ), goal_id)
         if result_ref in related_reports:
-            report = VerificationReport.model_validate(related_reports[result_ref])
+            report = VerificationReport.from_journal(related_reports[result_ref])
             if not set(report.evidence_refs) <= session.active_evidence_ids():
                 raise ContractViolation("VERIFICATION_REPORT_STALE")
             return report
@@ -918,7 +910,7 @@ class _VerificationAssignmentSession:
             ),
             evidence_cleanup=discard_feedback,
             refresh_context=self.verifier_pack,
-            first_read_batch=self.runner.first_read_batch,
+            first_action_batch=self.runner.first_action_batch,
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
             before_model_call=self.charge_verifier_model_call,
@@ -927,6 +919,7 @@ class _VerificationAssignmentSession:
             candidate_interpretations=lambda: tuple(self.goal_interpretations().values())[:12],
             remaining_case_resources=self.remaining_case_resources,
             read_targets=lambda: self.host.executable_read_targets(self.assignment),
+            reported_symptoms=session.case.task.goal.symptoms,
             formal_requested=self.call.requested_operation is not None,
             discovery_available=self.runner.scoping_runner is not None,
             evidence_available=self.verifier_access is not None,

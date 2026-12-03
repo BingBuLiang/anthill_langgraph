@@ -280,9 +280,11 @@ class HypothesisVerificationAgent:
         closing_reason: str | None = None
         interaction_error: str | None = None
         decision_impact = goal.expected_decision_impact
+        report_limitations: tuple[str, ...] = ()
+        report_issues: tuple[VerificationReferenceIssue, ...] = ()
 
         def evaluate(
-            admission: PlanAdmissionResult, *, internal: bool = False, stopping: bool = False,
+            admission: PlanAdmissionResult, *, internal: bool = False,
         ) -> None:
             nonlocal latest_reference_issues, formal_boundary
             if not internal:
@@ -306,10 +308,6 @@ class HypothesisVerificationAgent:
                     )
                     for item in admission.rejected_assessments
                 )
-                if stopping:
-                    assess_issues = tuple(issue.model_copy(update={
-                        "field": issue.field.replace("action.assessments[0]", "action.assessment"),
-                    }) for issue in assess_issues)
                 latest_reference_issues = claim_issues + assess_issues
                 reference_issues.extend(latest_reference_issues)
                 rejected_assessment_issues.extend(assess_issues)
@@ -614,6 +612,7 @@ class HypothesisVerificationAgent:
                     stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
                     break
                 except ModelCallFailed as exc:
+                    closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                     gaps.add(exc.code)
                     interaction_error = exc.code
                     if (
@@ -636,6 +635,7 @@ class HypothesisVerificationAgent:
                     break
 
                 action = proposal.action if isinstance(proposal, VerificationTurnProposal) else proposal
+                closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                 invocation = getattr(self._planner, "last_invocation", None)
                 outcome = "INTERRUPTED"
                 acquisition_status = None
@@ -764,34 +764,31 @@ class HypothesisVerificationAgent:
                         continue
 
                     if isinstance(action, StopAction):
-                        final_assessments = (
-                            [action.assessment] if action.assessment is not None else action.assessments
-                        )
-                        if final_assessments:
+                        if action.assessments:
                             admission = self._host.admit(assignment, EvaluateAction(
-                                kind="EVALUATE", assessments=final_assessments,
+                                kind="EVALUATE", assessments=action.assessments,
                             ))
                             self._commit_verification_progress()
-                            evaluate(admission, stopping=action.assessment is not None)
-                            if admission.plan_error or not admission.accepted_assessments:
-                                action_codes.update(item.code for item in admission.rejected_assessments)
-                                if admission.plan_error:
-                                    action_codes.add(admission.plan_error.code)
-                                    gaps.add(admission.plan_error.reason)
-                                outcome = "REJECTED"
-                                if closing_reason:
-                                    interaction_error = "REPORT_ASSESSMENT_REJECTED"
-                                rejected_evaluations += 1
-                                continue
+                            evaluate(admission)
+                            if admission.plan_error:
+                                action_codes.add(admission.plan_error.code)
+                                gaps.add(admission.plan_error.reason)
                             action_codes.update(item.code for item in admission.rejected_assessments)
-                            checkpoint(adjudicated=True)
-                        gaps.add(action.reason)
+                            if admission.plan_error or admission.rejected_assessments:
+                                interaction_error = "REPORT_ASSESSMENT_REJECTED"
+                            checkpoint(adjudicated=bool(admission.accepted_assessments))
+                        report_issues = action.report_issues
+                        if report_issues and interaction_error is None:
+                            interaction_error = "REPORT_SUMMARY_REJECTED"
+                        report_limitations = action.limitations
+                        gaps.update(action.unresolved_conditions)
+                        if action.reason:
+                            gaps.add(action.reason)
                         if action.decision_impact is not None:
                             decision_impact = action.decision_impact
                         outcome = "STOPPED"
                         stop = ("GOAL_ANSWERED" if self._formal_requested and formal_answered
-                                else "BUDGET_EXCEEDED" if closing_reason == "BUDGET_EXCEEDED"
-                                else "AGENT_STOPPED")
+                                else closing_reason or "AGENT_STOPPED")
                         break
 
                     retry_refs = None
@@ -1086,13 +1083,6 @@ class HypothesisVerificationAgent:
         admitted_assessments = self._host.assessments(assignment)
         current_assessments = self._host.current_assessments(assignment)
         applicable_assessments = set(assessment.applicable_assessment_refs) if assessment else set()
-        open_assessment_status = (
-            "ADMITTED"
-            if admitted_assessments
-            else "REJECTED"
-            if rejected_assessment_issues
-            else "NONE"
-        )
         if answered:
             status = GoalResolutionStatus.ANSWERED
         elif contradictions:
@@ -1123,6 +1113,8 @@ class HypothesisVerificationAgent:
                 sorted({ref for item in findings.values() for ref in item.evidence_refs})
             ),
             unresolved_unknown_refs=(() if answered else goal.critical_unknown_refs),
+            limitations=report_limitations,
+            report_issues=report_issues,
             unresolved_conditions=tuple(sorted(
                 gaps | (evaluation_rejection_gaps if stop == "EVALUATE_REJECTIONS_NO_PROGRESS"
                         else set())
@@ -1148,7 +1140,6 @@ class HypothesisVerificationAgent:
                 row.assessment_id for row in current_assessments
             ),
             rejected_assessments=tuple(rejected_assessment_issues),
-            open_assessment_status=open_assessment_status,
             investigation=investigation,
             formal_stop_reason=(
                 "GOAL_ANSWERED" if answered else formal_boundary

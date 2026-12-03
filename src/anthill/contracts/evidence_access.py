@@ -157,17 +157,41 @@ class QueryTopologyAction(StrictModel):
     @model_validator(mode="after")
     def validate_query(self) -> "QueryTopologyAction":
         if (self.mode == "GET_RELATION_DETAIL") != bool(self.relation_ref):
-            raise ValueError("relation_ref is required only for GET_RELATION_DETAIL")
+            raise PydanticCustomError(
+                "evidence_topology_relation_selector",
+                "Supply relation_ref for GET_RELATION_DETAIL. Omit it for other modes.",
+                {"field": "relation_ref"},
+            )
         if (self.mode == "FIND_PATH") != (self.path_goal is not None):
-            raise ValueError("path_goal is required only for FIND_PATH")
+            raise PydanticCustomError(
+                "evidence_topology_path_selector",
+                "Supply path_goal for FIND_PATH. Omit it for other modes.",
+                {"field": "path_goal"},
+            )
         if self.mode == "GET_NEIGHBORS" and not self.device:
-            raise ValueError("GET_NEIGHBORS requires a device")
+            raise PydanticCustomError(
+                "evidence_topology_neighbor_selector",
+                "Supply device for GET_NEIGHBORS.",
+                {"field": "device"},
+            )
         if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL"} and (self.device or self.relation_type):
-            raise ValueError("Use the path goal or relation reference without extra filters")
+            raise PydanticCustomError(
+                "evidence_topology_exclusive_selector",
+                "For FIND_PATH or GET_RELATION_DETAIL, use its selector and omit extra filters.",
+                {"field": "mode"},
+            )
         if self.mode == "FIND_PATH" and (self.cursor or self.include_historical):
-            raise ValueError("FIND_PATH uses bounded current structural relationships")
+            raise PydanticCustomError(
+                "evidence_topology_path_scope",
+                "FIND_PATH searches current structural relationships. Omit cursor and include_historical.",
+                {"field": "mode"},
+            )
         if self.mode == "LIST_DEVICES" and (self.relation_type or self.include_historical):
-            raise ValueError("LIST_DEVICES accepts device and cursor filters")
+            raise PydanticCustomError(
+                "evidence_topology_inventory_filter",
+                "For LIST_DEVICES, omit other filters or choose GET_RELATIONS.",
+                {"field": "mode"},
+            )
         return self
 
 

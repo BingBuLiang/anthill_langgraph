@@ -195,7 +195,7 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     assert report.agent_assessment.explanation == f"Agent's scoped review is {final_state}."
     assert report.agent_assessment.limitations
     assert report.status.value == "UNRESOLVED"
-    assert report.stop_reason == "AGENT_STOPPED"
+    assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"
     assert report.finding_refs == ()
     assert report.evidence_refs == (model.evidence_id,)
     assert result.partial_diagnosis["open_assessments"][0]["assessment"]["status"] == final_state
@@ -336,9 +336,9 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 assert target["prefix"] in window["text"]
                 content = {"action": {"kind": "STOP", "reason": "The local observation is sufficient.",
                                       "decision_impact": "Check the CE import configuration next.",
-                                      "assessment": {"assessment": final_state, "basis_refs": [source_id],
+                                      "assessments": [{"assessment": final_state, "basis_refs": [source_id],
                                                      "explanation": "The local route was checked.",
-                                                     "limitations": ["Local RIB only."]}}}
+                                                     "limitations": ["Local RIB only."]}]}}
             action = content["action"]
             return completion(calls=native_action(action)["tool_calls"])
         if system.startswith("# General Diagnosis Agent"):
@@ -460,7 +460,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                                   else "The applied policy permits the prefix.") if is_policy
                                  else "Check the import policy for partial route suppression."
                              ),
-                             "assessment": {"assessment": (
+                             "assessments": [{"assessment": (
                                  "REFUTED" if is_policy and not policy_applies else "SUPPORTED"
                              ), "basis_refs": [evidence["evidence_id"]],
                                  **({"hypothesis_relations": [{
@@ -468,7 +468,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                                      "relation": "SUPPORTS" if policy_applies else "REFUTES",
                                      "explanation": "The configured matching sequence determines the policy action.",
                                  }]} if is_policy else {}),
-                                            "explanation": "The delivered window contains the matching policy or route entry."}})
+                                            "explanation": "The delivered window contains the matching policy or route entry."}]})
 
             self.calls += 1
             pack = payload["context_pack"]

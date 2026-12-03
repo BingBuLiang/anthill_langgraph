@@ -2,7 +2,8 @@
 
 from typing import Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
 
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.base import StrictModel
@@ -20,15 +21,23 @@ from anthill.contracts.goals import (
     ProposalText,
     ReadCliAction,
     ReadNetworkAction,
+    ReportAction,
     RequestDiscoveryAction,
     RetryObligationAction,
     RivalDisposition,
     RivalRelation,
     StopAction,
     VerificationAssignment,
+    VerificationReferenceIssue,
 )
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
-    base_native_request, base_native_tool, compact_schema, function_tool, tool_failure,
+    argument_failure,
+    base_native_request,
+    base_native_tool,
+    compact_schema,
+    function_tool,
+    tool_failure,
     validate_arguments,
 )
 
@@ -49,13 +58,28 @@ class EvaluationIntent(DirectAssessment):
 
     @model_validator(mode="after")
     def target(self) -> Self:
-        local_fields = self.model_fields_set - DirectAssessment.model_fields.keys()
+        local_fields = {
+            name for name in self.model_fields_set - DirectAssessment.model_fields.keys()
+            if getattr(self, name)
+        }
         if self.statement and self.premise_ref:
-            raise ValueError("Choose either statement or premise_ref.")
+            raise PydanticCustomError(
+                "verification_assessment_target_conflict",
+                "Use statement for a new local proposition or premise_ref for a revision. Omit the other.",
+                {"field": "premise_ref"},
+            )
         if local_fields and not (self.statement or self.premise_ref):
-            raise ValueError("Local assessment fields require statement or premise_ref.")
-        if self.premise_ref and local_fields != {"premise_ref"}:
-            raise ValueError("Retain the existing premise identity and scope when using premise_ref.")
+            raise PydanticCustomError(
+                "verification_assessment_local_target_required",
+                "Supply statement for a local proposition, or omit local scope and rival fields to assess the assigned Goal.",
+                {"field": "statement"},
+            )
+        if self.premise_ref and local_fields - {"premise_ref"}:
+            raise PydanticCustomError(
+                "verification_assessment_revision_scope",
+                "With premise_ref, omit local scope, role, rival and addresses_refs fields. The existing identity and scope apply.",
+                {"field": "premise_ref"},
+            )
         return self
 
     def bind(self, admitted: tuple[AssessmentRecord, ...]) -> DirectAssessment | AssessmentPremise:
@@ -74,7 +98,7 @@ class EvaluationIntent(DirectAssessment):
                 return DirectAssessment.model_validate(common)
             local = record.proposal.model_dump(include={
                 "statement", "conclusion_scope", "causal_scope", "premise_role",
-                "rival_relation", "addresses_refs",
+                "rival_relation", "rival_disposition", "addresses_refs",
             })
             return AssessmentPremise.model_validate({**local, **common})
         if self.statement is None:
@@ -97,14 +121,63 @@ class EvaluationBatch(StrictModel):
     @model_validator(mode="after")
     def require_work(self) -> Self:
         if not (self.assessments or self.claims):
-            raise ValueError("Supply at least one assessment or formal checker proposal.")
+            raise PydanticCustomError(
+                "verification_evaluate_requires_work",
+                "Submit at least one assessment or formal checker proposal. Use report to stop without new work.",
+                {"field": "assessments"},
+            )
         return self
 
 
-class ReportIntent(StopAction):
-    assessments: list[EvaluationIntent] = Field(
-        default_factory=list, max_length=16,
-        description="Optional final overall or local judgments using the same references as evaluate.",
+ReportIntent = ReportAction[EvaluationIntent]
+
+
+def bind_report(
+    arguments: dict, admitted: tuple[AssessmentRecord, ...],
+) -> StopAction:
+    """Validate each new judgment and summary field without discarding sibling judgments."""
+    summary = {}
+    issues = []
+    assessments = []
+    for name in ("reason", "decision_impact", "unresolved_conditions", "limitations"):
+        if name not in arguments:
+            continue
+        try:
+            field = validate_arguments(ReportIntent, {name: arguments[name]}, kind="STOP")
+        except ModelCallFailed as failure:
+            issues.extend(_report_issues(failure, "report"))
+        else:
+            summary[name] = getattr(field, name)
+    if arguments.keys() - (ReportIntent.model_fields.keys() - {"kind"}):
+        issues.append(VerificationReferenceIssue(
+            field="report", code="UNDECLARED_REPORT_FIELDS", invalid_refs=(),
+            reference_source="Use assessments, reason, unresolved_conditions, limitations or decision_impact. The Host records execution status.",
+        ))
+    rows = arguments.get("assessments", [])
+    if not isinstance(rows, list) or len(rows) > 16:
+        issues.append(VerificationReferenceIssue(
+            field="report.assessments", code="INVALID_ASSESSMENT_ARRAY", invalid_refs=(),
+            reference_source="Supply an array of at most 16 judgments.",
+        ))
+        rows = []
+    for index, row in enumerate(rows):
+        try:
+            assessments.append(EvaluationIntent.model_validate(row).bind(admitted))
+        except ValidationError as exc:
+            failure = argument_failure(exc, EvaluationIntent.model_json_schema())
+            assessments.append(_report_issues(failure, f"action.assessments[{index}]")[0])
+        except ModelCallFailed as failure:
+            assessments.append(_report_issues(failure, f"action.assessments[{index}]")[0])
+    return StopAction(kind="STOP", assessments=assessments, report_issues=tuple(issues), **summary)
+
+
+def _report_issues(failure: ModelCallFailed, prefix: str) -> tuple[VerificationReferenceIssue, ...]:
+    return tuple(
+        VerificationReferenceIssue(
+            field=prefix if issue["field_path"] == "$" else f'{prefix}.{issue["field_path"]}',
+            code=str(issue["error_type"]), invalid_refs=(), reference_source=str(issue["message"]),
+        )
+        for issue in failure.detail
     )
 
 
@@ -176,22 +249,11 @@ def verification_native_action(
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name][0](kind=name.upper(), request=base_native_request(name, arguments))
-    if name in {"evaluate", "report"}:
-        from pydantic import ValidationError
-
-        from anthill.diagnosis.agents.native_tools import argument_failure
-
-        if name == "report":
-            batch = validate_arguments(ReportIntent, arguments, kind="STOP")
-        else:
-            batch = validate_arguments(EvaluationBatch, arguments)
+    if name == "report":
+        return bind_report(arguments, admitted)
+    if name == "evaluate":
+        batch = validate_arguments(EvaluationBatch, arguments)
         try:
-            if isinstance(batch, ReportIntent):
-                return StopAction(
-                    kind="STOP", reason=batch.reason, decision_impact=batch.decision_impact,
-                    assessment=batch.assessment,
-                    assessments=[item.bind(admitted) for item in batch.assessments],
-                )
             return EvaluateAction(
                 kind="EVALUATE", claims=batch.claims,
                 assessments=[item.bind(admitted) for item in batch.assessments],
@@ -199,4 +261,4 @@ def verification_native_action(
         except ValidationError as exc:
             raise argument_failure(exc, type(batch).model_json_schema()) from None
     model, _ = _ACTIONS[name]
-    return validate_arguments(model, arguments, kind="STOP" if name == "report" else name.upper())
+    return validate_arguments(model, arguments, kind=name.upper())

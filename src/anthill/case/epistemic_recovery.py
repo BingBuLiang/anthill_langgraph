@@ -139,9 +139,18 @@ def recover_epistemic_projection(
             if not isinstance(raw_commit, dict):
                 raise ContractViolation("EPISTEMIC_INVALID_COMMIT")
             report = (
-                VerificationReport.model_validate(payload) if kind == "verification_report"
+                VerificationReport.from_journal(payload) if kind == "verification_report"
                 else None
             )
+            # Old checkpoints serialized an empty Goal field that had no admitted values.
+            assignment_data = raw_commit.get("assignment")
+            if isinstance(assignment_data, dict) and isinstance(goal_data := assignment_data.get("goal"), dict):
+                if goal_data.get("causal_link_refs") == []:
+                    assignment_data = {
+                        **assignment_data,
+                        "goal": {key: value for key, value in goal_data.items() if key != "causal_link_refs"},
+                    }
+                    raw_commit = {**raw_commit, "assignment": assignment_data}
             checkpoint = EpistemicCommit.model_validate(
                 {**raw_commit, "records": report.accepted_assessments}
                 if report is not None else raw_commit
@@ -547,6 +556,7 @@ def recover_epistemic_projection(
              if evidence_issue(ref, freshness_seconds) is None),
         ),
         hypotheses=hypothesis_rows,
+        symptoms=case.task.goal.symptoms,
         critical_unknowns=[row.model_dump(mode="json") for row in summary.critical_unknowns],
         findings=[
             {**finding.model_dump(mode="json"),

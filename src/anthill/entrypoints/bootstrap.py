@@ -39,7 +39,7 @@ def build_application(
     initial_scoping: bool = True,
     trace_action_tags: bool = False,
     llm_call_limit: int | None = None,
-    first_read_batch: bool = False,
+    first_action_batch: bool = True,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -95,7 +95,7 @@ def build_application(
         ),
         delegated_scoping_seconds=scoping_seconds,
         trace_action_tags=trace_action_tags or trace_action_tags_enabled(trace_config),
-        first_read_batch=first_read_batch,
+        first_action_batch=first_action_batch,
     )
 
 

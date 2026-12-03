@@ -103,10 +103,10 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             if closing == "oversized":
                 return tools_reply("report", {"reason": "x" * 70_000})
             if closing == "bad_ref":
-                return tools_reply("report", {"reason": "Invalid final proposal", "assessment": {
+                return tools_reply("report", {"reason": "Invalid final proposal", "assessments": [{
                     "assessment": "SUPPORTED", "explanation": "This proposal names a missing source.",
                     "basis_refs": ["ev:unknown"],
-                }})
+                }]})
             return tools_reply("report", {"reason": "The remaining gap requires a separate device.",
                                           "decision_impact": LONG_IMPACT})
         general += 1

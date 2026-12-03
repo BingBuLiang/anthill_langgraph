@@ -8,8 +8,9 @@ import pytest
 from anthill.case import diagnosis_graph_export as exporter
 from anthill.case.diagnosis_graph_svg import render_svg
 from anthill.case.diagnosis_visualization import DiagnosisGraphSnapshot, edge, node, ref
+from anthill.case.orchestration.explanation_graph import project_causal_links
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
+from anthill.contracts.case import CaseRecord, ReportedSymptom
 from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult, FaultAnchor
 from anthill.contracts.enums import CaseStatus, DiagnosisDecision
 from anthill.contracts.explanation import (
@@ -147,16 +148,24 @@ def test_explicit_causal_assessment_projection(snapshot):
             "basis_relations": [{"source_ref": "E1", "relation": "SUPPORTS", "explanation": "observed"}],
         }}},
     )
-    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes, record)})
+    graph = snapshot.graph
+    symptom = ReportedSymptom(symptom_id="S1", description="Reported dual master")
+
+    def use_assessment(assessment):
+        nodes = (*graph.nodes, assessment)
+        symptom_nodes, links = project_causal_links(nodes, (symptom,))
+        snapshot.graph = graph.model_copy(update={
+            "nodes": (*nodes, *symptom_nodes), "edges": (*graph.edges, *links),
+        })
+
+    use_assessment(record)
     view = snapshot.view("fault_causal")
     assert len(view["edges"]) == 1
     assert view["edges"][0]["relation"] == "CAUSES"
     assert view["edges"][0]["original_edge"]["mechanism"] == "packet loss"
-    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes[:-1],
-        record.model_copy(update={"payload": {**record.payload, "binding_current": False}}))})
+    use_assessment(record.model_copy(update={"payload": {**record.payload, "binding_current": False}}))
     assert not snapshot.view("fault_causal")["edges"]
-    snapshot.graph = snapshot.graph.model_copy(update={"nodes": (*snapshot.graph.nodes[:-1],
-        record.model_copy(update={"payload": {**record.payload, "applicability": "HISTORICAL"}}))})
+    use_assessment(record.model_copy(update={"payload": {**record.payload, "applicability": "HISTORICAL"}}))
     assert not snapshot.view("fault_causal")["edges"]
 
 

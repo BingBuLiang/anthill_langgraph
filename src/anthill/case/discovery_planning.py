@@ -187,6 +187,17 @@ def plan_context_discovery(
         if capability.discovery_intents & intents
     ]
     if not providers:
+        if need.kind is ContextNeedKind.CONFIG_DEPENDENCY:
+            return DiscoveryPlan(
+                need_id=need.need_id,
+                case_id=need.case_id,
+                status=DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
+                detail=(
+                    "No direct configuration-reference listing is available. Scoping can "
+                    "cite authorized configuration Evidence and submit a structural candidate. "
+                    "A current source-backed binding can still resolve a deterministic need."
+                ),
+            )
         # 失败阶段写进 detail：这一条与“有意图匹配的能力、但协议域不符”是两种
         # 不同的缺口，需要不同的下一步，不能用同一句“没有能力”盖住。
         return DiscoveryPlan(

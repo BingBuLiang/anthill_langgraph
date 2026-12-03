@@ -42,7 +42,7 @@ from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT, StructuredModel
 from anthill.diagnosis.scoping import ScopingAgent
 from anthill.entrypoints.bootstrap import build_application, build_repair_model
 from anthill.entrypoints.input import (
@@ -96,12 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
     diagnose.add_argument(
-        "--llm-call-limit", type=int, choices=(28, 36),
-        help="Case-wide model call budget for live diagnosis (default: 28)",
+        "--llm-call-limit", type=int, choices=(28, CASE_MODEL_CALL_LIMIT),
+        help=f"Case-wide model call budget for live diagnosis (default: {CASE_MODEL_CALL_LIMIT})",
     )
     diagnose.add_argument(
-        "--first-read-batch", action="store_true",
-        help="Experimentally admit only the first call of a validated read-only GDA/HVA batch",
+        "--strict-single-action", action="store_true",
+        help="Reject all multi-call GDA/HVA responses for single-action ablation",
     )
     diagnose.add_argument(
         "--request-device",
@@ -315,7 +315,7 @@ async def _diagnose(args: argparse.Namespace) -> int:
     app = build_application(
         plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
         live_agents=args.live_agents, model=args.model, initial_scoping=not args.no_initial_scoping,
-        llm_call_limit=args.llm_call_limit, first_read_batch=args.first_read_batch,
+        llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
     )
     outcome = await app.start(command)
     if args.state_db and any(

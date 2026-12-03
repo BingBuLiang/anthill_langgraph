@@ -478,6 +478,7 @@ class DiagnosisContextProjector:
                 session.epochs, session.ledger.active_for_case(session.case.case_id)
             ),
             hypotheses=selected_hypotheses,
+            symptoms=session.case.task.goal.symptoms,
             critical_unknowns=[],
             evidence=[
                 {

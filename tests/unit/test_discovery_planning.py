@@ -223,6 +223,17 @@ def test_capability_that_cannot_discover_is_never_offered() -> None:
     assert "ADJACENCY_LISTING" in plan.detail
 
 
+def test_config_dependency_remains_open_without_reference_listing() -> None:
+    plan = _plan(
+        _need(ContextNeedKind.CONFIG_DEPENDENCY),
+        scope=_scope("CE"),
+        task=_task("CE"),
+    )
+    assert plan.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+    assert plan.candidates == ()
+    assert "Scoping can cite authorized configuration Evidence" in plan.detail
+
+
 def test_a_matching_intent_without_the_protocol_domain_is_a_different_stage() -> None:
     r"""有意图匹配的能力、但协议域不符：同一状态码，不同的下一步。"""
     plan = _plan(

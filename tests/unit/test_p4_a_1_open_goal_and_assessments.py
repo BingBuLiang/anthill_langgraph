@@ -620,7 +620,7 @@ async def test_agent_handles_checker_unavailable_alongside_assessment() -> None:
 
     assert "CHECKER_UNAVAILABLE" in report.reason_codes
     assert len(report.accepted_assessments) == 1
-    assert report.open_assessment_status == "ADMITTED"
+    assert report.accepted_assessments
     assert report.finding_refs == ()
     assert report.current_finding_refs == ()
     assert report.status is GoalResolutionStatus.UNRESOLVED
@@ -739,7 +739,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert "assessments" in schema["properties"]
     assert "kind" not in schema["properties"]
     assert "basis_refs" in schema["$defs"]["EvaluationIntent"]["properties"]
-    assert report.open_assessment_status == "ADMITTED"
+    assert report.accepted_assessments
     assert len(report.accepted_assessments) == 1
     assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"
     assert report.investigation is not None

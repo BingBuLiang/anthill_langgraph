@@ -10,6 +10,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json, to_jsonable_python
 
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
+from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.findings import VerificationFinding
@@ -31,10 +32,11 @@ from anthill.contracts.goals import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
+    compact_context_capabilities,
     exposed_tools,
     rejected_exchange,
     select_native_action,
-    skipped_read_calls,
+    skipped_native_calls,
     tool_calls,
     tool_result,
 )
@@ -73,41 +75,6 @@ class VerificationProgress:
     remaining_seconds: float | None = None
     goal_analysis: GoalAnalysis | None = None
     closing_reason: str | None = None
-
-
-def _compact_capability_schema(value: object, *, named_members: bool = False) -> object:
-    """Drop schema presentation text from the model view, preserving constraints."""
-    if isinstance(value, list):
-        return [_compact_capability_schema(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: (
-                item if not named_members and key in {"default", "const", "enum"}
-                else _compact_capability_schema(
-                    item, named_members=not named_members and key in {
-                        "properties", "patternProperties", "$defs", "definitions",
-                        "dependentSchemas",
-                    },
-                )
-            )
-            for key, item in value.items()
-            if named_members or (
-                key not in {"title", "examples"}
-                and not (key == "description" and isinstance(item, str) and len(item) > 200)
-            )
-        }
-    return value
-
-
-def _compact_context_capabilities(context: dict[str, object]) -> dict[str, object]:
-    capabilities = context.get("available_capabilities")
-    if isinstance(capabilities, list):
-        context["available_capabilities"] = [
-            {**item, "parameters": _compact_capability_schema(item["parameters"])}
-            if isinstance(item, dict) and "parameters" in item else item
-            for item in capabilities
-        ]
-    return context
 
 
 def _compact_assessment_records(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -176,10 +143,11 @@ class ModelVerificationPlanner:
         candidate_interpretations: Callable[[], tuple[dict[str, JsonValue], ...]] = lambda: (),
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
         read_targets: Callable[[], dict[str, list[dict]]] = dict,
+        reported_symptoms: tuple[ReportedSymptom, ...] = (),
         formal_requested: bool = True,
         discovery_available: bool = False,
         evidence_available: bool = True,
-        first_read_batch: bool = False,
+        first_action_batch: bool = True,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -198,10 +166,11 @@ class ModelVerificationPlanner:
         self._candidate_interpretations = candidate_interpretations
         self._remaining_case_resources = remaining_case_resources
         self._read_targets = read_targets
+        self._reported_symptoms = reported_symptoms
         self._formal_requested = formal_requested
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
-        self._first_read_batch = first_read_batch
+        self._first_action_batch = first_action_batch
         self._record = record
         self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
@@ -214,6 +183,7 @@ class ModelVerificationPlanner:
         self._exchange: list[dict] = []
         self._pending_call: tuple[dict, list[dict]] | None = None
         self.last_invocation: str | None = None
+        self.closing_reason: str | None = None
 
     def note_action_result(self, result: dict) -> None:
         if self._pending_call is not None:
@@ -221,7 +191,7 @@ class ModelVerificationPlanner:
             self._exchange = [
                 {"role": "user", "content": "Previous verification action."},
                 message, tool_result(calls[0]["id"], result),
-                *(tool_result(row["call_id"], row) for row in skipped_read_calls(calls)),
+                *(tool_result(row["call_id"], row) for row in skipped_native_calls(calls)),
             ]
             self._pending_call = None
 
@@ -269,6 +239,12 @@ class ModelVerificationPlanner:
                     feedback = prepared
                 payload = self._payload(goal, progress)
                 payload["available_tools"] = sorted(exposed)
+                if "read_network" not in exposed and "read_cli" not in exposed:
+                    payload.pop("executable_read_targets", None)
+                if "retry_obligation" not in exposed and progress.closing_reason:
+                    payload.pop("verification_capabilities", None)
+                    payload.pop("binding_discovery", None)
+                    payload.pop("allowed_operations", None)
                 if prepared is not None:
                     payload["evidence_access_feedback"] = (
                         {key: value for key, value in prepared.items() if key != "next_step"}
@@ -295,6 +271,7 @@ class ModelVerificationPlanner:
                 resources = self._assignment_resources(progress)
                 if resources.get("LLM_CALL") == 1:
                     progress = replace(progress, closing_reason=progress.closing_reason or "BUDGET_EXCEEDED")
+                self.closing_reason = progress.closing_reason
                 tools = verification_native_tools(
                     self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
                     evidence=self._evidence_available and resources.get("EVIDENCE_ACCESS") != 0,
@@ -346,7 +323,7 @@ class ModelVerificationPlanner:
                             lambda name, args, admitted=progress.admitted_assessments: (
                                 verification_native_action(name, args, admitted=admitted)
                             ),
-                            first_read=self._first_read_batch, role="verification",
+                            first_action=self._first_action_batch, role="verification",
                             case_id=goal.case_id, capabilities=self._runtime.resolver.capabilities,
                             audit=lambda data, invocation=call.call_id: self._record(
                                 "native_tool_arguments", {
@@ -357,7 +334,7 @@ class ModelVerificationPlanner:
                     except ModelCallFailed as failure:
                         self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
                         raise
-                    skipped = skipped_read_calls(calls)
+                    skipped = skipped_native_calls(calls)
                     if skipped:
                         self._record("native_tool_batch", {
                             **binding, "role": "diagnosis.verifier", "invocation": call.call_id,
@@ -465,13 +442,18 @@ class ModelVerificationPlanner:
         })
         payload: dict[str, object] = {
             "goal": goal_view,
+            "reported_symptoms": [
+                row.model_dump(mode="json", include={"symptom_id", "description", "source"})
+                for row in self._reported_symptoms
+            ],
             "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
             "executable_read_targets": self._read_targets(),
             "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
+            "execution_phase": "REPORT_ONLY" if progress.closing_reason else "INVESTIGATION",
             "action_contract": (
-                "Use evaluate on current material and authorized reads for missing evidence. "
-                "Use report to return the accepted assessment or submit a final Goal assessment."
+                "Choose from available_tools. Evaluate current material or use an exposed read for missing evidence. "
+                "Use report to return completed work and any new grounded judgments."
                 if not self._formal_requested else
                 "Formal completion requires discharged obligations. Use report for outstanding work."
             ),
@@ -480,7 +462,7 @@ class ModelVerificationPlanner:
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
             ],
-            "context": _compact_context_capabilities(context),
+            "context": compact_context_capabilities(context),
             "progress": replace(
                 progress,
                 remaining_budget=self._assignment_resources(progress),
@@ -505,8 +487,10 @@ class ModelVerificationPlanner:
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
-                "Return the report with the work completed and the remaining gap. "
-                "You may submit a grounded final assessment with the report."
+                "Only report is available. No further investigation is possible in this assignment. "
+                "Use delivered material and already admitted knowledge. Return unresolved conditions and "
+                "limitations, and include any new grounded judgments in assessments. The Host records "
+                "the execution outcome and stop reason."
             )
         if payload_claims:
             payload["progress_finding_claims"] = payload_claims

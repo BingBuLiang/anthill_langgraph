@@ -280,14 +280,14 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 assert json.loads(window["text"])["routes"] == {}
                 return native_call("report", {
                     "reason": "Verified the scoped local lookup; upstream mechanism remains open.",
-                    "assessment": {
+                    "assessments": [{
                         "assessment": "SUPPORTED", "basis_refs": [record["evidence_id"]],
                         "explanation": "The exact host lookup returns an empty route collection.",
                         "hypothesis_relations": [{
                             "hypothesis_ref": "H1", "relation": "SUPPORTS",
                             "explanation": "CE's exact Loc-RIB lookup finds no entry.",
                         }],
-                    },
+                    }],
                 })
             rev = payload["diagnosis_revision"]
             pack = payload["context_pack"]

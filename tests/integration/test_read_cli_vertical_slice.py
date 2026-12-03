@@ -80,14 +80,14 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
             assert "10.10.10.0/24" in payload["evidence_access_feedback"]["windows"][0]["text"]
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "CE's delivered Loc-RIB output contains the route.",
-                "assessment": {
+                "assessments": [{
                     "assessment": "SUPPORTED", "basis_refs": [self.route_evidence],
                     "explanation": "The route is present in the CE output.",
                     "hypothesis_relations": [{
                         "hypothesis_ref": "h_route", "relation": "SUPPORTS",
                         "explanation": "The exact route appears in CE Loc-RIB.",
                     }],
-                },
+                }],
             }})
         if role == "diagnosis.scoping":
             return schema.model_validate({

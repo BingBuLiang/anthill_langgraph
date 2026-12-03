@@ -232,6 +232,7 @@ def finalize_diagnosis(
         revision=session.scope.revision,
         evidence_version=_l5_input.evidence_version,
         hypotheses=_hypotheses_json,
+        symptoms=session.case.task.goal.symptoms,
         critical_unknowns=[u.model_dump(mode="json") for u in _final_epistemic.critical_unknowns],
         findings=[
             {

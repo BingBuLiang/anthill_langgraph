@@ -107,14 +107,14 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
             assert any(query in row["text"] for row in payload["evidence_access_feedback"]["windows"])
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "The supplied observation answers the scoped question.",
-                "assessment": {
+                "assessments": [{
                     "assessment": "SUPPORTED", "basis_refs": [source["evidence_id"]],
                     "hypothesis_relations": [{
                         "hypothesis_ref": "H", "relation": "SUPPORTS",
                         "explanation": self.proposition,
                     }],
                     "explanation": "The delivered source directly shows the stated observation.",
-                },
+                }],
             }})
         if role == "diagnosis.general" and self.calls == (3 if self.prior else 2) and not self.requested:
             self.requested = True

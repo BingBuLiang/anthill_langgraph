@@ -17,26 +17,25 @@ from pydantic_core import to_json
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
-from anthill.diagnosis.agents.native_tools import _remove_json_trailing_commas, validate_tool_history
+from anthill.diagnosis.agents.native_tools import (
+    _remove_json_trailing_commas,
+    validate_tool_history,
+)
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     model_delivery,
+    request_material,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    _compact_diagnosis_view,
-    _compact_verification_feedback,
-)
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
 if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
 
-MAX_CALLS = CASE_MODEL_CALL_LIMIT
 MAX_OUTPUT_TOKENS = 6000
 THINKING_MAX_OUTPUT_TOKENS = 16000
 MAX_INPUT_BYTES = 200_000
@@ -188,7 +187,7 @@ class OpenAIStructuredModel:
             if local_debug_dir is not None else None
         )
         self._roles = roles if roles is not None else AgentRoleRegistry.from_package()
-        self.budget = BudgetLedger({BudgetResource.LLM_CALL: MAX_CALLS})
+        self.budget = BudgetLedger({BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT})
         self._deadline = monotonic() + MAX_CASE_SECONDS
         self._case_budget_bound = False
         self._call_count = 0
@@ -207,7 +206,10 @@ class OpenAIStructuredModel:
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
     ) -> T:
-        # The verifier owns its own assignment-level retry and dispatch accounting.
+        if role in {"diagnosis.general", "diagnosis.verifier"}:
+            raise ModelCallFailed(
+                "NATIVE_TOOLS_REQUIRED", code="NATIVE_TOOLS_REQUIRED", stage="HOST_DISPATCH",
+            )
         return await self._retry_call(role, instructions, payload, schema)
 
     async def propose_tools(
@@ -307,6 +309,7 @@ class OpenAIStructuredModel:
         started = monotonic()
         raw = None
         json_repair_kind = None
+        provider_http_status: int | None = None
         system = schema_json = ""
         content = b""
         try:
@@ -327,16 +330,6 @@ class OpenAIStructuredModel:
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
-                if role == "diagnosis.general" and isinstance(payload, dict):
-                    context = payload.get("context_pack")
-                    if isinstance(context, dict):
-                        payload = {
-                            **payload,
-                            "context_pack": _compact_diagnosis_view(
-                                context, payload.get("decision_input"),
-                            ),
-                            "feedback": _compact_verification_feedback(payload.get("feedback")),
-                        }
                 if tools is not None:
                     validate_tool_history(payload)
                 content = to_json(payload)
@@ -364,17 +357,24 @@ class OpenAIStructuredModel:
                 feedback = (
                     payload.get("evidence_access_feedback") if isinstance(payload, dict) else None
                 )
+                current_input, paired_results = (
+                    request_material(payload) if tools is not None else ({}, ())
+                )
                 admission_correction = {
-                    name: payload[name] for name in (
+                    name: current_input[name] for name in (
                         "admission_feedback", "admission_correction", "admission_correction_history"
-                    ) if isinstance(payload, dict) and payload.get(name)
+                    ) if current_input.get(name)
                 } if role == "diagnosis.general" else {}
+                paired_rejections = [
+                    row for row in paired_results if row.get("status") == "REJECTED"
+                ]
+                corrections = (
+                    len(to_json(admission_correction)) if admission_correction else 0
+                ) + (len(to_json(paired_rejections)) if paired_rejections else 0)
                 sizes: dict[str, JsonValue] = {
                     "system": len(system_bytes), "instructions": len(instructions.encode()),
                     "schema": len(schema_json.encode()), "payload": len(content),
-                    "correction": call.correction_bytes if call else (
-                        len(to_json(admission_correction)) if admission_correction else 0
-                    ),
+                    "correction": corrections + (call.correction_bytes if call else 0),
                     "evidence_feedback": len(to_json(feedback)) if feedback is not None else 0,
                 }
                 self._trace.append("llm_started", {
@@ -485,6 +485,7 @@ class OpenAIStructuredModel:
             raise
         except (OpenAIError, TimeoutError) as exc:
             status = exc.status_code if isinstance(exc, APIStatusError) else None
+            provider_http_status = status
             retryable = dispatched and (
                 isinstance(exc, (APIConnectionError, TimeoutError))
                 or status in {408, 429} or (status is not None and 500 <= status < 600)
@@ -495,6 +496,8 @@ class OpenAIStructuredModel:
                 code = "MODEL_AUTHENTICATION_FAILED"
             elif status == 403:
                 code = "MODEL_PERMISSION_DENIED"
+            elif status == 402:
+                code = "MODEL_BILLING_LIMIT"
             else:
                 code = type(exc).__name__
             failure = ModelCallFailed(
@@ -521,6 +524,7 @@ class OpenAIStructuredModel:
                     "stage": failure.stage if failure is not None else None,
                     "code": failure.code if failure is not None else None,
                     "retryable": failure.retryable if failure is not None else False,
+                    **({"provider_http_status": provider_http_status} if provider_http_status is not None else {}),
                     "request_id_sha256": request_id,
                     "response_id_sha256": response_id,
                     "action_kind": action_kind,

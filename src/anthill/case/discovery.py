@@ -822,7 +822,11 @@ async def run_context_discovery(
             skips.append(
                 DiscoverySkip(need_id=need.need_id, plan_status=plan.status, detail=plan.detail)
             )
-            if plan.status is not DiscoveryPlanStatus.NO_DETERMINISTIC_NEED:
+            deferred_to_scoping = (
+                plan.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
+                and need.kind is ContextNeedKind.CONFIG_DEPENDENCY
+            )
+            if plan.status is not DiscoveryPlanStatus.NO_DETERMINISTIC_NEED and not deferred_to_scoping:
                 current_context = block_context_need(
                     current_context,
                     need.need_id,

@@ -245,7 +245,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
         "retain",
     ],
 )
-async def test_first_read_batch_sdk_pairing_and_resources(tmp_path, monkeypatch, role, variant):
+async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatch, role, variant):
     gda = hva = 0
     selected = CONFIG_READ if variant != "first_denied" else {**CONFIG_READ, "device": "ISP"}
 
@@ -297,7 +297,7 @@ async def test_first_read_batch_sdk_pairing_and_resources(tmp_path, monkeypatch,
         if variant in {"accepted", "first_denied"}:
             for skipped in rest:
                 assert skipped["status"] == "SKIPPED" and skipped["executed"] is False
-                assert skipped["code"] == "FIRST_READ_ONLY"
+                assert skipped["code"] == "FIRST_ACTION_ONLY"
             assert first["status"].upper() == (
                 "REJECTED"
                 if variant == "first_denied"
@@ -308,11 +308,11 @@ async def test_first_read_batch_sdk_pairing_and_resources(tmp_path, monkeypatch,
         else:
             [rejected] = rest
             assert [first["status"], rejected["status"]] == ["REJECTED", "REJECTED"]
-            expected = (
-                "INVALID_TOOL_ARGUMENTS"
-                if variant in {"bad_args", "bad_selector"}
-                else "SINGLE_ACTION_REQUIRED"
-            )
+            expected = {
+                "bad_args": "INVALID_TOOL_ARGUMENTS",
+                "bad_selector": "INVALID_TOOL_ARGUMENTS",
+                "unexposed": "TOOL_NOT_EXPOSED",
+            }.get(variant, "SINGLE_ACTION_REQUIRED")
             assert first["code"] == rejected["code"] == expected
 
     def provider(request):
@@ -343,7 +343,7 @@ async def test_first_read_batch_sdk_pairing_and_resources(tmp_path, monkeypatch,
         tmp_path,
         monkeypatch,
         provider,
-        first_read_batch=variant != "strict",
+        first_action_batch=variant != "strict",
         base_url="https://api.openai.com/v1",
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]

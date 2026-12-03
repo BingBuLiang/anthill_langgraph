@@ -53,14 +53,14 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
                 })
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "Checked the CE import policy.",
-                "assessment": {
+                "assessments": [{
                     "assessment": "SUPPORTED", "basis_refs": [self.config_ref],
                     "explanation": "The configuration contains the matching deny entry.",
                     "hypothesis_relations": [{
                         "hypothesis_ref": "H", "relation": "SUPPORTS",
                         "explanation": "The applied import policy accounts for the missing route.",
                     }],
-                },
+                }],
             }})
         if role == "diagnosis.general" and self.calls < 2:
             self.calls += 1

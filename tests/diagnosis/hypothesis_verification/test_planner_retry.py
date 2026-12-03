@@ -228,7 +228,7 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
 
         async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
-            return native_call("report", {})
+            return native_call("report", "[]")
 
     assignment, runtime, context = harness()
     model = AlwaysFails()
@@ -310,7 +310,7 @@ async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
 
         async def propose_tools(self, role, instructions, messages, tools):
             self.calls += 1
-            return native_call("report", {"reason": ""})
+            return native_call("report", "{")
 
     model = StableFailure()
     planner = build_planner(model, assignment, runtime, context, structured_retries=3)
@@ -331,8 +331,8 @@ def test_negative_retries_are_rejected() -> None:
 @pytest.mark.parametrize(("responses", "decisions"), [
     (
         [
-            {"action": {"kind": "STOP"}},
-            {"action": {"kind": "STOP", "reason": ""}},
+            {"action": {"kind": "EVALUATE"}},
+            {"action": {"kind": "EVALUATE", "assessments": [{"statement": "Missing judgment."}]}},
             {"action": {"kind": "STOP", "reason": "Legal stop."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],
@@ -416,10 +416,8 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
     import json
     from copy import deepcopy
 
-    from anthill.diagnosis.hypothesis_verification.planner import (
-        _compact_assessment_records,
-        _compact_context_capabilities,
-    )
+    from anthill.diagnosis.agents.native_tools import compact_context_capabilities
+    from anthill.diagnosis.hypothesis_verification.planner import _compact_assessment_records
 
     schema = {
         "title": "Read", "description": "detail " * 100, "type": "object",
@@ -431,7 +429,7 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
         "required": ["table"], "additionalProperties": False,
     }
     original = {"available_capabilities": [{"operation": "READ", "parameters": schema}]}
-    context = _compact_context_capabilities(deepcopy(original))
+    context = compact_context_capabilities(deepcopy(original))
     parameters = context["available_capabilities"][0]["parameters"]
     assert parameters["required"] == ["table"]
     assert parameters["properties"]["table"]["enum"] == ["loc-rib"]

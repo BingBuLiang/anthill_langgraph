@@ -30,6 +30,7 @@ from anthill.case.orchestration.epistemic_state import (
     CandidateInterpretationSnapshot,
     interpretation_json,
 )
+from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.explanation import (
     CriticalUnknownDecisionView,
@@ -42,7 +43,7 @@ from anthill.contracts.explanation import (
     ExplanationNode,
     HypothesisDecisionView,
 )
-from anthill.contracts.goals import AssessmentRecord
+from anthill.contracts.goals import AssessmentRecord, CausalLinkProposal
 from anthill.diagnosis.general_diagnosis.models import (
     Activity,
     Claim,
@@ -299,6 +300,45 @@ def _agent_producer(ref: str, declared_at: object, fallback: int) -> str:
     return f"agent:{ref}@{revision}"
 
 
+def project_causal_links(
+    nodes: Iterable[ExplanationNode], symptoms: Iterable[ReportedSymptom],
+) -> tuple[list[ExplanationNode], list[ExplanationEdge]]:
+    """Project explicit, admitted links from the source-filtered assessment nodes."""
+    nodes = tuple(nodes)
+    hypotheses = {row.id for row in nodes if row.kind == "hypothesis"}
+    symptoms_by_id = {row.symptom_id: row for row in symptoms}
+    linked_symptoms: dict[str, ExplanationNode] = {}
+    links = []
+    for record in nodes:
+        if record.kind != "assessment_record" or record.status != "SUPPORTED":
+            continue
+        proposal = record.payload.get("proposal")
+        if not isinstance(proposal, dict) or not isinstance(raw := proposal.get("causal_link"), dict):
+            continue
+        link = CausalLinkProposal.model_validate(raw)
+        if (link.source_ref not in hypotheses or link.target_ref not in symptoms_by_id
+                or not any(row.relation == "SUPPORTS" for row in link.basis_relations)):
+            continue
+        symptom = symptoms_by_id[link.target_ref]
+        linked_symptoms[symptom.symptom_id] = ExplanationNode(
+            kind="reported_symptom", id=symptom.symptom_id, label=symptom.description,
+            status=symptom.source,
+        )
+        links.append(ExplanationEdge(
+            kind=ExplanationEdgeKind.CAUSES,
+            source_kind="hypothesis", source=link.source_ref,
+            target_kind="reported_symptom", target=link.target_ref,
+            authority="agent", basis_refs=(record.id, *(row.source_ref for row in link.basis_relations)),
+            rationale=link.mechanism, producer_ref=record.payload.get("producer_ref"),
+            produced_at_revision=record.payload.get("produced_at_revision"),
+            applicability="CURRENT" if (
+                record.payload.get("applicability") == "CURRENT"
+                and record.payload.get("binding_current") is True
+            ) else "HISTORICAL",
+        ))
+    return list(linked_symptoms.values()), links
+
+
 def build_explanation_graph(
     *,
     case_id: str,
@@ -308,6 +348,7 @@ def build_explanation_graph(
     critical_unknowns: Iterable[Mapping[str, Any]],
     findings: Iterable[Mapping[str, Any]],
     evidence: Iterable[Mapping[str, Any]],
+    symptoms: Iterable[ReportedSymptom] = (),
     spans: Iterable[Mapping[str, Any]] = (),
     interpretations: Iterable[Mapping[str, Any]] = (),
     knowledge_slices: Iterable[Mapping[str, Any]] = (),
@@ -815,6 +856,8 @@ def build_explanation_graph(
                 "binding_current": bool(goal_row and goal_row.get("binding_current", False)),
                 "direct_goal_answer": record.direct_goal_answer,
                 "plan_revision": record.plan_revision,
+                "producer_ref": record.producer_ref,
+                "produced_at_revision": record.case_revision,
                 "proposal": record.proposal.model_dump(mode="json", exclude_none=True),
             },
         ))
@@ -919,6 +962,7 @@ def build_explanation_graph(
                               else ExplanationEdgeKind.GROUNDED_IN),
                     )
 
+    symptom_nodes, causal_edges = project_causal_links(nodes, symptoms)
     unique_edges = {
         (edge.kind, edge.source_kind, edge.source, edge.target_kind, edge.target,
          edge.authority, edge.applicability): edge
@@ -928,8 +972,8 @@ def build_explanation_graph(
         case_id=case_id,
         revision=revision,
         evidence_version=evidence_version,
-        nodes=tuple(nodes),
-        edges=tuple(unique_edges.values()),
+        nodes=(*nodes, *symptom_nodes),
+        edges=(*unique_edges.values(), *causal_edges),
         source_observation_count=len(observation_ids - {""}),
         note=(
             "E–C–H logical projection over the approved turn set; ground-truth is not "

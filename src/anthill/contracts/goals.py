@@ -40,7 +40,6 @@ def _validate_goal_fields(
     purpose: VerificationPurpose,
     hypothesis_refs: tuple[str, ...],
     critical_unknown_refs: tuple[str, ...],
-    causal_link_refs: tuple[str, ...] = (),
     object_refs: tuple[str, ...],
     evidence_refs: tuple[str, ...],
     span_refs: tuple[str, ...],
@@ -51,7 +50,6 @@ def _validate_goal_fields(
     for name, refs in (
         ("hypothesis_refs", hypothesis_refs),
         ("critical_unknown_refs", critical_unknown_refs),
-        ("causal_link_refs", causal_link_refs),
         ("object_refs", object_refs),
         ("evidence_refs", evidence_refs),
         ("span_refs", span_refs),
@@ -150,7 +148,6 @@ class VerificationGoalProposal(_AssessmentGoal):
             evaluation_context_ref=evaluation_context_ref,
             hypothesis_refs=self.hypothesis_refs,
             critical_unknown_refs=self.critical_unknown_refs,
-            causal_link_refs=(),
             object_refs=self.object_refs,
             span_refs=self.span_refs,
             evidence_refs=self.evidence_refs,
@@ -177,7 +174,6 @@ class VerificationGoal(_AssessmentGoal):
     evaluation_context_ref: Ref
     hypothesis_refs: tuple[Ref, ...] = ()
     critical_unknown_refs: tuple[Ref, ...] = ()
-    causal_link_refs: tuple[Ref, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
@@ -190,7 +186,7 @@ class VerificationGoal(_AssessmentGoal):
     @property
     def plan_addressable_refs(self) -> frozenset[str]:
         """Diagnostic obligations a ClaimProposal can address."""
-        return frozenset(self.hypothesis_refs + self.critical_unknown_refs + self.causal_link_refs)
+        return frozenset(self.hypothesis_refs + self.critical_unknown_refs)
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoal":
@@ -198,7 +194,6 @@ class VerificationGoal(_AssessmentGoal):
             purpose=self.purpose,
             hypothesis_refs=self.hypothesis_refs,
             critical_unknown_refs=self.critical_unknown_refs,
-            causal_link_refs=self.causal_link_refs,
             object_refs=self.object_refs,
             evidence_refs=self.evidence_refs,
             span_refs=self.span_refs,
@@ -296,30 +291,6 @@ class GoalResolutionStatus(StrEnum):
     CONTRADICTORY = "CONTRADICTORY"
 
 
-class VerificationGoalResult(StrictModel):
-    """Verifier's proposed answer, NOT a final Diagnosis Agent root-cause decision."""
-
-    goal_id: Ref
-    case_id: Ref
-    assignment_ref: Ref
-    status: GoalResolutionStatus
-    answer: str = Field(min_length=1)
-    finding_refs: tuple[Ref, ...] = ()
-    evidence_refs: tuple[Ref, ...] = ()
-    discovered_object_refs: tuple[Ref, ...] = ()
-    unresolved_unknown_refs: tuple[Ref, ...] = ()
-    reason_codes: tuple[Ref, ...] = ()
-    decision_impact: str = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def answered_must_be_grounded(self) -> "VerificationGoalResult":
-        if self.status is GoalResolutionStatus.ANSWERED and not (
-            self.finding_refs or self.evidence_refs
-        ):
-            raise ValueError("ANSWERED requires finding or evidence references")
-        return self
-
-
 ProposalText = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 
 
@@ -409,7 +380,11 @@ class CausalLinkProposal(StrictModel):
     @model_validator(mode="after")
     def distinct_endpoints(self) -> Self:
         if self.source_ref == self.target_ref:
-            raise ValueError("A causal link requires distinct endpoints")
+            raise PydanticCustomError(
+                "assessment_causal_link_endpoints",
+                "Use the assigned hypothesis as source_ref and a distinct reported symptom as target_ref.",
+                {"field": "target_ref"},
+            )
         return self
 
 
@@ -545,7 +520,7 @@ class LoadSkillAction(StrictModel):
 class EvaluateAction(StrictModel):
     kind: Literal["EVALUATE"]
     claims: list[ClaimProposal] = Field(default_factory=list)
-    assessments: list[DirectAssessment | AssessmentPremise] = Field(
+    assessments: list[DirectAssessment | AssessmentPremise | VerificationReferenceIssue] = Field(
         default_factory=list, max_length=16,
     )
 
@@ -569,24 +544,25 @@ class RetryObligationAction(StrictModel):
     obligation_refs: tuple[ProposalText, ...] = Field(min_length=1)
 
 
-class StopAction(StrictModel):
+class ReportAction[Assessment](StrictModel):
     kind: Literal["STOP"]
     decision_impact: ProposalText | None = Field(
         default=None,
         description="Optional diagnostic implication or next investigation suggested by the accepted findings and assessments.",
     )
-    reason: ProposalText = Field(description="State why the evidence answers the assignment or further investigation is ineffective.")
-    assessment: DirectAssessment | None = Field(
-        default=None,
-        description="Optional overall evaluation to admit before stopping. Omit to stop with the current assessment. A rejected evaluation leaves the investigation open.",
+    reason: ProposalText | None = Field(
+        default=None, description="Explain why the investigation is complete or what still limits it.",
     )
-    assessments: list[DirectAssessment | AssessmentPremise] = Field(default_factory=list, max_length=16)
+    assessments: list[Assessment] = Field(
+        default_factory=list, max_length=16,
+        description="New local or overall judgments. Previously admitted judgments are retained.",
+    )
+    unresolved_conditions: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
-    @model_validator(mode="after")
-    def one_evaluation_form(self) -> Self:
-        if self.assessment is not None and self.assessments:
-            raise ValueError("Use assessment or assessments.")
-        return self
+
+class StopAction(ReportAction[DirectAssessment | AssessmentPremise | VerificationReferenceIssue]):
+    report_issues: tuple[VerificationReferenceIssue, ...] = ()
 
 
 class GoalAnalysis(StrictModel):
@@ -685,15 +661,30 @@ class InvestigationProgress(StrictModel):
     resource_usage: dict[str, int] = Field(default_factory=dict)
 
 
-class VerificationReport(VerificationGoalResult):
-    """Goal-level summary of committed findings, gaps and acquisition outcomes."""
+class VerificationReport(StrictModel):
+    """Host terminal record. Goal coverage and current Agent judgment are independent."""
 
+    goal_id: Ref
+    case_id: Ref
+    assignment_ref: Ref
+    status: GoalResolutionStatus
+    answer: str = Field(min_length=1)
+    finding_refs: tuple[Ref, ...] = ()
+    evidence_refs: tuple[Ref, ...] = ()
+    discovered_object_refs: tuple[Ref, ...] = ()
+    unresolved_unknown_refs: tuple[Ref, ...] = ()
+    reason_codes: tuple[Ref, ...] = ()
+    decision_impact: str = Field(min_length=1)
+
+    execution_outcome: Literal["TERMINATED"] = "TERMINATED"
     stop_reason: Ref
     closing_reason: Ref | None = None
     interaction_error: Ref | None = None
     goal_question: Ref | None = None
     rounds: int = Field(ge=0)
     unresolved_conditions: tuple[Ref, ...] = ()
+    limitations: tuple[Ref, ...] = ()
+    report_issues: tuple[VerificationReferenceIssue, ...] = ()
     evidence_reason_codes: tuple[Ref, ...] = ()
     current_finding_refs: tuple[Ref, ...] = ()
     obligations: tuple[VerificationObligation, ...] = ()
@@ -707,9 +698,21 @@ class VerificationReport(VerificationGoalResult):
     accepted_assessments: tuple[AssessmentRecord, ...] = ()
     current_assessment_refs: tuple[Ref, ...] = ()
     rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
-    open_assessment_status: Literal["NONE", "PENDING", "ADMITTED", "REJECTED"] = "NONE"
     goal_analysis: GoalAnalysis | None = None
     goal_analysis_history: tuple[GoalAnalysis, ...] = ()
     agent_assessment: GoalAssessment | None = None
     formal_stop_reason: Ref | None = None
     investigation: InvestigationProgress | None = None
+
+    @model_validator(mode="after")
+    def answered_must_be_grounded(self) -> Self:
+        if self.status is GoalResolutionStatus.ANSWERED and not (self.finding_refs or self.evidence_refs):
+            raise ValueError("ANSWERED requires finding or evidence references")
+        return self
+
+    @classmethod
+    def from_journal(cls, payload: dict) -> Self:
+        """Read reports written before assessment admission became a derived view."""
+        return cls.model_validate({
+            key: value for key, value in payload.items() if key != "open_assessment_status"
+        })

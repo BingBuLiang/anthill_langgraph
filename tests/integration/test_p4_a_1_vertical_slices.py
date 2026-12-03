@@ -188,14 +188,14 @@ class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
                 return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "The route was observed.",
-                "assessment": {
+                "assessments": [{
                     "assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
                     "hypothesis_relations": [{
                         "hypothesis_ref": "H", "relation": "SUPPORTS",
                         "explanation": "Supports the assigned route hypothesis.",
                     }],
                     "explanation": "The route is present in the delivered output.",
-                },
+                }],
             }})
         self.calls += 1
         pack = payload["context_pack"]

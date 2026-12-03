@@ -149,7 +149,7 @@ async def run_diagnosis(
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     delegated_scoping_seconds: float = SCOPING_SECONDS,
     gate_gda_reads_until_first_handoff: bool = True,
-    first_read_batch: bool = False,
+    first_action_batch: bool = True,
 ) -> CaseRunResult:
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
     device_platforms = frozenset(getattr(probe_gw, "_device_platforms", {}).values())
@@ -229,7 +229,7 @@ async def run_diagnosis(
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,
-            projector, scoping_runner, first_read_batch=first_read_batch,
+            projector, scoping_runner, first_action_batch=first_action_batch,
         )
 
         def prepare_diagnosis_input() -> ContextPack:
@@ -238,7 +238,7 @@ async def run_diagnosis(
             return projector.supervisor_pack()
 
         stop = await GeneralDiagnosisAgent(
-            model, first_read_batch=first_read_batch, capabilities=capabilities,
+            model, first_action_batch=first_action_batch, capabilities=capabilities,
         ).run(
             context_pack=prepare_diagnosis_input,
             verify_hypothesis=verification.execute_verification,
