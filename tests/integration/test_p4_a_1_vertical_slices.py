@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-
 from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.case.application import VerificationCaseApplication
@@ -42,13 +41,13 @@ IMPORT_CONFIG = (
 
 
 def _fake_docker(tmp_path: Path, *, config=IMPORT_CONFIG, bgp_summary=None, bgp_peer=None,
-                 peer_view=None, peer_stderr="") -> Path:
+                 peer_view=None, peer_stderr="", bgp_route=BGP_ROUTE_OUT) -> Path:
     script = tmp_path / "fake_docker_p4a1.py"
     script.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"CE_IF = {CE_IF_OUT!r}\n"
-        f"BGP_ROUTE = {BGP_ROUTE_OUT!r}\n"
+        f"BGP_ROUTE = {bgp_route!r}\n"
         f"CONFIG = {config!r}\n"
         f"BGP_SUMMARY = {bgp_summary!r}\n"
         f"BGP_PEER = {bgp_peer!r}\n"

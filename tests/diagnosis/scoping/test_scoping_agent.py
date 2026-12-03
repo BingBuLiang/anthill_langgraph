@@ -408,6 +408,76 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "readable", "excluded"), [
+    ("attribution", {"CE", "ISP"}, {"ISP"}),
+    ("no_read", {"CE"}, set()),
+    ("one_side", {"CE"}, {"ISP"}),
+    ("comparison", {"CE", "ISP"}, {"ISP"}),
+    ("ambiguous", None, None),
+])
+async def test_initial_constraints_remain_separate_from_observation_authority(
+    mode, readable, excluded,
+):
+    from types import SimpleNamespace
+
+    from anthill.case.application import VerificationCaseApplication
+    from anthill.case.policies.resolution import HostPolicy
+    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.contracts.errors import ContractViolation
+    from anthill.network.capabilities import containerlab_capabilities
+
+    clause = {
+        "attribution": "Do not attribute the fault to ISP",
+        "no_read": "Do not read ISP",
+        "one_side": "Do not attribute the fault to ISP",
+        "comparison": "Do not attribute the fault to ISP",
+        "ambiguous": "Keep ISP untouched",
+    }[mode]
+    text = f"Destination unreachable from CE. {clause}."
+    comparison = mode == "comparison"
+    command = StartDiagnosisCommand(
+        case_id="case:1", scenario_id="s", question=text,
+        requested_read_devices={"CE", "ISP"} if comparison else frozenset(),
+    )
+    if comparison:
+        command = command.model_copy(
+            update={"question": text + " Compare observations from CE and ISP."},
+        )
+
+    class Agent:
+        async def interpret(self, request):
+            if mode == "ambiguous":
+                return ScopingAgentProposal(unresolved_constraint_quotes=(clause,))
+            return ScopingAgentProposal(
+                requested_constraints=UserTaskConstraints(
+                    denied_read_devices={"ISP"} if mode == "no_read" else frozenset(),
+                    excluded_fault_targets=frozenset() if mode == "no_read" else {"ISP"},
+                ),
+                constraint_source_quotes=(clause,),
+            )
+
+    session = SimpleNamespace(
+        topology=SimpleNamespace(devices=("CE", "ISP"), device_capabilities={}),
+        adapter=lambda: SimpleNamespace(device_platforms={}),
+    )
+    app = VerificationCaseApplication(
+        environment=None, scoping_agent=Agent(),
+        host_policy=HostPolicy(readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"},
+                               allowed_operations={"READ_CLI"}),
+    )
+    kwargs = {"session": session, "capabilities": containerlab_capabilities()}
+    draft = draft_interpretation(command.question)
+    if mode == "ambiguous":
+        with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
+            await app._interpret(command, draft, **kwargs)
+        return
+    policy, _, _, _ = await app._interpret(command, draft, **kwargs)
+    assert policy.readable_devices == readable
+    assert policy.excluded_fault_targets == excluded
+    assert policy.denied_read_devices == ({"ISP"} if mode == "no_read" else set())
+
+
 def test_merge_still_refuses_a_task_without_a_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
 

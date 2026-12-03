@@ -69,7 +69,8 @@ def _local_scenario() -> dict[str, object]:
         "exec": {
             "stdout": json.dumps({
                 "vrfId": 0, "vrfName": "default", "tableVersion": 1,
-                "routerId": "10.0.0.1", "localAS": 65010, "routes": {},
+                "routerId": "10.0.0.1", "defaultLocPrf": 100, "localAS": 65010,
+                "totalPrefixCounter": 0, "routes": {},
             })
         },
     }
@@ -278,12 +279,15 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                     return native_call("inspect_evidence", {"request": {
                         "operation": "inspect", "ref": record["evidence_id"],
                     }})
-                [window] = payload["evidence_access_feedback"]["windows"]
-                assert json.loads(window["text"])["routes"] == {}
+                feedback = payload["evidence_access_feedback"]
+                assert not feedback.get("windows")
+                projection = feedback["normalized_evidence"]
+                assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
+                assert projection["fact"]["presence"] == "ABSENT"
                 return native_call("report", {
                     "reason": "Verified the scoped local lookup; upstream mechanism remains open.",
                     "assessments": [{
-                        "assessment": "SUPPORTED", "basis_refs": [record["evidence_id"]],
+                        "assessment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
                         "explanation": "The exact host lookup returns an empty route collection.",
                         "hypothesis_relations": [{
                             "hypothesis_ref": "H1", "relation": "SUPPORTS",
@@ -306,6 +310,8 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             if rev == 1:
                 return native_call("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
             if rev == 2:
+                [window] = pack["evidence_access_feedback"]["windows"]
+                assert json.loads(window["text"])["routes"] == {}
                 return native_call("submit_reasoning_update", {"hypotheses": [{
                     "ref": "local:H1", "mechanism": "Route missing on CE.",
                     "rationale": "The exact local lookup returned an empty route collection.",
@@ -322,7 +328,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 return native_call("submit_reasoning_update", {"hypotheses": [{
                     "ref": "H1", "supports": [{
                         "meaning": "The independent lookup assessment supports the local mechanism.",
-                        "basis_ids": [ref, claim],
+                        "basis_ids": [claim],
                     }],
                 }]})
             return native_call("conclude", {

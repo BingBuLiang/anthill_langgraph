@@ -215,6 +215,15 @@ class GatekeepingReadGateway:
         )
         return normalized, decision
 
+    def cli_command_examples(self, device: str) -> tuple[str, ...]:
+        """Finite candidates for checking whether an authorized device CLI path exists."""
+        if self._cli_policy is None:
+            return ()
+        catalog = getattr(self._cli_policy, "commands_for", None)
+        if callable(catalog):
+            return tuple(catalog(device))[:32]
+        return ("show version",)
+
     def validate_request(self, request: ReadRequest) -> None:
         if request.case_id != self._case.case_id:
             raise PermissionDenied("request belongs to a different case")

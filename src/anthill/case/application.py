@@ -124,6 +124,7 @@ from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
+    CliCaptureAccess,
     EvaluateAction,
     VerificationAssignment,
     VerificationGoal,
@@ -716,7 +717,12 @@ class VerificationCaseApplication:
             and any(proposal.requested_constraints.model_dump().values())
         )
         # 原文引用只证明片段存在，不能证明候选覆盖了每条未解析的限制。
-        if InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps:
+        unresolved_quotes = proposal.unresolved_constraint_quotes if proposal is not None else ()
+        if any(not quote.strip() or quote not in command.question for quote in unresolved_quotes):
+            raise ContractViolation(
+                "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction before proceeding"
+            )
+        if InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps or unresolved_quotes:
             raise ContractViolation(
                 "CONSTRAINT_UNRESOLVED: clarify the user restriction before proceeding"
             )
@@ -932,10 +938,10 @@ class VerificationCaseApplication:
                     ),
                     initiator=initiator,
                 ),
-                assemble=lambda active, goal, targets, budget, operation: self._assemble(
+                assemble=lambda active, goal, targets, budget, operation, cli: self._assemble(
                     case=case, scope=active, session=session, capabilities=capabilities,
                     goal=goal, targets=targets, budget=budget, ledger=ledger,
-                    requested_operation=operation,
+                    requested_operation=operation, cli_capture_commands=cli,
                 ),
                 persist_material=self._persist_material,
                 validate_conclusion=self._validate_conclusion,
@@ -1353,6 +1359,7 @@ class VerificationCaseApplication:
         budget: BudgetLedger | None = None,
         ledger: InMemoryEvidenceLedger | None = None,
         requested_operation: str | None = None,
+        cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
     ) -> _Assembly:
         r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
@@ -1432,6 +1439,7 @@ class VerificationCaseApplication:
             observation_operations=capabilities.operations | {READ_CLI} if live else (),
             allow_decisive_claims=not live or requested_operation is not None,
             allow_normalized_config=live,
+            cli_capture_commands=cli_capture_commands,
             case_budget=budget,
             quotas=local_quotas,
             assignment_ref=assignment_ref,

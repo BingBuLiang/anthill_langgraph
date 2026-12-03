@@ -113,6 +113,7 @@ def _host_env(
     available_interpretation_refs=None,
     grounded_interpretation_refs=None,
     collaborative=False,
+    active_scope=None,
 ) -> tuple[VerificationHost, object, BudgetLedger, ReadPermissionPolicy]:
     caps = containerlab_capabilities()
     predicates = build_first_registry()
@@ -143,7 +144,7 @@ def _host_env(
         goal=goal,
         case=case,
         requested_scope=scope,
-        active_scope=scope,
+        active_scope=active_scope or scope,
         granted_scope=scope,
         requested_operations=requested_operations,
         host_authorized_operations=case.task.allowed_operations,
@@ -162,7 +163,7 @@ def _host_env(
     )
     host = VerificationHost(
         case=case,
-        active_scope=scope,
+        active_scope=active_scope or scope,
         diagnosis_revision=0,
         assignments={assignment.assignment_ref: assignment},
         budget=budget,
@@ -777,7 +778,10 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
     assert assignment.budget.lease_ref not in budget.reservations
 
 
-def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope():
+@pytest.mark.parametrize("parent_device_scope", [True, False])
+def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope(
+    parent_device_scope,
+):
     from anthill.contracts.goals import ReadNetworkAction
     from anthill.contracts.network import ReadRequest
 
@@ -791,8 +795,9 @@ def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scop
     })
     host, assignment, _, _ = _host_env(
         case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id), collaborative=True,
+        active_scope=scope.model_copy(update={"targets": ()}) if parent_device_scope else scope,
     )
-    assert assignment.normalized_config_devices == {"CE"}
+    assert assignment.normalized_config_devices == ({"CE"} if parent_device_scope else set())
     action = ReadNetworkAction.model_validate({
         "kind": "READ_NETWORK",
         "request": {"device": "CE", "operation": "READ_DEVICE_CONFIG",
@@ -804,14 +809,17 @@ def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scop
     )
     host.begin(assignment)
     try:
-        assert host.permits_observation(assignment, request)
+        assert host.permits_observation(assignment, request) is parent_device_scope
         assert not host.permits_observation(assignment, request.model_copy(update={"device": "ISP"}))
         assert not host.permits_observation(
             assignment, request.model_copy(update={"args": {"section": "unapproved"}}),
         )
         assert not assignment.granted_scope.contains_exact_target(InvestigationTarget(device="CE"))
         projected = host.executable_read_targets(assignment)
-        assert projected[action.request.operation][0]["device"] == "CE"
+        if parent_device_scope:
+            assert projected[action.request.operation][0]["device"] == "CE"
+        else:
+            assert action.request.operation not in projected
     finally:
         host.close(assignment)
 

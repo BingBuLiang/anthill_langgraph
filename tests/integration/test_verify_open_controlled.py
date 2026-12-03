@@ -111,11 +111,14 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path):
         question="What is CE's configuration?", requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert model.verifier >= 1, result.diagnosis_trace
+    assert model.verifier == 0, result.diagnosis_trace
     actions = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_action_result"]
     assert not any(row["action_kind"] == "READ_CLI" for row in actions)
-    assert any(row["kind"] == "verification_model_failure"
-               and row["payload"]["code"] == "TOOL_NOT_EXPOSED" for row in result.diagnosis_trace)
+    [report] = [
+        row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"
+    ]
+    assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
+    assert report["assignment_ref"].startswith("unissued:")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")

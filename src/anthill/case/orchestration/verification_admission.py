@@ -43,6 +43,7 @@ from anthill.contracts.goals import (
     AssessmentPremise,
     AssessmentRecord,
     ClaimProposal,
+    CliCaptureAccess,
     DirectAssessment,
     EvaluateAction,
     LocalBudgetGrant,
@@ -55,8 +56,11 @@ from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope, bgp_rout
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.coverage import observed_absence_domain
 from anthill.network.capabilities import (
-    READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG,
-    READ_IP_ROUTE, READ_VRRP_STATUS,
+    READ_BGP_PEER,
+    READ_BGP_ROUTE,
+    READ_DEVICE_CONFIG,
+    READ_IP_ROUTE,
+    READ_VRRP_STATUS,
 )
 from anthill.network.derivation import policy_binding_relation
 from anthill.verification.args import ExistsArgs, PredicateArgs, RelationExistsArgs
@@ -103,6 +107,7 @@ def issue_verification_assignment(
     observation_operations: Collection[str] = (),
     allow_decisive_claims: bool = True,
     allow_normalized_config: bool = False,
+    cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
 ) -> VerificationAssignment:
     """Host chooses an attenuated scope and operations, then reserves local budget.
 
@@ -149,14 +154,24 @@ def issue_verification_assignment(
         frozenset(observation_operations) & frozenset(installed_operations)
         & frozenset(host_authorized_operations) & case.task.allowed_operations
     ) - case.task.denied_operations
+    cli_capture_commands = dict(cli_capture_commands or {})
+    if any(
+        not requested_scope.admits(InvestigationTarget(device=device))
+        or not active_scope.admits(InvestigationTarget(device=device))
+        for device in cli_capture_commands
+    ):
+        raise PermissionDenied("CLI_CAPTURE_OUTSIDE_PARENT_SCOPE")
     grant = VerificationAssignment(
         assignment_ref=assignment_ref,
         goal=goal,
         granted_scope=granted_scope,
         allowed_operations=frozenset(requested_operations),
         observation_operations=observable,
+        cli_capture_commands=cli_capture_commands,
         normalized_config_devices=(
-            granted_scope.devices if allow_normalized_config and READ_DEVICE_CONFIG in observable
+            frozenset(device for device in granted_scope.devices
+                      if active_scope.admits(InvestigationTarget(device=device)))
+            if allow_normalized_config and READ_DEVICE_CONFIG in observable
             else frozenset()
         ),
         allow_decisive_claims=allow_decisive_claims,

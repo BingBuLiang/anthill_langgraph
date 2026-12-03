@@ -285,12 +285,26 @@ class VerificationHost:
         )
         return max(0.0, (deadline - self.now()).total_seconds())
 
+    def has_cli_capture_grant(
+        self, assignment: VerificationAssignment, request: ReadRequest,
+    ) -> bool:
+        target = InvestigationTarget(device=request.device)
+        return (
+            request.operation == READ_CLI
+            and request.scope == ReadScope()
+            and set(request.args) == {"command"}
+            and isinstance(request.args["command"], str)
+            and self.active_scope.admits(target)
+            and request.args["command"] in assignment.cli_capture_commands.get(request.device, {})
+        )
+
     def permits_observation(
         self, assignment: VerificationAssignment, request: ReadRequest,
     ) -> bool:
         if (
             request.case_id != self.case.case_id
             or assignment.assignment_ref in self.revoked
+            or self._assignments.get(assignment.assignment_ref) != assignment
             or assignment.granted_scope.revision != self.active_scope.revision
             or assignment.granted_scope.task_contract_revision != self.case.task.revision
         ):
@@ -301,6 +315,8 @@ class VerificationHost:
             self.permissions.check(self.case.task, request)
         except (PermissionDenied, ContractViolation, UnsupportedCapability):
             return False
+        if self.has_cli_capture_grant(assignment, request):
+            return True
         target = observation_target(request)
         if (
             request.operation == READ_DEVICE_CONFIG and target is not None
@@ -320,22 +336,78 @@ class VerificationHost:
             )
         )
 
-    def executable_read_targets(self, assignment: VerificationAssignment) -> dict[str, list[dict]]:
+    def permits_acquisition(self, assignment: VerificationAssignment, request: ReadRequest) -> bool:
+        if not self.permits_observation(assignment, request):
+            return False
+        if request.operation != READ_CLI:
+            return True
+        target = InvestigationTarget(device=request.device)
+        command = request.args.get("command")
+        return assignment.granted_scope.contains_exact_target(target) or (
+            isinstance(command, str)
+            and assignment.cli_capture_commands.get(request.device, {}).get(command)
+            == "ACQUIRE_AND_ARCHIVE"
+        )
+
+    def executable_read_targets(
+        self, assignment: VerificationAssignment, *,
+        cli_candidates: Callable[[str], tuple[str, ...]] = lambda _: (),
+        admit_cli: Callable[[ReadRequest], tuple] | None = None,
+        require_network_view: Callable[[ReadRequest], None] = lambda _: None,
+    ) -> dict[str, list[dict]]:
         """Use the same selector and policy checks as observation admission."""
         result = {}
         registry = self.runtime.resolver.capabilities
         for operation in sorted(assignment.observation_operations):
+            if operation == READ_CLI and admit_cli is not None:
+                options = []
+                for device in sorted(assignment.granted_scope.devices):
+                    exact = tuple(
+                        command for command, access in
+                        assignment.cli_capture_commands.get(device, {}).items()
+                        if access == "ACQUIRE_AND_ARCHIVE"
+                    )
+                    commands = (*exact, *(
+                        cli_candidates(device)
+                        if assignment.granted_scope.contains_exact_target(
+                            InvestigationTarget(device=device),
+                        )
+                        else ()
+                    ))
+                    for command in dict.fromkeys(commands):
+                        request = ReadRequest(
+                            case_id=self.case.case_id, request_id="projection",
+                            device=device, operation=READ_CLI, args={"command": command},
+                        )
+                        try:
+                            request, _ = admit_cli(request)
+                        except (PermissionDenied, ContractViolation, UnsupportedCapability):
+                            continue
+                        if self.permits_acquisition(assignment, request):
+                            options.append({
+                                "device": device, "scope": {}, "args": request.args,
+                                "binding": (
+                                    "EXACT_CLI_CAPTURE" if command in exact else "DEVICE_SCOPE"
+                                ),
+                            })
+                if options:
+                    result[operation] = options
+                continue
             targets = assignment.granted_scope.targets
             if operation == READ_DEVICE_CONFIG:
                 targets = (*targets, *(InvestigationTarget(device=device)
                                       for device in sorted(assignment.normalized_config_devices)))
-            sections = sorted(self.case.task.allowed_config_sections) if operation == READ_DEVICE_CONFIG else [None]
+            sections = (
+                sorted(self.case.task.allowed_config_sections)
+                if operation == READ_DEVICE_CONFIG else [None]
+            )
             options = []
             for granted in targets:
                 target = observation_grant_target(operation, granted)
                 selectors = target.model_dump(exclude_none=True, exclude={"device"})
-                scope = ReadScope(**{key: selectors.pop(key) for key in ReadScope.model_fields
-                                     if key in selectors})
+                scope = ReadScope(**{
+                    key: selectors.pop(key) for key in ReadScope.model_fields if key in selectors
+                })
                 if operation == READ_CLI and selectors:
                     continue
                 for section in sections:
@@ -350,6 +422,7 @@ class VerificationHost:
                     if operation != READ_CLI:
                         try:
                             registry.get(operation).validate_request(request)
+                            require_network_view(request)
                         except (ContractViolation, UnsupportedCapability):
                             continue
                     option = {
@@ -377,7 +450,7 @@ class VerificationHost:
 
     def charge_read(self, assignment: VerificationAssignment, request: ReadRequest) -> None:
         self._check(assignment)
-        if request.task_ref != assignment.assignment_ref or not self.permits_observation(
+        if request.task_ref != assignment.assignment_ref or not self.permits_acquisition(
             assignment, request,
         ):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
@@ -985,7 +1058,7 @@ class VerificationHost:
         local = self._access_budgets.get(lease)
         if local is not None and resource in local.limits:
             return local.available(resource)
-        return min(reserved, quota) - self._usage[lease].get(resource, 0)
+        return min(reserved, quota) - self._usage.get(lease, {}).get(resource, 0)
 
     def _charge(self, assignment: VerificationAssignment, resource: BudgetResource) -> None:
         self.authorize_turn(assignment)

@@ -772,7 +772,7 @@ class _ScopingPass:
             if self.parent is not None:
                 assignment, host = self.parent
                 host.authorize_turn(assignment)
-                if not host.permits_observation(assignment, admitted.request):
+                if not host.permits_acquisition(assignment, admitted.request):
                     raise PermissionDenied("DISCOVER_READ_OUTSIDE_PARENT_SCOPE")
         except (
             BudgetExceeded,

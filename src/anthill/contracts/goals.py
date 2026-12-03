@@ -24,6 +24,7 @@ CausalScope = Literal[
     "REPAIR_SUFFICIENCY",
 ]
 EvidenceAssessment = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+CliCaptureAccess = Literal["ARCHIVE", "ACQUIRE_AND_ARCHIVE"]
 
 
 class VerificationPurpose(StrEnum):
@@ -93,10 +94,18 @@ class _AssessmentGoal(StrictModel):
     assessment_scope: Ref | None = None
     causal_scope: CausalScope | None = None
 
+class VerificationCliRead(StrictModel):
+    """Request one exact read-only command for a verification objective."""
+
+    device: Ref = Field(max_length=120)
+    command: Ref = Field(max_length=240)
+
+
 class VerificationGoalProposal(_AssessmentGoal):
     """Verification intent and selected targets. The Host binds IDs and authority."""
 
     requested_operation: Ref | None = Field(default=None, max_length=80)
+    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
     question: str = Field(min_length=1)
     purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
@@ -246,6 +255,8 @@ class VerificationAssignment(StrictModel):
     # Host 批准的正式需求取证操作、独立观测操作及决定性 Claim 权限
     allowed_operations: frozenset[Ref]
     observation_operations: frozenset[Ref] = frozenset()
+    # Whole device capture authority for the exact command, separate from goal selectors.
+    cli_capture_commands: dict[Ref, dict[Ref, CliCaptureAccess]] = Field(default_factory=dict)
     normalized_config_devices: frozenset[Ref] = frozenset()
     allow_decisive_claims: bool = True
 
@@ -264,6 +275,10 @@ class VerificationAssignment(StrictModel):
 
         if self.goal.case_id != self.granted_scope.case_id:
             raise ValueError("scope belongs to a different case")
+        if not self.cli_capture_commands.keys() <= self.granted_scope.devices:
+            raise ValueError("CLI capture devices must belong to the assignment")
+        if self.cli_capture_commands and "READ_CLI" not in self.observation_operations:
+            raise ValueError("CLI capture grants require READ_CLI observation authority")
         if not self.normalized_config_devices <= self.granted_scope.devices:
             raise ValueError("normalized config devices must belong to the assignment")
 

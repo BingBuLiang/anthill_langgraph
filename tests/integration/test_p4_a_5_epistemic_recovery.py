@@ -448,7 +448,10 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                     assert "raw_text" not in row["fact"]
                     return turn(inspect_stdout(row["observation_id"], "10.10.10.0/24"))
                 if self.verifier_calls == 3:
-                    assert any(node["id"] == self.route_claim for node in context["reasoning_graph"]["nodes"])
+                    assert all(
+                        node["id"] != self.route_claim
+                        for node in context["reasoning_graph"]["nodes"]
+                    )
                     return turn({"kind": "READ_CLI", "request": {
                         "device": "CE", "command": "show running-config bgpd", "purpose": "Check import rules.",
                     }})

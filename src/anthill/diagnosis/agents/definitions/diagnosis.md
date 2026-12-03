@@ -45,6 +45,11 @@ Leave claim discovery, condition analysis, evidence acquisition, and counterevid
 
 Consume its returned assessments, discoveries, counterevidence, and unresolved conditions together with the shared Evidence–Claim–Hypothesis Graph. Independently determine how this knowledge affects existing hypotheses.
 
+For interface or protocol targets investigated through device-level CLI, give `verify_open`
+the relevant delivered evidence refs or an exact read-only command in `cli_reads`.
+The Assignment can only use commands within the current observation scope.
+Use the question's persistent `ref` for `blocking_unknown_refs`.
+
 ## Hypothesis Assessment
 
 Evaluate hypotheses using applicable evidence and evidence-grounded claims:

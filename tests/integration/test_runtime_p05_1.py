@@ -412,7 +412,12 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         if gda == 1:
             return _hypothesis()
         if gda == 2:
-            return _goal()
+            return tools_reply("verify_open", {
+                "hypothesis_refs": ["H"],
+                "question": "Is the route advertised to the selected peer?",
+                "targets": [PEER_TARGET],
+                "cli_reads": [{"device": "CE", "command": "show ip ospf neighbor json"}],
+            })
         return tools_reply("abstain", {"reason": "Stop."})
 
     result, store = await run_case(
@@ -437,10 +442,10 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         assert all(row["status"] == "SKIPPED" and row["code"] == "FIRST_ACTION_ONLY"
                    and row["executed"] is False for row in exchange[1:])
         assert exchange[0]["status"].upper() == (
-            "REJECTED" if variant == "cli_denied" or (role == "verifier" and variant == "cli_first")
+            "REJECTED" if variant == "cli_denied"
             else "EXECUTED" if role == "verifier" else "ADMITTED"
         ), exchange[0]
-    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "cli_first" and role == "general")
+    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "cli_first")
     assert not budget["pending_leases"]
 
 

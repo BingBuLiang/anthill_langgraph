@@ -269,6 +269,15 @@ class EvidenceAccess:
             return False
         return record.case_id == row.case_id and record.evidence_id == self._route_id(row, ref)
 
+    def route_projection_bytes(self, observation_id: str) -> int | None:
+        """Check archive availability and the trusted selector before scheduling a projection."""
+        try:
+            row, ref = self._route_source(observation_id)
+            self.store.raw_outputs(row.case_id).assert_archived(ref.digest, ref.captured_bytes)
+        except _ACCESS_ERRORS:
+            return None
+        return ref.captured_bytes
+
     def _route_record(
         self, row: ObservationRecord, ref: RawOutputRef, account: Callable[[int], None],
     ) -> EvidenceRecord:
@@ -328,10 +337,11 @@ class EvidenceAccess:
         if not self.allow_text:
             return None
         try:
-            _, ref = self._raw_ref(observation_id, "stdout")
+            row, ref = self._raw_ref(observation_id, "stdout")
+            if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
+                return None
+            self.store.raw_outputs(row.case_id).assert_archived(ref.digest, ref.captured_bytes)
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
-            return None
-        if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
             return None
         return {
             "observation_ids": [observation_id],
@@ -978,6 +988,19 @@ class EvidenceAccess:
                     row, observation, active = self._resolve_pool_evidence(projected["evidence_id"])
                     if not active or row.parser_version not in ROUTE_PROJECTION_VERSIONS:
                         raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+                    _, capture = self._route_source(observation.observation_id)
+                    resource = BudgetResource.ARCHIVE_SCAN_BYTES
+                    if capture.captured_bytes > self.available(resource):
+                        raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
+                    self.budget.reserve(invocation + ":scan", {resource: capture.captured_bytes})
+                    quota[resource] = capture.captured_bytes
+
+                    def account_projection(count: int) -> None:
+                        spent[resource] = count
+
+                    self.store.raw_outputs(observation.case_id).read_capture(
+                        capture.digest, capture.captured_bytes, account=account_projection,
+                    )
                     result = self._normalized(row, observation, active)
                 else:
                     result, observation_id, _ = self._inspect(inner)

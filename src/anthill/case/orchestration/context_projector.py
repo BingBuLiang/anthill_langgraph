@@ -335,24 +335,10 @@ class DiagnosisContextProjector:
             if (
                 assignment is None
                 or row.assignment_ref == assignment.assignment_ref
-                or bool(set(bound.get(row.goal_id, ())) & hypotheses.keys())
             )
             and set(row.proposal.evidence_refs) <= evidence.keys()
             and (set(row.grounding_span_refs) | set(row.proposal.span_refs)) <= spans.keys()
             and set(row.proposal.finding_refs) <= findings.keys()
-            and (
-                assignment is None
-                or row.assignment_ref == assignment.assignment_ref
-                or (
-                    not (row.proposal.interpretation_refs or row.proposal.knowledge_refs)
-                    and (
-                        row.proposal.evidence_refs
-                        or row.grounding_span_refs
-                        or row.proposal.span_refs
-                        or row.proposal.finding_refs
-                    )
-                )
-            )
         }
         premises = {
             (row.assignment_ref, row.premise_id): row.assessment_id for row in permitted.values()
@@ -407,7 +393,10 @@ class DiagnosisContextProjector:
             }:
                 for ref in incomplete:
                     del interpretations[ref]
-        if refs and not set(refs) <= (hypotheses.keys() | selected_goals | selected.keys() | interpretations.keys()):
+        own_goal = assignment.goal if assignment is not None else None
+        goal_refs = selected_goals | ({own_goal.goal_id} if own_goal is not None else set())
+        eligible_refs = hypotheses.keys() | goal_refs | selected.keys() | interpretations.keys()
+        if refs and not set(refs) <= eligible_refs:
             raise ContractViolation("REASONING_REF_NOT_CURRENT_OR_VISIBLE")
         hypothesis_refs = {
             ref for goal_id in selected_goals for ref in bound.get(goal_id, ())
@@ -473,6 +462,18 @@ class DiagnosisContextProjector:
                     ),
                 }
             )
+        if own_goal is not None and own_goal.goal_id not in selected_goals:
+            projected_goals.append({
+                "assessment": {
+                    "goal_id": own_goal.goal_id, "statement": own_goal.question, "status": None,
+                    "assignment_ref": assignment.assignment_ref,
+                    "diagnosis_revision": own_goal.diagnosis_revision,
+                    "applicable_assessment_refs": [],
+                    "basis_assessment_refs": [],
+                },
+                "hypothesis_refs": list(own_goal.hypothesis_refs),
+                "binding_current": True,
+            })
         cited = {
             ref
             for row in selected.values()
@@ -1343,6 +1344,16 @@ class DiagnosisContextProjector:
                 ),
                 "target_devices": verification_devices,
             },
+            **({"read_gate_guidance": {
+                "hypothesis_refs": [row.ref for row in context.epistemic_state.hypotheses],
+                "open_question_refs": [row.ref for row in questions if row.disposition == "OPEN"],
+                "next_step": (
+                    "Physical reads await a completed HVA handoff. Use admitted hypotheses and "
+                    "an optional open question in verify_open. Cite current source refs or request "
+                    "an exact authorized CLI read. Existing Pool evidence and skills remain "
+                    "available."
+                ),
+            }} if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF" else {}),
             "authorized_network_operations": allowed_reads if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
             "remaining_network_reads": session.budget.available(BudgetResource.NETWORK_READ),

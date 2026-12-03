@@ -30,6 +30,7 @@ from anthill.contracts.goals import (
     EvidenceAssessment,
     ProposalText,
     ScopingProposal,
+    VerificationCliRead,
     VerificationGoalProposal,
     VerificationPurpose,
     VerificationReport,
@@ -48,6 +49,7 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
 )
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 
 def _compact_verification_feedback(
@@ -103,6 +105,10 @@ def _compact_verification_feedback(
 
 def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
     compact_context_capabilities(pack_view)
+    if isinstance(rows := pack_view.get("evidence_summary"), list):
+        pack_view["evidence_summary"] = [row for row in rows if (
+            (row.get("fact") or {}).get("kind") not in ROUTE_PROJECTION_KINDS
+        )]
     state = pack_view.get("epistemic_state")
     if isinstance(state, dict) and isinstance(hypotheses := state.get("hypotheses"), list):
         proposal_names = {"unresolved_preconditions": "unknowns", "alternative_to": "rivals"}
@@ -130,11 +136,18 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
                     "ref", "question", "disposition", "answer", "answer_basis_refs",
                     "supersedes_ref", "superseded_by",
                 }} if isinstance(item, dict) and item.get("disposition") == "ANSWERED"
-                else item
+                else {key: value for key, value in item.items() if key != "question_id"}
+                if isinstance(item, dict) else item
                 for item in unknowns
                 if not isinstance(item, dict) or item.get("disposition") != "DROPPED"
                 or item.get("ref") in necessary | pending
             ]
+    questions = state.get("critical_unknowns", ()) if isinstance(state, dict) else ()
+    results = [pack_view.get("question_result"), *(row.get("latest_investigation")
+               for row in questions if isinstance(row, dict))]
+    for result in results:
+        if isinstance(result, dict) and isinstance(link := result.get("link"), dict):
+            link.pop("question_id", None)
     return _compact_config_evidence(pack_view)
 
 
@@ -490,6 +503,8 @@ class VerifyOpenAction(_AssessmentGoal):
         min_length=1, max_length=4,
         description="Use devices in the current VERIFY_OPEN target boundary. Specify the selectors needed for the relevant investigation.",
     )
+    evidence_refs: tuple[ProposalText, ...] | None = Field(default=None, max_length=12)
+    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=4,
@@ -899,8 +914,10 @@ class GeneralDiagnosisAgent:
                 return None
             if stop_code is not None:
                 return DiagnosisStop(
-                    "LLM_CALL_BUDGET_EXHAUSTED" if remaining == 0 else stop_code, reason,
-                    interaction_error=str(details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"),
+                    "LLM_CALL_BUDGET_EXHAUSTED" if stop_code == "LLM_LAST_CALL" and remaining == 0
+                    else stop_code, reason,
+                    interaction_error=str(details[0].get("code") or details[0].get("error_type")
+                                          or "TERMINAL_ACTION_REJECTED"),
                 )
             if exhausted:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)

@@ -74,6 +74,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     AssessmentPremise,
     AssessmentRecord,
+    CliCaptureAccess,
     GoalAnalysis,
     GoalResolutionStatus,
     LoadSkillAction,
@@ -84,7 +85,7 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI
+from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -384,6 +385,7 @@ def _goal_key(call: VerificationGoalProposal, context: ContextPack) -> tuple[obj
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(goal.evidence_refs)),
+        tuple(sorted((read.device, read.command) for read in call.cli_reads)),
         tuple(sorted(goal.span_refs)),
         goal.parent_goal_ref,
         goal.assessment_scope,
@@ -406,6 +408,7 @@ class VerificationRunner:
             Sequence[InvestigationTarget],
             BudgetLedger,
             str | None,
+            dict[str, dict[str, CliCaptureAccess]],
         ],
         "_Assembly",
     ]
@@ -431,6 +434,52 @@ class VerificationRunner:
             dict[BudgetResource, int],
         ],
     ] = dataclass_field(default_factory=dict, init=False)
+    def cli_capture_grants(
+        self, call: VerificationGoalProposal,
+    ) -> dict[str, dict[str, CliCaptureAccess]]:
+        """Bind whole captures to exact commands within an explicitly device-wide parent."""
+        session = self.session
+        targets = {target.device.upper() for target in call.targets}
+
+        def authorized(device: str, command: str) -> str:
+            device = device.upper()
+            target = InvestigationTarget(device=device)
+            if device not in targets or not session.scope.admits(target):
+                raise PermissionDenied("CLI_CAPTURE_OUTSIDE_PARENT_SCOPE")
+            request = ReadRequest(
+                case_id=session.case.case_id, request_id="verification-cli-grant",
+                operation=READ_CLI, device=device, args={"command": command},
+            )
+            normalized, _ = self.probe_gw.admit_cli_request(request)
+            return normalized.args["command"]
+
+        grants: dict[str, dict[str, CliCaptureAccess]] = {}
+        for item in call.cli_reads:
+            command = authorized(item.device, item.command)
+            grants.setdefault(item.device.upper(), {})[command] = "ACQUIRE_AND_ARCHIVE"
+        origins = {
+            row.observation_id
+            for ref in set(call.evidence_refs) & session.delivered_question_basis
+            if (row := session.ledger.get(ref)) is not None
+            and not session.ledger.invalidations(ref)
+        }
+        for row in session.committed_observations:
+            request = row.request
+            if (
+                row.observation_id not in origins or row.status is not ObservationStatus.SUCCEEDED
+                or request is None or request.operation != READ_CLI or request.scope != ReadScope()
+                or not row.matches_request(request)
+                or not isinstance(command := request.args.get("command"), str)
+            ):
+                continue
+            try:
+                normalized = authorized(row.device, command)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                continue
+            if normalized == command:
+                grants.setdefault(row.device.upper(), {}).setdefault(command, "ARCHIVE")
+        return grants
+
     def authorize(
         self, turn: DiagnosisTurn, goal: VerificationGoal, call: VerificationGoalProposal,
     ) -> VerificationWork | VerificationReport:
@@ -545,7 +594,11 @@ class VerificationRunner:
                         raise ContractViolation(
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
-            key = _goal_key(call, context)
+            cli_capture_commands = self.cli_capture_grants(call)
+            key = (*_goal_key(call, context), tuple(
+                (device, tuple(sorted(commands.items())))
+                for device, commands in sorted(cli_capture_commands.items())
+            ))
             if (
                 call.requested_operation is None
                 and (previous_open := self.completed_open_goals.get(key)) is not None
@@ -623,7 +676,8 @@ class VerificationRunner:
             ):
                 return blocked("VERIFICATION_BUDGET_EXHAUSTED", "No verification steps remain")
             assembly = self.assemble(
-                session.scope, goal, call.targets, session.budget, call.requested_operation
+                session.scope, goal, call.targets, session.budget, call.requested_operation,
+                cli_capture_commands,
             )
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
@@ -631,6 +685,23 @@ class VerificationRunner:
             return blocked("BUDGET_EXCEEDED", str(exc))
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
+        assignment_session = _VerificationAssignmentSession(
+            self, assembly, call, goal, context, addressed, key,
+        )
+        try:
+            work = assignment_session.create_work()
+            path = assignment_session.executable_path()
+        except Exception:
+            session.budget.release(assembly.assignment.budget.lease_ref)
+            raise
+        if not path:
+            session.budget.release(assembly.assignment.budget.lease_ref)
+            return blocked(
+                "NO_AUTHORIZED_VERIFICATION_PATH",
+                "No current Assignment material or executable reads. Select authorized sources "
+                "or propose an exact allowed command within the current scope.",
+            )
+
         budget_revision = session.budget_revision
         try:
             session.trace.append(
@@ -656,20 +727,7 @@ class VerificationRunner:
             if row.ref in goal.hypothesis_refs
         }
 
-        # The registry and immutable documents are shared. Delivery history and active
-        # context belong to the current actor.
-
-        # Material identity is used for progress accounting only. Admission
-        # and A.3 applicability continue to use their original authority IDs.
-        return _VerificationAssignmentSession(
-            self,
-            assembly,
-            call,
-            goal,
-            context,
-            addressed,
-            key,
-        ).create_work()
+        return work
 
     async def execute_verification(
         self,
@@ -921,10 +979,13 @@ class _VerificationAssignmentSession:
             remaining_seconds=self.verifier_seconds,
             candidate_interpretations=lambda: tuple(self.goal_interpretations().values())[:12],
             remaining_case_resources=self.remaining_case_resources,
-            read_targets=lambda: self.host.executable_read_targets(self.assignment),
+            read_targets=self.executable_read_targets,
             reported_symptoms=session.case.task.goal.symptoms,
             formal_requested=self.call.requested_operation is not None,
-            discovery_available=self.runner.scoping_runner is not None,
+            discovery_available=(
+                self.runner.scoping_runner is not None
+                and bool(self.executable_read_targets() or self.verifier_relations(()).groups)
+            ),
             evidence_available=self.verifier_access is not None,
         )
         # Material identity is used for progress accounting only. Admission
@@ -969,11 +1030,63 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         return min(session.read_seconds(), self.host.remaining_seconds(self.assignment))
 
-    def permits_observation(self, row: ObservationRecord) -> bool:
-        return (
-            row.request is not None and row.matches_request(row.request)
-            and self.host.permits_observation(self.assignment, row.request)
+    def executable_read_targets(self) -> dict[str, list[dict]]:
+        if not self.host.remaining_budget(self.assignment).get("NETWORK_READ", 0):
+            return {}
+        gateway = self.runner.probe_gw
+        return self.host.executable_read_targets(
+            self.assignment, cli_candidates=gateway.cli_command_examples,
+            admit_cli=gateway.admit_cli_request,
+            require_network_view=self.runner.session.require_available_network_view,
         )
+
+    def executable_path(self) -> bool:
+        resources = self.host.remaining_budget(self.assignment)
+        if resources.get("NETWORK_READ", 0) and self.executable_read_targets():
+            return True
+        if self.call.requested_operation is not None and resources.get("VERIFY_STEP", 0):
+            return True
+        records = self.visible_evidence()
+        if any(row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS} for row in records):
+            return True
+        if self.verifier_findings():
+            return True
+        if not self.verifier_access or not resources.get("EVIDENCE_ACCESS", 0):
+            return False
+        if self.verifier_relations(()).groups:
+            return True
+        scan_budget = resources.get("ARCHIVE_SCAN_BYTES", 0)
+        if not resources.get("MODEL_RAW_BYTES", 0) or not scan_budget:
+            return False
+        projection_sources = {row.observation_id for row in records
+                              if row.fact.get("kind") in ROUTE_PROJECTION_KINDS}
+        sources = self.visible_rows()
+        for row in sources:
+            capture = self.verifier_access.route_projection_bytes(row.observation_id)
+            scans = 1 if row.observation_id in projection_sources else 2
+            if capture is not None and scans * capture <= scan_budget:
+                return True
+        return any(
+            isinstance(size := hint.get("captured_bytes"), int) and 2 * size <= scan_budget
+            for row in sources
+            if (hint := self.verifier_access.archived_stdout_hint(
+                row.observation_id, include_incomplete=True,
+            )) is not None
+        )
+
+    def permits_observation(self, row: ObservationRecord) -> bool:
+        request = row.request
+        if request is None or not row.matches_request(request):
+            return False
+        if not self.host.permits_observation(self.assignment, request):
+            return False
+        if request.operation == READ_CLI:
+            try:
+                normalized, _ = self.runner.probe_gw.admit_cli_request(request)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                return False
+            return normalized.args == request.args
+        return True
 
     def permits_raw(self, row: ObservationRecord, stream: OutputStream = "stdout") -> bool:
         session = self.runner.session
@@ -989,6 +1102,12 @@ class _VerificationAssignmentSession:
             and (
                 self.assignment.granted_scope.contains_exact_target(
                     InvestigationTarget(device=row.device)
+                )
+                or (
+                    stream == "stdout"
+                    and row.request is not None
+                    and row.request.operation == READ_CLI
+                    and self.host.has_cli_capture_grant(self.assignment, row.request)
                 )
                 or (stream == "stdout" and capture_is_exact(row))
             )
@@ -1349,12 +1468,37 @@ class _VerificationAssignmentSession:
             devices=self.assignment.granted_scope.devices,
         )
 
+    def unavailable_goal_material(self, ref: str) -> str:
+        session = self.runner.session
+        evidence = session.ledger.get(ref)
+        if evidence is None:
+            return "EVIDENCE_NOT_CURRENT"
+        origin = next(
+            (row for row in session.committed_observations
+             if row.observation_id == evidence.observation_id),
+            None,
+        )
+        if origin is None:
+            return "EVIDENCE_SOURCE_UNAVAILABLE"
+        if not self.permits_observation(origin):
+            return "EVIDENCE_OUTSIDE_ASSIGNMENT"
+        if (
+            session.ledger.invalidations(ref) or not self.observation_is_fresh(origin)
+            or any(expected and origin.payload.get(name) != expected
+                   for name, expected in session.epochs.model_dump().items())
+        ):
+            return "EVIDENCE_STALE"
+        return "EVIDENCE_PROJECTION_UNAVAILABLE"
+
     def verifier_pack(self) -> ContextPack:
         session = self.runner.session
         material = InMemoryEvidenceLedger()
         records = self.visible_evidence()
         for row in records:
-            material.append_once(row)
+            # Archive-backed projections are delivered by EvidenceAccess with
+            # an actor-specific acknowledgement and byte budget.
+            if row.fact.get("kind") not in ROUTE_PROJECTION_KINDS:
+                material.append_once(row)
         catalog, omitted_catalog = self.verifier_skills.catalog()
         slices, omitted_slices = self.verifier_skills.slices()
         self.projected_knowledge = tuple(
@@ -1398,8 +1542,6 @@ class _VerificationAssignmentSession:
                         *self.goal.evidence_refs,
                         *(self.verifier_feedback.evidence_refs if self.verifier_feedback else ()),
                         self.goal.route_input_evidence_ref,
-                        *(row.evidence_id for row in records
-                          if row.fact.get("kind") in ROUTE_PROJECTION_KINDS),
                     )
                     if ref and material.get(ref) is not None
                 ),
@@ -1418,14 +1560,24 @@ class _VerificationAssignmentSession:
             row.evidence_id: (
                 "STRUCTURED" if row.fact.get("kind") != "raw_cli"
                 else "ARCHIVE_INSPECTABLE" if row.observation_id in raw_sources
-                else "RAW_CAPTURE_RESTRICTED_OR_UNAVAILABLE"
+                else "RAW_CAPTURE_OUTSIDE_ASSIGNMENT" if any(
+                    origin.observation_id == row.observation_id and not self.permits_raw(origin)
+                    for origin in self.visible_rows()
+                )
+                else "RAW_ARCHIVE_UNAVAILABLE"
             )
             for row in records if row.evidence_id in self.goal.evidence_refs or (
                 self.verifier_feedback and row.evidence_id in self.verifier_feedback.evidence_refs
             )
         }
+        omitted_goal_material: dict[str, int] = {}
         for ref in self.goal.evidence_refs:
-            goal_material.setdefault(ref, "OUTSIDE_SCOPE_OR_STALE")
+            if ref not in goal_material:
+                reason = self.unavailable_goal_material(ref)
+                if reason in {"EVIDENCE_STALE", "EVIDENCE_PROJECTION_UNAVAILABLE"}:
+                    goal_material[ref] = reason
+                else:
+                    omitted_goal_material[reason] = omitted_goal_material.get(reason, 0) + 1
         self.projected_verifier_findings = {
             row.finding.finding_id: row.claim for row in result.finding_summary
         }
@@ -1473,9 +1625,15 @@ class _VerificationAssignmentSession:
                     ),
                 },
                 "reasoning_graph": (
-                    self.runner.projector.reasoning_graph(result, assignment=self.assignment)
-                    if session.completed_assessments
-                    else None
+                    self.runner.projector.reasoning_graph(
+                        assignment=self.assignment, host=self.host,
+                        material=tuple(row for row in records if (
+                            row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
+                            or row.evidence_id in self.delivered_verifier_evidence
+                        )),
+                        visible_spans=result.retained_spans,
+                        visible_findings=tuple(finding for _, finding in applicable_pairs),
+                    )
                 ),
                 "evidence_access_options": (
                     {
@@ -1483,6 +1641,7 @@ class _VerificationAssignmentSession:
                         "raw_text_authorized": bool(raw_text_devices),
                         "raw_text_devices": raw_text_devices,
                         "goal_material_access": goal_material,
+                        "omitted_goal_material": omitted_goal_material,
                         "delivered_evidence_refs": sorted(
                             self.delivered_verifier_evidence & {row.evidence_id for row in records}
                         ),
@@ -1577,7 +1736,7 @@ class _VerificationAssignmentSession:
                     remaining_seconds=seconds,
                     task_ref=self.assignment.assignment_ref,
                 )
-            if not self.host.permits_observation(self.assignment, admitted.request):
+            if not self.host.permits_acquisition(self.assignment, admitted.request):
                 raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
             session.require_available_network_view(admitted.request)
             key = diagnosis_read_key(admitted.request, session.epochs)

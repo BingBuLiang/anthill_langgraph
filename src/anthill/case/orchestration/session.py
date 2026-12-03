@@ -124,7 +124,10 @@ def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) 
             issued.add(ref)
         elif kind == "verification_started" and ref in issued:
             started.add(ref)
-        elif kind in {"verification_report", "verification_interrupted"} and ref in started:
+        elif (
+            kind == "verification_report" and ref in started
+            and payload.get("rounds", 0) and not payload.get("interaction_error")
+        ):
             authority = event.get("epistemic_commit")
             if isinstance(authority, Mapping):
                 assignment = authority.get("assignment")

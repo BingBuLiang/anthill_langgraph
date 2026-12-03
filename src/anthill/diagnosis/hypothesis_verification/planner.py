@@ -141,7 +141,7 @@ class ModelVerificationPlanner:
         remaining_seconds: Callable[[], float] | None = None,
         candidate_interpretations: Callable[[], tuple[dict[str, JsonValue], ...]] = lambda: (),
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
-        read_targets: Callable[[], dict[str, list[dict]]] = dict,
+        read_targets: Callable[[], dict[str, list[dict]]] | None = None,
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
         formal_requested: bool = True,
         discovery_available: bool = False,
@@ -164,7 +164,8 @@ class ModelVerificationPlanner:
         self._remaining_seconds = remaining_seconds
         self._candidate_interpretations = candidate_interpretations
         self._remaining_case_resources = remaining_case_resources
-        self._read_targets = read_targets
+        self._read_targets = read_targets or dict
+        self._constrain_reads = read_targets is not None
         self._reported_symptoms = reported_symptoms
         self._formal_requested = formal_requested
         self._discovery_available = discovery_available
@@ -286,9 +287,12 @@ class ModelVerificationPlanner:
                 self.closing_reason = progress.closing_reason
                 tools = verification_native_tools(
                     self._assignment, formal=self._formal_requested, discovery=self._discovery_available,
-                    evidence=self._evidence_available and resources.get("EVIDENCE_ACCESS") != 0,
+                    evidence=self._evidence_available and resources.get(
+                        "EVIDENCE_ACCESS", int(self._remaining_assignment_resources is None),
+                    ) > 0,
                     closing=progress.closing_reason is not None,
                     network_reads=resources.get("NETWORK_READ") != 0,
+                    read_operations=self._read_targets().keys() if self._constrain_reads else None,
                 )
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
@@ -459,6 +463,11 @@ class ModelVerificationPlanner:
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
         })
+        goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
+        visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
+        goal_view["evidence_refs"] = [
+            ref for ref in goal.evidence_refs if ref in goal_material or ref in visible_evidence
+        ]
         payload: dict[str, object] = {
             "goal": goal_view,
             "reported_symptoms": [

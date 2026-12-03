@@ -979,13 +979,17 @@ class TurnAdmissionService:
         if check_evidence and snapshot[2] != current[2]:
             raise ContractViolation("REASONING_CONTEXT_CHANGED")
 
-    def _reasoning_rejection(self, exc: ContractViolation, revision: int, tool_call: tuple[str, str]) -> dict:
+    def _reasoning_rejection(
+        self, exc: ContractViolation, revision: int, tool_call: tuple[str, str], *,
+        extra: dict | None = None,
+    ) -> dict:
         reason = str(exc)
         if reason == "MODEL_CASE_CONTEXT_CHANGED":
             self.session.decision_conflict = True
         issue = {
             "stage": "HOST_ADMISSION", "code": reason.partition(":")[0], "reason": reason,
             **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
+            **(extra or {}),
         }
         self.session.trace.append("diagnosis_turn_rejected", {
             "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
@@ -1063,9 +1067,23 @@ class TurnAdmissionService:
             action = bind_decision_refs(action, local_refs)
             if isinstance(action, AbstainAction):
                 known = {row.ref for row in self.projector.current_epistemic().critical_unknowns
-                         if row.disposition != "ANSWERED"}
-                if set(action.blocking_unknown_refs) - known:
-                    raise ContractViolation("UNKNOWN_BLOCKING_PRECONDITION")
+                         if row.disposition == "OPEN"}
+                if unknown := set(action.blocking_unknown_refs) - known:
+                    ref = next(ref for ref in action.blocking_unknown_refs if ref in unknown)
+                    index = action.blocking_unknown_refs.index(ref)
+                    issue = self._reasoning_rejection(
+                        ReferenceIssue(
+                            "BLOCKING_PRECONDITION", "NOT_FOUND",
+                            f"blocking_unknown_refs[{index}]", ref,
+                        ), revision, tool_call, extra={
+                            "code": "UNKNOWN_BLOCKING_PRECONDITION",
+                            "available_question_refs": sorted(known)[:8],
+                            "next_step": (
+                                "Use the open question ref from the Context Pack or omit blockers."
+                            ),
+                        },
+                    )
+                    return issue
         except ContractViolation as exc:
             return self._reasoning_rejection(exc, revision, tool_call)
         return self.review_turn(action, revision, required_stop, tool_call=tool_call)
@@ -1216,11 +1234,17 @@ class TurnAdmissionService:
                     for row in proposal_context.evidence_summary
                     if row.active and row.epoch_match is EpochMatch.MATCH
                 )
+                selected_evidence = evidence
+                if isinstance(action, VerifyOpenAction) and action.evidence_refs is not None:
+                    if set(action.evidence_refs) - set(evidence):
+                        raise ContractViolation("UNKNOWN_VERIFICATION_EVIDENCE")
+                    selected_evidence = tuple(dict.fromkeys(action.evidence_refs))
                 request = VerificationGoalProposal(
                     question=action.question,
                     purpose=action.purpose,
                     **(
-                        {"expected_decision_impact": action.expected_decision_impact}
+                        {"expected_decision_impact": action.expected_decision_impact,
+                         "cli_reads": action.cli_reads}
                         if isinstance(action, VerifyOpenAction)
                         else {}
                     ),
@@ -1229,7 +1253,7 @@ class TurnAdmissionService:
                     causal_scope=action.causal_scope,
                     parent_goal_ref=action.parent_goal_ref,
                     critical_unknown_refs=(action.question_ref,) if action.question_ref else (),
-                    evidence_refs=evidence,
+                    evidence_refs=selected_evidence,
                     span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
                     requested_operation=(
                         action.requested_operation
@@ -1240,7 +1264,7 @@ class TurnAdmissionService:
                 )
                 request = self.bind_delivered_route_input(
                     request,
-                    evidence,
+                    selected_evidence,
                     session.delivered_question_basis,
                     session.case,
                     session.scope,

@@ -5,7 +5,7 @@ import json
 import httpx
 import openai
 import pytest
-from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _fake_docker, inspect_stdout
+from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
@@ -70,7 +70,8 @@ def events(result, kind):
 async def run_case(
     tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
-    peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",),
+    peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
+    bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(),
 ):
     sdk = openai.AsyncOpenAI
 
@@ -87,14 +88,17 @@ async def run_case(
         environment=LabEnvironment(
             lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
             docker_cli=str(_fake_docker(tmp_path, config=config, bgp_summary=bgp_summary, bgp_peer=bgp_peer,
-                                       peer_view=peer_view, peer_stderr=peer_stderr)),
+                                       peer_view=peer_view, peer_stderr=peer_stderr,
+                                       bgp_route=bgp_route)),
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
         first_action_batch=first_action_batch,
         host_policy=HostPolicy(
-            readable_devices=set(devices), allowed_operations={"READ_BGP_ROUTE", "READ_DEVICE_CONFIG",
-                                                          "READ_CLI", *extra_operations},
+            readable_devices=set(devices), allowed_operations=(
+                {"READ_BGP_ROUTE", "READ_DEVICE_CONFIG", "READ_CLI", *extra_operations}
+                if operations is None else operations
+            ),
         ),
         model_factory=lambda trace: OpenAIStructuredModel(
             trace, api_key="fixture", base_url=base_url, model="fixture",
@@ -108,7 +112,7 @@ async def run_case(
     )
     result = await app.start(StartDiagnosisCommand(
         case_id="case:p01", scenario_id="scenario:p01", question="Does CE have the route?",
-        requested_read_devices=devices,
+        requested_read_devices=devices, excluded_fault_targets=excluded_fault_targets,
     ))
     return result, store
 
@@ -691,8 +695,10 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
             if collect and hva == 4:
                 material = payload["evidence_access_feedback"]
-                assert material["normalized_evidence"]["evidence_id"] == basis
-                assert material["normalized_evidence"]["fact"]["peers"][0]["peer"] == "192.0.2.6"
+                assert material["status"] == "REUSED" and material["material_refs"] == [basis]
+                [previous] = [row for row in payload["context"]["evidence_summary"]
+                              if row["evidence_id"] == basis]
+                assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
                 return tools_reply("evaluate", {"assessments": [{
                     "assessment": "PROVISIONAL",
                     "explanation": "The child observation identifies an established neighbor.",
@@ -914,7 +920,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
 
 
 @pytest.mark.parametrize("already_collected, operation", [
-    (False, "config"), (True, "config"), (False, "peer"), (False, "route"),
+    (False, "config"), (True, "config"), (False, "peer"), (False, "route"), (True, "route"),
 ])
 async def test_narrow_assignment_reads_committed_bgp_material_before_report(
     tmp_path, monkeypatch, already_collected, operation,
@@ -937,6 +943,18 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
     else:
         target["policy_name"] = "FROM-ISP"
     observed = {}
+    automatic_projection = operation == "route" and not already_collected
+    archive_only = operation == "route" and already_collected
+    more_specific = "10.10.10.128/25"
+    mixed_route = {
+        "vrfId": 0, "vrfName": "default", "tableVersion": 1, "routerId": "192.0.2.5",
+        "defaultLocPrf": 100, "localAS": 65000, "totalPrefixCounter": 2,
+        "routes": {
+            PREFIX: [{"network": PREFIX, "prefix": "10.10.10.0", "prefixLen": 24, "valid": True}],
+            more_specific: [{"network": more_specific, "prefix": "10.10.10.128", "prefixLen": 25,
+                             "valid": True}],
+        },
+    }
 
     def provider(request):
         nonlocal gda, hva
@@ -953,19 +971,32 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                 [row] = [row for row in payload["context"]["evidence_summary"]
                          if row["fact"].get("kind") == "raw_cli"]
                 observed.update(row)
-                return tools_reply("inspect_evidence", {"request": {
-                    "operation": "inspect", "ref": row["evidence_id"],
-                }})
-            if phase == 3:
+                if not automatic_projection:
+                    if archive_only:
+                        access = payload["context"]["evidence_access_options"]
+                        assert not access["raw_text_authorized"]
+                        assert "read_network" not in payload["available_tools"]
+                    return tools_reply("inspect_evidence", {"request": {
+                        "operation": "inspect", "ref": row["evidence_id"],
+                    }})
+            if phase == (2 if automatic_projection else 3):
                 feedback = payload["evidence_access_feedback"]
                 observed["access_status"] = feedback["status"]
                 observed["access_code"] = feedback.get("code")
                 if feedback["status"] != "OK":
                     return tools_reply("report", {"reason": "The archive is unavailable."})
-                assert expect in feedback["windows"][0]["text"]
+                if operation == "route":
+                    assert not feedback.get("windows") and more_specific not in json.dumps(wire)
+                    projection = feedback["normalized_evidence"]
+                    assert projection["fact"]["requested_prefix"] == PREFIX
+                    assert projection["fact"]["present"] is True
+                    basis = projection["evidence_id"]
+                else:
+                    assert expect in feedback["windows"][0]["text"]
+                    basis = observed["evidence_id"]
                 return tools_reply("evaluate", {"assessments": [{
                     "assessment": "PROVISIONAL", "explanation": "The material establishes one necessary condition.",
-                    "basis_refs": [observed["evidence_id"]],
+                    "basis_refs": [basis],
                 }]})
             return tools_reply("report", {"reason": "The relevant configuration was evaluated."})
         gda += 1
@@ -987,6 +1018,8 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, extra_operations=("READ_BGP_PEER",) if operation == "peer" else (),
+        quotas={BudgetResource.NETWORK_READ: 1} if archive_only else None,
+        bgp_route=json.dumps(mixed_route) if operation == "route" else BGP_ROUTE_OUT,
         bgp_peer={"192.0.2.6": {
             "bgpState": "Established", "addressFamilyInfo": {"ipv4Unicast": {}},
         }},
@@ -999,8 +1032,17 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
     assert row.observation_id == observed["observation_id"]
     [assignment] = events(result, "verification_started")
     assert (row.task_ref == assignment["assignment_ref"]) is not already_collected
-    assert any(event["actor"] == assignment["assignment_ref"] and event["observation_id"] == row.observation_id
-               for event in events(result, "evidence_window_delivered"))
+    if operation == "route":
+        assert not events(result, "evidence_window_delivered")
+        [delivery] = events(result, "evidence_projection_delivered")
+        assert delivery["actor"] == assignment["assignment_ref"]
+        assert delivery["observation_id"] == row.observation_id
+    else:
+        assert any(
+            event["actor"] == assignment["assignment_ref"]
+            and event["observation_id"] == row.observation_id
+            for event in events(result, "evidence_window_delivered")
+        )
     [assessment] = observed["report"]["accepted_assessments"]
     assert assessment["proposal"]["assessment"] == "PROVISIONAL"
 

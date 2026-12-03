@@ -6,9 +6,9 @@ from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
 ROLE_VERSIONS = {
-    "diagnosis.scoping": 11,
-    "diagnosis.general": 33,
-    "diagnosis.verifier": 23,
+    "diagnosis.scoping": 12,
+    "diagnosis.general": 34,
+    "diagnosis.verifier": 24,
 }
 
 REPAIR_ROLE_VERSIONS = {

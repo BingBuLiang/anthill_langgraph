@@ -1,5 +1,6 @@
 """Native functions for one authorized verification assignment."""
 
+from collections.abc import Collection
 from typing import Self
 
 from pydantic import Field, ValidationError, model_validator
@@ -219,6 +220,7 @@ def _action_tool(name: str, model: type, description: str) -> dict:
 def verification_native_tools(
     assignment: VerificationAssignment, *, formal: bool, discovery: bool, evidence: bool,
     closing: bool = False, network_reads: bool = True,
+    read_operations: Collection[str] | None = None,
 ) -> list[dict]:
     if closing:
         model, description = _ACTIONS["report"]
@@ -226,9 +228,10 @@ def verification_native_tools(
     names = set(_ACTIONS)
     if not network_reads:
         names.difference_update({"read_network", "read_cli"})
-    if not assignment.observation_operations - {"READ_CLI"}:
+    operations = assignment.observation_operations if read_operations is None else read_operations
+    if not set(operations) - {"READ_CLI"}:
         names.discard("read_network")
-    if "READ_CLI" not in assignment.observation_operations:
+    if "READ_CLI" not in operations:
         names.discard("read_cli")
     if not discovery:
         names.discard("request_discovery")

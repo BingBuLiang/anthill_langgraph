@@ -1169,7 +1169,9 @@ class HypothesisVerificationAgent:
             current_assessment_refs=tuple(
                 row.assessment_id for row in current_assessments
             ),
-            rejected_assessments=tuple(rejected_assessment_issues),
+            rejected_assessments=tuple({
+                issue.model_dump_json(): issue for issue in rejected_assessment_issues
+            }.values()),
             investigation=investigation,
             formal_stop_reason=(
                 "GOAL_ANSWERED" if answered else formal_boundary

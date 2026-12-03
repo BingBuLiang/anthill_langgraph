@@ -87,6 +87,7 @@ from anthill.contracts.errors import (
     ContractViolation,
 )
 from anthill.contracts.goals import (
+    CliCaptureAccess,
     VerificationGoal,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -139,6 +140,7 @@ async def run_diagnosis(
             Sequence[InvestigationTarget],
             BudgetLedger,
             str | None,
+            dict[str, dict[str, CliCaptureAccess]],
         ],
         "_Assembly",
     ],

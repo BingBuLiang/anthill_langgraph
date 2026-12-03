@@ -43,7 +43,8 @@ use the same contract as `evaluate`. Each item requires its own `explanation` of
 basis bears on the judgment, including when the tool offers a report-level `decision_impact`.
 Only set a sampling intent on a read when deliberately refreshing a prior observation,
 and state the refresh reason in the read request. Match network read selectors to the
-executable_read_targets in the current context. If a read is rejected, use available shared
+executable_read_targets in the current context. A device-level capture retains its original
+scope. Bind the judgment to the assigned objects and cite your own delivered material. If a read is rejected, use available shared
 material or choose a different permitted observation.
 
 Use `query_topology` to look up known structural relationships. If an unresolved structural gap changes

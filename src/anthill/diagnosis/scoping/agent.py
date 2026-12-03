@@ -149,6 +149,12 @@ class ScopingAgentProposal(StrictModel):
     symptom_types: tuple[SymptomTypeAssignment, ...] = ()
     requested_constraints: UserTaskConstraints | None = None
     constraint_source_quotes: tuple[str, ...] = ()
+    unresolved_constraint_quotes: tuple[str, ...] = Field(
+        default=(), max_length=8,
+        description=(
+            "Exact clauses with observation or attribution restrictions that need clarification."
+        ),
+    )
     output_spec: OutputSpec | None = None
     reported_context: tuple[ReportedContextItem, ...] = ()
     scope_prior: ScopePrior | None = None
