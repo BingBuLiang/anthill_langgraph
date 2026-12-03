@@ -50,6 +50,13 @@ class HypothesisSnapshot:
     conflicts: tuple[HypothesisBasis, ...] = ()
 
 
+def distinct_basis(rows: tuple[HypothesisBasis, ...]) -> tuple[HypothesisBasis, ...]:
+    seen = {}
+    for row in rows:
+        seen.setdefault(row.identity, row)
+    return tuple(seen.values())
+
+
 def project_hypothesis_basis(
     row: HypothesisStateSummary, is_current: Callable[[str], bool],
 ) -> HypothesisStateSummary:
@@ -606,8 +613,8 @@ class EpistemicState:
                 most_specific_localization=track.current.most_specific_localization,
                 alternative_to=tuple(sorted(rivals[track.ref])),
                 evidence_assessment=track.current.evidence_assessment,
-                supports=track.current.supports,
-                conflicts=track.current.conflicts,
+                supports=distinct_basis(track.current.supports),
+                conflicts=distinct_basis(track.current.conflicts),
                 audits=tuple(track.audits),
                 first_revision=track.first_revision,
                 last_revision=track.current.revision,

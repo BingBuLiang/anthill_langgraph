@@ -311,7 +311,7 @@ def finalize_diagnosis(
             item.ref for item in _l5_input.hypotheses if item.explanation_status != "CONTRADICTED"
         ],
         "localization_support": {
-            item.ref: [ref for basis in item.supports for ref in basis.basis_ids]
+            item.ref: list(dict.fromkeys(ref for basis in item.supports for ref in basis.basis_ids))
             for item in _l5_input.hypotheses
         },
         "open_critical_unknowns": cast(

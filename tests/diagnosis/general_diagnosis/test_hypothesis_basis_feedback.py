@@ -210,3 +210,40 @@ def test_current_undetermined_hva_is_neutral_context_without_directional_basis()
     host.projector.assessment_records = lambda _: ({}, {})
     with pytest.raises(ReferenceIssue, match="ASSESSMENT_STALE"):
         check(host, ref, "hypotheses[0].conflicts[0].basis_ids", {})
+
+
+def test_reasoning_relation_identity_preserves_meaning_and_direction():
+    from anthill.case.orchestration.explanation_graph import build_explanation_graph
+
+    pack = NS(
+        finding_summary=[], evidence_summary=[evidence("ev:a"), evidence("ev:b")],
+        retained_spans=[], epistemic_state=NS(critical_unknowns=[]),
+    )
+    state = EpistemicState(case_id="case:directional")
+    claim = {"meaning": "Master IP is its own address.", "basis_ids": ["ev:a", "ev:b"]}
+    other = {"meaning": "Master IP is CORE_SW_01's real address.", "basis_ids": ["ev:a", "ev:b"]}
+
+    def submit(edit, revision):
+        proposal = DiagnosisProposal.model_validate({
+            "hypotheses": [{"ref": "h", **edit}], "action": {"kind": "SUBMIT_REASONING_UPDATE"},
+        })
+        prior = {key: track.current for key, track in state._hypotheses.items()}
+        state.record_turn(_bind_hypothesis_updates(proposal, prior, pack), revision=revision)
+
+    submit({"mechanism": "m", "rationale": "r", "supports": [claim]}, 1)
+    submit({"supports": [{"meaning": " " + claim["meaning"], "basis_ids": ["ev:b", "ev:a"]}]}, 2)
+    assert state.summary().hypotheses[0].revisions == (1,)
+    submit({"supports": [other], "conflicts": [claim]}, 3)
+    [hypothesis] = state.summary().hypotheses
+    assert hypothesis.revisions == (1, 3)
+    assert [row.meaning for row in hypothesis.supports] == [claim["meaning"], other["meaning"]]
+    assert hypothesis.conflicts[0].meaning == claim["meaning"]
+    graph = build_explanation_graph(
+        case_id=state.case_id, revision=3, evidence_version="fixture",
+        hypotheses=[hypothesis.model_dump()], critical_unknowns=[], findings=[],
+        evidence=[{"evidence_id": ref, "observation_id": f"obs:{ref}"} for ref in ("ev:a", "ev:b")],
+    )
+    assert {(row.kind.value, row.rationale) for row in graph.edges if row.source == "ev:a"} == {
+        ("SUPPORTS", claim["meaning"]), ("SUPPORTS", other["meaning"]),
+        ("WEAKENS", claim["meaning"]),
+    }

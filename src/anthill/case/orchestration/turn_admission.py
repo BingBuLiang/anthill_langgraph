@@ -8,7 +8,7 @@ from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.evidence_access import AUTO_CARRY_CONFIRMED_ROUNDS, EvidenceAccess
 from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
@@ -447,7 +447,7 @@ def _bind_hypothesis_updates(
                     )
                 explicit_interpretations.update(set(refs) & interpretation_refs)
                 binding = item.model_copy(update={"basis_ids": tuple(dict.fromkeys(refs))})
-                if binding not in bindings:
+                if all(row.identity != binding.identity for row in bindings):
                     bindings.append(binding)
                 grounded = {basis for ref in refs for basis in claim_material.get(ref, ())}
                 grounded.update(
@@ -2067,6 +2067,10 @@ class TurnAdmissionService:
             session.access.confirm_carried_windows(invocation, windows)
             for state in self.handoff_states:
                 session.access.deliver_detached(state, invocation, sent={"windows": windows})
+            session.access.confirm_request([
+                *windows, *(window for item in delivered_feedback if isinstance(item, dict)
+                            for window in item.get("windows", [])),
+            ])
             self.handoff_states.clear()
         if self.projector.general_knowledge:
             session.trace.append(
@@ -2236,7 +2240,9 @@ class TurnAdmissionService:
                             "code": "MODEL_INPUT_CAPACITY", "windows": []}
                 wire["evidence_access_feedback"] = feedback
         batch_feedback: list[dict] = []
-        seen: set[tuple] = set()
+        seen = {access.window_key(window) for window in (feedback or {}).get("windows", [])}
+        if isinstance((feedback or {}).get("retained_text"), str):
+            seen.add(access.window_key(feedback["span"]))
         room = access.raw_turn_capacity() - access.projection_bytes(feedback)
         for index, result in enumerate(tool_results or ()):
             if (binding := self.pool_feedback.get(result.get("call_id"))) is None:
@@ -2270,17 +2276,22 @@ class TurnAdmissionService:
         priority.update(
             row.observation_id for row in current.evidence_summary if row.evidence_id in priority
         )
-        windows = access.carried_windows(feedback, priority=priority, tool_feedback=batch_feedback)
+        windows = []
         self.handoff_states.clear()
-        if self.projector.scoping.result is not None:
-            raw_room = (
-                room - access.raw_bytes({"windows": windows})
-            )
+        if (
+            (handoff := self.projector.general_scoping) is not None
+            and handoff.delegation_id != self.scoping.delivered_scoping_id
+        ):
             staged = {
                 str(window["observation_id"])
                 for item in (feedback or {}, *batch_feedback) for window in item.get("windows", [])
             }
-            self._append_handoff_windows(current, windows, raw_room, staged, invocation)
+            self._append_handoff_windows(current, windows, room, staged, invocation)
+        handoff_projection = {"windows": windows}
+        windows = [*windows, *access.carried_windows(
+            feedback, priority=priority, tool_feedback=[*batch_feedback, handoff_projection],
+            reserve=MAX_WINDOW_BYTES, carry_rounds=AUTO_CARRY_CONFIRMED_ROUNDS,
+        )]
         if windows:
             payload["previously_delivered_windows"] = windows
             while windows and not fits(payload):
@@ -2291,6 +2302,14 @@ class TurnAdmissionService:
                 })
             if not windows:
                 del payload["previously_delivered_windows"]
+        visible = {
+            "receipt:" + window["receipt_id"]
+            for row in (feedback or {}, *batch_feedback, {"windows": windows})
+            for window in row.get("windows", []) if isinstance(window.get("receipt_id"), str)
+        }
+        for row in (feedback or {}, *batch_feedback):
+            if row.get("status") == "ALREADY_IN_CONTEXT":
+                row["not_reprojected"] = not set(row["receipt_refs"]) <= visible
         return payload
 
     def _append_handoff_windows(
@@ -2317,9 +2336,15 @@ class TurnAdmissionService:
             hint = access.archived_stdout_hint(observation_id)
             if hint is None:
                 continue
-            state = access.prepare_handoff(
-                observation_id, min(hint["captured_bytes"], MAX_WINDOW_BYTES, room),
-            )
+            size = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
+            if size > room:
+                self.session.trace.append("evidence_carry_revalidated", {
+                    "actor": access.actor, "invocation": invocation,
+                    "observation_id": observation_id, "code": "HANDOFF_WINDOW_CAPACITY",
+                    "archive_scan_bytes": 0,
+                })
+                continue
+            state = access.prepare_handoff(observation_id, size)
             if state is None:
                 continue
             state = access.revalidate_detached(state, f"{invocation}:handoff:{index}")

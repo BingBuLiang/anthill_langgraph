@@ -436,3 +436,35 @@ async def test_cognition_rejects_external_case_revision_then_uses_fresh_snapshot
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert hypothesis.revisions == (1,)
+
+
+async def test_raw_budget_zero_allows_reasoning_and_metadata(tmp_path, monkeypatch):
+    from anthill.contracts.enums import BudgetResource
+
+    rounds = 0
+
+    def provider(request):
+        nonlocal rounds
+        payload, receipts = request_turn(request)
+        if payload is None:
+            return completion(content=SCOPING)
+        rounds += 1
+        if rounds == 1:
+            assert not payload["required_stop"]
+            return tools_reply(
+                "submit_reasoning_update", {"hypotheses": [HYPOTHESIS]},
+                ("inspect_evidence", LIST),
+            )
+        assert rounds == 2 and receipts["call-0"]["committed"]
+        assert receipts["call-1"]["status"] == "OK"
+        return tools_reply("abstain", {"reason": "Fixture complete"})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, first_action_batch=True,
+        quotas={BudgetResource.MODEL_RAW_BYTES: 0},
+    )
+    assert result.status is CaseStatus.ABSTAINED
+    assert not events(result, "evidence_working_set_dispatched")
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0

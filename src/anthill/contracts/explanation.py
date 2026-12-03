@@ -130,6 +130,11 @@ class HypothesisBasis(StrictModel):
     )
 
 
+    @property
+    def identity(self) -> tuple[str, frozenset[str]]:
+        return self.meaning.strip(), frozenset(self.basis_ids)
+
+
 class HypothesisDecisionView(StrictModel):
     r"""L4 对单个候选解释的折影（$\mathcal A_t(h,g)$ 的宿主可投影部分）。"""
 

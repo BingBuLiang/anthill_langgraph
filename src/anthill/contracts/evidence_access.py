@@ -78,6 +78,7 @@ class ReadEvidenceAction(StrictModel):
     stream: OutputStream
     byte_range: tuple[Offset, Offset] | None = Field(default=None, description="Nonempty half-open byte interval. Omit when using line.")
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
+    force_reproject: bool = False
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)
 

@@ -286,13 +286,32 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
 @pytest.mark.parametrize("state,relation", [
     ("SUPPORTED", "SUPPORTS"), ("REFUTED", "REFUTES"), ("PROVISIONAL", "SUPPORTS"),
     ("UNDETERMINED", None), ("SUPPORTED", "unrelated"), ("SUPPORTED", "stale"),
-    ("SUPPORTED", "report"), ("SUPPORTED", "mixed"),
+    ("SUPPORTED", "report"), ("SUPPORTED", "mixed"), ("SUPPORTED", "mixed_raw_zero"),
 ])
 async def test_native_open_to_rca_requires_independent_support(
     tmp_path, monkeypatch, state, relation,
 ):
     general = verifier = 0
     claim = None
+    mixed = relation in {"mixed", "mixed_raw_zero"}
+    if relation == "mixed_raw_zero":
+        from anthill.case.orchestration.turn_admission import TurnAdmissionService
+
+        prepare = TurnAdmissionService.prepare_general_evidence
+
+        def exhaust_raw(service, payload, invocation, fits, tool_results=None):
+            if invocation == "diagnosis:5":
+                budget = service.session.budget
+                resource = BudgetResource.MODEL_RAW_BYTES
+                amount = budget.available(resource)
+                if amount:
+                    quota = {resource: amount}
+                    budget.reserve("fixture:raw-exhaustion", quota)
+                    budget.commit("fixture:raw-exhaustion", quota)
+            return prepare(service, payload, invocation, fits, tool_results)
+
+        monkeypatch.setattr(TurnAdmissionService, "prepare_general_evidence", exhaust_raw)
+
 
     if relation == "report":
         compact = supervisor._compact_diagnosis_view
@@ -310,7 +329,7 @@ async def test_native_open_to_rca_requires_independent_support(
         payload = json.loads(wire["messages"][-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
-        if relation != "mixed" or wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+        if not mixed or wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert wire["parallel_tool_calls"] is False
         else:
             assert "parallel_tool_calls" not in wire
@@ -350,7 +369,7 @@ async def test_native_open_to_rca_requires_independent_support(
                 assessment["basis_refs"] = [raw["evidence_id"]]
                 assessment["hypothesis_relations"] = [{
                     "hypothesis_ref": "other" if relation == "unrelated" else "H",
-                    "relation": "SUPPORTS" if relation in {"unrelated", "stale", "report", "mixed"} else relation,
+                    "relation": "SUPPORTS" if relation in {"unrelated", "stale", "report", "mixed", "mixed_raw_zero"} else relation,
                     "explanation": "Evaluate the assigned mechanism",
                 }]
             return tools_reply("report", {"reason": "Evaluation complete", "assessments": [assessment]})
@@ -404,7 +423,7 @@ async def test_native_open_to_rca_requires_independent_support(
             if relation == "stale":
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
                     tx.mark_evidence_invalid("case:p01", raw["evidence_id"], "Dependency superseded")
-            if relation == "mixed":
+            if mixed:
                 span = pack["retained_spans"][0]["span_id"]
                 return tools_reply("conclude", {
                     "selected_hypotheses": ["H"],
@@ -446,13 +465,13 @@ async def test_native_open_to_rca_requires_independent_support(
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, base_url="https://api.openai.com/v1",
-        first_action_batch=relation == "mixed",
+        first_action_batch=mixed,
     )
     assert not events(result, "verification_read")
     assert verifier == 3, result.diagnosis_trace[-10:]
     received = events(result, "evidence_window_delivered")
     assert sum(row["actor"].startswith("assignment:") for row in received) == 1
-    if state != "SUPPORTED" or relation not in {"SUPPORTS", "report", "mixed"}:
+    if state != "SUPPORTED" or relation not in {"SUPPORTS", "report", "mixed", "mixed_raw_zero"}:
         assert result.status == CaseStatus.ABSTAINED, result.rendered_answer
         assert not result.diagnosis_result
         assert events(result, "diagnosis_turn_rejected")[-1]["admission_issue"]["code"] == (
@@ -461,11 +480,15 @@ async def test_native_open_to_rca_requires_independent_support(
         return
 
     assert result.status == CaseStatus.COMPLETED, result.diagnosis_trace[-10:]
-    if relation == "mixed":
+    if mixed:
         [batch] = events(result, "native_tool_batch")
         assert [row["status"] for row in batch["results"]] == ["ADMITTED", "ADMITTED"]
         turns = [row for row in events(result, "diagnosis_turn") if row.get("invocation") == "diagnosis:5"]
         assert [row["tool_call_id"] for row in turns] == ["call-1", "call-0"]
+    if relation == "mixed_raw_zero":
+        with store.transaction(write=False) as tx:
+            _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.available(BudgetResource.MODEL_RAW_BYTES) == 0
     diagnosis = result.diagnosis_result
     assert diagnosis.localization["H"] == LOCALIZATION
     binding = diagnosis.anchor_bindings["H"]
@@ -1072,9 +1095,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     (tmp_path / "projection.json").write_text(json.dumps(projected))
 
     assert [[row["source"] for row in turn] for turn in projected] == [
-        [], [], ["E1"], ["E1"], ["E2", "E1"], ["E1"] if evict else ["E2", "E1"],
+        [], [], ["E1"], ["E1"], ["E2", "E1"], [] if evict else ["E2"],
     ]
-    expected_bytes = [0, 0, 24, 24, 2856, 24 if evict else 2856]
+    expected_bytes = [0, 0, 24, 24, 2856, 0 if evict else 2832]
     assert [event["input_component_bytes"]["model_raw_bytes"]
             for event in events(result, "llm_started")
             if event["role"] == "diagnosis.general"] == expected_bytes
@@ -1230,11 +1253,13 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
     assert result.status is CaseStatus.ABSTAINED
     assert calls == 6
     assert events(result, "diagnosis_stopped")[-1]["stop_code"] == "NO_PROGRESS"
-    assert [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")] == [24, 0, 0, 0]
-    assert len(events(result, "evidence_access")) == 4
-    assert len(events(result, "evidence_windows_carried")) == 0  # active exact windows won deduplication
+    assert [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")] == [24]
+    assert [row["status"] for row in events(result, "evidence_access")] == [
+        "OK", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT",
+    ]
+    assert len(events(result, "evidence_windows_carried")) == 2
     raw_sends = events(result, "evidence_working_set_dispatched")
-    assert [row["raw_bytes"] for row in raw_sends] == [24, 24, 24, 24]
+    assert [row["raw_bytes"] for row in raw_sends] == [24, 24, 24]
 
 
 @pytest.mark.parametrize("mode", [
@@ -1608,8 +1633,11 @@ async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
     progress = [row for row in events(result, "diagnosis_progress") if row["outcome"] == "EVIDENCE_ACCESS"]
     assert [row["consecutive_no_progress"] for row in progress] == [0, 0, 1, 2, 3]
     coverage = [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")]
-    assert coverage == [24, 0, 12, 0, 0, 0, 0, 0, 0]
+    assert coverage == [24, 12, 0]
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 10
-    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 216
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == sum(
+        row["raw_bytes"] for row in events(result, "evidence_working_set_dispatched")
+    )
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] < 216

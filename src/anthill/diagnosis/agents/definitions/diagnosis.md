@@ -66,7 +66,12 @@ Submit only changed fields in revisions. Use `STOPPED` for hypotheses no longer 
 
 ## Evidence and Knowledge
 
-Use the shared Evidence Pool before requesting new network observations.
+Use the shared Evidence Pool before requesting new network observations. Raw windows carry
+forward briefly. Use archive locators to revisit them. A byte-range read may return
+`ALREADY_IN_CONTEXT` when the preceding request covered the range. Set `force_reproject`
+to request a fresh delivery, or use the reported missing ranges to read only what is needed.
+Persist reusable interpretations when useful, and submit only added or changed support and
+counterevidence. Omit unchanged relations or clear them explicitly.
 
 Retrieve relevant excerpts of existing captures instead of repeating network reads. Acquire new observations only when existing material lacks adequate information, coverage, or freshness.
 

@@ -575,16 +575,18 @@ def build_explanation_graph(
         ):
             for basis in hypothesis.get(field) or ():
                 basis = _as_mapping(basis)
-                for basis_ref in basis.get("basis_ids") or ():
-                    if not (basis_kind := basis_types.get(basis_ref)):
-                        continue
+                visible_basis = tuple(dict.fromkeys(
+                    ref for ref in basis.get("basis_ids") or () if ref in basis_types
+                ))
+                for basis_ref in visible_basis:
+                    basis_kind = basis_types[basis_ref]
                     kind = edge_kind
                     if basis_kind == "candidate_interpretation":
                         kind = ExplanationEdgeKind.INDICATES if field == "supports" else ExplanationEdgeKind.COUNTERINDICATES
                     edges.append(ExplanationEdge(
                         kind=kind, source_kind=basis_kind, source=basis_ref,
                         target_kind="hypothesis", target=ref,
-                        authority="agent", basis_refs=(basis_ref,),
+                        authority="agent", basis_refs=visible_basis,
                         rationale=basis.get("meaning"), producer_ref=producer,
                         unresolved_conditions=tuple(hypothesis.get("unresolved_preconditions") or ())
                         if field == "conflicts" else (),
@@ -977,7 +979,9 @@ def build_explanation_graph(
     symptom_nodes, causal_edges = project_causal_links(nodes, symptoms)
     unique_edges = {
         (edge.kind, edge.source_kind, edge.source, edge.target_kind, edge.target,
-         edge.authority, edge.applicability): edge
+         edge.authority, edge.applicability,
+         edge.rationale, frozenset(edge.basis_refs),
+         edge.producer_ref if edge.applicability == "HISTORICAL" else None): edge
         for edge in edges
     }
     return ExplanationGraphSummary(

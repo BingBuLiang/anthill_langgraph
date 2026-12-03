@@ -57,6 +57,7 @@ ACCESS_LIMITS = {
 }
 MODEL_RAW_TURN_BYTES = 16 * 1024
 # A bounded index of recent locators. The archive remains the only text cache.
+AUTO_CARRY_CONFIRMED_ROUNDS = 2
 WORKING_SET_LOCATORS = 256
 
 _TEXT_OPERATIONS = {"search", "read", "retain", "select_structure"}
@@ -145,6 +146,9 @@ class EvidenceAccess:
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
         self._recent_windows: OrderedDict[tuple[object, ...], str] = OrderedDict()
+        self._confirmed_round = 0
+        self._fresh_window_round: dict[str, int] = {}
+        self._visible_receipts: tuple[str, ...] = ()
         self._unavailable_windows: set[tuple[object, ...]] = set()
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
@@ -592,14 +596,17 @@ class EvidenceAccess:
     def carried_windows(
         self, feedback: dict[str, JsonValue] | None, *,
         priority: Collection[str] = (), capacity: int | None = None,
-        tool_feedback: Collection[dict] = (),
+        tool_feedback: Collection[dict] = (), reserve: int = 0,
+        carry_rounds: int | None = None,
     ) -> list[dict[str, JsonValue]]:
         """Select current, authorized excerpts by locator under the remaining capacity."""
         if not self.allow_text or self.seconds() <= 0:
             return []
         projections = (feedback or {}, *tool_feedback)
         capacity = self.raw_turn_capacity() if capacity is None else capacity
-        capacity = max(0, capacity - sum(self.projection_bytes(row) for row in projections))
+        capacity = max(0, min(
+            capacity, self.available(BudgetResource.MODEL_RAW_BYTES) - reserve,
+        ) - sum(self.projection_bytes(row) for row in projections))
         seen = {self.window_key(window) for row in projections for window in row.get("windows", [])}
         seen.update(
             self.window_key(row["span"]) for row in projections
@@ -613,6 +620,11 @@ class EvidenceAccess:
         )
         windows: list[dict[str, JsonValue]] = []
         for identity in identities:
+            if (
+                carry_rounds is not None
+                and self._confirmed_round - self._fresh_window_round[identity] > carry_rounds
+            ):
+                continue
             receipt = self.receipts[identity]
             coordinates = (receipt.observation_id, receipt.stream, receipt.blob_digest,
                            receipt.start, receipt.end)
@@ -706,12 +718,66 @@ class EvidenceAccess:
                     "blob_digest", "slice_digest",
                 )}, **{key: window[key] for key in ("tool_call_id", "query_invocation") if key in window},
                  "source": (
-                    "REPROJECT" if window.get("receipt_id") in self.receipts else source
+                    window.get("projection_source", source)
                 )}
                 for source, window in manifest
             ],
             "remaining": self.remaining(),
         }, commit=self.persist_budget)
+
+    def confirm_request(self, windows: list[dict]) -> None:
+        """Advance only on a trusted response and retain its exact visible receipt identities."""
+        self._confirmed_round += 1
+        self._visible_receipts = tuple(dict.fromkeys(
+            identity for window in windows
+            if (receipt := self.receipts.get(identity := window.get("receipt_id"))) is not None
+            and isinstance(text := window.get("text"), str)
+            and sha256(text.encode()).hexdigest() == receipt.slice_digest
+            and self.window_key(window) == (
+                receipt.observation_id, receipt.stream, receipt.blob_digest, receipt.start, receipt.end,
+            )
+        ))
+
+    def current_range(self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int]) -> dict:
+        start, end = bounds
+        spans = []
+        for identity in self._visible_receipts:
+            receipt = self.receipts[identity]
+            if (receipt.observation_id, receipt.stream, receipt.blob_digest) != (
+                row.observation_id, ref.stream, ref.digest,
+            ) or receipt.end <= start or receipt.start >= end:
+                continue
+            try:
+                self._current_receipt_source(receipt)
+            except _ACCESS_ERRORS:
+                continue
+            spans.append((max(start, receipt.start), min(end, receipt.end), identity))
+        cursor = start
+        missing = []
+        for left, right, _ in sorted(spans):
+            if left > cursor:
+                missing.append([cursor, left])
+            cursor = max(cursor, right)
+        if cursor < end:
+            missing.append([cursor, end])
+        if not missing:
+            # The archive reader verifies the entire blob even when requesting one slice.
+            identity = spans[0][2]
+            spent: dict[BudgetResource, int] = {}
+            try:
+                self._scan_receipt(self.receipts[identity], spent)
+            finally:
+                if spent:
+                    self.trace.append("evidence_visible_range_revalidated", {
+                        "actor": self.actor, "receipt_id": identity,
+                        "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
+                    }, commit=self.persist_budget)
+        return {
+            "observation_id": row.observation_id, "stream": ref.stream,
+            "visible_ranges": [[left, right] for left, right, _ in spans],
+            "missing_ranges": missing,
+            "receipt_refs": ["receipt:" + identity for _, _, identity in spans],
+        }
 
     def confirm_carried_windows(self, invocation: str, windows: list[dict]) -> None:
         carried = [window for window in windows if window.get("receipt_id") in self.receipts]
@@ -816,7 +882,7 @@ class EvidenceAccess:
     ):
         """Recheck authorization and archive identity immediately before tool dispatch."""
         feedback, pending, origin, original_ref, original_epoch = state
-        if origin is None or feedback.get("status") != "OK":
+        if origin is None or feedback.get("status") not in {"OK", "PARTIAL"}:
             return state
         old_pending, old_origin, old_ref, old_epoch = (
             self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch,
@@ -879,7 +945,7 @@ class EvidenceAccess:
         self, feedback: dict[str, JsonValue], invocation: str,
     ) -> dict[str, JsonValue]:
         """Refresh an acquired projection without executing its EvidenceAction again."""
-        if feedback.get("status") != "OK":
+        if feedback.get("status") not in {"OK", "PARTIAL"}:
             prepared = {**feedback, "remaining": self.remaining()}
             if feedback.get("status") == "REUSED":
                 try:
@@ -1121,10 +1187,14 @@ class EvidenceAccess:
                     new_refs.append("receipt:" + identity)
                 self._unavailable_windows.discard(receipt.locator)
                 if self.carry_delivered_windows and receipt.epoch_match != "HISTORICAL":
+                    if previous := self._recent_windows.get(receipt.locator):
+                        self._fresh_window_round.pop(previous, None)
+                    self._fresh_window_round[identity] = self._confirmed_round
                     self._recent_windows[receipt.locator] = identity
                     self._recent_windows.move_to_end(receipt.locator)
                     if len(self._recent_windows) > WORKING_SET_LOCATORS:
-                        self._recent_windows.popitem(last=False)
+                        _, expired = self._recent_windows.popitem(last=False)
+                        self._fresh_window_round.pop(expired, None)
         return tuple(new_refs)
 
     def _new_coverage_bytes(self, receipt: Receipt) -> int:
@@ -1468,6 +1538,17 @@ class EvidenceAccess:
                             route_source = self._route_source(observation_id)
             elif op in _TEXT_OPERATIONS:
                 sources, span, receipt = self._sources(action)
+            visible_range = None
+            if sources:
+                source, ref = sources[index]
+                if (
+                    isinstance(inner, ReadEvidenceAction) and inner.byte_range
+                    and not automatic and not inner.force_reproject
+                ):
+                    visible_range = self.current_range(source, ref, inner.byte_range)
+                    if not visible_range["missing_ranges"]:
+                        details.update(visible_range, status="ALREADY_IN_CONTEXT", reprojection_guaranteed=False)
+                        sources = ()
             if sources:
                 _, ref = sources[index]
                 current_digests = tuple(item.digest for _, item in sources)
@@ -1527,7 +1608,9 @@ class EvidenceAccess:
                     details = self._reasoning(inner)
                 elif isinstance(inner, QueryTopologyAction):
                     details = self._topology(inner, key, offset)
-                if in_context and op in {"inspect", "read"}:
+                if visible_range is not None:
+                    details.update(visible_range)
+                if in_context and op in {"inspect", "read"} and not getattr(inner, "force_reproject", False):
                     reused = self._current_reuse(details, in_context)
                     if reused:
                         details = reused
@@ -1641,7 +1724,7 @@ class EvidenceAccess:
         }
         if op in {"retain", "inspect"} and isinstance(event["span_id"], str):
             self.used_spans.add(event["span_id"])
-        return details.get("status") != "REUSED" and self._progress(op, key, offset, index, details)
+        return details.get("status") not in {"REUSED", "ALREADY_IN_CONTEXT"} and self._progress(op, key, offset, index, details)
 
     def _current_reuse(
         self, details: dict[str, JsonValue], in_context: Collection[str],
@@ -1793,10 +1876,14 @@ class EvidenceAccess:
             )
             text_bytes = 0
             windows: list[JsonValue] = []
+            omitted = []
             for match, window in page.windows:
                 result, used = self._window(row, ref, window, capacity - text_bytes)
                 result.update(match_start=match, match_end=match + len(needle))
-                windows.append(result)
+                if used:
+                    windows.append(result)
+                if result["end_byte"] < window.start_byte + len(window.data):
+                    omitted.append([result["end_byte"], window.start_byte + len(window.data)])
                 text_bytes += used
             cursor = None
             digests = tuple(item.digest for _, item in sources)
@@ -1809,6 +1896,8 @@ class EvidenceAccess:
                 "windows": windows, "next_cursor": cursor, "truncated": ref.truncated,
                 "scanned_range": [start, page.scanned_until], "verified_bytes": ref.captured_bytes,
                 "meaning": "Literal matches in the reported archive range only.",
+                **({"status": "PARTIAL", "code": "RAW_RANGE_INCOMPLETE",
+                    "undelivered_ranges": omitted} if omitted else {}),
             }, text_bytes, None
 
         if receipt:
@@ -1863,8 +1952,17 @@ class EvidenceAccess:
             assert isinstance(inner, ReadEvidenceAction)
             window = read(line=inner.line, before=inner.before, after=inner.after)
         result, used = self._window(row, ref, window, capacity)
-        return {"windows": [result], "span_id": span.span_id if span else None,
-                "verified_bytes": ref.captured_bytes}, used, None
+        details = {"windows": [result], "span_id": span.span_id if span else None,
+                   "verified_bytes": ref.captured_bytes}
+        end = window.start_byte + len(window.data)
+        if isinstance(inner, (ReadEvidenceAction, InspectMaterialAction)) and inner.byte_range:
+            end = inner.byte_range[1]
+        elif isinstance(inner, InspectMaterialAction) and span is None and receipt is None:
+            end = min(ref.captured_bytes, MAX_WINDOW_BYTES)
+        if result["end_byte"] < end:
+            details.update(status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
+                           undelivered_ranges=[[result["end_byte"], end]])
+        return details, used, None
 
 
 def _substantive_text(text: str) -> bool:

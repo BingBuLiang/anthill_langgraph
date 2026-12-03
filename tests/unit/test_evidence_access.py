@@ -714,3 +714,128 @@ def test_working_set_preserves_each_authorized_stream_without_granting_answer_ba
     windows = access.carried_windows(None)
     assert [window["stream"] for window in windows] == ["stderr", "stdout"]
     assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[1]['receipt_id']}",)
+
+
+@pytest.mark.parametrize("reserve", [0, 4096])
+async def test_sdk_fixed_size_projection_comparison(archive, monkeypatch, tmp_path, reserve):
+    import json
+
+    import httpx
+    import openai
+
+    from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
+    from anthill.diagnosis.general_diagnosis.native_tools import diagnosis_native_tools
+    from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+
+    record, open_access, _, case = archive
+    observations = [
+        record(f"obs:handoff:{i}", bytes([65 + i]) * length, device=device)
+        for i, (length, device) in enumerate(zip(
+            (2000, 2200, 2500, 2847), ("CE", "CE2", "CE3", "CE4"), strict=True,
+        ))
+    ]
+    new = record("obs:later", b"F" * 4785)
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    access.carry_delivered_windows = True
+    access.budget.limits[BudgetResource.MODEL_RAW_BYTES] = 109_500
+    requests = []
+    client = openai.AsyncOpenAI
+
+    def provider(request):
+        body = json.loads(request.content)
+        wire = json.loads(body["messages"][-1]["content"])
+        requests.append(wire)
+        return httpx.Response(200, json={
+            "id": "fixture", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "fixture", "type": "function",
+                    "function": {"name": "inspect_evidence", "arguments": "{}"}}],
+            }}],
+        })
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    ))
+    sdk = OpenAIStructuredModel(
+        DiagnosisTrace(case.case_id, None), api_key="fixture", model="fixture",
+        base_url="https://fixture.invalid/v1",
+    )
+    handoffs = [access.prepare_handoff(row.observation_id, row.raw_output_refs[0].captured_bytes)
+                for row in observations]
+    handoff_windows = [w | {"projection_source": "HANDOFF"}
+                       for state in handoffs for w in state[0]["windows"]]
+    for index in range(13):
+        explicit = (
+            read(access, new.observation_id, 0, 4096) if index == 11 else
+            read(access, new.observation_id, 4096, 4785) if index == 12 else None
+        )
+        if explicit is not None:
+            explicit = access.bound_feedback(
+                access.prepare_delivery(explicit, f"fixture:{index}"), set(),
+                access.raw_turn_capacity(),
+            )
+        windows = handoff_windows if index == 0 else access.carried_windows(
+            explicit, reserve=reserve, carry_rounds=2 if reserve else None,
+        )
+        payload = {"previously_delivered_windows": windows, "evidence_access_feedback": explicit}
+
+        def confirm(current, _, invocation, first=index == 0):
+            sent = current["previously_delivered_windows"]
+            feedback = current["evidence_access_feedback"]
+            if first:
+                for state in handoffs:
+                    access.deliver_detached(state, invocation, sent={"windows": sent})
+            access.delivered(feedback, invocation)
+            access.confirm_request([*sent, *(feedback or {}).get("windows", [])])
+
+        def dispatch(current, _, invocation):
+            access.dispatch_working_set(
+                invocation, current["evidence_access_feedback"], current["previously_delivered_windows"],
+            )
+
+        messages = [{"role": "user", "content": json.dumps(payload)}]
+        await invoke_with_delivery(
+            sdk.propose_tools("diagnosis.general", "", messages, diagnosis_native_tools({})),
+            ModelDelivery("diagnosis.general", f"fixture:{index}", confirm, on_dispatch=dispatch),
+            messages, managed=True,
+        )
+    replayed = [sum(len(window["text"].encode()) for window in row["previously_delivered_windows"])
+                for row in requests]
+    assert replayed[:3] == [9547] * 3
+    if reserve:
+        assert replayed[3:12] == [0] * 9
+        assert replayed[12] == 4096
+    else:
+        assert replayed[:11] == [9547] * 11
+    for wire, length in zip(requests[-2:], (4096, 689 if reserve else 387), strict=True):
+        [window] = wire["evidence_access_feedback"]["windows"]
+        assert window["end_byte"] - window["start_byte"] == length
+    dispatches = [row["payload"] for row in access.trace.events
+                  if row["kind"] == "evidence_working_set_dispatched"]
+    assert sum(row["charged_bytes"] for row in dispatches) == access.budget.used[BudgetResource.MODEL_RAW_BYTES]
+    (tmp_path / "p1c-dispatch.json").write_text(json.dumps(dispatches))
+
+
+def test_visible_range_uses_trusted_request_and_allows_force_and_expired_reads(archive):
+    record, open_access, _, _ = archive
+    source = record("obs:visible", b"abcdefghij")
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_windows = True
+    feedback = read(session, source.observation_id, 0, 6)
+    assert session.delivered(feedback, "first")
+    assert read(session, source.observation_id, 0, 6)["status"] == "OK"
+    session.confirm_request(feedback["windows"])
+    assert read(session, source.observation_id, 0, 6)["status"] == "ALREADY_IN_CONTEXT"
+    partial = read(session, source.observation_id, 4, 10)
+    assert partial["visible_ranges"] == [[4, 6]]
+    assert partial["missing_ranges"] == [[6, 10]]
+    forced = perform(session, operation="read", observation_ids=[source.observation_id],
+                     stream="stdout", byte_range=(0, 6), force_reproject=True)
+    assert forced["status"] == "OK" and forced["windows"][0]["text"] == "abcdef"
+    session.confirm_request([])
+    assert read(session, source.observation_id, 0, 6)["status"] == "OK"
+    session.confirm_request(feedback["windows"])
+    session.permits_observation = lambda _: False
+    assert read(session, source.observation_id, 0, 6)["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
