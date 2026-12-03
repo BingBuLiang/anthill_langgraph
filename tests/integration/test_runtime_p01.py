@@ -68,7 +68,7 @@ def events(result, kind):
 async def run_case(
     tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
-    peer_view=None, peer_stderr="",
+    peer_view=None, peer_stderr="", first_read_batch=False, devices=("CE",),
 ):
     sdk = openai.AsyncOpenAI
 
@@ -89,8 +89,9 @@ async def run_case(
         ),
         domain_store=store, discovery_reads=0, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
+        first_read_batch=first_read_batch,
         host_policy=HostPolicy(
-            readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE", "READ_DEVICE_CONFIG",
+            readable_devices=set(devices), allowed_operations={"READ_BGP_ROUTE", "READ_DEVICE_CONFIG",
                                                           "READ_CLI", *extra_operations},
         ),
         model_factory=lambda trace: OpenAIStructuredModel(
@@ -105,7 +106,7 @@ async def run_case(
     )
     result = await app.start(StartDiagnosisCommand(
         case_id="case:p01", scenario_id="scenario:p01", question="Does CE have the route?",
-        requested_read_devices=("CE",),
+        requested_read_devices=devices,
     ))
     return result, store
 

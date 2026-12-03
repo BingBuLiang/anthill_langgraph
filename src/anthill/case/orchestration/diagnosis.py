@@ -149,6 +149,7 @@ async def run_diagnosis(
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     delegated_scoping_seconds: float = SCOPING_SECONDS,
     gate_gda_reads_until_first_handoff: bool = True,
+    first_read_batch: bool = False,
 ) -> CaseRunResult:
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
     device_platforms = frozenset(getattr(probe_gw, "_device_platforms", {}).values())
@@ -228,7 +229,7 @@ async def run_diagnosis(
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,
-            projector, scoping_runner,
+            projector, scoping_runner, first_read_batch=first_read_batch,
         )
 
         def prepare_diagnosis_input() -> ContextPack:
@@ -236,7 +237,9 @@ async def run_diagnosis(
             session.refresh_obligations()
             return projector.supervisor_pack()
 
-        stop = await GeneralDiagnosisAgent(model).run(
+        stop = await GeneralDiagnosisAgent(
+            model, first_read_batch=first_read_batch, capabilities=capabilities,
+        ).run(
             context_pack=prepare_diagnosis_input,
             verify_hypothesis=verification.execute_verification,
             verification_operations=verification_operations,
@@ -248,6 +251,7 @@ async def run_diagnosis(
             delegate_scoping=scoping_runner.delegate_scoping,
             evidence_input=admission.take_general_evidence,
             record_tool_arguments=lambda payload: trace.append("native_tool_arguments", payload),
+            record_tool_batch=lambda payload: trace.append("native_tool_batch", payload),
             evidence_delivered=admission.note_general_delivery,
             evidence_retry=admission.retry_general_evidence,
             carry_evidence=admission.carry_general_evidence,

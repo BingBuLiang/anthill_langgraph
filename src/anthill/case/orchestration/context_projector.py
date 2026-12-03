@@ -272,9 +272,9 @@ class DiagnosisContextProjector:
                 row.evidence_id: row for row in context.evidence_summary
                 if row.active and row.epoch_match is not EpochMatch.MISMATCH
             }
-            # REPORT applicability uses its current committed source independently
-            # of the ordinary evidence summary's relevance filters.
-            if session.access is not None:
+            # GDA may use current REPORT sources outside the ordinary summary's
+            # relevance filters. Assignment graphs use the scoped evidence view.
+            if assignment is None and session.access is not None:
                 grounding_refs = {ref for row in records.values() for ref in row.proposal.evidence_refs}
                 active = session.active_evidence_ids()
                 scoped_sources = {row.observation_id for row in session.committed_observations

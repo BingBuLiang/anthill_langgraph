@@ -47,6 +47,7 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     _compact_assessment_records,
     _compact_context_capabilities,
 )
+from anthill.network.capabilities import CapabilityRegistry
 
 
 def _compact_verification_feedback(
@@ -412,10 +413,10 @@ class DelegateScopingAction(StrictModel):
 
 
 class VerifyOpenAction(_AssessmentGoal):
-    """Delegate material uncertain propositions requiring in-depth investigation when available.
+    """Delegate a focused question for independent in-depth investigation.
 
-    The verifier independently discovers claims, conditions, evidence and counterevidence.
-    The Host binds the goal, current context and authorization; do not provide a bound call.
+    Align the question, targets and expected decision impact. Use applicable prior evaluations
+    and remaining resources to decide which uncertainty warrants independent investigation.
     """
 
     kind: Literal["VERIFY_OPEN"] = Field(
@@ -707,11 +708,17 @@ MAX_CONSECUTIVE_REJECTIONS = 6
 
 
 class GeneralDiagnosisAgent:
-    def __init__(self, model: StructuredModel, *, max_turns: int | None = None) -> None:
+    def __init__(
+        self, model: StructuredModel, *, max_turns: int | None = None,
+        first_read_batch: bool = False,
+        capabilities: CapabilityRegistry | None = None,
+    ) -> None:
         self._model = model
         definition = AgentRoleRegistry.from_package().get("diagnosis.general")
         self._instructions = definition.instructions
         self._max_turns = definition.max_turns if max_turns is None else max_turns
+        self._first_read_batch = first_read_batch
+        self._capabilities = capabilities
 
     async def run(
         self,
@@ -738,6 +745,7 @@ class GeneralDiagnosisAgent:
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
+        record_tool_batch: Callable[[dict[str, JsonValue]], None] = lambda _: None,
     ) -> DiagnosisStop:
         previous: DiagnosisProposal | UpdateHypothesesAction | None = None
         native = getattr(self._model, "supports_native_tools", None)
@@ -963,6 +971,7 @@ class GeneralDiagnosisAgent:
                     native_exchange = []
                     from anthill.diagnosis.agents.native_tools import (
                         rejected_exchange,
+                        skipped_read_calls,
                         tool_calls,
                         tool_result,
                     )
@@ -971,14 +980,22 @@ class GeneralDiagnosisAgent:
                         turn = diagnosis_native_action(
                             message, tools, audit=lambda data: record_tool_arguments({
                                 "invocation": invocation, **data,
-                            }),
+                            }), first_read=self._first_read_batch,
+                            case_id=pack.case_id, capabilities=self._capabilities,
                         )
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
+                    skipped = skipped_read_calls(calls)
+                    if skipped:
+                        record_tool_batch({
+                            "role": "diagnosis.general", "invocation": invocation,
+                            "selected_call_id": calls[0]["id"], "skipped": skipped,
+                        })
                     native_exchange = [
                         {"role": "user", "content": "Previous diagnosis action."}, message,
                         tool_result(calls[0]["id"], {}),
+                        *(tool_result(row["call_id"], row) for row in skipped),
                     ]
                 else:
                     turn = await invoke_with_delivery(
@@ -1021,8 +1038,7 @@ class GeneralDiagnosisAgent:
                     "committed": admission_feedback is None,
                     "code": admission_feedback.get("code") if isinstance(admission_feedback, dict) else None,
                 }
-                for item in native_exchange[2:]:
-                    item["content"] = to_json(receipt).decode()
+                native_exchange[2]["content"] = to_json(receipt).decode()
             if admission_feedback is not None:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
@@ -1135,9 +1151,8 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
             if native_exchange:
                 from pydantic_core import to_json
-                for item in native_exchange[2:]:
-                    item["content"] = to_json({
-                        "status": "admitted", "committed": True,
-                        **({"goal_id": feedback.goal_id} if isinstance(feedback, VerificationReport) else {}),
-                    }).decode()
+                native_exchange[2]["content"] = to_json({
+                    "status": "admitted", "committed": True,
+                    **({"goal_id": feedback.goal_id} if isinstance(feedback, VerificationReport) else {}),
+                }).decode()
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

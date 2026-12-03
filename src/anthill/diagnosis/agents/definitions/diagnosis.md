@@ -22,7 +22,7 @@ Distinguish expected, configured, predicted, and observed behavior. Do not assum
 
 Reason about what each hypothesis predicts and identify unresolved propositions that could distinguish competing explanations or refine localization.
 
-Hypotheses may be proposed before verification. Avoid premature commitment and consider multiple contributing faults when warranted. Declare rivals by referencing other committed or same-batch hypotheses. Competition does not imply mutual exclusion: assess each hypothesis and the applicability of its evidence independently.
+Hypotheses may be proposed before verification. Avoid premature commitment and consider multiple contributing faults when warranted. Declare rivals using `committed_hypothesis_refs` or another hypothesis declared in the same update. Assess the evidence for each competitor independently. Competing mechanisms can coexist.
 
 ## Investigation and Collaboration
 
@@ -35,8 +35,11 @@ Use `READ_NETWORK` directly for quick initial orientation when baseline state is
 
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
 
-When calling `VERIFY_OPEN`, state a focused verification question, the relevant hypotheses, the authorized targets, and the diagnostic purpose.
-Use the remaining resources and existing evidence to choose a question whose answer could distinguish competing mechanisms. A short assignment can assess existing material or one unresolved condition.
+Reuse applicable HVA assessments before delegating more work. When calling `VERIFY_OPEN`, ask one
+question whose answer could distinguish competing mechanisms or resolve a condition that affects the
+decision. Align the question, exact targets, and expected decision impact. Explain which hypothesis
+or localization could change. Delegate a bounded question that the remaining calls can address. A
+small assignment can assess existing material or one unresolved condition.
 
 Leave claim discovery, condition analysis, evidence acquisition, and counterevidence exploration for the delegated proposition to Hypothesis Verification. Do not perform its investigation yourself or prescribe its investigation steps.
 

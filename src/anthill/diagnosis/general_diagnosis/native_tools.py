@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.native_tools import (
@@ -12,7 +13,7 @@ from anthill.diagnosis.agents.native_tools import (
     exposed_tools,
     function_tool,
     referenced_definitions,
-    tool_arguments,
+    select_native_action,
     tool_calls,
     tool_failure,
     validate_arguments,
@@ -35,6 +36,9 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     VerifyFormalAction,
     VerifyOpenAction,
 )
+
+if TYPE_CHECKING:
+    from anthill.network.capabilities import CapabilityRegistry
 
 _UPDATES = {
     "update_hypotheses": "hypotheses",
@@ -133,12 +137,18 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
 
 def diagnosis_native_action(
     message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
+    first_read: bool = False,
+    case_id: str | None = None, capabilities: CapabilityRegistry | None = None,
 ) -> DiagnosisAction:
-    """Parse one action for Host admission."""
-    calls = tool_calls(message)
-    if len(calls) != 1:
-        raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one diagnosis tool.")
-    name, args = tool_arguments(calls[0], exposed_tools(tools), audit=audit)
+    """Select at most one action for Host admission."""
+    return select_native_action(
+        tool_calls(message), exposed_tools(tools), bind_diagnosis_action,
+        first_read=first_read, role="diagnosis", audit=audit,
+        case_id=case_id, capabilities=capabilities,
+    )
+
+
+def bind_diagnosis_action(name: str, args: dict) -> DiagnosisAction:
     if name == "query_topology":
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"read_network", "load_skill", "inspect_evidence"}:

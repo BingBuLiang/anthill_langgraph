@@ -7,8 +7,8 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
 ROLE_VERSIONS = {
     "diagnosis.scoping": 10,
-    "diagnosis.general": 31,
-    "diagnosis.verifier": 21,
+    "diagnosis.general": 32,
+    "diagnosis.verifier": 22,
 }
 
 REPAIR_ROLE_VERSIONS = {

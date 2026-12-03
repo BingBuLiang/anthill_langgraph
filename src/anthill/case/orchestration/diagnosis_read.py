@@ -103,6 +103,15 @@ def bind_unique_afi(request: ReadRequest) -> ReadRequest:
     })
 
 
+def diagnosis_read_request(
+    case_id: str, request_id: str, proposal: DiagnosisReadProposal, *, task_ref: str | None = None,
+) -> ReadRequest:
+    return bind_unique_afi(ReadRequest(
+        case_id=case_id, request_id=request_id, device=proposal.device.upper(),
+        operation=proposal.operation, scope=proposal.scope, args=proposal.args, task_ref=task_ref,
+    ))
+
+
 def admit_diagnosis_read(
     *,
     case: CaseRecord,
@@ -121,15 +130,10 @@ def admit_diagnosis_read(
         raise ContractViolation("DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS")
     if not set(proposal.evidence_refs) <= set(visible_evidence_ids):
         raise ContractViolation("DIAGNOSIS_READ_INVALID_EVIDENCE_REF")
-    request = bind_unique_afi(ReadRequest(
-        case_id=case.case_id,
-        request_id=f"diagnosis-read:{case.case_id}:{case.revision + 1}",
-        device=proposal.device.upper(),
-        operation=proposal.operation,
-        scope=proposal.scope,
-        args=proposal.args,
+    request = diagnosis_read_request(
+        case.case_id, f"diagnosis-read:{case.case_id}:{case.revision + 1}", proposal,
         task_ref=task_ref,
-    ))
+    )
     gateway.validate_request(request)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")

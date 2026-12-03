@@ -958,6 +958,11 @@ class HypothesisVerificationAgent:
                             "status": outcome,
                             "acquisition_status": acquisition_status,
                             "committed": bool(admission.accepted or admission.accepted_assessments),
+                            **({"reference_issues": [
+                                item.model_dump(mode="json") for item in latest_reference_issues
+                            ]} if latest_reference_issues and (
+                                admission.rejected or admission.rejected_assessments
+                            ) else {}),
                             **({"accepted_assessment_refs": [
                                 row.assessment_id for row in admission.accepted_assessments
                             ]} if admission.accepted_assessments else {}),
@@ -1026,7 +1031,9 @@ class HypothesisVerificationAgent:
                                 )
                             ] + [
                                 {"index": item.index, "code": item.code,
-                                 "field": item.reference_issue.field if item.reference_issue else None}
+                                 "field": item.reference_issue.field if item.reference_issue else None,
+                                 **({"reference_issue": item.reference_issue.model_dump(mode="json")}
+                                    if item.reference_issue else {"reason": item.reason})}
                                 for item in admission.rejected_assessments
                             ],
                             "reason_codes": reason_codes,

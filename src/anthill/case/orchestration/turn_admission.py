@@ -305,6 +305,7 @@ def _bind_hypothesis_updates(
                     "rivals",
                     "Rivals must reference other committed or same-batch hypotheses.",
                     invalid_refs=sorted(invalid),
+                    available_rival_refs=sorted(known_hypotheses - {update.ref}),
                 )
     hypotheses = []
     for index, update in enumerate(hypothesis_updates):

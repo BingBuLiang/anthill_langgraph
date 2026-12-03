@@ -420,6 +420,7 @@ class VerificationRunner:
     operations: frozenset[str]
     projector: DiagnosisContextProjector
     scoping_runner: ScopingRunner | None = None
+    first_read_batch: bool = False
     answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = (
         dataclass_field(
             default_factory=dict,
@@ -917,6 +918,7 @@ class _VerificationAssignmentSession:
             ),
             evidence_cleanup=discard_feedback,
             refresh_context=self.verifier_pack,
+            first_read_batch=self.runner.first_read_batch,
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
             before_model_call=self.charge_verifier_model_call,
@@ -1437,6 +1439,9 @@ class _VerificationAssignmentSession:
                         "raw_text_authorized": bool(raw_text_devices),
                         "raw_text_devices": raw_text_devices,
                         "goal_material_access": goal_material,
+                        "delivered_evidence_refs": sorted(
+                            self.delivered_verifier_evidence & {row.evidence_id for row in records}
+                        ),
                         "normalized_config_devices": sorted(
                             self.assignment.normalized_config_devices
                         ),

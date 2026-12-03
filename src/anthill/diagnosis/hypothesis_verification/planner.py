@@ -31,11 +31,11 @@ from anthill.contracts.goals import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
-    rejected_exchange,
     exposed_tools,
-    tool_arguments,
+    rejected_exchange,
+    select_native_action,
+    skipped_read_calls,
     tool_calls,
-    tool_failure,
     tool_result,
 )
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
@@ -179,6 +179,7 @@ class ModelVerificationPlanner:
         formal_requested: bool = True,
         discovery_available: bool = False,
         evidence_available: bool = True,
+        first_read_batch: bool = False,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -200,6 +201,7 @@ class ModelVerificationPlanner:
         self._formal_requested = formal_requested
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
+        self._first_read_batch = first_read_batch
         self._record = record
         self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
@@ -210,15 +212,16 @@ class ModelVerificationPlanner:
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
         self._exchange: list[dict] = []
-        self._pending_call: tuple[dict, str] | None = None
+        self._pending_call: tuple[dict, list[dict]] | None = None
         self.last_invocation: str | None = None
 
     def note_action_result(self, result: dict) -> None:
         if self._pending_call is not None:
-            message, call_id = self._pending_call
+            message, calls = self._pending_call
             self._exchange = [
                 {"role": "user", "content": "Previous verification action."},
-                message, tool_result(call_id, result),
+                message, tool_result(calls[0]["id"], result),
+                *(tool_result(row["call_id"], row) for row in skipped_read_calls(calls)),
             ]
             self._pending_call = None
 
@@ -338,23 +341,29 @@ class ModelVerificationPlanner:
                     self._exchange = []
                     calls = tool_calls(response)
                     try:
-                        if len(calls) != 1:
-                            raise tool_failure(
-                                "SINGLE_ACTION_REQUIRED", "tool_calls", "Choose exactly one verification tool.",
-                            )
-                        name, arguments = tool_arguments(
-                            calls[0], exposed,
-                            audit=lambda data: self._record("native_tool_arguments", {
-                                **binding, "invocation": call.call_id, **data,
-                            }),
-                        )
-                        action = verification_native_action(
-                            name, arguments, admitted=progress.admitted_assessments,
+                        action = select_native_action(
+                            calls, exposed,
+                            lambda name, args, admitted=progress.admitted_assessments: (
+                                verification_native_action(name, args, admitted=admitted)
+                            ),
+                            first_read=self._first_read_batch, role="verification",
+                            case_id=goal.case_id, capabilities=self._runtime.resolver.capabilities,
+                            audit=lambda data, invocation=call.call_id: self._record(
+                                "native_tool_arguments", {
+                                    **binding, "invocation": invocation, **data,
+                                },
+                            ),
                         )
                     except ModelCallFailed as failure:
                         self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
                         raise
-                    self._pending_call = response, calls[0]["id"]
+                    skipped = skipped_read_calls(calls)
+                    if skipped:
+                        self._record("native_tool_batch", {
+                            **binding, "role": "diagnosis.verifier", "invocation": call.call_id,
+                            "selected_call_id": calls[0]["id"], "skipped": skipped,
+                        })
+                    self._pending_call = response, calls
                 except ModelCallFailed as failure:
                     actual_calls += int(call.dispatched)
                     if delivery.confirmed:

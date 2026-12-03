@@ -10,6 +10,7 @@ from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import SCOPING_SECONDS, InitialScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.scoping import ScopingAgent
@@ -37,6 +38,8 @@ def build_application(
     recovery_only: bool = False,
     initial_scoping: bool = True,
     trace_action_tags: bool = False,
+    llm_call_limit: int | None = None,
+    first_read_batch: bool = False,
 ) -> VerificationCaseApplication:
     r"""装配可运行的 Case Application。
 
@@ -78,7 +81,9 @@ def build_application(
     return VerificationCaseApplication(
         environment=environment,
         plans=plans,
-        quotas=DEFAULT_QUOTAS,
+        quotas=DEFAULT_QUOTAS if llm_call_limit is None else {
+            **DEFAULT_QUOTAS, BudgetResource.LLM_CALL: llm_call_limit,
+        },
         model_factory=model_factory if live_agents else None,
         scoping_agent=scoping_agent,
         allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1",
@@ -90,6 +95,7 @@ def build_application(
         ),
         delegated_scoping_seconds=scoping_seconds,
         trace_action_tags=trace_action_tags or trace_action_tags_enabled(trace_config),
+        first_read_batch=first_read_batch,
     )
 
 

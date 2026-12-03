@@ -113,11 +113,11 @@ _ACTIONS = {
     "read_cli": (ReadCliAction, "Acquire an authorized read-only CLI observation."),
     "inspect_evidence": (InspectEvidenceAction, "Find material, inspect an Evidence, Observation, Span or Assessment ref, or read a raw archive range."),
     "load_skill": (LoadSkillAction, "Discover or load a relevant skill."),
-    "evaluate": (EvaluationBatch, "Commit an evidence-backed local judgment when it is ready, even if other conditions remain open. Cite delivered basis and its polarity. A necessary condition can reference an earlier assessments[n] in this batch."),
+    "evaluate": (EvaluationBatch, "Submit ready local or overall judgments together. Cite delivered basis and its polarity. A necessary condition can reference an earlier assessments[n] in this batch."),
     "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
     "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request Scoping to discover missing structure within this assignment."),
-    "report": (ReportIntent, "Return the work completed, remaining gaps, and optional final grounded evaluations."),
+    "report": (ReportIntent, "Return completed work and gaps. Include any remaining grounded judgments in assessments."),
 }
 
 

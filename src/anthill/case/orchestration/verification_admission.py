@@ -791,11 +791,17 @@ def _admit_assessments(
                         delivered=ref in delivered_evidence_ids,
                     )
         except ReferenceIssue as exc:
+            guidance = (
+                "Use Evidence or spans delivered within this assignment. A prior Assessment "
+                "or a graph reference does not grant access to its underlying sources. "
+                "Submit an independently grounded local judgment or report the remaining gap."
+                if exc.code == "EVIDENCE_OUTSIDE_SCOPE" else exc.guidance
+            )
             rejected.append(AdmissionIssue(
-                exc.code, exc.guidance, index,
+                exc.code, guidance, index,
                 reference_issue=VerificationReferenceIssue(
                     field=exc.field, code=exc.code, invalid_refs=(exc.ref,),
-                    reference_source=exc.guidance,
+                    reference_source=guidance,
                 ),
             ))
             continue

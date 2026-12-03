@@ -37,11 +37,11 @@ def _hypothesis():
     }]})
 
 
-def _read_peer():
+def _read_peer(target=PEER_TARGET):
     return tools_reply("read_network", {
-        "device": PEER_TARGET["device"], "operation": "READ_BGP_ROUTE",
-        "scope": {key: PEER_TARGET[key] for key in ("vrf", "afi_safi", "table")},
-        "args": {key: PEER_TARGET[key] for key in ("peer", "prefix")},
+        "device": target["device"], "operation": "READ_BGP_ROUTE",
+        "scope": {key: target[key] for key in ("vrf", "afi_safi", "table")},
+        "args": {key: target[key] for key in ("peer", "prefix")},
         "purpose": "Inspect the exact advertised prefix.",
     })
 

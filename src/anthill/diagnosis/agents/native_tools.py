@@ -5,15 +5,20 @@ from hashlib import sha256
 from json import JSONDecodeError, loads
 from math import isfinite
 from re import fullmatch
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_json
 
 from anthill.contracts.diagnosis import DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
+from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.goals import InspectEvidenceAction
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.validation import schema_issue, validation_detail
+
+if TYPE_CHECKING:
+    from anthill.network.capabilities import CapabilityRegistry
 
 
 def tool_failure(code: str, path: str, message: str, *, stage: str = "TOOL_PROTOCOL") -> ModelCallFailed:
@@ -163,6 +168,62 @@ def tool_arguments(
 
 def exposed_tools(tools: list[dict]) -> set[str]:
     return {tool["function"]["name"] for tool in tools}
+
+
+_BATCH_READ_TOOLS = {"read_network", "inspect_evidence", "query_topology"}
+_BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
+
+
+def select_native_action[T](
+    calls: list[dict], exposed: set[str], bind: Callable[[str, dict], T], *,
+    first_read: bool, role: str, audit: Callable[[dict], None] | None = None,
+    case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
+) -> T:
+    """Validate all calls before returning the first action to normal Host admission."""
+    if len(calls) == 1:
+        return bind(*tool_arguments(calls[0], exposed, audit=audit))
+
+    rejection = f"Choose exactly one {role} tool."
+    allowed = exposed & _BATCH_READ_TOOLS
+    if not first_read or any(call["function"]["name"] not in allowed for call in calls):
+        raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
+
+    actions = []
+    for index, call in enumerate(calls):
+        name, arguments = tool_arguments(call, exposed, audit=audit)
+        action = bind(name, arguments)
+        if (
+            name == "inspect_evidence"
+            and arguments["request"]["operation"] not in _BATCH_EVIDENCE_QUERIES
+        ):
+            raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
+        if name == "read_network":
+            from anthill.case.orchestration.diagnosis_read import diagnosis_read_request
+
+            if capabilities is None or case_id is None:
+                raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
+            try:
+                request = diagnosis_read_request(case_id, "batch-validation", getattr(action, "request"))
+                capabilities.get(request.operation).validate_request(request)
+            except (ContractViolation, UnsupportedCapability, ValidationError):
+                raise tool_failure(
+                    "INVALID_TOOL_ARGUMENTS", f"tool_calls[{index}].function.arguments",
+                    "Use a registered structured read with valid operation parameters.",
+                    stage="TOOL_ARGUMENT_VALIDATION",
+                ) from None
+        actions.append(action)
+    return actions[0]
+
+
+def skipped_read_calls(calls: list[dict]) -> list[dict]:
+    return [
+        {
+            "call_id": call["id"], "tool": call["function"]["name"],
+            "status": "SKIPPED", "executed": False, "code": "FIRST_READ_ONLY",
+            "next_step": "Submit this read separately if it is still needed.",
+        }
+        for call in calls[1:]
+    ]
 
 
 def validate_arguments[T: BaseModel](model: type[T], arguments: dict, **bound: str) -> T:

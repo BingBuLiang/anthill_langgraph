@@ -1,0 +1,440 @@
+"""P05.1 regressions through provider-native SDK calls and the SQLite Case journal."""
+
+import json
+
+import pytest
+from fixtures.route_evidence import RECEIVED_RAW
+from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
+from test_runtime_p05 import PEER_TARGET, _goal, _hypothesis, _read_peer
+
+from anthill.case.diagnosis_trace import recover_diagnosis_trace
+from anthill.contracts.enums import BudgetResource, CaseStatus
+
+CONFIG_READ = {
+    "device": "CE",
+    "operation": "READ_DEVICE_CONFIG",
+    "args": {"section": "bgp"},
+    "purpose": "Identify the applicable BGP configuration.",
+}
+
+
+def inspect(ref):
+    return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
+
+
+def assessment(ref, statement, **fields):
+    return {
+        "assessment": "PROVISIONAL",
+        "basis_refs": [ref],
+        "statement": statement,
+        "explanation": "The delivered source supports this local observation.",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("second", ["config", "outside", "outside_device", "undelivered", "reuse"])
+async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, monkeypatch, second):
+    gda = hva = 0
+    refs = {}
+    different_device = second == "outside_device"
+    peer_target = {**PEER_TARGET, "device": "ISP"} if different_device else PEER_TARGET
+    outside = second in {"outside", "outside_device"}
+
+    def provider(request):
+        nonlocal gda, hva
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(
+                content=(
+                    {**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
+                    if different_device
+                    else SCOPING
+                )
+            )
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if not messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            gda += 1
+            if gda == 1:
+                return _hypothesis()
+            if gda == 2:
+                return _goal(peer_target)
+            if gda == 3:
+                [report_item] = payload["feedback"]["accepted_assessments"]
+                refs["prior_assessment"] = report_item["assessment_id"]
+                assert refs["projection"] in report_item["provenance_only"]["evidence_refs"]
+                return tools_reply(
+                    "verify_open",
+                    {
+                        "hypothesis_refs": ["H"],
+                        "question": "Do local facts distinguish a binding from route membership?",
+                        "assessment_scope": "Local evidence relevant to the mechanism",
+                        "targets": [
+                            PEER_TARGET
+                            if second == "reuse"
+                            else {
+                                **PEER_TARGET,
+                                "peer": None,
+                                "table": "loc_rib",
+                            }
+                        ],
+                    },
+                )
+            return tools_reply("abstain", {"reason": "Causal contribution remains open."})
+
+        hva += 1
+        pack = payload["context"]
+        match hva:
+            case 1:
+                return _read_peer(peer_target)
+            case 2:
+                [source] = pack["evidence_summary"]
+                return inspect(source["evidence_id"])
+            case 3:
+                projection = payload["evidence_access_feedback"]["normalized_evidence"]
+                refs["projection"] = projection["evidence_id"]
+                return tools_reply(
+                    "evaluate",
+                    {
+                        "assessments": [
+                            assessment(
+                                refs["projection"], "The prefix is advertised on this peer view."
+                            ),
+                        ]
+                    },
+                )
+            case 4:
+                assert len(payload["progress"]["admitted_assessments"]) == 1
+                return tools_reply("report", {"reason": "Reported the local route observation."})
+            case 5:
+                options = pack["evidence_access_options"]
+                assert refs["projection"] not in options.get("delivered_evidence_refs", [])
+                if second == "reuse":
+                    return inspect(refs["projection"])
+                context = json.dumps(pack)
+                refs["foreign_graph_refs"] = [
+                    ref for ref in (refs["projection"], refs["prior_assessment"]) if ref in context
+                ]
+                assert not refs["foreign_graph_refs"]
+                return tools_reply("read_network", CONFIG_READ)
+            case 6:
+                if second == "reuse":
+                    projection = payload["evidence_access_feedback"]["normalized_evidence"]
+                    assert projection["evidence_id"] == refs["projection"]
+                    return tools_reply(
+                        "evaluate",
+                        {
+                            "assessments": [
+                                assessment(
+                                    refs["projection"],
+                                    "The peer view contains the route.",
+                                    conclusion_scope="Peer membership",
+                                    addresses_refs=["H"],
+                                ),
+                                assessment(
+                                    refs["projection"], "The peer view has an advertised path."
+                                ),
+                                assessment(
+                                    refs["projection"],
+                                    "Unbound local proposition.",
+                                    conclusion_scope="Outside the stated assessment scope",
+                                ),
+                            ]
+                        },
+                    )
+                [source] = [
+                    row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli"
+                ]
+                refs["config"] = source["evidence_id"]
+                assert refs["config"] not in pack["evidence_access_options"].get(
+                    "delivered_evidence_refs",
+                    [],
+                )
+                if second == "undelivered":
+                    return tools_reply(
+                        "inspect_evidence",
+                        {"request": {"operation": "list_observations"}},
+                    )
+                return inspect(refs["config"])
+            case 7:
+                assert payload["available_tools"] == ["report"]
+                if second == "reuse":
+                    delivered = pack["evidence_access_options"]["delivered_evidence_refs"]
+                    assert refs["projection"] in delivered
+                    assert len(payload["progress"]["admitted_assessments"]) == 2
+                    [rejected] = payload["progress"]["rejected_assessments"]
+                    assert rejected["code"] == "PREMISE_SCOPE_MISMATCH"
+                    return tools_reply("report", {"reason": "Both local judgments were submitted."})
+                feedback = payload["evidence_access_feedback"]
+                if second == "undelivered":
+                    assert not feedback.get("windows")
+                else:
+                    assert "deny 5" in feedback["windows"][0]["text"]
+                ref = refs["projection"] if outside else refs["config"]
+                return tools_reply(
+                    "report",
+                    {
+                        "reason": "Report the configuration check.",
+                        "assessments": [assessment(ref, "The local policy contains a deny entry.")],
+                    },
+                )
+        pytest.fail(f"Unexpected verifier call {hva}")
+
+    raw = RECEIVED_RAW.replace(b"receivedRoutes", b"advertisedRoutes")
+    result, store = await run_case(
+        tmp_path,
+        monkeypatch,
+        provider,
+        peer_view=raw,
+        quotas={BudgetResource.LLM_CALL: 13},
+        devices=("CE", "ISP") if different_device else ("CE",),
+    )
+    assert not refs.get("foreign_graph_refs")
+    assert (gda, hva) == (4, 7), result.diagnosis_trace[-10:]
+    assert result.status is CaseStatus.ABSTAINED
+    first, final = events(result, "verification_report")
+    first_id = first["assignment_ref"]
+    final_id = final["assignment_ref"]
+    assert first_id != final_id
+    assert len(first["accepted_assessments"]) == 1
+    recovered = recover_diagnosis_trace(store, result.case_id)
+    reports = [row["report"] for row in recovered["verification_tasks"]]
+    assert not recovered["budgets"]["VERIFICATION"]["pending_leases"]
+    assert [report["assignment_ref"] for report in reports] == [first_id, final_id]
+    if outside or second == "undelivered":
+        assert final["stop_reason"] == "BUDGET_EXCEEDED"
+        assert final["interaction_error"] == "REPORT_ASSESSMENT_REJECTED"
+        [issue] = final["rejected_assessments"]
+        assert issue["code"] == ("EVIDENCE_OUTSIDE_SCOPE" if outside else "EVIDENCE_NOT_DELIVERED")
+        assert issue["invalid_refs"] == [refs["projection"] if outside else refs["config"]]
+        assert issue["field"] == "action.assessments[0].evidence_refs"
+        if outside:
+            assert "underlying sources" in issue["reference_source"]
+        assert reports[-1]["rejected_assessments"] == [issue]
+        [admission] = events(result, "verification_action_result")[-1]["assessment_admission"]
+        assert admission["reference_issue"] == issue
+        assert not final["accepted_assessments"]
+    else:
+        assert len(final["accepted_assessments"]) == (2 if second == "reuse" else 1)
+        assert final["accepted_assessments"] == reports[-1]["accepted_assessments"]
+    deliveries = events(result, "evidence_projection_delivered")
+    expected_actors = [first_id, final_id] if second == "reuse" else [first_id]
+    assert [(row["actor"], row["evidence_id"]) for row in deliveries] == [
+        (actor, refs["projection"]) for actor in expected_actors
+    ]
+    with store.transaction(write=False) as tx:
+        records = tx.evidence(result.case_id)
+        assert sum(row.evidence_id == refs["projection"] for row in records) == 1
+
+
+@pytest.mark.parametrize("role", ["general", "verifier"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "strict",
+        "accepted",
+        "first_denied",
+        "bad_args",
+        "bad_selector",
+        "duplicate_id",
+        "empty_id",
+        "unexposed",
+        "business_write",
+        "delegate",
+        "terminal",
+        "retain",
+    ],
+)
+async def test_first_read_batch_sdk_pairing_and_resources(tmp_path, monkeypatch, role, variant):
+    gda = hva = 0
+    selected = CONFIG_READ if variant != "first_denied" else {**CONFIG_READ, "device": "ISP"}
+
+    def batch():
+        if variant in {"duplicate_id", "empty_id"}:
+            return completion(
+                calls=[
+                    {
+                        "id": ident,
+                        "type": "function",
+                        "function": {
+                            "name": "read_network",
+                            "arguments": json.dumps(CONFIG_READ),
+                        },
+                    }
+                    for ident in ("call-0", "call-0" if variant == "duplicate_id" else "")
+                ]
+            )
+        second = {
+            "bad_args": ("read_network", {**READ_ROUTE, "unset_field": 1}),
+            "bad_selector": ("read_network", {**READ_ROUTE, "args": {"prefix": []}}),
+            "unexposed": ("unknown_read", {}),
+            "business_write": ("evaluate", {"assessments": [{}]})
+            if role == "verifier"
+            else ("update_hypotheses", {"hypotheses": []}),
+            "delegate": ("request_discovery" if role == "verifier" else "verify_open", {}),
+            "terminal": ("report" if role == "verifier" else "abstain", {"reason": "Stop."}),
+            "retain": (
+                "inspect_evidence",
+                {
+                    "request": {
+                        "operation": "retain",
+                        "receipt_id": "receipt:1",
+                    }
+                },
+            ),
+        }.get(variant, ("inspect_evidence", {"request": {"operation": "list_observations"}}))
+        others = [second, ("read_network", READ_ROUTE)] if variant == "accepted" else [second]
+        return tools_reply("read_network", selected, *others)
+
+    def assert_exchange(messages):
+        tool_messages = [message for message in messages if message["role"] == "tool"]
+        if variant in {"duplicate_id", "empty_id"}:
+            assert not tool_messages
+            return
+        ids = ["call-0", "call-1", "call-2"] if variant == "accepted" else ["call-0", "call-1"]
+        assert [row["tool_call_id"] for row in tool_messages] == ids
+        first, *rest = [json.loads(row["content"]) for row in tool_messages]
+        if variant in {"accepted", "first_denied"}:
+            for skipped in rest:
+                assert skipped["status"] == "SKIPPED" and skipped["executed"] is False
+                assert skipped["code"] == "FIRST_READ_ONLY"
+            assert first["status"].upper() == (
+                "REJECTED"
+                if variant == "first_denied"
+                else "EXECUTED"
+                if role == "verifier"
+                else "ADMITTED"
+            )
+        else:
+            [rejected] = rest
+            assert [first["status"], rejected["status"]] == ["REJECTED", "REJECTED"]
+            expected = (
+                "INVALID_TOOL_ARGUMENTS"
+                if variant in {"bad_args", "bad_selector"}
+                else "SINGLE_ACTION_REQUIRED"
+            )
+            assert first["code"] == rejected["code"] == expected
+
+    def provider(request):
+        nonlocal gda, hva
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        assert wire["parallel_tool_calls"] is False
+        messages = wire["messages"]
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            hva += 1
+            if hva == 1:
+                return batch()
+            assert_exchange(messages)
+            return tools_reply("report", {"reason": "Return the bounded result."})
+        gda += 1
+        if role == "general":
+            if gda == 1:
+                return batch()
+            assert_exchange(messages)
+        elif gda == 1:
+            return _hypothesis()
+        elif gda == 2:
+            return _goal()
+        return tools_reply("abstain", {"reason": "There is no supported full diagnosis."})
+
+    result, store = await run_case(
+        tmp_path,
+        monkeypatch,
+        provider,
+        first_read_batch=variant != "strict",
+        base_url="https://api.openai.com/v1",
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
+    assert (gda, hva) == ((2, 0) if role == "general" else (3, 2))
+    batches = events(result, "native_tool_batch")
+    if variant in {"accepted", "first_denied"}:
+        [row] = batches
+        assert row["role"] == f"diagnosis.{role}"
+        assert row["selected_call_id"] == "call-0"
+        expected = ["call-1", "call-2"] if variant == "accepted" else ["call-1"]
+        assert [item["call_id"] for item in row["skipped"]] == expected
+    else:
+        assert not batches
+    assert not events(result, "evidence_access")
+    recovered = recover_diagnosis_trace(store, result.case_id)
+    budget = recovered["budgets"]["VERIFICATION"]
+    assert budget["used"]["LLM_CALL"] == 1 + gda + hva
+    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "accepted")
+    assert not budget["pending_leases"]
+
+
+async def test_rivals_are_atomic_and_correction_lists_legal_refs(tmp_path, monkeypatch):
+    gda = 0
+
+    def provider(request):
+        nonlocal gda
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        gda += 1
+        payload = json.loads(wire["messages"][-1]["content"])
+        if gda == 1:
+            return _hypothesis()
+        first = {
+            "ref": "H1",
+            "mechanism": "A local policy filters the route",
+            "rationale": "The local route is missing",
+        }
+        second = {
+            "ref": "H2",
+            "mechanism": "A remote policy filters the route",
+            "rationale": "The route may be missing upstream",
+        }
+        if gda == 2:
+            return tools_reply(
+                "update_hypotheses",
+                {
+                    "hypotheses": [
+                        first,
+                        {
+                            **second,
+                            "rivals": ["UNKNOWN"],
+                        },
+                    ]
+                },
+            )
+        if gda == 3:
+            issue = payload["admission_feedback"]
+            assert issue["code"] == "INVALID_HYPOTHESIS_RIVALS"
+            assert issue["field_path"] == "hypotheses[1].rivals"
+            assert issue["invalid_refs"] == ["UNKNOWN"]
+            assert issue["available_rival_refs"] == ["H", "H1"]
+            assert payload["committed_hypothesis_refs"] == ["H"]
+            return tools_reply(
+                "update_hypotheses",
+                {
+                    "hypotheses": [
+                        {**first, "rivals": ["H2", "H"]},
+                        second,
+                    ]
+                },
+            )
+        assert payload["committed_hypothesis_refs"] == ["H", "H1", "H2"]
+        return tools_reply("abstain", {"reason": "Evidence is incomplete."})
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status is CaseStatus.ABSTAINED
+    assert gda == 4
+    [rejected] = events(result, "diagnosis_turn_rejected")
+    assert rejected["admission_issue"]["invalid_refs"] == ["UNKNOWN"]
+    accepted = events(result, "diagnosis_turn")
+    batches = [row["hypotheses"] for row in accepted if row.get("hypotheses")]
+    assert [[hyp["ref"] for hyp in batch] for batch in batches] == [["H"], ["H1", "H2"]]
+    projected = {row.ref: row for row in result.context_pack.epistemic_state.hypotheses}
+    assert projected["H"].alternative_to == ("H1",)
+    assert projected["H1"].alternative_to == ("H2",)
+    with store.transaction(write=False) as tx:
+        persisted = tx.diagnosis_events(result.case_id)
+    assert sum(row.get("kind") == "diagnosis_turn_rejected" for row in persisted) == 1
+    assert [
+        row["payload"]["hypotheses"]
+        for row in persisted
+        if row["kind"] == "diagnosis_turn" and row["payload"]["hypotheses"]
+    ] == batches
