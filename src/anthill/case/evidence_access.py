@@ -592,15 +592,19 @@ class EvidenceAccess:
     def carried_windows(
         self, feedback: dict[str, JsonValue] | None, *,
         priority: Collection[str] = (), capacity: int | None = None,
+        tool_feedback: Collection[dict] = (),
     ) -> list[dict[str, JsonValue]]:
         """Select current, authorized excerpts by locator under the remaining capacity."""
         if not self.allow_text or self.seconds() <= 0:
             return []
+        projections = (feedback or {}, *tool_feedback)
         capacity = self.raw_turn_capacity() if capacity is None else capacity
-        capacity = max(0, capacity - self.projection_bytes(feedback))
-        seen = {self.window_key(window) for window in (feedback or {}).get("windows", [])}
-        if feedback and isinstance(feedback.get("retained_text"), str):
-            seen.add(self.window_key(feedback["span"]))
+        capacity = max(0, capacity - sum(self.projection_bytes(row) for row in projections))
+        seen = {self.window_key(window) for row in projections for window in row.get("windows", [])}
+        seen.update(
+            self.window_key(row["span"]) for row in projections
+            if isinstance(row.get("retained_text"), str)
+        )
         identities = sorted(
             reversed(self._recent_windows.values()),
             key=lambda identity: not (
@@ -700,7 +704,8 @@ class EvidenceAccess:
                 {**{key: window.get(key) for key in (
                     "receipt_id", "observation_id", "stream", "start_byte", "end_byte",
                     "blob_digest", "slice_digest",
-                )}, "source": (
+                )}, **{key: window[key] for key in ("tool_call_id", "query_invocation") if key in window},
+                 "source": (
                     "REPROJECT" if window.get("receipt_id") in self.receipts else source
                 )}
                 for source, window in manifest
@@ -847,15 +852,21 @@ class EvidenceAccess:
                 old_pending, old_origin, old_ref, old_epoch,
             )
 
-    def deliver_detached(self, state, invocation: str, *, sent: object) -> None:
-        feedback, pending, origin, _, _ = state
-        old_pending, old_origin = self._pending, self._feedback_origin
+    def deliver_detached(
+        self, state, invocation: str, *, sent: object,
+    ) -> tuple[tuple[str, ...], str | None]:
+        _, pending, origin, raw_ref, _ = state
+        old_pending, old_origin, old_ref = self._pending, self._feedback_origin, self._feedback_raw_ref
         try:
-            self._pending = pending
-            self._feedback_origin = origin
-            self.delivered(sent, invocation)
+            self._pending, self._feedback_origin, self._feedback_raw_ref = pending, origin, raw_ref
+            new_refs = self.delivered(sent, invocation)
+            return new_refs, self.delivered_inspected_evidence(sent)
         finally:
-            self._pending, self._feedback_origin = old_pending, old_origin
+            self._pending, self._feedback_origin, self._feedback_raw_ref = old_pending, old_origin, old_ref
+
+    def knows_cursor(self, action: EvidenceAction) -> bool:
+        cursor = getattr(action.root, "cursor", None)
+        return not cursor or cursor in self._cursors
 
     def discard_feedback(self) -> None:
         self._pending.clear()
@@ -1093,6 +1104,7 @@ class EvidenceAccess:
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
                 "raw_bytes": receipt.end - receipt.start,
                 "projection_source": window.get("projection_source", "ACCESS"),
+                **{key: window[key] for key in ("tool_call_id", "query_invocation") if key in window},
                 "case_revision": self.case().revision, "substantive": substantive,
                 "epoch_match": receipt.epoch_match,
                 "new_coverage": new_coverage, "new_coverage_bytes": new_bytes,
@@ -1146,7 +1158,7 @@ class EvidenceAccess:
             return None
         delivered = self.delivered_answer_receipts(observation_id)
         return ref if any(
-            window.get("receipt_id") in delivered for window in feedback.get("windows", ())
+            f"receipt:{window.get('receipt_id')}" in delivered for window in feedback.get("windows", ())
             if isinstance(window, dict)
         ) else None
 
@@ -1392,11 +1404,13 @@ class EvidenceAccess:
 
     def execute(
         self, action: EvidenceAction, *, in_context: Collection[str] = (), automatic: bool = False,
+        tool_call: tuple[str, str] | None = None,
     ) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
         op = inner.operation
         event_kind = "evidence_handoff_access" if automatic else "evidence_access"
+        binding = {"invocation": tool_call[0], "tool_call_id": tool_call[1]} if tool_call else {}
         spent: dict[BudgetResource, int] = {}
         call = uuid4().hex
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
@@ -1564,6 +1578,7 @@ class EvidenceAccess:
                                  created=created)
                 self.persist_budget(tx)
 
+            event.update(binding)
             self.trace.append(event_kind, event, commit=commit)
             if projection is not None:
                 assert self.publish_evidence is not None
@@ -1615,7 +1630,7 @@ class EvidenceAccess:
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
                 },
             }
-            self.trace.append(event_kind, event, commit=self.persist_budget)
+            self.trace.append(event_kind, {**event, **binding}, commit=self.persist_budget)
             return False
 
         self._feedback_origin = self.case().case_id, action, key, offset

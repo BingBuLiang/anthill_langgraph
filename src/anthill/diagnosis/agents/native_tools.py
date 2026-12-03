@@ -191,8 +191,20 @@ def select_native_action[T](
     case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
 ) -> T:
     """Validate all calls before returning the first action to normal Host admission."""
+    return validate_native_actions(
+        calls, exposed, bind, first_action=first_action, role=role, audit=audit,
+        case_id=case_id, capabilities=capabilities,
+    )[0]
+
+
+def validate_native_actions[T](
+    calls: list[dict], exposed: set[str], bind: Callable[[str, dict], T], *,
+    first_action: bool, role: str, audit: Callable[[dict], None] | None = None,
+    case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
+) -> tuple[T, ...]:
+    """Bind the complete, protocol-valid response before any Host admission."""
     if len(calls) == 1:
-        return bind(*tool_arguments(calls[0], exposed, audit=audit))
+        return (bind(*tool_arguments(calls[0], exposed, audit=audit)),)
 
     names = tuple(call["function"]["name"] for call in calls)
     require_exposed(names, exposed)
@@ -230,7 +242,7 @@ def select_native_action[T](
                     stage="TOOL_ARGUMENT_VALIDATION",
                 ) from None
         actions.append(action)
-    return actions[0]
+    return tuple(actions)
 
 
 def skipped_native_calls(calls: list[dict]) -> list[dict]:

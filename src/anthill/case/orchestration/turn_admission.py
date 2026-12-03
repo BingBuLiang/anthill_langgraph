@@ -9,6 +9,7 @@ from typing import Protocol
 from pydantic import JsonValue, ValidationError
 
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
 )
@@ -637,6 +638,8 @@ class TurnAdmissionService:
         init=False,
     )
     handoff_states: list[object] = dataclass_field(default_factory=list, init=False)
+    pool_feedback: dict[str, tuple[str, object]] = dataclass_field(default_factory=dict, init=False)
+    processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
 
     def accept_question_dispositions(
         self,
@@ -850,7 +853,8 @@ class TurnAdmissionService:
         return [*dispositions, *pending_dispositions], relevant_results
 
     def review_turn(
-        self, incoming: DiagnosisAction | DiagnosisProposal, revision: int, required_stop: str | None
+        self, incoming: DiagnosisAction | DiagnosisProposal, revision: int, required_stop: str | None,
+        *, tool_call: tuple[str, str] | None = None,
     ) -> JsonValue | None:
         if isinstance(incoming, DiagnosisProposal):
             turn = incoming
@@ -1157,6 +1161,8 @@ class TurnAdmissionService:
             scope_revision=context.investigation_scope.revision,
         )
         payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
+        if tool_call is not None:
+            payload.update(invocation=tool_call[0], tool_call_id=tool_call[1])
         if turn.verification_goal is not None:
             payload["verification_goal_id"] = f"goal:{session.case.case_id}:{revision}:1"
         proposal = turn.decision_proposal
@@ -1380,6 +1386,8 @@ class TurnAdmissionService:
                     successor = session.case.advance(CaseStatus.RUNNING)
 
                     def commit_turn(tx: DomainTransaction) -> None:
+                        if tool_call is not None:
+                            session.require_current_read_context(tx, ())
                         tx.replace(successor, session.case.revision)
                         if admitted_read is not None:
                             evidence_refs = (
@@ -1625,7 +1633,100 @@ class TurnAdmissionService:
                 delivered=ref in session.delivered_question_basis,
             )
 
-    def note_general_delivery(self, payload: dict, invocation: str) -> None:
+    def execute_pool_batch(
+        self,
+        executor: DiagnosisActionExecutor,
+        calls: tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...],
+        revision: int,
+        invocation: str,
+    ) -> list[dict]:
+        from anthill.diagnosis.general_diagnosis.native_tools import independent_pool_query
+
+        if invocation in self.processed_pool_batches:
+            raise ContractViolation("POOL_BATCH_ALREADY_PROCESSED")
+        if not all(independent_pool_query(action) for _, _, action in calls):
+            raise ContractViolation("POOL_BATCH_REQUIRES_INDEPENDENT_QUERIES")
+        self.processed_pool_batches.add(invocation)
+        session = self.session
+        access = session.access
+        start = self.projector.model_snapshot
+        expected_revision = session.case.revision
+        fixed_epochs = session.epochs.model_copy()
+        known_cursors = [access is None or access.knows_cursor(action.request) for _, _, action in calls]
+        hard_stop = None
+        has_new_material = has_pending_coverage = False
+        empty_search = None
+        ran_query = False
+        results: list[dict] = []
+        for (call_id, name, action), known_cursor in zip(calls, known_cursors, strict=True):
+            item = {"call_id": call_id, "tool": name, "executed": False}
+            hard_stop = hard_stop or self.progress.required_stop()
+            if session.read_seconds() <= 0:
+                hard_stop = "LLM_CASE_DEADLINE"
+            if hard_stop is None:
+                try:
+                    session.require_current_model_context()
+                    session.refresh_projection_evidence()
+                    version = evidence_version(
+                        session.epochs, session.ledger.active_for_case(session.case.case_id),
+                    )
+                    if (
+                        start is None or (not results and start[0] != expected_revision)
+                        or session.case.revision != expected_revision
+                        or (session.scope.revision, version) != start[1:]
+                        or session.epochs != fixed_epochs
+                    ):
+                        raise ContractViolation("POOL_BATCH_CONTEXT_CHANGED")
+                except ContractViolation:
+                    hard_stop = "POOL_BATCH_CONTEXT_CHANGED"
+            if hard_stop is not None:
+                results.append({**item, "status": "SKIPPED", "code": hard_stop})
+                continue
+            if not known_cursor:
+                results.append({**item, "status": "REJECTED", "code": "EVIDENCE_CURSOR_MISMATCH"})
+                continue
+            issue = self.review_turn(action, revision, None, tool_call=(invocation, call_id))
+            if issue is not None:
+                code = issue.get("code") if isinstance(issue, dict) else str(issue).partition(":")[0]
+                results.append({**item, "status": "REJECTED", "code": code})
+                if code in {"CASE_REVISION_CONFLICT", "DIAGNOSIS_READ_SCOPE_CHANGED"}:
+                    hard_stop = "POOL_BATCH_CONTEXT_CHANGED"
+                continue
+            # The synchronous read-only admission above owns this administrative revision.
+            expected_revision += 1
+            ran_query = True
+            assert access is not None
+            new_material = executor.inspect_evidence(action.request, tool_call=(invocation, call_id))
+            if access.exhausted_empty_search:
+                empty_search = action.request.root.model_dump(mode="json", exclude_none=True)
+                new_material = False
+            if new_material:
+                if access.has_pending_raw:
+                    has_pending_coverage = True
+                else:
+                    has_new_material = True
+            state = access.detach_feedback()
+            assert state is not None
+            self.pool_feedback[call_id] = invocation, state
+            status = state[0]["status"]
+            results.append({
+                **item, "status": status, "executed": status != "REJECTED",
+                "access_attempted": True,
+                **({"code": state[0]["code"]} if status == "REJECTED" else {}),
+            })
+        if has_new_material:
+            self.progress.consecutive_stalls = 0
+        elif empty_search is not None:
+            self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
+        if has_pending_coverage and not has_new_material:
+            self.progress.pending_evidence_progress = True
+        elif ran_query:
+            self.progress.record_progress(outcome="EVIDENCE_ACCESS", new_material=has_new_material)
+        return results
+
+    def note_general_delivery(
+        self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
+    ) -> None:
         session = self.session
         wire = payload.get("context_pack", {})
         feedback = wire.get("evidence_access_feedback")
@@ -1653,8 +1754,20 @@ class TurnAdmissionService:
                 },
             )
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
+        delivered_feedback = [feedback]
         if session.access is not None:
-            new_refs = session.access.delivered(feedback, invocation)
+            new_refs = list(session.access.delivered(feedback, invocation))
+            for result in tool_results:
+                if (binding := self.pool_feedback.get(result.get("call_id"))) is not None:
+                    _, state = binding
+                    sent = result.get("evidence_access_feedback")
+                    if isinstance(sent, dict):
+                        refs, inspected = session.access.deliver_detached(state, invocation, sent=sent)
+                        new_refs.extend(refs)
+                        delivered_feedback.append(sent)
+                        if inspected is not None:
+                            session.delivered_question_basis.add(inspected)
+            self.pool_feedback.clear()
             if self.progress.pending_evidence_progress:
                 self.progress.pending_evidence_progress = False
                 if new_refs:
@@ -1764,23 +1877,25 @@ class TurnAdmissionService:
                 })
             session.delivered_claims.update(assessment_refs)
         session.delivered_question_basis.update(general_basis)
-        if session.access is not None and isinstance(feedback, dict):
-            if isinstance(graph := feedback.get("reasoning_graph"), dict):
+        for item in delivered_feedback:
+            if session.access is None or not isinstance(item, dict):
+                continue
+            if isinstance(graph := item.get("reasoning_graph"), dict):
                 session.delivered_claims.update(
                     node["id"]
                     for node in graph.get("nodes", [])
                     if node.get("kind") == "assessment_record"
                 )
-            retained = feedback.get("span")
+            retained = item.get("span")
             if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
                 if session.access.delivered_span(ref, substantive=True):
                     session.delivered_question_basis.add(ref)
-            normalized = feedback.get("normalized_evidence")
+            normalized = item.get("normalized_evidence")
             if isinstance(normalized, dict) and isinstance(
                 ref := normalized.get("evidence_id"), str
             ):
                 if (
-                    feedback.get("active") and feedback.get("epoch_match") != "HISTORICAL"
+                    item.get("active") and item.get("epoch_match") != "HISTORICAL"
                     and normalized.get("fact")
                 ):
                     session.delivered_question_basis.add(ref)
@@ -1793,6 +1908,7 @@ class TurnAdmissionService:
 
     def prepare_general_evidence(
         self, payload: dict, invocation: str, fits: Callable[[dict], bool],
+        tool_results: list[dict] | None = None,
     ) -> dict:
         session = self.session
         session.refresh_projection_evidence()
@@ -1831,6 +1947,29 @@ class TurnAdmissionService:
                 feedback = {"status": "REJECTED", "operation": feedback.get("operation"),
                             "code": "MODEL_INPUT_CAPACITY", "windows": []}
                 wire["evidence_access_feedback"] = feedback
+        batch_feedback: list[dict] = []
+        seen: set[tuple] = set()
+        room = access.raw_turn_capacity() - access.projection_bytes(feedback)
+        for index, result in enumerate(tool_results or ()):
+            if (binding := self.pool_feedback.get(result.get("call_id"))) is None:
+                continue
+            original_invocation, state = binding
+            checked = access.revalidate_detached(state, f"{invocation}:pool:{index}")[0]
+            selected = access.bound_feedback(checked, candidate_seen := seen.copy(), room)
+            if selected.get("windows"):
+                selected = {**selected, "windows": [
+                    {**window, "tool_call_id": result["call_id"], "query_invocation": original_invocation}
+                    for window in selected["windows"]
+                ]}
+            result["evidence_access_feedback"] = selected
+            if not fits(payload):
+                selected = {"operation": checked.get("operation"), "status": "REJECTED",
+                            "code": "MODEL_INPUT_CAPACITY"}
+                result["evidence_access_feedback"] = selected
+            else:
+                seen = candidate_seen
+            room -= access.projection_bytes(selected)
+            batch_feedback.append(selected)
         priority = {
             item.split(":", 1)[1] if item.startswith("receipt:") else item
             for hypothesis in current.epistemic_state.hypotheses
@@ -1843,14 +1982,16 @@ class TurnAdmissionService:
         priority.update(
             row.observation_id for row in current.evidence_summary if row.evidence_id in priority
         )
-        windows = access.carried_windows(feedback, priority=priority)
+        windows = access.carried_windows(feedback, priority=priority, tool_feedback=batch_feedback)
         self.handoff_states.clear()
         if self.projector.scoping.result is not None:
             raw_room = (
-                access.raw_turn_capacity() - access.projection_bytes(feedback)
-                - access.raw_bytes({"windows": windows})
+                room - access.raw_bytes({"windows": windows})
             )
-            staged = {str(window["observation_id"]) for window in (feedback or {}).get("windows", [])}
+            staged = {
+                str(window["observation_id"])
+                for item in (feedback or {}, *batch_feedback) for window in item.get("windows", [])
+            }
             self._append_handoff_windows(current, windows, raw_room, staged, invocation)
         if windows:
             payload["previously_delivered_windows"] = windows
@@ -1900,12 +2041,18 @@ class TurnAdmissionService:
                 windows.extend({**window, "projection_source": "HANDOFF"}
                                for window in state[0].get("windows", []))
 
-    def dispatch_general_evidence(self, payload: dict, invocation: str) -> None:
+    def dispatch_general_evidence(
+        self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
+    ) -> None:
         access = self.session.access
         if access is not None:
             access.dispatch_working_set(
                 invocation, payload["context_pack"].get("evidence_access_feedback"),
                 payload.get("previously_delivered_windows", []),
+                tool_feedback=[
+                    row["evidence_access_feedback"] for row in tool_results
+                    if isinstance(row.get("evidence_access_feedback"), dict)
+                ],
             )
 
     def record_correction(self, payload: dict[str, JsonValue]) -> None:

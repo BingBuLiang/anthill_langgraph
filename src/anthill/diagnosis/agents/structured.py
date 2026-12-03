@@ -51,6 +51,7 @@ class ModelDelivery:
     max_retries: int | None = None
     charge: Callable[[], None] | None = None
     confirmed: bool = False
+    allow_pool_batch: bool = False
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
 

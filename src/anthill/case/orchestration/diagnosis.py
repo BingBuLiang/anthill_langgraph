@@ -261,6 +261,9 @@ async def run_diagnosis(
             evidence_delivered=admission.note_general_delivery,
             evidence_prepare=admission.prepare_general_evidence,
             evidence_dispatch=admission.dispatch_general_evidence,
+            execute_pool_batch=lambda calls, revision, invocation: admission.execute_pool_batch(
+                actions, calls, revision, invocation,
+            ),
             review_turn=admission.review_turn,
             required_stop=progress.required_stop,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),

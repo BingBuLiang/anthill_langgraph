@@ -320,14 +320,18 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        assert wire["parallel_tool_calls"] is False
         messages = wire["messages"]
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            assert wire["parallel_tool_calls"] is False
             hva += 1
             if hva == 1:
                 return batch()
             assert_exchange(messages)
             return tools_reply("report", {"reason": "Return the bounded result."})
+        if variant == "strict":
+            assert wire["parallel_tool_calls"] is False
+        else:
+            assert "parallel_tool_calls" not in wire
         gda += 1
         if role == "general":
             if gda == 1:

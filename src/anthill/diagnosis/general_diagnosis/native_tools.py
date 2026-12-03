@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
@@ -39,6 +40,22 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 
 if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
+
+POOL_BATCH_LIMIT = 4
+_POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
+_POOL_TOPOLOGY_MODES = {
+    "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "GET_RELATION_DETAIL",
+}
+
+
+def independent_pool_query(action: DiagnosisAction) -> bool:
+    if not isinstance(action, InspectEvidenceDiagnosisAction):
+        return False
+    request = action.request.root
+    if isinstance(request, QueryTopologyAction):
+        return request.mode in _POOL_TOPOLOGY_MODES
+    return request.operation in _POOL_EVIDENCE_OPERATIONS
+
 
 _UPDATES = {
     "update_hypotheses": "hypotheses",

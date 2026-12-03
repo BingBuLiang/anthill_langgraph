@@ -32,12 +32,17 @@ class DiagnosisActionExecutor:
     session: DiagnosisSession
     progress: ProgressAndStallTracker
 
-    def inspect_evidence(self, action: EvidenceAction) -> None:
+    def inspect_evidence(
+        self, action: EvidenceAction, *, tool_call: tuple[str, str] | None = None,
+    ) -> bool:
         session = self.session
         approved, session.pending_access = session.pending_access, None
         if session.access is None or approved != action:
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
-        new_material = session.access.execute(action)
+        new_material = session.access.execute(action, tool_call=tool_call)
+        if tool_call is not None:
+            # The caller settles progress after all independent items have run.
+            return new_material
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
             self.progress.note_stall(
                 action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
@@ -45,10 +50,11 @@ class DiagnosisActionExecutor:
             new_material = False
         elif new_material and session.access.has_pending_raw:
             self.progress.pending_evidence_progress = True
-            return
+            return new_material
         elif new_material:
             self.progress.consecutive_stalls = 0
         self.progress.record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)
+        return new_material
 
     def execute_load_skill(self, proposal: SkillLoadProposal) -> None:
         session = self.session

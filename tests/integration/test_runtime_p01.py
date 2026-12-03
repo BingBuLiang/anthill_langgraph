@@ -1207,3 +1207,375 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
     assert len(events(result, "evidence_windows_carried")) == 0  # active exact windows won deduplication
     raw_sends = events(result, "evidence_working_set_dispatched")
     assert [row["raw_bytes"] for row in raw_sends] == [24, 24, 24, 24]
+
+
+@pytest.mark.parametrize("mode", [
+    "all", "partial", "capacity", "turn_capacity", "retry", "topology", "limit", "archive", "access",
+    "hard",
+])
+async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
+    from hashlib import sha256
+
+    from anthill.case import evidence_access
+    from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
+    from anthill.case.orchestration.turn_admission import TurnAdmissionService
+    from anthill.contracts.errors import ContractViolation
+
+    requests = []
+    source = {}
+    bad_id = "obs:outside-batch-authority"
+    if mode == "turn_capacity":
+        monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", 24)
+    if mode == "hard":
+        inspect = DiagnosisActionExecutor.inspect_evidence
+
+        def exhaust_pivots(executor, action, *, tool_call=None):
+            material = inspect(executor, action, tool_call=tool_call)
+            if tool_call is not None and tool_call[1] == "call-0":
+                quota = {BudgetResource.SCOPE_PIVOT: executor.session.budget.available(
+                    BudgetResource.SCOPE_PIVOT,
+                )}
+                executor.session.budget.reserve("fixture:pivots", quota)
+                executor.session.budget.commit("fixture:pivots", quota)
+            return material
+
+        monkeypatch.setattr(DiagnosisActionExecutor, "inspect_evidence", exhaust_pivots)
+    if mode == "retry":
+        original = TurnAdmissionService.execute_pool_batch
+
+        def replay(service, *args):
+            results = original(service, *args)
+            with pytest.raises(ContractViolation, match="POOL_BATCH_ALREADY_PROCESSED"):
+                original(service, *args)
+            return results
+
+        monkeypatch.setattr(TurnAdmissionService, "execute_pool_batch", replay)
+
+    def read(observation, start, end):
+        return {"request": {"operation": "read", "observation_ids": [observation],
+                            "stream": "stdout", "byte_range": [start, end]}}
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        requests.append(wire)
+        match len(requests):
+            case 1:
+                return tools_reply("read_network", READ_ROUTE)
+            case 2:
+                [row] = payload["context_pack"]["evidence_summary"]
+                source["route"] = row["observation_id"]
+                if mode == "partial":
+                    database = SQLiteDomainStore(tmp_path / "p01.db")
+                    with database.transaction() as tx:
+                        original = tx.observation("case:p01", source["route"])
+                        denied = original.request.model_copy(update={"device": "ISP", "request_id": bad_id})
+                        tx.append_observation(original.model_copy(update={
+                            "observation_id": bad_id, "device": "ISP", "request_id": bad_id,
+                            "request": denied,
+                        }))
+                return tools_reply("read_network", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                    "args": {"section": "bgp"}, "purpose": "Collect a second fixture observation",
+                })
+            case 3:
+                rows = payload["context_pack"]["evidence_summary"]
+                source["config"] = next(row["observation_id"] for row in rows
+                                        if row["observation_id"] not in {source["route"], bad_id})
+                tail = [("inspect_evidence", read(source["config"], 0, 24))]
+                if mode == "partial":
+                    tail.insert(0, ("inspect_evidence", read(bad_id, 0, 24)))
+                elif mode == "topology":
+                    tail = [("query_topology", {"mode": "LIST_DEVICES"})]
+                elif mode == "limit":
+                    tail = [("inspect_evidence", read(source["route"], i, i + 24))
+                            for i in range(24, 120, 24)]
+                return tools_reply("inspect_evidence", read(source["route"], 0, 24), *tail)
+            case 4 if mode == "retry":
+                return httpx.Response(503, json={"error": "controlled provider failure"})
+            case 4 if mode == "all":
+                results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+                if any(row.get("code") == "FIRST_ACTION_ONLY" for row in results):
+                    return tools_reply("inspect_evidence", read(source["config"], 0, 24))
+                return tools_reply("abstain", {"reason": "Both requested results reached the fixture."})
+            case _:
+                return tools_reply("abstain", {"reason": "Fixture comparison complete."})
+
+    quotas = {
+        "capacity": {BudgetResource.MODEL_RAW_BYTES: 24},
+        "archive": {BudgetResource.ARCHIVE_SCAN_BYTES: 200},
+        "access": {BudgetResource.EVIDENCE_ACCESS: 1},
+        "hard": {BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.NETWORK_READ: 2,
+                 BudgetResource.VERIFY_STEP: 0},
+    }.get(mode)
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, first_action_batch=True, quotas=quotas,
+        config="router bgp 65000\n! short fixture archive\n" if mode == "archive" else CONFIG,
+    )
+    observed = []
+    for wire in requests[3:]:
+        tools = [(item["tool_call_id"], json.loads(item["content"])) for item in wire["messages"]
+                 if item["role"] == "tool"]
+        payload = json.loads(wire["messages"][-1]["content"])
+        response_calls = next(
+            item["tool_calls"] for item in wire["messages"] if item["role"] == "assistant"
+        )
+        assert [call_id for call_id, _ in tools] == [item["id"] for item in response_calls]
+        if mode == "topology":
+            assert tools[1][1]["evidence_access_feedback"]["devices"] == ["CE"]
+        windows = [window for _, item in tools
+                   for window in item.get("evidence_access_feedback", {}).get("windows", [])]
+        user_windows = payload["context_pack"].get("evidence_access_feedback", {}).get("windows", [])
+        observed.append({
+            "tool_results": [
+                {"id": call_id, "status": item["status"], "code": item.get("code"),
+                 "omitted": item.get("evidence_access_feedback", {}).get("omitted_windows", [])}
+                for call_id, item in tools
+            ],
+            "windows": [
+                {"source": next(key for key, value in source.items()
+                                if value == window["observation_id"]),
+                 "start": window["start_byte"], "end": window["end_byte"],
+                 "sha256": sha256(window["text"].encode()).hexdigest()}
+                for window in [*windows, *user_windows]
+            ],
+        })
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    (tmp_path / "batch-proof.json").write_text(json.dumps({
+        "actual_requests": observed, "receipt_invocations": [
+            row["invocation"] for row in events(result, "evidence_window_delivered")
+        ],
+        "budget": {key.value: value for key, value in budget.used.items()},
+    }, indent=2))
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-6:]
+    assert len(requests) == (5 if mode == "retry" else 4)
+    expected, statuses, visits = {
+        "partial": (["route", "config"], ["OK", "REJECTED", "OK"], 2),
+        "capacity": (["route"], ["OK", "OK"], 2),
+        "turn_capacity": (["route"], ["OK", "OK"], 2),
+        "topology": (["route"], ["OK", "OK"], 2),
+        "limit": (["route"] * 4, ["OK"] * 4 + ["SKIPPED"], 4),
+        "archive": (["config"], ["REJECTED", "OK"], 1),
+        "access": (["route"], ["OK", "REJECTED"], 1),
+        "hard": (["route"], ["OK", "SKIPPED"], 1),
+    }.get(mode, (["route", "config"], ["OK", "OK"], 2))
+    assert [[row["source"] for row in request["windows"]] for request in observed] == [
+        expected
+    ] * len(observed)
+    for request in observed:
+        receipts = request["tool_results"]
+        assert [row["id"] for row in receipts] == [f"call-{i}" for i in range(len(receipts))]
+        assert [row["status"] for row in receipts] == statuses
+        if mode in {"capacity", "turn_capacity"}:
+            assert receipts[1]["omitted"][0]["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
+        reason = {
+            "archive": "ARCHIVE_SCAN_BYTES_EXHAUSTED", "access": "EVIDENCE_ACCESS_EXHAUSTED",
+            "limit": "POOL_BATCH_LIMIT", "partial": "EVIDENCE_ACCESS_DENIED",
+            "hard": "INVESTIGATION_BUDGET_EXHAUSTED",
+        }.get(mode)
+        if reason:
+            assert [row["code"] for row in receipts if row["code"]] == [reason]
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == visits
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == len(expected) * 24 * len(observed)
+    assert budget.used[BudgetResource.NETWORK_READ] == 2
+    assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
+    delivered = events(result, "evidence_window_delivered")
+    assert len(delivered) == len(expected)
+    assert all(row["invocation"] == (
+        "diagnosis:3:retry:1" if mode == "retry" else "diagnosis:3"
+    ) for row in delivered)
+
+
+@pytest.mark.parametrize(("tail", "expected"), [
+    (("read_cli", {"request": {
+        "device": "CE", "command": "show ip bgp summary", "purpose": "Fixture read",
+    }}),
+     "FIRST_ACTION_ONLY"),
+    (("load_skill", {"skill_id": "diagnostic.bgp", "purpose": "Read the mechanism guide"}),
+     "FIRST_ACTION_ONLY"),
+    (("update_hypotheses", {"hypotheses": []}), "SINGLE_ACTION_REQUIRED"),
+    (("verify_open", {"hypothesis_refs": ["H"], "question": "Check the route",
+                     "targets": [{"device": "CE"}]}), "SINGLE_ACTION_REQUIRED"),
+    (("abstain", {"reason": "Fixture stop"}), "SINGLE_ACTION_REQUIRED"),
+    (("inspect_evidence", {"request": {"operation": "retain", "receipt_id": "receipt:future"}}),
+     "SINGLE_ACTION_REQUIRED"),
+    (("inspect_evidence", {"request": {"operation": "read", "stream": "stdout"}}),
+     "INVALID_TOOL_ARGUMENTS"),
+    (("inspect_evidence", {"request": {"operation": "inspect", "ref": "span:future"}}),
+     "EVIDENCE_SPAN_NOT_FOUND"),
+    (("unknown_tools", {}), "TOOL_NOT_EXPOSED"),
+    (("query_topology", {"mode": "FIND_PATH", "path_goal": {
+        "kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
+        "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
+    }}), "FIRST_ACTION_ONLY"),
+    (("duplicate_id", {}), "INVALID_TOOL_CALL_ID"),
+])
+async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, tail, expected):
+    calls = 0
+    captured = []
+    inspect = {"request": {"operation": "list_observations"}}
+
+    def provider(request):
+        nonlocal calls
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls += 1
+        if calls == 1:
+            if tail[0] == "duplicate_id":
+                function = {"name": "inspect_evidence", "arguments": json.dumps(inspect)}
+                return completion(calls=[{"id": "call-0", "type": "function", "function": function}] * 2)
+            return tools_reply("inspect_evidence", inspect, tail)
+        captured.extend(json.loads(item["content"]) for item in wire["messages"] if item["role"] == "tool")
+        return tools_reply("abstain", {"reason": "Fixture protocol check complete."})
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
+    assert calls == 2
+    accesses = events(result, "evidence_access")
+    if expected == "INVALID_TOOL_CALL_ID":
+        assert captured == []
+        assert not accesses
+        [correction] = [row for row in events(result, "diagnosis_correction") if row.get("detail")]
+        assert correction["detail"][0]["error_type"] == expected
+    else:
+        assert len(captured) == 2 and captured[1]["code"] == expected
+        if expected == "FIRST_ACTION_ONLY":
+            assert captured[0]["status"] == "admitted"
+            assert len(accesses) == 1
+        elif expected == "EVIDENCE_SPAN_NOT_FOUND":
+            assert captured[0]["status"] == "OK"
+            assert captured[1]["status"] == "REJECTED"
+            assert len(accesses) == 2
+        else:
+            assert all(row["status"] == "REJECTED" and not row["executed"] for row in captured)
+            assert accesses == []
+    assert not events(result, "diagnosis_cli_read_admitted")
+    assert not events(result, "verification_requested")
+    assert not events(result, "skill_loaded")
+
+
+@pytest.mark.parametrize("mode", ["scope", "epoch", "cancel", "timeout"])
+async def test_p1a_pool_batch_context_change_and_cancel(tmp_path, monkeypatch, mode):
+    from asyncio import CancelledError
+
+    from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
+
+    calls = 0
+    results = []
+    initial = DiagnosisActionExecutor.inspect_evidence
+
+    if mode in {"scope", "epoch"}:
+        def external_change(executor, action, *, tool_call=None):
+            value = initial(executor, action, tool_call=tool_call)
+            if tool_call is not None and tool_call[1] == "call-0":
+                session = executor.session
+                if mode == "scope":
+                    old = session.scope
+                    session.scope = old.model_copy(update={"revision": old.revision + 1})
+                    with session.store.transaction() as tx:
+                        tx.replace_scope(session.scope, expected_revision=old.revision)
+                else:
+                    session.epochs = session.epochs.model_copy(update={"state_epoch": "external"})
+                    session.access.epochs = session.epochs
+            return value
+        monkeypatch.setattr(DiagnosisActionExecutor, "inspect_evidence", external_change)
+
+    def provider(request):
+        nonlocal calls
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls += 1
+        if calls == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        if calls == 2:
+            pack = json.loads(wire["messages"][-1]["content"])["context_pack"]
+            [row] = pack["observation_summary"]
+
+            def read(start, end):
+                return {"request": {"operation": "read", "observation_ids": [row["observation_id"]],
+                                    "stream": "stdout", "byte_range": [start, end]}}
+            return tools_reply("inspect_evidence", read(0, 24), ("inspect_evidence", read(24, 48)))
+        results.extend(json.loads(item["content"]) for item in wire["messages"] if item["role"] == "tool")
+        if mode == "cancel":
+            raise CancelledError
+        if mode == "timeout":
+            raise httpx.ReadTimeout("controlled timeout", request=request)
+        return tools_reply("abstain", {"reason": "Fixture checked changed context."})
+
+    if mode == "cancel":
+        with pytest.raises(CancelledError):
+            await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
+    else:
+        result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
+        expected = CaseStatus.FAILED if mode == "timeout" else CaseStatus.ABSTAINED
+        assert result.status is expected, result.diagnosis_trace[-10:]
+
+    with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
+        events = tx.diagnosis_events("case:p01")
+        _, budget = tx.budget("case:p01", "VERIFICATION")
+    receipts = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
+    assert len(results) == (8 if mode == "timeout" else 2)
+    if mode in {"cancel", "timeout"}:
+        assert not receipts
+        assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
+        assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 24 * len(results)
+        assert not [r for r in events if r["kind"] == "diagnosis_progress"
+                    and r["payload"]["outcome"] == "EVIDENCE_ACCESS"]
+    else:
+        assert results[1]["status"] == "SKIPPED" and results[1]["code"] == "POOL_BATCH_CONTEXT_CHANGED"
+        assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 1
+        if mode == "epoch":
+            assert results[0]["evidence_access_feedback"]["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+            assert not receipts
+            assert not budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0)
+        else:
+            assert len(receipts) == 1 and receipts[0]["tool_call_id"] == "call-0"
+
+
+async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
+    calls = 0
+
+    def provider(request):
+        nonlocal calls
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls += 1
+        if calls == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        payload = json.loads(wire["messages"][-1]["content"])
+        if payload["required_stop"] == "NO_PROGRESS":
+            return tools_reply("abstain", {"reason": "The fixture exhausted new coverage."})
+        [row] = payload["context_pack"]["observation_summary"]
+
+        def inspect(start, end):
+            return {"request": {"operation": "read", "observation_ids": [row["observation_id"]],
+                                "stream": "stdout", "byte_range": [start, end]}}
+        if calls == 2:
+            return tools_reply("inspect_evidence", inspect(0, 24))
+        if calls == 3:
+            return tools_reply(
+                "inspect_evidence", inspect(0, 24), ("inspect_evidence", inspect(0, 24)),
+                ("inspect_evidence", inspect(12, 36)),
+            )
+        return tools_reply("inspect_evidence", inspect(0, 24), ("inspect_evidence", inspect(12, 36)))
+
+    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
+    assert calls == 7
+    [stopped] = events(result, "diagnosis_stopped")
+    assert stopped["stop_code"] == "NO_PROGRESS"
+    progress = [row for row in events(result, "diagnosis_progress") if row["outcome"] == "EVIDENCE_ACCESS"]
+    assert [row["consecutive_no_progress"] for row in progress] == [0, 0, 1, 2, 3]
+    coverage = [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")]
+    assert coverage == [24, 0, 12, 0, 0, 0, 0, 0, 0]
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 10
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 216

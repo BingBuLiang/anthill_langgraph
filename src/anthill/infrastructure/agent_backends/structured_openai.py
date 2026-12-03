@@ -321,7 +321,13 @@ class OpenAIStructuredModel:
                     timeout=httpx.Timeout(seconds, connect=min(CONNECT_TIMEOUT_SECONDS, seconds)),
                 ) as client,
             ):
-                provider_single_action = single_action and client.base_url.host == "api.openai.com"
+                allow_pool_batch = (
+                    role == "diagnosis.general" and delivery is not None
+                    and delivery.role == role and delivery.allow_pool_batch
+                )
+                provider_single_action = (
+                    single_action and not allow_pool_batch and client.base_url.host == "api.openai.com"
+                )
                 terminal_tools = bool(single_action and tools) and all(
                     tool["function"]["name"] in {"conclude", "abstain", "report"} for tool in tools
                 )
@@ -412,7 +418,8 @@ class OpenAIStructuredModel:
                     "max_output_tokens": max_output_tokens,
                     "response_format": "json_object" if schema else "tools",
                     "tool_call_policy": (
-                        "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
+                        "HOST_ORDERED_POOL_BATCH" if allow_pool_batch
+                        else "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
                         else "HOST_SINGLE_ACTION" if single_action
                         else "ROLE_BATCH" if tools is not None else None
                     ),

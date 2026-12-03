@@ -763,9 +763,12 @@ class GeneralDiagnosisAgent:
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
         delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
-        evidence_delivered: Callable[[object, str], None] = lambda *_: None,
-        evidence_prepare: Callable[[dict, str, Callable[[dict], bool]], dict] | None = None,
-        evidence_dispatch: Callable[[dict, str], None] = lambda *_: None,
+        evidence_delivered: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
+        evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
+        evidence_dispatch: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
+        execute_pool_batch: Callable[
+            [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str], list[dict]
+        ] | None = None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
@@ -944,37 +947,52 @@ class GeneralDiagnosisAgent:
                     if isinstance(wire, list):
                         from pydantic_core import to_json
 
+                        tool_payloads = {
+                            index: loads(message["content"]) for index, message in enumerate(wire)
+                            if message["role"] == "tool"
+                        }
+
                         def encode(current: dict) -> list:
-                            return [*wire[:-1], {**wire[-1], "content": to_json(project(current)).decode()}]
+                            messages = list(wire)
+                            for index, result in tool_payloads.items():
+                                messages[index] = {**wire[index], "content": to_json(project(result)).decode()}
+                            messages[-1] = {**wire[-1], "content": to_json(project(current)).decode()}
+                            return messages
 
                         current = evidence_prepare(
                             loads(wire[-1]["content"]), delivery.invocation,
-                            lambda candidate: fits(encode(candidate)),
+                            lambda candidate: fits(encode(candidate)), list(tool_payloads.values()),
                         )
                         return encode(current)
                     assert isinstance(wire, dict)
                     return project(evidence_prepare(
-                        wire, delivery.invocation, lambda candidate: fits(project(candidate)),
+                        wire, delivery.invocation, lambda candidate: fits(project(candidate)), [],
                     ))
 
-                def confirm(current: dict, _results: tuple[dict, ...], call_id: str) -> None:
+                def confirm(current: dict, results: tuple[dict, ...], call_id: str) -> None:
                     nonlocal feedback
-                    evidence_delivered(current, call_id)
+                    evidence_delivered(current, call_id, results)
                     sent = current.get("feedback")
                     if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
                         if sent.get("goal_id") == feedback.goal_id:
                             feedback = None
 
+                pool_calls = ()
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
+                    allow_pool_batch=(
+                        self._first_action_batch and execute_pool_batch is not None and stop_code is None
+                    ),
                     retry=retry if evidence_prepare is not None else None,
                     prepare=prepare if evidence_prepare is not None else None,
-                    on_dispatch=lambda current, _results, call_id: evidence_dispatch(current, call_id),
+                    on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                 )
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
+                        POOL_BATCH_LIMIT,
                         bind_diagnosis_action,
                         diagnosis_native_tools,
+                        independent_pool_query,
                     )
                     payload["context_pack"] = _compact_diagnosis_view(
                         payload["context_pack"], payload["decision_input"],
@@ -1010,14 +1028,14 @@ class GeneralDiagnosisAgent:
                     from anthill.diagnosis.agents.native_tools import (
                         exposed_tools,
                         rejected_exchange,
-                        select_native_action,
                         skipped_native_calls,
                         tool_calls,
                         tool_result,
+                        validate_native_actions,
                     )
                     calls = tool_calls(message)
                     try:
-                        turn = select_native_action(
+                        actions = validate_native_actions(
                             calls, exposed_tools(tools), bind_diagnosis_action, role="diagnosis",
                             audit=lambda data: record_tool_arguments({
                                 "invocation": invocation, **data,
@@ -1027,17 +1045,31 @@ class GeneralDiagnosisAgent:
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
-                    skipped = skipped_native_calls(calls)
-                    if skipped:
-                        record_tool_batch({
-                            "role": "diagnosis.general", "invocation": invocation,
-                            "selected_call_id": calls[0]["id"], "skipped": skipped,
-                        })
-                    native_exchange = [
-                        {"role": "user", "content": "Previous diagnosis action."}, message,
-                        tool_result(calls[0]["id"], {}),
-                        *(tool_result(row["call_id"], row) for row in skipped),
-                    ]
+                    if delivery.allow_pool_batch and len(actions) > 1 and all(
+                        independent_pool_query(action) for action in actions
+                    ):
+                        pool_calls = tuple(
+                            (call["id"], call["function"]["name"], action)
+                            for call, action in zip(calls[:POOL_BATCH_LIMIT], actions, strict=False)
+                        )
+                        skipped = [
+                            {"call_id": call["id"], "tool": call["function"]["name"],
+                             "status": "SKIPPED", "executed": False, "code": "POOL_BATCH_LIMIT"}
+                            for call in calls[POOL_BATCH_LIMIT:]
+                        ]
+                    else:
+                        turn = actions[0]
+                        skipped = skipped_native_calls(calls)
+                        if skipped:
+                            record_tool_batch({
+                                "role": "diagnosis.general", "invocation": invocation,
+                                "selected_call_id": calls[0]["id"], "skipped": skipped,
+                            })
+                        native_exchange = [
+                            {"role": "user", "content": "Previous diagnosis action."}, message,
+                            tool_result(calls[0]["id"], {}),
+                            *(tool_result(row["call_id"], row) for row in skipped),
+                        ]
                 else:
                     if not managed and delivery.prepare is not None:
                         from pydantic_core import to_json
@@ -1074,6 +1106,31 @@ class GeneralDiagnosisAgent:
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop(exc.code, str(exc), failure_stage=exc.stage)
+            if pool_calls:
+                assert execute_pool_batch is not None
+                results = [*execute_pool_batch(pool_calls, revision, delivery.invocation), *skipped]
+                record_tool_batch({
+                    "role": "diagnosis.general", "invocation": delivery.invocation,
+                    "policy": "HOST_ORDERED_POOL_BATCH", "response_calls": len(calls),
+                    "executed": sum(row["executed"] for row in results),
+                    "rejected": sum(row["status"] == "REJECTED" for row in results),
+                    "skipped": [row for row in results if row["status"] == "SKIPPED"],
+                    "results": results,
+                })
+                native_exchange = [
+                    {"role": "user", "content": "Previous diagnosis action."}, message,
+                    *(tool_result(row["call_id"], row) for row in results),
+                ]
+                previous = feedback = admission_feedback = correction = None
+                if consecutive_rejections:
+                    record_correction({
+                        "diagnosis_revision": revision, "consecutive_rejections": 0,
+                        "accepted": True,
+                    })
+                    correction_history.clear()
+                    consecutive_rejections = 0
+                    repeat_counts.clear()
+                continue
             action = turn.action if isinstance(turn, DiagnosisProposal) else turn
             admission_feedback = review_turn(turn, revision, stop_code)
             if native_exchange:
