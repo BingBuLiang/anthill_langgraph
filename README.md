@@ -544,3 +544,16 @@ ANTHILL_LIVE_LAB=1 uv run pytest tests/e2e/test_live_containerlab.py
 ```
 
 å‡ Docker CLI åªæ›¿æ¢ `docker` è¿›ç¨‹æœ¬èº«ï¼Œargv ç»„è£…ã€è¶…æ—¶ã€çŠ¶æ€åˆ†ç±»å’Œè§£æä»ç„¶èµ°çœŸå®ä»£ç ã€‚
+
+---
+
+## ADAPT ¶Ô±ÈÊµÏÖ£¨CTBench Q1£©
+
+±¾²Ö¿âÍ¬Ê±ÍĞ¹ÜÁË½«µÚÈı·½ [Cisco ADAPT](https://github.com/cisco-ie/adapt)
+£¨LangGraph + PydanticAI ¶à agent ÍøÂçÅÅÕÏ£©ÊÊÅäµ½Í¬»ù×¼ [CTBench Q1](./CTBench_question/) µÄÍêÕû¸Ä¶¯°æ¸±±¾£¬
+ÓÃÓÚÓë anthill ×öÍ¬·¶Ê½¹«Æ½¶Ô±È¡£½øÈë dapt_ctbench/£¨º¬ÔËĞĞËµÃ÷Óë½á¹û»ã×Ü£©£º
+
+- Ê¹ÓÃËµÃ÷£º[adapt_ctbench/README.md](./adapt_ctbench/README.md)
+- ÊµÑé»ã×Ü£º[adapt_ctbench/results/SUMMARY.md](./adapt_ctbench/results/SUMMARY.md)
+- Êı¾İ¹²ÓÃ²Ö¿â [CTBench_question/](./CTBench_question/)£¨Ä£ÄâÆ÷ + »Ø·Å + Ìâ¸É£©
+
