@@ -338,8 +338,6 @@ async def investigate_structure(
 
         context = pack()
         prepared = access.take_feedback() if access else None
-        if prepared is not None:
-            context = context.model_copy(update={"evidence_access_feedback": prepared})
         reads_left = reads_available()
         accesses_left = min(
             access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
@@ -411,26 +409,79 @@ async def investigate_structure(
                     None,
                 )
                 messages = messages[last_assistant:] if last_assistant is not None else []
-                if access:
-                    refreshed = []
-                    for message, state in pending_tool_deliveries:
-                        state = access.revalidate_detached(state)
+                messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
+                invocation = f"{delegation_id}:{calls}"
+                delivered_context = context
+                sent_tool_deliveries = []
+
+                def prepare(wire: object, fits: Callable[[object], bool]) -> object:
+                    nonlocal sent_tool_deliveries
+                    assert isinstance(wire, list)
+                    if access is None:
+                        return wire
+                    try:
+                        check_retry()
+                    except ContractViolation as exc:
+                        raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED") from exc
+                    projected = [dict(message) for message in wire]
+                    by_call = {message["tool_call_id"]: message for message in projected
+                               if message["role"] == "tool"}
+                    seen: set[tuple] = set()
+                    capacity = access.raw_turn_capacity()
+                    sent_tool_deliveries = []
+
+                    def set_feedback(message: dict, result: dict, *, direct: bool = False) -> dict:
+                        nonlocal capacity
+                        # Test the request with this payload in place. Later tool
+                        # messages initially contain metadata only.
+                        keys = seen.copy()
+                        selected = EvidenceAccess.bound_feedback(result, keys, capacity)
                         content = loads(message["content"])
-                        content["evidence_access_feedback"] = state[0]
-                        message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                        refreshed.append((message, state))
-                    pending_tool_deliveries = refreshed
+                        target = content["context_pack"] if direct else content
+
+                        def put(value: dict) -> None:
+                            target["evidence_access_feedback"] = value
+                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+
+                        put(selected)
+                        if not fits(projected):
+                            selected = {"status": "REJECTED", "operation": result.get("operation"),
+                                        "code": "MODEL_INPUT_CAPACITY"}
+                            put(selected)
+                        else:
+                            seen.update(keys)
+                        capacity -= EvidenceAccess.projection_bytes(selected)
+                        return selected
+
+                    if prepared is not None:
+                        direct = access.prepare_delivery(prepared, delivery.invocation + ":direct")
+                        set_feedback(projected[-1], direct, direct=True)
+                    for index, (message, state) in enumerate(pending_tool_deliveries):
+                        state = access.revalidate_detached(
+                            state, f"{delivery.invocation}:tool:{index}",
+                        )
+                        set_feedback(by_call[message["tool_call_id"]], state[0])
+                        sent_tool_deliveries.append(state)
                     for message, observation_id in pending_hints:
-                        content = loads(message["content"])
+                        sent = by_call[message["tool_call_id"]]
+                        content = loads(sent["content"])
                         hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
                         content["evidence_access_feedback"] = (
                             {**content["evidence_access_feedback"], "archive": hint} if hint else
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
-                        message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
-                invocation = f"{delegation_id}:{calls}"
-                delivered_context = context
+                        sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                    return projected
+
+                def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
+                    if access:
+                        access.dispatch_working_set(
+                            invocation, current.get("context_pack", {}).get("evidence_access_feedback"),
+                            [], tool_feedback=[
+                                row["evidence_access_feedback"] for row in tool_results
+                                if isinstance(row.get("evidence_access_feedback"), dict)
+                            ],
+                        )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
                     nonlocal delivered_context
@@ -442,7 +493,7 @@ async def investigate_structure(
                         access.delivered(direct, invocation)
                         windows = {"windows": [item for row in batch
                                                for item in row.get("windows", [])]}
-                        for _, state in pending_tool_deliveries:
+                        for state in sent_tool_deliveries:
                             access.deliver_detached(state, invocation, sent=windows)
                         for row in batch:
                             if row.get("operation") == "query_topology":
@@ -482,7 +533,7 @@ async def investigate_structure(
                         })
 
                 def retry(wire: object, _attempt: int) -> object:
-                    nonlocal calls, pending_tool_deliveries
+                    nonlocal calls
                     left = remaining_calls()
                     if calls >= max_rounds or (left is not None and left <= reserved_calls):
                         raise ModelCallFailed("SCOPING_MODEL_RETRY_LIMIT")
@@ -501,35 +552,20 @@ async def investigate_structure(
                     calls += 1
                     invocation = f"{delegation_id}:{calls}"
                     delivery.invocation = invocation
-                    if access:
-                        refreshed = []
-                        for index, (message, state) in enumerate(pending_tool_deliveries):
-                            state = access.revalidate_detached(
-                                state, f"{invocation}:tool:{index}", redelivery=True,
-                            )
-                            content = loads(message["content"])
-                            content["evidence_access_feedback"] = state[0]
-                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                            refreshed.append((message, state))
-                        pending_tool_deliveries = refreshed
-                        if prepared is not None:
-                            current = loads(wire[-1]["content"])
-                            current["context_pack"]["evidence_access_feedback"] = access.prepare_delivery(
-                                prepared, invocation, True,
-                            )
-                            access.dispatch_redelivery(invocation)
-                            wire[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                     return wire
 
                 delivery = ModelDelivery(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
-                    charge=charge_model_call,
+                    charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
                 )
                 tools = scoping_native_tools(availability)
+                managed = agent.manages_model_delivery
+                if not managed:
+                    messages = prepare(messages, lambda _: True)
+                    delivery.dispatch(messages)
                 assistant = await invoke_with_delivery(
                     agent.propose_tools(messages, tools),
-                    delivery, messages, managed=getattr(agent, "manages_model_delivery", False),
-                    native=True,
+                    delivery, messages, managed=managed, native=True,
                 )
                 pending_tool_deliveries = []
                 pending_hints = []
@@ -707,7 +743,7 @@ async def investigate_structure(
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
                                   "feedback": feedback, "progress": progress,
                                   **({"evidence_access_feedback": evidence_feedback}
-                                     if evidence_feedback is not None else {})}), ensure_ascii=False),
+                                     if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),
             }
             messages.append(message)
             if auto_state is not None:

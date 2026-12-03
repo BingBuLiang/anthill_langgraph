@@ -661,7 +661,7 @@ class DiagnosisContextProjector:
             return self.current_direct_assessment(ref)
         if ref.startswith("receipt:"):
             return session.access is not None and bool(
-                session.access.delivered_answer_receipts(ref)
+                session.access.delivered_answer_receipts(ref, verify_archive=verify_span)
             )
         if ref.startswith("span:"):
             if session.access is None or not session.access.delivered_span(ref, substantive=True):

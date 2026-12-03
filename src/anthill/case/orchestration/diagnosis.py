@@ -199,7 +199,7 @@ async def run_diagnosis(
     )
 
     session.access = session.local_access(
-        f"diagnosis.general:{uuid4().hex}", session.read_seconds, carry_delivered_text=True,
+        f"diagnosis.general:{uuid4().hex}", session.read_seconds, carry_delivered_windows=True,
         relations=projector.read_relation_projection, query_path=projector.query_path,
     )
 
@@ -220,6 +220,12 @@ async def run_diagnosis(
         session, projector, progress, read_coordinator, scoping_runner,
         model_calls_remaining, symptom_types, validate_conclusion, _bind_delivered_route_input,
     )
+
+    if session.access is not None:
+        session.access.permits_observation = lambda row: (
+            session.permits_relation_source(row)
+            and (not session.scope.observation_targets or session.scope.observes(row.device))
+        )
 
     failure_already_persisted = False
     try:
@@ -253,8 +259,8 @@ async def run_diagnosis(
             record_tool_arguments=lambda payload: trace.append("native_tool_arguments", payload),
             record_tool_batch=lambda payload: trace.append("native_tool_batch", payload),
             evidence_delivered=admission.note_general_delivery,
-            evidence_retry=admission.retry_general_evidence,
-            carry_evidence=admission.carry_general_evidence,
+            evidence_prepare=admission.prepare_general_evidence,
+            evidence_dispatch=admission.dispatch_general_evidence,
             review_turn=admission.review_turn,
             required_stop=progress.required_stop,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),

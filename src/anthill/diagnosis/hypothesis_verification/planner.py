@@ -123,15 +123,14 @@ class ModelVerificationPlanner:
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         evidence_prepare: Callable[
-            [dict[str, JsonValue], str, bool], dict[str, JsonValue]
-        ] = lambda feedback, *_: feedback,
+            [dict[str, JsonValue], str], dict[str, JsonValue]
+        ] = lambda feedback, _: feedback,
         carried_windows: Callable[
             [dict[str, JsonValue] | None], list[dict[str, JsonValue]]
         ] = lambda _: [],
-        charge_carried_windows: Callable[
-            [str, list[dict[str, JsonValue]]], None
+        evidence_dispatch: Callable[
+            [str, dict | None, list[dict]], None
         ] = lambda *_: None,
-        evidence_dispatch: Callable[[str], None] = lambda _: None,
         evidence_cleanup: Callable[[], None] = lambda: None,
         structured_retries: int = 2,
         refresh_context: Callable[[], ContextPack] | None = None,
@@ -177,7 +176,6 @@ class ModelVerificationPlanner:
         self._evidence_prepare = evidence_prepare
         self._evidence_dispatch = evidence_dispatch
         self._carried_windows = carried_windows
-        self._charge_carried_windows = charge_carried_windows
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
         self._exchange: list[dict] = []
@@ -232,7 +230,7 @@ class ModelVerificationPlanner:
                         )
                     self._context = refreshed
                 prepared = (
-                    self._evidence_prepare(feedback, call.call_id, attempt > 1)
+                    self._evidence_prepare(feedback, call.call_id)
                     if feedback is not None else None
                 )
                 if prepared is not None and prepared.get("status") == "REJECTED":
@@ -277,9 +275,6 @@ class ModelVerificationPlanner:
 
             def dispatch() -> None:
                 self._check_dispatch()
-                if attempt > 1 and prepared is not None:
-                    self._evidence_dispatch(call.call_id)
-                self._charge_carried_windows(call.call_id, carried)
                 self._before_model_call()
                 call.precharged = True
 
@@ -319,7 +314,13 @@ class ModelVerificationPlanner:
                                 "outcome": report.get("outcome"),
                             })
 
-                delivery = ModelDelivery("diagnosis.verifier", call.call_id, confirm)
+                delivery = ModelDelivery(
+                    "diagnosis.verifier", call.call_id, confirm,
+                    on_dispatch=lambda current, _results, invocation: self._evidence_dispatch(
+                        invocation, current.get("evidence_access_feedback"),
+                        current.get("previously_delivered_windows", []),
+                    ),
+                )
                 try:
                     messages = []
                     if not getattr(self._model, "manages_verification_dispatch", False):
@@ -327,6 +328,7 @@ class ModelVerificationPlanner:
                         instructions = call.instructions()
                         dispatch()
                         call.dispatched = True
+                        delivery.dispatch(messages)
                     response = await invoke_with_delivery(
                         dispatch_tools("diagnosis.verifier", instructions, messages, tools),
                         delivery, messages,

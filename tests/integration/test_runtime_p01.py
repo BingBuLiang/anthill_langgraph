@@ -952,3 +952,258 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                for event in events(result, "evidence_window_delivered"))
     [assessment] = observed["report"]["accepted_assessments"]
     assert assessment["proposal"]["assessment"] == "PROVISIONAL"
+
+
+@pytest.mark.parametrize("evict", [False, True])
+async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
+    tmp_path, monkeypatch, evict,
+):
+    from hashlib import sha256
+
+    wires = []
+    sources = {}
+    config = CONFIG + ("! sample configuration line\n" * 132)
+
+    def inspect(observation, end):
+        return tools_reply("inspect_evidence", {"request": {
+            "operation": "read", "observation_ids": [observation], "stream": "stdout",
+            "byte_range": [0, end],
+        }})
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        wires.append(wire)
+        payload = json.loads(wire["messages"][-1]["content"])
+        rows = payload["context_pack"]["evidence_summary"]
+        match len(wires):
+            case 1:
+                return tools_reply("read_network", READ_ROUTE)
+            case 2:
+                [sources["route"]] = rows
+                return inspect(sources["route"]["observation_id"], 24)
+            case 3:
+                return tools_reply("read_network", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+                    "purpose": "Compare current configuration with local route evidence",
+                })
+            case 4:
+                sources["configuration"] = next(
+                    row for row in rows if row["observation_id"] != sources["route"]["observation_id"]
+                )
+                return inspect(sources["configuration"]["observation_id"], 2832)
+            case 5:
+                if evict:
+                    from anthill.case import evidence_access
+                    monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", 24)
+                return tools_reply("update_hypotheses", {"hypotheses": [{
+                    "ref": "H", "mechanism": "Local routing and configuration may be related",
+                    "rationale": "Compare the current routing and configuration observations",
+                    "supports": [{"meaning": "Local configuration is available",
+                                  "basis_ids": [sources["configuration"]["evidence_id"]]}],
+                }]})
+            case 6:
+                return tools_reply("abstain", {"reason": "The alternative has not been verified."})
+        raise AssertionError(f"unexpected request {len(wires)}")
+
+    result, store = await run_case(tmp_path, monkeypatch, provider, config=config)
+    with store.transaction(write=False) as tx:
+        current = tx.get(result.case_id)
+        observations = {row.observation_id: row for row in tx.observations(result.case_id)}
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+
+    projected = []
+    sent_ranges = []
+    for wire in wires:
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        feedback = payload["context_pack"].get("evidence_access_feedback", {})
+        windows = [*feedback.get("windows", []), *payload.get("previously_delivered_windows", [])]
+        projected.append([])
+        sent_ranges.append([])
+        for window in windows:
+            coordinates = (window["observation_id"], window["start_byte"], window["end_byte"])
+            assert coordinates not in sent_ranges[-1]
+            sent_ranges[-1].append(coordinates)
+            row = observations[window["observation_id"]]
+            archived = store.read_raw_output(current, row.observation_id, window["stream"],
+                                             byte_range=coordinates[1:]).data
+            digest = sha256(archived).hexdigest()
+            assert archived == window["text"].encode()
+            assert window.get("slice_digest", digest) == digest
+            assert sum(message["content"].count(window["text"]) for message in messages[:-1]
+                       if isinstance(message.get("content"), str)) == 0
+            projected[-1].append({
+                "source": "E1" if row.observation_id == sources["route"]["observation_id"] else "E2",
+                "range": list(coordinates[1:]), "digest": digest,
+            })
+        assert [msg["tool_call_id"] for msg in messages if msg["role"] == "tool"] == [
+            call["id"] for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]
+        ]
+    (tmp_path / "projection.json").write_text(json.dumps(projected))
+
+    assert [[row["source"] for row in turn] for turn in projected] == [
+        [], [], ["E1"], ["E1"], ["E2", "E1"], ["E1"] if evict else ["E2", "E1"],
+    ]
+    expected_bytes = [0, 0, 24, 24, 2856, 24 if evict else 2856]
+    assert [event["input_component_bytes"]["model_raw_bytes"]
+            for event in events(result, "llm_started")
+            if event["role"] == "diagnosis.general"] == expected_bytes
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == sum(expected_bytes)
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
+    assert budget.used[BudgetResource.NETWORK_READ] == 2
+    delivered = events(result, "evidence_window_delivered")
+    assert [row["new_coverage_bytes"] for row in delivered] == [24, 2832]
+    assert [row["slice_digest"] for row in delivered] == [projected[2][0]["digest"],
+                                                         projected[4][0]["digest"]]
+    assert all(not row["new_coverage"] for row in events(result, "evidence_windows_carried"))
+    assert result.status is CaseStatus.ABSTAINED
+    [hypothesis] = result.context_pack.epistemic_state.hypotheses
+    assert hypothesis.ref == "H"
+    assert hypothesis.supports[0].basis_ids == (sources["configuration"]["evidence_id"],)
+    assert not hypothesis.unavailable_assessment_basis
+
+
+async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
+    scoping = 0
+    sent = []
+
+    def provider(request):
+        nonlocal scoping
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if messages[0]["content"].startswith("# Scoping Agent"):
+            scoping += 1
+            if scoping == 1:
+                return tools_reply("read_network", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+                    "purpose": "Collect the current local configuration",
+                })
+            tool = next(row for row in messages if row["role"] == "tool")
+            feedback = json.loads(tool["content"])["evidence_access_feedback"]
+            [window] = feedback["windows"]
+            sent.append(window)
+            return tools_reply("return_result", {"observation_refs": [window["observation_id"]]})
+        [window] = payload["previously_delivered_windows"]
+        sent.append(window)
+        return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, initial_scoping=InitialScopingLimits(),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
+    scoping_window, handoff_window = sent
+    assert handoff_window["projection_source"] == "HANDOFF"
+    assert handoff_window["text"] == scoping_window["text"]
+    assert handoff_window["receipt_id"] != scoping_window["receipt_id"]
+    deliveries = events(result, "evidence_window_delivered")
+    assert {row["receipt_id"] for row in deliveries} == {
+        scoping_window["receipt_id"], handoff_window["receipt_id"],
+    }
+    assert {row["actor"].split(":")[0] for row in deliveries} == {"diagnosis.scoping", "diagnosis.general"}
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 1
+    assert budget.used[BudgetResource.NETWORK_READ] == 1
+
+
+@pytest.mark.parametrize("interrupt", ["retry", "cancel", "input_limit"])
+async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envelope(
+    tmp_path, monkeypatch, interrupt,
+):
+    from asyncio import CancelledError
+
+    gda_requests = []
+    retries = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        gda_requests.append(payload)
+        if len(gda_requests) == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        if len(gda_requests) == 2:
+            [row] = payload["context_pack"]["evidence_summary"]
+            if interrupt == "input_limit":
+                monkeypatch.setattr(structured_openai, "MAX_INPUT_BYTES", 1)
+            return tools_reply("inspect_evidence", {"request": {
+                "operation": "read", "observation_ids": [row["observation_id"]],
+                "stream": "stdout", "byte_range": [0, 24],
+            }})
+        if len(gda_requests) in {3, 4}:
+            [window] = payload["context_pack"]["evidence_access_feedback"]["windows"]
+            retries.append(window["receipt_id"])
+            if interrupt == "cancel":
+                raise CancelledError
+            if len(gda_requests) == 3:
+                return httpx.Response(503, json={"error": "controlled provider failure"})
+            return tools_reply("update_hypotheses", {"hypotheses": []})
+        [window] = payload["previously_delivered_windows"]
+        assert window["receipt_id"] == retries[0]
+        return tools_reply("abstain", {"reason": "Controlled termination."})
+
+    if interrupt == "cancel":
+        with pytest.raises(CancelledError):
+            await run_case(tmp_path, monkeypatch, provider)
+    else:
+        result, _ = await run_case(tmp_path, monkeypatch, provider)
+        assert result.status is (CaseStatus.ABSTAINED if interrupt == "retry" else CaseStatus.FAILED)
+
+    with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
+        events = tx.diagnosis_events("case:p01")
+        _, budget = tx.budget("case:p01", "VERIFICATION")
+    dispatched = [row["payload"] for row in events if row["kind"] == "evidence_working_set_dispatched"]
+    delivered = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
+    assert budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == sum(row["raw_bytes"] for row in dispatched)
+    if interrupt == "retry":
+        assert len(set(retries)) == 1
+        assert [row["invocation"] for row in dispatched] == ["diagnosis:2", "diagnosis:2:retry:1", "diagnosis:3"]
+        assert [row["invocation"] for row in delivered] == ["diagnosis:2:retry:1"]
+        assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 72
+        assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 1
+    elif interrupt == "cancel":
+        assert [row["invocation"] for row in dispatched] == ["diagnosis:2"]
+        assert not delivered
+    else:
+        assert len(gda_requests) == 2
+        assert not dispatched and not delivered
+
+
+async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path, monkeypatch):
+    calls = 0
+    route = None
+
+    def provider(request):
+        nonlocal calls, route
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        calls += 1
+        if calls == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        if calls == 2:
+            [route] = payload["context_pack"]["evidence_summary"]
+        if payload["required_stop"] == "NO_PROGRESS":
+            return tools_reply("abstain", {"reason": "The same bytes were already confirmed."})
+        return tools_reply("inspect_evidence", {"request": {
+            "operation": "read", "observation_ids": [route["observation_id"]],
+            "stream": "stdout", "byte_range": [0, 24],
+        }})
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status is CaseStatus.ABSTAINED
+    assert calls == 6
+    assert events(result, "diagnosis_stopped")[-1]["stop_code"] == "NO_PROGRESS"
+    assert [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")] == [24, 0, 0, 0]
+    assert len(events(result, "evidence_access")) == 4
+    assert len(events(result, "evidence_windows_carried")) == 0  # active exact windows won deduplication
+    raw_sends = events(result, "evidence_working_set_dispatched")
+    assert [row["raw_bytes"] for row in raw_sends] == [24, 24, 24, 24]

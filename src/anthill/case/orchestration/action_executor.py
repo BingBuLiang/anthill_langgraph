@@ -43,6 +43,9 @@ class DiagnosisActionExecutor:
                 action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
             )
             new_material = False
+        elif new_material and session.access.has_pending_raw:
+            self.progress.pending_evidence_progress = True
+            return
         elif new_material:
             self.progress.consecutive_stalls = 0
         self.progress.record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)

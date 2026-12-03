@@ -15,6 +15,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
@@ -332,7 +333,6 @@ class OpenAIStructuredModel:
                     instructions = call.instructions()
                 if tools is not None:
                     validate_tool_history(payload)
-                content = to_json(payload)
                 wire_schema = _compact_schema(schema.model_json_schema()) if schema else tools
                 schema_json = json.dumps(wire_schema, separators=(",", ":"))
                 system = (
@@ -340,10 +340,19 @@ class OpenAIStructuredModel:
                 )
                 system_bytes = system.encode()
                 tool_bytes = schema_json.encode() if tools is not None else b""
-                if len(content) + len(system_bytes) + len(tool_bytes) > MAX_INPUT_BYTES:
+                payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
+                if delivery is not None and delivery.role == role and delivery.prepare is not None:
+                    payload = delivery.prepare(payload, lambda value: len(to_json(value)) <= payload_capacity)
+                content = to_json(payload)
+                if len(content) > payload_capacity:
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
                 if self.remaining_seconds() <= 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
+                messages = [{"role": "system", "content": system}]
+                if tools is not None:
+                    messages.extend(payload)
+                else:
+                    messages.append({"role": "user", "content": content.decode()})
                 quota = {BudgetResource.LLM_CALL: 1}
                 if call:
                     call.on_dispatch()
@@ -354,11 +363,18 @@ class OpenAIStructuredModel:
                 if not precharged:
                     self.budget.reserve(key, quota)
                     self.budget.commit(key, quota)
-                feedback = (
-                    payload.get("evidence_access_feedback") if isinstance(payload, dict) else None
-                )
-                current_input, paired_results = (
-                    request_material(payload) if tools is not None else ({}, ())
+                if delivery is not None and delivery.role == role:
+                    delivery.dispatch(messages)
+                current_input, paired_results = request_material(messages)
+                evidence_feedback = [
+                    feedback for item in (current_input, *paired_results)
+                    for node in (item, item.get("context_pack") or {})
+                    if isinstance(feedback := node.get("evidence_access_feedback"), dict)
+                ]
+                raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
+                raw_bytes += sum(
+                    EvidenceAccess.raw_bytes({"windows": node.get("previously_delivered_windows", [])})
+                    for node in (current_input, *paired_results)
                 )
                 admission_correction = {
                     name: current_input[name] for name in (
@@ -375,7 +391,8 @@ class OpenAIStructuredModel:
                     "system": len(system_bytes), "instructions": len(instructions.encode()),
                     "schema": len(schema_json.encode()), "payload": len(content),
                     "correction": corrections + (call.correction_bytes if call else 0),
-                    "evidence_feedback": len(to_json(feedback)) if feedback is not None else 0,
+                    "evidence_feedback": sum(len(to_json(row)) for row in evidence_feedback),
+                    "model_raw_bytes": raw_bytes,
                 }
                 self._trace.append("llm_started", {
                     **binding, "role": role, "model": definition.model,
@@ -409,11 +426,6 @@ class OpenAIStructuredModel:
                 dispatched = True
                 if call:
                     call.dispatched = True
-                messages = [{"role": "system", "content": system}]
-                if tools is not None:
-                    messages.extend(payload)
-                else:
-                    messages.append({"role": "user", "content": content.decode()})
                 completion = await client.chat.completions.create(
                     model=definition.model,
                     messages=messages,

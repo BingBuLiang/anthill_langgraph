@@ -5,14 +5,30 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits, investigate_structure, _scoping_context_view
+from anthill.case.orchestration.dynamic_scoping import (
+    InitialScopingLimits,
+    _scoping_context_view,
+    investigate_structure,
+)
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
-    ContextEpochs, ContextPack, EpochMatch, EvidenceSummary, PackContextNeeds,
-    PackNetworkContext, PackScope, PackTaskConstraints,
+    ContextEpochs,
+    ContextPack,
+    EpochMatch,
+    EvidenceSummary,
+    PackContextNeeds,
+    PackNetworkContext,
+    PackScope,
+    PackTaskConstraints,
 )
-from anthill.contracts.enums import BudgetResource, CoverageCompleteness, EvidenceOrigin, NegativeProofStatus, ObjectType
+from anthill.contracts.enums import (
+    BudgetResource,
+    CoverageCompleteness,
+    EvidenceOrigin,
+    NegativeProofStatus,
+    ObjectType,
+)
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.contracts.scoping import ScopingGoal
@@ -165,9 +181,14 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
             return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}
         def execute(self, action):
             row = action.root
-            self.pending = {"status": "OK", "windows": [{"text": "x" * row.byte_range[1]}]}
+            self.pending = {"status": "OK", "windows": [{
+                "text": "x" * row.byte_range[1], "observation_id": row.observation_ids[0],
+                "stream": "stdout", "start_byte": 0, "end_byte": row.byte_range[1],
+            }]}
         def detach_feedback(self): return self.pending, {}, None
-        def revalidate_detached(self, state): return state
+        def raw_turn_capacity(self): return 8192
+        def dispatch_working_set(self, *_args, **_kwargs): pass
+        def revalidate_detached(self, state, _invocation): return state
         def deliver_detached(self, state, invocation, *, sent): self.receipts.append(state[0])
 
     access = Access()
@@ -183,7 +204,7 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
                 return {"role": "assistant", "tool_calls": [
                     {"id": str(i), "type": "function", "function": {
                         "name": "read_network", "arguments": json.dumps(READ)}} for i in range(3)]}
-            assert all(json.loads(m["content"])["projection_count"] == 2 for m in messages[1:4])
+            assert [json.loads(m["content"])["projection_count"] for m in messages[1:4]] == [1, 1, 2]
             assert not access.receipts
             results = [json.loads(m["content"])["evidence_access_feedback"] for m in messages[1:4]]
             assert [len(row["windows"][0]["text"]) for row in results[:2]] == [4096, 4096]
@@ -192,7 +213,12 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
                 "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
     goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),), structural_unknowns=("Which peer?",),
         expected_result="Peer evidence", boundary_devices=("CE",))
-    async def read(proposal, allow_new): return True, None, "obs:1"
+    read_count = 0
+
+    async def read(proposal, allow_new):
+        nonlocal read_count
+        read_count += 1
+        return True, None, f"obs:{read_count}"
     result = await investigate_structure(agent=ModelScopingAgent(Model()), delegation_id="scope:test",
         goal=goal, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 8}), active_evidence_ids=lambda: frozenset(),
@@ -320,7 +346,11 @@ async def test_evidence_batch_delivers_every_result_and_rejects_undelivered_cita
         def detach_feedback(self):
             result, self.staged = self.staged, None
             return result
-        def revalidate_detached(self, state):
+        def raw_turn_capacity(self):
+            return 8192
+        def dispatch_working_set(self, *_args, **_kwargs):
+            pass
+        def revalidate_detached(self, state, _invocation):
             return state
         def deliver_detached(self, state, invocation, *, sent):
             self.deliveries.append(state[0]["normalized_evidence"]["evidence_id"])
@@ -401,6 +431,7 @@ async def no_read(_):
 
 async def test_native_messages_keep_one_projected_snapshot():
     from time import monotonic
+
     from anthill.diagnosis.agents.structured import MeteredStructuredModel
 
     pack = context(evidence=True)

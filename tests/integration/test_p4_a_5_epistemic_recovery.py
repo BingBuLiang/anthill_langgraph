@@ -564,4 +564,11 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
     reads = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
     assert len({row["observation_id"] for row in reads}) == 2
     assert len({(row["actor"], row["observation_id"], row["start_byte"], row["end_byte"]) for row in reads}) == len(reads)
-    assert not any(row["kind"] == "evidence_windows_carried" for row in events)
+    receipts = {(row["actor"], row["receipt_id"]) for row in reads}
+    carried = [row["payload"] for row in events if row["kind"] == "evidence_windows_carried"]
+    assert bool(carried) is policy_applies
+    assert all(
+        not row["new_coverage"]
+        and all((row["actor"], receipt_id) in receipts for receipt_id in row["receipt_ids"])
+        for row in carried
+    )

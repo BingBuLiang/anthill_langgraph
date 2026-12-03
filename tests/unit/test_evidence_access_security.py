@@ -18,8 +18,8 @@ r"""EvidenceAccess 安全失败路径的行为级回归（SDO-P0.1 / 审计 R-04
    模拟“下层校验被绕过或被替换实现”的情形——这正是纵深防御必须成立的条件。
 """
 
-from datetime import UTC, datetime
 import sqlite3
+from datetime import UTC, datetime
 
 import pytest
 
@@ -161,7 +161,7 @@ def test_feedback_without_receipt_rejects_changed_epoch(archive, operation, deta
         assert feedback["windows"][0]["receipt_id"] is None
     assert (not state[1]) if detached else (not session._pending)
     initial = (session.revalidate_detached(state)[0] if detached
-               else session.prepare_delivery(feedback, "before", True))
+               else session.prepare_delivery(feedback, "before"))
     assert initial["status"] == "OK"
     updated = observation.model_copy(
         update={"payload": {"config_epoch": "e1", "state_epoch": "new"}},
@@ -169,7 +169,7 @@ def test_feedback_without_receipt_rejects_changed_epoch(archive, operation, deta
     assert session._epoch(observation) == session._epoch(updated)
     replace_observation(store, updated)
     checked = (session.revalidate_detached(state)[0] if detached
-               else session.prepare_delivery(feedback, "after", True))
+               else session.prepare_delivery(feedback, "after"))
     assert checked["status"] == "REJECTED"
     assert checked["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
     assert "windows" not in checked

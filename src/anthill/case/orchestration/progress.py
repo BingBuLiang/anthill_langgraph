@@ -31,6 +31,7 @@ class ProgressAndStallTracker:
     stalled_devices: tuple[str, ...] = ()
     consecutive_stalls: int = 0
     no_progress: int = 0
+    pending_evidence_progress: bool = False
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
     known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
     known_context: set[tuple[str, str]] = field(default_factory=set)

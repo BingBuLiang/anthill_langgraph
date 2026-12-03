@@ -6,6 +6,7 @@ from sqlite3 import IntegrityError
 import pytest
 from pydantic import ValidationError
 
+from anthill.case import evidence_access
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
@@ -14,6 +15,7 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -23,26 +25,31 @@ from anthill.contracts.observations import ObservationRecord, RawOutputRef
 def archive(tmp_path):
     case = CaseRecord(case_id="case:access", task=TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
-        readable_devices={"CE"}, allowed_operations={"READ_DEVICE_CONFIG"},
+        readable_devices={"CE", "CE2", "CE3", "CE4"}, allowed_operations={"READ_DEVICE_CONFIG"},
     ))
     store = SQLiteDomainStore(tmp_path / "access.sqlite")
     with store.transaction() as tx:
         tx.create(case)
 
-    def record(oid: str, data: bytes, *, truncated: bool = False):
-        digest = store.raw_outputs(case.case_id).put(data)
+    def record(
+        oid: str, data: bytes, *, truncated: bool = False, device: str = "CE", stderr: bytes = b"",
+    ):
+        archive = store.raw_outputs(case.case_id)
+        digest = archive.put(data)
+        refs = [RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data),
+                            truncated=truncated, capture_complete=not truncated)]
+        if stderr:
+            refs.append(RawOutputRef(stream="stderr", digest=archive.put(stderr),
+                                     captured_bytes=len(stderr), capture_complete=True))
         request = ReadRequest(
-            case_id=case.case_id, request_id=oid, device="CE", operation="READ_DEVICE_CONFIG",
+            case_id=case.case_id, request_id=oid, device=device, operation="READ_DEVICE_CONFIG",
             args={"section": "bgp"},
         )
         observation = ObservationRecord(
-            case_id=case.case_id, observation_id=oid, request_id=oid, device="CE",
+            case_id=case.case_id, observation_id=oid, request_id=oid, device=device,
             operation=request.operation, request=request, collected_at=datetime.now(UTC),
             status=ObservationStatus.SUCCEEDED, raw_archive_status="AVAILABLE",
-            payload={"config_epoch": "old"}, truncated=truncated, raw_output_refs=(
-                RawOutputRef(stream="stdout", digest=digest, captured_bytes=len(data),
-                             truncated=truncated, capture_complete=not truncated),
-            ),
+            payload={"config_epoch": "old"}, truncated=truncated, raw_output_refs=tuple(refs),
         )
         with store.transaction() as tx:
             tx.append_observation(observation)
@@ -87,74 +94,153 @@ def test_rejected_read_audits_target_without_raw_content(archive):
     assert "observation_id_sha256" not in feedback
 
 
-def test_carried_full_delivered_windows_are_bounded_and_revalidated(archive):
+def test_working_set_uses_task_priority_and_keeps_distinct_sources(archive):
     record, open_access, _, _ = archive
-    texts = [f"substantive result {i}" for i in range(5)]
-    for i, text in enumerate(texts):
-        record(f"obs:{i}", text.encode())
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_text = True
-    delivered = []
-    for i, text in enumerate(texts):
-        feedback = read(session, f"obs:{i}", 0, len(text.encode()))
-        session.delivered(feedback, f"diag:{i}")
-        delivered.append(feedback["windows"][0])
+    session.carry_delivered_windows = True
+    for index, device in enumerate(("CE", "CE2", "CE3", "CE4", "CE2")):
+        text = f"substantive evidence {index}".encode()
+        oid = f"obs:{index}"
+        record(oid, text, device=device)
+        feedback = read(session, oid, 0, len(text))
+        session.dispatch_working_set(f"diag:{index}", feedback, [])
+        session.delivered(feedback, f"diag:{index}")
 
-    carried = session.carried_windows(None)
-    assert [window["text"] for window in carried] == list(reversed(texts))[:3]
-    current = {"windows": delivered[:2]}
-    assert len(session.carried_windows(current)) == 1
-    assert session.carried_windows({"windows": delivered[:3]}) == []
-    before = session.budget.used[BudgetResource.MODEL_RAW_BYTES]
-    session.dispatch_carried_windows("comparison", carried)
-    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == before + sum(
-        len(window["text"].encode()) for window in carried
-    )
-    action = EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:4"],
-        "stream": "stdout", "byte_range": [0, len(texts[4].encode())]})
-    assert session.reuse_delivered_read(action)
-    assert session.take_feedback()["new_observation"] is False
+    carried = session.carried_windows(None, priority={"obs:0", "obs:1"}, capacity=44)
+    assert [window["observation_id"] for window in carried] == ["obs:1", "obs:0"]
+    assert len(session.carried_windows(None)) == 5
+    raw = BudgetResource.MODEL_RAW_BYTES
+    scans = BudgetResource.ARCHIVE_SCAN_BYTES
+    access = BudgetResource.EVIDENCE_ACCESS
+    before = dict(session.budget.used)
+    session.dispatch_working_set("comparison", None, carried)
+    session.confirm_carried_windows("comparison", carried)
+    assert session.budget.used[raw] - before[raw] == 44
+    assert session.budget.used[scans] == before[scans]
+    assert session.budget.used[access] == before[access]
+
     session.permits_raw = lambda row, stream: row.observation_id != "obs:4"
-    assert all(window["observation_id"] != "obs:4" for window in session.carried_windows(None))
+    assert len(session.carried_windows(None)) == 4
     session.epochs = ContextEpochs(config_epoch="new")
     assert session.carried_windows(None) == []
 
 
-def test_correction_carry_rechecks_permission_archive_and_budgets(archive, monkeypatch):
-    record, open_access, store, _ = archive
-    text = b"substantive route evidence"
-    record("obs:correction", text)
+@pytest.mark.parametrize("capacity, count", [(8192, 2), (16384, 4), (32768, 6)])
+def test_working_set_byte_capacity_and_utf8(archive, monkeypatch, capacity, count):
+    record, open_access, _, _ = archive
+    monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", capacity)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_text = True
-    feedback = read(session, "obs:correction", 0, len(text))
-    session.delivered(feedback, "diagnosis:0")
-    before = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
-    windows = session.carried_windows(None, revalidate_archive=True)
-    assert windows[0]["text"] == text.decode()
-    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == before + len(text)
-    session.permits_raw = lambda *_: False
-    assert session.carried_windows(None, revalidate_archive=True) == []
-    session.permits_raw = None
-    raw_limit = session.budget.limits[BudgetResource.MODEL_RAW_BYTES]
-    session.budget.limits[BudgetResource.MODEL_RAW_BYTES] = session.budget.used[
-        BudgetResource.MODEL_RAW_BYTES
+    session.carry_delivered_windows = True
+    for index in range(6):
+        data = (f"{index}é" + "a").encode() * 1024
+        oid = f"obs:{index}"
+        record(oid, data)
+        feedback = read(session, oid, 0, len(data))
+        session.delivered(feedback, f"diag:{index}")
+    windows = session.carried_windows(None)
+    assert [row["observation_id"] for row in windows] == [
+        f"obs:{index}" for index in range(5, 5 - count, -1)
     ]
-    assert session.carried_windows(None, revalidate_archive=True) == []
-    session.budget.limits[BudgetResource.MODEL_RAW_BYTES] = raw_limit
-    session.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES] = session.budget.used[
-        BudgetResource.ARCHIVE_SCAN_BYTES
-    ]
-    assert session.carried_windows(None, revalidate_archive=True) == []
-    session.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES] += len(text)
+    assert sum(len(row["text"].encode()) for row in windows) == 4096 * count
+    quota = BudgetResource.MODEL_RAW_BYTES
+    session.budget.limits[quota] = count * 4096
+    session.dispatch_working_set("dispatch", None, windows)
+    assert session.carried_windows(None) == []
+    assert session.budget.used[quota] == count * 4096
+
+
+@pytest.mark.parametrize("length", [2048, 2049, 2832, 4096])
+def test_working_set_has_no_per_window_carry_threshold(archive, length):
+    record, open_access, _, _ = archive
+    data = b"x" * length
+    row = record("obs:sized", data)
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_windows = True
+    feedback = read(session, row.observation_id, 0, length)
+    session.delivered(feedback, "first")
+    [window] = session.carried_windows(None)
+    assert (window["start_byte"], window["end_byte"]) == (0, length)
+    assert window["slice_digest"] == sha256(data).hexdigest()
+
+
+def test_working_set_exact_duplicates_and_union_coverage(archive, monkeypatch):
+    record, open_access, _, _ = archive
+    record("obs:ranges", b"abcdefghijklmnopqrstuv")
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_windows = True
+    monkeypatch.setattr(evidence_access, "WORKING_SET_LOCATORS", 3)
+    for index, (start, end) in enumerate(((0, 4), (8, 12), (0, 4), (3, 9), (2, 10))):
+        feedback = read(session, "obs:ranges", start, end)
+        if index == 2:
+            assert (0, 4) not in {
+                (row["start_byte"], row["end_byte"]) for row in session.carried_windows(feedback)
+            }
+            assert [(row["start_byte"], row["end_byte"])
+                    for row in session.carried_windows(feedback)] == [(8, 12)]
+        session.delivered(feedback, f"diag:{index}")
+    deliveries = [row["payload"] for row in session.trace.events
+                  if row["kind"] == "evidence_window_delivered"]
+    assert [row["new_coverage_bytes"] for row in deliveries] == [4, 4, 0, 4, 0]
+    assert len(session._recent_windows) == 3
+    assert len(session.receipts) == 5
+    assert all(sha256(row["text"].encode()).hexdigest() == row["slice_digest"]
+               for row in session.carried_windows(None))
+
+
+def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatch):
     from anthill.contracts.errors import ContractViolation
 
-    def corrupt(*args, **kwargs):
-        raise ContractViolation("RAW_OUTPUT_CORRUPT")
+    record, open_access, store, _ = archive
+    text = b"substantive route evidence"
+    record("obs:valid", text)
+    record("obs:revoked", text + b"!")
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_windows = True
+    for oid in ("obs:valid", "obs:revoked"):
+        feedback = read(session, oid, 0, len(text))
+        prepared = session.prepare_delivery(feedback, oid)
+        session.delivered(prepared, oid)
+    before = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
+    windows = session.carried_windows(None)
+    assert len(windows) == 2
+    after = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
+    assert after - before == 2 * len(text) + 1
+
+    session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
+    assert [row["observation_id"] for row in session.carried_windows(None)] == ["obs:valid"]
+    assert not session.delivered_answer_receipts("obs:revoked")
+    session.permits_raw = None
+    raw = BudgetResource.MODEL_RAW_BYTES
+    prepared = session.carried_windows(None)
+    session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
+    with pytest.raises(PermissionDenied, match="RAW_CAPTURE_OUTSIDE_ASSIGNMENT"):
+        session.dispatch_working_set("revoked-after-preparation", None, prepared)
+    assert session.budget.used.get(raw, 0) == 0
+    session.permits_raw = None
+    session.budget.limits[raw] = 0
+    assert session.carried_windows(None) == []
+    session.budget.limits[raw] = ACCESS_LIMITS[raw]
+    scan = BudgetResource.ARCHIVE_SCAN_BYTES
+    session.budget.limits[scan] = session.budget.used[scan]
+    assert session.carried_windows(None) == []
+    session.budget.limits[scan] = ACCESS_LIMITS[scan]
+    read_output = store.read_raw_output
+
+    def corrupt(case, observation_id, stream, **options):
+        if observation_id == "obs:revoked":
+            raise ContractViolation("RAW_OUTPUT_CORRUPT")
+        return read_output(case, observation_id, stream, **options)
 
     monkeypatch.setattr(store, "read_raw_output", corrupt)
-    assert session.carried_windows(None, revalidate_archive=True) == []
+    assert [row["observation_id"] for row in session.carried_windows(None)] == ["obs:valid"]
+    assert not session.delivered_answer_receipts("obs:revoked")
+    assert any(row["payload"].get("code") == "RAW_OUTPUT_CORRUPT"
+               for row in session.trace.events if row["kind"] == "evidence_carry_revalidated")
 
 
 def test_detached_feedback_preserves_each_window_until_delivery(archive):
@@ -315,6 +401,7 @@ def test_invalid_utf8_structure_pages_do_not_skip_or_grant_receipts(archive):
 def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     from hashlib import sha256
     from json import dumps
+
     from anthill.contracts.evidence_access import EvidenceSpan
 
     record, open_access, store, case = archive
@@ -351,6 +438,7 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
 def test_conflicting_legacy_span_source_is_rejected(archive):
     from hashlib import sha256
     from json import dumps
+
     from anthill.contracts.evidence_access import EvidenceSpan
 
     record, open_access, store, case = archive
@@ -510,15 +598,17 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     session = open_access(actor="assignment:one")
     other = open_access(actor="assignment:two")
     feedback = read(session, source.observation_id, 0, 22)
-    first = session.prepare_delivery(feedback, "llm:failed", False)
+    first = session.prepare_delivery(feedback, "llm:failed")
     assert first["windows"][0]["epoch_match"] == "HISTORICAL"
     receipt = first["windows"][0]["receipt_id"]
     assert receipt not in session.receipts
     used = session.budget.used[BudgetResource.EVIDENCE_ACCESS]
     session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = used
 
-    redelivery = session.prepare_delivery(feedback, "llm:success", True)
-    session.dispatch_redelivery("llm:success")
+    session.dispatch_working_set("llm:failed", first, [])
+    redelivery = session.prepare_delivery(feedback, "llm:success")
+    session.dispatch_working_set("llm:success", redelivery, [])
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == 2 * len(b"valid historical bytes")
     assert redelivery["windows"] == first["windows"]
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == used
     session.delivered(redelivery, "llm:success")
@@ -579,3 +669,48 @@ def test_identical_window_bytes_are_new_for_each_observation_until_delivered(arc
     receipts = list(session.receipts.values())
     assert len(receipts) == 2 and receipts[0].slice_digest == receipts[1].slice_digest
     assert receipts[0].observation_id != receipts[1].observation_id
+
+
+def test_working_set_cannot_carry_between_assignments_or_cases(archive):
+    record, open_access, store, case = archive
+    row = record("obs:shared", b"shared archive observation")
+    first = open_access(actor="assignment:one")
+    second = open_access(actor="assignment:two")
+    for access in (first, second):
+        access.epochs = ContextEpochs(config_epoch="old")
+        access.carry_delivered_windows = True
+    feedback = read(first, row.observation_id, 0, 24)
+    first.dispatch_working_set("first", feedback, [])
+    first.delivered(feedback, "first")
+    [window] = first.carried_windows(None)
+    assert not second.carried_windows(None)
+    assert not second.delivered_answer_receipts(window["receipt_id"])
+    other = read(second, row.observation_id, 0, 24)
+    second.dispatch_working_set("second", other, [])
+    second.delivered(other, "second")
+    [own_window] = second.carried_windows(None)
+    assert own_window["slice_digest"] == window["slice_digest"]
+    assert own_window["receipt_id"] != window["receipt_id"]
+
+    another_case = case.model_copy(update={"case_id": "case:another"})
+    with store.transaction() as tx:
+        tx.create(another_case)
+    first.case = lambda: another_case
+    assert first.carried_windows(None) == []
+    assert not first.delivered_answer_receipts(window["receipt_id"])
+
+
+def test_working_set_preserves_each_authorized_stream_without_granting_answer_basis(archive):
+    record, open_access, _, _ = archive
+    row = record("obs:streams", b"route selected", stderr=b"operator notice")
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    access.carry_delivered_windows = True
+    for stream in ("stdout", "stderr"):
+        feedback = perform(access, operation="read", observation_ids=[row.observation_id],
+                           stream=stream, byte_range=(0, 12))
+        access.dispatch_working_set(stream, feedback, [])
+        access.delivered(feedback, stream)
+    windows = access.carried_windows(None)
+    assert [window["stream"] for window in windows] == ["stderr", "stdout"]
+    assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[1]['receipt_id']}",)

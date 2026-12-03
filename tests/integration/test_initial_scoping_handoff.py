@@ -830,12 +830,13 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
 
 async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkeypatch, fake_docker):
     import sqlite3
+
     from anthill.case.evidence_access import EvidenceAccess
 
     original = EvidenceAccess.revalidate_detached
     checked = []
 
-    def change_before_validation(access, state):
+    def change_before_validation(access, state, *args):
         if access.actor.startswith("diagnosis.general:"):
             observation_id = state[2][1].root.observation_ids[0]
             with access.store.transaction(write=False) as tx:
@@ -845,10 +846,10 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
             with sqlite3.connect(access.store.path) as db:
                 db.execute("UPDATE observations SET payload = ? WHERE case_id = ? AND observation_id = ?",
                            (changed.model_dump_json(), observation.case_id, observation_id))
-            result = original(access, state)
+            result = original(access, state, *args)
             checked.append(result)
             return result
-        return original(access, state)
+        return original(access, state, *args)
 
     monkeypatch.setattr(EvidenceAccess, "revalidate_detached", change_before_validation)
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])

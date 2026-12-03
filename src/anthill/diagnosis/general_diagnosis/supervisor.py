@@ -764,10 +764,8 @@ class GeneralDiagnosisAgent:
         delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
-        evidence_retry: Callable[[dict, str], dict] | None = None,
-        carry_evidence: Callable[
-            [dict[str, JsonValue] | None, str, ContextPack, bool], list[dict[str, JsonValue]]
-        ] = lambda *_: [],
+        evidence_prepare: Callable[[dict, str, Callable[[dict], bool]], dict] | None = None,
+        evidence_dispatch: Callable[[dict, str], None] = lambda *_: None,
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
@@ -908,13 +906,8 @@ class GeneralDiagnosisAgent:
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
-                carried = carry_evidence(
-                    evidence_feedback, invocation, pack,
-                    bool(correction and native_exchange),
-                )
                 payload = {
                         "decision_input": decision_input(pack),
-                        **({"previously_delivered_windows": carried} if carried else {}),
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,
@@ -943,14 +936,26 @@ class GeneralDiagnosisAgent:
                 managed = getattr(self._model, "manages_model_delivery", False)
 
                 def retry(wire: object, attempt: int) -> object:
-                    assert evidence_retry is not None
-                    retry_id = f"{invocation}:retry:{attempt}"
-                    delivery.invocation = retry_id
+                    delivery.invocation = f"{invocation}:retry:{attempt}"
+                    return wire
+
+                def prepare(wire: object, fits: Callable[[object], bool]) -> object:
+                    assert evidence_prepare is not None
                     if isinstance(wire, list):
-                        current = evidence_retry(loads(wire[-1]["content"]), retry_id)
-                        return [*wire[:-1], {**wire[-1], "content": dumps(project(current))}]
+                        from pydantic_core import to_json
+
+                        def encode(current: dict) -> list:
+                            return [*wire[:-1], {**wire[-1], "content": to_json(project(current)).decode()}]
+
+                        current = evidence_prepare(
+                            loads(wire[-1]["content"]), delivery.invocation,
+                            lambda candidate: fits(encode(candidate)),
+                        )
+                        return encode(current)
                     assert isinstance(wire, dict)
-                    return project(evidence_retry(wire, retry_id))
+                    return project(evidence_prepare(
+                        wire, delivery.invocation, lambda candidate: fits(project(candidate)),
+                    ))
 
                 def confirm(current: dict, _results: tuple[dict, ...], call_id: str) -> None:
                     nonlocal feedback
@@ -962,7 +967,9 @@ class GeneralDiagnosisAgent:
 
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
-                    retry=retry if evidence_retry is not None else None,
+                    retry=retry if evidence_prepare is not None else None,
+                    prepare=prepare if evidence_prepare is not None else None,
+                    on_dispatch=lambda current, _results, call_id: evidence_dispatch(current, call_id),
                 )
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
@@ -990,6 +997,9 @@ class GeneralDiagnosisAgent:
                         )
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
+                    if not managed and delivery.prepare is not None:
+                        messages = delivery.prepare(messages, lambda _: True)
+                        delivery.dispatch(messages)
                     message = await invoke_with_delivery(
                         self._model.propose_tools(
                             "diagnosis.general", self._instructions, messages, tools,
@@ -1029,6 +1039,10 @@ class GeneralDiagnosisAgent:
                         *(tool_result(row["call_id"], row) for row in skipped),
                     ]
                 else:
+                    if not managed and delivery.prepare is not None:
+                        from pydantic_core import to_json
+                        payload = delivery.prepare(payload, lambda _: True)
+                        delivery.dispatch([{"role": "user", "content": to_json(payload)}])
                     turn = await invoke_with_delivery(
                         self._model.propose(
                             "diagnosis.general", self._instructions, payload, DiagnosisProposal,

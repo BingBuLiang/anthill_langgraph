@@ -51,6 +51,12 @@ class ModelDelivery:
     max_retries: int | None = None
     charge: Callable[[], None] | None = None
     confirmed: bool = False
+    prepare: Callable[[object, Callable[[object], bool]], object] | None = None
+    on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
+
+    def dispatch(self, messages: Sequence[dict]) -> None:
+        if self.on_dispatch is not None:
+            self.on_dispatch(*request_material(messages), self.invocation)
 
     def acknowledge(self, messages: Sequence[dict]) -> None:
         if not self.confirmed:

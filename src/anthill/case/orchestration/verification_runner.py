@@ -807,7 +807,7 @@ class _VerificationAssignmentSession:
         self.verifier_access = session.local_access(
             self.verifier_actor,
             self.verifier_seconds,
-            carry_delivered_text=True,
+            carry_delivered_windows=True,
             access_budget=self.host.access_budget(self.assignment, ACCESS_LIMITS)
             if session.store
             else None,
@@ -895,22 +895,21 @@ class _VerificationAssignmentSession:
             else lambda: None,
             evidence_delivered=self.note_verifier_delivery,
             carried_windows=(
-                self.verifier_access.carried_windows
-                if self.verifier_access is not None
-                else lambda _: []
-            ),
-            charge_carried_windows=(
-                self.verifier_access.dispatch_carried_windows
-                if self.verifier_access
-                else lambda *_: None
+                lambda feedback: self.verifier_access.carried_windows(
+                    feedback, priority={
+                        row.observation_id for row in self.context.evidence_summary
+                        if row.evidence_id in self.goal.evidence_refs
+                    },
+                ) if self.verifier_access else []
             ),
             evidence_prepare=(
-                self.verifier_access.prepare_delivery
-                if self.verifier_access
-                else lambda feedback, *_: feedback
+                lambda feedback, invocation: self.verifier_access.bound_feedback(
+                    self.verifier_access.prepare_delivery(feedback, invocation),
+                    set(), self.verifier_access.raw_turn_capacity(),
+                ) if self.verifier_access else feedback
             ),
             evidence_dispatch=(
-                self.verifier_access.dispatch_redelivery if self.verifier_access else lambda _: None
+                self.verifier_access.dispatch_working_set if self.verifier_access else lambda *_: None
             ),
             evidence_cleanup=discard_feedback,
             refresh_context=self.verifier_pack,
@@ -1261,6 +1260,7 @@ class _VerificationAssignmentSession:
             if ref := self.verifier_access.delivered_inspected_evidence(feedback):
                 self.delivered_verifier_evidence.add(ref)
             windows = list(payload.get("previously_delivered_windows", ()))
+            self.verifier_access.confirm_carried_windows(invocation, windows)
             if isinstance(feedback, dict):
                 windows.extend(feedback.get("windows", ()))
             self.verifier_material_in_context.update(
