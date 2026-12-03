@@ -42,6 +42,7 @@ class ScopingToolAvailability:
     skills_available: bool = False
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
+    hypothesis_refs: frozenset[str] | None = None
 
 
 _TOOLS: dict[str, tuple[str, type[BaseModel], str]] = {
@@ -71,6 +72,17 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
+def _bound_hypotheses(properties: dict, refs: frozenset[str] | None) -> None:
+    if refs is None or "hypothesis_refs" not in properties:
+        return
+    field = properties["hypothesis_refs"]
+    if refs:
+        field.setdefault("items", {})["enum"] = sorted(refs)
+    else:
+        field["maxItems"] = 0
+    field["description"] = "Use only visible hypothesis references; leave empty when none exist."
+
+
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -85,6 +97,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
                 devices = {device: ops for device, ops in availability.device_operations.items() if ops}
                 properties["operation"]["enum"] = sorted(set().union(*devices.values()))
                 properties["device"]["enum"] = sorted(devices)
+                _bound_hypotheses(properties, availability.hypothesis_refs)
             definitions.append(tool)
             continue
         schema = function_tool(name, model, description, "kind")["function"]["parameters"]
@@ -94,6 +107,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
                 devices = {device: ops for device, ops in devices.items()
                            if device in availability.cli_devices}
             schema["properties"]["device"]["enum"] = sorted(devices)
+            _bound_hypotheses(schema["properties"], availability.hypothesis_refs)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": compact_schema(schema),
         }})

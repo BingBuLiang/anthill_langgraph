@@ -1064,7 +1064,7 @@ async def test_zero_remaining_reads_projects_each_scoping_return(
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=4)
     [committed] = event_rows(result, "scoping_result")
     assert committed["physical_reads"] == 0
-    assert committed["outcome"] == ("BLOCKED" if basis == "advice" else "PARTIAL")
+    assert committed["outcome"] == ("BLOCKED" if basis == "advice" else "ANSWERED")
     delivered = model.first_gda["context_pack"]["scoping_result"]
     assert delivered["summary"] == "CE investigation handoff."
     assert delivered["suggested_next_steps"] == ["Verify the direction of route exchange."]

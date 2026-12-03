@@ -74,7 +74,7 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
         self, *, platform: str | None, command: str, device: str | None = None,
     ) -> CliAdmissionDecision:
         normalized = next(
-            (item for item in self.commands if command.casefold() == item.casefold()), None,
+            (item for item in self.commands_for(device) if command.casefold() == item.casefold()), None,
         )
         if normalized is None or (
             platform != PLATFORM and platform != f"ctbench-{normalized.split()[0]}"
@@ -94,7 +94,7 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
         )
 
     def commands_for(self, device: str | None) -> tuple[str, ...]:
-        return self.command_catalog.get((device or "").upper(), self.commands)
+        return self.command_catalog.get((device or "").upper(), ())
 
 
 def _interface_capture(text: str) -> tuple[str, int, int] | None:
@@ -132,6 +132,10 @@ class CTBenchSession:
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
     capability_probe_issues: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def supported_operations(self) -> frozenset[str]:
+        return frozenset({READ_CLI})
 
     @property
     def identity(self) -> str:

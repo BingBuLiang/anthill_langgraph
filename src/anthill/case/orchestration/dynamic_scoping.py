@@ -378,6 +378,8 @@ async def investigate_structure(
                     "remaining_seconds": max(0, seconds()),
                     "return_eligible_relation_refs": sorted(_eligible_relation_refs(context)),
                     "return_guidance": (
+                        "Read hypothesis_refs must cite only hypotheses in this Scoping context; "
+                        "leave them empty when none are available. "
                         "Use relation_refs for checked relations. Put reported topology in the summary as a lead. "
                         "If delivered configuration or raw spans suggest a relationship, submit a candidate "
                         "with its endpoints, cited sources and conditions even when no checked relation or "
@@ -400,6 +402,7 @@ async def investigate_structure(
                     evidence_available=accesses_left > 0,
                     relations_available=bool(access and getattr(access, "relations", None) is not None),
                     skills_available=True,
+                    hypothesis_refs=frozenset(row.ref for row in context.epistemic_state.hypotheses),
                 )
                 # Preserve the complete latest tool exchange, including parallel calls.
                 last_assistant = next(

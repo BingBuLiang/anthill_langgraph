@@ -82,6 +82,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     server = "GOOGLEWEBSERVER01"
     dispatched = []
     turns = []
+    scoping_turns = []
 
     async def replay(self, path, payload=None):
         if path == "/ip/health":
@@ -147,6 +148,25 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
             return await propose(self, role, _instructions, payload, Script)
         assert role == "diagnosis.scoping"
         assert not payload["context_pack"].get("knowledge_slices")
+        pack = payload["context_pack"]
+        assert pack["capability_transparency"]["adapter_can_read_operations"] == ["READ_CLI"]
+        assert pack["capability_transparency"]["policy_allowed_operations"] == ["READ_CLI"]
+        assert [row["operation"] for row in pack["available_capabilities"]] == ["READ_CLI"]
+        cli = next(t for t in tools if t["function"]["name"] == "read_cli")
+        assert cli["function"]["parameters"]["properties"]["hypothesis_refs"]["maxItems"] == 0
+        replay_view = pack["authorized_investigation"]["static_replay"]
+        assert "ip addr" in replay_view["commands_by_device"][client]
+        assert set(replay_view["commands_by_device"]) <= set(payload["authorized_boundary_devices"])
+        scoping_turns.append(payload)
+        if len(scoping_turns) == 1:
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"scoping-read-{len(scoping_turns)}", "type": "function", "function": {
+                    "name": "read_cli", "arguments": json.dumps({
+                        "device": client, "command": "ip addr", "purpose": "Inspect client",
+                        **({"hypothesis_refs": ["invented"]} if len(scoping_turns) == 1 else {}),
+                    }),
+                },
+            }]}
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": "scoping-result", "type": "function", "function": {
                 "name": "return_result", "arguments": json.dumps({
@@ -164,9 +184,11 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     assert await runner.run(
         args, case, tmp_path, {"OPENAI_API_KEY": "test"}, diagnose=True, repair=False,
     ) == 0
-    result = json.loads((tmp_path / "result.json").read_text())
+    result = json.loads((tmp_path / f"{tmp_path.name}.json").read_text())
     assert result["status"] == "ABSTAINED"
-    assert dispatched == [(client, "ip route"), (server, "ip addr"), (server, "ip route")]
+    assert dispatched == [(client, "ip addr"), (client, "ip route"), (server, "ip addr"), (server, "ip route")]
+    assert any(row["kind"] == "scoping_read_admitted" for row in result["diagnosis_trace"])
+    assert any(row["kind"] == "scoping_initial_read_refs_discarded" for row in result["diagnosis_trace"])
     corrections = [t["admission_feedback"] for t in turns if t["admission_feedback"]]
     assert "INVESTIGATION_SWITCH_DEVICE_REQUIRED" in [row["code"] for row in corrections]
     records = turns[-1]["decision_input"]["stalled_investigations"]["actions"]

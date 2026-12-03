@@ -199,9 +199,9 @@ class ReadPermissionPolicy:
             raise ContractViolation("config section must be a string")
         if section in task.denied_config_sections:
             raise PermissionDenied(f"config section denied by task: {section}")
-        if structured_config and section not in task.allowed_config_sections:
+        if section not in task.allowed_config_sections:
             raise PermissionDenied(f"config section not allowed by task: {section}")
         if section in self._denied_sections:
             raise PermissionDenied(f"config section denied by policy: {section}")
-        if structured_config and section not in self._allowed_sections:
+        if section not in self._allowed_sections:
             raise PermissionDenied(f"config section not allowed by policy: {section}")

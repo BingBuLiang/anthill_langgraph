@@ -331,8 +331,8 @@ def test_negative_retries_are_rejected() -> None:
 @pytest.mark.parametrize(("responses", "decisions"), [
     (
         [
-            {"action": {"kind": "EVALUATE"}},
-            {"action": {"kind": "EVALUATE", "assessments": [{"statement": "Missing judgment."}]}},
+            {"action": {"kind": "EVALUATE", "unknown_field": "invalid"}},
+            {"action": {"kind": "EVALUATE", "claims": "invalid"}},
             {"action": {"kind": "STOP", "reason": "Legal stop."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],

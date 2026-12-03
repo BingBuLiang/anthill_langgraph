@@ -162,6 +162,9 @@ class ScopingRunner:
         )
         allowed = session.case.task.allowed_operations - session.case.task.denied_operations
         readable_operations = allowed & (session.capabilities.operations | {READ_CLI})
+        supported = getattr(getattr(self.projector.probe_gw, "_adapter", None), "supported_operations", None)
+        if supported is not None:
+            readable_operations &= supported
         can_read = (
             self.initial_limits.max_reads > 0
             and session.budget.available(BudgetResource.NETWORK_READ)
@@ -646,6 +649,9 @@ class _ScopingPass:
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session
         allowed = session.case.task.allowed_operations - session.case.task.denied_operations
+        supported = getattr(getattr(self.runner.projector.probe_gw, "_adapter", None), "supported_operations", None)
+        if supported is not None:
+            allowed &= supported
         if self.parent is not None:
             allowed &= self.parent[0].observation_operations & {
                 READ_LLDP_NEIGHBORS, READ_BGP_PEER, READ_BGP_PEER_STATUS, READ_VRRP_STATUS,
@@ -686,6 +692,9 @@ class _ScopingPass:
         )
         state = context.epistemic_state
         executable = self.read_operations()
+        replay = self.runner.projector.replay_commands(
+            {device for device, ops in executable.items() if READ_CLI in ops}, cli_allowed=True,
+        )
         return context.model_copy(
             update={
                 "epistemic_state": state.model_copy(
@@ -707,6 +716,7 @@ class _ScopingPass:
                     if any(row.operation in operations for operations in executable.values())
                 ),
                 "authorized_investigation": {
+                    **({"static_replay": replay} if replay is not None else {}),
                     "network_read_operations_by_device": executable,
                     "network_view_capabilities": session.network_view_capabilities(self.permits_observation),
                     "allowed_config_sections": sorted(session.case.task.allowed_config_sections),
@@ -721,6 +731,13 @@ class _ScopingPass:
         allow_new_read: bool,
     ) -> tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]:
         session = self.runner.session
+        if self.goal.mode == "INITIAL_SCOPE" and self.parent is None and read.hypothesis_refs:
+            # Initial exploration has no hypothesis authority. Treat model-supplied
+            # labels as untrusted commentary rather than binding them to a read.
+            self.audit("scoping_initial_read_refs_discarded", {
+                "count": len(read.hypothesis_refs),
+            })
+            read = read.model_copy(update={"hypothesis_refs": ()})
         context = self.child_pack()
         evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
         try:

@@ -766,7 +766,7 @@ class GeneralDiagnosisAgent:
         evidence_delivered: Callable[[object, str], None] = lambda *_: None,
         evidence_retry: Callable[[dict, str], dict] | None = None,
         carry_evidence: Callable[
-            [dict[str, JsonValue] | None, str, ContextPack], list[dict[str, JsonValue]]
+            [dict[str, JsonValue] | None, str, ContextPack, bool], list[dict[str, JsonValue]]
         ] = lambda *_: [],
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
@@ -908,7 +908,10 @@ class GeneralDiagnosisAgent:
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
-                carried = carry_evidence(evidence_feedback, invocation, pack)
+                carried = carry_evidence(
+                    evidence_feedback, invocation, pack,
+                    bool(correction and native_exchange),
+                )
                 payload = {
                         "decision_input": decision_input(pack),
                         **({"previously_delivered_windows": carried} if carried else {}),

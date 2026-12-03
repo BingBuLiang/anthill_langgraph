@@ -1819,7 +1819,13 @@ class TurnAdmissionService:
             feedback = access.prepare_delivery(feedback, invocation, True)
             access.dispatch_redelivery(invocation)
             wire["evidence_access_feedback"] = feedback
-        windows = access.carried_windows(feedback, require_distinct_devices=True)
+        protocol_correction = bool(
+            payload.get("admission_correction") and payload.get("previously_delivered_windows")
+        )
+        windows = access.carried_windows(
+            feedback, require_distinct_devices=not protocol_correction,
+            revalidate_archive=protocol_correction,
+        )
         access.dispatch_carried_windows(invocation, windows)
         self.handoff_states = [
             access.revalidate_detached(state, f"{invocation}:handoff:{index}", redelivery=True)
@@ -1836,11 +1842,15 @@ class TurnAdmissionService:
         feedback: dict[str, JsonValue] | None,
         invocation: str,
         context: ContextPack,
+        protocol_correction: bool = False,
     ) -> list[dict[str, JsonValue]]:
         session = self.session
         if session.access is None or session.read_seconds() <= 0:
             return []
-        windows = session.access.carried_windows(feedback, require_distinct_devices=True)
+        windows = session.access.carried_windows(
+            feedback, require_distinct_devices=not protocol_correction,
+            revalidate_archive=protocol_correction,
+        )
         session.access.dispatch_carried_windows(invocation, windows)
         # Do not overwrite a pending model-requested evidence response. Each handoff
         # read is independently acquired by the general actor and acknowledged only

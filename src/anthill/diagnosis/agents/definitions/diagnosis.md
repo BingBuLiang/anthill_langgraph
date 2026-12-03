@@ -40,9 +40,11 @@ scope, or provenance is necessary for a new inference or configuration-level loc
 summaries may point to original material that still needs delivery. Inspect again when a specific
 unresolved question requires it. When calling `VERIFY_OPEN`, ask one
 question whose answer could distinguish competing mechanisms or resolve a condition that affects the
-decision. Align the question, exact targets, and expected decision impact. Explain which hypothesis
-or localization could change. Delegate a bounded question that the remaining calls can address. A
-small assignment can assess existing material or one unresolved condition.
+decision. Align the question, exact targets, and expected decision impact. If the question uses a
+comparison, identify both the target and the control in the requested scope and ensure the comparison
+can answer the stated question. Explain which hypothesis or localization could change. Delegate a
+bounded question that the remaining calls can address. A small assignment can assess existing
+material or one unresolved condition.
 
 Leave claim discovery, condition analysis, evidence acquisition, and counterevidence exploration for the delegated proposition to Hypothesis Verification. Do not perform its investigation yourself or prescribe its investigation steps.
 

@@ -365,6 +365,77 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
     assert not budget["pending_leases"]
 
 
+@pytest.mark.parametrize("role", ["general", "verifier"])
+@pytest.mark.parametrize("variant", ["cli_first", "skill_first", "cli_denied", "bad_cli", "bad_skill", "strict"])
+async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, variant):
+    gda = hva = 0
+    exchange = []
+    cli = {"request": {"device": "CE", "command": "show ip ospf neighbor json", "purpose": "Inspect neighbors"}}
+    skill = {"query": "ospf", "purpose": "Find relevant guidance"}
+    if variant == "cli_denied":
+        cli["request"]["command"] = "configure terminal"
+    if variant == "bad_cli":
+        cli["request"].pop("command")
+    if variant == "bad_skill":
+        skill.pop("query")
+    first, second = (("load_skill", skill), ("read_cli", cli)) if variant in {
+        "skill_first", "bad_cli"
+    } else (("read_cli", cli), ("load_skill", skill))
+
+    def provider(request):
+        nonlocal gda, hva
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        verifier = messages[0]["content"].startswith("# Hypothesis Verification Agent")
+        if verifier:
+            hva += 1
+            step = hva
+        else:
+            gda += 1
+            step = gda
+        if (role == "verifier") == verifier:
+            if step == 1:
+                return tools_reply(*first, second, ("read_network", READ_ROUTE))
+            results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            exchange.extend(results)
+            return tools_reply("report" if verifier else "abstain", {"reason": "Stop."})
+        if gda == 1:
+            return _hypothesis()
+        if gda == 2:
+            return _goal()
+        return tools_reply("abstain", {"reason": "Stop."})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, first_action_batch=variant != "strict",
+        base_url="https://api.openai.com/v1",
+    )
+    assert result.status is CaseStatus.ABSTAINED, (result.rendered_answer, result.diagnosis_trace[-10:])
+    batches = events(result, "native_tool_batch")
+    if variant in {"cli_first", "skill_first", "cli_denied"}:
+        [batch] = batches
+        assert batch["role"] == f"diagnosis.{role}"
+        assert [row["call_id"] for row in batch["skipped"]] == ["call-1", "call-2"]
+    else:
+        assert not batches
+    recovered = recover_diagnosis_trace(store, result.case_id)
+    budget = recovered["budgets"]["VERIFICATION"]
+    assert len(exchange) == 3
+    if variant in {"bad_cli", "bad_skill", "strict"}:
+        code = "SINGLE_ACTION_REQUIRED" if variant == "strict" else "INVALID_TOOL_ARGUMENTS"
+        assert all(row["status"] == "REJECTED" and row["code"] == code for row in exchange)
+    else:
+        assert all(row["status"] == "SKIPPED" and row["code"] == "FIRST_ACTION_ONLY"
+                   and row["executed"] is False for row in exchange[1:])
+        assert exchange[0]["status"].upper() == (
+            "REJECTED" if variant == "cli_denied" or (role == "verifier" and variant == "cli_first")
+            else "EXECUTED" if role == "verifier" else "ADMITTED"
+        ), exchange[0]
+    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "cli_first" and role == "general")
+    assert not budget["pending_leases"]
+
+
 async def test_rivals_are_atomic_and_correction_lists_legal_refs(tmp_path, monkeypatch):
     gda = 0
 

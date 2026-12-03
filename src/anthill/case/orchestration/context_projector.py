@@ -28,6 +28,7 @@ from anthill.case.orchestration.verification_host import (
 from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
+    CapabilitySummary,
     ContextPack,
     ContextPackFocus,
     CriticalUnknownStateSummary,
@@ -692,6 +693,28 @@ class DiagnosisContextProjector:
             }
         )
 
+    def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
+        adapter = getattr(self.probe_gw, "_adapter", None)
+        catalog = getattr(adapter, "command_catalog", None)
+        if catalog is None:
+            return None
+        eligible = sorted(
+            device for device in devices
+            if cli_allowed and self.session.case.task.can_read(device)
+            and device in self.session.inventory.devices and device in catalog
+        )
+        selected = eligible[:12]
+        commands = {device: list(catalog[device][:32]) for device in selected}
+        return {
+            "commands_by_device": commands,
+            "omitted_devices": len(eligible) - len(selected),
+            "omitted_commands_by_device": {
+                device: len(catalog[device]) - len(commands[device]) for device in selected
+                if len(catalog[device]) > len(commands[device])
+            },
+            "description": "Exact static replay commands; omission does not imply unavailable.",
+        }
+
     def pack(
         self,
         goal: ScopingGoal | None = None,
@@ -863,6 +886,26 @@ class DiagnosisContextProjector:
             key=lambda name: (name not in focused_devices, name),
         )[: focus.max_items]
         per_device_platform = getattr(self.probe_gw, "_device_platforms", {})
+        supported = getattr(getattr(self.probe_gw, "_adapter", None), "supported_operations", None)
+        replay = None
+        if supported is not None:
+            supported = frozenset(supported)
+            allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
+            replay = self.replay_commands(
+                set(visible_devices) & set((scope or session.scope).observation_targets),
+                cli_allowed=READ_CLI in allowed,
+            )
+            summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
+            if READ_CLI in allowed:
+                summaries += (CapabilitySummary(operation=READ_CLI, discovery_intents=(),
+                                                required_parameters=("command",)),)
+            result = result.model_copy(update={
+                "available_capabilities": summaries,
+                "capability_transparency": result.capability_transparency.model_copy(update={
+                    "adapter_can_read_operations": tuple(sorted(supported)),
+                    "policy_allowed_operations": tuple(sorted(allowed)),
+                }),
+            })
         return result.model_copy(
             update={
                 "question": session.case.task.question,
@@ -909,6 +952,7 @@ class DiagnosisContextProjector:
                 if goal is None
                 else None,
                 "authorized_investigation": {
+                    **({"static_replay": replay} if replay is not None else {}),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                     "readable_devices": sorted(
                         session.case.task.readable_devices - session.case.task.denied_read_devices

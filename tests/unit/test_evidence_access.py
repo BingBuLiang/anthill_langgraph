@@ -121,6 +121,42 @@ def test_carried_full_delivered_windows_are_bounded_and_revalidated(archive):
     assert session.carried_windows(None) == []
 
 
+def test_correction_carry_rechecks_permission_archive_and_budgets(archive, monkeypatch):
+    record, open_access, store, _ = archive
+    text = b"substantive route evidence"
+    record("obs:correction", text)
+    session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.carry_delivered_text = True
+    feedback = read(session, "obs:correction", 0, len(text))
+    session.delivered(feedback, "diagnosis:0")
+    before = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
+    windows = session.carried_windows(None, revalidate_archive=True)
+    assert windows[0]["text"] == text.decode()
+    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == before + len(text)
+    session.permits_raw = lambda *_: False
+    assert session.carried_windows(None, revalidate_archive=True) == []
+    session.permits_raw = None
+    raw_limit = session.budget.limits[BudgetResource.MODEL_RAW_BYTES]
+    session.budget.limits[BudgetResource.MODEL_RAW_BYTES] = session.budget.used[
+        BudgetResource.MODEL_RAW_BYTES
+    ]
+    assert session.carried_windows(None, revalidate_archive=True) == []
+    session.budget.limits[BudgetResource.MODEL_RAW_BYTES] = raw_limit
+    session.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES] = session.budget.used[
+        BudgetResource.ARCHIVE_SCAN_BYTES
+    ]
+    assert session.carried_windows(None, revalidate_archive=True) == []
+    session.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES] += len(text)
+    from anthill.contracts.errors import ContractViolation
+
+    def corrupt(*args, **kwargs):
+        raise ContractViolation("RAW_OUTPUT_CORRUPT")
+
+    monkeypatch.setattr(store, "read_raw_output", corrupt)
+    assert session.carried_windows(None, revalidate_archive=True) == []
+
+
 def test_detached_feedback_preserves_each_window_until_delivery(archive):
     record, open_access, _, _ = archive
     record("obs:first", b"first substantive result")

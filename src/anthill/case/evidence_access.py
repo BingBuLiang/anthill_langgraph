@@ -465,6 +465,7 @@ class EvidenceAccess:
 
     def carried_windows(
         self, feedback: dict[str, JsonValue] | None, *, require_distinct_devices: bool = False,
+        revalidate_archive: bool = False,
     ) -> list[dict[str, JsonValue]]:
         """Include recent delivered excerpts from distinct sources under the raw byte limit."""
         supplied = (feedback or {}).get("windows", [])
@@ -500,6 +501,39 @@ class EvidenceAccess:
             text = self._delivered_text.get(identity)
             if text is None or source in seen or len(text.encode()) > capacity:
                 continue
+            if revalidate_archive:
+                receipt = self.receipts[identity]
+                if receipt.raw_ref.captured_bytes > self.available(
+                    BudgetResource.ARCHIVE_SCAN_BYTES
+                ):
+                    continue
+                call = "carry-scan:" + uuid4().hex
+                quota = {BudgetResource.ARCHIVE_SCAN_BYTES: receipt.raw_ref.captured_bytes}
+                spent: dict[BudgetResource, int] = {}
+                try:
+                    self.budget.reserve(call, quota)
+                except BudgetExceeded:
+                    continue
+                try:
+                    def account(count: int, ledger: dict[BudgetResource, int] = spent) -> None:
+                        ledger[BudgetResource.ARCHIVE_SCAN_BYTES] = count
+
+                    window = self.store.read_raw_output(
+                        self.case(), receipt.observation_id, receipt.stream,
+                        byte_range=(receipt.start, receipt.end), account=account,
+                    )
+                    if (window.ref != receipt.raw_ref
+                            or sha256(window.data).hexdigest() != receipt.slice_digest
+                            or window.data != text.encode()):
+                        continue
+                except _ACCESS_ERRORS:
+                    continue
+                finally:
+                    self.budget.commit(call, spent)
+                    self.trace.append("evidence_carry_revalidated", {
+                        "actor": self.actor, "receipt_id": identity,
+                        "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
+                    }, commit=self.persist_budget)
             windows.append({**locator, "text": text})
             seen.add(source)
             capacity -= len(text.encode())

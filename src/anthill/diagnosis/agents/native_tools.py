@@ -180,7 +180,7 @@ def exposed_tools(tools: list[dict]) -> set[str]:
     return {tool["function"]["name"] for tool in tools}
 
 
-_BATCH_READ_TOOLS = {"read_network", "inspect_evidence", "query_topology"}
+_BATCH_READ_TOOLS = {"read_network", "read_cli", "load_skill", "inspect_evidence", "query_topology"}
 _BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
 _BATCH_HYPOTHESIS_THEN_VERIFY = ("update_hypotheses", "verify_open")
 

@@ -299,7 +299,7 @@ async def run(
             else None
         )
         result = result.model_copy(update={"rendered_answer": answer})
-        (directory / "result.json").write_text(
+        (directory / f"{directory.name}.json").write_text(
             result.model_dump_json(indent=2) + "\n", encoding="utf-8",
         )
         print(f"case_id={result.case_id} status={result.status.value}", flush=True)

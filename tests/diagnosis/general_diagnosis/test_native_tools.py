@@ -65,7 +65,7 @@ def test_exposure_and_single_action_are_enforced():
     with pytest.raises(ModelCallFailed) as exc:
         diagnosis_native_action(message, tools)
     assert exc.value.detail[0]["error_type"] == "SINGLE_ACTION_REQUIRED"
-    assert "exactly one diagnosis tool" in exc.value.detail[0]["message"]
+    assert "Choose one diagnosis tool" in exc.value.detail[0]["message"]
 
 
 def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
@@ -214,7 +214,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     payload = json.loads(conversations[1][-1]["content"])
     detail = payload["admission_correction"]["detail"][0]
     assert detail["error_type"] == "SINGLE_ACTION_REQUIRED"
-    assert "exactly one diagnosis tool" in detail["message"]
+    assert "Choose one diagnosis tool" in detail["message"]
     assert "private input" not in json.dumps(detail)
     for receipt in conversations[1][2:4]:
         assert json.loads(receipt["content"])["detail"][0] == detail

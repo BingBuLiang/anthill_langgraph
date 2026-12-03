@@ -299,6 +299,74 @@ async def test_business_permissions_do_not_imply_read_cli_and_denials_never_disp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "task_sections", "policy_sections", "denied_sections", "allowed"),
+    [
+        ("show running-config bgpd", {"bgp"}, {"bgp"}, set(), True),
+        ("show  running-config  ospfd", {"bgp"}, {"bgp", "ospf"}, set(), False),
+        ("show running-config ospfd", {"ospf"}, {"bgp"}, set(), False),
+        ("show running-config ospfd", {"ospf"}, {"ospf"}, set(), True),
+        ("show running-config ospf6d", {"ospf6"}, {"ospf6"}, set(), True),
+        ("show running-config zebra", {"zebra"}, {"zebra"}, {"zebra"}, False),
+        ("show running-config", {"all"}, {"all"}, set(), False),
+    ],
+)
+async def test_cli_config_sections_require_task_and_policy_authorization(
+    tmp_path: Path, command: str, task_sections: set[str], policy_sections: set[str],
+    denied_sections: set[str], allowed: bool,
+) -> None:
+    docker_cli, log = _fake_docker_cli(tmp_path, exec_stdout="configuration")
+    session = ContainerlabSession(
+        topology=ContainerlabTopology(LAB, NODES),
+        transport=DockerExecTransport(ENDPOINT, executable=str(docker_cli)),
+    )
+    case = _make_case(allowed_operations=(READ_CLI,))
+    case = case.model_copy(update={"task": case.task.model_copy(
+        update={"allowed_config_sections": frozenset(task_sections)},
+    )})
+    gateway = session.gateway(
+        case=case,
+        capabilities=containerlab_capabilities(),
+        observations=InMemoryObservationStore(),
+        permissions=ReadPermissionPolicy(
+            {READ_CLI}, allowed_config_sections=policy_sections,
+            denied_config_sections=denied_sections,
+        ),
+    )
+    obs = await gateway.read(ReadRequest(
+        case_id=case.case_id, request_id="config-read", device="CE",
+        operation=READ_CLI, args={"command": command},
+    ))
+    assert obs.status is (ObservationStatus.SUCCEEDED if allowed else ObservationStatus.PERMISSION_DENIED)
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    assert any("exec" in call for call in calls) is allowed
+
+
+@pytest.mark.asyncio
+async def test_cli_config_task_deny_prevents_dispatch(tmp_path: Path) -> None:
+    docker_cli, log = _fake_docker_cli(tmp_path)
+    session = ContainerlabSession(
+        topology=ContainerlabTopology(LAB, NODES),
+        transport=DockerExecTransport(ENDPOINT, executable=str(docker_cli)),
+    )
+    case = _make_case(allowed_operations=(READ_CLI,))
+    case = case.model_copy(update={"task": case.task.model_copy(
+        update={"denied_config_sections": frozenset({"ospf"})},
+    )})
+    gateway = session.gateway(
+        case=case, capabilities=containerlab_capabilities(),
+        observations=InMemoryObservationStore(),
+        permissions=ReadPermissionPolicy({READ_CLI}, allowed_config_sections={"ospf"}),
+    )
+    obs = await gateway.read(ReadRequest(
+        case_id=case.case_id, request_id="denied-config", device="CE",
+        operation=READ_CLI, args={"command": "show running-config ospfd"},
+    ))
+    assert obs.status is ObservationStatus.PERMISSION_DENIED
+    assert not log.exists()
+
+
+@pytest.mark.asyncio
 async def test_transport_rejects_non_vtysh_argv_prefix(tmp_path: Path) -> None:
     docker_cli, log = _fake_docker_cli(tmp_path, exec_stdout="ok")
     transport = DockerExecTransport(ENDPOINT, executable=str(docker_cli))

@@ -183,9 +183,35 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         assert receipt["invocation"] == "diagnosis:2"
         assert result.context_pack.epistemic_state.hypotheses[0].ref == "H"
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 1
+        [source] = tx.observations(result.case_id)
+        persisted = tx.diagnosis_events(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert budget.used[BudgetResource.NETWORK_READ] == 1
+    persisted_receipts = [row["payload"] for row in persisted
+                          if row["kind"] == "evidence_window_delivered"]
+    assert persisted_receipts == received
+    if invalid != "cropped":
+        # The correction request carries the previously confirmed exact window.
+        [carried] = requests[3]["previously_delivered_windows"]
+        assert carried["receipt_id"] == material["receipt"]
+        assert PREFIX in carried["text"]
+        assert result.context_pack.epistemic_state.hypotheses[0].ref == "H"
+        from anthill.contracts.context_pack import ContextEpochs
+
+        restarted = VerificationCaseApplication(
+            environment=LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT,
+                                       docker_cli="/unavailable-device-transport"),
+            domain_store=SQLiteDomainStore(store.path), allow_model_raw_output=True,
+        )
+        recovered = await restarted.recover_diagnosis(
+            result.case_id, current_epochs=ContextEpochs(
+                config_epoch=source.payload["config_epoch"],
+                state_epoch=source.payload["state_epoch"],
+            ),
+        )
+        assert recovered["events"] == list(persisted)
+        assert recovered["current_epistemic"]["metrics"]["device_reads"] == 0
+        assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
 
 
 @pytest.mark.parametrize("failure", ["timeout", "connection", "invalid_completion", "byte_budget", "invalidated"])

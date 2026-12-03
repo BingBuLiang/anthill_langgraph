@@ -21,7 +21,9 @@ prefix match selects one of the covering routes for forwarding. These are
 different questions.
 
 Loc-RIB, Adj-RIB-In, Adj-RIB-Out, and the IP forwarding table are different
-views. Presence in one view does not establish presence in another.
+views. Presence in one view does not establish presence in another. An
+Established BGP session indicates session state, not that a particular prefix
+was advertised, accepted, selected, or installed.
 
 A routing policy matches an input and yields an action such as permit, deny, or
 implicit deny at the end of the statement list. Binding a policy to a peer,
