@@ -69,6 +69,12 @@ class InvestigationProgressTracker:
             self.stop = None
             self._steps = 0
 
+    def consume_material(self) -> None:
+        """Grant investigation room after actual new delivery, without crediting an assessment."""
+        self._steps = self._stalled = 0
+        if self.stop and self.stop.reason_code == "INVESTIGATION_NO_PROGRESS":
+            self.stop = None
+
     def boundary_stop(self, reason: str) -> AssessmentStop:
         if self._resource_boundary:
             return AssessmentStop(kind="RESOURCE", reason_code=self._resource_boundary)

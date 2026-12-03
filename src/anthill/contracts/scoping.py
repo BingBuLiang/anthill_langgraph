@@ -81,22 +81,16 @@ class ScopingReturnResult(StrictModel):
         default=(), max_length=6,
         description="Each candidate requires its own Evidence or retained span. Omit unsourced candidates.",
     )
-    answered: bool = False
     unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     suggested_next_steps: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
     @model_validator(mode="after")
-    def require_answer_or_unknown(self) -> Self:
+    def require_source_or_unknown(self) -> Self:
         supported = (
             self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
             or self.candidates
         )
-        if self.answered and (not supported or self.unresolved):
-            raise PydanticCustomError(
-                "scoping_answered_requires_sources",
-                "answered=true requires a cited source or a sourced candidate and an empty unresolved list.",
-            )
         if not (supported or self.unresolved or self.suggested_next_steps):
             raise PydanticCustomError(
                 "scoping_result_empty",

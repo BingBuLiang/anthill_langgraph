@@ -100,7 +100,7 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
 
     returned = ScopingReturnResult(
         kind="RETURN_RESULT",
-        summary="A link was observed", answered=True, unresolved=(), relation_refs=("rel:1",),
+        summary="A link was observed", unresolved=(), relation_refs=("rel:1",),
     )
 
     def result(relation):

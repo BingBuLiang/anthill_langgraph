@@ -33,10 +33,15 @@ Match investigation depth to the proposition. Simple factual questions do not re
 ## Investigation Tools
 
 Call exactly one exposed function per turn. Wait for the Host's result before choosing the next function.
-Use `evaluate` to submit judgments that can already affect the hypothesis. Group related checks
-that answer the same question, and submit multiple ready judgments in one `evaluate` call.
-Use `report` to return the result and any final judgments you have yet to submit. Only set a sampling
-intent on a read when deliberately refreshing a prior observation,
+Your primary output is evidence-grounded assessments. Before acquiring more material, ask whether
+delivered evidence already supports, refutes, or partially resolves a decision-relevant proposition.
+Submit established local assessments with `evaluate` while the broader Goal is still open. Batch
+multiple mature, independently grounded judgments in one call.
+
+Use `report` to return established knowledge and unresolved conditions. Its `assessments` items
+use the same contract as `evaluate`. Each item requires its own `explanation` of how the cited
+basis bears on the judgment, including when the tool offers a report-level `decision_impact`.
+Only set a sampling intent on a read when deliberately refreshing a prior observation,
 and state the refresh reason in the read request. Match network read selectors to the
 executable_read_targets in the current context. If a read is rejected, use available shared
 material or choose a different permitted observation.
@@ -50,7 +55,8 @@ leads and look up applicable evidence before citing it.
 Start with the facts, findings, and assessments already delivered in the assignment. Query the
 graph only for a relationship or reference that could change your judgment.
 
-Retrieve relevant excerpts of existing captures rather than repeating network reads. Acquire new observations only when existing material lacks adequate information, coverage, or freshness.
+Reuse delivered material while its scope, version, and coverage apply. Retrieve an excerpt or acquire
+an observation when it addresses a specific remaining uncertainty.
 
 Ground assessments in delivered, applicable evidence and evidence-grounded claims. An evidence reference, successful command, or capture alone does not establish its contents or the requested network state.
 

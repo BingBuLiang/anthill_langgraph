@@ -9,15 +9,16 @@ from pydantic import JsonValue
 from anthill.case.context_pack import _epoch_match
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.contracts.context_pack import EpistemicStateSummary, EpochMatch
-from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.enums import (
     BudgetResource,
+    ObservationStatus,
 )
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.scoping import (
     RelationApplicability,
 )
-from anthill.contracts.observations import ObservationRecord
 from anthill.network.relation_projection import RelationProjection
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 MAX_NO_PROGRESS = 3
 
@@ -135,7 +136,7 @@ class ProgressAndStallTracker:
             )
             for item in session.ledger.active_for_case(session.case.case_id)
             if item.observation_id in observations
-            and item.fact.get("kind") not in {"raw_cli", "bgp_peer_prefix_projection"}
+            and item.fact.get("kind") not in (ROUTE_PROJECTION_KINDS | {"raw_cli"})
             and _epoch_match(item.version, session.epochs) is EpochMatch.MATCH
         } | {
             ("relation", dumps(row.record.model_dump(mode="json", include={

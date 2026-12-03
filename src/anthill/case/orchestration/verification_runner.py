@@ -68,6 +68,7 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import (
     EvidenceAction,
+    InspectMaterialAction,
 )
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
@@ -110,6 +111,7 @@ from anthill.network.context import register_relations
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.relation_projection import RelationProjection
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.verification.predicates import build_first_registry
 
 if TYPE_CHECKING:
@@ -812,7 +814,7 @@ class _VerificationAssignmentSession:
             permits_observation=self.permits_observation,
             permits_raw=self.permits_raw,
             observation_is_fresh=self.observation_is_fresh,
-            project_peer_captures=True,
+            project_route_captures=True,
         )
         # The registry and immutable documents are shared. Delivery history and active
         # context belong to the current actor.
@@ -833,6 +835,8 @@ class _VerificationAssignmentSession:
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
         self.delivered_verifier_evidence: set[str] = set()
+        self.verifier_material_in_context: set[str] = set()
+        self.consumed_material: set[str] = set()
         self.delivered_verifier_findings: dict[str, AtomicClaim] = {}
         self.projected_verifier_findings: dict[str, AtomicClaim] = {}
 
@@ -941,6 +945,7 @@ class _VerificationAssignmentSession:
             max_rounds=self.runner.max_rounds,
             retry_rejected_claims=True,
             inspect_evidence=self.inspect_verifier if self.verifier_access else None,
+            confirmed_material_deliveries=lambda: len(self.consumed_material),
             investigate=self.investigate,
             publish_observation=self.publish_formal_observations,
             formal_requested=self.call.requested_operation is not None,
@@ -1015,7 +1020,7 @@ class _VerificationAssignmentSession:
             session.case.case_id, field, ref, record, source, epochs=session.epochs,
             active=(not session.ledger.invalidations(ref) and source is not None
                     and self.observation_is_fresh(source)
-                    and (record is None or record.fact.get("kind") != "bgp_peer_prefix_projection"
+                    and (record is None or record.fact.get("kind") not in ROUTE_PROJECTION_KINDS
                          or self.verifier_access is not None
                          and self.verifier_access.projection_is_current(record))),
             permitted=lambda row: special_input or self.permits_observation(row),
@@ -1055,7 +1060,7 @@ class _VerificationAssignmentSession:
                 or session.epochs.state_epoch is None
                 or row.version.state_epoch == session.epochs.state_epoch
             )
-            and (row.fact.get("kind") != "bgp_peer_prefix_projection"
+            and (row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
                  or self.verifier_access is not None and self.verifier_access.projection_is_current(row))
         )
 
@@ -1246,11 +1251,23 @@ class _VerificationAssignmentSession:
 
     def note_verifier_delivery(self, payload: dict, invocation: str) -> None:
         feedback = payload.get("evidence_access_feedback")
+        context = payload.get("context", {})
+        self.verifier_material_in_context = {
+            row["evidence_id"] for row in context.get("evidence_summary", [])
+            if row.get("fact") and row.get("active", True) and row.get("epoch_match") != "MISMATCH"
+        }
         if self.verifier_access is not None:
-            self.verifier_access.delivered(feedback, invocation)
+            new_refs = self.verifier_access.delivered(feedback, invocation)
             if ref := self.verifier_access.delivered_inspected_evidence(feedback):
                 self.delivered_verifier_evidence.add(ref)
-        context = payload.get("context", {})
+            windows = list(payload.get("previously_delivered_windows", ()))
+            if isinstance(feedback, dict):
+                windows.extend(feedback.get("windows", ()))
+            self.verifier_material_in_context.update(
+                window["receipt_id"] for window in windows
+                if window.get("text") and window.get("receipt_id") in self.verifier_access.receipts
+            )
+            self.note_new_material(new_refs, invocation)
         self.delivered_verifier_evidence.update(
             row["evidence_id"] for row in context.get("evidence_summary", [])
             if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
@@ -1275,11 +1292,40 @@ class _VerificationAssignmentSession:
             if (isinstance(normalized, dict) and normalized.get("fact")
                     and feedback.get("epoch_match") != "HISTORICAL"):
                 self.delivered_verifier_evidence.add(normalized["evidence_id"])
+                self.verifier_material_in_context.add(normalized["evidence_id"])
         if context.get("knowledge_slices") and self.projected_knowledge and (
             not self.knowledge_deliveries
             or self.knowledge_deliveries[-1] != self.projected_knowledge
         ):
             self.knowledge_deliveries.append(self.projected_knowledge)
+
+    def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
+        if not refs:
+            return
+        assert self.verifier_access is not None
+        session = self.runner.session
+        observations = {row.observation_id: row for row in session.committed_observations}
+        new = []
+        for ref in refs:
+            if ref.startswith("receipt:"):
+                receipt = self.verifier_access.receipts[ref.removeprefix("receipt:")]
+                source = observations.get(receipt.observation_id)
+                if source is None or source.request is None:
+                    continue
+                query = diagnosis_read_key(source.request, session.epochs)
+                identity = repr((query, receipt.stream, receipt.blob_digest, receipt.start, receipt.end))
+            else:
+                record = session.ledger.get(ref)
+                if record is None:
+                    continue
+                identity = self.material_identity(ref, record.observation_id)
+            if identity not in self.consumed_material:
+                self.consumed_material.add(identity)
+                new.append(ref)
+        session.trace.append("verification_material_delivery", {
+            "assignment_ref": self.assignment.assignment_ref, "invocation": invocation,
+            "confirmed_new_coverage_refs": list(refs), "novel_material_refs": new,
+        })
 
     def verifier_path(self, goal: PathGoal | None) -> PathResult:
         if goal is None:
@@ -1350,6 +1396,8 @@ class _VerificationAssignmentSession:
                         *self.goal.evidence_refs,
                         *(self.verifier_feedback.evidence_refs if self.verifier_feedback else ()),
                         self.goal.route_input_evidence_ref,
+                        *(row.evidence_id for row in records
+                          if row.fact.get("kind") in ROUTE_PROJECTION_KINDS),
                     )
                     if ref and material.get(ref) is not None
                 ),
@@ -1439,6 +1487,13 @@ class _VerificationAssignmentSession:
                             self.assignment.normalized_config_devices
                         ),
                         "delivered_windows": self.verifier_access.delivered_windows(),
+                        "delivered_projections": [
+                            {"evidence_id": row.evidence_id, "observation_id": row.observation_id,
+                             "coverage": row.coverage.model_dump(mode="json"),
+                             "version": row.version.model_dump(mode="json")}
+                            for row in records if row.evidence_id in self.delivered_verifier_evidence
+                            and row.fact.get("kind") in ROUTE_PROJECTION_KINDS
+                        ][-12:],
                         "remaining": self.verifier_access.remaining(),
                         "get_reasoning_graph": True,
                         "query_topology": True,
@@ -1581,6 +1636,7 @@ class _VerificationAssignmentSession:
                             "reused": True,
                         }
                     )
+                    self.stage_loc_rib_projection(self.verifier_feedback)
                     return self.verifier_feedback
                 if key in self.refreshed_queries:
                     raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
@@ -1632,15 +1688,31 @@ class _VerificationAssignmentSession:
         )
         assert session.read_feedback is not None
         self.verifier_feedback = session.read_feedback
+        self.stage_loc_rib_projection(self.verifier_feedback)
         return self.verifier_feedback
+
+    def stage_loc_rib_projection(self, feedback: ReadFeedback) -> None:
+        if (
+            self.verifier_access is not None and feedback.request.operation == READ_BGP_ROUTE
+            and feedback.status is ObservationStatus.SUCCEEDED
+            and (capture := feedback.capture_scope) is not None
+            and capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS"
+            and capture.get("requested_semantics") == "exact_prefix"
+        ):
+            self.inspect_verifier(EvidenceAction(root=InspectMaterialAction(
+                ref=feedback.observation_id,
+            )))
 
     def inspect_verifier(self, action: EvidenceAction) -> bool | str:
         assert self.verifier_access is not None
-        if self.verifier_access.reuse_delivered_read(action):
-            return "EVIDENCE_WINDOW_ALREADY_DELIVERED"
         prior_spans = self.verifier_access.used_spans.copy()
-        progress = self.verifier_access.execute(action)
+        progress = self.verifier_access.execute(action, in_context=self.verifier_material_in_context)
         self.host.note_spans(self.assignment, self.verifier_access.used_spans)
+        feedback = self.verifier_access.take_feedback(consume=False) or {}
+        if feedback.get("status") == "REUSED":
+            return "REUSED"
+        if feedback.get("status") == "OK" and feedback.get("windows"):
+            return True
         return self.verifier_access.rejection_code or (
             progress or self.verifier_access.used_spans != prior_spans
         )
@@ -1704,7 +1776,7 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         if evidence := session.ledger.get(ref):
             fact = evidence.fact
-            if fact.get("kind") == "bgp_peer_prefix_projection":
+            if fact.get("kind") in ROUTE_PROJECTION_KINDS:
                 fact = {key: value for key, value in fact.items() if key != "archive_digest"}
             if fact.get("kind") == "raw_cli":
                 source = next((row for row in session.committed_observations

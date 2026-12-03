@@ -45,6 +45,9 @@ from anthill.diagnosis.agents.native_tools import (
 class EvaluationIntent(DirectAssessment):
     """Evaluate the assigned Goal, state a local proposition, or revise an admitted premise."""
 
+    explanation: ProposalText = Field(
+        description="Required for each assessment. Explain how the cited basis bears on this specific judgment and what limits the inference.",
+    )
     statement: ProposalText | None = None
     premise_ref: ProposalText | None = Field(
         default=None, description="A current premise or assessment ID from this assignment.",
@@ -118,17 +121,6 @@ class EvaluationBatch(StrictModel):
         description="Optional formal checker proposals. Use assessments for open local judgments.",
     )
 
-    @model_validator(mode="after")
-    def require_work(self) -> Self:
-        if not (self.assessments or self.claims):
-            raise PydanticCustomError(
-                "verification_evaluate_requires_work",
-                "Submit at least one assessment or formal checker proposal. Use report to stop without new work.",
-                {"field": "assessments"},
-            )
-        return self
-
-
 ReportIntent = ReportAction[EvaluationIntent]
 
 
@@ -138,7 +130,6 @@ def bind_report(
     """Validate each new judgment and summary field without discarding sibling judgments."""
     summary = {}
     issues = []
-    assessments = []
     for name in ("reason", "decision_impact", "unresolved_conditions", "limitations"):
         if name not in arguments:
             continue
@@ -155,11 +146,25 @@ def bind_report(
         ))
     rows = arguments.get("assessments", [])
     if not isinstance(rows, list) or len(rows) > 16:
-        issues.append(VerificationReferenceIssue(
-            field="report.assessments", code="INVALID_ASSESSMENT_ARRAY", invalid_refs=(),
-            reference_source="Supply an array of at most 16 judgments.",
-        ))
+        issues.append(_invalid_assessment_array())
         rows = []
+    return StopAction(
+        kind="STOP", assessments=_bind_assessments(rows, admitted),
+        report_issues=tuple(issues), **summary,
+    )
+
+
+def _invalid_assessment_array() -> VerificationReferenceIssue:
+    return VerificationReferenceIssue(
+        field="action.assessments", code="INVALID_ASSESSMENT_ARRAY", invalid_refs=(),
+        reference_source="Supply an array of at most 16 judgments.",
+    )
+
+
+def _bind_assessments(
+    rows: list, admitted: tuple[AssessmentRecord, ...],
+) -> list[DirectAssessment | AssessmentPremise | VerificationReferenceIssue]:
+    assessments = []
     for index, row in enumerate(rows):
         try:
             assessments.append(EvaluationIntent.model_validate(row).bind(admitted))
@@ -168,7 +173,7 @@ def bind_report(
             assessments.append(_report_issues(failure, f"action.assessments[{index}]")[0])
         except ModelCallFailed as failure:
             assessments.append(_report_issues(failure, f"action.assessments[{index}]")[0])
-    return StopAction(kind="STOP", assessments=assessments, report_issues=tuple(issues), **summary)
+    return assessments
 
 
 def _report_issues(failure: ModelCallFailed, prefix: str) -> tuple[VerificationReferenceIssue, ...]:
@@ -190,7 +195,7 @@ _ACTIONS = {
     "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
     "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request Scoping to discover missing structure within this assignment."),
-    "report": (ReportIntent, "Return completed work and gaps. Include any remaining grounded judgments in assessments."),
+    "report": (ReportIntent, "Return completed work and gaps. Use the same assessments items as evaluate, including an explanation on each item."),
 }
 
 
@@ -252,11 +257,17 @@ def verification_native_action(
     if name == "report":
         return bind_report(arguments, admitted)
     if name == "evaluate":
-        batch = validate_arguments(EvaluationBatch, arguments)
+        envelope = {key: value for key, value in arguments.items() if key != "assessments"}
+        batch = validate_arguments(EvaluationBatch, envelope)
+        rows = arguments.get("assessments", [])
+        if not isinstance(rows, list) or len(rows) > 16:
+            issue = _invalid_assessment_array()
+            raise tool_failure(issue.code, issue.field, issue.reference_source,
+                               stage="TOOL_ARGUMENT_VALIDATION")
         try:
             return EvaluateAction(
                 kind="EVALUATE", claims=batch.claims,
-                assessments=[item.bind(admitted) for item in batch.assessments],
+                assessments=_bind_assessments(rows, admitted),
             )
         except ValidationError as exc:
             raise argument_failure(exc, type(batch).model_json_schema()) from None

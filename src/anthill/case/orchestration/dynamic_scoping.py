@@ -783,7 +783,7 @@ def build_scoping_result(
                     return True
         return False
 
-    answered = returned is not None and returned.answered and bool(
+    answered = returned is not None and not returned.unresolved and bool(
         any(related_to_anchor(row) for row in selected_relations)
         or returned.evidence_refs or returned.span_refs or candidates
         or usable_observation_refs.intersection(returned.observation_refs)

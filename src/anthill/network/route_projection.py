@@ -19,6 +19,13 @@ from anthill.network.capabilities import BgpRouteCapability, BgpRouteResponse, B
 from anthill.network.frr import compile_read
 
 PEER_PROJECTION_VERSION = "frr-peer-exact-v1"
+LOC_RIB_PROJECTION_VERSION = "frr-loc-rib-exact-v1"
+ROUTE_PROJECTION_VERSIONS = frozenset({PEER_PROJECTION_VERSION, LOC_RIB_PROJECTION_VERSION})
+ROUTE_PROJECTION_KINDS = frozenset({"bgp_peer_prefix_projection", "bgp_loc_rib_prefix_projection"})
+_LOC_RIB_METADATA = {
+    "vrfId": int, "vrfName": str, "tableVersion": int, "routerId": str,
+    "defaultLocPrf": int, "localAS": int, "totalPrefixCounter": int,
+}
 # This local startup diagnostic says nothing about execution of the BGP query.
 _VTYSH_STARTUP = b"% Can't open configuration file /etc/frr/vtysh.conf due to 'No such file or directory'.\n"
 _VTYSH_STARTUP_DIGEST = hashlib.sha256(_VTYSH_STARTUP).hexdigest()
@@ -147,15 +154,11 @@ def exact_loc_rib_stdout(request: ReadRequest, raw: bytes) -> bool:
         return False
     if not isinstance(result, dict) or _has_warning(result):
         return False
-    metadata = {
-        "vrfId": int, "vrfName": str, "tableVersion": int, "routerId": str,
-        "defaultLocPrf": int, "localAS": int, "totalPrefixCounter": int,
-    }
     routes = result.get("routes")
     return (
         isinstance(routes, dict) and routes.keys() <= {str(prefix)}
         and result.get("vrfName") == request.scope.vrf
-        and all(type(value) is metadata.get(key) for key, value in result.items() if key != "routes")
+        and all(type(value) is _LOC_RIB_METADATA.get(key) for key, value in result.items() if key != "routes")
         and (
             "totalPrefixCounter" not in result or result["totalPrefixCounter"] == len(routes)
         )
@@ -187,9 +190,10 @@ def project_peer_route(request: ReadRequest, observation: ObservationRecord, raw
     }
 
 
-def _project_bgp_route(
-    request: ReadRequest, observation: ObservationRecord, raw: bytes, *, peer_projection: bool = False,
-) -> tuple[dict, list[dict]]:
+def _read_route_capture(
+    request: ReadRequest, observation: ObservationRecord, raw: bytes,
+    *, exact_projection_capture: str | None = None,
+) -> tuple[BgpRouteScope, dict, dict, bool]:
     reject = _reject
     if (request.operation != "READ_BGP_ROUTE" or observation.request != request
             or not observation.matches_request(request)
@@ -205,12 +209,12 @@ def _project_bgp_route(
     capture = command.capture_scope()
     if (scope.semantics is not PrefixQuerySemantics.EXACT_PREFIX
             or capture["capture"] not in {"PREFIX_AND_MORE_SPECIFICS", "PEER_VIEW"}
-            or (peer_projection and capture["capture"] != "PEER_VIEW")
+            or (exact_projection_capture is not None and capture["capture"] != exact_projection_capture)
             or observation.payload.get("capture_scope") != capture):
         reject()
     refs = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
     if (len(refs) != 1 or refs[0].truncated or refs[0].capture_complete is False
-            or (peer_projection and refs[0].capture_complete is not True)
+            or (exact_projection_capture is not None and refs[0].capture_complete is not True)
             or refs[0].captured_bytes != len(raw)
             or refs[0].digest != hashlib.sha256(raw).hexdigest()):
         reject()
@@ -218,7 +222,7 @@ def _project_bgp_route(
     if len(stderr) > 1 or any(
         ref.truncated or ref.capture_complete is not True or (
             ref.captured_bytes and not (
-                peer_projection and ref.digest == _VTYSH_STARTUP_DIGEST
+                exact_projection_capture is not None and ref.digest == _VTYSH_STARTUP_DIGEST
                 and ref.captured_bytes == len(_VTYSH_STARTUP)
             )
         )
@@ -236,6 +240,58 @@ def _project_bgp_route(
         reject()
     if "vrfName" in result and result["vrfName"] != scope.vrf:
         reject()
+    return scope, capture, result, refs[0].capture_complete is True
+
+
+def project_loc_rib_route(request: ReadRequest, observation: ObservationRecord, raw: bytes) -> dict:
+    """Project exact entry presence from FRR's bounded longer-prefixes response."""
+    scope, _, result, _ = _read_route_capture(
+        request, observation, raw, exact_projection_capture="PREFIX_AND_MORE_SPECIFICS",
+    )
+    if (
+        scope.table != "loc_rib" or observation.payload.get("command") != compile_read(request).command
+        or observation.exit_code != 0
+        or not {"vrfId", "vrfName", "tableVersion", "routerId", "defaultLocPrf", "localAS"} <= result.keys()
+        or any(type(value) is not _LOC_RIB_METADATA.get(key)
+               or (type(value) is int and value < 0)
+               for key, value in result.items() if key != "routes")
+    ):
+        _reject()
+    _next_hop(result["routerId"], "ipv4")
+    rows = result.get("routes")
+    if not isinstance(rows, dict) or result.get("totalPrefixCounter", len(rows)) != len(rows):
+        _reject()
+    for prefix, paths in rows.items():
+        try:
+            network = ip_network(prefix, strict=True)
+        except ValueError:
+            _reject()
+        if (str(network) != prefix or network.version != scope.prefix.version
+                or not network.subnet_of(scope.prefix) or not isinstance(paths, list) or not paths):
+            _reject()
+        for path in paths:
+            if not isinstance(path, dict) or path.get("network") != prefix or (
+                path.get("prefix") != str(network.network_address)
+                or type(path.get("prefixLen")) is not int or path["prefixLen"] != network.prefixlen
+                or type(path.get("valid")) is not bool
+                or ("bestpath" in path and type(path["bestpath"]) is not bool)
+            ):
+                _reject()
+    present = str(scope.prefix) in rows
+    return {
+        "device": scope.device, "vrf": scope.vrf, "afi_safi": scope.afi_safi, "safi": "unicast",
+        "view": scope.table, "requested_prefix": str(scope.prefix), "requested_semantics": scope.semantics,
+        "presence": "PRESENT" if present else "ABSENT", "present": present, "completeness": "COMPLETE",
+    }
+
+
+def _project_bgp_route(
+    request: ReadRequest, observation: ObservationRecord, raw: bytes, *, peer_projection: bool = False,
+) -> tuple[dict, list[dict]]:
+    reject = _reject
+    scope, capture, result, complete = _read_route_capture(
+        request, observation, raw, exact_projection_capture="PEER_VIEW" if peer_projection else None,
+    )
     key = {"loc_rib": "routes", "adj_rib_in_post_policy": "routes",
            "adj_rib_in_pre_policy": "receivedRoutes", "adj_rib_out": "advertisedRoutes"}[scope.table]
     rows = result.get(key)
@@ -290,7 +346,7 @@ def _project_bgp_route(
     count = result.get("totalPrefixCounter")
     if count is not None and (type(count) is not int or count < 0):
         reject()
-    completeness = ("COMPLETE" if refs[0].capture_complete is True and count == len(rows)
+    completeness = ("COMPLETE" if complete and count == len(rows)
                     and not ambiguous_selection else "UNKNOWN")
     selection = bgp_route_selection(scope.table)
     payload = {

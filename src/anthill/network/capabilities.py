@@ -892,6 +892,31 @@ class BgpRouteCapability(StrictModel):
         self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
     ) -> FactSummary:
         """Expose the query selector and the separately observed NLRIs."""
+        kind = fact.get("kind")
+        if kind == "bgp_loc_rib_prefix_projection":
+            fields = {
+                key: fact[key] for key in (
+                    "kind", "device", "vrf", "afi_safi", "safi", "view", "requested_prefix",
+                    "requested_semantics", "presence", "present",
+                ) if key in fact
+            }
+            return FactSummary(
+                fields=fields,
+                match_tokens=tuple(value for key in ("device", "requested_prefix")
+                                   if isinstance(value := fact.get(key), str)),
+            )
+        if kind == "bgp_peer_prefix_projection":
+            selection, paths = fact.get("selection"), fact.get("paths")
+            if isinstance(selection, dict) and isinstance(paths, list):
+                return FactSummary(
+                    fields={
+                        "kind": kind, "selection": selection, "presence": fact.get("presence"),
+                        "paths": paths[:limit], "path_count": len(paths),
+                    },
+                    omitted=max(0, len(paths) - limit),
+                    match_tokens=tuple(value for key in ("device", "prefix", "peer")
+                                       if isinstance(value := selection.get(key), str)),
+                )
         fields: dict[str, JsonValue] = {}
         prefix = fact.get("prefix")
         if isinstance(prefix, str):

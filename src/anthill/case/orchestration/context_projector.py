@@ -71,6 +71,7 @@ from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.relation_projection import RelationProjection, project_relations
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 
 def _approved_turn_detail_evidence_ids(
@@ -282,7 +283,7 @@ class DiagnosisContextProjector:
                 for ref in (grounding_refs & active) - evidence.keys():
                     record = session.ledger.get(ref)
                     if (
-                        record is not None and record.fact.get("kind") == "bgp_peer_prefix_projection"
+                        record is not None and record.fact.get("kind") in ROUTE_PROJECTION_KINDS
                         and record.observation_id in scoped_sources
                         and session.access.projection_is_current(record)
                     ):
@@ -742,7 +743,7 @@ class DiagnosisContextProjector:
         )
         ledger = session.ledger
         if permitted is not None or any(
-            row.fact.get("kind") == "bgp_peer_prefix_projection"
+            row.fact.get("kind") in ROUTE_PROJECTION_KINDS
             for row in session.ledger.active_for_case(session.case.case_id)
         ):
             allowed_observations = {row.observation_id for row in observations}
@@ -751,7 +752,7 @@ class DiagnosisContextProjector:
             for row in session.ledger.active_for_case(session.case.case_id):
                 if (
                     source_observation_ids((row,)) <= allowed_observations
-                    and (row.fact.get("kind") != "bgp_peer_prefix_projection"
+                    and (row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
                          or access is not None and access.projection_is_current(row))
                 ):
                     ledger.append_once(row)

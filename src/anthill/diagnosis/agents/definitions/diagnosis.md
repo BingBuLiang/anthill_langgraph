@@ -35,7 +35,10 @@ Use `READ_NETWORK` directly for quick initial orientation when baseline state is
 
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
 
-Reuse applicable HVA assessments before delegating more work. When calling `VERIFY_OPEN`, ask one
+Reuse applicable knowledge already delivered to you. Request underlying evidence when its content,
+scope, or provenance is necessary for a new inference or configuration-level localization. Scoping
+summaries may point to original material that still needs delivery. Inspect again when a specific
+unresolved question requires it. When calling `VERIFY_OPEN`, ask one
 question whose answer could distinguish competing mechanisms or resolve a condition that affects the
 decision. Align the question, exact targets, and expected decision impact. Explain which hypothesis
 or localization could change. Delegate a bounded question that the remaining calls can address. A

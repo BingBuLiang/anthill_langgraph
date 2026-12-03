@@ -22,18 +22,18 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
+from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     EvidenceSpan,
-    InspectMaterialAction,
     GetReasoningGraphAction,
+    InspectMaterialAction,
     QueryTopologyAction,
     ReadEvidenceAction,
     RetainEvidenceAction,
     SearchEvidenceAction,
     SelectStructureAction,
 )
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
@@ -41,7 +41,13 @@ from anthill.contracts.relations import RELATION_SPECS
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
 from anthill.network.relation_projection import RelationProjection, object_within_devices
-from anthill.network.route_projection import PEER_PROJECTION_VERSION, project_peer_route
+from anthill.network.route_projection import (
+    LOC_RIB_PROJECTION_VERSION,
+    PEER_PROJECTION_VERSION,
+    ROUTE_PROJECTION_VERSIONS,
+    project_loc_rib_route,
+    project_peer_route,
+)
 
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: 64,
@@ -68,6 +74,7 @@ class Receipt:
     def covers(self, other: "Receipt") -> bool:
         return (
             self.task_revision == other.task_revision
+            and self.epochs == other.epochs
             and self.observation_id == other.observation_id
             and self.stream == other.stream
             and self.blob_digest == other.blob_digest
@@ -128,7 +135,6 @@ class EvidenceAccess:
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
         self._delivered_text: dict[str, str] = {}
-        self._delivered_reads: dict[str, set[str]] = {}
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
         self.receipts: dict[str, Receipt] = {}
@@ -223,9 +229,8 @@ class EvidenceAccess:
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
         return row, ref
 
-    def _peer_source(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+    def _route_source(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
         row, ref = self.store.authorized_raw_ref(self.case(), observation_id, "stdout")
-        capture = row.payload.get("capture_scope")
         if (
             not self.allow_text or not self._admits(row) or row.operation != "READ_BGP_ROUTE"
             or row.status is not ObservationStatus.SUCCEEDED or row.truncated
@@ -234,8 +239,7 @@ class EvidenceAccess:
             or (self.observation_is_fresh is not None and not self.observation_is_fresh(row))
             or any(expected is None or row.payload.get(name) != expected
                    for name, expected in self.epochs.model_dump().items())
-            or not isinstance(capture, dict) or capture.get("capture") != "PEER_VIEW"
-            or capture.get("requested_semantics") != "exact_prefix"
+            or self._route_version(row) is None
             or ref.truncated or ref.capture_complete is not True
         ):
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
@@ -246,45 +250,62 @@ class EvidenceAccess:
 
     def projection_is_current(self, record: EvidenceRecord) -> bool:
         try:
-            row, ref = self._peer_source(record.observation_id)
+            row, ref = self._route_source(record.observation_id)
         except _ACCESS_ERRORS:
             return False
-        return record.case_id == row.case_id and record.evidence_id == self._peer_id(row, ref)
+        return record.case_id == row.case_id and record.evidence_id == self._route_id(row, ref)
 
-    def _peer_record(
+    def _route_record(
         self, row: ObservationRecord, ref: RawOutputRef, account: Callable[[int], None],
     ) -> EvidenceRecord:
         assert row.request is not None
         raw = self.store.raw_outputs(row.case_id).read_capture(
             ref.digest, ref.captured_bytes, account=account,
         )
+        version = self._route_version(row)
+        loc_rib = version == LOC_RIB_PROJECTION_VERSION
+        parser = project_loc_rib_route if loc_rib else project_peer_route
         try:
-            projected = project_peer_route(row.request, row, raw)
+            projected = parser(row.request, row, raw)
         except ContractViolation:
-            raise ContractViolation("PEER_VIEW_PROJECTION_UNAVAILABLE") from None
+            raise ContractViolation(
+                "LOC_RIB_PROJECTION_UNAVAILABLE" if loc_rib else "PEER_VIEW_PROJECTION_UNAVAILABLE"
+            ) from None
         selector = row.request.scope.model_dump(mode="json") | row.request.args
-        subject = f"bgp-peer-prefix:{row.device}:{dumps(selector, sort_keys=True)}"
+        kind = "bgp_loc_rib_prefix_projection" if loc_rib else "bgp_peer_prefix_projection"
+        domain = "bgp-loc-rib-prefix" if loc_rib else "bgp-peer-prefix"
+        subject = f"{domain}:{row.device}:{dumps(selector, sort_keys=True)}"
         return EvidenceRecord(
-            evidence_id=self._peer_id(row, ref), case_id=row.case_id,
+            evidence_id=self._route_id(row, ref), case_id=row.case_id,
             observation_id=row.observation_id, subject_key=subject,
-            fact={"kind": "bgp_peer_prefix_projection", "device": row.device,
+            fact={"kind": kind, "device": row.device,
                   "archive_digest": ref.digest, **projected},
             coverage=Coverage(domain=subject, completeness=projected["completeness"],
-                              negative_proof="OPEN_WORLD"),
+                              negative_proof="CLOSED_WORLD" if loc_rib else "OPEN_WORLD"),
             version=VersionAnchor(
                 observed_at=row.collected_at, config_epoch=row.payload.get("config_epoch"),
                 state_epoch=row.payload.get("state_epoch"), version_scope=observation_version_scope(row),
                 collection_started_at=row.collection_started_at,
                 collection_ended_at=row.collection_ended_at,
             ),
-            capability=row.operation, parser_version=PEER_PROJECTION_VERSION,
-            semantic_model_version=PEER_PROJECTION_VERSION, origin="OBSERVED_STATE",
+            capability=row.operation, parser_version=version,
+            semantic_model_version=version, origin="OBSERVED_STATE",
             initiator=row.initiator, executor=row.executor, task_ref=row.task_ref,
         )
 
     @staticmethod
-    def _peer_id(row: ObservationRecord, ref: RawOutputRef) -> str:
-        return f"ev:{row.observation_id}:{PEER_PROJECTION_VERSION}:{ref.digest}"
+    def _route_version(row: ObservationRecord) -> str | None:
+        capture = row.payload.get("capture_scope")
+        if not isinstance(capture, dict) or capture.get("requested_semantics") != "exact_prefix":
+            return None
+        if capture.get("capture") == "PEER_VIEW":
+            return PEER_PROJECTION_VERSION
+        if capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS" and capture.get("view") == "loc_rib":
+            return LOC_RIB_PROJECTION_VERSION
+        return None
+
+    def _route_id(self, row: ObservationRecord, ref: RawOutputRef) -> str:
+        return f"ev:{row.observation_id}:{self._route_version(row)}:{ref.digest}"
 
     def archived_stdout_hint(
         self, observation_id: str, *, include_incomplete: bool = False,
@@ -371,7 +392,8 @@ class EvidenceAccess:
                 continue
             if (
                 row.status is ObservationStatus.SUCCEEDED and self._epoch(row) != "HISTORICAL"
-                and blob.digest == receipt.blob_digest
+                and blob == receipt.raw_ref and self._epoch_snapshot(row) == (receipt.epoch_match, receipt.epochs)
+                and receipt.task_revision == self.case().task.revision
             ):
                 allowed.append(canonical)
                 if len(allowed) == 8:
@@ -461,8 +483,6 @@ class EvidenceAccess:
         slots = max(0, 3 - len(current))
         if not slots:
             return []
-        if len(seen | {locator["observation_id"] for locator in delivered}) < 2:
-            return []
         if require_distinct_devices:
             devices = {window["device"] for window in delivered}
             for window in current:
@@ -520,6 +540,9 @@ class EvidenceAccess:
                     "start_byte": receipt.start,
                     "end_byte": receipt.end,
                     "captured_bytes": source.captured_bytes,
+                    "capture_complete": source.capture_complete,
+                    "epoch_match": receipt.epoch_match,
+                    "task_revision": receipt.task_revision,
                 })
                 if len(windows) == 8:
                     break
@@ -642,6 +665,19 @@ class EvidenceAccess:
         """Refresh an acquired projection without executing its EvidenceAction again."""
         if feedback.get("status") != "OK":
             prepared = {**feedback, "remaining": self.remaining()}
+            if feedback.get("status") == "REUSED":
+                try:
+                    for ref in feedback["material_refs"]:
+                        if ref.startswith("receipt:"):
+                            if not self.delivered_answer_receipts(ref):
+                                raise PermissionDenied("EVIDENCE_REUSE_NO_LONGER_AVAILABLE")
+                        else:
+                            _, source, active = self._resolve_pool_evidence(ref)
+                            if not active or self._epoch(source) == "HISTORICAL":
+                                raise PermissionDenied("EVIDENCE_REUSE_NO_LONGER_AVAILABLE")
+                except _ACCESS_ERRORS as exc:
+                    prepared = {"operation": feedback["operation"], "status": "REJECTED",
+                                "code": _access_code(exc), "remaining": self.remaining()}
             if redelivery:
                 self._prepared_redelivery = invocation, prepared, 0
             return prepared
@@ -663,7 +699,7 @@ class EvidenceAccess:
             elif isinstance(inner, InspectMaterialAction):
                 if (projected := self._projected_feedback(feedback)) is not None:
                     row, observation, active = self._resolve_pool_evidence(projected["evidence_id"])
-                    if not active or row.parser_version != PEER_PROJECTION_VERSION:
+                    if not active or row.parser_version not in ROUTE_PROJECTION_VERSIONS:
                         raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
                     result = self._normalized(row, observation, active)
                     size = self._projection_size(result)
@@ -823,18 +859,24 @@ class EvidenceAccess:
             return windows[0]["observation_id"]
         return None
 
-    def delivered(self, feedback: object, invocation: str) -> None:
+    def delivered(self, feedback: object, invocation: str) -> tuple[str, ...]:
         """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
-            return
+            return ()
+        new_refs = []
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
-            self._presented.add(("peer_projection", self.case().task.revision, fact["evidence_id"]))
+            marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
+            new_coverage = marker not in self._presented
+            self._presented.add(marker)
+            if new_coverage:
+                new_refs.append(fact["evidence_id"])
             self.trace.append("evidence_projection_delivered", {
                 "actor": self.actor, "invocation": invocation,
                 "evidence_id": fact["evidence_id"], "observation_id": fact["observation_id"],
-                "parser_version": PEER_PROJECTION_VERSION,
+                "parser_version": fact["parser_version"],
                 "archive_digest": fact["fact"]["archive_digest"],
                 "projection_sha256": sha256(dumps(fact, sort_keys=True).encode()).hexdigest(),
+                "new_coverage": new_coverage,
             })
         windows = feedback.get("windows")
         if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
@@ -844,7 +886,7 @@ class EvidenceAccess:
                 "result_sha256": sha256(dumps(feedback, sort_keys=True).encode()).hexdigest(),
             })
         if not isinstance(windows, list):
-            return
+            return tuple(new_refs)
         for window in windows:
             if not isinstance(window, dict):
                 continue
@@ -866,10 +908,14 @@ class EvidenceAccess:
                 self._pending.pop(identity, None)
                 continue
             substantive = _substantive_text(text)
+            new_coverage = substantive and not any(
+                self.receipts[ref].covers(receipt) for ref in self._substantive_receipts
+            )
             self.trace.append("evidence_window_delivered", {
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
                 "case_revision": self.case().revision, "substantive": substantive,
                 "epoch_match": receipt.epoch_match,
+                "new_coverage": new_coverage,
                 **{
                     name: value for name, value in zip(ContextEpochs.model_fields, receipt.epochs)
                     if isinstance(value, str)
@@ -879,12 +925,11 @@ class EvidenceAccess:
             self._pending.pop(identity, None)
             if substantive:
                 self._substantive_receipts.add(identity)
+                if new_coverage and self.delivered_answer_receipts(identity):
+                    new_refs.append("receipt:" + identity)
                 if len(text.encode()) <= 2048 and self.carry_delivered_text:
                     self._delivered_text[identity] = text
-                    origin = self._feedback_origin
-                    if origin is not None and origin[1].operation in {"read", "inspect"}:
-                        key = origin[1].model_dump_json(exclude_defaults=True)
-                        self._delivered_reads.setdefault(key, set()).add(identity)
+        return tuple(new_refs)
 
     def delivered_inspected_evidence(self, feedback: object) -> str | None:
         """Confirm the Evidence ID and its source bytes arrived in the invocation."""
@@ -906,27 +951,6 @@ class EvidenceAccess:
             window.get("receipt_id") in delivered for window in feedback.get("windows", ())
             if isinstance(window, dict)
         ) else None
-
-    def reuse_delivered_read(self, action: EvidenceAction) -> bool:
-        if action.operation not in {"read", "inspect"}:
-            return False
-        refs = self._delivered_reads.get(action.model_dump_json(exclude_defaults=True))
-        if not refs:
-            return False
-        carried = [
-            {key: value for key, value in window.items() if key != "text"}
-            for window in self.carried_windows(None) if window["receipt_id"] in refs
-        ]
-        if not carried:
-            return False
-        self._feedback = {
-            "operation": action.operation, "status": "REJECTED", "code": "EVIDENCE_WINDOW_ALREADY_DELIVERED",
-            "delivered_windows": carried, "new_observation": False,
-            "guidance": "Use the carried window as basis or investigate a different missing property.",
-            "remaining": self.remaining(),
-        }
-        self.trace.append("evidence_read_reused", {"actor": self.actor, **self._feedback})
-        return True
 
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
@@ -1077,7 +1101,7 @@ class EvidenceAccess:
         row, origin = resolve_evidence(
             case.case_id, "evidence_id", evidence_id, row, origin, permitted=permitted,
         )
-        if row.parser_version == PEER_PROJECTION_VERSION:
+        if row.parser_version in ROUTE_PROJECTION_VERSIONS:
             if not active or not self.projection_is_current(row):
                 raise ReferenceIssue("EVIDENCE", "STALE", "evidence_id", evidence_id)
         return row, origin, active
@@ -1085,7 +1109,7 @@ class EvidenceAccess:
     @staticmethod
     def _projected_feedback(feedback: dict) -> dict | None:
         row = feedback.get("normalized_evidence")
-        if isinstance(row, dict) and row.get("parser_version") == PEER_PROJECTION_VERSION and row.get("fact"):
+        if isinstance(row, dict) and row.get("parser_version") in ROUTE_PROJECTION_VERSIONS and row.get("fact"):
             return row
         return None
 
@@ -1165,7 +1189,7 @@ class EvidenceAccess:
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
         }
 
-    def execute(self, action: EvidenceAction) -> bool:
+    def execute(self, action: EvidenceAction, *, in_context: Collection[str] = ()) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
         op = inner.operation
@@ -1205,19 +1229,25 @@ class EvidenceAccess:
             span = receipt = None
             capacity = 0
             details: dict[str, JsonValue] = {}
-            peer_source = None
+            route_source = None
             projection = None
             if isinstance(inner, InspectMaterialAction):
                 details, observation_id, span = self._inspect(inner)
                 if observation_id is not None:
-                    try:
-                        sources = self._inspect_raw_sources(inner, observation_id, span)
-                    except PermissionDenied as exc:
-                        if (str(exc) != "RAW_CAPTURE_OUTSIDE_ASSIGNMENT"
-                                or self.publish_evidence is None or span is not None
-                                or inner.stream is not None or inner.byte_range is not None):
-                            raise
-                        peer_source = self._peer_source(observation_id)
+                    explicit_raw = span is not None or inner.stream is not None or inner.byte_range is not None
+                    if self.publish_evidence is not None and not explicit_raw:
+                        with self.store.transaction(write=False) as tx:
+                            source = tx.observation(self.case().case_id, observation_id)
+                        if source is not None and self._route_version(source) == LOC_RIB_PROJECTION_VERSION:
+                            route_source = self._route_source(observation_id)
+                    if route_source is None:
+                        try:
+                            sources = self._inspect_raw_sources(inner, observation_id, span)
+                        except PermissionDenied as exc:
+                            if (str(exc) != "RAW_CAPTURE_OUTSIDE_ASSIGNMENT"
+                                    or self.publish_evidence is None or explicit_raw):
+                                raise
+                            route_source = self._route_source(observation_id)
             elif op in _TEXT_OPERATIONS:
                 sources, span, receipt = self._sources(action)
             if sources:
@@ -1239,32 +1269,32 @@ class EvidenceAccess:
                 elif self.project_retained_text and capacity:
                     quota[BudgetResource.MODEL_RAW_BYTES] = capacity
             candidate = None
-            if peer_source or self._projected_feedback(details):
+            if route_source or self._projected_feedback(details):
                 capacity = min(MAX_WINDOW_BYTES, self.available(BudgetResource.MODEL_RAW_BYTES))
                 if not capacity:
                     raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
                 quota[BudgetResource.MODEL_RAW_BYTES] = capacity
-            if peer_source:
-                peer_row, peer_ref = peer_source
-                evidence_id = self._peer_id(peer_row, peer_ref)
+            if route_source:
+                route_row, route_ref = route_source
+                evidence_id = self._route_id(route_row, route_ref)
                 try:
                     projection, _, active = self._resolve_pool_evidence(evidence_id)
                 except ReferenceIssue as exc:
                     if exc.code != "EVIDENCE_NOT_FOUND":
                         raise
-                    if peer_ref.captured_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+                    if route_ref.captured_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
                         raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
-                    quota[BudgetResource.ARCHIVE_SCAN_BYTES] = peer_ref.captured_bytes
+                    quota[BudgetResource.ARCHIVE_SCAN_BYTES] = route_ref.captured_bytes
             self.budget.reserve(call, quota)
             try:
-                if peer_source:
+                if route_source:
                     if projection is None:
                         def account_projection(count: int) -> None:
                             spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
 
-                        projection = self._peer_record(peer_row, peer_ref, account_projection)
-                    details = self._normalized(projection, peer_row, True)
-                if peer_source or self._projected_feedback(details):
+                        projection = self._route_record(route_row, route_ref, account_projection)
+                    details = self._normalized(projection, route_row, True)
+                if route_source or self._projected_feedback(details):
                     size = self._projection_size(details)
                     if size > capacity:
                         raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
@@ -1286,17 +1316,25 @@ class EvidenceAccess:
                     details = self._reasoning(inner)
                 elif isinstance(inner, QueryTopologyAction):
                     details = self._topology(inner, key, offset)
+                if in_context and op in {"inspect", "read"}:
+                    reused = self._current_reuse(details, in_context)
+                    if reused:
+                        details = reused
+                        self._pending.clear()
+                        spent.pop(BudgetResource.MODEL_RAW_BYTES, None)
             finally:
                 self.budget.commit(call, spent)
 
             substantive = details.pop("_retained_substantive", False)
             event: dict[str, JsonValue] = {
-                "operation": op, "status": "OK", "actor": self.actor, "action_id": call,
+                "operation": op, "status": details.get("status", "OK"), "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
                 "windows": [r.audit(identity) for identity, r in self._pending.items()],
                 "observation_ids": [observation_id] if observation_id else list(getattr(inner, "observation_ids", ())),
                 "span_id": span.span_id if span else None, "case_revision": self.case().revision,
                 "relation_ref": getattr(inner, "relation_ref", None),
+                **({"material_refs": details["material_refs"], "new_coverage": False}
+                   if details.get("status") == "REUSED" else {}),
             }
 
             if isinstance(inner, GetReasoningGraphAction):
@@ -1355,6 +1393,7 @@ class EvidenceAccess:
             if repeated_unchanged:
                 self._feedback["repeated_unchanged"] = True
             if code in {"RAW_CAPTURE_OUTSIDE_ASSIGNMENT", "PEER_VIEW_PROJECTION_UNAVAILABLE",
+                        "LOC_RIB_PROJECTION_UNAVAILABLE",
                         "PEER_VIEW_PROJECTION_TOO_LARGE"}:
                 self._feedback["next_step"] = (
                     "Inspect authorized structured evidence or choose an allowed read whose physical capture "
@@ -1391,8 +1430,33 @@ class EvidenceAccess:
         }
         if op in {"retain", "inspect"} and isinstance(event["span_id"], str):
             self.used_spans.add(event["span_id"])
-        progress = self._progress(op, key, offset, index, details)
-        return progress
+        return details.get("status") != "REUSED" and self._progress(op, key, offset, index, details)
+
+    def _current_reuse(
+        self, details: dict[str, JsonValue], in_context: Collection[str],
+    ) -> dict[str, JsonValue]:
+        fact = details.get("normalized_evidence")
+        if (isinstance(fact, dict) and details.get("active") is True and fact.get("fact")
+                and details.get("epoch_match") != "HISTORICAL" and fact.get("evidence_id") in in_context):
+            refs = [fact["evidence_id"]]
+        elif self._pending:
+            current = {
+                identity: self.receipts[identity] for identity in self._substantive_receipts
+                if identity in in_context and self.delivered_answer_receipts(identity)
+            }
+            matches = [
+                next((identity for identity, receipt in current.items() if receipt.covers(window)), None)
+                for window in self._pending.values()
+            ]
+            if None in matches:
+                return {}
+            refs = ["receipt:" + identity for identity in dict.fromkeys(matches)]
+        else:
+            return {}
+        return {
+            "status": "REUSED", "material_refs": refs, "already_delivered": True, "new_coverage": False,
+            "next_step": "Cite the applicable material in an assessment or investigate a different unresolved question.",
+        }
 
     def _progress(
         self, op: str, key: str, offset: int, index: int, details: dict[str, JsonValue],
@@ -1401,7 +1465,7 @@ class EvidenceAccess:
             return details["created"] is True
         if (row := self._projected_feedback(details)) is not None:
             return (
-                "peer_projection", self.case().task.revision, row["evidence_id"],
+                "route_projection", self.case().task.revision, row["evidence_id"],
             ) not in self._presented
         if op == "list_observations" or (op == "search" and not self._pending):
             return False

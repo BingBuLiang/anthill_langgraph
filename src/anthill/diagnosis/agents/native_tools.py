@@ -196,7 +196,7 @@ def select_native_action[T](
 
     names = tuple(call["function"]["name"] for call in calls)
     require_exposed(names, exposed)
-    rejection = f"Choose exactly one {role} tool and wait for its result before submitting another."
+    rejection = f"Received {', '.join(names)}. Choose one {role} tool and wait for its result."
     if not first_action or not (
         all(name in _BATCH_READ_TOOLS for name in names)
         or names == _BATCH_HYPOTHESIS_THEN_VERIFY
@@ -211,7 +211,10 @@ def select_native_action[T](
             name == "inspect_evidence"
             and arguments["request"]["operation"] not in _BATCH_EVIDENCE_QUERIES
         ):
-            raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
+            raise tool_failure(
+                "SINGLE_ACTION_REQUIRED", f"tool_calls[{index}].function.arguments",
+                f"Evidence operation {arguments['request']['operation']} must be submitted alone.",
+            )
         if name == "read_network":
             from anthill.case.orchestration.diagnosis_read import diagnosis_read_request
 

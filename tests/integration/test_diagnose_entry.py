@@ -2524,7 +2524,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                         assert "r:guessed" in issue["invalid_refs"]
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "An uncommitted link.",
-                        "relation_refs": ["r:guessed"], "answered": True, "unresolved": [],
+                        "relation_refs": ["r:guessed"], "unresolved": [],
                     }})
                 elif mode == "reserve-diagnosis":
                     assert payload["remaining_model_turns"] == 0

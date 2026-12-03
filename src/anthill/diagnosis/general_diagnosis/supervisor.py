@@ -126,6 +126,32 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
     return _compact_config_evidence(pack_view)
 
 
+def _compact_reasoning_graph(pack_view: dict, report: object) -> None:
+    """Keep the reasoning and citations while avoiding duplicate REPORT and graph payloads."""
+    graph = pack_view.get("reasoning_graph")
+    if not isinstance(graph, dict):
+        return
+    reported = set(report.get("current_assessment_refs", ())) if isinstance(report, dict) else set()
+    for node in graph.get("nodes", ()):
+        if node["kind"] != "assessment_record":
+            continue
+        payload = node["payload"]
+        if node["id"] in reported:
+            payload.pop("proposal", None)
+        elif isinstance(proposal := payload.get("proposal"), dict):
+            payload["proposal"] = {
+                field: value for field, value in proposal.items() if value is not None and value != []
+            }
+    graph["edges"] = [
+        {
+            field: value for field, value in edge.items()
+            if field not in {"source_kind", "target_kind", "producer_ref", "produced_at_revision"}
+            and value is not None and value != []
+        }
+        for edge in graph.get("edges", ())
+    ]
+
+
 def _compact_config_evidence(pack_view: dict) -> dict:
     """Compact only the model view; each group can reconstruct its original rows."""
     rows = pack_view.get("evidence_summary")
@@ -949,6 +975,7 @@ class GeneralDiagnosisAgent:
                         if isinstance(inputs, dict) else None
                     )
                     payload["feedback"] = _compact_verification_feedback(payload["feedback"], applicable)
+                    _compact_reasoning_graph(payload["context_pack"], payload["feedback"])
                     from pydantic_core import to_json
                     tools = diagnosis_native_tools(payload)
                     payload["available_tools"] = [tool["function"]["name"] for tool in tools]

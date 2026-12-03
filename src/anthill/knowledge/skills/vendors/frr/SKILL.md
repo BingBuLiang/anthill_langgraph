@@ -1,6 +1,6 @@
 ---
 skill_id: vendor.frr
-version: 1.1.0
+version: 1.2.0
 kind: vendor
 summary: FRRouting vtysh observation conventions, daemon views, and command meaning.
 applicability:
@@ -44,3 +44,10 @@ the same object are not automatically equivalent.
 
 Load the `ospf` reference for FRR OSPF command and field meanings. Skill text
 never grants extra CLI permission.
+
+Use structured `READ_BGP_ROUTE` for an exact BGP prefix when available. Its
+Loc-RIB projection describes exact entry presence in the named VRF and
+address family. FRR 8.4's bounded prefix query can also collect more-specific
+routes, which do not establish exact entry presence. Covering routes and
+longest-prefix matches answer other questions. Loc-RIB absence alone gives
+no verdict about the IP RIB, forwarding, reachability, or policy causation.

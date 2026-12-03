@@ -252,7 +252,7 @@ class DiagnosisSession:
         relations: Callable[[], RelationProjection] | None = None,
         query_path: _QueryPath | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
-        project_peer_captures: bool = False,
+        project_route_captures: bool = False,
     ) -> EvidenceAccess | None:
         if self.store is None:
             return None
@@ -271,7 +271,7 @@ class DiagnosisSession:
             carry_delivered_text=carry_delivered_text,
             availability=availability,
             observation_is_fresh=observation_is_fresh,
-            publish_evidence=self.ledger.append_once if project_peer_captures else None,
+            publish_evidence=self.ledger.append_once if project_route_captures else None,
             persist_budget=self.persist_budget,
             relations=relations if permits_observation is None else None,
             path_query=(

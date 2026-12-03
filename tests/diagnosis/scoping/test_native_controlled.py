@@ -364,7 +364,7 @@ async def test_zero_read_budget_still_returns_existing_evidence():
         payload = json.loads(messages[-1]["content"])
         assert payload["remaining_network_reads"] == 0
         assert payload["context_pack"]["evidence_summary"][0]["evidence_id"] == "ev:existing"
-        return "return_result", {"answered": True, "evidence_refs": ["ev:existing"]}
+        return "return_result", {"evidence_refs": ["ev:existing"]}
 
     model = ScriptedNativeModel([finish])
     (returned, stop, calls), _ = await exercise(context(evidence=True), model, no_read, read_budget=0)
@@ -457,7 +457,7 @@ async def test_existing_evidence_is_cited_without_new_reads():
         payload = json.loads(messages[-1]["content"])
         [row] = payload["context_pack"]["evidence_summary"]
         assert row["evidence_id"] == "ev:existing" and row["fact"]["peers"][0]["state"] == "Established"
-        return "return_result", {"summary": "CE reports an established peer.", "answered": True, "evidence_refs": [row["evidence_id"]]}
+        return "return_result", {"summary": "CE reports an established peer.", "evidence_refs": [row["evidence_id"]]}
     model = ScriptedNativeModel([finish])
     (returned, stop, calls), events = await exercise(context(evidence=True), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 1 and returned.evidence_refs == ("ev:existing",)

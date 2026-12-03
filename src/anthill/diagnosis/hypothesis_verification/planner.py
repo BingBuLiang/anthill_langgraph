@@ -253,6 +253,23 @@ class ModelVerificationPlanner:
                 carried = self._carried_windows(prepared)
                 if carried:
                     payload["previously_delivered_windows"] = carried
+                context = payload["context"]
+                access = context.get("evidence_access_options", {})
+                feedback_windows = (prepared or {}).get("windows", [])
+                in_context = {
+                    window["receipt_id"] for window in [*carried, *feedback_windows]
+                    if window.get("text") and window.get("receipt_id")
+                }
+                for window in access.get("delivered_windows", []):
+                    window["in_context"] = window["receipt_id"] in in_context
+                facts_in_context = {
+                    row["evidence_id"] for row in context.get("evidence_summary", []) if row.get("fact")
+                }
+                if normalized := (prepared or {}).get("normalized_evidence"):
+                    if normalized.get("fact"):
+                        facts_in_context.add(normalized["evidence_id"])
+                for row in access.get("delivered_projections", []):
+                    row["in_context"] = row["evidence_id"] in facts_in_context
                 if correction:
                     payload["schema_feedback"] = correction
                 project = getattr(self._model, "project_payload", lambda value: value)
@@ -489,7 +506,8 @@ class ModelVerificationPlanner:
             payload["action_contract"] = (
                 "Only report is available. No further investigation is possible in this assignment. "
                 "Use delivered material and already admitted knowledge. Return unresolved conditions and "
-                "limitations, and include any new grounded judgments in assessments. The Host records "
+                "limitations, and include any new grounded judgments in assessments. Each assessment uses the "
+                "evaluate contract and requires its own explanation. The Host records "
                 "the execution outcome and stop reason."
             )
         if payload_claims:
