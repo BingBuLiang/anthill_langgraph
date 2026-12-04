@@ -89,6 +89,7 @@ def test_relevant_assessment_requires_current_binding_and_applicable_record() ->
     hypothesis = HypothesisStateSummary(ref="H1", assessment="PROPOSED", last_revision=3)
     assignment = SimpleNamespace(assignment_ref="a", goal=SimpleNamespace(hypothesis_refs=("H1",)))
     host = SimpleNamespace(
+        reports={"a": SimpleNamespace(agent_reported=True, reported_assessment_refs=("r",))},
         assessment_projection=lambda _: SimpleNamespace(applicable_assessment_refs=("r",)),
         current_assessments=lambda _: (SimpleNamespace(assessment_id="r"),),
     )

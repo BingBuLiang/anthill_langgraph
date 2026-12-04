@@ -1248,16 +1248,19 @@ class TurnAdmissionService:
                     purpose=action.purpose,
                     **(
                         {"expected_decision_impact": action.expected_decision_impact,
-                         "cli_reads": action.cli_reads}
+                         "cli_reads": action.cli_reads, "object_refs": action.object_refs}
                         if isinstance(action, VerifyOpenAction)
                         else {}
                     ),
                     hypothesis_refs=action.hypothesis_refs,
                     assessment_scope=action.assessment_scope,
                     causal_scope=action.causal_scope,
+                    verification_scope=action.verification_scope,
                     parent_goal_ref=action.parent_goal_ref,
                     critical_unknown_refs=(action.question_ref,) if action.question_ref else (),
                     evidence_refs=selected_evidence,
+                    evidence_handoff_requested=isinstance(action, VerifyOpenAction)
+                    and action.evidence_refs is not None,
                     span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
                     requested_operation=(
                         action.requested_operation
@@ -1633,6 +1636,7 @@ class TurnAdmissionService:
                         session.assessment_hypothesis_meanings,
                         {key: dict(value) for key, value in session.hypothesis_bindings.items()},
                         state,
+                        {row["ref"]: row["revision"] for row in session.epistemic.interpretations()},
                     )
                     if self.validate_conclusion is not None:
                         self.validate_conclusion(candidate_result)

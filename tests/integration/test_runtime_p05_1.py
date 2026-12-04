@@ -24,14 +24,18 @@ def inspect(ref):
     return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
 
 
-def assessment(ref, statement, **fields):
-    return {
-        "assessment": "PROVISIONAL",
-        "basis_refs": [ref],
-        "statement": statement,
-        "explanation": "The delivered source supports this local observation.",
-        **fields,
-    }
+def assessment(ref, statement, label="a"):
+    return (
+        {"ref": f"local:condition-{label}", "statement": statement, "role": "SUPPORTING"},
+        {"ref": f"local:{label}", "subject_ref": f"local:condition-{label}",
+         "basis_refs": [ref], "judgment": "PROVISIONAL",
+         "rationale": "The delivered source supports this local observation."},
+    )
+
+
+def assessment_actions(*items):
+    conditions, assessments = zip(*items, strict=True)
+    return {"conditions": conditions, "assessments": assessments}
 
 
 @pytest.mark.parametrize("second", ["config", "outside", "outside_device", "undelivered", "reuse"])
@@ -95,19 +99,12 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
             case 3:
                 projection = payload["evidence_access_feedback"]["normalized_evidence"]
                 refs["projection"] = projection["evidence_id"]
-                return tools_reply(
-                    "evaluate",
-                    {
-                        "assessments": [
-                            assessment(
-                                refs["projection"], "The prefix is advertised on this peer view."
-                            ),
-                        ]
-                    },
-                )
+                return tools_reply("submit_verification_update", assessment_actions(
+                    assessment(refs["projection"], "The prefix is advertised on this peer view."),
+                ))
             case 4:
-                assert len(payload["progress"]["admitted_assessments"]) == 1
-                return tools_reply("report", {"reason": "Reported the local route observation."})
+                [existing] = payload["progress"]["admitted_assessments"]
+                return tools_reply("report", {"assessment_refs": [existing["assessment_id"]]})
             case 5:
                 options = pack["evidence_access_options"]
                 assert refs["projection"] not in options.get("delivered_evidence_refs", [])
@@ -123,27 +120,10 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 if second == "reuse":
                     projection = payload["evidence_access_feedback"]["normalized_evidence"]
                     assert projection["evidence_id"] == refs["projection"]
-                    return tools_reply(
-                        "evaluate",
-                        {
-                            "assessments": [
-                                assessment(
-                                    refs["projection"],
-                                    "The peer view contains the route.",
-                                    conclusion_scope="Peer membership",
-                                    addresses_refs=["H"],
-                                ),
-                                assessment(
-                                    refs["projection"], "The peer view has an advertised path."
-                                ),
-                                assessment(
-                                    refs["projection"],
-                                    "Unbound local proposition.",
-                                    conclusion_scope="Outside the stated assessment scope",
-                                ),
-                            ]
-                        },
-                    )
+                    return tools_reply("submit_verification_update", assessment_actions(
+                        assessment(refs["projection"], "The peer view contains the route.", "route"),
+                        assessment(refs["projection"], "The peer view shows an advertised path.", "path"),
+                    ))
                 [source] = [
                     row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli"
                 ]
@@ -159,14 +139,14 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                     )
                 return inspect(refs["config"])
             case 7:
-                assert payload["available_tools"] == ["report"]
+                assert payload["available_tools"] == ["report", "submit_verification_update"]
                 if second == "reuse":
                     delivered = pack["evidence_access_options"]["delivered_evidence_refs"]
                     assert refs["projection"] in delivered
                     assert len(payload["progress"]["admitted_assessments"]) == 2
-                    [rejected] = payload["progress"]["rejected_assessments"]
-                    assert rejected["code"] == "PREMISE_SCOPE_MISMATCH"
-                    return tools_reply("report", {"reason": "Both local judgments were submitted."})
+                    return tools_reply("report", {
+                        "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+                    })
                 feedback = payload["evidence_access_feedback"]
                 if second == "undelivered":
                     assert not feedback.get("windows")
@@ -174,11 +154,9 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                     assert "deny 5" in feedback["windows"][0]["text"]
                 ref = refs["projection"] if outside else refs["config"]
                 return tools_reply(
-                    "report",
-                    {
-                        "reason": "Report the configuration check.",
-                        "assessments": [assessment(ref, "The local policy contains a deny entry.")],
-                    },
+                    "submit_verification_update",
+                    assessment_actions(assessment(ref, "The local policy contains a deny entry.")),
+                    ("report", {"assessment_refs": ["local:a"]}),
                 )
         pytest.fail(f"Unexpected verifier call {hva}")
 
@@ -205,16 +183,13 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
     assert [report["assignment_ref"] for report in reports] == [first_id, final_id]
     if outside or second == "undelivered":
         assert final["stop_reason"] == "BUDGET_EXCEEDED"
-        assert final["interaction_error"] == "REPORT_ASSESSMENT_REJECTED"
+        assert not final["agent_reported"]
         [issue] = final["rejected_assessments"]
         assert issue["code"] == ("EVIDENCE_OUTSIDE_SCOPE" if outside else "EVIDENCE_NOT_DELIVERED")
         assert issue["invalid_refs"] == [refs["projection"] if outside else refs["config"]]
-        assert issue["field"] == "action.assessments[0].evidence_refs"
-        if outside:
-            assert "underlying sources" in issue["reference_source"]
+        assert issue["field"] == "assessments[0].basis_refs"
         assert reports[-1]["rejected_assessments"] == [issue]
-        [admission] = events(result, "verification_action_result")[-1]["assessment_admission"]
-        assert admission["reference_issue"] == issue
+        assert issue["code"] in events(result, "verification_action_result")[-1]["reason_codes"]
         assert not final["accepted_assessments"]
     else:
         assert len(final["accepted_assessments"]) == (2 if second == "reuse" else 1)
@@ -270,13 +245,14 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
             "bad_args": ("read_network", {**READ_ROUTE, "unset_field": 1}),
             "bad_selector": ("read_network", {**READ_ROUTE, "args": {"prefix": []}}),
             "unexposed": ("unknown_read", {}),
-            "business_write": ("evaluate", {"assessments": [{}]})
+            "business_write": ("submit_verification_update", {"assessments": [{}]})
             if role == "verifier"
             else ("submit_reasoning_update", {"hypotheses": [{
                 "ref": "local:h", "mechanism": "An unverified cause", "rationale": "Fixture",
             }]}),
             "delegate": ("request_discovery" if role == "verifier" else "verify_open", {}),
-            "terminal": ("report" if role == "verifier" else "abstain", {"reason": "Stop."}),
+            "terminal": (("report", {"summary": "Stop."}) if role == "verifier"
+                         else ("abstain", {"reason": "Stop."})),
             "retain": (
                 "inspect_evidence",
                 {
@@ -287,7 +263,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
                 },
             ),
         }.get(variant, ("inspect_evidence", {"request": {"operation": "list_observations"}}))
-        others = [second, ("read_network", READ_ROUTE)] if variant == "accepted" else [second]
+        others = [second, ("read_network", CONFIG_READ if role == "verifier" else READ_ROUTE)] if variant == "accepted" else [second]
         return tools_reply("read_network", selected, *others)
 
     def assert_exchange(messages):
@@ -298,6 +274,23 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
         ids = ["call-0", "call-1", "call-2"] if variant == "accepted" else ["call-0", "call-1"]
         assert [row["tool_call_id"] for row in tool_messages] == ids
         first, *rest = [json.loads(row["content"]) for row in tool_messages]
+        if role == "verifier":
+            if variant in {"accepted", "strict"}:
+                assert first["status"] == "EXECUTED"
+                assert rest[0]["status"] == "EXECUTED"
+                if variant == "accepted":
+                    assert rest[1]["status"] == "REUSED"
+            else:
+                code = {
+                    "first_denied": "VERIFICATION_BATCH_READ_NOT_AUTHORIZED",
+                    "bad_args": "INVALID_TOOL_ARGUMENTS", "bad_selector": "INVALID_TOOL_ARGUMENTS",
+                    "unexposed": "TOOL_NOT_EXPOSED", "business_write": "INVALID_TOOL_ARGUMENTS",
+                    "delegate": "INVALID_TOOL_ARGUMENTS", "terminal": "INVALID_VERIFICATION_BATCH",
+                    "retain": "SINGLE_ACTION_REQUIRED",
+                }[variant]
+                assert all(row["status"] == "REJECTED" and row["code"] == code
+                           for row in [first, *rest])
+            return
         if variant in {"accepted", "first_denied"}:
             for skipped in rest:
                 assert skipped["status"] == "SKIPPED" and skipped["executed"] is False
@@ -326,12 +319,12 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
             return completion(content=SCOPING)
         messages = wire["messages"]
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            assert wire["parallel_tool_calls"] is False
+            assert "parallel_tool_calls" not in wire
             hva += 1
             if hva == 1:
                 return batch()
             assert_exchange(messages)
-            return tools_reply("report", {"reason": "Return the bounded result."})
+            return tools_reply("report", {"summary": "Return the bounded result."})
         if variant == "strict":
             assert wire["parallel_tool_calls"] is False
         else:
@@ -356,8 +349,12 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
     assert (gda, hva) == ((2, 0) if role == "general" else (3, 2))
-    batches = events(result, "native_tool_batch")
-    if variant in {"accepted", "first_denied"}:
+    batches = [row for row in events(result, "native_tool_batch")
+               if row["role"] == f"diagnosis.{role}" and
+               (role != "verifier" or len(row.get("results", ())) > 1)]
+    if role == "verifier":
+        assert len(batches) == int(variant in {"accepted", "strict"})
+    elif variant in {"accepted", "first_denied"}:
         [row] = batches
         assert row["role"] == f"diagnosis.{role}"
         assert row["selected_call_id"] == "call-0"
@@ -365,11 +362,15 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
         assert [item["call_id"] for item in row["skipped"]] == expected
     else:
         assert not batches
-    assert not events(result, "evidence_access")
+    assert len(events(result, "evidence_access")) == int(
+        role == "verifier" and variant in {"accepted", "strict"}
+    )
     recovered = recover_diagnosis_trace(store, result.case_id)
     budget = recovered["budgets"]["VERIFICATION"]
     assert budget["used"]["LLM_CALL"] == 1 + gda + hva
-    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "accepted")
+    assert budget["used"].get("NETWORK_READ", 0) == int(
+        variant == "accepted" or role == "verifier" and variant == "strict"
+    )
     assert not budget["pending_leases"]
 
 
@@ -408,7 +409,9 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
                 return tools_reply(*first, second, ("read_network", READ_ROUTE))
             results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             exchange.extend(results)
-            return tools_reply("report" if verifier else "abstain", {"reason": "Stop."})
+            if verifier:
+                return tools_reply("report", {"summary": "Stop."})
+            return tools_reply("abstain", {"reason": "Stop."})
         if gda == 1:
             return _hypothesis()
         if gda == 2:
@@ -425,8 +428,12 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         base_url="https://api.openai.com/v1",
     )
     assert result.status is CaseStatus.ABSTAINED, (result.rendered_answer, result.diagnosis_trace[-10:])
-    batches = events(result, "native_tool_batch")
-    if variant in {"cli_first", "skill_first", "cli_denied"}:
+    batches = [row for row in events(result, "native_tool_batch")
+               if row["role"] == f"diagnosis.{role}" and
+               (role != "verifier" or len(row.get("results", ())) > 1)]
+    if role == "verifier":
+        assert not batches
+    elif variant in {"cli_first", "skill_first", "cli_denied"}:
         [batch] = batches
         assert batch["role"] == f"diagnosis.{role}"
         assert [row["call_id"] for row in batch["skipped"]] == ["call-1", "call-2"]
@@ -435,7 +442,10 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
     recovered = recover_diagnosis_trace(store, result.case_id)
     budget = recovered["budgets"]["VERIFICATION"]
     assert len(exchange) == 3
-    if variant in {"bad_cli", "bad_skill", "strict"}:
+    if role == "verifier":
+        code = "INVALID_TOOL_ARGUMENTS" if variant in {"bad_cli", "bad_skill"} else "INVALID_VERIFICATION_BATCH"
+        assert all(row["status"] == "REJECTED" and row["code"] == code for row in exchange)
+    elif variant in {"bad_cli", "bad_skill", "strict"}:
         code = "SINGLE_ACTION_REQUIRED" if variant == "strict" else "INVALID_TOOL_ARGUMENTS"
         assert all(row["status"] == "REJECTED" and row["code"] == code for row in exchange)
     else:
@@ -445,7 +455,7 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
             "REJECTED" if variant == "cli_denied"
             else "EXECUTED" if role == "verifier" else "ADMITTED"
         ), exchange[0]
-    assert budget["used"].get("NETWORK_READ", 0) == int(variant == "cli_first")
+    assert budget["used"].get("NETWORK_READ", 0) == int(role == "general" and variant == "cli_first")
     assert not budget["pending_leases"]
 
 

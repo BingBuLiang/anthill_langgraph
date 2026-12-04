@@ -39,21 +39,29 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 })
             if verifier == 3:
                 assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
-                return raw_call("evaluate", '{"assessments":[')
+                return raw_call("submit_verification_update", '{"assessments":[')
             if verifier == 4:
                 [reply] = [row for row in messages if row["role"] == "tool"]
                 assert reply["tool_call_id"] == "p04-call"
                 error = json.loads(reply["content"])
                 assert error["code"] == "json_invalid"
-                assert error["tool"] == "evaluate"
+                assert error["tool"] == "submit_verification_update"
                 assert error["detail"][0]["field_path"] == "$"
                 assert "line 1" in error["detail"][0]["message"]
                 assert "not executed" in error["detail"][0]["message"]
                 assert not any(tool["function"]["name"] == "interpret_goal" for tool in wire["tools"])
-                return raw_call("evaluate", '{"assessments":[{"assessment":"UNDETERMINED",'
-                                '"explanation":"Operational contribution remains open",'
-                                '"unresolved_conditions":["Actual route receipt remains unknown"],},],}')
-            return tools_reply("report", {"reason": "Operational contribution remains open."})
+                return raw_call("submit_verification_update", (
+                    '{"conditions":[{"ref":"local:gap","role":"NECESSARY",'
+                    '"statement":"Actual route receipt remains unknown",},],'
+                    '"assessments":[{"ref":"local:a","subject_ref":'
+                    + json.dumps(payload["goal"]["subject_ref"]) +
+                    ',"judgment":"UNDETERMINED","rationale":"Operational contribution remains open",},],}'
+                ))
+            return tools_reply("report", {
+                "summary": "Operational contribution remains open.",
+                "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+            })
+
         general += 1
         if general == 1:
             return tools_reply("submit_reasoning_update", {"hypotheses": [{

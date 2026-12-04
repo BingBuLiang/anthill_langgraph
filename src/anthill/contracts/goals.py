@@ -24,6 +24,7 @@ CausalScope = Literal[
     "REPAIR_SUFFICIENCY",
 ]
 EvidenceAssessment = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+VerificationScope = Literal["PREMISE_ONLY", "FULL_MECHANISM"]
 CliCaptureAccess = Literal["ARCHIVE", "ACQUIRE_AND_ARCHIVE"]
 
 
@@ -93,6 +94,7 @@ def _validate_goal_fields(
 class _AssessmentGoal(StrictModel):
     assessment_scope: Ref | None = None
     causal_scope: CausalScope | None = None
+    verification_scope: VerificationScope = "PREMISE_ONLY"
 
 class VerificationCliRead(StrictModel):
     """Request one exact read-only command for a verification objective."""
@@ -114,6 +116,7 @@ class VerificationGoalProposal(_AssessmentGoal):
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
+    evidence_handoff_requested: bool = False
     finding_refs: tuple[Ref, ...] = ()
     expected_decision_impact: str = Field(
         default="Determine whether the targeted hypothesis mechanism holds.",
@@ -166,6 +169,7 @@ class VerificationGoalProposal(_AssessmentGoal):
             route_input_evidence_ref=self.route_input_evidence_ref,
             assessment_scope=self.assessment_scope,
             causal_scope=self.causal_scope,
+            verification_scope=self.verification_scope,
         )
 
 
@@ -191,6 +195,17 @@ class VerificationGoal(_AssessmentGoal):
     parent_goal_ref: Ref | None = None
     # A missing route source retains the legacy modeled (what-if) evaluation.
     route_input_evidence_ref: Ref | None = None
+    mechanism_subject: Ref | None = None
+    mechanism_revision: int | None = Field(default=None, ge=0)
+    mechanism_statement: Ref | None = None
+
+    @property
+    def subject_ref(self) -> str:
+        return self.mechanism_subject or self.goal_id
+
+    @property
+    def proposition(self) -> str:
+        return self.mechanism_statement or self.question
 
     @property
     def plan_addressable_refs(self) -> frozenset[str]:
@@ -480,6 +495,24 @@ class DirectAssessment(StrictModel):
     unresolved_conditions: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
+class PremiseConflict(StrictModel):
+    invalidated_ref: ProposalText
+    conflict_evidence_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+
+
+class VerificationArgument(StrictModel):
+    subject_ref: Ref
+    coverage: VerificationScope
+    subject_revision: int | None = None
+    basis_refs: tuple[Ref, ...] = ()
+    mechanism_revision: int | None = None
+    observation_refs: tuple[Ref, ...] = ()
+    premise_conflict: PremiseConflict | None = None
+    conflict_revision: int | None = None
+    reviewed_conflict_refs: tuple[Ref, ...] = ()
+    causal_effect_ref: Ref | None = None
+
+
 class AssessmentRecord(StrictModel):
     """Host-admitted local assessment record; authority remains 'agent'."""
 
@@ -500,6 +533,8 @@ class AssessmentRecord(StrictModel):
     direct_goal_answer: bool = False
     grounding_span_refs: tuple[Ref, ...] = ()
     interpretation_basis_digests: dict[str, str] = Field(default_factory=dict)
+    argument: VerificationArgument | None = None
+    withdrawn: bool = False
 
 
 class VerificationReferenceIssue(StrictModel):
@@ -580,6 +615,81 @@ class StopAction(ReportAction[DirectAssessment | AssessmentPremise | Verificatio
     report_issues: tuple[VerificationReferenceIssue, ...] = ()
 
 
+LocalVerificationRef = Annotated[str, StringConstraints(pattern=r"^local:[A-Za-z0-9_-]{1,48}$")]
+VerificationStatement = Annotated[str, StringConstraints(min_length=1, max_length=1200, pattern=r"\S")]
+ConditionRole = Literal["NECESSARY", "SUPPORTING", "DISCRIMINATING", "COUNTEREXAMPLE"]
+
+
+class VerificationCondition(StrictModel):
+    ref: LocalVerificationRef
+    statement: VerificationStatement
+    role: ConditionRole
+    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    supersedes: ProposalText | None = None
+
+
+class VerificationClaim(StrictModel):
+    ref: LocalVerificationRef
+    statement: VerificationStatement
+    basis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    supersedes: ProposalText | None = None
+
+
+class VerificationLead(VerificationClaim):
+    goal_critique: Literal["UNCLEAR_GOAL", "GOAL_PREMISE_INVALID"] | None = None
+
+
+class VerificationJudgment(StrictModel):
+    ref: LocalVerificationRef
+    subject_ref: ProposalText
+    judgment: EvidenceAssessment
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    rationale: VerificationStatement
+    absence_domain: ProposalText | None = None
+    premise_conflict: PremiseConflict | None = None
+    reviewed_conflict_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    causal_effect_ref: ProposalText | None = None
+    supersedes: ProposalText | None = None
+
+
+class SubmitVerificationUpdate(StrictModel):
+    kind: Literal["SUBMIT_VERIFICATION_UPDATE"]
+    conditions: tuple[VerificationCondition, ...] = Field(default=(), max_length=12)
+    claims: tuple[VerificationClaim, ...] = Field(default=(), max_length=12)
+    assessments: tuple[VerificationJudgment, ...] = Field(default=(), max_length=16)
+    leads: tuple[VerificationLead, ...] = Field(default=(), max_length=8)
+    retract_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+
+
+class VerificationCognitionRecord(StrictModel):
+    ref: Ref
+    assignment_ref: Ref
+    kind: Literal["condition", "claim", "lead"]
+    statement: VerificationStatement
+    target_objects: tuple[Ref, ...] = ()
+    basis_refs: tuple[Ref, ...] = ()
+    field_basis_refs: tuple[Ref, ...] = ()
+    observation_refs: tuple[Ref, ...] = ()
+    role: ConditionRole | None = None
+    goal_critique: Literal["UNCLEAR_GOAL", "GOAL_PREMISE_INVALID"] | None = None
+    supersedes: Ref | None = None
+    withdrawn: bool = False
+
+
+class ReportVerification(StrictModel):
+    kind: Literal["REPORT_VERIFICATION"]
+    assessment_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+    summary: VerificationStatement | None = None
+    stop_intent: Literal["COMPLETE", "PARTIAL", "BLOCKED", "GOAL_PREMISE_INVALID"] = "COMPLETE"
+
+
+class RequestVerificationRead(StrictModel):
+    kind: Literal["REQUEST_VERIFICATION_READ"]
+    read: VerificationCliRead
+    reason: VerificationStatement
+
+
 class GoalAnalysis(StrictModel):
     """Verifier's explicit interpretation of the unchanged assigned proposition."""
 
@@ -603,7 +713,8 @@ class RequestDiscoveryAction(ScopingProposal):
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
     | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction
-    | RequestDiscoveryAction,
+    | RequestDiscoveryAction | SubmitVerificationUpdate | ReportVerification
+    | RequestVerificationRead,
     Field(discriminator="kind"),
 ]
 
@@ -691,7 +802,10 @@ class VerificationReport(StrictModel):
     reason_codes: tuple[Ref, ...] = ()
     decision_impact: str = Field(min_length=1)
 
-    execution_outcome: Literal["TERMINATED"] = "TERMINATED"
+    execution_outcome: Literal["TERMINATED", "COMPLETED", "PARTIAL", "BLOCKED", "FAILED"] = "TERMINATED"
+    agent_reported: bool = False
+    reported_assessment_refs: tuple[Ref, ...] = ()
+    cognition_refs: tuple[Ref, ...] = ()
     stop_reason: Ref
     closing_reason: Ref | None = None
     interaction_error: Ref | None = None

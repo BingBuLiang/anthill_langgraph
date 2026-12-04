@@ -7,10 +7,9 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
+from native_tool_fixture import ScriptedVerificationFixture
 from test_direct_conclude_e2e import DirectConclusionModel
 from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app, inspect_stdout
-
-from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.policies.permissions import ReadPermissionPolicy
@@ -83,6 +82,7 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
                 }],
                 "action": {
                     "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                    "verification_scope": "FULL_MECHANISM",
                     "question": "Does the CE import policy deny the route?",
                     "targets": [{"device": "CE"}],
                 },

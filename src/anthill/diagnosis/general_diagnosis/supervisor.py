@@ -62,12 +62,14 @@ def _compact_verification_feedback(
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
         "closing_reason", "interaction_error",
         "unresolved_conditions", "limitations", "current_finding_refs", "evidence_reason_codes",
-        "decision_impact",
+        "decision_impact", "agent_reported", "cognition_refs",
     })
     result["execution_outcome"] = feedback.execution_outcome
     current = set(feedback.current_assessment_refs)
     if applicable is not None:
         current.intersection_update(applicable)
+    if feedback.agent_reported:
+        current.intersection_update(feedback.reported_assessment_refs)
     records = [
         row.model_dump(mode="json", exclude_defaults=True)
         for row in feedback.accepted_assessments if row.assessment_id in current
@@ -76,6 +78,11 @@ def _compact_verification_feedback(
         result["accepted_assessments"] = _compact_assessment_records(records)
         for row in result["accepted_assessments"]:
             proposal = row["proposal"]
+            if isinstance(argument := row.get("argument"), dict):
+                row["argument"] = {
+                    key: value for key, value in argument.items()
+                    if key in {"subject_ref", "coverage", "mechanism_revision"}
+                }
             sources = {}
             for field in ("span_refs", "evidence_refs", "finding_refs", "interpretation_refs", "knowledge_refs"):
                 if refs := proposal.pop(field, None):
@@ -505,6 +512,10 @@ class VerifyOpenAction(_AssessmentGoal):
     )
     evidence_refs: tuple[ProposalText, ...] | None = Field(default=None, max_length=12)
     cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
+    object_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8,
+        description="For a structured comparison, cite each participant's current evidence subject_key.",
+    )
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     hypothesis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=4,

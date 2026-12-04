@@ -17,6 +17,7 @@ from anthill.contracts.goals import (
     AssessmentRecord,
     GoalAnalysis,
     VerificationAssignment,
+    VerificationCognitionRecord,
     VerificationObligation,
     VerificationReport,
 )
@@ -60,6 +61,7 @@ class EpistemicCommit(StrictModel):
     freshness_seconds: int = Field(gt=0)
     context: AssessmentContext
     records: tuple[AssessmentRecord, ...] = ()
+    cognition: tuple[VerificationCognitionRecord, ...] = ()
     goal_analysis: GoalAnalysis | None = None
     goal_analysis_history: tuple[GoalAnalysis, ...] = ()
     finding_claims: dict[str, AtomicClaim]
@@ -88,6 +90,18 @@ class EpistemicCommit(StrictModel):
         record_ids = {row.assessment_id for row in self.records}
         if len(record_ids) != len(self.records):
             raise ContractViolation("EPISTEMIC_DUPLICATE_ASSESSMENT")
+        cognition_ids = set()
+        for row in self.cognition:
+            if row.assignment_ref != assignment.assignment_ref or row.ref in cognition_ids or (
+                row.supersedes is not None and row.supersedes not in cognition_ids
+            ):
+                raise ContractViolation(f"EPISTEMIC_COGNITION_IDENTITY_MISMATCH: {row.ref}")
+            cognition_ids.add(row.ref)
+        if report is not None and (
+            not set(report.cognition_refs) <= cognition_ids
+            or not set(report.reported_assessment_refs) <= record_ids
+        ):
+            raise ContractViolation("EPISTEMIC_REPORT_REFERENCE_MISMATCH")
         for event in tx.diagnosis_events(case_id):
             if event.get("kind") not in _EPISTEMIC_EVENT_KINDS:
                 continue
@@ -117,6 +131,21 @@ class EpistemicCommit(StrictModel):
         if any(tx.observation(case_id, ref) is None for ref in observation_refs):
             raise ContractViolation("EPISTEMIC_OBSERVATION_NOT_COMMITTED")
         for row in self.records:
+            if row.argument and row.argument.subject_revision is not None and (
+                row.argument.subject_revision > row.case_revision
+                or row.argument.coverage != "PREMISE_ONLY"
+            ):
+                raise ContractViolation(f"EPISTEMIC_SUBJECT_BINDING_MISMATCH: {row.assessment_id}")
+            if row.argument is not None and row.argument.coverage == "FULL_MECHANISM":
+                goal = assignment.goal
+                if (
+                    goal.verification_scope != "FULL_MECHANISM" or not row.direct_goal_answer
+                    or row.argument.subject_ref != goal.mechanism_subject
+                    or row.argument.mechanism_revision != goal.mechanism_revision
+                    or self.hypothesis_revisions.get(row.argument.subject_ref) != goal.mechanism_revision
+                    or row.proposal.statement != goal.proposition
+                ):
+                    raise ContractViolation(f"EPISTEMIC_MECHANISM_BINDING_MISMATCH: {row.assessment_id}")
             if (
                 (row.case_id, row.goal_id, row.assignment_ref, row.producer_ref)
                 != (case_id, assignment.goal.goal_id, assignment.assignment_ref,

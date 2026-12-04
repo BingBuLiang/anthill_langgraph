@@ -28,6 +28,7 @@ class InvestigationProgressTracker:
         self._material_identity = material_identity
         self._known_relevant: set[str] = set()
         self._seen_updates: set[tuple[str, str]] = set()
+        self._judgments: dict[str, str] = {}
         self._seen_material: set[str] = set()
         self._actions: set[tuple[str, str]] = set()
         self._boundaries: dict[tuple[str, str], InvestigationFeedback] = {}
@@ -128,6 +129,9 @@ class InvestigationProgressTracker:
                 for ref in (*row.grounding_span_refs, *item.evidence_refs, *item.finding_refs)
             }
             label = item.assessment
+            if row.argument and premise in self._judgments and self._judgments[premise] != label:
+                changes.add(f"{label}:{premise}")
+            self._judgments[premise] = label
             for basis in material:
                 token = (premise, basis)
                 if (

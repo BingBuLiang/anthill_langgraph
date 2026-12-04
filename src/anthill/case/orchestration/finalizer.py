@@ -6,6 +6,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.case.orchestration.decision_admission import mechanism_binding_current
 from anthill.case.orchestration.explanation_graph import (
     build_explanation_graph,
     build_reasoning_state,
@@ -182,7 +183,11 @@ def finalize_diagnosis(
             "hypothesis_refs": list(source_assignment.goal.hypothesis_refs),
             "binding_current": all(
                 any(
-                    row.ref == ref and row.last_revision == revision
+                    row.ref == ref and (
+                        mechanism_binding_current(row, revision)
+                        if source_assignment.goal.mechanism_subject == ref
+                        else row.last_revision == revision
+                    )
                     for row in _final_epistemic.hypotheses
                 )
                 for ref, revision in session.hypothesis_bindings[source_assignment.assignment_ref]
@@ -268,6 +273,9 @@ def finalize_diagnosis(
         ),
         observations=[row.model_dump(mode="json") for row in session.committed_observations],
         assessment_records=(row for entry in session.epistemic_commits for row in entry.records),
+        verification_cognition=(
+            row for entry in session.epistemic_commits for row in entry.cognition
+        ),
         open_assessments=open_assessments,
         interpretation_history=session.epistemic.interpretation_history.values(),
         current_interpretations=frozenset((row["ref"], row["revision"]) for row in _interps_json),

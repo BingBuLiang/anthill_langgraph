@@ -102,6 +102,13 @@ Conclude once those `VERIFY_OPEN` results have been integrated, the explanation 
 
 When a configuration mechanism is suspected, delegate verification of both the configuration binding and its runtime effect to Hypothesis Verification rather than concluding from raw config inspection alone. Configuration-level localization is a preference, not an assumption about the fault cause.
 
+Use `verification_scope: FULL_MECHANISM` with one hypothesis ref to verify that
+hypothesis's complete mechanism. The assigned proposition is the committed
+mechanism statement. Use PREMISE_ONLY for narrower checks. Cite the current
+independent full-mechanism assessment of each selected hypothesis in its supports.
+Use local assessments and conflicts to revise the candidate, request more
+verification, or preserve uncertainty in a partial diagnosis.
+
 Report the fault location, responsible configuration object or entry when applicable, mechanism, causal explanation, supporting references, and material uncertainty.
 
 If critical gaps cannot be resolved within available capabilities, authorization, or budget, return the finest supported partial diagnosis.

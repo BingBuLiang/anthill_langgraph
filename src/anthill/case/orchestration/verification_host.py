@@ -30,6 +30,7 @@ from anthill.case.orchestration.verification_admission import (
     read_option_key,
     stable_claim_id,
 )
+from anthill.case.orchestration.verification_update import VerificationUpdate
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -55,6 +56,7 @@ from anthill.contracts.goals import (
     ObligationTransition,
     RetryObligationAction,
     VerificationAssignment,
+    VerificationCognitionRecord,
     VerificationObligation,
     VerificationReferenceIssue,
     VerificationReport,
@@ -184,6 +186,8 @@ class VerificationHost:
         self._obligations: dict[str, dict[str, VerificationObligation]] = {}
         self._admitted: dict[str, dict[str, AdmittedClaim]] = {}
         self._assessments: dict[str, dict[str, AssessmentRecord]] = {}
+        self._cognition: dict[str, tuple[VerificationCognitionRecord, ...]] = {}
+        self._supplemental_cli: dict[str, dict[str, set[str]]] = {}
         self._goal_analyses: dict[str, list[GoalAnalysis]] = {}
         self._reads: dict[str, tuple[str, ReadAttemptKey, tuple[str, ...]]] = {}
         self._timeouts: dict[str, dict[ReadAttemptKey, tuple[str, ...]]] = {}
@@ -295,8 +299,34 @@ class VerificationHost:
             and set(request.args) == {"command"}
             and isinstance(request.args["command"], str)
             and self.active_scope.admits(target)
-            and request.args["command"] in assignment.cli_capture_commands.get(request.device, {})
+            and (
+                request.args["command"] in assignment.cli_capture_commands.get(request.device, {})
+                or self.has_supplemental_cli(assignment, request.device, request.args["command"])
+            )
         )
+
+    def has_supplemental_cli(self, assignment: VerificationAssignment, device: str, command: str) -> bool:
+        return command in self._supplemental_cli.get(assignment.assignment_ref, {}).get(device, ())
+
+    def grant_cli(self, assignment: VerificationAssignment, request: ReadRequest, persist: Callable[[], None]) -> bool:
+        self.authorize_turn(assignment)
+        command = request.args.get("command")
+        if (
+            request.operation != READ_CLI or request.scope != ReadScope()
+            or request.case_id != assignment.goal.case_id or not isinstance(command, str)
+            or set(request.args) != {"command"} or READ_CLI not in assignment.observation_operations
+            or request.device not in assignment.granted_scope.devices
+            or not self.active_scope.admits(InvestigationTarget(device=request.device))
+        ):
+            raise PermissionDenied("CLI_CAPTURE_OUTSIDE_ASSIGNMENT")
+        self.permissions.check(self.case.task, request)
+        if self.permits_acquisition(assignment, request):
+            return False
+        persist()
+        self._supplemental_cli.setdefault(assignment.assignment_ref, {}).setdefault(
+            request.device, set(),
+        ).add(command)
+        return True
 
     def permits_observation(
         self, assignment: VerificationAssignment, request: ReadRequest,
@@ -345,8 +375,10 @@ class VerificationHost:
         command = request.args.get("command")
         return assignment.granted_scope.contains_exact_target(target) or (
             isinstance(command, str)
-            and assignment.cli_capture_commands.get(request.device, {}).get(command)
-            == "ACQUIRE_AND_ARCHIVE"
+            and (
+                assignment.cli_capture_commands.get(request.device, {}).get(command) == "ACQUIRE_AND_ARCHIVE"
+                or self.has_supplemental_cli(assignment, request.device, command)
+            )
         )
 
     def executable_read_targets(
@@ -367,7 +399,10 @@ class VerificationHost:
                         assignment.cli_capture_commands.get(device, {}).items()
                         if access == "ACQUIRE_AND_ARCHIVE"
                     )
-                    commands = (*exact, *(
+                    supplemental = sorted(self._supplemental_cli.get(
+                        assignment.assignment_ref, {},
+                    ).get(device, ()))
+                    commands = (*exact, *supplemental, *(
                         cli_candidates(device)
                         if assignment.granted_scope.contains_exact_target(
                             InvestigationTarget(device=device),
@@ -600,9 +635,41 @@ class VerificationHost:
     def current_assessments(
         self, assignment: VerificationAssignment,
     ) -> tuple[AssessmentRecord, ...]:
-        return tuple({
+        return tuple(row for row in {
             row.premise_id: row for row in self.assessments(assignment)
-        }.values())
+        }.values() if not row.withdrawn)
+
+    def cognition(self, assignment: VerificationAssignment) -> tuple[VerificationCognitionRecord, ...]:
+        return self._cognition.get(assignment.assignment_ref, ())
+
+    def current_cognition(self, assignment: VerificationAssignment) -> tuple[VerificationCognitionRecord, ...]:
+        rows = self.cognition(assignment)
+        retired = {row.supersedes for row in rows if row.supersedes}
+        retired.update(row.ref for row in rows if row.withdrawn)
+        while True:
+            invalid = {row.ref for row in rows if retired.intersection(row.basis_refs)}
+            if invalid <= retired:
+                return tuple(row for row in rows if row.ref not in retired)
+            retired.update(invalid)
+
+    def commit_update(
+        self, assignment: VerificationAssignment, update: VerificationUpdate, persist: Callable[[], None],
+    ) -> bool:
+        self.authorize_turn(assignment)
+        key = assignment.assignment_ref
+        prior_records = self._assessments.get(key, {})
+        prior_cognition = self.cognition(assignment)
+        if update.assessments == tuple(prior_records.values()) and update.cognition == prior_cognition:
+            return False
+        self._assessments[key] = {row.assessment_id: row for row in update.assessments}
+        self._cognition[key] = update.cognition
+        try:
+            persist()
+        except BaseException:
+            self._assessments[key] = prior_records
+            self._cognition[key] = prior_cognition
+            raise
+        return True
 
     def assessment_projection(self, assignment: VerificationAssignment) -> GoalAssessment | None:
         if self._assignments.get(assignment.assignment_ref) != assignment:
@@ -625,7 +692,9 @@ class VerificationHost:
             or assignment.granted_scope.task_contract_revision != self.case.task.revision
         ):
             context = replace(context, assignment_applicable=False)
-        return project_assessment(assignment, records, context, self.goal_analysis(assignment))
+        return project_assessment(
+            assignment, records, context, self.goal_analysis(assignment), self.cognition(assignment),
+        )
 
     def _current_finding_ids(self, assignment: VerificationAssignment) -> frozenset[str]:
         ids = {

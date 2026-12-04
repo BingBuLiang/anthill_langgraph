@@ -684,19 +684,11 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         async def propose_tools(self, role, instructions, messages, tools):
             seen_instructions.append(instructions)
             seen_schemas.extend(tool["function"] for tool in tools)
-            return native_call("evaluate",
-                {
-                    "assessments": [
-                        {
-                            "statement": "CE eth0 MTU is 1500.",
-                            "assessment": "SUPPORTED",
-                            "basis_refs": ["span:ce-mtu"],
-                            "addresses_refs": ["h-mtu"],
-                            "explanation": "Grounded in span:ce-mtu.",
-                        }
-                    ],
-                }
-            )
+            return native_call("submit_verification_update", {"assessments": [{
+                "ref": "local:a", "subject_ref": assignment.goal.goal_id,
+                "judgment": "SUPPORTED", "basis_refs": ["span:ce-mtu"],
+                "rationale": "Grounded in the delivered span.",
+            }]})
 
     from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
@@ -722,29 +714,20 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         context,
         record=lambda kind, prop: recorded.append((kind, prop)), formal_requested=False,
     )
-    agent = HypothesisVerificationAgent(
-        planner=planner, formal_requested=False,
-        host=host,
-        gateway=FakeReadGateway({}),
-        interpreter=ObservationInterpreter(containerlab_capabilities()),
-    )
-    report = await agent.run(assignment)
+    from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress
 
-    assert seen_instructions
+    action = await planner.propose_next(
+        assignment.goal, VerificationProgress(rounds=1, findings=(), gaps=()),
+    )
+    assert action.kind == "SUBMIT_VERIFICATION_UPDATE"
+    assert action.assessments[0].subject_ref == assignment.goal.goal_id
     prompt_text = seen_instructions[0]
-    assert "Claim Assessment" in prompt_text
-    assert "Never invent observations, selectors, references, permissions, or conclusions" in prompt_text
+    assert "goal.proposition" in prompt_text and "actual disputed" in prompt_text
     assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))
-    assert "Skill knowledge" in prompt_text
-    schema = next(row["parameters"] for row in seen_schemas if row["name"] == "evaluate")
-    assert "assessments" in schema["properties"]
-    assert "kind" not in schema["properties"]
-    assert "basis_refs" in schema["$defs"]["EvaluationIntent"]["properties"]
-    assert report.accepted_assessments
-    assert len(report.accepted_assessments) == 1
-    assert report.stop_reason == "INVESTIGATION_NO_PROGRESS"
-    assert report.investigation is not None
-    assert report.investigation.consecutive_no_progress == 3
+    schemas = {row["name"]: row["parameters"] for row in seen_schemas}
+    assert "evaluate" not in schemas
+    assert "basis_refs" in schemas["submit_verification_update"]["$defs"]["VerificationJudgment"]["properties"]
+    assert set(schemas["report"]["properties"]) == {"summary", "assessment_refs", "stop_intent"}
 
 
 @pytest.mark.parametrize(

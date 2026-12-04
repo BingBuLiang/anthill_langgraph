@@ -203,6 +203,7 @@ class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
                 "hypotheses": [{"ref": "H", "mechanism": "The route is present",
                                 "rationale": "Check the local route", "fault_targets": ["CE"]}],
                 "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                           "verification_scope": "FULL_MECHANISM",
                            "question": "Is the local route present?", "targets": [
                                {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                                 "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}]},

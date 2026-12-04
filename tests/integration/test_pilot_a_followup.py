@@ -284,17 +284,15 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 projection = feedback["normalized_evidence"]
                 assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
                 assert projection["fact"]["presence"] == "ABSENT"
-                return native_call("report", {
-                    "reason": "Verified the scoped local lookup; upstream mechanism remains open.",
-                    "assessments": [{
-                        "assessment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
-                        "explanation": "The exact host lookup returns an empty route collection.",
-                        "hypothesis_relations": [{
-                            "hypothesis_ref": "H1", "relation": "SUPPORTS",
-                            "explanation": "CE's exact Loc-RIB lookup finds no entry.",
-                        }],
-                    }],
-                })
+                update = native_call("submit_verification_update", {"assessments": [{
+                    "ref": "local:route", "subject_ref": payload["goal"]["subject_ref"],
+                    "judgment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
+                    "rationale": "The exact host lookup returns an empty route collection.",
+                }]})
+                update["tool_calls"].extend(native_call(
+                    "report", {"assessment_refs": ["local:route"]}, call_id="fixture-report",
+                )["tool_calls"])
+                return update
             rev = payload["diagnosis_revision"]
             pack = payload["context_pack"]
             target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
@@ -320,7 +318,8 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 }]})
             if rev == 3:
                 return native_call("verify_open", {
-                    "hypothesis_refs": ["H1"], "question": "Is the destination's exact route missing at CE?",
+                    "hypothesis_refs": ["H1"], "verification_scope": "FULL_MECHANISM",
+                    "question": "Is the destination's exact route missing at CE?",
                     "targets": [{**target, "prefix": "10.10.10.10/32"}],
                 })
             if rev == 4:

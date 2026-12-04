@@ -12,6 +12,7 @@ from anthill.contracts.goals import (
     GoalAnalysis,
     GoalAssessment,
     VerificationAssignment,
+    VerificationCognitionRecord,
     VerificationGoal,
 )
 
@@ -96,6 +97,7 @@ def project_assessment(
     records: tuple[AssessmentRecord, ...],
     context: AssessmentContext,
     goal_analysis: GoalAnalysis | None = None,
+    cognition: tuple[VerificationCognitionRecord, ...] = (),
 ) -> GoalAssessment:
     goal = assignment.goal
     if goal_analysis is not None:
@@ -134,10 +136,12 @@ def project_assessment(
     for ref, row in plan.items():
         item = row.proposal
         issues = set(_material_issues(row, context, findings))
+        if row.withdrawn:
+            issues.add("ASSESSMENT_WITHDRAWN")
         if not applicable_assignment:
             issues.add("ASSESSMENT_CONTEXT_CHANGED")
         if row.direct_goal_answer:
-            if item.statement != goal.question:
+            if item.statement != goal.proposition:
                 issues.add("ASSESSMENT_PROPOSITION_MISMATCH")
             if (item.conclusion_scope, item.causal_scope) != (
                 goal.assessment_scope, goal.causal_scope
@@ -149,6 +153,30 @@ def project_assessment(
             excluded[row.assessment_id] = tuple(sorted(issues))
             continue
         current[ref] = row
+
+    cognition_by_ref = {row.ref: row for row in cognition}
+    inactive = {row.supersedes for row in cognition if row.supersedes}
+    inactive.update(row.ref for row in cognition if row.withdrawn)
+    assessment_ids = {row.assessment_id for row in records}
+    while True:
+        live = {row.assessment_id for row in current.values()}
+        unavailable = inactive | (assessment_ids - live)
+        new_inactive = {
+            row.ref for row in cognition_by_ref.values()
+            if unavailable.intersection(row.basis_refs)
+        }
+        invalid = {
+            ref for ref, row in current.items() if row.argument and (
+                row.argument.subject_ref in unavailable
+                or unavailable.intersection(row.argument.basis_refs)
+            )
+        }
+        if not invalid and new_inactive <= inactive:
+            break
+        inactive.update(new_inactive)
+        for ref in invalid:
+            row = current.pop(ref)
+            excluded[row.assessment_id] = ("VERIFICATION_DEPENDENCY_NOT_CURRENT",)
 
     # A new, inapplicable revision leaves the proposition without a current judgment.
     # Its predecessor remains available in history and cannot silently become current.
@@ -166,7 +194,7 @@ def project_assessment(
         case_id=goal.case_id, goal_id=goal.goal_id, assignment_ref=assignment.assignment_ref,
         parent_goal_ref=goal.parent_goal_ref,
         diagnosis_revision=goal.diagnosis_revision, scope_revision=context.scope_revision,
-        statement=goal.question, scope=goal.assessment_scope,
+        statement=goal.proposition, scope=goal.assessment_scope,
         causal_scope=goal.causal_scope, status=direct.proposal.assessment if direct else None,
         plan_revision=max((row.plan_revision for row in records), default=0),
         plan_assessment_refs=tuple(sorted(row.assessment_id for row in plan.values())),

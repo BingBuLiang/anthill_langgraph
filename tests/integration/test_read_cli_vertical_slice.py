@@ -214,6 +214,7 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 "supports": [{"meaning": "Observed route", "basis_ids": [self.route_evidence]}],
             }], "action": {
                 "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_route"],
+                "verification_scope": "FULL_MECHANISM",
                 "question": "Is the scoped CE Loc-RIB route present?",
                 "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                              "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}],
@@ -333,7 +334,8 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     assert {row.observation_id for row in evidence if row.fact["kind"] == "raw_cli"} == {
         obs.observation_id for obs in observations
     }
-    assert len(spans) == 1
+    assert len(spans) == 2
+    assert len({item.retained_by for item in spans}) == 2
     assert all("question_result" not in e["payload"] for e in result.diagnosis_trace
                if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]

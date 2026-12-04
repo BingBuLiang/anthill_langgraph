@@ -231,11 +231,11 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     import httpx
     from native_tool_fixture import native_call
 
-    from anthill.diagnosis.agents.native_tools import function_tool, tool_arguments, tool_calls
+    from anthill.diagnosis.agents.native_tools import tool_arguments, tool_calls
     from anthill.diagnosis.agents.registry import AgentRoleRegistry
     from anthill.diagnosis.hypothesis_verification.native_tools import (
-        EvaluationBatch,
-        ReportIntent,
+        _ACTIONS,
+        _action_tool,
         verification_native_action,
     )
 
@@ -244,12 +244,9 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     requests = []
     states = ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
     assessments = [
-        item
-        for state in states
-        for item in (
-            {"assessment": state, "explanation": "Whole proposition."},
-            {"assessment": state, "statement": "A premise.", "explanation": "Local judgment."},
-        )
+        {"ref": f"local:a{index}", "subject_ref": "goal:fixture",
+         "judgment": state, "rationale": "Scoped proposition."}
+        for index, state in enumerate(states)
     ]
 
     def respond(request):
@@ -258,7 +255,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
             "id": "completion", "object": "chat.completion", "created": 1,
             "model": "fixture", "choices": [{
                 "index": 0, "finish_reason": "tool_calls",
-                "message": native_call("evaluate", {"assessments": assessments}),
+                "message": native_call("submit_verification_update", {"assessments": assessments}),
             }],
         })
 
@@ -274,25 +271,24 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
     )
     tools = [
-        function_tool("evaluate", EvaluationBatch, "Submit assessments."),
-        function_tool("report", ReportIntent, "Return a report.", "kind"),
+        _action_tool(name, *_ACTIONS[name]) for name in ("submit_verification_update", "report")
     ]
     response = await model.propose_tools(
         "diagnosis.verifier", role.instructions,
         [{"role": "user", "content": "A scoped proposition."}], tools,
     )
     call, = tool_calls(response)
-    parsed = verification_native_action(*tool_arguments(call, {"evaluate", "report"}))
-    assert [item.assessment for item in parsed.assessments] == [item["assessment"] for item in assessments]
+    parsed = verification_native_action(*tool_arguments(call, {"submit_verification_update", "report"}))
+    assert [item.judgment for item in parsed.assessments] == states
     [request] = requests
     assert "response_format" not in request
     schemas = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
-    evaluate = schemas["evaluate"]["$defs"]
-    assert evaluate["EvaluationIntent"]["properties"]["assessment"]["enum"] == states
+    update = schemas["submit_verification_update"]["$defs"]
+    assert update["VerificationJudgment"]["properties"]["judgment"]["enum"] == states
     prompt = request["messages"][0]["content"]
-    assert all(f"**{state}**" in prompt for state in states)
+    assert all(state in prompt for state in states)
     assert set(schemas["report"]["properties"]) == {
-        "assessments", "decision_impact", "reason", "unresolved_conditions", "limitations",
+        "assessment_refs", "summary", "stop_intent",
     }
     for old_field in ("necessity", "alternative_group", "coverage_explanation"):
-        assert old_field not in evaluate["EvaluationIntent"]["properties"]
+        assert old_field not in update["VerificationJudgment"]["properties"]

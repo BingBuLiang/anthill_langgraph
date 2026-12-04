@@ -71,6 +71,7 @@ def require_independent_assessments(
     bindings: Mapping[str, Mapping[str, tuple[str, frozenset[str]]]],
     binding_revisions: Mapping[str, Mapping[str, int]],
     projected: EpistemicStateSummary,
+    interpretation_revisions: Mapping[str, int] | None = None,
 ) -> None:
     """Require a delivered, applicable positive HVA record explicitly supporting each candidate."""
     for hypothesis in selected:
@@ -78,7 +79,70 @@ def require_independent_assessments(
         eligible = independent_assessment_refs(
             hypothesis, records, delivered, material, bindings, binding_revisions, projected,
         )
+        contested = contested_premises(
+            hypothesis, records, projected, interpretation_revisions,
+        )
+        _require(not contested, "RCA_CONTESTED_PREMISE", ", ".join(sorted(contested)))
         _require(cited.intersection(eligible), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
+
+
+def contested_premises(
+    hypothesis: Hypothesis | HypothesisStateSummary,
+    records: Mapping[str, AssessmentRecord],
+    projected: EpistemicStateSummary,
+    interpretation_revisions: Mapping[str, int] | None = None,
+) -> set[str]:
+    live_claims = {row.ref: row for row in projected.interpretations}
+    dependencies = {
+        hypothesis.ref, *hypothesis.interpretation_refs, *hypothesis.basis_refs,
+        *(ref for link in hypothesis.supports for ref in link.basis_ids),
+    } & (live_claims.keys() | records.keys() | {hypothesis.ref})
+    pending = list(dependencies)
+    while pending:
+        ref = pending.pop()
+        if claim := live_claims.get(ref):
+            basis = claim.basis_refs
+        elif (record := records.get(ref)) and record.argument:
+            basis = record.argument.basis_refs
+        else:
+            continue
+        new_refs = set(basis) - dependencies
+        dependencies.update(new_refs)
+        pending.extend(new_refs)
+    binding = next((row for row in projected.hypotheses if row.ref == hypothesis.ref), None)
+    reviewed = {
+        ref for row in records.values() if row.argument and row.argument.observation_refs
+        and not row.withdrawn and row.proposal.assessment == "SUPPORTED"
+        for ref in row.argument.reviewed_conflict_refs
+    }
+    return {
+        conflict.invalidated_ref
+        for row in records.values()
+        if row.argument and row.argument.observation_refs and not row.withdrawn
+        and row.assessment_id not in reviewed
+        and row.proposal.assessment == "REFUTED"
+        and (conflict := row.argument.premise_conflict) is not None
+        and conflict.invalidated_ref in dependencies
+        and (
+            interpretation_revisions is None or conflict.invalidated_ref not in live_claims
+            or interpretation_revisions.get(conflict.invalidated_ref) == row.argument.conflict_revision
+        )
+        and (
+            conflict.invalidated_ref != hypothesis.ref
+            or binding is not None and mechanism_binding_current(
+                binding, row.argument.conflict_revision
+                if row.argument.conflict_revision is not None else row.case_revision,
+            )
+        )
+    }
+
+
+def mechanism_binding_current(hypothesis: HypothesisStateSummary, bound_revision: int) -> bool:
+    """Citations may change while the assigned mechanism and attribution are still current."""
+    return not any(
+        audit.revision > bound_revision and (audit.mechanism_changed or audit.fault_targets_changed)
+        for audit in hypothesis.audits
+    )
 
 
 def independent_assessment_refs(
@@ -97,22 +161,17 @@ def independent_assessment_refs(
         ref for ref in set(delivered) & records.keys() & material.keys()
         if material[ref]
         and (record := records[ref]).proposal.assessment == "SUPPORTED"
-        and any(
-            relation.hypothesis_ref == hypothesis.ref and relation.relation == "SUPPORTS"
-            for relation in record.proposal.hypothesis_relations
-        )
-        and not any(
-            relation.hypothesis_ref == hypothesis.ref and relation.relation != "SUPPORTS"
-            for relation in record.proposal.hypothesis_relations
-        )
+        and record.producer_ref == record.assignment_ref
+        and record.direct_goal_answer
+        and record.argument is not None
+        and record.argument.coverage == "FULL_MECHANISM"
+        and record.argument.subject_ref == hypothesis.ref
         and bindings.get(record.assignment_ref, {}).get(hypothesis.ref)
         == (" ".join(hypothesis.mechanism.split()), frozenset(hypothesis.fault_targets))
         and (bound_revision := binding_revisions.get(record.assignment_ref, {}).get(hypothesis.ref))
         is not None
-        and not any(
-            audit.revision > bound_revision and (audit.mechanism_changed or audit.fault_targets_changed)
-            for audit in history.audits
-        )
+        and record.argument.mechanism_revision == bound_revision
+        and mechanism_binding_current(history, bound_revision)
     }
 
 

@@ -43,7 +43,11 @@ from anthill.contracts.explanation import (
     ExplanationNode,
     HypothesisDecisionView,
 )
-from anthill.contracts.goals import AssessmentRecord, CausalLinkProposal
+from anthill.contracts.goals import (
+    AssessmentRecord,
+    CausalLinkProposal,
+    VerificationCognitionRecord,
+)
 from anthill.diagnosis.general_diagnosis.models import (
     Activity,
     Claim,
@@ -312,6 +316,32 @@ def project_causal_links(
     for record in nodes:
         if record.kind != "assessment_record" or record.status != "SUPPORTED":
             continue
+        argument = record.payload.get("argument")
+        if isinstance(argument, dict) and (effect := argument.get("causal_effect_ref")):
+            source = argument.get("subject_ref")
+            if (
+                argument.get("coverage") != "FULL_MECHANISM"
+                or not isinstance(effect, str) or effect not in symptoms_by_id
+                or not isinstance(source, str) or source not in hypotheses
+                or record.payload.get("applicability") != "CURRENT"
+                or not record.payload.get("binding_current")
+            ):
+                continue
+            symptom = symptoms_by_id[effect]
+            linked_symptoms[effect] = ExplanationNode(
+                kind="reported_symptom", id=effect, label=symptom.description, status=symptom.source,
+            )
+            proposal = record.payload.get("proposal")
+            rationale = proposal.get("explanation") if isinstance(proposal, dict) else None
+            links.append(ExplanationEdge(
+                kind=ExplanationEdgeKind.CAUSES,
+                source_kind="hypothesis", source=source,
+                target_kind="reported_symptom", target=effect,
+                authority="agent", basis_refs=(record.id,),
+                rationale=rationale if isinstance(rationale, str) else None,
+                applicability="CURRENT",
+            ))
+            continue
         proposal = record.payload.get("proposal")
         if not isinstance(proposal, dict) or not isinstance(raw := proposal.get("causal_link"), dict):
             continue
@@ -355,6 +385,7 @@ def build_explanation_graph(
     knowledge_resolver: Any = None,
     observations: Iterable[Mapping[str, Any]] = (),
     assessment_records: Iterable[AssessmentRecord] = (),
+    verification_cognition: Iterable[VerificationCognitionRecord] = (),
     open_assessments: Iterable[Mapping[str, Any]] = (),
     interpretation_history: Iterable[CandidateInterpretationSnapshot] = (),
     assessment_interpretation_revisions: Mapping[str, Mapping[str, int]] | None = None,
@@ -387,6 +418,7 @@ def build_explanation_graph(
     span_rows = {str(row.get("span_id")): row for row in spans}
     assessment_records = tuple(assessment_records)
     assessment_ids = {row.assessment_id for row in assessment_records}
+    verification_cognition = tuple(verification_cognition)
     hypotheses = tuple(hypotheses)
     critical_unknowns = tuple(critical_unknowns)
     findings = tuple(findings)
@@ -659,6 +691,7 @@ def build_explanation_graph(
                     "target_objects": list(interp.get("target_objects") or ()),
                     "unresolved_preconditions": list(interp.get("unresolved_preconditions") or ()),
                     "authority": "agent",
+                    "revision": interp.get("revision"),
                 },
             )
         )
@@ -998,6 +1031,71 @@ def build_explanation_graph(
                               else ExplanationEdgeKind.GROUNDED_IN),
                     )
 
+    node_index = {node.id: node for node in nodes}
+    retired = {
+        row.supersedes for row in verification_cognition if row.supersedes is not None
+    }
+    for item in verification_cognition:
+        kind = cast(ExplanationEntityKind, f"verification_{item.kind}")
+        node = ExplanationNode(
+            kind=kind, id=item.ref, label=item.statement,
+            status="HISTORICAL" if item.withdrawn or item.ref in retired else "CURRENT",
+            payload={
+                "owner": item.assignment_ref, "role": item.role, "goal_critique": item.goal_critique,
+                "target_objects": list(item.target_objects),
+                "basis_refs": list(item.basis_refs),
+                "observation_refs": list(item.observation_refs),
+            },
+        )
+        nodes.append(node)
+        node_index[item.ref] = node
+
+    reviewed = {
+        ref for record in assessment_records if record.argument and not record.withdrawn
+        and record.proposal.assessment == "SUPPORTED"
+        and node_index[record.assessment_id].payload["applicability"] == "CURRENT"
+        and (record.argument.coverage != "FULL_MECHANISM"
+             or node_index[record.assessment_id].payload["binding_current"])
+        for ref in record.argument.reviewed_conflict_refs
+    }
+    for record in assessment_records:
+        argument = record.argument
+        subject = node_index.get(argument.subject_ref) if argument else None
+        if argument is None or subject is None or not set(argument.basis_refs) <= node_index.keys():
+            continue
+        node = node_index[record.assessment_id]
+        current = node.payload["applicability"] == "CURRENT"
+        if argument.coverage == "FULL_MECHANISM":
+            current = current and bool(node.payload["binding_current"])
+        conflict = argument.premise_conflict
+        conflict_visible = conflict is not None and conflict.invalidated_ref in node_index and (
+            set(conflict.conflict_evidence_refs) <= node_index.keys()
+        )
+        if conflict_visible and conflict is not None:
+            disputed = node_index[conflict.invalidated_ref]
+            if disputed.kind == "candidate_interpretation":
+                conflict_visible = disputed.payload.get("revision") == argument.conflict_revision
+        payload = argument.model_dump(mode="json", exclude_none=True)
+        if not conflict_visible:
+            payload.pop("premise_conflict", None)
+        payload["reviewed_conflict_refs"] = [
+            ref for ref in argument.reviewed_conflict_refs if ref in node_index
+        ]
+        node.payload["argument"] = payload
+        node.payload["argument_applicability"] = "CURRENT" if current else "HISTORICAL"
+        relation = {
+            "SUPPORTED": ExplanationEdgeKind.SUPPORTS, "REFUTED": ExplanationEdgeKind.REFUTES,
+        }.get(record.proposal.assessment)
+        if relation is not None:
+            edges.append(ExplanationEdge(
+                kind=relation, source_kind=node.kind, source=node.id,
+                target_kind=subject.kind, target=subject.id, basis_refs=argument.basis_refs,
+                producer_ref=record.producer_ref, produced_at_revision=record.case_revision,
+                applicability="CURRENT" if current else "HISTORICAL",
+            ))
+        if current and conflict_visible and conflict is not None and record.assessment_id not in reviewed:
+            disputed = node_index[conflict.invalidated_ref]
+            disputed.payload.setdefault("epistemic_conflict", "CONTESTED")
     symptom_nodes, causal_edges = project_causal_links(nodes, symptoms)
     unique_edges = {
         (edge.kind, edge.source_kind, edge.source, edge.target_kind, edge.target,

@@ -377,7 +377,9 @@ class EvidenceAccess:
             for identity, receipt in self.receipts.items()
         )
 
-    def assessment_span_source(self, span_id: str) -> ObservationRecord | None:
+    def assessment_span_source(
+        self, span_id: str, *, substantive: bool = False,
+    ) -> ObservationRecord | None:
         """Recheck the committed slice and its original source for current consumption."""
         try:
             if not self.allow_text:
@@ -389,6 +391,8 @@ class EvidenceAccess:
                     return row
                 return None
             span, row = self.resolve_span(span_id, "span_refs", delivered=True)
+            if substantive and not self._delivered(span, row, substantive=True):
+                return None
             window = self.store.read_raw_output(
                 self.case(), span.observation_id, span.stream,
                 byte_range=(span.start_byte, span.end_byte),

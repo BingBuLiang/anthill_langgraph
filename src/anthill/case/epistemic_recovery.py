@@ -15,7 +15,10 @@ from anthill.case.epistemic_history import (
     KnowledgeProjection,
 )
 from anthill.case.orchestration.assessment_projection import project_assessment
-from anthill.case.orchestration.decision_admission import evidence_version
+from anthill.case.orchestration.decision_admission import (
+    evidence_version,
+    mechanism_binding_current,
+)
 from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
     interpretation_json,
@@ -326,7 +329,7 @@ def recover_epistemic_projection(
         current_findings.update((finding.finding_id, (claim, finding))
                                 for claim, finding in candidates.values())
 
-    hypothesis_revisions = {row.ref: row.last_revision for row in state.summary().hypotheses}
+    hypotheses = {row.ref: row for row in state.summary().hypotheses}
     projections = {}
     all_spans = {span.span_id: span for span in tx.spans(case_id, limit=-1)}
     current_spans: set[str] = set()
@@ -350,8 +353,14 @@ def recover_epistemic_projection(
         )
         hypothesis_binding_current = (
             set(checkpoint.hypothesis_revisions) == set(assignment.goal.hypothesis_refs)
-            and all(hypothesis_revisions.get(ref) == revision
-                    for ref, revision in checkpoint.hypothesis_revisions.items())
+            and all(
+                (hypothesis := hypotheses.get(ref)) is not None and (
+                    mechanism_binding_current(hypothesis, revision)
+                    if assignment.goal.mechanism_subject == ref
+                    else hypothesis.last_revision == revision
+                )
+                for ref, revision in checkpoint.hypothesis_revisions.items()
+            )
         )
         issues = dict(context.material_issues)
         spans = {}
@@ -428,6 +437,14 @@ def recover_epistemic_projection(
                                      if ref not in verified_knowledge)
             for row in checkpoint.records
         }
+        for row in checkpoint.records:
+            if (
+                row.argument and row.argument.subject_revision is not None
+                and not state.interpretation_is_current(
+                    row.argument.subject_ref, row.argument.subject_revision,
+                )
+            ):
+                basis_issues[row.assessment_id] += ("VERIFICATION_SUBJECT_REVISION_CHANGED",)
         rebuilt = replace(
             context, scope_revision=scope.revision,
             assignment_applicable=assignment_current,
@@ -445,7 +462,7 @@ def recover_epistemic_projection(
         )
         before = perf_counter()
         result = project_assessment(
-            assignment, checkpoint.records, rebuilt, checkpoint.goal_analysis
+            assignment, checkpoint.records, rebuilt, checkpoint.goal_analysis, checkpoint.cognition,
         )
         aggregate_seconds += perf_counter() - before
         current_spans.update(spans)
@@ -601,6 +618,14 @@ def recover_epistemic_projection(
         ],
         observations=[row.model_dump(mode="json") for row in observations.values()],
         assessment_records=assessments.values(),
+        verification_cognition=(
+            row for checkpoint, _ in history.values() for row in checkpoint.cognition
+            if all(
+                ref in current_spans or ref in current_findings
+                or evidence_issue(ref, freshness_seconds, open_assessment=True) is None
+                for ref in row.field_basis_refs
+            )
+        ),
         open_assessments=projected,
         interpretation_history=state.interpretation_history.values(),
         current_interpretations=frozenset(current_interpretations),

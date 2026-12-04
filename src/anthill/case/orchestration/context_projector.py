@@ -10,8 +10,10 @@ from pydantic import JsonValue
 from anthill.case.context_pack import _epoch_match, build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.decision_admission import (
+    contested_premises,
     evidence_version,
     independent_assessment_refs,
+    mechanism_binding_current,
 )
 from anthill.case.orchestration.epistemic_state import (
     project_hypothesis_basis,
@@ -353,6 +355,7 @@ class DiagnosisContextProjector:
                 if assignment is None or row.ref in assignment.goal.hypothesis_refs
             }
         bound = {target.goal.goal_id: target.goal.hypothesis_refs for _, target in sources}
+        assignments = {target.assignment_ref: target for _, target in sources}
         permitted = {
             ref: row
             for ref, row in records.items()
@@ -364,6 +367,25 @@ class DiagnosisContextProjector:
             and (set(row.grounding_span_refs) | set(row.proposal.span_refs)) <= spans.keys()
             and set(row.proposal.finding_refs) <= findings.keys()
         }
+        visible_material = evidence.keys() | spans.keys() | findings.keys()
+        cognition = {}
+        for source_host, source_assignment in sources:
+            if assignment is not None and assignment.assignment_ref != source_assignment.assignment_ref:
+                continue
+            history = source_host.cognition(source_assignment)
+            retired = {row.supersedes for row in history if row.supersedes}
+            for row in history:
+                if (
+                    not row.withdrawn and row.ref not in retired
+                    and set(row.field_basis_refs) <= visible_material
+                ):
+                    cognition[row.ref] = row
+        while incomplete := {
+            ref for ref, row in cognition.items()
+            if not set(row.basis_refs) <= visible_material | cognition.keys() | permitted.keys()
+        }:
+            for ref in incomplete:
+                del cognition[ref]
         premises = {
             (row.assignment_ref, row.premise_id): row.assessment_id for row in permitted.values()
         }
@@ -381,6 +403,11 @@ class DiagnosisContextProjector:
             valid = True
             while pending and valid:
                 current_row = pending.pop()
+                if current_row.argument:
+                    for depends in set(current_row.argument.basis_refs) & permitted.keys():
+                        if depends not in closure:
+                            closure[depends] = permitted[depends]
+                            pending.append(permitted[depends])
                 for premise in current_row.proposal.requires_premise_refs:
                     depends = premises.get((current_row.assignment_ref, premise))
                     if depends is None:
@@ -393,7 +420,16 @@ class DiagnosisContextProjector:
                 selected.update(closure)
         selected_goals = {row.goal_id for row in selected.values()}
         interpretations = {}
-        if refs and assignment is None:
+        conflict_refs = {
+            row.argument.premise_conflict.invalidated_ref
+            for row in selected.values()
+            if row.argument and row.argument.premise_conflict
+        }
+        claim_subjects = {
+            row.argument.subject_ref for row in selected.values()
+            if row.argument and row.argument.subject_revision is not None
+        }
+        if (refs or conflict_refs or claim_subjects) and assignment is None:
             current = self.current_epistemic()
             eligible = {row.ref for row in current.interpretations}
             interpretations = {
@@ -401,7 +437,7 @@ class DiagnosisContextProjector:
                 if row["ref"] in eligible and set(row["evidence_refs"]) <= evidence.keys()
                 and set(row["span_refs"]) <= spans.keys()
             }
-            pending = list(set(refs) & interpretations.keys())
+            pending = list((set(refs) | conflict_refs | claim_subjects) & interpretations.keys())
             pending.extend(ref for key in refs if key in hypotheses for ref in hypotheses[key].interpretation_refs)
             relevant = set()
             while pending:
@@ -419,7 +455,9 @@ class DiagnosisContextProjector:
                     del interpretations[ref]
         own_goal = assignment.goal if assignment is not None else None
         goal_refs = selected_goals | ({own_goal.goal_id} if own_goal is not None else set())
-        eligible_refs = hypotheses.keys() | goal_refs | selected.keys() | interpretations.keys()
+        eligible_refs = (
+            hypotheses.keys() | goal_refs | selected.keys() | interpretations.keys() | cognition.keys()
+        )
         if refs and not set(refs) <= eligible_refs:
             raise ContractViolation("REASONING_REF_NOT_CURRENT_OR_VISIBLE")
         hypothesis_refs = {
@@ -448,6 +486,7 @@ class DiagnosisContextProjector:
         projected_goals = []
         for ref in sorted(selected_goals):
             outcome = outcomes[ref]
+            goal = assignments[outcome.assignment_ref].goal
             view = outcome.model_dump(
                 mode="json",
                 include={
@@ -479,7 +518,10 @@ class DiagnosisContextProjector:
                     "assessment": view,
                     "hypothesis_refs": [h for h in bound.get(ref, ()) if h in hypotheses],
                     "binding_current": all(
-                        h in hypotheses and hypotheses[h].last_revision == revision
+                        h in hypotheses and (
+                            mechanism_binding_current(hypotheses[h], revision)
+                            if goal.mechanism_subject == h else hypotheses[h].last_revision == revision
+                        )
                         for h, revision in session.hypothesis_bindings.get(
                             outcome.assignment_ref, ()
                         )
@@ -524,6 +566,7 @@ class DiagnosisContextProjector:
         cited.update(
             source for row in interpretations.values() for source in (*row["evidence_refs"], *row["span_refs"])
         )
+        cited.update(ref for row in cognition.values() for ref in row.field_basis_refs)
         cited.update(
             basis
             for ref, row in findings.items()
@@ -564,6 +607,7 @@ class DiagnosisContextProjector:
             ],
             interpretations=interpretations.values(),
             assessment_records=(row for ref, row in records.items() if ref in selected),
+            verification_cognition=cognition.values(),
             open_assessments=projected_goals,
         )
 
@@ -1323,10 +1367,18 @@ class DiagnosisContextProjector:
                     session.assessment_hypothesis_meanings, revisions, context.epistemic_state,
                 )
                 cited = {ref for basis in hypothesis.supports for ref in basis.basis_ids}
+                contested = contested_premises(
+                    hypothesis, records, context.epistemic_state,
+                    {row["ref"]: row["revision"] for row in session.epistemic.interpretations()},
+                )
                 decision["conclusion_readiness"][hypothesis.ref] = {
                     "eligible_hva_support_refs": sorted(refs),
                     "cited_hva_support_refs": sorted(refs & cited),
-                    "e_gate": "SATISFIED" if refs & cited else "REQUIRES_CITED_HVA_SUPPORT",
+                    "contested_premise_refs": sorted(contested),
+                    "e_gate": (
+                        "CONTESTED" if contested else
+                        "SATISFIED" if refs & cited else "REQUIRES_CITED_HVA_SUPPORT"
+                    ),
                     "unresolved_necessary_conditions": sorted(
                         set(hypothesis.necessary_unknown_refs) - {
                             row.ref for row in context.epistemic_state.critical_unknowns

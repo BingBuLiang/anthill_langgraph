@@ -67,9 +67,13 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
         payload = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
+            if window == "last_call" and payload.get("closing_reason"):
+                (tmp_path / "closing-wire.json").write_text(json.dumps({
+                    "request": wire, "request_bytes": len(request.content),
+                }, indent=2))
             if window == "report_only":
-                assert payload["available_tools"] == ["report"]
-                return tools_reply("report", {"reason": "No investigation call remains."})
+                assert payload["available_tools"] == ["report", "submit_verification_update"]
+                return tools_reply("report", {"summary": "No investigation call remains."})
             if hva == 1:
                 return tools_reply("read_network", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
@@ -83,17 +87,24 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
             if hva == 3:
                 assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
                 evaluation = {
-                    "assessment": "PROVISIONAL", "basis_refs": [material],
-                    "explanation": "The import policy has a deny entry. Traffic contribution remains open.",
+                    "ref": "local:result", "subject_ref": payload["goal"]["subject_ref"],
+                    "judgment": "PROVISIONAL", "basis_refs": [material],
+                    "rationale": "The import policy has a deny entry. Traffic contribution remains open.",
                 }
                 if window == "last_call":
-                    assert [tool["function"]["name"] for tool in wire["tools"]] == ["report"]
+                    assert {tool["function"]["name"] for tool in wire["tools"]} == {
+                        "report", "submit_verification_update",
+                    }
                     assert payload["closing_reason"] == "BUDGET_EXCEEDED"
-                    return tools_reply("report", {"reason": "Resource boundary", "assessments": [evaluation]})
-                return tools_reply("evaluate", {"assessments": [evaluation]})
+                    return tools_reply("submit_verification_update", {"assessments": [evaluation]},
+                                       ("report", {"assessment_refs": ["local:result"]}))
+                return tools_reply("submit_verification_update", {"assessments": [evaluation]})
             if window == "assessment":
                 return httpx.Response(401, json={"error": {"message": "injected report generation failure"}})
-            return tools_reply("report", {"reason": "The local proposition has been evaluated."})
+            return tools_reply("report", {
+                "summary": "The local proposition has been evaluated.",
+                "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+            })
 
         gda += 1
         if gda == 1:

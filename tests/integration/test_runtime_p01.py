@@ -297,6 +297,7 @@ async def test_native_open_to_rca_requires_independent_support(
 ):
     general = verifier = 0
     claim = None
+    wire_requests = []
     mixed = relation in {"mixed", "mixed_raw_zero"}
     if relation == "mixed_raw_zero":
         from anthill.case.orchestration.turn_admission import TurnAdmissionService
@@ -333,16 +334,17 @@ async def test_native_open_to_rca_requires_independent_support(
         payload = json.loads(wire["messages"][-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
-        if not mixed or wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+        if not mixed and not wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert wire["parallel_tool_calls"] is False
         else:
             assert "parallel_tool_calls" not in wire
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert "response_format" not in wire
-            assert {"inspect_evidence", "evaluate", "report"} <= {
+            assert {"submit_verification_update", "report"} <= {
                 tool["function"]["name"] for tool in wire["tools"]
             }
             verifier += 1
+            wire_requests.append({"request": wire, "request_bytes": len(request.content)})
             assert payload["investigation_mode"] == "OPEN"
             raw = next(row for row in payload["context"]["evidence_summary"]
                        if row["fact"].get("kind") == "raw_cli")
@@ -352,8 +354,8 @@ async def test_native_open_to_rca_requires_independent_support(
                 assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
                 if relation == "unrelated":
                     return tools_reply(
-                        "report", {"reason": "This reply must be rejected"},
-                        ("read_network", {"request": READ_ROUTE}),
+                        "report", {"summary": "This reply must be rejected"},
+                        ("read_network", READ_ROUTE),
                     )
                 return tools_reply("invalid_tool", {})
             assert verifier == 3
@@ -362,21 +364,20 @@ async def test_native_open_to_rca_requires_independent_support(
             if relation == "unrelated":
                 assert [row["tool_call_id"] for row in feedback] == ["call-0", "call-1"]
                 assert {json.loads(row["content"])["code"] for row in feedback} == {
-                    "SINGLE_ACTION_REQUIRED",
+                    "INVALID_VERIFICATION_BATCH",
                 }
             else:
                 [reply] = feedback
                 assert reply["tool_call_id"] == "call-0"
                 assert json.loads(reply["content"])["code"] == "TOOL_NOT_EXPOSED"
-            assessment = {"assessment": state, "explanation": "Scoped CE configuration evaluation"}
-            if relation:
-                assessment["basis_refs"] = [raw["evidence_id"]]
-                assessment["hypothesis_relations"] = [{
-                    "hypothesis_ref": "other" if relation == "unrelated" else "H",
-                    "relation": "SUPPORTS" if relation in {"unrelated", "stale", "report", "mixed", "mixed_raw_zero"} else relation,
-                    "explanation": "Evaluate the assigned mechanism",
-                }]
-            return tools_reply("report", {"reason": "Evaluation complete", "assessments": [assessment]})
+            assessment = {
+                "ref": "local:answer", "subject_ref": payload["goal"]["subject_ref"],
+                "judgment": state, "rationale": "Scoped CE configuration evaluation",
+                "basis_refs": [raw["evidence_id"]] if relation else [],
+            }
+            return tools_reply("submit_verification_update", {"assessments": [assessment]},
+                               ("report", {"assessment_refs": ["local:answer"]}))
+
 
         general += 1
         pack = payload["context_pack"]
@@ -408,7 +409,9 @@ async def test_native_open_to_rca_requires_independent_support(
             ]})
         if general == 5:
             return tools_reply("verify_open", {
-                "hypothesis_refs": ["H", "other"], "question": "Which mechanism is supported?",
+                "hypothesis_refs": ["H", "other"] if relation == "unrelated" else ["H"],
+                "verification_scope": "PREMISE_ONLY" if relation == "unrelated" else "FULL_MECHANISM",
+                "question": "Which mechanism is supported?",
                 "expected_decision_impact": "Qualify the independent conclusion.",
                 "targets": [{"device": "CE"}],
             })
@@ -471,6 +474,7 @@ async def test_native_open_to_rca_requires_independent_support(
         tmp_path, monkeypatch, provider, base_url="https://api.openai.com/v1",
         first_action_batch=mixed,
     )
+    (tmp_path / "rca-wire.json").write_text(json.dumps(wire_requests, indent=2))
     assert not events(result, "verification_read")
     assert verifier == 3, result.diagnosis_trace[-10:]
     received = events(result, "evidence_window_delivered")
@@ -485,7 +489,8 @@ async def test_native_open_to_rca_requires_independent_support(
 
     assert result.status == CaseStatus.COMPLETED, result.diagnosis_trace[-10:]
     if mixed:
-        [batch] = events(result, "native_tool_batch")
+        [batch] = [row for row in events(result, "native_tool_batch")
+                   if row["role"] == "diagnosis.general"]
         assert [row["status"] for row in batch["results"]] == ["ADMITTED", "ADMITTED"]
         turns = [row for row in events(result, "diagnosis_turn") if row.get("invocation") == "diagnosis:5"]
         assert [row["tool_call_id"] for row in turns] == ["call-1", "call-0"]
@@ -570,16 +575,16 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             return completion(content=SCOPING)
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert "response_format" not in wire
-            assert {"inspect_evidence", "evaluate", "report"} <= {
+            assert {"inspect_evidence", "submit_verification_update", "report"} <= {
                 tool["function"]["name"] for tool in wire["tools"]
             }
             verifier += 1
             if verifier == 1:
-                return tools_reply("evaluate", {"assessments": [{
-                    "statement": "CE applies the policy", "assessment": "SUPPORTED",
-                    "basis_refs": [raw_ref], "explanation": "Check CE",
+                return tools_reply("submit_verification_update", {"assessments": [{
+                    "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                    "judgment": "SUPPORTED", "basis_refs": [raw_ref], "rationale": "Check CE.",
                 }]})
-            return tools_reply("report", {"reason": "No delivered raw text"})
+            return tools_reply("report", {"summary": "No delivered raw text"})
 
         general += 1
         if general == 1:
@@ -643,7 +648,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
     [report] = events(result, "verification_report")
     [issue] = report["reference_issues"]
     assert issue["code"] == code
-    assert issue["field"] == "action.assessments[0].evidence_refs"
+    assert issue["field"] == "assessments[0].basis_refs"
     assert issue["invalid_refs"] == [raw_ref] and issue["reference_source"]
     assert len(events(result, "evidence_window_delivered")) == 1
 
@@ -729,14 +734,18 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 [previous] = [row for row in payload["context"]["evidence_summary"]
                               if row["evidence_id"] == basis]
                 assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
-                return tools_reply("evaluate", {"assessments": [{
-                    "assessment": "PROVISIONAL",
-                    "explanation": "The child observation identifies an established neighbor.",
+                return tools_reply("submit_verification_update", {"assessments": [{
+                    "ref": "local:neighbor", "subject_ref": payload["goal"]["subject_ref"],
+                    "judgment": "PROVISIONAL",
+                    "rationale": "The child observation identifies an established neighbor.",
                     "basis_refs": [basis],
                 }]})
             if collect and hva == 5:
-                assert feedback["status"] == "ADMITTED"
-                return tools_reply("report", {"reason": "The neighbor was verified; its route dependency remains open."})
+                assert feedback["status"] == "COMMITTED"
+                return tools_reply("report", {
+                    "summary": "The route dependency remains open.",
+                    "assessment_refs": [feedback["refs"]["local:neighbor"]],
+                })
             if outside:
                 assert feedback["status"] == "REJECTED"
                 assert feedback["codes"] == ["DISCOVER_OUTSIDE_PARENT_SCOPE"]
@@ -750,7 +759,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                             if row["fact"].get("peers")]
                 basis = record["evidence_id"]
                 return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": basis}})
-            return tools_reply("report", {"reason": "The requested structure remains uncertain."})
+            return tools_reply("report", {"summary": "The requested structure remains uncertain."})
         gda += 1
         if gda == 1:
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
@@ -848,13 +857,14 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     "operation": "retain", "receipt_id": window["receipt_id"],
                 }})
             ref = payload["evidence_access_feedback"]["span"]["span_id"]
-            relation = "SUPPORTS" if expected == "SUPPORTED" else "REFUTES"
             statement = f"The matched sequence is configured to {disposition} the prefix."
-            return tools_reply("report", {"reason": "The matched configured action answers the request.",
-                "assessments": [{"assessment": expected, "explanation": statement, "basis_refs": [ref],
-                    "basis_relations": [{"source_ref": ref, "relation": relation, "explanation": statement}],
-                    "hypothesis_relations": [{"hypothesis_ref": "H", "relation": relation,
-                                               "explanation": statement}]}]})
+            return tools_reply("submit_verification_update", {"assessments": [{
+                "ref": "local:answer", "subject_ref": payload["goal"]["subject_ref"],
+                "judgment": expected, "rationale": statement, "basis_refs": [ref],
+            }]}, ("report", {
+                "summary": "The matched configured action answers the request.",
+                "assessment_refs": ["local:answer"],
+            }))
         general += 1
         if general == 1:
             return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]})
@@ -1028,7 +1038,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                 observed["access_status"] = feedback["status"]
                 observed["access_code"] = feedback.get("code")
                 if feedback["status"] != "OK":
-                    return tools_reply("report", {"reason": "The archive is unavailable."})
+                    return tools_reply("report", {"summary": "The archive is unavailable."})
                 if operation == "route":
                     assert not feedback.get("windows") and more_specific not in json.dumps(wire)
                     projection = feedback["normalized_evidence"]
@@ -1038,11 +1048,15 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                 else:
                     assert expect in feedback["windows"][0]["text"]
                     basis = observed["evidence_id"]
-                return tools_reply("evaluate", {"assessments": [{
-                    "assessment": "PROVISIONAL", "explanation": "The material establishes one necessary condition.",
+                return tools_reply("submit_verification_update", {"assessments": [{
+                    "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                    "judgment": "PROVISIONAL", "rationale": "The material establishes one necessary condition.",
                     "basis_refs": [basis],
                 }]})
-            return tools_reply("report", {"reason": "The relevant configuration was evaluated."})
+            return tools_reply("report", {
+                "summary": "The relevant configuration was evaluated.",
+                "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+            })
         gda += 1
         if gda == 1 and already_collected:
             return tools_reply("read_network", read)

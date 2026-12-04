@@ -20,6 +20,18 @@ HYPOTHESIS = {
 }
 
 
+def verification_report(payload, window, judgment, rationale, gap=None):
+    return tools_reply("submit_verification_update", {
+        "conditions": [{"ref": "local:gap", "statement": gap, "role": "DISCRIMINATING"}]
+        if gap else [],
+        "assessments": [{
+            "ref": "local:checked", "subject_ref": payload["goal"]["subject_ref"],
+            "judgment": judgment, "rationale": rationale,
+            "basis_refs": [window["receipt_id"]],
+        }],
+    }, ("report", {"assessment_refs": ["local:checked"]}))
+
+
 async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attributed(
     tmp_path, monkeypatch
 ):
@@ -51,18 +63,9 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
                     },
                 )
             [window] = payload["evidence_access_feedback"]["windows"]
-            return tools_reply(
-                "report",
-                {
-                    "assessments": [
-                        {
-                            "assessment": "PROVISIONAL",
-                            "explanation": "The comparison interface is visible.",
-                            "basis_refs": ["receipt:" + window["receipt_id"]],
-                            "unresolved_conditions": ["The local mechanism remains untested."],
-                        }
-                    ]
-                },
+            return verification_report(
+                payload, window, "PROVISIONAL", "The comparison interface is visible.",
+                "The local mechanism remains untested.",
             )
         gda += 1
         if gda == 1:
@@ -162,7 +165,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     assert access["status"] == "REJECTED" and not access.get("windows")
                     assert "DIGEST" in access["code"]
                     return tools_reply(
-                        "report", {"reason": "The archive changed before the retry."}
+                        "report", {"summary": "The archive changed before the retry."}
                     )
                 assert access["status"] == "OK", access
                 [window] = access["windows"]
@@ -186,20 +189,11 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     body = blob.read_bytes()
                     blob.write_bytes(bytes([body[0] ^ 1]) + body[1:])
                     return httpx.Response(503, json={"error": {"message": "fixture retry"}})
-                return tools_reply(
-                    "report",
-                    {
-                        "assessments": [
-                            {
-                                "assessment": "SUPPORTED",
-                                "explanation": "The local archive shows the interface.",
-                                "basis_refs": ["receipt:" + window["receipt_id"]],
-                            }
-                        ]
-                    },
+                return verification_report(
+                    payload, window, "SUPPORTED", "The local archive shows the interface.",
                 )
             assert access["status"] == "REJECTED" and not access.get("windows")
-            return tools_reply("report", {"reason": "The target has no authorized observation."})
+            return tools_reply("report", {"summary": "The target has no authorized observation."})
 
         gda += 1
         if gda == 1:
@@ -371,7 +365,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                     },
                 )
             if mode == "outside_command":
-                return tools_reply("report", {"reason": "Requested command is outside the grant."})
+                return tools_reply("report", {"summary": "Requested command is outside the grant."})
             if hva == 2:
                 graph = payload["evidence_access_feedback"]["reasoning_graph"]
                 assert any(row["id"] == proof["goal_ref"] for row in graph["nodes"])
@@ -391,17 +385,8 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                 )
             [window] = payload["evidence_access_feedback"]["windows"]
             proof.update(window)
-            return tools_reply(
-                "report",
-                {
-                    "assessments": [
-                        {
-                            "assessment": "REFUTED",
-                            "explanation": "The captured state rules out the stated condition.",
-                            "basis_refs": ["receipt:" + window["receipt_id"]],
-                        }
-                    ]
-                },
+            return verification_report(
+                payload, window, "REFUTED", "The captured state rules out the stated condition.",
             )
 
         gda += 1

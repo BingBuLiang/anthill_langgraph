@@ -239,7 +239,7 @@ async def run_diagnosis(
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,
-            projector, scoping_runner, first_action_batch=first_action_batch,
+            projector, scoping_runner,
         )
 
         def prepare_diagnosis_input() -> ContextPack:

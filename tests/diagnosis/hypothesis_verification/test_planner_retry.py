@@ -174,7 +174,7 @@ class SuccessOnSecondAttempt:
         arguments = proposal_dict()
         if len(self.calls) == 1:
             arguments["claims"][0].pop("claim")
-        return native_call("evaluate", arguments)
+        return native_call("check_claims", arguments)
 
 
 async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
@@ -289,7 +289,7 @@ async def test_invalid_function_arguments_are_retried() -> None:
             self.calls += 1
             return (
                 native_call("report", '{"reason":"a","reason":"b"}') if self.calls == 1
-                else native_call("evaluate", proposal_dict())
+                else native_call("check_claims", proposal_dict())
             )
 
     model = InvalidArguments()
@@ -374,11 +374,13 @@ async def test_validator_identity_drives_real_planner_stop(responses, decisions)
             calls.append(instructions)
             args = {**responses[len(calls) - 1]["action"]}
             name = args.pop("kind").lower()
-            return native_call("report" if name == "stop" else name, args)
+            if name == "stop":
+                return native_call("report", {"summary": args["reason"]})
+            return native_call("check_claims" if name == "evaluate" else name, args)
 
     planner = build_planner(Model(), *harness(), structured_retries=2)
     if decisions[-1] == "CORRECT_SCHEMA":
-        assert (await _propose_once(planner)).kind == "STOP"
+        assert (await _propose_once(planner)).kind == "REPORT_VERIFICATION"
         assert len(calls) == 3
     else:
         with pytest.raises(ModelCallFailed, match="INVALID_MODEL_OUTPUT"):
@@ -480,7 +482,7 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
             payloads.append(native_payload(messages))
-            return native_call("report", {"reason": "Finished."})
+            return native_call("report", {"summary": "Finished."})
 
     planner = build_planner(Model(), assignment, runtime, context)
     progress = VerificationProgress(rounds=1, findings=(), gaps=(), admitted_assessments=records)

@@ -2,10 +2,9 @@
 
 import pytest
 from gda_fixtures import validate_scripted_turn
+from native_tool_fixture import ScriptedVerificationFixture
 from test_p4_a_1_vertical_slices import _app, inspect_stdout
 from test_p4_a_2_vertical_slices import event_rows
-
-from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
@@ -129,6 +128,7 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
                 }]}),
                 "action": {
                     "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
+                    "verification_scope": "FULL_MECHANISM",
                     "question": self.proposition, "targets": targets,
                 },
             })

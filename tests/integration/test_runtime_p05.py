@@ -84,32 +84,34 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
                 assert view["coverage"]["negative_proof"] == "OPEN_WORLD"
                 seen["evidence"] = view
                 ref = view["evidence_id"]
-                proposal = {
-                    "assessment": "PROVISIONAL", "explanation": "The target is advertised on this peer view.",
-                    "basis_refs": [ref], "unresolved_conditions": ["Downstream acceptance is unknown."],
-                }
+                conditions = [{"ref": "local:gap", "role": "DISCRIMINATING",
+                               "statement": "Downstream acceptance is unknown."}]
+                subject = payload["goal"]["subject_ref"]
                 if closing == "local_report":
-                    return tools_reply("report", {
-                        "reason": "The remaining gap requires a separate device.",
-                        "assessments": [{**proposal, "statement": "The prefix is advertised to this peer."}],
-                    })
-                return tools_reply("evaluate", {"assessments": [proposal]})
-            assert payload["available_tools"] == ["report"]
+                    subject = "local:peer"
+                    conditions.append({"ref": subject, "role": "NECESSARY",
+                                       "statement": "The prefix is advertised to this peer."})
+                proposal = {"conditions": conditions, "assessments": [{
+                    "ref": "local:a", "subject_ref": subject, "judgment": "PROVISIONAL",
+                    "rationale": "The target is advertised on this peer view.", "basis_refs": [ref],
+                }]}
+                if closing == "local_report":
+                    return tools_reply("submit_verification_update", proposal,
+                                       ("report", {"assessment_refs": ["local:a"]}))
+                return tools_reply("submit_verification_update", proposal)
+            assert payload["available_tools"] == ["report", "submit_verification_update"]
             assert payload["closing_reason"] == "BUDGET_EXCEEDED"
-            assert wire["parallel_tool_calls"] is False
+            assert "parallel_tool_calls" not in wire
             assert wire["tool_choice"] == "required"
-            assert payload["progress"]["admitted_assessments"]
+            [existing] = payload["progress"]["admitted_assessments"]
             if closing == "old_tool":
                 return _read_peer()
             if closing == "oversized":
-                return tools_reply("report", {"reason": "x" * 70_000})
+                return tools_reply("report", {"summary": "x" * 70_000})
             if closing == "bad_ref":
-                return tools_reply("report", {"reason": "Invalid final proposal", "assessments": [{
-                    "assessment": "SUPPORTED", "explanation": "This proposal names a missing source.",
-                    "basis_refs": ["ev:unknown"],
-                }]})
-            return tools_reply("report", {"reason": "The remaining gap requires a separate device.",
-                                          "decision_impact": LONG_IMPACT})
+                return tools_reply("report", {"assessment_refs": ["assess:unknown"]})
+            return tools_reply("report", {"summary": LONG_IMPACT,
+                                          "assessment_refs": [existing["assessment_id"]]})
         general += 1
         if general == 1:
             return _hypothesis()
@@ -157,7 +159,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             "TOOL_NOT_EXPOSED" if closing == "old_tool" else "TOOL_ARGUMENTS_TOO_LARGE"
         )
     if closing == "bad_ref":
-        assert report["rejected_assessments"]
+        assert report["report_issues"]
     with store.transaction(write=False) as tx:
         [source] = tx.observations(result.case_id)
         projection = next(row for row in tx.evidence(result.case_id)

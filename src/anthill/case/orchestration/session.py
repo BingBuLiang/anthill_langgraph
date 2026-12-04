@@ -93,6 +93,9 @@ def _has_relevant_assessment(
         if row.ref in _active_hypothesis_refs(hypotheses)
     }
     for host, assignment in sources:
+        report = host.reports.get(assignment.assignment_ref)
+        if report is None or not report.agent_reported:
+            continue
         bound = dict(bindings.get(assignment.assignment_ref, ()))
         if not any(
             ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
@@ -102,6 +105,7 @@ def _has_relevant_assessment(
         outcome = host.assessment_projection(assignment)
         if outcome is not None and any(
             row.assessment_id in outcome.applicable_assessment_refs
+            and row.assessment_id in report.reported_assessment_refs
             for row in host.current_assessments(assignment)
         ):
             return True
@@ -127,6 +131,7 @@ def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) 
         elif (
             kind == "verification_report" and ref in started
             and payload.get("rounds", 0) and not payload.get("interaction_error")
+            and payload.get("agent_reported", True) is True
         ):
             authority = event.get("epistemic_commit")
             if isinstance(authority, Mapping):

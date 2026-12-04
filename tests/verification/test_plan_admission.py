@@ -683,7 +683,7 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
             assert semantics["afi_safi"] == ["ipv4"]
             assert semantics["stages"] == ["bgp_import"]
             assert payload["progress"]["obligations"] == []
-            return native_call("evaluate", {"claims": [policy()]})
+            return native_call("check_claims", {"claims": [policy()]})
 
     context = Mock(spec=ContextPack)
     context.model_dump.return_value = {}

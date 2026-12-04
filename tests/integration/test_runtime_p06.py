@@ -31,7 +31,7 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
-            return tools_reply("report", {"unresolved_conditions": ["No tested policy evidence."]})
+            return tools_reply("report", {"summary": "No tested policy evidence."})
         gda += 1
         if gda == 1:
             assert "parallel_tool_calls" not in wire
@@ -53,14 +53,16 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
     result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=not strict)
     assert result.status is CaseStatus.ABSTAINED
     assert len(events(result, "verification_requested")) == 1
-    assert not events(result, "native_tool_batch")
+    assert not [row for row in events(result, "native_tool_batch") if row["role"] == "diagnosis.general"]
     budget = recover_diagnosis_trace(store, result.case_id)["budgets"]["VERIFICATION"]
     assert budget["used"]["LLM_CALL"] == 1 + gda + hva
     assert not budget["pending_leases"]
 
 
 @pytest.mark.parametrize("with_prior", [False, True])
-async def test_report_fields_fail_independently_and_preserve_admitted_items(tmp_path, monkeypatch, with_prior):
+async def test_report_rejects_inline_judgments_and_preserves_committed_work(
+    tmp_path, monkeypatch, with_prior,
+):
     from test_runtime_p05 import _goal, _hypothesis
 
     gda = hva = 0
@@ -78,51 +80,38 @@ async def test_report_fields_fail_independently_and_preserve_admitted_items(tmp_
                 return _hypothesis()
             if gda == 2:
                 return _goal()
-            assert payload["feedback"]["execution_outcome"] == "TERMINATED"
-            assert payload["feedback"]["limitations"] == ["No complete pre-policy view."]
+            assert payload["feedback"]["execution_outcome"] == ("PARTIAL" if with_prior else "BLOCKED")
             return tools_reply("abstain", {"reason": "The full explanation remains open."})
 
         hva += 1
         if hva == 1 and with_prior:
-            return tools_reply("evaluate", {"assessments": [{
-                "statement": "An earlier local proposition.",
-                "assessment": "UNDETERMINED", "explanation": "No complete view.",
-            }]})
-        assessments = [
-            {
-                "statement": "A malformed target.", "premise_ref": "some-prior-premise",
-                "assessment": "UNDETERMINED", "explanation": "No complete view.",
-            },
-            {
-                "statement": "An unsupported assertion.",
-                "assessment": "SUPPORTED", "explanation": "This has no admitted support.",
-                "basis_refs": ["ev:missing"],
-            },
-        ]
-        if with_prior:
-            assessments.insert(1, {
-                "statement": "A valid sibling.", "assessment": "UNDETERMINED",
-                "explanation": "Evidence cannot distinguish the alternatives.",
+            return tools_reply("submit_verification_update", {
+                "conditions": [{"ref": "local:condition", "statement": "An earlier local proposition.",
+                                "role": "NECESSARY"}],
+                "assessments": [{"ref": "local:a", "subject_ref": "local:condition",
+                                 "judgment": "UNDETERMINED", "rationale": "No complete view."}],
             })
+        if hva == 1 + with_prior:
+            return tools_reply("report", {
+                "summary": 3, "assessments": [{"assessment": "SUPPORTED"}],
+            })
+        [receipt] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+        assert receipt["code"] == "INVALID_TOOL_ARGUMENTS"
+        assert {item["error_type"] for item in receipt["detail"]} == {
+            "extra_forbidden", "string_type",
+        }
         return tools_reply("report", {
-            "reason": 3, "assessment": {"assessment": "SUPPORTED"},
-            "assessments": assessments, "limitations": ["No complete pre-policy view."],
-            "unresolved_conditions": ["The assigned proposition still needs evidence."],
+            "summary": "No complete pre-policy view.",
+            "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
         })
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED
     [report] = events(result, "verification_report")
-    assert report["execution_outcome"] == "TERMINATED"
-    assert report["stop_reason"] == "AGENT_STOPPED"
+    assert report["agent_reported"]
     assert report["agent_assessment"]["status"] is None
-    assert len(report["accepted_assessments"]) == (2 if with_prior else 0)
-    assert {issue["field"] for issue in report["report_issues"]} == {"report", "report.reason"}
-    first, unsupported = report["rejected_assessments"]
-    assert first["field"] == "action.assessments[0].premise_ref"
-    assert first["code"] == "verification_assessment_target_conflict"
-    assert unsupported["field"].startswith(f"action.assessments[{2 if with_prior else 1}]")
-    assert report["unresolved_conditions"]
+    assert len(report["accepted_assessments"]) == int(with_prior)
+    assert len(events(result, "verification_assessment_committed")) == int(with_prior)
 
 
 async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, monkeypatch):
@@ -147,18 +136,18 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
 
         hva += 1
         if hva == 1:
-            return tools_reply("evaluate", {"assessments": [{
-                "statement": "A new proposition.", "premise_ref": "prior",
-                "assessment": "UNDETERMINED", "explanation": "No observations.",
+            return tools_reply("submit_verification_update", {"assessments": [{
+                "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                "judgment": "GUESSED", "rationale": "No observations.",
             }]})
         [correction] = [row for row in messages if row["role"] == "tool"]
         [issue] = json.loads(correction["content"])["detail"]
         assert correction["tool_call_id"] == "call-0"
-        assert issue["error_type"] == "verification_assessment_target_conflict"
-        assert issue["field_path"] == "assessments[0].premise_ref"
-        assert "statement" in issue["message"] and "premise_ref" in issue["message"]
-        assert payload["execution_phase"] == "REPORT_ONLY"
-        assert payload["available_tools"] == ["report"]
+        assert issue["error_type"] == "literal_error"
+        assert issue["field_path"] == "assessments[0].judgment"
+        assert "UNDETERMINED" in issue["message"]
+        assert payload["execution_phase"] == "CLOSING"
+        assert payload["available_tools"] == ["report", "submit_verification_update"]
         assert "executable_read_targets" not in payload
         assert "allowed_operations" not in payload
         assert "verification_capabilities" not in payload
@@ -170,7 +159,7 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
     assert result.status is CaseStatus.ABSTAINED
     assert hva == 2
     [report] = events(result, "verification_report")
-    assert report["execution_outcome"] == "TERMINATED"
+    assert report["execution_outcome"] == "BLOCKED"
     assert report["stop_reason"] == "BUDGET_EXCEEDED"
     assert not events(result, "verification_read")
 
@@ -210,21 +199,16 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
                     "operation": "retain", "receipt_id": window["receipt_id"],
                 }})
             span = payload["evidence_access_feedback"]["span"]["span_id"]
-            basis = [{
-                "source_ref": span, "relation": "SUPPORTS",
-                "explanation": "The delivered sequence explicitly denies the matching prefix.",
-            }]
             assessment = {
-                "assessment": "SUPPORTED", "basis_refs": [span], "basis_relations": basis,
-                "explanation": "The inbound filter prevents acceptance of the reported prefix.",
+                "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                "judgment": "SUPPORTED", "basis_refs": [span],
+                "rationale": "The inbound filter prevents acceptance of the reported prefix.",
             }
             if explicit_link:
-                assessment["causal_link"] = {
-                    "source_ref": "H", "target_ref": payload["reported_symptoms"][0]["symptom_id"],
-                    "mechanism": "An inbound deny suppresses the route for the reported destination.",
-                    "basis_relations": basis,
-                }
-            return tools_reply("report", {"assessments": [assessment]})
+                assessment["causal_effect_ref"] = payload["reported_symptoms"][0]["symptom_id"]
+            return tools_reply("submit_verification_update", {"assessments": [assessment]},
+                               ("report", {"assessment_refs": ["local:a"]}))
+
 
         gda += 1
         if gda == 1:
@@ -234,6 +218,7 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
                 "question": "Does the configured CE policy filter the reported route?",
                 "hypothesis_refs": ["H"], "targets": [{"device": "CE"}],
                 "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                "verification_scope": "FULL_MECHANISM",
             })
         if gda == 3:
             assert payload["feedback"]["accepted_assessments"]
@@ -266,4 +251,5 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
             "H", "symptom-1", "CURRENT",
         )
         assert cause["basis_refs"][0].startswith("assess:")
-        assert cause["basis_refs"][1].startswith("span:")
+        [argument] = [row for row in graph_seen["nodes"] if row["id"] == cause["basis_refs"][0]]
+        assert argument["payload"]["argument"]["basis_refs"][0].startswith("span:")

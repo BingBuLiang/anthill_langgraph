@@ -36,9 +36,12 @@ from anthill.contracts.goals import (
     ObligationStatus,
     ReadCliAction,
     ReadNetworkAction,
+    ReportVerification,
     RequestDiscoveryAction,
+    RequestVerificationRead,
     RetryObligationAction,
     StopAction,
+    SubmitVerificationUpdate,
     VerificationAssignment,
     VerificationObligation,
     VerificationReferenceIssue,
@@ -82,6 +85,8 @@ class HypothesisVerificationAgent:
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         commit_verification_progress: Callable[[], None] = lambda: None,
+        submit_update: Callable[[SubmitVerificationUpdate], tuple[bool, dict[str, str]]] | None = None,
+        request_read: Callable[[RequestVerificationRead], tuple[bool, str]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
@@ -97,6 +102,8 @@ class HypothesisVerificationAgent:
         self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
         self._commit_verification_progress = commit_verification_progress
+        self._submit_update = submit_update
+        self._request_read = request_read
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
@@ -287,6 +294,12 @@ class HypothesisVerificationAgent:
         report_limitations: tuple[str, ...] = ()
         report_issues: tuple[VerificationReferenceIssue, ...] = ()
         report_correction_used = False
+        report_selection: tuple[str, ...] = ()
+        report_summary: str | None = None
+        verified_report: ReportVerification | None = None
+        local_refs: dict[str, str] = {}
+        take_pending = getattr(self._planner, "take_pending_action", lambda: None)
+        finish_batch = getattr(self._planner, "finish_batch", lambda *_: None)
 
         def evaluate(
             admission: PlanAdmissionResult, *, internal: bool = False,
@@ -504,6 +517,7 @@ class HypothesisVerificationAgent:
                 seconds,
                 self._host.goal_analysis(assignment),
                 closing_reason,
+                self._host.current_cognition(assignment)[-24:],
             )
 
         async def investigate_turn(
@@ -585,60 +599,68 @@ class HypothesisVerificationAgent:
 
         try:
             checkpoint()
-            while rounds < self._max_rounds:
+            while True:
+                pending = take_pending()
+                if pending is None and rounds >= self._max_rounds:
+                    break
                 seconds = self._host.remaining_seconds(assignment)
                 if seconds <= 0:
                     stop = "DEADLINE_REACHED"
                     break
-                if rejected_evaluations >= 3:
-                    stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
-                    break
                 calls = self._host.remaining_budget(assignment).get("LLM_CALL")
-                if calls == 0:
-                    stop = closing_reason or "BUDGET_EXCEEDED"
-                    break
-                if end := termination():
-                    if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
-                        stop = end
-                        break
-                    closing_reason = closing_reason or end
-                if calls == 1 and closing_reason is None:
-                    closing_reason = "BUDGET_EXCEEDED"
-                rounds += 1
                 usage_before = self._host.resource_usage(assignment)
                 deliveries_before = self._confirmed_material_deliveries()
-                try:
-                    async with timeout(seconds):
-                        model_progress = progress(seconds)
-                        proposal = await self._planner.propose_next(
-                            goal.model_copy(deep=True), model_progress,
+                if pending is not None:
+                    proposal = pending
+                    model_progress = progress(seconds)
+                else:
+                    local_refs = {}
+                    if rejected_evaluations >= 3:
+                        stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
+                        break
+                    if calls == 0:
+                        stop = closing_reason or "BUDGET_EXCEEDED"
+                        break
+                    if end := termination():
+                        if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
+                            stop = end
+                            break
+                        closing_reason = closing_reason or end
+                    if calls == 1 and closing_reason is None:
+                        closing_reason = "BUDGET_EXCEEDED"
+                    rounds += 1
+                    try:
+                        async with timeout(seconds):
+                            model_progress = progress(seconds)
+                            proposal = await self._planner.propose_next(
+                                goal.model_copy(deep=True), model_progress,
+                            )
+                    except PlannerExhausted:
+                        rounds -= 1
+                        stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
+                        break
+                    except ModelCallFailed as exc:
+                        closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
+                        gaps.add(exc.code)
+                        interaction_error = exc.code
+                        if (
+                            closing_reason is None
+                            and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
+                            and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
+                            and rounds < self._max_rounds
+                        ):
+                            closing_reason = exc.code
+                            continue
+                        stop = (
+                            closing_reason or "BUDGET_EXCEEDED"
+                            if self._host.remaining_budget(assignment).get("LLM_CALL") == 0
+                            else exc.code
                         )
-                except PlannerExhausted:
-                    rounds -= 1
-                    stop = "NO_PROGRESS" if statuses and not new_evidence else "PLANNER_EXHAUSTED"
-                    break
-                except ModelCallFailed as exc:
-                    closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
-                    gaps.add(exc.code)
-                    interaction_error = exc.code
-                    if (
-                        closing_reason is None
-                        and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
-                        and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
-                        and rounds < self._max_rounds
-                    ):
-                        closing_reason = exc.code
-                        continue
-                    stop = (
-                        closing_reason or "BUDGET_EXCEEDED"
-                        if self._host.remaining_budget(assignment).get("LLM_CALL") == 0
-                        else exc.code
-                    )
-                    break
-                except ValueError as exc:
-                    gaps.add(str(exc))
-                    stop = "INVALID_PLAN"
-                    break
+                        break
+                    except ValueError as exc:
+                        gaps.add(str(exc))
+                        stop = "INVALID_PLAN"
+                        break
 
                 action = proposal.action if isinstance(proposal, VerificationTurnProposal) else proposal
                 if self._confirmed_material_deliveries() > deliveries_before:
@@ -651,6 +673,7 @@ class HypothesisVerificationAgent:
                 acquisition_status = None
                 discovery_report = None
                 failure_stage = None
+                result_payload: dict[str, JsonValue] = {}
                 action_codes: set[str] = set()
                 material_before = material_progress()
                 rejects_before = rejected_evaluations + stalled_access
@@ -693,6 +716,93 @@ class HypothesisVerificationAgent:
                             )
                             self._commit_verification_progress()
                             checkpoint()
+                    if isinstance(action, SubmitVerificationUpdate):
+                        try:
+                            if self._submit_update is None:
+                                raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
+                            changed, local_refs = self._submit_update(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                            code, _, detail = str(exc).partition(":")
+                            outcome = "REJECTED"
+                            action_codes.add(code)
+                            result_payload["detail"] = str(exc)
+                            if hasattr(exc, "field"):
+                                result_payload["field_path"] = exc.field
+                            elif detail:
+                                result_payload["field_path"] = detail.strip()
+                            issue = VerificationReferenceIssue(
+                                field=str(result_payload.get("field_path") or "verification_update"),
+                                code=code,
+                                invalid_refs=(exc.ref,) if hasattr(exc, "ref") else (),
+                                reference_source=getattr(exc, "guidance", str(exc)),
+                            )
+                            reference_issues.append(issue)
+                            rejected_assessment_issues.append(issue)
+                            latest_reference_issues = (issue,)
+                            rejected_evaluations += 1
+                        except RuntimeError as exc:
+                            if str(exc) != "VERIFICATION_PERSISTENCE_ERROR":
+                                raise
+                            outcome = "REJECTED"
+                            action_codes.add(str(exc))
+                        else:
+                            rejected_evaluations = 0 if changed else rejected_evaluations + 1
+                            result_payload.update(committed=changed, refs=local_refs)
+                            outcome = "COMMITTED" if changed else "NO_CHANGE"
+                            checkpoint(adjudicated=changed)
+                        continue
+
+                    if isinstance(action, RequestVerificationRead):
+                        try:
+                            if self._request_read is None:
+                                raise PermissionDenied("VERIFICATION_READ_REQUEST_UNAVAILABLE")
+                            changed, command = self._request_read(action)
+                        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                            outcome = "REJECTED"
+                            action_codes.add(str(exc))
+                        else:
+                            outcome = "GRANTED" if changed else "ALREADY_AUTHORIZED"
+                            result_payload["authorized_command"] = command
+                        continue
+
+                    if isinstance(action, ReportVerification):
+                        current = self._host.assessment_projection(assignment)
+                        applicable = set(current.applicable_assessment_refs) if current else set()
+                        selected = tuple(local_refs.get(ref, ref) for ref in action.assessment_refs)
+                        if len(set(selected)) != len(selected) or not set(selected) <= applicable:
+                            outcome = "REJECTED"
+                            interaction_error = "REPORT_ASSESSMENT_NOT_CURRENT"
+                            action_codes.add(interaction_error)
+                            result_payload["field_path"] = "assessment_refs"
+                            report_issues = (VerificationReferenceIssue(
+                                field="assessment_refs", code=interaction_error,
+                                invalid_refs=tuple(ref for ref in selected if ref not in applicable),
+                                reference_source="Use distinct current assessments from this assignment.",
+                            ),)
+                            continue
+                        cognition = self._host.current_cognition(assignment)
+                        if action.stop_intent == "GOAL_PREMISE_INVALID" and not any(
+                            row.goal_critique == "GOAL_PREMISE_INVALID"
+                            and set(row.basis_refs) <= set(selected)
+                            for row in cognition
+                        ):
+                            outcome = "REJECTED"
+                            action_codes.add("REPORT_GOAL_CRITIQUE_NOT_GROUNDED")
+                            continue
+                        outcome = "STOPPED"
+                        interaction_error = None
+                        verified_report = action
+                        report_selection = selected
+                        report_summary = action.summary
+                        stop = (
+                            "GOAL_PREMISE_INVALID" if action.stop_intent == "GOAL_PREMISE_INVALID"
+                            else "GOAL_ANSWERED" if formal_answered
+                            else closing_reason or "AGENT_STOPPED"
+                        )
+                        if action.summary:
+                            decision_impact = action.summary
+                        break
+
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
@@ -1000,11 +1110,14 @@ class HypothesisVerificationAgent:
                                 "retryable": failure_stage != "RESOURCE_EXHAUSTION"}
                                if outcome == "REJECTED" else {}),
                             **({"discovery_report": discovery_report} if discovery_report else {}),
+                            **result_payload,
                             "codes": sorted({
                                 code for value in action_codes
                                 if fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code := value.split(":")[0])
                             }),
                         })
+                    if isinstance(action, SubmitVerificationUpdate) and outcome == "REJECTED":
+                        finish_batch("VERIFICATION_UPDATE_REJECTED")
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes
@@ -1089,6 +1202,7 @@ class HypothesisVerificationAgent:
         except TimeoutError:
             stop = "DEADLINE_REACHED"
 
+        finish_batch(stop)
         checkpoint()
         current = current_findings()
         if stop != "GOAL_ANSWERED" or assessment is not None:
@@ -1116,6 +1230,12 @@ class HypothesisVerificationAgent:
         admitted_assessments = self._host.assessments(assignment)
         current_assessments = self._host.current_assessments(assignment)
         applicable_assessments = set(assessment.applicable_assessment_refs) if assessment else set()
+        cognition = self._host.current_cognition(assignment)
+        settled_subjects = {
+            row.argument.subject_ref for row in current_assessments
+            if row.argument and row.assessment_id in applicable_assessments
+            and row.proposal.assessment in {"SUPPORTED", "REFUTED"}
+        }
         if answered:
             status = GoalResolutionStatus.ANSWERED
         elif contradictions:
@@ -1127,12 +1247,32 @@ class HypothesisVerificationAgent:
         else:
             status = GoalResolutionStatus.UNRESOLVED
         finding_codes = {item.reason_code for item in current if item.reason_code is not None}
+        relevant_direct = applicable_assessments.intersection(
+            row.assessment_id for row in current_assessments if row.direct_goal_answer
+        )
+        if verified_report is not None:
+            relevant_direct.intersection_update(report_selection)
+        if verified_report and (
+            stop == "GOAL_PREMISE_INVALID"
+            or verified_report.stop_intent == "COMPLETE" and (relevant_direct or answered)
+        ):
+            execution = "COMPLETED"
+        elif admitted_assessments or findings or self._host.cognition(assignment):
+            execution = "PARTIAL"
+        elif interaction_error:
+            execution = "FAILED"
+        else:
+            execution = "BLOCKED"
         return VerificationReport(
             goal_id=goal.goal_id,
             case_id=goal.case_id,
             assignment_ref=assignment.assignment_ref,
             status=status,
-            answer=stop,
+            answer=report_summary or stop,
+            agent_reported=verified_report is not None,
+            execution_outcome=execution if self._submit_update is not None else "TERMINATED",
+            reported_assessment_refs=report_selection,
+            cognition_refs=tuple(row.ref for row in cognition),
             decision_impact=decision_impact,
             reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),
             stop_reason=stop,
@@ -1153,6 +1293,8 @@ class HypothesisVerificationAgent:
                         else set())
                 | (acquisition_gaps if stop != "GOAL_ANSWERED" else set())
                 | _finding_gaps(current)
+                | {row.statement for row in cognition if row.kind == "condition"
+                   and row.ref not in settled_subjects}
                 | {
                     condition for row in current_assessments
                     if row.assessment_id in applicable_assessments

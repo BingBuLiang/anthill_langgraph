@@ -325,14 +325,20 @@ class OpenAIStructuredModel:
                     role == "diagnosis.general" and delivery is not None
                     and delivery.role == role and delivery.allow_pool_batch
                 )
+                allow_verification_batch = tools is not None and call is not None
                 provider_single_action = (
-                    single_action and not allow_pool_batch and client.base_url.host == "api.openai.com"
+                    single_action and not (allow_pool_batch or allow_verification_batch)
+                    and client.base_url.host == "api.openai.com"
                 )
                 terminal_tools = bool(single_action and tools) and all(
-                    tool["function"]["name"] in {"conclude", "abstain", "report"} for tool in tools
+                    tool["function"]["name"] in (
+                        {"submit_verification_update", "report"} if allow_verification_batch
+                        else {"conclude", "abstain", "report"}
+                    ) for tool in tools
                 )
                 provider_requires_terminal_tool = terminal_tools and (
                     provider_single_action or thinking_mode == "disabled"
+                    or allow_verification_batch and client.base_url.host == "api.openai.com"
                 )
                 if call is not None:
                     payload = call.project(call.prepare())
@@ -418,7 +424,8 @@ class OpenAIStructuredModel:
                     "max_output_tokens": max_output_tokens,
                     "response_format": "json_object" if schema else "tools",
                     "tool_call_policy": (
-                        "HOST_ORDERED_POOL_BATCH" if allow_pool_batch
+                        "HOST_ORDERED_VERIFICATION_BATCH" if allow_verification_batch
+                        else "HOST_ORDERED_POOL_BATCH" if allow_pool_batch
                         else "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
                         else "HOST_SINGLE_ACTION" if single_action
                         else "ROLE_BATCH" if tools is not None else None
@@ -438,7 +445,7 @@ class OpenAIStructuredModel:
                     messages=messages,
                     response_format={"type": "json_object"} if schema else NOT_GIVEN,
                     tools=tools if tools is not None else NOT_GIVEN,
-                    # Unknown and DeepSeek endpoints use the Host's same single-action gate.
+                    # The role's Host checks the permitted combinations on every endpoint.
                     parallel_tool_calls=False if provider_single_action else NOT_GIVEN,
                     tool_choice="required" if provider_requires_terminal_tool else NOT_GIVEN,
                     max_tokens=max_output_tokens,

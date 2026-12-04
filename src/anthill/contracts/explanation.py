@@ -51,6 +51,9 @@ ExplanationEntityKind = Literal[
     "observation",
     "atomic_claim",
     "assessment_record",
+    "verification_condition",
+    "verification_claim",
+    "verification_lead",
     "goal_assessment",
     "reported_symptom",
 ]
