@@ -1,7 +1,7 @@
 """Project the case and model-visible diagnosis context."""
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from time import monotonic
 
@@ -27,6 +27,7 @@ from anthill.case.orchestration.verification_host import (
 )
 from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.context import ContextBlockReason, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CandidateInterpretationView,
     CapabilitySummary,
@@ -70,6 +71,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
+from anthill.network.discovery_projection import visible_discoveries
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.relation_projection import RelationProjection, project_relations
@@ -162,7 +164,7 @@ class DiagnosisContextProjector:
             for ref in sorted(span_refs)
             if span_access is not None and (span := span_access.visible_span(ref)) is not None
         )
-        return project_relations(
+        projection = project_relations(
             view=session.network_context,
             results=results,
             observations=session.committed_observations,
@@ -175,6 +177,28 @@ class DiagnosisContextProjector:
             devices=devices,
             invalidations=session.ledger.invalidations,
             findings=findings,
+        )
+        if not session.network_context.discoveries:
+            return projection
+        allowed_devices = devices if devices is not None else session.scope.observation_targets
+        selection = dict(
+            config_epoch=session.epochs.config_epoch,
+            state_epoch=session.epochs.state_epoch,
+            active_evidence=session.active_evidence_ids(),
+            permits=permitted or session.permits_relation_source,
+            permits_span=span_access.has_span if span_access else lambda _: False,
+            permits_window=span_access.permits_discovery_window if span_access else lambda *_: False,
+            devices=allowed_devices,
+        )
+        return replace(
+            projection,
+            discoveries=visible_discoveries(
+                session.network_context.discoveries, session.committed_observations, **selection,
+            ),
+            historical_discoveries=visible_discoveries(
+                session.network_context.discoveries, session.committed_observations,
+                historical=True, **selection,
+            ),
         )
 
     def read_relation_projection(self) -> RelationProjection:
@@ -506,11 +530,19 @@ class DiagnosisContextProjector:
             if ref in cited
             for basis in row.evidence_refs
         )
+        graph_revision = max((
+            0,
+            *(row["last_revision"] for row in selected_hypotheses),
+            *(row.case_revision for row in selected.values()),
+            *(row["revision"] for row in interpretations.values()),
+        ))
         return build_explanation_graph(
             case_id=session.case.case_id,
-            revision=session.case.revision,
+            revision=graph_revision,
             evidence_version=evidence_version(
-                session.epochs, session.ledger.active_for_case(session.case.case_id)
+                session.epochs,
+                (row for ref in sorted(cited & evidence.keys())
+                 if (row := session.ledger.get(ref)) is not None),
             ),
             hypotheses=selected_hypotheses,
             symptoms=session.case.task.goal.symptoms,
@@ -641,6 +673,9 @@ class DiagnosisContextProjector:
                 row["ref"], row["revision"], self.interpretation_source_is_current,
             )
         }
+        current_discovery_refs = {
+            record.ref for record in self.structural_projection(()).discoveries
+        } if session.network_context.discoveries else set()
         hypotheses = []
         for row in summary.hypotheses:
             pins = dict(session.epistemic._hypotheses[row.ref].current.interpretation_revisions)
@@ -650,6 +685,7 @@ class DiagnosisContextProjector:
                     ref in current_claims
                     or ref in valid_findings
                     or ref in valid_evidence
+                    or ref in current_discovery_refs
                     or (ref in interpretations and pins.get(ref) == interpretations[ref]["revision"])
                     or (ref.startswith("span:") and session.access is not None
                         and session.access.assessment_span_source(ref) is not None)
@@ -793,11 +829,9 @@ class DiagnosisContextProjector:
         permitted: Callable[[ObservationRecord], bool] | None = None,
     ) -> ContextPack:
         session = self.session
-        pairs = session.current_pairs()
+        pairs = session.current_pairs() if goal is None else ()
         active_ids = session.active_evidence_ids()
-        state = self.current_epistemic()
-        if goal is not None:
-            state = state.model_copy(update={"interpretations": ()})
+        state = self.current_epistemic() if goal is None else EpistemicStateSummary()
         declared_evidence = tuple(
             ref for row in state.hypotheses for ref in row.evidence_refs if ref in active_ids
         )
@@ -852,14 +886,14 @@ class DiagnosisContextProjector:
             )
         projection = self.structural_projection(
             pairs, permitted=permitted, role_access=role_access,
-            devices=scope.devices if scope is not None else None,
+            devices=scope.observation_targets if scope is not None else None,
         )
         state_skills = skills or session.skill_state
         skill_catalog, omitted_skills = state_skills.catalog(
             protocol_domains=session.scope.protocol_domains,
         )
         knowledge_slices, omitted_knowledge_slices = state_skills.slices(
-            active_hypotheses=goal.hypothesis_refs if goal else session.known_hypotheses,
+            active_hypotheses=() if goal else session.known_hypotheses,
         )
         projection_access = role_access if goal else session.access
         focus = ContextPackFocus(
@@ -933,6 +967,37 @@ class DiagnosisContextProjector:
             },
             focus=focus,
         )
+        answers = {
+            row.content.get("need_ref"): row.ref for row in projection.discoveries
+            if row.kind == "NEED_ANSWER" and row.content.get("completeness") == "ANSWERED"
+        }
+        if goal is not None or answers:
+            current_needs = result.context_needs
+            outside = session.inventory.devices - (scope or session.scope).observation_targets
+            open_needs, resolved_needs, blocked_needs = [], [], []
+            for need in (*current_needs.open, *current_needs.resolved, *current_needs.blocked):
+                if goal is not None and any(hint.upper() in outside for hint in need.related_object_hints):
+                    continue
+                if need.status is ContextNeedStatus.RESOLVED:
+                    resolved_needs.append(need)
+                elif need.need_id in answers:
+                    resolved_needs.append(need.model_copy(update={
+                        "status": ContextNeedStatus.RESOLVED,
+                        "resolution_refs": (answers[need.need_id],),
+                        "blocked_reason": "", "block_code": None,
+                    }))
+                elif need.status is not ContextNeedStatus.BLOCKED:
+                    open_needs.append(need)
+                elif need.block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY:
+                    open_needs.append(need.model_copy(update={
+                        "status": ContextNeedStatus.PENDING, "blocked_reason": "", "block_code": None,
+                    }))
+                else:
+                    blocked_needs.append(need)
+            result = result.model_copy(update={"context_needs": current_needs.model_copy(update={
+                "open": tuple(open_needs), "resolved": tuple(resolved_needs),
+                "blocked": tuple(blocked_needs),
+            })})
         recent_paths = tuple(
             row for row in reversed(self.scoping.history) if row.goal.path_goal is not None
         )[:3]
@@ -975,6 +1040,10 @@ class DiagnosisContextProjector:
             })
         return result.model_copy(
             update={
+                "network_context": result.network_context.model_copy(update={
+                    "discoveries": projection.discoveries[-32:],
+                    "omitted_discoveries": max(0, len(projection.discoveries) - 32),
+                }),
                 "question": session.case.task.question,
                 "inventory_devices": tuple(visible_devices),
                 "omitted_inventory_devices": len(session.inventory.devices) - len(visible_devices),
@@ -1071,6 +1140,10 @@ class DiagnosisContextProjector:
                                 )
                             ),
                             "candidates": (),
+                            "discovery_refs": tuple(
+                                row.ref for row in projection.discoveries
+                                if row.ref in self.scoping.result.discovery_refs
+                            ),
                             "observation_refs": tuple(
                                 row.observation_id
                                 for row in result.observation_summary

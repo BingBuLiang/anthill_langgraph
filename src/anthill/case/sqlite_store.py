@@ -45,6 +45,7 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import ScopingResult
+from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
 from anthill.network.raw_outputs import (
@@ -635,11 +636,17 @@ class DomainTransaction:
         relations = self._db.execute(
             "SELECT payload FROM network_relations WHERE case_id = ? ORDER BY rowid", (case_id,)
         )
+        discoveries = self._db.execute(
+            "SELECT payload FROM topology_discoveries WHERE case_id = ? ORDER BY rowid", (case_id,)
+        )
         return NetworkContextView(
             case_id=case_id,
             revision=row["revision"],
             relations=tuple(
                 NetworkRelation.model_validate_json(relation["payload"]) for relation in relations
+            ),
+            discoveries=tuple(
+                DiscoveryRecord.model_validate_json(item["payload"]) for item in discoveries
             ),
         )
 
@@ -779,6 +786,23 @@ class DomainTransaction:
 
     def create_network_view(self, case_id: str) -> None:
         self._db.execute("INSERT INTO network_views VALUES (?, 0)", (case_id,))
+
+    def append_topology_discoveries(
+        self, case_id: str, records: Sequence[DiscoveryRecord], *, expected_revision: int,
+    ) -> None:
+        if not records:
+            return
+        if any(record.revision != expected_revision + 1 for record in records):
+            raise ContractViolation("DISCOVERY_REVISION_MISMATCH")
+        result = self._db.execute(
+            "UPDATE network_views SET revision = revision + 1 WHERE case_id = ? AND revision = ?",
+            (case_id, expected_revision),
+        )
+        _check_cas(result.rowcount, "NETWORK_VIEW", case_id)
+        self._db.executemany(
+            "INSERT INTO topology_discoveries VALUES (?, ?, ?)",
+            ((case_id, record.ref, record.model_dump_json()) for record in records),
+        )
 
     def register_relations(
         self, case_id: str, relations: Sequence[NetworkRelation], *, expected_revision: int

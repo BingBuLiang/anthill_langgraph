@@ -673,8 +673,8 @@ async def test_a_declared_protocol_domain_is_required_before_reading_a_protocol_
     assert "READ_BGP_PEER_STATUS(bgp)" in skip.detail
     assert passed.reads == 0
     assert passed.executions == passed.increments == ()
-    assert passed.context.needs[0].status is ContextNeedStatus.BLOCKED
-    assert passed.context.needs[0].block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY
+    assert passed.context.needs[0].status is ContextNeedStatus.PENDING
+    assert passed.context.needs[0].block_code is None
     assert passed.resolutions == ()
 
 
@@ -867,9 +867,7 @@ async def test_discovery_stops_repeating_an_unproductive_query(
 
     first = await run(budget=budget, ledger_=ledger, responses_=responses)
     assert first.scope is not None
-    assert first.context.needs[0].status is (
-        ContextNeedStatus.ACTIVE if read_count == 2 else ContextNeedStatus.BLOCKED
-    )
+    assert first.context.needs[0].status is ContextNeedStatus.ACTIVE
     second = await run(
         previous=first,
         context=first.context,
@@ -891,8 +889,13 @@ async def test_discovery_stops_repeating_an_unproductive_query(
     )
 
     assert budget.used[BudgetResource.NETWORK_READ] == read_count
-    assert second.context.needs[0].status is ContextNeedStatus.BLOCKED
-    assert second.context.needs[0].block_code is expected_code
+    if status is ObservationStatus.UNSUPPORTED:
+        assert second.context.needs[0].status is ContextNeedStatus.ACTIVE
+        assert second.context.needs[0].block_code is None
+        assert second.attempts[0].stop_reason is expected_code
+    else:
+        assert second.context.needs[0].status is ContextNeedStatus.BLOCKED
+        assert second.context.needs[0].block_code is expected_code
     assert third.context is second.context
     assert third.reads == 0
     assert third.scope is second.scope
@@ -1053,14 +1056,12 @@ async def test_empty_scope_is_blocked_only_after_its_paths_are_exhausted(
     )
 
     assert passed.scope is not None
-    assert passed.context.needs[0].block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY
+    assert passed.context.needs[0].block_code is None
     assert passed.reads == 0
     assert passed.scope.observation_targets == frozenset()
-    assert passed.scope.readiness is (
-        ScopeReadiness.DISCOVERY_REQUIRED if frontier else ScopeReadiness.BLOCKED
-    )
-    assert passed.scope.revision == (0 if frontier else 1)
-    assert passed.progress.scope_changed is (not frontier)
+    assert passed.scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
+    assert passed.scope.revision == 0
+    assert not passed.progress.scope_changed
 
 
 async def test_missing_target_produces_a_traceable_identity_need_once() -> None:

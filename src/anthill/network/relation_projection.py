@@ -45,6 +45,7 @@ from anthill.contracts.scoping import (
     StructuralRelationGroup,
     result_candidates,
 )
+from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     JointEvidenceKind,
@@ -98,6 +99,8 @@ class ProjectedGroup:
 @dataclass(frozen=True, slots=True)
 class RelationProjection:
     groups: tuple[ProjectedGroup, ...]
+    discoveries: tuple[DiscoveryRecord, ...] = ()
+    historical_discoveries: tuple[DiscoveryRecord, ...] = ()
 
     def detail(self, ref: str, offset: int = 0) -> StructuralRelationGroup | None:
         for group in self.groups:
@@ -253,6 +256,7 @@ def project_relations(
         record: EvidenceRecord,
         *,
         config_only: bool,
+        exploratory: bool = False,
     ) -> tuple[RelationApplicability, str | None]:
         if record.evidence_id not in active:
             events = invalidations(record.evidence_id) if invalidations else ()
@@ -284,10 +288,14 @@ def project_relations(
                 return STALE, "RAW_SOURCE_VERSION_MISMATCH"
             return _observation_status(root, epochs)
         if record.capability is None:
+            if exploratory:
+                return _observation_status(by_observation.get(record.observation_id), epochs)
             return STALE, "CAPABILITY_UNKNOWN"
         try:
             capability = capabilities.get(record.capability)
         except UnsupportedCapability:
+            if exploratory:
+                return _observation_status(by_observation.get(record.observation_id), epochs)
             return STALE, "CAPABILITY_UNAVAILABLE"
         evaluation = EvaluationContext(
             config_epoch=epochs.config_epoch,
@@ -328,8 +336,12 @@ def project_relations(
         *,
         config_only: bool,
         missing: bool,
+        exploratory: bool = False,
     ) -> tuple[RelationApplicability, tuple[str, ...]]:
-        checks = [evidence_status(row, config_only=config_only) for row in evidence]
+        checks = [
+            evidence_status(row, config_only=config_only, exploratory=exploratory)
+            for row in evidence
+        ]
         if missing:
             checks.append((INVALIDATED, "SOURCE_UNAVAILABLE"))
         evidence_roots = source_observation_ids(evidence)
@@ -499,6 +511,7 @@ def project_relations(
                 None,
                 config_only=candidate.relation_type == BINDING.value,
                 missing=False,
+                exploratory=True,
             )
             root = by_observation.get(roots[0]) if len(roots) == 1 else None
             anchor = _raw_anchor(root) if root is not None else None

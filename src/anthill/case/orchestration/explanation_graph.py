@@ -388,13 +388,35 @@ def build_explanation_graph(
     assessment_records = tuple(assessment_records)
     assessment_ids = {row.assessment_id for row in assessment_records}
     hypotheses = tuple(hypotheses)
+    critical_unknowns = tuple(critical_unknowns)
+    findings = tuple(findings)
+    interpretations = tuple(interpretations)
     interpretation_history = tuple(interpretation_history)
     projected_assessments = {row["assessment"]["goal_id"]: row for row in open_assessments}
+
+    discovery_observations = {
+        ref for ref, row in observation_rows.items()
+        if str((row.get("request") or {}).get("task_ref") or "").startswith("scoping:")
+    }
+    cited = {
+        ref for row in (*hypotheses, *critical_unknowns, *findings, *interpretations)
+        for field in ("evidence_refs", "span_refs", "basis_refs", "answer_basis_refs")
+        for ref in row.get(field) or ()
+    } | {
+        ref for row in hypotheses
+        for binding in (*(row.get("supports") or ()), *(row.get("conflicts") or ()))
+        for ref in binding.get("basis_ids") or ()
+    } | {
+        ref for row in assessment_records
+        for ref in (*row.proposal.evidence_refs, *row.proposal.span_refs, *row.grounding_span_refs)
+    } | {
+        ref for row in interpretation_history for ref in (*row.evidence_refs, *row.span_refs)
+    }
 
     for span in span_rows.values():
         span = _as_mapping(span)
         sid = str(span.get("span_id") or "")
-        if not sid:
+        if not sid or (span.get("observation_id") in discovery_observations and sid not in cited):
             continue
         span_ids.add(sid)
         span_origins[sid] = str(span.get("observation_id") or "")
@@ -446,7 +468,7 @@ def build_explanation_graph(
     for record in evidence:
         record = _as_mapping(record)
         eid = str(record.get("evidence_id") or "")
-        if not eid:
+        if not eid or (record.get("observation_id") in discovery_observations and eid not in cited):
             continue
         evidence_ids.add(eid)
         evidence_origins[eid] = str(record.get("observation_id") or "")

@@ -692,3 +692,52 @@ def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
     assert not changed.topology_groups(**query)
     [historical] = changed.topology_groups(**(query | {"historical": True}))
     assert historical.sources[0].applicability == "STALE"
+
+
+def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
+    from dataclasses import replace
+
+    from anthill.contracts.paths import PathGoal, PathKind
+    from anthill.contracts.scoping_discovery import DiscoveryRecord, DiscoverySource
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    a_to_b = lldp("A", "a1", "B", "b1")
+    b_to_a = lldp("B", "b1", "A", "a1")
+    a_to_c = lldp("A", "a2", "C", "c1", suffix=":c")
+    c_to_a = lldp("C", "c1", "A", "a2", suffix=":a")
+    c_to_b = lldp("C", "c2", "B", "b2", suffix=":b")
+    b_to_c = lldp("B", "b2", "C", "c2", suffix=":c")
+    unknown = lldp("A", "a3", "unattested", "x", suffix=":unknown")
+    _, projection = project_lldp(
+        (a_to_b, b_to_a, a_to_c, c_to_a, c_to_b, b_to_c, unknown),
+        (inventory(
+            (a_to_b, "B", "b1", "B"), (b_to_a, "A", "a1", "A"),
+            (a_to_c, "C", "c1", "C"), (c_to_a, "A", "a2", "A"),
+            (c_to_b, "B", "b2", "B"), (b_to_c, "C", "c2", "C"),
+        ),),
+    )
+    projection = replace(projection, discoveries=(DiscoveryRecord(
+        kind="ATTRIBUTE", ref="discovery:reported-down", object_refs=("obj:a1",),
+        objects=(ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": "A", "name": "a1"}),),
+        content={"name": "state", "value": "Down", "modality": "OPERATIONAL"},
+        sources=(DiscoverySource(ref="fixture:window", observation_refs=(a_to_b.observation_id,)),),
+        config_epoch="C1", state_epoch="S1", revision=1, delegation_id="fixture",
+        provenance="AGENT_PROPOSED", authority="EXPLORATORY",
+    ),))
+    goal = PathGoal.model_validate({
+        "kind": "TOPOLOGICAL",
+        "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
+        "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
+        "max_paths": 5,
+    })
+    physical = reconstruct_path(goal, projection, lambda _: None)
+    assert physical.completeness == "COMPLETE"
+    assert any(a_to_b.observation_id in path.hops[0].observation_refs for path in physical.paths)
+    assert any(c_to_b.observation_id in hop.observation_refs for path in physical.paths for hop in path.hops)
+    forwarding = reconstruct_path(
+        goal.model_copy(update={"kind": PathKind.BEHAVIOR_CANDIDATE}), projection, lambda _: None,
+    )
+    assert forwarding.completeness == "PARTIAL" and forwarding.operational_status == "UNVERIFIED"
+    assert any(gap.reason == "CAPABILITY_GAP" for gap in forwarding.gaps)
+    assert not any(hop.end is not None and hop.end.identity.get("device") == "unattested"
+                   for path in forwarding.paths for hop in path.hops)

@@ -171,6 +171,14 @@ MIGRATIONS = (
         PRIMARY KEY (run_id, sequence)
     );
     """,
+    """
+    CREATE TABLE topology_discoveries (
+        case_id TEXT NOT NULL REFERENCES network_views(case_id),
+        record_ref TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, record_ref)
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

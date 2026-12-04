@@ -733,9 +733,8 @@ def test_a_need_without_an_established_protocol_domain_reads_nothing(
     assert gap["code"] == "NO_SUPPORTED_CAPABILITY"
     assert "established by the task (none)" in gap["detail"]
     assert "READ_BGP_PEER_STATUS(bgp)" in gap["detail"]
-    # 需求被明确阻塞，而不是静默留在 PENDING 里等待下一轮。
-    assert logical["status"] == "BLOCKED"
-    assert logical["block_code"] == "NO_SUPPORTED_CAPABILITY"
+    assert logical["status"] == "PENDING"
+    assert "block_code" not in logical or logical["block_code"] is None
     assert "context-discovery (read-only pass; 0 read(s)" in result["rendered_answer"]
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
@@ -2497,7 +2496,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "The link is reported and still needs corroboration.",
                         "unresolved": goal["structural_unknowns"],
-                        "suggested_next_steps": ["Check an authorized LLDP snapshot."],
                     }})
                 read = {
                     "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
@@ -2516,8 +2514,8 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 elif mode == "bad-relation":
                     if child_rounds == 2:
                         issue = payload["admission_feedback"]
-                        assert issue["code"] == "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT"
-                        assert "r:guessed" in issue["invalid_refs"]
+                        assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
+                        assert "Remove undeclared fields" in json.dumps(issue)
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "An uncommitted link.",
                         "relation_refs": ["r:guessed"], "unresolved": [],
@@ -2538,7 +2536,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                         return validate_scripted_turn(schema, payload, {"read_network": read})
                     assert ctx["read_feedback"]["physical_reads"] == 1
                     assert not ctx["network_context"]["relevant_relations"]
-                    assert not ctx["finding_summary"]
+                    assert "finding_summary" not in ctx
                 return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "No trustworthy conclusion about adjacency or isolation.",
                     "unresolved": goal["structural_unknowns"],
@@ -2571,7 +2569,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 stop = {
                     "reserve-diagnosis": "DIAGNOSIS_MODEL_CALL_RESERVED",
                     "deadline": "SCOPING_DEADLINE",
-                    "bad-relation": "SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT",
+                    "bad-relation": "SCOPING_INVALID_MODEL_OUTPUT",
                 }.get(mode)
                 if stop:
                     assert ctx.scoping_result.stop_reason == stop
@@ -2580,7 +2578,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 assert not ctx.scoping_result.relations
                 if mode == "advice-only":
                     assert ctx.scoping_result.summary.startswith("The link is reported")
-                    assert ctx.scoping_result.suggested_next_steps == ("Check an authorized LLDP snapshot.",)
+                    assert not ctx.scoping_result.suggested_next_steps
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(
@@ -2684,8 +2682,8 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             if role == "diagnosis.scoping":
                 ctx = payload["context_pack"]
                 assert "budget_stage" not in ctx
-                assert [row["ref"] for row in ctx["epistemic_state"]["hypotheses"]] == ["H1"]
-                assert payload["scoping_goal"].get("hypothesis_refs") == ["H1"]
+                assert "epistemic_state" not in ctx
+                assert "hypothesis_refs" not in payload["scoping_goal"]
                 identity = payload["delegation_id"]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1:
@@ -2703,7 +2701,6 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"read_network": read | {
                         "refresh_reason": "The original retained output failed integrity checks.",
-                        "hypothesis_refs": ["H1"],
                     }})
                 if len(invocations) == 1:
                     assert current == 3

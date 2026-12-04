@@ -177,7 +177,6 @@ async def run_diagnosis(
         discovery=discovery,
         interpreter=ObservationInterpreter(capabilities),
         skill_state=skill_state,
-        epistemic=EpistemicState(case_id=case.case_id),
         read_deadline=read_deadline,
         model_seconds=getattr(model, "remaining_seconds", lambda: None),
         allow_model_raw_output=allow_model_raw_output,
@@ -210,7 +209,7 @@ async def run_diagnosis(
             device for device in session.scope.observation_targets if session.case.task.can_read(device)
         )
 
-    progress.known_context = progress.trusted_context()
+    progress.known_context = progress.trusted_context(relations=projector.structural_projection(()))
 
     scoping_runner = ScopingRunner(
         session, projector, progress, read_coordinator, model, probe_gw,
@@ -231,9 +230,12 @@ async def run_diagnosis(
 
     failure_already_persisted = False
     try:
+        try:
+            await scoping_runner.initialize_scoping()
+        finally:
+            session.epistemic = EpistemicState(case_id=case.case_id)
         if session.access is not None:
             session.access.reasoning_graph = lambda refs: projector.reasoning_graph(refs=refs)
-        await scoping_runner.initialize_scoping()
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,

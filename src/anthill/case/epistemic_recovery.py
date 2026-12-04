@@ -37,6 +37,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.network.discovery_projection import visible_discoveries
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -540,11 +541,31 @@ def recover_epistemic_projection(
 
     state.refresh_question_answers(question_basis_current)
     summary = state.summary()
+    cited_discoveries = {
+        ref for row in summary.hypotheses for ref in row.basis_refs
+        if ref.startswith("discovery:")
+    }
+    current_discoveries = set()
+    if cited_discoveries and epochs is not None and epochs_known:
+        current_discoveries = {
+            row.ref for row in visible_discoveries(
+                tx.network_view(case_id).discoveries, tuple(observations.values()),
+                config_epoch=epochs.config_epoch, state_epoch=epochs.state_epoch,
+                active_evidence=active, devices=scope.observation_targets,
+                permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
+                permits_span=question_basis_current,
+                permits_window=lambda ref, digest: allow_raw and any(
+                    blob.stream == "stdout" and blob.digest == digest
+                    for blob in observations[ref].raw_output_refs
+                ),
+            )
+            if row.ref in cited_discoveries
+        }
     hypothesis_rows = []
     for row in summary.hypotheses:
         pins = dict(state._hypotheses[row.ref].current.interpretation_revisions)
         hypothesis_rows.append(project_hypothesis_basis(row, lambda ref, pins=pins: (
-            ref in current_findings
+            ref in current_findings or ref in current_discoveries
             or ((record := assessments.get(ref)) is not None
                 and (projected := projections.get(record.goal_id)) is not None
                 and ref in projected.applicable_assessment_refs)

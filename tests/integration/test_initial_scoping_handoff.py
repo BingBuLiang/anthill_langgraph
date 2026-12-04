@@ -98,16 +98,14 @@ class Model:
         result = proposal(payload) if callable(proposal) else proposal
         result = await result if isawaitable(result) else result
         if "kind" in result:
-            name = result["kind"].lower()
-            args = {key: value for key, value in result.items() if key != "kind"}
+            actions = [(result["kind"].lower(), {key: value for key, value in result.items() if key != "kind"})]
         else:
-            name, args = next(iter(result.items()))
-            if name == "inspect_evidence":
-                args = {"request": args}
+            actions = [(name, {"request": args} if name == "inspect_evidence" else args)
+                       for name, args in result.items()]
         return {"role": "assistant", "content": None, "tool_calls": [{
-            "id": f"call-{len(self.structured_turns)}", "type": "function",
-            "function": {"name": name, "arguments": dumps(args)},
-        }]}
+            "id": f"call-{len(self.structured_turns)}" if len(actions) == 1 else f"batch-{index}",
+            "type": "function", "function": {"name": name, "arguments": dumps(args)},
+        } for index, (name, args) in enumerate(actions)]}
 
     async def propose(self, role, instructions, payload, schema):
         self.roles.append(role)
@@ -233,10 +231,10 @@ def save_capture(path, model, result):
     )
 
 
-async def test_native_reuse_at_read_limit_and_reject_new_read(tmp_path, monkeypatch, fake_docker):
+async def test_read_limit_preserves_lookup_and_denies_acquisition(tmp_path, monkeypatch, fake_docker):
     def finish(payload):
         assert payload["remaining_network_reads"] == 0
-        assert payload["admission_feedback"]["code"] == "SCOPING_NETWORK_READ_LIMIT"
+        assert payload["admission_feedback"]["code"] == "TOOL_NOT_EXPOSED"
         return {"return_result": {"unresolved": ["Peer path"]}}
 
     different = {**BGP_READ, "scope": {"vrf": "other", "afi_safi": "ipv4"}}
@@ -245,7 +243,7 @@ async def test_native_reuse_at_read_limit_and_reject_new_read(tmp_path, monkeypa
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
                              limits=InitialScopingLimits(max_reads=1, max_no_progress=3))
     turns = event_rows(result, "scoping_turn")
-    assert [row["status"] for row in turns] == ["EXECUTED", "EXECUTED", "REJECTED", "ACCEPTED"]
+    assert [row["status"] for row in turns] == ["EXECUTED", "REJECTED", "REJECTED", "ACCEPTED"]
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
 
 
@@ -258,19 +256,15 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
         async def propose_tools(self, role, instructions, messages, tools):
             if role == "diagnosis.general":
                 return await super().propose_tools(role, instructions, messages, tools)
-            from json import loads
             self.messages.append((list(messages), tools))
-            payload = loads(messages[-1]["content"])
             if len(self.messages) == 1:
                 assert "read_network" in {item["function"]["name"] for item in tools}
                 name, args = "read_network", BGP_READ
             else:
                 assert messages[-2]["role"] == "tool"
                 assert messages[-2]["tool_call_id"] == "call-1"
-                evidence = payload["context_pack"]["evidence_summary"][0]
                 name, args = "return_result", {
                     "summary": "A peer was observed.",
-                    "evidence_refs": [evidence["evidence_id"]],
                     "unresolved": ["Peer path remains unknown."],
                 }
             return {"role": "assistant", "content": None, "reasoning_content": "reasoning",
@@ -292,8 +286,6 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
         return {
             "return_result": {
                 "summary": "CE's BGP summary identifies a peer at 192.0.2.2.",
-                "evidence_refs": [evidence["evidence_id"]],
-                "observation_refs": [evidence["observation_id"]],
                 "unresolved": ["Whether the peer exchanged a route covering 203.0.113.78."],
             }
         }
@@ -386,27 +378,26 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     def finish(payload):
         span = model.tool_feedback["span"]["span_id"]
         return {
+            "submit_discovery_update": {
+                "objects": [{
+                    "ref": "local:interface",
+                    "identity": {"object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"}},
+                    "basis_refs": [span],
+                }],
+                "candidates": [{
+                    "statement": "CE's OSPF peer may depend on the local eth0 segment.",
+                    "object_refs": ["local:interface"], "basis_refs": [span],
+                    "uncertainty": "Confirm the peer's identity independently.",
+                }],
+                "leads": [{
+                    "statement": "Check the peer-side OSPF state.",
+                    "object_refs": ["local:interface"], "basis_refs": [span],
+                }],
+            },
             "return_result": {
                 "summary": "CE reports OSPF peer 10.0.0.2 in Init/DROther on eth0.",
-                "suggested_next_steps": ["Check the peer-side OSPF state."],
                 "unresolved": ["Peer-side state and intended parameters."],
-                "candidates": [
-                    {
-                        "source_object": {
-                            "object_type": "INTERFACE",
-                            "identity": {
-                                "device": "CE",
-                                "name": "eth0",
-                            },
-                        },
-                        "target_object": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
-                        "relation_type": "OSPF_PEER_LEAD",
-                        "interpretation": "The local OSPF peer may correspond to ISP.",
-                        "conditions": ["Confirm the peer's identity independently."],
-                        "span_refs": [span],
-                    }
-                ],
-            }
+            },
         }
 
     def load_adjacency(payload):
@@ -447,20 +438,22 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         for row in pack["skill_catalog"]
     )
     assert not pack["network_context"]["relevant_relations"]
-    assert "OSPF_PEER_LEAD" in dumps(pack["network_context"]["relation_groups"])
+    discoveries = pack["network_context"]["discoveries"]
+    [candidate] = [row for row in discoveries if row["kind"] == "CANDIDATE"]
+    assert candidate["authority"] == "EXPLORATORY"
+    assert next(row for row in discoveries if row["kind"] == "LEAD")["content"]["statement"] == (
+        "Check the peer-side OSPF state."
+    )
     assert pack["scoping_result"]["unresolved"]
     assert pack["scoping_result"]["outcome"] == "PARTIAL"
     assert pack["scoping_result"]["summary"].startswith("CE reports OSPF peer")
-    assert pack["scoping_result"]["suggested_next_steps"] == ["Check the peer-side OSPF state."]
     assert "candidates" not in pack["scoping_result"]
-    [delivery] = event_rows(result, "scoping_diagnosis_context")
-    [candidate_id] = delivery["candidate_refs"]
-    from anthill.contracts.scoping import result_candidates
     with SQLiteDomainStore(tmp_path / "case.db").transaction(write=False) as tx:
         [returned] = tx.scoping_results(result.case_id)
-        [(saved_id, candidate)] = result_candidates(returned)
-    assert saved_id == candidate_id
-    assert list(candidate.span_refs) == delivery["span_refs"]
+        assert candidate["ref"] in returned.discovery_refs
+        [stored_candidate] = [row for row in tx.network_view(result.case_id).discoveries
+                              if row.kind == "CANDIDATE"]
+        assert [source.ref for source in stored_candidate.sources] == list(returned.span_refs)
     deliveries = event_rows(result, "evidence_window_delivered")
     child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
@@ -593,7 +586,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     )
     assert not any("exec" in row for row in fake_docker.calls())
     assert (
-        event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_INVALID_OBSERVATION_REF"
+        event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_INVALID_MODEL_OUTPUT"
     )
     assert not model.first_gda["context_pack"].get("observation_summary")
     with store.transaction(write=False) as tx:
@@ -817,7 +810,7 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
     model = FailingModel([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=0),
+        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=len(RAW.encode())),
         expected_status=CaseStatus.FAILED,
     )
     assert not event_rows(result, "evidence_window_delivered")
@@ -853,7 +846,7 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
     _, _, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=0),
+        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=len(RAW.encode())),
     )
     assert len(checked) == 1
     assert checked[0][0]["status"] == "REJECTED"
@@ -960,9 +953,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         }
 
     def stop(payload):
-        assert model.tool_feedback["code"] == (
-            "MODEL_RAW_BYTES_EXHAUSTED"
-        )
+        assert model.tool_feedback["code"] in {"MODEL_RAW_BYTES_EXHAUSTED", "ALREADY_IN_CONTEXT"}
         return {"return_result": {"summary": "Raw budget reached.", "unresolved": ["Peer state"]}}
 
     def general_read(payload):
@@ -992,81 +983,49 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_raw_bytes=0),
+        limits=InitialScopingLimits(max_raw_bytes=len(RAW.encode())),
     )
     assert model.first_gda["context_pack"]["evidence_summary"]
     assert "evidence_access_feedback" not in model.first_gda["context_pack"]
-    assert "MODEL_RAW_BYTES" not in event_rows(result, "scoping_result")[0]["budget_used"]
+    assert event_rows(result, "scoping_result")[0]["budget_used"]["MODEL_RAW_BYTES"] == len(RAW.encode())
     deliveries = event_rows(result, "evidence_window_delivered")
-    assert len(deliveries) == 2  # automatic handoff and explicit GDA read
-    assert all(row["actor"].startswith("diagnosis.general:") for row in deliveries)
+    [child] = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
+    gda = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    assert len(gda) == 2
+    assert all(row["receipt_id"] != child["receipt_id"] for row in gda)
 
 
-@pytest.mark.parametrize("basis", ["candidate", "observation", "advice"])
-async def test_zero_remaining_reads_projects_each_scoping_return(
-    tmp_path, monkeypatch, fake_docker, basis,
+async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_source(
+    tmp_path, monkeypatch, fake_docker,
 ):
-    original_discover = VerificationCaseApplication._discover
-
-    async def discover_then_exhaust(self, **kwargs):
-        discovery = await original_discover(self, **kwargs)
-        budget = kwargs["budget"]
-        request = {BudgetResource.NETWORK_READ: budget.available(BudgetResource.NETWORK_READ)}
-        budget.reserve("fixture:prior-case-reads", request)
-        budget.commit("fixture:prior-case-reads", request)
-        return discovery
-
-    monkeypatch.setattr(VerificationCaseApplication, "_discover", discover_then_exhaust)
+    identity = {"object_type": "DEVICE", "identity": {"device": "CE"}}
 
     def submit_invalid(payload):
         assert payload["remaining_network_reads"] == 0
-        assert payload["context_pack"]["remaining_budget"]["NETWORK_READ"] == 0
-        assert payload["context_pack"]["authorized_investigation"][
-            "network_read_operations_by_device"
-        ] == {"CE": [READ_BGP_PEER_STATUS]}
-        return {"return_result": {
-            "summary": "A return with fabricated references is rejected.",
-            "evidence_refs": ["ev:invalid"],
-            "observation_refs": ["obs:invalid"],
-            "unresolved": ["Which peer?"],
-        }}
+        return {"submit_discovery_update": {"objects": [{
+            "identity": identity, "basis_refs": ["ev:invalid"],
+        }]}}
 
     def submit_corrected(payload):
-        feedback = payload["admission_feedback"]
-        assert [row["invalid_refs"] for row in feedback["issues"]] == [
-            ["ev:invalid"], ["obs:invalid"],
-        ]
+        assert payload["admission_feedback"]["code"] == "DISCOVERY_SOURCE_UNAVAILABLE"
         [evidence] = payload["context_pack"]["evidence_summary"]
-        response = {
-            "summary": "CE investigation handoff.",
-            "suggested_next_steps": ["Verify the direction of route exchange."],
-            "unresolved": [],
+        return {
+            "submit_discovery_update": {"objects": [{
+                "identity": identity, "basis_refs": [evidence["evidence_id"]],
+            }]},
+            "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
         }
-        if basis == "candidate":
-            response["candidates"] = [{
-                "source_object": {"object_type": "DEVICE", "identity": {"device": "CE"}},
-                "target_object": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
-                "relation_type": "CE_PEER_CANDIDATE",
-                "interpretation": "The local peer may correspond to ISP.",
-                "conditions": ["Confirm device identity."],
-                "evidence_refs": [evidence["evidence_id"]],
-            }]
-        elif basis == "observation":
-            response["observation_refs"] = [evidence["observation_id"]]
-        return {"return_result": response}
 
     model = Model([submit_invalid, submit_corrected], interpret_domains=("bgp",), context_needs=({
         "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
         "question": "Which BGP peers does CE report?", "purpose": "Identify peer leads.",
         "related_object_hints": ["CE"], "related_symptom_indices": [0],
     },))
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=4)
-    [committed] = event_rows(result, "scoping_result")
-    assert committed["physical_reads"] == 0
-    assert committed["outcome"] == ("BLOCKED" if basis == "advice" else "ANSWERED")
-    delivered = model.first_gda["context_pack"]["scoping_result"]
-    assert delivered["summary"] == "CE investigation handoff."
-    assert delivered["suggested_next_steps"] == ["Verify the direction of route exchange."]
-    [handoff] = event_rows(result, "scoping_diagnosis_context")
-    assert bool(handoff["candidate_refs"]) == (basis == "candidate")
-    assert bool(handoff["observation_refs"]) == (basis == "observation")
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=4)
+    [committed] = event_rows(result, "scoping_discovery_committed")
+    [handoff] = event_rows(result, "scoping_result")
+    assert handoff["physical_reads"] == 0
+    assert handoff["discovery_refs"] == committed["committed_refs"]
+    assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "CE investigation handoff."
+    with store.transaction(write=False) as tx:
+        assert len(tx.network_view(result.case_id).discoveries) == 1

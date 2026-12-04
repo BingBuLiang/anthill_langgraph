@@ -29,6 +29,7 @@ from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import NetworkRelation
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
 from anthill.contracts.scoping import RelationApplicability, ScopingResult, StructuralRelationGroup
+from anthill.contracts.scoping_discovery import DiscoveryRecord
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -97,6 +98,8 @@ class PackNetworkContext(StrictModel):
     relation_groups: tuple[StructuralRelationGroup, ...] = ()
     omitted_groups: int = 0
     omitted_relevant_conflict_groups: int = 0
+    discoveries: tuple[DiscoveryRecord, ...] = ()
+    omitted_discoveries: int = 0
 
 
 class PackContextNeeds(StrictModel):

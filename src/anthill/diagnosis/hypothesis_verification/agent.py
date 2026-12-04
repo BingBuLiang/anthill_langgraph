@@ -735,6 +735,9 @@ class HypothesisVerificationAgent:
                                 "limitations": report.limitations,
                                 "relation_refs": [row.relation_id for row in report.relations],
                                 "candidate_refs": [ref for ref, _ in result_candidates(report)],
+                                "discovery_refs": report.discovery_refs,
+                                "unresolved_need_refs": report.unresolved_need_refs,
+                                "observation_refs": report.observation_refs,
                             }
                         continue
 

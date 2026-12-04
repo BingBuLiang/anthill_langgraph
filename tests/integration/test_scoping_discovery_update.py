@@ -1,0 +1,518 @@
+"""Scoping cognition through native SDK requests, replay, and SQLite."""
+
+import json
+from sqlite3 import OperationalError
+
+import pytest
+import test_runtime_p01 as runtime_fixture
+from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+
+from anthill.case.application import VerificationCaseApplication
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.network import READ_CLI
+from anthill.network.environment import LabEnvironment
+
+
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, monkeypatch, fail_write):
+    """Keep independently sourced same-name interfaces and hand them to GDA."""
+    scoping_requests = []
+    scoping_request_bytes = []
+    gda_requests = []
+    windows = {}
+    delta = {}
+    state = {"write_failed": False}
+    write = DomainTransaction.append_topology_discoveries
+    current_epistemic = DiagnosisContextProjector.current_epistemic
+    original_replay = runtime_fixture._fake_docker
+
+    def replay(*args, **kwargs):
+        path = original_replay(*args, **kwargs)
+        path.write_text(path.read_text().replace(
+            "        sys.stdout.write(CE_IF)\n",
+            "        lan = {'address': '192.0.2.20/24' if args[1] == 'f' * 64 else '192.0.2.10/24',\n"
+            "               'configuredMtu': 1500, 'operationalMtu': 1450 if args[1] == 'f' * 64 else 1400}\n"
+            "        sys.stdout.write(json.dumps({'interfaces': {'eth0': lan}}))\n",
+        ))
+        return path
+
+    monkeypatch.setattr(runtime_fixture, "_fake_docker", replay)
+
+    def deny_scoping_causal_projection(projector):
+        assert (gda_requests or state.get("scoping_finished")
+                or any(row["kind"] == "scoping_result" for row in projector.session.trace.events)), (
+            "Scoping projected causal state"
+        )
+        return current_epistemic(projector)
+
+    monkeypatch.setattr(DiagnosisContextProjector, "current_epistemic", deny_scoping_causal_projection)
+
+    def fail_once(tx, *args, **kwargs):
+        write(tx, *args, **kwargs)
+        if not state["write_failed"]:
+            state["write_failed"] = True
+            raise OperationalError("injected failure after discovery INSERT")
+
+    if fail_write:
+        monkeypatch.setattr(DomainTransaction, "append_topology_discoveries", fail_once)
+
+    def provider(request):
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING | {
+                "scope_prior": {"observation_targets": ["CE", "ISP"]},
+            })
+        payload = json.loads(messages[-1]["content"])
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            gda_requests.append(wire)
+            pack = payload["context_pack"]
+            handoff = pack["scoping_result"]
+            assert handoff["outcome"] == "PARTIAL" and handoff["stop_reason"] == "SCOPING_MODEL_TURN_LIMIT"
+            assert len(handoff["discovery_refs"]) == 11 and handoff["unresolved_need_refs"]
+            assert {row["ref"] for row in pack["network_context"]["discoveries"]} == set(
+                handoff["discovery_refs"]
+            )
+            assert len(payload["previously_delivered_windows"]) == 2
+            assert pack["network_context"]["relevant_relations"] == []
+            return tools_reply("abstain", {"reason": "The far-end dependency remains unverified."})
+
+        scoping_requests.append(wire)
+        scoping_request_bytes.append(len(request.content))
+        tools = {row["function"]["name"]: row["function"]["parameters"] for row in wire["tools"]}
+        assert not {"get_reasoning_graph", "verify_open", "conclude"} & tools.keys()
+        assert "get_reasoning_graph" not in json.dumps(tools)
+        assert "hypothesis_refs" not in json.dumps(tools)
+        assert "epistemic_state" not in payload["context_pack"]
+        for message in messages:
+            if message["role"] == "tool":
+                feedback = json.loads(message["content"]).get("evidence_access_feedback", {})
+                for window in feedback.get("windows", []):
+                    windows[window["device"]] = window
+        turn = len(scoping_requests)
+        if turn <= 2:
+            return tools_reply("read_cli", {
+                "device": "CE" if turn == 1 else "ISP",
+                "command": "show interface brief",
+                "purpose": "Locate local interface state",
+            })
+        if turn == 3:
+            assert windows.keys() == {"CE", "ISP"}
+            assert payload["progress"]["new_observations"] == 1
+            addresses = {
+                device: json.loads(window["text"])["interfaces"]["eth0"]
+                for device, window in windows.items()
+            }
+            assert addresses["CE"]["address"] != addresses["ISP"]["address"]
+            delta.update({
+                "objects": [{
+                    "ref": f"local:{device}",
+                    "identity": {"object_type": "INTERFACE", "identity": {"device": device, "name": "eth0"}},
+                    "basis_refs": [window["receipt_id"]],
+                    "attributes": [
+                        {"name": "address", "value": addresses[device]["address"], "modality": "CONFIGURED",
+                         "derivation": "EXTRACTED", "basis_refs": [window["receipt_id"]]},
+                        {"name": "mtu", "value": addresses[device]["configuredMtu"], "modality": "CONFIGURED",
+                         "derivation": "EXTRACTED", "basis_refs": [window["receipt_id"]]},
+                        {"name": "mtu", "value": addresses[device]["operationalMtu"], "modality": "OPERATIONAL",
+                         "derivation": "EXTRACTED", "basis_refs": [window["receipt_id"]]},
+                    ],
+                } for device, window in windows.items()],
+                "relations": [{
+                    "source": "local:CE", "target": "local:ISP", "relation_type": "PHYSICAL_LINK",
+                    "basis_refs": [window["receipt_id"] for window in windows.values()],
+                }],
+                "candidates": [{
+                    "ref": "local:dependency", "object_refs": ["local:CE", "local:ISP"],
+                    "statement": "A vendor-specific forwarding dependency may connect the segments.",
+                    "basis_refs": [window["receipt_id"] for window in windows.values()],
+                }],
+                "leads": [{
+                    "object_refs": ["local:CE"], "basis_refs": [windows["CE"]["receipt_id"]],
+                    "discovery_refs": ["local:dependency"],
+                    "statement": "Check the dependency with far-end material.",
+                }],
+                "context_need_updates": [{
+                    "ref": "local:need", "kind": "LOGICAL_RELATION",
+                    "question": "Which logical attachment joins the segments?",
+                    "purpose": "Localize the observed dependency.", "related_symptom_indices": [0],
+                    "object_refs": ["local:CE", "local:ISP"],
+                }],
+            })
+        else:
+            assert fail_write and turn in {4, 5}
+            assert payload["admission_feedback"]["code"] == (
+                "DISCOVERY_SOURCE_OBJECT_MISMATCH" if turn == 4 else "DISCOVERY_COMMIT_REJECTED"
+            )
+            rejected = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            assert all(row.get("code") == "SCOPING_DISCOVERY_UPDATE_REJECTED"
+                       for row in rejected[1:])
+            assert not payload["context_pack"]["network_context"].get("discoveries")
+        # Place cognition last on the wire. The Host commits it before either lookup.
+        state["scoping_finished"] = not fail_write or turn == 5
+        proposed = delta
+        if fail_write and turn == 3:
+            proposed = delta | {"objects": [
+                delta["objects"][0] | {"basis_refs": [windows["ISP"]["receipt_id"]]},
+                delta["objects"][1],
+            ]}
+        return tools_reply("query_topology", {"mode": "GET_RELATIONS"},
+                           ("inspect_evidence", {"request": {"operation": "list_observations"}}),
+                           ("submit_discovery_update", proposed))
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
+        initial_scoping=InitialScopingLimits(
+            max_turns=5 if fail_write else 3, max_no_progress=3 if fail_write else 2,
+        ),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    [commit] = events(result, "scoping_discovery_committed")
+    assert commit["network_revision"] == 1
+    assert set(commit["refs"]) == {"local:CE", "local:ISP", "local:dependency", "local:need"}
+    assert len(set(commit["refs"].values())) == 4
+    assert commit["refs"]["local:CE"].startswith("obj:")
+    assert commit["refs"]["local:ISP"].startswith("obj:")
+    final_invocation = events(result, "scoping_result")[0]["delegation_id"] + (
+        ":5" if fail_write else ":3"
+    )
+    paired = [row for row in events(result, "scoping_tool_result") if row["invocation"] == final_invocation]
+    assert [(row["tool_call_id"], row["status"]) for row in paired] == [
+        ("call-2", "COMMITTED"), ("call-0", "EXECUTED"), ("call-1", "EXECUTED"),
+    ]
+    assert not events(result, "topology_delivered")  # no next Scoping response to confirm the lookup
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        view = tx.network_view(result.case_id)
+        assert not view.relations
+        assert len(view.discoveries) == 11
+        assert {row.objects[0].identity["device"] for row in view.discoveries if row.kind == "ATTRIBUTE"} == {
+            "CE", "ISP",
+        }
+        assert len(tx.observations(result.case_id)) == 2
+        assert {
+            (row.objects[0].identity["device"], row.content["modality"], row.content["value"])
+            for row in view.discoveries if row.kind == "ATTRIBUTE" and row.content["name"] == "mtu"
+        } == {
+            ("CE", "CONFIGURED", 1500), ("CE", "OPERATIONAL", 1400),
+            ("ISP", "CONFIGURED", 1500), ("ISP", "OPERATIONAL", 1450),
+        }
+        assert tx.context(result.case_id).open_needs
+        assert not tx.findings(result.case_id)
+        assert tx.budget(result.case_id, "VERIFICATION")[1].used[BudgetResource.NETWORK_READ] == 2
+    deliveries = events(result, "evidence_window_delivered")
+    child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
+    gda = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
+    assert {row["observation_id"] for row in child} == {row["observation_id"] for row in gda}
+    assert not {row["receipt_id"] for row in child} & {row["receipt_id"] for row in gda}
+    [stopped] = events(result, "diagnosis_stopped")
+    assert not {row["observation_id"] for row in child} & {
+        node["id"] for node in stopped["explanation_graph"]["nodes"]
+    }
+    (tmp_path / "scoping-proof.json").write_text(json.dumps({
+        "scoping_requests": scoping_requests,
+        "scoping_request_bytes": scoping_request_bytes,
+        "gda_requests": gda_requests,
+        "commits": events(result, "scoping_discovery_committed"),
+        "discoveries": [row.model_dump(mode="json") for row in view.discoveries],
+        "scoping_result": events(result, "scoping_result"),
+        "delivery": deliveries,
+        "dispatch": events(result, "evidence_working_set_dispatched"),
+        "tool_results": events(result, "scoping_tool_result"),
+    }, ensure_ascii=False, indent=2))
+
+
+@pytest.mark.parametrize("invalid", ["future-source", "unbound-object", "unsupported-absence"])
+async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, monkeypatch, invalid):
+    """A versioned discovery can inform a hypothesis without supporting a causal claim."""
+    scoping = general = 0
+    requests = []
+    first_delta = {}
+    refs = {}
+
+    def provider(request):
+        nonlocal scoping, general
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        requests.append(wire)
+        payload = json.loads(messages[-1]["content"])
+        pack = payload["context_pack"]
+        if messages[0]["content"].startswith("# Scoping Agent"):
+            scoping += 1
+            if scoping == 1:
+                return tools_reply("read_network", {
+                    "device": "CE", "operation": "READ_BGP_PEER_STATUS",
+                    "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Observe peer state",
+                })
+            if scoping == 2:
+                peer_list = next(row for row in pack["evidence_summary"] if row["fact"].get("peers"))
+                refs["evidence"] = peer_list["evidence_id"]
+                first_delta.update({
+                    "objects": [{
+                        "ref": "local:peer", "basis_refs": [refs["evidence"]],
+                        "identity": {"object_type": "BGP_PEER", "identity": {
+                            "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
+                        }},
+                    }],
+                    "candidates": [
+                        {"ref": "local:candidate", "statement": "The local list identifies 192.0.2.6.",
+                         "object_refs": ["local:peer"], "basis_refs": [refs["evidence"]]},
+                        {"ref": "local:absence", "statement": "The inventory lists no second peer in this VRF and family.",
+                         "polarity": "SCOPED_ABSENCE", "coverage_domain": peer_list["coverage"]["domain"],
+                         "object_refs": ["local:peer"], "basis_refs": [refs["evidence"]]},
+                        {"statement": "The list does not say which peer supplied the route.",
+                         "polarity": "NOT_OBSERVED", "object_refs": ["local:peer"],
+                         "basis_refs": [refs["evidence"]]},
+                        {"statement": "The reported session is not down.",
+                         "polarity": "EXPLICIT_NEGATION", "object_refs": ["local:peer"],
+                         "basis_refs": [refs["evidence"]]},
+                    ],
+                    "leads": [{
+                        "ref": "local:peer-lead", "statement": "Investigate the peer's route dependencies.",
+                        "object_refs": ["local:peer"], "basis_refs": [refs["evidence"]],
+                    }],
+                    "context_need_updates": [
+                        {"ref": "local:need", "kind": "LOGICAL_RELATION",
+                         "question": "Which peer supplies this route?", "purpose": "Find the upstream dependency.",
+                         "object_refs": ["local:peer"], "related_symptom_indices": [0]},
+                        {"ref": "local:inventory-need", "kind": "PROTOCOL_CONTEXT",
+                         "question": "Which peer is reported?", "purpose": "Identify the adjacent session.",
+                         "object_refs": ["local:peer"], "related_symptom_indices": [0]},
+                        {"need_ref": "local:inventory-need", "discovery_refs": ["local:candidate"],
+                         "answer": "The observed peer is 192.0.2.6.", "completeness": "ANSWERED"},
+                    ],
+                })
+                return tools_reply("submit_discovery_update", first_delta)
+            replies = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            if scoping == 3:
+                refs.update(replies[-1]["refs"])
+                assert refs["local:inventory-need"] in {
+                    row["need_id"] for row in pack["context_needs"].get("resolved", [])
+                }, (pack["context_needs"], pack["network_context"].get("discoveries"))
+                assert {"SCOPED_ABSENCE", "NOT_OBSERVED", "EXPLICIT_NEGATION"} <= {
+                    row["content"].get("polarity") for row in pack["network_context"]["discoveries"]
+                    if row["kind"] == "CANDIDATE"
+                }
+                return tools_reply("submit_discovery_update", first_delta)
+            if scoping == 4:
+                assert replies[-1]["status"] == "NO_CHANGE"
+                candidate = {
+                    "statement": "No backup path appears in the current material.",
+                    "object_refs": [refs["local:peer"]],
+                    "basis_refs": [refs["evidence"]],
+                }
+                if invalid == "future-source":
+                    candidate["basis_refs"] = ["obs:not-yet-collected"]
+                elif invalid == "unbound-object":
+                    candidate["object_refs"] = ["local:missing"]
+                else:
+                    candidate["polarity"] = "SCOPED_ABSENCE"
+                    candidate["coverage_domain"] = "routing-path-inventory"
+                return tools_reply("submit_discovery_update", {"candidates": [candidate]},
+                                   ("query_topology", {"mode": "LIST_DEVICES"}))
+            if scoping == 5:
+                assert payload["admission_feedback"]["code"] == {
+                    "future-source": "DISCOVERY_SOURCE_UNAVAILABLE",
+                    "unbound-object": "DISCOVERY_OBJECT_REF_UNAVAILABLE",
+                    "unsupported-absence": "DISCOVERY_ABSENCE_REQUIRES_SEMANTIC_COVERAGE",
+                }[invalid]
+                assert replies[-1]["code"] == "SCOPING_DISCOVERY_UPDATE_REJECTED"
+                return tools_reply("submit_discovery_update", {
+                    "candidates": [{
+                        "ref": "local:replacement", "statement": "Peer adjacency is known; source of the route is open.",
+                        "object_refs": [refs["local:peer"]], "basis_refs": [refs["evidence"]],
+                        "revises": refs["local:candidate"],
+                        "revision_reason": "A neighbor listing does not establish route provenance.",
+                    }, {
+                        "statement": "Withdraw the inventory absence assertion.",
+                        "object_refs": [refs["local:peer"]], "basis_refs": [refs["evidence"]],
+                        "revises": refs["local:absence"],
+                        "revision_reason": "The assignment only needs the observed peer.",
+                        "withdraw": True,
+                    }],
+                    "context_need_updates": [{
+                        "need_ref": refs["local:need"], "discovery_refs": ["local:replacement"],
+                        "answer": "The peer is known. The selected route source remains unknown.",
+                        "completeness": "PARTIAL",
+                    }],
+                })
+            refs.update(replies[-1]["refs"])
+            visible = {row["ref"] for row in pack["network_context"]["discoveries"]}
+            assert refs["local:candidate"] not in visible and refs["local:absence"] not in visible
+            assert refs["local:inventory-need"] in {
+                row["need_id"] for row in pack["context_needs"]["open"]
+            }
+            return tools_reply("return_result", {"unresolved": ["Route source"]})
+
+        general += 1
+        if general == 1:
+            assert pack["network_context"]["relevant_relations"]
+            assert any(row["ref"] == refs["local:replacement"] for row in pack["network_context"]["discoveries"])
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": "local:upstream", "mechanism": "The peer session may be down.",
+                "rationale": "Check whether the session is available to carry routes.",
+                "basis_refs": [refs["local:replacement"]],
+            }]})
+        [hypothesis] = pack["epistemic_state"]["hypotheses"]
+        assert hypothesis["basis_refs"] == [refs["local:replacement"]]
+        if general == 2:
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": hypothesis["ref"], "evidence_assessment": "SUPPORTED",
+                "supports": [{"meaning": "A discovery was recorded.", "basis_ids": [refs["local:replacement"]]}],
+            }]})
+        if general == 3:
+            assert "NO_DIRECTIONAL_BASIS" in json.dumps(payload["admission_feedback"])
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": hypothesis["ref"], "evidence_assessment": "REFUTED",
+                "conflicts": [{"meaning": "The current neighbor listing reports Established.",
+                               "basis_ids": [refs["evidence"]]}],
+            }]})
+        assert hypothesis["evidence_assessment"] == "REFUTED"
+        if general == 4:
+            return tools_reply("query_topology", {
+                "mode": "GET_RELATION_DETAIL", "relation_ref": refs["local:peer-lead"],
+            })
+        [lead] = pack["evidence_access_feedback"]["discoveries"]
+        assert lead["ref"] == refs["local:peer-lead"] and lead["current"] is True
+        return tools_reply("abstain", {"reason": "Route provenance requires independent evidence."})
+
+    failures = []
+
+    def traced_provider(request):
+        try:
+            return provider(request)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, traced_provider, initial_scoping=InitialScopingLimits(max_no_progress=3),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+        extra_operations=("READ_BGP_PEER_STATUS",), bgp_summary={
+            "vrfName": "default", "totalPeers": 1, "displayedPeers": 1, "as": 65000,
+            "routerId": "192.0.2.5",
+            "peers": {"192.0.2.6": {"remoteAs": 65001, "state": "Established"}},
+        },
+    )
+    if failures:
+        raise failures[0]
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert (scoping, general) == (6, 5)
+    commits = events(result, "scoping_discovery_committed")
+    assert len(commits) == 2 and commits[1]["network_revision"] == commits[0]["network_revision"] + 1
+    [handoff] = events(result, "scoping_result")
+    assert refs["local:need"] in handoff["unresolved_need_refs"]
+    assert handoff["physical_reads"] == 1
+    with store.transaction(write=False) as tx:
+        view = tx.network_view(result.case_id)
+        assert len(view.discoveries) == 10
+        successor = next(row for row in view.discoveries if row.ref == refs["local:replacement"])
+        assert successor.revises == refs["local:candidate"]
+        assert any(row.ref == successor.revises for row in view.discoveries)
+        assert any(row.withdrawn and row.revises == refs["local:absence"] for row in view.discoveries)
+        [observation] = tx.observations(result.case_id)
+    epochs = ContextEpochs(
+        config_epoch=observation.payload["config_epoch"],
+        state_epoch=observation.payload["state_epoch"],
+    )
+    restarted = VerificationCaseApplication(
+        environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
+                                   docker_cli="/unavailable-device-transport"),
+        domain_store=SQLiteDomainStore(store.path), allow_model_raw_output=True,
+    )
+    current = await restarted.recover_diagnosis(result.case_id, current_epochs=epochs)
+    stale = await restarted.recover_diagnosis(
+        result.case_id, current_epochs=epochs.model_copy(update={"state_epoch": "new-epoch"}),
+    )
+    assert current["current_epistemic"]["epistemic_state"]["hypotheses"][0]["basis_refs"] == [
+        successor.ref,
+    ]
+    assert stale["current_epistemic"]["epistemic_state"]["hypotheses"][0]["basis_refs"] == []
+    (tmp_path / "normalized-proof.json").write_text(json.dumps({
+        "requests": requests, "commits": commits, "handoff": handoff,
+        "discoveries": [row.model_dump(mode="json") for row in view.discoveries],
+    }, ensure_ascii=False, indent=2))
+
+
+@pytest.mark.parametrize("fault", ["retry-503", "cancel"])
+async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
+    from asyncio import CancelledError
+
+    import httpx
+
+    scoping = 0
+    retry_window = None
+    captured = []
+
+    def provider(request):
+        nonlocal scoping, retry_window
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            return tools_reply("abstain", {"reason": "The downstream path remains open."})
+        captured.append(wire)
+        scoping += 1
+        if scoping == 1:
+            return tools_reply("read_cli", {
+                "device": "CE", "command": "show interface brief", "purpose": "Observe local attachment",
+            })
+        if scoping == 3 and fault == "cancel":
+            raise CancelledError
+        [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+        [window] = tool["evidence_access_feedback"]["windows"]
+        if fault == "retry-503" and scoping == 2:
+            retry_window = window
+            return httpx.Response(503, json={"error": {"message": "temporary test failure"}})
+        if fault == "retry-503":
+            assert window == retry_window
+        update = {"objects": [{
+            "identity": {"object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"}},
+            "basis_refs": [window["receipt_id"]],
+        }]}
+        if fault == "cancel":
+            return tools_reply("submit_discovery_update", update)
+        return tools_reply("submit_discovery_update", update, ("return_result", {
+            "unresolved": ["Which downstream path uses the interface?"],
+        }))
+
+    options = {
+        "initial_scoping": InitialScopingLimits(max_turns=4), "operations": {READ_CLI},
+        "quotas": {BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    }
+    if fault == "cancel":
+        with pytest.raises(CancelledError):
+            await run_case(tmp_path, monkeypatch, provider, **options)
+        store = SQLiteDomainStore(tmp_path / "p01.db")
+        with store.transaction(write=False) as tx:
+            assert len(tx.network_view("case:p01").discoveries) == 1
+            assert len(tx.observations("case:p01")) == 1
+            trace = tx.diagnosis_events("case:p01")
+        assert any(row["kind"] == "scoping_interrupted" for row in trace)
+        assert not any(row["kind"] == "scoping_result" for row in trace)
+    else:
+        result, _ = await run_case(tmp_path, monkeypatch, provider, **options)
+        assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+        [handoff] = events(result, "scoping_result")
+        assert handoff["model_calls"] == 3 and handoff["physical_reads"] == 1
+        width = len(retry_window["text"].encode())
+        assert handoff["budget_used"]["MODEL_RAW_BYTES"] == 2 * width
+        windows = events(result, "evidence_window_delivered")
+        [confirmation] = [row for row in windows if row["actor"].startswith("diagnosis.scoping:")]
+        assert confirmation["receipt_id"] == retry_window["receipt_id"]
+        trace = result.diagnosis_trace
+    assert scoping == 3
+    (tmp_path / "transport-proof.json").write_text(json.dumps({
+        "fault": fault, "requests": captured,
+        "trace": [row for row in trace if row["kind"] in {
+            "scoping_interrupted", "scoping_discovery_committed", "scoping_result",
+            "evidence_window_delivered", "evidence_working_set_dispatched", "llm_finished",
+        }],
+    }, ensure_ascii=False, indent=2))

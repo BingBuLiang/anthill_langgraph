@@ -1191,6 +1191,10 @@ class TurnAdmissionService:
                 interpretation_refs = self._validate_interpretation_delta(turn, context, revision)
                 records, _ = self.projector.assessment_records(session.completed_assessments.values())
                 neutral_claim_refs = frozenset(records.keys() & session.delivered_claims)
+                neutral_claim_refs |= frozenset(
+                    row.ref for row in self.projector.structural_projection(()).discoveries
+                    if row.ref in session.delivered_structure
+                )
             turn = _bind_hypothesis_updates(
                 turn,
                 previous_snapshots,
@@ -1889,6 +1893,14 @@ class TurnAdmissionService:
         neutral: bool = False,
     ) -> None:
         session = self.session
+        if ref.startswith("discovery:"):
+            if not neutral:
+                raise ReferenceIssue("STRUCTURE", "NO_DIRECTIONAL_BASIS", field, ref)
+            if ref not in session.delivered_structure or not any(
+                row.ref == ref for row in self.projector.structural_projection(()).discoveries
+            ):
+                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+            return
         if ref.startswith("span:"):
             if session.access is None:
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
@@ -2038,6 +2050,11 @@ class TurnAdmissionService:
         session = self.session
         wire = payload.get("context_pack", {})
         feedback = wire.get("evidence_access_feedback")
+        network = wire.get("network_context", {})
+        session.delivered_structure.update(
+            row["ref"] for row in network.get("discoveries", [])
+            if isinstance(row, dict) and isinstance(row.get("ref"), str)
+        )
         if (
             self.projector.general_scoping is not None
             and (wire.get("scoping_result") or {}).get("delegation_id")
@@ -2056,6 +2073,7 @@ class TurnAdmissionService:
                         row.relation_id for row in self.projector.general_scoping.relations
                     ],
                     "candidate_refs": list(self.projector.general_scoping_candidates),
+                    "discovery_refs": (wire.get("scoping_result") or {}).get("discovery_refs", []),
                     "observation_refs": list(self.projector.general_scoping.observation_refs),
                     "evidence_refs": list(self.projector.general_scoping.evidence_refs),
                     "span_refs": list(self.projector.general_scoping.span_refs),
@@ -2096,6 +2114,13 @@ class TurnAdmissionService:
                             for window in item.get("windows", [])),
             ])
             self.handoff_states.clear()
+        session.delivered_structure.update(
+            row["ref"]
+            for item in delivered_feedback
+            if isinstance(item, dict) and item.get("operation") == "query_topology"
+            for row in item.get("discoveries", [])
+            if isinstance(row, dict) and row.get("current") is True and isinstance(row.get("ref"), str)
+        )
         if self.projector.general_knowledge:
             session.trace.append(
                 "diagnosis_knowledge_delivered",

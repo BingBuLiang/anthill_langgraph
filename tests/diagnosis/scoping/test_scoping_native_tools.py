@@ -41,7 +41,8 @@ def test_exposure_tracks_authorization_services_and_budget():
         cli_available=True, evidence_available=True, skills_available=True,
     )
     assert names(state) == {
-        "read_network", "read_cli", "inspect_evidence", "load_skill", "return_result"
+        "read_network", "read_cli", "inspect_evidence", "load_skill", "return_result",
+        "submit_discovery_update"
     }
     tools = {
         t["function"]["name"]: t["function"]["parameters"] for t in scoping_native_tools(state)
@@ -50,7 +51,7 @@ def test_exposure_tracks_authorization_services_and_budget():
     assert tools["read_network"]["properties"]["operation"]["enum"] == ["READ_IP_ROUTE"]
     assert "kind" not in tools["return_result"]["properties"]
     exhausted = ScopingToolAvailability(state.device_operations, network_reads_available=False)
-    assert names(exhausted) == {"return_result"}
+    assert names(exhausted) == {"return_result", "submit_discovery_update"}
 
 
 def test_action_rechecks_device_operation_pair_and_stale_availability():

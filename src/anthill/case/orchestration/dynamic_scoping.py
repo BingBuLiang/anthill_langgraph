@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from json import dumps, loads
 from math import isfinite
+from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
@@ -14,16 +15,18 @@ from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource, ObjectType
-from anthill.contracts.errors import BudgetExceeded, ContractViolation
-from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
+from anthill.contracts.evidence_access import EvidenceAction, InspectMaterialAction
 from anthill.contracts.paths import PathGoal, PathKind
-from anthill.contracts.relations import NetworkRelation, RelationOrigin, object_fingerprint
+from anthill.contracts.relations import NetworkRelation, object_fingerprint
 from anthill.contracts.scoping import (
-    RelationApplicability,
+    ScopingDiscoveryUpdate,
     ScopingGoal,
+    ScopingInspectEvidence,
     ScopingResult,
     ScopingReturnResult,
 )
+from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
     argument_failure,
@@ -45,16 +48,13 @@ from anthill.diagnosis.scoping.native_tools import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.network.relation_projection import object_within_devices
 
 
 def _scoping_context_view(context: ContextPack) -> dict:
     view = context.model_dump(mode="json", exclude_defaults=True, exclude={
         "hypothesis_lineage": True,
-        "epistemic_state": {
-            "hypotheses": {"__all__": {"audits", "revisions"}},
-            "critical_unknowns": {"__all__": {"questions"}},
-        },
+        "epistemic_state": True,
+        "finding_summary": True,
     })
     compact_context_capabilities(view)
     # This host bookkeeping stage does not describe the Scoping assignment.
@@ -194,93 +194,6 @@ def validate_scoping_goal(
         raise ContractViolation("SCOPING_INVALID_SPAN_REF")
 
 
-def _eligible_relation_refs(context: ContextPack) -> set[str]:
-    return {
-        row.relation.relation_id for row in context.network_context.relevant_relations
-        if row.applicability is RelationApplicability.CURRENT and row.relation.origin in (
-            RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED,
-        )
-    }
-
-
-def scoping_return_issue(
-    result: ScopingReturnResult,
-    context: ContextPack,
-    access: EvidenceAccess | None,
-    observed: set[str],
-    retrieved: set[str],
-    active: frozenset[str],
-    prior_candidates: set[str],
-    delivered_spans: set[str] | None = None,
-    *,
-    boundary_devices: frozenset[str],
-) -> dict[str, JsonValue] | None:
-    relations = _eligible_relation_refs(context)
-    candidates = {
-        row.record_ref for group in context.network_context.relation_groups for row in group.sources
-        if row.candidate is not None
-    } | prior_candidates
-    revisions = [candidate.revises for candidate in result.candidates if candidate.revises]
-    evidence_refs = set(result.evidence_refs)
-    span_refs = set(result.span_refs)
-    for candidate in result.candidates:
-        evidence_refs.update(candidate.evidence_refs)
-        span_refs.update(candidate.span_refs)
-    current = ({
-        row.evidence_id for row in context.evidence_summary
-        if row.active and row.epoch_match is EpochMatch.MATCH
-    } | retrieved) & active
-    checks = (
-        ("SCOPING_RELATION_NOT_CURRENT_IN_CONTEXT", "relation_refs", set(result.relation_refs) - relations,
-         relations, "Cite current observed or Checker-derived relations from relevant_relations. "
-         "Report user topology as a lead."),
-        ("SCOPING_INVALID_EVIDENCE_REF", "evidence_refs", evidence_refs - current, current,
-         "Use current Evidence IDs in context_pack.evidence_summary or use INSPECT_EVIDENCE to retrieve Evidence."),
-        ("SCOPING_INVALID_SPAN_REF", "span_refs",
-         {ref for ref in span_refs if access is None or not access.delivered_span(ref, substantive=True)
-          or (delivered_spans is not None and ref not in delivered_spans)},
-         {row.span_id for row in context.retained_spans
-          if access is not None and access.delivered_span(row.span_id, substantive=True)},
-         "Use INSPECT_EVIDENCE and cite a current, delivered stdout window with substantive content."),
-        ("SCOPING_INVALID_OBSERVATION_REF", "observation_refs", set(result.observation_refs) - observed,
-         observed, "Use observation_summary or INSPECT_EVIDENCE with list_observations. "
-         "Observation IDs locate collection records."),
-        ("SCOPING_INVALID_CANDIDATE_REVISION", "candidates.revises",
-         (set(revisions) - candidates) | {ref for ref in revisions if revisions.count(ref) > 1},
-         candidates, "Cite a delivered candidate ID once per proposal or omit revises for a new candidate."),
-    )
-    issues: list[JsonValue] = []
-    for index, candidate in enumerate(result.candidates):
-        if not any(object_within_devices(endpoint, boundary_devices) for endpoint in (
-            candidate.source_object, candidate.target_object,
-        )):
-            issues.append({
-                "code": "SCOPING_CANDIDATE_OUTSIDE_BOUNDARY",
-                "field_path": f"candidates[{index}]",
-                "invalid_refs": [],
-                "available_refs": sorted(boundary_devices),
-                "allowed_corrections": [
-                    "Anchor the relation to an endpoint within the delegation. An external endpoint remains an unverified lead.",
-                ],
-            })
-    for code, field, invalid, available, correction in checks:
-        if invalid:
-            issues.append({
-                "code": code, "field_path": field, "invalid_refs": sorted(invalid),
-                "available_refs": sorted(available)[:12], "allowed_corrections": [correction],
-            })
-    if not issues:
-        return None
-    first = issues[0]
-    assert isinstance(first, dict)
-    return _scoping_issue(
-        str(first["code"]), field_path=first["field_path"], invalid_refs=first["invalid_refs"],
-        available_refs=first["available_refs"], allowed_corrections=first["allowed_corrections"],
-        issues=issues, reason="The return contains inadmissible references.",
-        next_step="Correct each citation. A return may contain only unresolved questions and suggestions.",
-    )
-
-
 async def investigate_structure(
     *,
     agent: ModelScopingAgent,
@@ -293,7 +206,8 @@ async def investigate_structure(
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     budget: BudgetLedger,
-    active_evidence_ids: Callable[[], frozenset[str]],
+    submit: Callable[[ScopingDiscoveryUpdate, Collection[str]], dict[str, JsonValue]] | None = None,
+    evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
     remaining_calls: Callable[[], int | None],
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
@@ -302,6 +216,7 @@ async def investigate_structure(
     charge_model_call: Callable[[], None] | None = None,
     remaining_reads: Callable[[], int] | None = None,
     current_read_operations: Callable[[], dict[str, list[str]]] | None = None,
+    material_refs: Callable[[], Collection[str]] | None = None,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
     initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
@@ -318,11 +233,11 @@ async def investigate_structure(
     no_progress = accesses = calls = 0
     feedback: JsonValue | None = None
     messages: list[dict] = []
-    observed = set(goal.observation_refs)
     retrieved: set[str] = set()
-    prior_candidates: set[str] = set()
     pending_tool_deliveries = []
     pending_hints = []
+    progress_snapshot: dict[str, JsonValue] = {}
+    rounds_without_discovery = 0
     max_rounds = limits.max_turns if limits else agent.max_investigation_turns
     max_reads = limits.max_reads if limits else MAX_READS
     max_accesses = limits.max_accesses if limits else MAX_ACCESSES
@@ -337,6 +252,7 @@ async def investigate_structure(
             return None, "DIAGNOSIS_MODEL_CALL_RESERVED", calls
 
         context = pack()
+        reference_snapshot = frozenset(material_refs()) if material_refs is not None else None
         prepared = access.take_feedback() if access else None
         reads_left = reads_available()
         accesses_left = min(
@@ -364,7 +280,9 @@ async def investigate_structure(
                 payload = {
                     "delegation_id": delegation_id,
                     "mode": goal.mode,
-                    "scoping_goal": goal.model_dump(mode="json", exclude_defaults=True),
+                    "scoping_goal": goal.model_dump(
+                        mode="json", exclude_defaults=True, exclude={"hypothesis_refs"}
+                    ),
                     "authorized_boundary_devices": sorted(devices),
                     "context_pack": _scoping_context_view(context),
                     "remaining_network_reads": reads_left,
@@ -374,17 +292,7 @@ async def investigate_structure(
                         remaining - reserved_calls - 1 if remaining is not None else max_rounds,
                     ),
                     "remaining_seconds": max(0, seconds()),
-                    "return_eligible_relation_refs": sorted(_eligible_relation_refs(context)),
-                    "return_guidance": (
-                        "Read hypothesis_refs must cite only hypotheses in this Scoping context; "
-                        "leave them empty when none are available. "
-                        "Use relation_refs for checked relations. Put reported topology in the summary as a lead. "
-                        "If delivered configuration or raw spans suggest a relationship, submit a candidate "
-                        "with its endpoints, cited sources and conditions even when no checked relation or "
-                        "direct capability is available. Observation refs locate collection records. Report unresolved "
-                        "questions, limitations and suggested steps independently. Continue if an "
-                        "available investigation could resolve a material structural gap."
-                    ),
+                    "progress": progress_snapshot,
                     "admission_feedback": feedback,
                 }
                 operations = context.authorized_investigation.get("network_read_operations_by_device", {})
@@ -394,13 +302,15 @@ async def investigate_structure(
                 }
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
-                    network_reads_available=True,
-                    cli_available=any("READ_CLI" in ops for ops in operations.values()),
+                    network_reads_available=reads_left > 0,
+                    discovery_available=submit is not None,
+                    cli_available=any("READ_CLI" in ops for ops in operations.values()) and (
+                        access is None or access.raw_turn_capacity() > 0
+                    ),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left > 0,
                     relations_available=bool(access and getattr(access, "relations", None) is not None),
                     skills_available=True,
-                    hypothesis_refs=frozenset(row.ref for row in context.epistemic_state.hypotheses),
                 )
                 # Preserve the complete latest tool exchange, including parallel calls.
                 last_assistant = next(
@@ -411,7 +321,6 @@ async def investigate_structure(
                 messages = messages[last_assistant:] if last_assistant is not None else []
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 invocation = f"{delegation_id}:{calls}"
-                delivered_context = context
                 sent_tool_deliveries = []
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
@@ -429,6 +338,7 @@ async def investigate_structure(
                     seen: set[tuple] = set()
                     capacity = access.raw_turn_capacity()
                     sent_tool_deliveries = []
+                    fresh_feedback = []
 
                     def set_feedback(message: dict, result: dict, *, direct: bool = False) -> dict:
                         nonlocal capacity
@@ -455,12 +365,12 @@ async def investigate_structure(
 
                     if prepared is not None:
                         direct = access.prepare_delivery(prepared, delivery.invocation + ":direct")
-                        set_feedback(projected[-1], direct, direct=True)
+                        fresh_feedback.append(set_feedback(projected[-1], direct, direct=True))
                     for index, (message, state) in enumerate(pending_tool_deliveries):
                         state = access.revalidate_detached(
                             state, f"{delivery.invocation}:tool:{index}",
                         )
-                        set_feedback(by_call[message["tool_call_id"]], state[0])
+                        fresh_feedback.append(set_feedback(by_call[message["tool_call_id"]], state[0]))
                         sent_tool_deliveries.append(state)
                     for message, observation_id in pending_hints:
                         sent = by_call[message["tool_call_id"]]
@@ -471,60 +381,68 @@ async def investigate_structure(
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                    if any(row.get("windows") for row in fresh_feedback) and capacity:
+                        carried = access.carried_windows(
+                            None, tool_feedback=fresh_feedback, carry_rounds=1,
+                        )
+                        if carried:
+                            content = loads(projected[-1]["content"])
+                            original = projected[-1]["content"]
+                            content["previously_delivered_windows"] = carried
+                            projected[-1]["content"] = dumps(
+                                agent.project_payload(content), ensure_ascii=False,
+                            )
+                            if not fits(projected):
+                                projected[-1]["content"] = original
                     return projected
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
                     if access:
                         access.dispatch_working_set(
                             invocation, current.get("context_pack", {}).get("evidence_access_feedback"),
-                            [], tool_feedback=[
+                            current.get("previously_delivered_windows", []), tool_feedback=[
                                 row["evidence_access_feedback"] for row in tool_results
                                 if isinstance(row.get("evidence_access_feedback"), dict)
                             ],
                         )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
-                    nonlocal delivered_context
                     wire = current.get("context_pack", {})
                     direct = wire.get("evidence_access_feedback")
                     batch = [row["evidence_access_feedback"] for row in tool_results
                              if isinstance(row.get("evidence_access_feedback"), dict)]
+                    visible_windows = [
+                        window for row in ([direct] if isinstance(direct, dict) else []) + batch
+                        for window in row.get("windows", [])
+                    ]
                     if access:
                         access.delivered(direct, invocation)
-                        windows = {"windows": [item for row in batch
-                                               for item in row.get("windows", [])]}
+                        windows = {"windows": visible_windows}
                         for state in sent_tool_deliveries:
                             access.deliver_detached(state, invocation, sent=windows)
                         for row in batch:
                             if row.get("operation") == "query_topology":
                                 access.delivered(row, invocation)
+                        carried = current.get("previously_delivered_windows", [])
+                        access.confirm_request([*visible_windows, *carried])
+                        if carried:
+                            access.confirm_carried_windows(invocation, carried)
                     sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
-                    delivered_context = context.model_copy(update={"evidence_summary": tuple(
-                        row for row in context.evidence_summary if row.evidence_id in sent_evidence
-                    )})
                     retrieved.update(
-                        row.evidence_id for row in delivered_context.evidence_summary
-                        if row.active and row.epoch_match is EpochMatch.MATCH
+                        row.evidence_id for row in context.evidence_summary
+                        if row.evidence_id in sent_evidence
+                        and row.active and row.epoch_match is EpochMatch.MATCH
                         and row.fact.get("kind") != "raw_cli"
                     )
-                    observed.update(row["observation_id"] for row in wire.get("observation_summary", []))
                     for sent in ([direct] if isinstance(direct, dict) else []) + batch:
-                        expanded = sent.get("relation_group")
-                        if isinstance(expanded, dict):
-                            prior_candidates.update(
-                                row["record_ref"] for row in expanded.get("sources", [])
-                                if row.get("candidate") and "record_ref" in row
-                            )
                         normalized = sent.get("normalized_evidence")
                         if (
                             isinstance(normalized, dict) and normalized.get("fact")
                             and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
                         ):
                             retrieved.add(normalized["evidence_id"])
-                        for key in ("observations", "windows"):
-                            observed.update(row["observation_id"] for row in sent.get(key, [])
-                                            if "observation_id" in row)
+                    evidence_delivered(retrieved)
                     if wire.get("knowledge_slices"):
                         audit("scoping_knowledge_delivered", {
                             "invocation": invocation,
@@ -579,15 +497,62 @@ async def investigate_structure(
                             "invocation": invocation, **data,
                         }),
                     ) for call in calls_in_response]
-                    if any(name == "return_result" for name, _ in parsed[:-1]):
+                    updates = [index for index, (name, _) in enumerate(parsed)
+                               if name == "submit_discovery_update"]
+                    endings = sum(name == "return_result" for name, _ in parsed)
+                    actions = len(parsed) - len(updates) - endings
+                    if len(updates) > 1 or endings > 1 or actions > 4 or (endings and actions):
                         raise tool_failure(
-                            "REPORT_MUST_BE_LAST", "tool_calls", "Put the Scoping report last in the batch.",
+                            "SCOPING_BATCH_CONFLICT", "tool_calls",
+                            "Use one discovery update and up to four independent actions, "
+                            "or one end decision with an optional update.",
                         )
+                    for name, arguments in parsed:
+                        try:
+                            action = scoping_native_action(
+                                name, arguments, availability, check_authority=False,
+                            )
+                            if (
+                                name == "inspect_evidence" and isinstance(action, ScopingInspectEvidence)
+                                and reference_snapshot is not None
+                                and access is not None
+                            ):
+                                request = action.request.root
+                                refs = tuple(getattr(request, "observation_ids", ()))
+                                if isinstance(request, InspectMaterialAction):
+                                    refs += (request.ref,)
+                                raw_only = request.operation in {"search", "read", "select_structure", "retain"}
+                                if (access.allow_text or not raw_only) and any(
+                                    ref not in reference_snapshot for ref in refs
+                                ):
+                                    raise tool_failure(
+                                        "SCOPING_MATERIAL_NOT_AVAILABLE", "request",
+                                        "Use material already available before this response.",
+                                    )
+                                if access and not access.knows_cursor(EvidenceAction(request)):
+                                    raise tool_failure(
+                                        "EVIDENCE_CURSOR_MISMATCH", "request.cursor",
+                                        "Use a cursor from a previous response.",
+                                    )
+                        except ValidationError as exc:
+                            schema = next(
+                                tool["function"]["parameters"] for tool in tools
+                                if tool["function"]["name"] == name
+                            )
+                            raise argument_failure(exc, schema) from None
+                        except ValueError as exc:
+                            raise tool_failure("TOOL_NOT_ADMITTED", "$", str(exc)) from None
                 except ModelCallFailed as exc:
                     messages[-1:] = rejected_exchange(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
-                    audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": error_result(exc)})
+                    feedback = error_result(exc)
+                    audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
+                    for call in calls_in_response:
+                        audit("scoping_tool_result", {
+                            "invocation": invocation, "tool_call_id": call["id"],
+                            "status": "REJECTED", "code": exc.code,
+                        })
                     no_progress += 1
                     if no_progress >= max_no_progress:
                         return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
@@ -620,13 +585,31 @@ async def investigate_structure(
             if no_progress >= max_no_progress:
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
-        delivered_spans = ({span.span_id for span in access.spans(limit=None)
-                            if access.delivered_span(span.span_id, substantive=True)} if access else set())
         batch_echo_bytes = 0
-        for tool_call, (name, arguments) in zip(calls_in_response, parsed, strict=True):
-            if seconds() <= 0:
-                return None, "SCOPING_DEADLINE", calls
+        new_observations = cognitive_changes = 0
+        batch_progress = False
+        hard_stop = None
+        update_failed = False
+        order = updates + [index for index in range(len(parsed)) if index not in updates]
+        for index in order:
+            tool_call = calls_in_response[index]
+            name, arguments = parsed[index]
             tool_id = tool_call["id"]
+            if hard_stop is None:
+                try:
+                    if seconds() <= 0:
+                        raise ContractViolation("SCOPING_DEADLINE")
+                    check_retry()
+                except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
+                    hard_stop = str(exc)
+            if hard_stop or update_failed:
+                code = hard_stop or "SCOPING_DISCOVERY_UPDATE_REJECTED"
+                messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
+                audit("scoping_tool_result", {
+                    "invocation": invocation, "tool_call_id": tool_id,
+                    "status": "REJECTED", "code": code,
+                })
+                continue
             operations = (
                 current_read_operations() if current_read_operations is not None
                 else context.authorized_investigation.get("network_read_operations_by_device", {})
@@ -639,8 +622,11 @@ async def investigate_structure(
             availability = ScopingToolAvailability(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
-                network_reads_available=True,
-                cli_available=any("READ_CLI" in ops for ops in operations.values()),
+                network_reads_available=reads_left > 0,
+                discovery_available=submit is not None,
+                cli_available=any("READ_CLI" in ops for ops in operations.values()) and (
+                    access is None or access.raw_turn_capacity() > 0
+                ),
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                 evidence_available=accesses_left > 0, skills_available=True,
                 relations_available=bool(access and getattr(access, "relations", None) is not None),
@@ -664,19 +650,39 @@ async def investigate_structure(
                 feedback = _scoping_issue(failure.code, reason=str(failure), detail=list(failure.detail))
                 messages.append(tool_result(tool_id, error_result(failure, tool=name)))
                 audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
-                no_progress += 1
-                if no_progress >= max_no_progress:
-                    return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
+                audit("scoping_tool_result", {
+                    "invocation": invocation, "tool_call_id": tool_id,
+                    "status": "REJECTED", "code": failure.code,
+                })
                 continue
             action = turn.kind
-            if action == "RETURN_RESULT":
-                feedback = scoping_return_issue(
-                    turn, delivered_context, access, observed, retrieved, active_evidence_ids(), prior_candidates,
-                    delivered_spans, boundary_devices=frozenset(devices),
-                )
-                if feedback is None:
-                    audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
-                    return turn, "RETURN_RESULT", calls
+            if action == "SUBMIT_DISCOVERY_UPDATE":
+                assert submit is not None
+                try:
+                    receipt = submit(turn, retrieved)
+                except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
+                    reason = str(exc) if isinstance(exc, ContractViolation) else "DISCOVERY_COMMIT_REJECTED"
+                    feedback = _scoping_issue(reason.partition(" ")[0], reason=reason)
+                    update_failed = True
+                else:
+                    progress = receipt["status"] == "COMMITTED"
+                    cognitive_changes = sum(
+                        len(rows) for key in ("committed_refs", "new_need_refs")
+                        if isinstance(rows := receipt.get(key), list)
+                    )
+                    messages.append(tool_result(tool_id, receipt))
+                    audit("scoping_tool_result", {
+                        "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
+                    })
+                    batch_progress |= progress
+                    continue
+            elif action == "RETURN_RESULT":
+                messages.append(tool_result(tool_id, {"status": "ACCEPTED"}))
+                audit("scoping_tool_result", {
+                    "invocation": invocation, "tool_call_id": tool_id, "status": "ACCEPTED",
+                })
+                audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
+                return turn, "RETURN_RESULT", calls
             elif action == "INSPECT_EVIDENCE":
                 if access is None:
                     feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
@@ -684,7 +690,7 @@ async def investigate_structure(
                     feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
                 else:
                     accesses += 1
-                    progress = access.execute(turn.request)
+                    progress = access.execute(EvidenceAction(turn.request.root), tool_call=(invocation, tool_id))
                     rejection = access.rejection_code
                     feedback = None if rejection is None else _scoping_issue(rejection)
                     state = access.detach_feedback()
@@ -709,9 +715,19 @@ async def investigate_structure(
                             progress, feedback = read_result[:2]
                             observation_id = read_result[2] if len(read_result) > 2 else None
                     except TimeoutError:
-                        return None, "SCOPING_DEADLINE", calls
+                        hard_stop = "SCOPING_DEADLINE"
+                        feedback = _scoping_issue(hard_stop)
+                    except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError) as exc:
+                        if isinstance(exc, SQLiteError):
+                            code = "SCOPING_READ_COMMIT_FAILED"
+                            hard_stop = code
+                        else:
+                            code = str(exc).partition(":")[0]
+                        feedback = _scoping_issue(code)
                     if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
-                        return None, "RAW_OUTPUT_ARCHIVE_FAILED", calls
+                        hard_stop = "RAW_OUTPUT_ARCHIVE_FAILED"
+                    if progress and observation_id:
+                        new_observations += 1
                     evidence_feedback = None
                     if feedback is None and access is not None and observation_id:
                         hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
@@ -754,10 +770,29 @@ async def investigate_structure(
                 "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
                 "reason": feedback, "progress": progress,
             })
-            no_progress = 0 if progress else no_progress + 1
-            if no_progress >= max_no_progress:
-                stop = _issue_code(feedback) or "SCOPING_NO_PROGRESS"
-                return None, stop, calls
+            audit("scoping_tool_result", {
+                "invocation": invocation, "tool_call_id": tool_id,
+                "status": "REJECTED" if feedback else "EXECUTED", "code": _issue_code(feedback),
+            })
+            batch_progress |= progress
+        if hard_stop:
+            return None, hard_stop, calls
+        progress_snapshot = {
+            "new_observations": new_observations,
+            "committed_discoveries_and_needs": cognitive_changes,
+        }
+        rounds_without_discovery = 0 if cognitive_changes else rounds_without_discovery + 1
+        progress_snapshot["rounds_without_discovery"] = rounds_without_discovery
+        if new_observations and rounds_without_discovery >= 2:
+            progress_snapshot["guidance"] = (
+                "Review the available material for useful discoveries, or continue "
+                "if another observation can address a remaining gap."
+            )
+        if access:
+            progress_snapshot["remaining_evidence_resources"] = access.remaining()
+        no_progress = 0 if batch_progress else no_progress + 1
+        if no_progress >= max_no_progress:
+            return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 
@@ -772,7 +807,6 @@ def build_scoping_result(
     scope_revision: int,
     network_revision: int,
     new_relations: tuple[NetworkRelation, ...],
-    selected_relations: tuple[NetworkRelation, ...],
     observation_operations: dict[str, str],
     active_evidence_ids: frozenset[str],
     new_evidence: tuple[str, ...],
@@ -782,57 +816,48 @@ def build_scoping_result(
     local_access_available: bool,
     usable_observation_refs: frozenset[str] = frozenset(),
     read_limitations: tuple[str, ...] = (),
+    discoveries: tuple[DiscoveryRecord, ...] = (),
+    unresolved_need_refs: tuple[str, ...] = (),
 ) -> ScopingResult:
-    relations = tuple({
-        row.relation_id: row for row in (*selected_relations, *new_relations)
-    }.values())
+    relations = new_relations
     visible_relations = relations[:RESULT_RELATION_LIMIT]
     known = {object_fingerprint(obj) for obj in goal.known_objects}
     objects = {
-        object_fingerprint(obj): obj for row in visible_relations
-        for obj in (row.source_object, row.target_object) if object_fingerprint(obj) not in known
+        object_fingerprint(obj): obj
+        for obj in (
+            *(obj for row in visible_relations for obj in (row.source_object, row.target_object)),
+            *(obj for row in discoveries if row.kind == "OBJECT" for obj in row.objects),
+        )
+        if object_fingerprint(obj) not in known
     }
-    candidates = returned.candidates if returned else ()
-    spans = tuple(dict.fromkeys((
-        *(returned.span_refs if returned else ()), *new_spans,
-        *(ref for candidate in candidates for ref in candidate.span_refs),
-    )))
+    sources = {source.ref: source for row in discoveries for source in row.sources}
+    spans = tuple(dict.fromkeys((*new_spans, *(ref for ref in sources if ref.startswith("span:")))))
     evidence = tuple(dict.fromkeys((
-        *(returned.evidence_refs if returned else ()),
-        *(ref for candidate in candidates for ref in candidate.evidence_refs),
-        *(ref for row in visible_relations for ref in row.source_refs
-          if ref in active_evidence_ids),
+        *(ref for ref in sources if ref in active_evidence_ids),
+        *(ref for row in visible_relations for ref in row.source_refs if ref in active_evidence_ids),
         *new_evidence,
     )))
-    observations = tuple(dict.fromkeys((*observation_operations, *(returned.observation_refs if returned else ()))))
+    observations = tuple(dict.fromkeys((
+        *observation_operations, *(ref for source in sources.values() for ref in source.observation_refs),
+    )))
     usable_observation = bool(usable_observation_refs.intersection(observations))
-    def related_to_anchor(row: NetworkRelation) -> bool:
-        if row.origin not in (RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED):
-            return False
-        if returned is None or row.relation_id not in returned.relation_refs:
-            return False
-        for anchor in goal.known_objects:
-            for endpoint in (row.source_object, row.target_object):
-                if anchor == endpoint:
-                    return True
-                if anchor.object_type == ObjectType.DEVICE and (
-                    anchor.identity.get("device", "").upper()
-                    == endpoint.identity.get("device", "").upper()
-                ) and anchor.identity.get("device"):
-                    return True
-        return False
-
-    answered = returned is not None and not returned.unresolved and bool(
-        any(related_to_anchor(row) for row in selected_relations)
-        or returned.evidence_refs or returned.span_refs or candidates
-        or usable_observation_refs.intersection(returned.observation_refs)
+    material = bool(discoveries or visible_relations or evidence or spans or usable_observation)
+    anchors = {obj.identity.get("device") for obj in goal.known_objects}
+    relevant_relation = any(
+        endpoint.identity.get("device") in anchors
+        for row in visible_relations for endpoint in (row.source_object, row.target_object)
+    )
+    answered = (
+        returned is not None and returned.sufficiency == "SUFFICIENT"
+        and bool(discoveries or evidence or spans or usable_observation or relevant_relation)
+        and not returned.unresolved and not unresolved_need_refs
     )
     unresolved = returned.unresolved if returned is not None else goal.structural_unknowns
     return ScopingResult(
         delegation_id=delegation_id, goal=goal,
         outcome=(
             "ANSWERED" if answered
-            else "PARTIAL" if visible_relations or evidence or spans or usable_observation
+            else "PARTIAL" if material
             else "BLOCKED"
         ),
         stop_reason=stop_reason, case_revision=case_revision,
@@ -843,13 +868,15 @@ def build_scoping_result(
         budget_used=budget_used,
         observation_refs=observations, evidence_refs=evidence, span_refs=spans, relations=visible_relations,
         summary=returned.summary if returned else None,
-        candidates=candidates,
-        suggested_next_steps=returned.suggested_next_steps if returned else (),
+        discovery_refs=tuple(row.ref for row in discoveries),
+        unresolved_need_refs=unresolved_need_refs,
+        agent_sufficiency=returned.sufficiency if returned else None,
         discovered_objects=tuple(objects.values()),
         omitted_relations=len(relations) - len(visible_relations),
         unresolved=unresolved,
         limitations=tuple(dict.fromkeys((
             *(returned.limitations if returned else ()),
+            *((stop_reason,) if returned is None else ()),
             *read_limitations,
             *(("MODEL_RAW_OUTPUT_NOT_AUTHORIZED",) if not allow_raw else ()),
             *(("EVIDENCE_ACCESS_UNAVAILABLE",) if not local_access_available else ()),

@@ -1,21 +1,31 @@
 """Structured contracts for a bounded structural investigation."""
 
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, JsonValue, RootModel, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.contracts.diagnosis import SkillLoadProposal
 from anthill.contracts.evidence import VersionAnchor
-from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.evidence_access import (
+    InspectMaterialAction,
+    ListObservationsAction,
+    QueryTopologyAction,
+    ReadEvidenceAction,
+    RetainEvidenceAction,
+    SearchEvidenceAction,
+    SelectStructureAction,
+)
 from anthill.contracts.goals import ProposalText
+from anthill.contracts.network import ReadScope
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import NetworkRelation, RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus
 from anthill.contracts.relations import RelationPremise as RelationPremise
+from anthill.contracts.scoping_discovery import DiscoveryUpdate
 
 
 class ScopingGoal(StrictModel):
@@ -65,55 +75,54 @@ class StructuralCandidate(StrictModel):
 
 
 class ScopingReturnResult(StrictModel):
+    """The agent's decision to end the current discovery pass."""
+
     kind: Literal["RETURN_RESULT"]
-    summary: ProposalText | None = Field(
-        default=None,
-        description="Summarize the topology, key findings, boundaries and unverified items. Distinguish reported, observed and inferred information.",
-    )
-    relation_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=16,
-        description="Use IDs from return_eligible_relation_refs. Reported topology may be summarized as a lead.",
-    )
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    candidates: tuple[StructuralCandidate, ...] = Field(
-        default=(), max_length=6,
-        description="Each candidate requires its own Evidence or retained span. Omit unsourced candidates.",
-    )
+    summary: ProposalText | None = None
+    sufficiency: Literal["SUFFICIENT", "PARTIAL"] = "PARTIAL"
     unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    suggested_next_steps: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-
-    @model_validator(mode="after")
-    def require_source_or_unknown(self) -> Self:
-        supported = (
-            self.relation_refs or self.evidence_refs or self.observation_refs or self.span_refs
-            or self.candidates
-        )
-        if not (supported or self.unresolved or self.suggested_next_steps):
-            raise PydanticCustomError(
-                "scoping_result_empty",
-                "Report a source, an unresolved question, or a next investigation step.",
-            )
-        return self
 
 
-class ScopingReadNetwork(DiagnosisReadProposal):
+class ScopingDiscoveryUpdate(DiscoveryUpdate):
+    kind: Literal["SUBMIT_DISCOVERY_UPDATE"]
+
+
+class ScopingReadNetwork(StrictModel):
     kind: Literal["READ_NETWORK"]
+    device: ProposalText
+    operation: ProposalText
+    scope: ReadScope = ReadScope()
+    args: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
+    purpose: ProposalText
+    refresh_reason: ProposalText | None = None
 
 
-class ScopingReadCli(CliReadProposal):
+class ScopingReadCli(StrictModel):
     kind: Literal["READ_CLI"]
+    device: ProposalText
+    command: ProposalText
+    purpose: ProposalText
+    refresh_reason: ProposalText | None = None
 
 
 class ScopingLoadSkill(SkillLoadProposal):
     kind: Literal["LOAD_SKILL"]
 
 
+class ScopingEvidenceRequest(RootModel[Annotated[
+    ListObservationsAction | SearchEvidenceAction | ReadEvidenceAction | SelectStructureAction
+    | RetainEvidenceAction | InspectMaterialAction | QueryTopologyAction,
+    Field(discriminator="operation"),
+]]):
+    @property
+    def operation(self) -> str:
+        return self.root.operation
+
+
 class ScopingInspectEvidence(StrictModel):
     kind: Literal["INSPECT_EVIDENCE"]
-    request: EvidenceAction
+    request: ScopingEvidenceRequest
 
 
 class ScopingResult(StrictModel):
@@ -129,6 +138,9 @@ class ScopingResult(StrictModel):
     path_result: PathResult | None = None
     network_revision: int
     model_calls: int
+    discovery_refs: tuple[str, ...] = ()
+    unresolved_need_refs: tuple[str, ...] = ()
+    agent_sufficiency: Literal["SUFFICIENT", "PARTIAL"] | None = None
     physical_reads: int
     evidence_accesses: int
     budget_used: dict[str, int] = Field(default_factory=dict)

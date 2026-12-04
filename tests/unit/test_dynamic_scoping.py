@@ -55,7 +55,7 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
 
 
 @pytest.mark.parametrize("payload", [
-    {"kind": "RETURN_RESULT", "summary": "Empty result.", "unresolved": []},
+    {"kind": "RETURN_RESULT", "summary": "Invalid sufficiency.", "sufficiency": "COMPLETE"},
     {"kind": "RETURN_RESULT", "summary": "Unknown validity", "unresolved": ["Which VLAN?"],
         "answered": True, "relation_refs": ["R1"],
     },
@@ -100,14 +100,14 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
 
     returned = ScopingReturnResult(
         kind="RETURN_RESULT",
-        summary="A link was observed", unresolved=(), relation_refs=("rel:1",),
+        summary="A link was observed", sufficiency="SUFFICIENT",
     )
 
     def result(relation):
         return build_scoping_result(
             delegation_id="d", goal=ScopingGoal.model_validate(goal()), returned=returned,
             stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
-            network_revision=1, new_relations=(), selected_relations=(relation,),
+            network_revision=1, new_relations=(relation,),
             observation_operations={}, active_evidence_ids=frozenset(), new_evidence=(),
             new_spans=(), budget_used={}, allow_raw=True, local_access_available=True,
         )
@@ -121,3 +121,22 @@ def test_ref_order_and_source_ids_do_not_create_a_new_goal():
         "boundary_devices": ["isp", "ce"], "observation_refs": ["obs:latest"],
     })
     assert scoping_goal_key(first) == scoping_goal_key(second)
+
+
+def test_discovery_identity_preserves_vrrp_namespace_and_requires_family():
+    from anthill.case.orchestration.discovery_update import _identity
+    from anthill.contracts.claims import ObjectRef
+    from anthill.contracts.enums import ObjectType
+    from anthill.contracts.errors import ContractViolation
+
+    locator = {"device": "ce", "interface": "eth0", "vrid": "17", "family": "ipv4"}
+    first = _identity(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "blue"}))
+    second = _identity(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "red"}))
+    assert first.identity == locator | {"device": "CE", "vrf": "blue"}
+    assert second.identity == locator | {"device": "CE", "vrf": "red"}
+    assert first != second
+    with pytest.raises(ContractViolation, match="family"):
+        _identity(ObjectRef(
+            object_type=ObjectType.VRRP_INSTANCE,
+            identity={key: value for key, value in locator.items() if key != "family"},
+        ))

@@ -80,6 +80,7 @@ from anthill.contracts.relations import (
     RelationOrigin,
     RelationSemanticKey,
 )
+from anthill.contracts.scoping_discovery import DiscoveryRecord
 
 
 class RelationDirection(StrEnum):
@@ -178,6 +179,7 @@ class NetworkContextView(StrictModel):
     case_id: str = Field(min_length=1)
     revision: int = Field(default=0, ge=0)
     relations: tuple[NetworkRelation, ...] = ()
+    discoveries: tuple[DiscoveryRecord, ...] = ()
 
     @model_validator(mode="after")
     def unique_records_of_one_case(self) -> NetworkContextView:
@@ -490,6 +492,7 @@ def register_relations(
             case_id=current.case_id,
             revision=current.revision + 1,
             relations=(*current.relations, relation),
+            discoveries=current.discoveries,
         )
         added.append(relation.relation_id)
     return RelationRegistration(view=current, added=tuple(added), skipped=tuple(skipped))

@@ -475,6 +475,23 @@ class EvidenceAccess:
                 break
         return tuple(allowed)
 
+    def confirmed_stdout_receipt(self, ref: str) -> Receipt | None:
+        """Resolve an exact, substantive window delivered to this actor."""
+        identity = ref.removeprefix("receipt:")
+        if identity in self.receipts and self.delivered_answer_receipts(identity):
+            return self.receipts[identity]
+        return None
+
+    def permits_discovery_window(self, observation_id: str, digest: str) -> bool:
+        if not self.allow_text:
+            return False
+        try:
+            row, raw = self._raw_ref(observation_id, "stdout")
+            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
+            return raw.digest == digest
+        except _ACCESS_ERRORS:
+            return False
+
     def assessment_window(self, reference: str) -> str:
         """Prepare a verified, metered window for atomic assessment persistence."""
         receipts = self.delivered_answer_receipts(reference)
@@ -1283,6 +1300,9 @@ class EvidenceAccess:
             )
         return {
             "observation_id": row.observation_id, "stream": ref.stream, "text": text,
+            "device": row.device, "operation": row.operation,
+            **({"command": row.request.args["command"]}
+               if row.request is not None and "command" in row.request.args else {}),
             "start_byte": window.start_byte, "end_byte": end,
             "start_line": window.start_line, "receipt_id": receipt,
             "blob_digest": ref.digest, "slice_digest": sha256(data).hexdigest(),
@@ -1463,7 +1483,8 @@ class EvidenceAccess:
                 "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
             }
-        groups = self.relations().topology_groups(
+        projection = self.relations()
+        groups = projection.topology_groups(
             mode=query.mode, device=device,
             relation_type=query.relation_type.upper() if query.relation_type else None,
             historical=query.include_historical, offset=offset, relation_ref=query.relation_ref,
@@ -1477,10 +1498,29 @@ class EvidenceAccess:
         else:
             more = len(groups) > 12
             page_size = 12
+        discovery_rows = (
+            projection.historical_discoveries if query.include_historical else projection.discoveries
+        )
+        if query.relation_ref:
+            discoveries = [row for row in discovery_rows if row.ref == query.relation_ref]
+        elif query.mode in {"GET_RELATIONS", "GET_DEPENDENCIES", "GET_NEIGHBORS"}:
+            discoveries = [
+                row for row in discovery_rows
+                if (not device or any(obj.identity.get("device") == device for obj in row.objects))
+                and (not query.relation_type
+                     or row.content.get("relation_type") == query.relation_type.upper())
+                and (query.mode != "GET_NEIGHBORS" or row.content.get("relation_type") in {
+                    "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
+                })
+            ]
+        else:
+            discoveries = []
+        more = more or len(discoveries) > offset + page_size
+        current_refs = {row.ref for row in projection.discoveries}
         return {
             "mode": query.mode,
             "coverage": coverage,
-            "gap": None if groups else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            "gap": None if groups or discoveries else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
             "relations": [
                 {
                     **group.model_dump(mode="json", exclude_defaults=True),
@@ -1492,6 +1532,10 @@ class EvidenceAccess:
                 }
                 for group in groups[:12]
             ],
+            **({"discoveries": [
+                {**row.model_dump(mode="json"), "current": row.ref in current_refs}
+                for row in discoveries[offset:offset + page_size]
+            ]} if discoveries else {}),
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
         }
 

@@ -162,11 +162,11 @@ class DiagnosisSession:
     discovery: DiscoveryPass | None
     interpreter: ObservationInterpreter
     skill_state: SkillSessionState
-    epistemic: EpistemicState
     read_deadline: float
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
     gate_gda_reads_until_first_handoff: bool
+    epistemic: EpistemicState = field(init=False)
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
@@ -197,6 +197,7 @@ class DiagnosisSession:
     delivered_question_basis: set[str] = field(default_factory=set)
     delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
     delivered_claims: set[str] = field(default_factory=set)
+    delivered_structure: set[str] = field(default_factory=set)
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     epistemic_commits: list[EpistemicCommit] = field(default_factory=list)
     historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)

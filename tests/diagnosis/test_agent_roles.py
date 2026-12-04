@@ -100,8 +100,9 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "what additional structural knowledge" in instructions.lower()
-    assert "without inventing path segments" in instructions
+    assert "submit_discovery_update" in instructions
+    assert "incident-level attribution" in instructions
+    assert "semantic coverage" in instructions
     for leaked_detail in (
         "two peers",
         "peer's real interface address",
@@ -114,7 +115,7 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 
 
 @pytest.mark.asyncio
-async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
+async def test_scoping_scope_interpretation_and_investigation_have_distinct_instructions() -> None:
     from anthill.case.interpretation import draft_interpretation
     from anthill.diagnosis.scoping.agent import (
         ModelScopingAgent,
@@ -143,7 +144,9 @@ async def test_scoping_runtime_uses_packaged_instructions_only() -> None:
     ))
     await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
     packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
-    assert captured == [packaged, packaged]
+    assert "unresolved_constraint_quotes" in captured[0]
+    assert "submit_discovery_update" not in captured[0]
+    assert captured[1] == packaged
 
 
 def test_nested_roles_load_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

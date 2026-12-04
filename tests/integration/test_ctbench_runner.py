@@ -153,7 +153,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         assert pack["capability_transparency"]["policy_allowed_operations"] == ["READ_CLI"]
         assert [row["operation"] for row in pack["available_capabilities"]] == ["READ_CLI"]
         cli = next(t for t in tools if t["function"]["name"] == "read_cli")
-        assert cli["function"]["parameters"]["properties"]["hypothesis_refs"]["maxItems"] == 0
+        assert "hypothesis_refs" not in cli["function"]["parameters"]["properties"]
         replay_view = pack["authorized_investigation"]["static_replay"]
         assert "ip addr" in replay_view["commands_by_device"][client]
         assert set(replay_view["commands_by_device"]) <= set(payload["authorized_boundary_devices"])
@@ -163,7 +163,6 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
                 "id": f"scoping-read-{len(scoping_turns)}", "type": "function", "function": {
                     "name": "read_cli", "arguments": json.dumps({
                         "device": client, "command": "ip addr", "purpose": "Inspect client",
-                        **({"hypothesis_refs": ["invented"]} if len(scoping_turns) == 1 else {}),
                     }),
                 },
             }]}
@@ -188,7 +187,6 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     assert result["status"] == "ABSTAINED"
     assert dispatched == [(client, "ip addr"), (client, "ip route"), (server, "ip addr"), (server, "ip route")]
     assert any(row["kind"] == "scoping_read_admitted" for row in result["diagnosis_trace"])
-    assert any(row["kind"] == "scoping_initial_read_refs_discarded" for row in result["diagnosis_trace"])
     corrections = [t["admission_feedback"] for t in turns if t["admission_feedback"]]
     assert "INVESTIGATION_SWITCH_DEVICE_REQUIRED" in [row["code"] for row in corrections]
     records = turns[-1]["decision_input"]["stalled_investigations"]["actions"]

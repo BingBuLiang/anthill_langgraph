@@ -683,8 +683,10 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
     first.dispatch_working_set("first", feedback, [])
     first.delivered(feedback, "first")
     [window] = first.carried_windows(None)
+    assert first.confirmed_stdout_receipt(window["receipt_id"]) is not None
     assert not second.carried_windows(None)
     assert not second.delivered_answer_receipts(window["receipt_id"])
+    assert second.confirmed_stdout_receipt(window["receipt_id"]) is None
     other = read(second, row.observation_id, 0, 24)
     second.dispatch_working_set("second", other, [])
     second.delivered(other, "second")
@@ -698,6 +700,7 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
     first.case = lambda: another_case
     assert first.carried_windows(None) == []
     assert not first.delivered_answer_receipts(window["receipt_id"])
+    assert first.confirmed_stdout_receipt(window["receipt_id"]) is None
 
 
 def test_working_set_preserves_each_authorized_stream_without_granting_answer_basis(archive):

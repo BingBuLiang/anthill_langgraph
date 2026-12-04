@@ -822,11 +822,10 @@ async def run_context_discovery(
             skips.append(
                 DiscoverySkip(need_id=need.need_id, plan_status=plan.status, detail=plan.detail)
             )
-            deferred_to_scoping = (
-                plan.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
-                and need.kind is ContextNeedKind.CONFIG_DEPENDENCY
-            )
-            if plan.status is not DiscoveryPlanStatus.NO_DETERMINISTIC_NEED and not deferred_to_scoping:
+            if plan.status not in {
+                DiscoveryPlanStatus.NO_DETERMINISTIC_NEED,
+                DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY,
+            }:
                 current_context = block_context_need(
                     current_context,
                     need.need_id,
@@ -902,7 +901,7 @@ async def run_context_discovery(
         if decision is None or key is None:
             skip, code = _unavailable_need(need, refused, stopped, shared_attempt)
             skips.append(skip)
-            if code is not None:
+            if code is not None and code is not ContextBlockReason.NO_SUPPORTED_CAPABILITY:
                 current_context = block_context_need(
                     current_context,
                     need.need_id,
@@ -957,7 +956,7 @@ async def run_context_discovery(
         attempts[key] = attempt
         if commit.resolution is not None:
             resolutions.append(commit.resolution)
-        elif attempt.stop_reason is not None and all(
+        elif attempt.stop_reason not in (None, ContextBlockReason.NO_SUPPORTED_CAPABILITY) and all(
             option_key == key
             or option_key in refused_keys
             or (option_key in attempts and attempts[option_key].stop_reason is not None)
@@ -1083,8 +1082,6 @@ def _discovery_progress(
 
 
 _PLAN_BLOCK_REASONS = {
-    DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY: ContextBlockReason.NO_SUPPORTED_CAPABILITY,
-    DiscoveryPlanStatus.NO_DETERMINISTIC_NEED: ContextBlockReason.UNSUPPORTED_SEMANTICS,
     DiscoveryPlanStatus.MISSING_OBJECT_IDENTITY: ContextBlockReason.MISSING_OBJECT_IDENTITY,
     DiscoveryPlanStatus.MISSING_PARAMETERS: ContextBlockReason.MISSING_PARAMETERS,
     DiscoveryPlanStatus.OUT_OF_SCOPE_TARGET: ContextBlockReason.OUT_OF_SCOPE_TARGET,

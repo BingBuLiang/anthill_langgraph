@@ -182,6 +182,19 @@ class ScopingAgent(Protocol):
     async def interpret(self, request: ScopingAgentRequest) -> ScopingAgentProposal: ...
 
 
+_INTERPRET_SCOPE = """# Scoping Agent
+
+Interpret the reported symptoms and propose an initial investigation scope.
+Use requested_devices for explicit restrictions on where investigation may read,
+denied_read_devices for explicit read prohibitions, and excluded_fault_targets for
+explicit attribution exclusions. An authorized device excluded from attribution can
+still supply comparison evidence. A device mentioned only as topology is context.
+Quote exact clauses for restrictions and put ambiguous clauses in
+unresolved_constraint_quotes. The Host determines access. Propose unresolved environment
+questions and relevant protocol domains using the user's report and supplied inventory.
+Treat reported information as leads pending observation."""
+
+
 class ModelScopingAgent:
     """Fill interpretation gaps and propose an initial scope using the configured model."""
 
@@ -192,7 +205,7 @@ class ModelScopingAgent:
     async def interpret(self, request: ScopingAgentRequest) -> ScopingAgentProposal:
         return await self._model.propose(
             "diagnosis.scoping",
-            self._role.instructions,
+            _INTERPRET_SCOPE,
             request.model_dump(mode="json", exclude_defaults=True),
             ScopingAgentProposal,
         )

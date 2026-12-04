@@ -11,18 +11,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
-
+from anthill.contracts.evidence_access import InspectMaterialAction, QueryTopologyAction
 from anthill.contracts.scoping import (
+    ScopingDiscoveryUpdate,
+    ScopingEvidenceRequest,
     ScopingInspectEvidence,
     ScopingLoadSkill,
     ScopingReadCli,
     ScopingReadNetwork,
     ScopingReturnResult,
 )
-
 from anthill.diagnosis.agents.native_tools import (
-    base_native_request, base_native_tool, compact_schema, function_tool,
+    base_native_request,
+    base_native_tool,
+    compact_schema,
+    function_tool,
+    referenced_definitions,
+    validate_arguments,
 )
 
 
@@ -42,22 +47,30 @@ class ScopingToolAvailability:
     skills_available: bool = False
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
-    hypothesis_refs: frozenset[str] | None = None
+    discovery_available: bool = True
 
 
-_TOOLS: dict[str, tuple[str, type[BaseModel], str]] = {
+type ScopingAction = (
+    ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence
+    | ScopingReturnResult | ScopingDiscoveryUpdate
+)
+
+_TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
     "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
-    "inspect_evidence": (
-        "INSPECT_EVIDENCE", ScopingInspectEvidence, "Inspect evidence using the host service."
+    "submit_discovery_update": (
+        "SUBMIT_DISCOVERY_UPDATE", ScopingDiscoveryUpdate,
+        "Commit source-backed network discoveries from previously delivered materials.",
     ),
-    "return_result": ("RETURN_RESULT", ScopingReturnResult, "Return the investigation result; summary should be 500–800 characters and no more than 1200."),
+    "return_result": ("RETURN_RESULT", ScopingReturnResult, "Finish discovery with optional summary and limits."),
 }
 
 
 def _enabled(availability: ScopingToolAvailability) -> set[str]:
     names = {"return_result"}
+    if availability.discovery_available:
+        names.add("submit_discovery_update")
     if availability.network_reads_available and availability.device_operations:
         if any(availability.device_operations.values()):
             names.add("read_network")
@@ -72,17 +85,6 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
-def _bound_hypotheses(properties: dict, refs: frozenset[str] | None) -> None:
-    if refs is None or "hypothesis_refs" not in properties:
-        return
-    field = properties["hypothesis_refs"]
-    if refs:
-        field.setdefault("items", {})["enum"] = sorted(refs)
-    else:
-        field["maxItems"] = 0
-    field["description"] = "Use only visible hypothesis references; leave empty when none exist."
-
-
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -90,14 +92,8 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        if name in {"read_network", "load_skill", "inspect_evidence"}:
+        if name == "load_skill":
             tool = base_native_tool(name)
-            if name == "read_network":
-                properties = tool["function"]["parameters"]["properties"]
-                devices = {device: ops for device, ops in availability.device_operations.items() if ops}
-                properties["operation"]["enum"] = sorted(set().union(*devices.values()))
-                properties["device"]["enum"] = sorted(devices)
-                _bound_hypotheses(properties, availability.hypothesis_refs)
             definitions.append(tool)
             continue
         schema = function_tool(name, model, description, "kind")["function"]["parameters"]
@@ -107,10 +103,31 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
                 devices = {device: ops for device, ops in devices.items()
                            if device in availability.cli_devices}
             schema["properties"]["device"]["enum"] = sorted(devices)
-            _bound_hypotheses(schema["properties"], availability.hypothesis_refs)
+        if name == "read_network":
+            devices = {name: ops for name, ops in availability.device_operations.items() if ops}
+            schema["properties"]["operation"]["enum"] = sorted(set().union(*devices.values()))
+            schema["properties"]["device"]["enum"] = sorted(devices)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": compact_schema(schema),
         }})
+    if "inspect_evidence" in enabled:
+        schema = ScopingInspectEvidence.model_json_schema()
+        schema_definitions = schema.pop("$defs")
+        schema["properties"].pop("kind")
+        schema["required"] = ["request"]
+        request = schema_definitions["ScopingEvidenceRequest"]
+        variant = request["discriminator"]["mapping"].pop("query_topology")
+        request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") != variant]
+        schema["$defs"] = referenced_definitions(schema, schema_definitions)
+        schema["$defs"]["InspectMaterialAction"]["properties"]["ref"]["description"] = (
+            "Evidence, Observation or Span reference."
+        )
+        definitions_tool = {"type": "function", "function": {
+            "name": "inspect_evidence",
+            "description": "Inspect authorized archived network materials.",
+            "parameters": compact_schema(schema),
+        }}
+        definitions.append(definitions_tool)
     if "query_topology" in enabled:
         definitions.append(base_native_tool("query_topology"))
     return definitions
@@ -118,7 +135,8 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
 
 def scoping_native_action(
     name: str, arguments: Mapping[str, Any], availability: ScopingToolAvailability,
-) -> ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence | ScopingReturnResult:
+    *, check_authority: bool = True,
+) -> ScopingAction:
     """Validate a function call and convert it to the existing host action.
 
     Rebuild availability immediately before this call to reject stale exposure.
@@ -128,15 +146,25 @@ def scoping_native_action(
         raise ValueError(f"Scoping tool unavailable: {name}")
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
-    if name in {"query_topology", "inspect_evidence"}:
+    if name == "query_topology":
         return ScopingInspectEvidence(
-            kind="INSPECT_EVIDENCE", request=base_native_request(name, dict(arguments)),
+            kind="INSPECT_EVIDENCE",
+            request=ScopingEvidenceRequest(validate_arguments(
+                QueryTopologyAction, dict(arguments), operation=name,
+            )),
         )
+    if name == "inspect_evidence":
+        action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})
+        if action.request.operation == "query_topology":
+            raise ValueError("Call query_topology directly")
+        if isinstance(action.request.root, InspectMaterialAction) and action.request.root.ref.startswith("assess:"):
+            raise ValueError("Inspect authorized network evidence")
+        return action
     kind = _TOOLS[name][0]
-    if name in {"read_network", "load_skill"}:
+    if name == "load_skill":
         arguments = base_native_request(name, dict(arguments)).model_dump()
     action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
-    if name in {"read_network", "read_cli"}:
+    if check_authority and isinstance(action, (ScopingReadNetwork, ScopingReadCli)):
         device = action.device
         if device not in availability.device_operations or (
             name == "read_cli" and availability.cli_devices is not None
@@ -144,7 +172,7 @@ def scoping_native_action(
         ):
             raise ValueError("Device is not currently authorized")
         if (
-            name == "read_network"
+            isinstance(action, ScopingReadNetwork)
             and action.operation not in availability.device_operations[device]
         ):
             raise ValueError("Operation is not currently authorized or supported on device")

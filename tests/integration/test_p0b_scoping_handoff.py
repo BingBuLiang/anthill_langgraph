@@ -43,9 +43,8 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Further investigation needed."}}
 
     def finish(payload):
-        evidence = payload["context_pack"]["evidence_summary"][0]
-        return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
-            "observation_refs": [evidence["observation_id"]], "summary": "Origin Loc-RIB observed."}}
+        assert payload["context_pack"]["evidence_summary"]
+        return {"return_result": {"summary": "Origin Loc-RIB observed.", "sufficiency": "SUFFICIENT"}}
 
     model = OriginModel([{"read_network": {"device": "ORIGIN", "operation": READ_BGP_ROUTE,
         "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
@@ -85,7 +84,6 @@ async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
     monkeypatch.setattr(scoping_runner, "build_scoping_result", result_with_independent_objects)
     model = Model([{"read_network": BGP_READ}, {"return_result": {
         "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
-        "suggested_next_steps": ["Verify the peer."],
     }}])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
     scoping = model.first_gda["context_pack"]["scoping_result"]
@@ -93,7 +91,7 @@ async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
     assert scoping["omitted_discovered_objects"] == 3
     assert scoping["summary"] == "A peer lead was observed."
     assert scoping["unresolved"] == ["Peer identity"]
-    assert scoping["suggested_next_steps"] == ["Verify the peer."]
+    assert not scoping.get("suggested_next_steps")
     assert "references are indexes" in scoping["limitations"][-1]
     assert event_rows(result, "scoping_result")
 
@@ -102,8 +100,8 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
     tmp_path, monkeypatch, fake_docker,
 ):
     def scoping_finish(payload):
-        evidence = payload["context_pack"]["evidence_summary"][0]
-        return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
+        assert payload["context_pack"]["evidence_summary"]
+        return {"return_result": {
                 "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
 
     def cite_delivered(payload):
@@ -129,8 +127,8 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
     tmp_path, monkeypatch, fake_docker,
 ):
     def finish_scoping(payload):
-        evidence = payload["context_pack"]["evidence_summary"][0]
-        return {"return_result": {"evidence_refs": [evidence["evidence_id"]],
+        assert payload["context_pack"]["evidence_summary"]
+        return {"return_result": {
             "summary": "Local adjacency observed.", "unresolved": ["Remote side"]}}
 
     def cite_undelivered(payload):

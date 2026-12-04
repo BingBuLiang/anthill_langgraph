@@ -207,8 +207,8 @@ def plan_context_discovery(
             detail=(
                 f"failure_stage={_INTENT_STAGE}: no registered capability provides "
                 + ", ".join(sorted(intent.value for intent in intents))
-                + f" for a {need.kind.value} need; registering one is required, "
-                "retrying is not"
+                + f" for a {need.kind.value} need. Direct resolution is unavailable. "
+                "Authorized archived evidence or CLI may still answer the question."
             ),
         )
     matched = [
@@ -329,7 +329,7 @@ def _domain_gap_detail(
         "; establish the protocol domain from the task (wording or a scope revision) "
         "before reading a protocol table"
         if not scope.protocol_domains
-        else "; a capability covering that domain has to be registered, retrying is not"
+        else "; direct resolution is unavailable, but authorized evidence may still answer the need"
     )
     return (
         f"failure_stage={_DOMAIN_STAGE}: a {kind.value} need matches registered "
