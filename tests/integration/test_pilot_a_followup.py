@@ -11,6 +11,8 @@ from gda_fixtures import validate_scripted_turn
 from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel, ValidationError
 
+from gda_fixtures import verifier_evidence_feedback
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
 from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates
@@ -151,7 +153,6 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         {"operation": "list_observations", "device": "CE"},
         {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "FROM-ISP"},
         {"operation": "read", "observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 800]},
-        {"operation": "retain", "receipt_id": "rcpt:1", "byte_range": [0, 100]},
         {"operation": "inspect", "ref": "span:1"},
         {"operation": "inspect", "ref": "ev:1"},
         {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
@@ -275,11 +276,11 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             payload = native_payload(messages)
             if role == "diagnosis.verifier":
                 [record] = payload["context"]["evidence_summary"]
-                if "evidence_access_feedback" not in payload:
+                if not verifier_evidence_feedback(payload, messages):
                     return native_call("inspect_evidence", {"request": {
                         "operation": "inspect", "ref": record["evidence_id"],
                     }})
-                feedback = payload["evidence_access_feedback"]
+                feedback = verifier_evidence_feedback(payload, messages)
                 assert not feedback.get("windows")
                 projection = feedback["normalized_evidence"]
                 assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
@@ -308,7 +309,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             if rev == 1:
                 return native_call("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
             if rev == 2:
-                [window] = pack["evidence_access_feedback"]["windows"]
+                [window] = payload["evidence_working_set"]
                 assert json.loads(window["text"])["routes"] == {}
                 return native_call("submit_reasoning_update", {"hypotheses": [{
                     "ref": "local:H1", "mechanism": "Route missing on CE.",

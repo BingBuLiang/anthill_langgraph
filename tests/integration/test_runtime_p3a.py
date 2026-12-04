@@ -51,7 +51,7 @@ async def test_reasoning_receipt_and_question_link_survive_dispatch_and_reuse(tm
             if verifier == 2:
                 [source] = payload["context"]["observation_summary"]
                 return tools_reply("inspect_evidence", {"request": _read(source["observation_id"])})
-            [window] = payload["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             return verification_report(payload, window, "PROVISIONAL", "The interface is visible.")
 
         general += 1
@@ -139,7 +139,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
                     tools_reply("inspect_evidence", inventory))
         if payload["final_turn"]:
             assert payload["required_stop"] == "NO_PROGRESS"
-            assert "previously_delivered_windows" not in payload
+            assert "evidence_working_set" not in payload
             [abstain] = wire["tools"]
             assert "blocking_unknown_refs" not in abstain["function"]["parameters"]["properties"]
             return tools_reply("abstain", {"reason": "The full mechanism is still tentative.",
@@ -201,7 +201,7 @@ async def test_sdk_projects_budget_after_raw_delivery_and_keeps_metadata_tools(t
         feedback = pack["evidence_access_feedback"]
         assert feedback["status"] == "ALREADY_IN_CONTEXT"
         assert feedback["previously_delivered_ranges"] == [[0, 24]]
-        assert feedback["missing_ranges"] == [] and feedback["not_reprojected"]
+        assert feedback["missing_ranges"] == [] and feedback["delivery_code"] == "MODEL_RAW_BYTES_EXHAUSTED"
         assert feedback["ranges_in_this_request"] == []
         return tools_reply("abstain", {"reason": "Only a local observation was verified."})
 
@@ -243,7 +243,7 @@ async def test_replanning_uses_new_coverage_only_after_the_sdk_acknowledges_it(
                 assert feedback["code"] == "ARCHIVE_SCAN_BYTES_EXHAUSTED"
                 assert not feedback.get("windows")
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
-            assert pack["evidence_access_feedback"]["windows"]
+            assert payload["evidence_working_set"]
             [source] = pack["evidence_summary"]
             return tools_reply("submit_reasoning_update", {"interpretations": [{
                 "ref": "local:i", "statement": "This capture provides interface state.",
@@ -294,7 +294,7 @@ async def test_terminal_sends_pending_coverage_without_replaying_history(tmp_pat
             assert "inspect_evidence" in payload["available_tools"]
             if path == "pool":
                 return tools_reply(
-                    "inspect_evidence", {"request": {**_read(origin), "force_reproject": True}},
+                    "inspect_evidence", {"request": _read(origin)},
                     ("inspect_evidence", {"request": {**_read(origin), "byte_range": [24, 48]}}),
                 )
             return httpx.Response(503, json={"error": {"message": "fixture retry"}})
@@ -302,10 +302,11 @@ async def test_terminal_sends_pending_coverage_without_replaying_history(tmp_pat
         assert payload["available_tools"] == [item["function"]["name"] for item in wire["tools"]]
         assert payload["available_tools"] == ["abstain"]
         assert wire["tool_choice"] == "required" and wire["parallel_tool_calls"] is False
-        assert not payload.get("previously_delivered_windows")
+        [window] = payload["evidence_working_set"]
+        assert [window["start_byte"], window["end_byte"]] == ([24, 48] if path == "pool" else [0, 24])
         if path == "pool":
             replay, pending = (row["evidence_access_feedback"] for row in receipts)
-            assert replay["status"] == "OMITTED" and not replay["windows"]
+            assert replay["status"] == "OMITTED" and not replay.get("windows")
             assert pending["ranges_in_this_request"] == [[24, 48]]
         return tools_reply("abstain", {"reason": "One local capture cannot establish the cause."})
 

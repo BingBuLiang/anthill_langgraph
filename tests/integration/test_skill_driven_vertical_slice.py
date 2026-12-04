@@ -19,7 +19,6 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -189,15 +188,15 @@ class _SkillDrivenScriptedModel(StructuredModel):
                 ),
             )
         elif step == 6:
-            ev_fb = pack["evidence_access_feedback"]
+            window = payload["evidence_working_set"][-1]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
-                        RetainEvidenceAction(
-                            operation="retain",
-                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        ReadEvidenceAction(
+                            operation="read", observation_ids=(window["observation_id"],),
+                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
                         )
                     ),
                 ),
@@ -220,7 +219,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
             )
         else:
             # After Host rejects invalid evidence_ref, submit valid span_ref and abstain honestly
-            spans = pack.get("retained_spans", [])
+            evidence = [row["evidence_id"] for row in pack["evidence_summary"]]
             turn = DiagnosisTurn(
                 hypotheses=(
                     Hypothesis(
@@ -233,7 +232,7 @@ class _SkillDrivenScriptedModel(StructuredModel):
                         rationale=(
                             "Observed ExStart/- in raw CLI output; no deterministic OSPF Checker"
                         ),
-                        span_refs=tuple(s["span_id"] for s in spans),
+                        evidence_refs=tuple(evidence),
                         fault_targets=("CE",),
                     ),
                 ),
@@ -303,7 +302,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
     assert observations[0].operation == READ_CLI
     assert len(evidence) == 1
     assert evidence[0].fact["kind"] == "raw_cli"
-    assert len(spans) == 1
+    assert not spans
     # Verify Host rejected the attempt to cite skill_id as evidence_ref in step 6
     assert any(
         ev["kind"] == "diagnosis_turn_rejected"

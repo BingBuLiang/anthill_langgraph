@@ -74,7 +74,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         payload = json.loads(messages[-1]["content"])
         tools = {row["function"]["name"]: row for row in wire["tools"]}
         if not messages[0]["content"].startswith("# Scoping Agent"):
-            gda_windows.extend(payload["previously_delivered_windows"])
+            gda_windows.extend(payload["evidence_working_set"])
             [gap] = payload["context_pack"]["scoping_result"]["scoping_raw_coverage"]
             assert gap["captured_bytes"] == 3668 and gap["unread_ranges"] == [[2313, 3668]]
             assert any(window["observation_id"] == gap["observation_id"]
@@ -93,11 +93,10 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         if scoping == 2:
             assert tool_results["call-2"] == {"status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED",
                                                "resource": "NETWORK_READ"}
-            [short_window] = tool_results["call-0"]["evidence_access_feedback"]["windows"]
+            short_window, long_window = payload["evidence_working_set"]
             feedback = tool_results["call-1"]["evidence_access_feedback"]
-            [long_window] = feedback["windows"]
             assert short_window["text"] == short and long_window["text"] == long[:2313]
-            assert feedback["code"] == "RAW_RANGE_INCOMPLETE"
+            assert feedback["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
             assert feedback["undelivered_ranges"] == [[2313, 3668]]
             evidence.update(short_window)
             return tools_reply("submit_discovery_update", {
@@ -172,11 +171,11 @@ async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp
         [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
                       for row in messages if row["role"] == "tool"]
         if scoping == 2:
-            [window] = feedback["windows"]
+            [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
             observation = window["observation_id"]
             charged = len(window["text"].encode())
         else:
-            assert feedback["status"] == ("ALREADY_IN_CONTEXT" if scoping == 3 else "ALREADY_DELIVERED")
+            assert feedback["status"] == "ALREADY_IN_CONTEXT"
             assert feedback["receipt_refs"] and not feedback.get("windows")
         if scoping == 4:
             return tools_reply("return_result", {})
@@ -191,7 +190,7 @@ async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp
     )
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     [handoff] = events(result, "scoping_result")
-    assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == charged, (
+    assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == charged * 3, (
         handoff, events(result, "scoping_turn"), events(result, "evidence_access"),
     )
 
@@ -226,12 +225,13 @@ async def test_scoping_reads_uncovered_tail_of_overlapping_request(tmp_path, mon
             })
         [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
                       for row in messages if row["role"] == "tool"]
-        [window] = feedback["windows"]
+        windows = json.loads(messages[-1]["content"])["evidence_working_set"]
+        window = windows[-1]
         if scoping == 2:
             prefix_width = window["end_byte"]
             assert prefix_width == 4096 and window["text"] == raw[:prefix_width]
             return tools_reply("inspect_evidence", {"request": {
-                "operation": "inspect", "ref": window["observation_id"], "byte_range": [0, len(raw)],
+                "operation": "inspect", "ref": window["observation_id"], "byte_range": [prefix_width, len(raw)],
             }})
         assert scoping == 3
         assert window["start_byte"] == prefix_width and window["text"] == raw[prefix_width:]
@@ -336,7 +336,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             assert {row["ref"] for row in pack["network_context"]["discoveries"]} == set(
                 handoff["discovery_refs"]
             )
-            assert len(payload["previously_delivered_windows"]) == 2
+            assert len(payload["evidence_working_set"]) == 2
             assert pack["network_context"]["relevant_relations"] == []
             return tools_reply("abstain", {"reason": "The far-end dependency remains unverified."})
 
@@ -347,11 +347,8 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         assert "get_reasoning_graph" not in json.dumps(tools)
         assert "hypothesis_refs" not in json.dumps(tools)
         assert "epistemic_state" not in payload["context_pack"]
-        for message in messages:
-            if message["role"] == "tool":
-                feedback = json.loads(message["content"]).get("evidence_access_feedback", {})
-                for window in feedback.get("windows", []):
-                    windows[window["device"]] = window
+        for window in payload.get("evidence_working_set", []):
+            windows[window["device"]] = window
         turn = len(scoping_requests)
         if turn <= 2:
             return tools_reply("read_cli", {
@@ -724,7 +721,7 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
         if scoping == 3 and fault == "cancel":
             raise CancelledError
         [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
-        [window] = tool["evidence_access_feedback"]["windows"]
+        [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
         if fault == "retry-503" and scoping == 2:
             retry_window = window
             return httpx.Response(503, json={"error": {"message": "temporary test failure"}})

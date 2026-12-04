@@ -20,7 +20,6 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -77,7 +76,7 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 return schema.model_validate({"action": inspect_stdout(
                     record["observation_id"], "10.10.10.0/24",
                 )})
-            assert "10.10.10.0/24" in payload["evidence_access_feedback"]["windows"][0]["text"]
+            assert "10.10.10.0/24" in payload["evidence_working_set"][0]["text"]
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "CE's delivered Loc-RIB output contains the route.",
                 "assessments": [{
@@ -109,7 +108,6 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
         self.calls.append(payload)
         self.general_step += 1
         pack = payload["context_pack"]
-        spans = pack.get("retained_spans", [])
         step = self.general_step
 
         if step == 1:
@@ -150,19 +148,19 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 ),
             )
         elif step == 3:
-            ev_fb = pack.get("evidence_access_feedback") or {}
+            window = payload["evidence_working_set"][-1]
             assert "question_result" not in pack
             turn = DiagnosisProposal(
                 hypotheses=(),
                 critical_unknowns=(),
                 question_dispositions=(QuestionDisposition(
-                    question_ref="q-adjacency", outcome="OPEN", reason="Retain the specific neighbor output before citing it.",
+                    question_ref="q-adjacency", outcome="OPEN", reason="Review the specific neighbor output before citing it.",
                 ),),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
-                        RetainEvidenceAction(
-                            operation="retain",
-                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        ReadEvidenceAction(
+                            operation="read", observation_ids=(window["observation_id"],),
+                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
                         )
                     ),
                 ),
@@ -183,7 +181,7 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 question_dispositions=(QuestionDisposition(
                     question_ref="q-adjacency", outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
                     reason="The retained neighbor output identifies its adjacency state.",
-                    basis_refs=(spans[0]["span_id"],),
+                    basis_refs=("receipt:" + payload["evidence_working_set"][0]["receipt_id"],),
                 ),),
                 action=ReadCliDiagnosisAction(
                     request=CliReadProposal(
@@ -334,8 +332,8 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     assert {row.observation_id for row in evidence if row.fact["kind"] == "raw_cli"} == {
         obs.observation_id for obs in observations
     }
-    assert len(spans) == 2
-    assert len({item.retained_by for item in spans}) == 2
+    assert len(spans) == 1
+    assert spans[0].retained_by.startswith("assignment:")
     assert all("question_result" not in e["payload"] for e in result.diagnosis_trace
                if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]

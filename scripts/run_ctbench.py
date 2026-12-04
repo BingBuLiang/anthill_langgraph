@@ -67,10 +67,11 @@ class CTBenchModel(OpenAIStructuredModel):
     def __init__(
         self, trace: DiagnosisTrace, *, api_key: str, base_url: str | None,
         model: str | None, deepseek_thinking: bool, replay_guidance: str,
+        context_limit_tokens: int | None = None,
     ) -> None:
         super().__init__(
             trace, api_key=api_key, base_url=base_url, model=model,
-            deepseek_thinking=deepseek_thinking,
+            deepseek_thinking=deepseek_thinking, context_limit_tokens=context_limit_tokens,
         )
         self._replay_guidance = replay_guidance
 
@@ -213,11 +214,13 @@ async def _diagnose(
     scoping_seconds = scoping_seconds_for_model(base_url, thinking)
     readable_devices = frozenset(environment.command_catalog)
     guidance = _replay_guidance()
+    context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
 
     def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
         return CTBenchModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             replay_guidance=guidance,
+            context_limit_tokens=int(context_limit) if context_limit else None,
         )
 
     def validate_answer(result: DiagnosisResult) -> None:

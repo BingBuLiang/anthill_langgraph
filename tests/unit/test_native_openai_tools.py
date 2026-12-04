@@ -124,3 +124,46 @@ async def test_scoping_transport_failure_never_replays_sensitive_tool_result(mon
     assert len(requests) == 1
     assert requests[0]["messages"][-1]["content"] == "restricted text"
     assert not any(kind == "llm_retry" for kind, _ in trace.events)
+
+
+async def test_native_input_fit_accounts_for_tool_history_and_output_tokens(monkeypatch):
+    from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
+
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "result", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "done"}}],
+        })
+
+    client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **options: client(
+        **options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    ))
+    backend = OpenAIStructuredModel(
+        Trace(), api_key="fixture", base_url="https://api.deepseek.com", model="fixture",
+        context_limit_tokens=17000,
+    )
+    role = "diagnosis.scoping"
+    tools = [{"type": "function", "function": {"name": "read", "description": "read" * 50,
+                                              "parameters": {"type": "object"}}}]
+    instructions = "Read only. " * 20
+    messages = [{"role": "user", "content": "metadata"}]
+
+    def prepare(original, fits):
+        assert fits(original)
+        assert not fits([{"role": "user", "content": "界" * 400}])
+        return original
+
+    delivery = ModelDelivery(role, "test-context", lambda *_: None, prepare=prepare)
+    await invoke_with_delivery(
+        backend.propose_tools(role, instructions, messages, tools),
+        delivery, messages, managed=True, native=True,
+    )
+    assert requests[0]["max_tokens"] == 16000 and requests[0]["tools"] == tools
+    with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):
+        await backend.propose_tools(role, instructions, [{"role": "user", "content": "界" * 400}], tools)
+    assert len(requests) == 1

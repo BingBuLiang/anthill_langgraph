@@ -27,7 +27,7 @@ class FaultAnchor(StrictModel):
     )
     evidence_ref: Text
     span_ref: Text | None = Field(
-        default=None, description="Optional delivered stdout span from the same Evidence observation.",
+        default=None, description="Delivered stdout span or receipt:<id>@start:end from the same Evidence observation.",
     )
     contribution: Text
     destination: Text | None = None

@@ -484,7 +484,7 @@ class DirectAssessment(StrictModel):
     absence_domain: ProposalText | None = None
     basis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=8,
-        description="Cite delivered Evidence or Finding IDs, retained spans, or substantive archive receipt IDs. Directional assessments require applicable basis.",
+        description="Cite delivered Evidence or Finding IDs, retained spans, or substantive archive receipt IDs (receipt:<id>@start:end for a confirmed subrange). Directional assessments require applicable basis.",
     )
     basis_relations: tuple[AssessmentBasisRelation, ...] = Field(default=(), max_length=24)
     requires_premise_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)

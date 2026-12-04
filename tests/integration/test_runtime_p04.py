@@ -38,7 +38,7 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                     "request": {"operation": "inspect", "ref": source["evidence_id"]},
                 })
             if verifier == 3:
-                assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
+                assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 return raw_call("submit_verification_update", '{"assessments":[')
             if verifier == 4:
                 [reply] = [row for row in messages if row["role"] == "tool"]
@@ -234,7 +234,7 @@ async def test_internal_projection_preserves_pending_evidence_delivery(tmp_path,
         if general == 2:
             [row] = payload["context_pack"]["evidence_summary"]
             return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": row["evidence_id"]}})
-        assert "deny 5" in payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"]
+        assert "deny 5" in payload["evidence_working_set"][0]["text"]
         return tools_reply("abstain", {"reason": "Operational evidence remains outstanding."})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)

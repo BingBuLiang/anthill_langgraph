@@ -260,7 +260,12 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     [candidate] = changed["current_epistemic"]["epistemic_state"]["hypotheses"]
     if model.gda_assessment == "PROVISIONAL":
         assert candidate["evidence_assessment"] is None
-        assert set(candidate["unavailable_assessment_basis"]) == {model.evidence_id, local.assessment_id}
+        stale = set(candidate["unavailable_assessment_basis"])
+        assert {model.evidence_id, local.assessment_id} <= stale
+        extra = stale - {model.evidence_id, local.assessment_id}
+        with store.transaction(write=False) as tx:
+            assert extra <= {span.span_id for span in tx.spans(CASE)}
+
     else:
         assert candidate["evidence_assessment"] == "UNDETERMINED"
     assert changed["events"] == list(events)
@@ -345,7 +350,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 source_id = evidence["evidence_id"]
                 content = {"action": inspect_stdout(evidence["observation_id"], target["prefix"])}
             else:
-                window = payload["evidence_access_feedback"]["windows"][0]
+                window = payload["evidence_working_set"][0]
                 assert target["prefix"] in window["text"]
                 [previous] = payload["progress"]["admitted_assessments"]
                 answer = native_call("submit_verification_update", {"assessments": [{
@@ -472,13 +477,13 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                     }})
                 if self.verifier_calls == 4:
                     return turn(inspect_stdout(context["read_feedback"]["observation_id"], "route-map"))
-                [window, *_] = payload["evidence_access_feedback"]["windows"]
+                [window, *_] = payload["evidence_working_set"]
                 is_policy = self.verifier_calls == 5
                 obs = window["observation_id"]
                 evidence = next(row for row in context["evidence_summary"] if row["observation_id"] == obs)
                 assert "raw_text" not in evidence["fact"]
                 if is_policy and not policy_applies:
-                    assert any("IMPORT permit 10" in item["text"] for item in payload["evidence_access_feedback"]["windows"])
+                    assert any("IMPORT permit 10" in item["text"] for item in payload["evidence_working_set"])
                 return turn({"kind": "STOP", "reason": "The archived output answers the scoped goal.",
                              "decision_impact": (
                                  ("The deny sequence matches the prefix." if policy_applies
@@ -545,12 +550,9 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
             if self.calls == 5:
                 return turn(inspect_stdout(config["observation_id"], "route-map"))
             if self.calls == 6:
-                [self.policy_window, *_] = pack["evidence_access_feedback"]["windows"]
-                return turn({"kind": "INSPECT_EVIDENCE", "request": {
-                    "operation": "retain", "receipt_id": self.policy_window["receipt_id"],
-                }})
-            if self.calls == 7:
-                self.config_span = pack["evidence_access_feedback"]["span"]["span_id"]
+                self.policy_window = next(row for row in payload["evidence_working_set"]
+                                          if "IMPORT deny" in row["text"])
+                self.config_span = "receipt:" + self.policy_window["receipt_id"]
                 route = next(row for row in pack["evidence_summary"] if row["evidence_id"] == self.evidence_id)
                 return turn(inspect_stdout(route["observation_id"], "10.10.10.0/24"))
             return turn({"kind": "CONCLUDE", "selected_hypotheses": ["P"],
@@ -592,11 +594,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
     reads = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
     assert len({row["observation_id"] for row in reads}) == 2
     assert len({(row["actor"], row["observation_id"], row["start_byte"], row["end_byte"]) for row in reads}) == len(reads)
-    receipts = {(row["actor"], row["receipt_id"]) for row in reads}
-    carried = [row["payload"] for row in events if row["kind"] == "evidence_windows_carried"]
-    assert bool(carried) is policy_applies
-    assert all(
-        not row["new_coverage"]
-        and all((row["actor"], receipt_id) in receipts for receipt_id in row["receipt_ids"])
-        for row in carried
-    )
+    reprojected = [row["payload"] for row in events if row["kind"] == "evidence_working_set_dispatched"
+                   and row["payload"]["reprojected_bytes"]]
+    assert reprojected
+    assert all(row["reprojected_bytes"] <= row["raw_bytes"] for row in reprojected)

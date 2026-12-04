@@ -4,6 +4,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from json import loads
 from typing import Protocol
 from uuid import uuid4
 
@@ -130,17 +131,11 @@ class ModelVerificationPlanner:
         context: ContextPack,
         *,
         record: Callable[[str, dict[str, JsonValue]], None],
-        evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
-        evidence_delivered: Callable[[object, str], None] = lambda *_: None,
+        evidence_delivered: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
         evidence_prepare: Callable[
-            [dict[str, JsonValue], str], dict[str, JsonValue]
-        ] = lambda feedback, _: feedback,
-        carried_windows: Callable[
-            [dict[str, JsonValue] | None, str], list[dict[str, JsonValue]]
-        ] = lambda *_: [],
-        evidence_dispatch: Callable[
-            [str, dict | None, list[dict]], None
-        ] = lambda *_: None,
+            [dict, dict[str, dict], str, Callable[[dict], bool]], list[dict]
+        ] | None = None,
+        evidence_dispatch: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
         evidence_cleanup: Callable[[], None] = lambda: None,
         structured_retries: int = 2,
         refresh_context: Callable[[], ContextPack] | None = None,
@@ -184,11 +179,9 @@ class ModelVerificationPlanner:
         self._request_read_available = request_read_available
         self._preflight_reads = preflight_reads
         self._record = record
-        self._evidence_input = evidence_input
         self._evidence_delivered = evidence_delivered
         self._evidence_prepare = evidence_prepare
         self._evidence_dispatch = evidence_dispatch
-        self._carried_windows = carried_windows
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
         self._exchange: list[dict] = []
@@ -198,6 +191,10 @@ class ModelVerificationPlanner:
         self._batch_results: dict[str, dict] = {}
         self.last_invocation: str | None = None
         self.closing_reason: str | None = None
+
+    @property
+    def active_call_id(self) -> str | None:
+        return self._active_call
 
     def note_action_result(self, result: dict) -> None:
         if self._active_call is None:
@@ -249,9 +246,6 @@ class ModelVerificationPlanner:
         correction = ""
         transport_retried = False
         actual_calls = 0
-        feedback: dict[str, JsonValue] | None = None
-        prepared: dict[str, JsonValue] | None = None
-        carried: list[dict[str, JsonValue]] = []
         confirmed = False
         binding = {
             "case_id": goal.case_id, "goal_id": goal.goal_id,
@@ -261,10 +255,7 @@ class ModelVerificationPlanner:
         if dispatch_tools is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED", code="MODEL_TOOLS_UNSUPPORTED")
         try:
-            feedback = self._evidence_input()
-
             def prepare() -> object:
-                nonlocal feedback, prepared, carried, correction
                 self._authorize_model_call()
                 if self._refresh_context is not None:
                     refreshed = self._refresh_context()
@@ -273,12 +264,6 @@ class ModelVerificationPlanner:
                             update={"skill_feedback": self._context.skill_feedback},
                         )
                     self._context = refreshed
-                prepared = (
-                    self._evidence_prepare(feedback, call.call_id)
-                    if feedback is not None else None
-                )
-                if prepared is not None and prepared.get("status") == "REJECTED":
-                    feedback = prepared
                 payload = self._payload(goal, progress)
                 payload["available_tools"] = sorted(exposed)
                 if "read_network" not in exposed and "read_cli" not in exposed:
@@ -287,35 +272,45 @@ class ModelVerificationPlanner:
                     payload.pop("verification_capabilities", None)
                     payload.pop("binding_discovery", None)
                     payload.pop("allowed_operations", None)
-                if prepared is not None:
-                    payload["evidence_access_feedback"] = (
-                        {key: value for key, value in prepared.items() if key != "next_step"}
-                        if progress.closing_reason else prepared
-                    )
-                carried = self._carried_windows(prepared, call.call_id)
-                if carried:
-                    payload["previously_delivered_windows"] = carried
-                context = payload["context"]
-                access = context.get("evidence_access_options", {})
-                feedback_windows = (prepared or {}).get("windows", [])
-                in_context = {
-                    window["receipt_id"] for window in [*carried, *feedback_windows]
-                    if window.get("text") and window.get("receipt_id")
-                }
-                for window in access.get("delivered_windows", []):
-                    window["in_context"] = window["receipt_id"] in in_context
-                facts_in_context = {
-                    row["evidence_id"] for row in context.get("evidence_summary", []) if row.get("fact")
-                }
-                if normalized := (prepared or {}).get("normalized_evidence"):
-                    if normalized.get("fact"):
-                        facts_in_context.add(normalized["evidence_id"])
-                for row in access.get("delivered_projections", []):
-                    row["in_context"] = row["evidence_id"] in facts_in_context
                 if correction:
                     payload["schema_feedback"] = correction
                 project = getattr(self._model, "project_payload", lambda value: value)
                 return [*self._exchange, {"role": "user", "content": to_json(project(payload)).decode()}]
+
+            def project_evidence(wire: object, fits: Callable[[object], bool]) -> object:
+                assert isinstance(wire, list) and self._evidence_prepare is not None
+                project = getattr(self._model, "project_payload", lambda value: value)
+                payload = loads(wire[-1]["content"])
+                results = {
+                    message["tool_call_id"]: loads(message["content"])
+                    for message in wire if message["role"] == "tool"
+                }
+
+                def encode(current: dict) -> list[dict]:
+                    return [
+                        {**message, "content": to_json(project(results[message["tool_call_id"]])).decode()}
+                        if message["role"] == "tool" else message
+                        for message in wire[:-1]
+                    ] + [{**wire[-1], "content": to_json(project(current)).decode()}]
+
+                windows = self._evidence_prepare(
+                    payload, results, call.call_id, lambda current: fits(encode(current)),
+                )
+                context = payload.get("context", {})
+                access = context.get("evidence_access_options", {})
+                visible = {window["receipt_id"] for window in windows if window.get("receipt_id")}
+                for window in access.get("delivered_windows", []):
+                    window["in_context"] = window["receipt_id"] in visible
+                facts_in_context = {
+                    row["evidence_id"] for row in context.get("evidence_summary", []) if row.get("fact")
+                }
+                for feedback in [payload, *results.values()]:
+                    if normalized := (feedback.get("evidence_access_feedback") or {}).get("normalized_evidence"):
+                        if normalized.get("fact"):
+                            facts_in_context.add(normalized["evidence_id"])
+                for row in access.get("delivered_projections", []):
+                    row["in_context"] = row["evidence_id"] in facts_in_context
+                return encode(payload)
 
             def dispatch() -> None:
                 self._check_dispatch()
@@ -354,7 +349,7 @@ class ModelVerificationPlanner:
                 def confirm(current: dict, results: tuple[dict, ...], invocation: str) -> None:
                     nonlocal confirmed
                     confirmed = True
-                    self._evidence_delivered(current, invocation)
+                    self._evidence_delivered(current, results, invocation)
                     for result in results:
                         report = result.get("discovery_report")
                         if isinstance(report, dict) and "delegation_id" in report:
@@ -366,15 +361,15 @@ class ModelVerificationPlanner:
 
                 delivery = ModelDelivery(
                     "diagnosis.verifier", call.call_id, confirm,
-                    on_dispatch=lambda current, _results, invocation: self._evidence_dispatch(
-                        invocation, current.get("evidence_access_feedback"),
-                        current.get("previously_delivered_windows", []),
-                    ),
+                    on_dispatch=self._evidence_dispatch,
+                    prepare=project_evidence if self._evidence_prepare is not None else None,
                 )
                 try:
                     messages = []
                     if not getattr(self._model, "manages_verification_dispatch", False):
                         messages = prepare()
+                        if delivery.prepare is not None:
+                            messages = delivery.prepare(messages, lambda _: True)
                         instructions = call.instructions()
                         dispatch()
                         call.dispatched = True
@@ -413,7 +408,7 @@ class ModelVerificationPlanner:
                 except ModelCallFailed as failure:
                     actual_calls += int(call.dispatched)
                     if delivery.confirmed:
-                        feedback = None
+                        self._evidence_cleanup()
                     detail = bounded_issues(failure.detail)
                     is_schema = bool(detail) and all(
                         issue.get("stage") in {"TOOL_PROTOCOL", "TOOL_ARGUMENT_VALIDATION"} for issue in detail

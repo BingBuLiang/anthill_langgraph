@@ -193,12 +193,8 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
-            if hva == 3:
-                window = payload["evidence_access_feedback"]["windows"][0]
-                return tools_reply("inspect_evidence", {"request": {
-                    "operation": "retain", "receipt_id": window["receipt_id"],
-                }})
-            span = payload["evidence_access_feedback"]["span"]["span_id"]
+            window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
+            span = "receipt:" + window["receipt_id"]
             assessment = {
                 "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
                 "judgment": "SUPPORTED", "basis_refs": [span],

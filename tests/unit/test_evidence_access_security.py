@@ -1,8 +1,8 @@
 r"""EvidenceAccess 安全失败路径的行为级回归（SDO-P0.1 / 审计 R-04）。
 
 审计报告指出：`EVIDENCE_SPAN_NOT_FOUND`、`EVIDENCE_SPAN_RANGE_MISMATCH`、
-`EVIDENCE_SPAN_DIGEST_MISMATCH`、`EVIDENCE_RECEIPT_CONTENT_CHANGED`、
-`EVIDENCE_RETAIN_TEXT_BOUNDARY`、`EVIDENCE_CURSOR_SOURCE_CHANGED` 六个错误码在
+`EVIDENCE_SPAN_DIGEST_MISMATCH`、`ASSESSMENT_WINDOW_SOURCE_CHANGED`、
+`ASSESSMENT_WINDOW_TEXT_BOUNDARY`、`EVIDENCE_CURSOR_SOURCE_CHANGED` 六个错误码在
 `tests/` 中引用数为 0。防御代码存在但从未被触发，等于从未被验证。
 
 本文件的纪律：
@@ -187,7 +187,7 @@ def test_retain_rejects_changed_source_version(archive, change):
     else:
         updated = observation.model_copy(update={"payload": {"config_epoch": "e2"}})
     replace_observation(store, updated)
-    assert retain(session, window["receipt_id"])["code"] == "EVIDENCE_RECEIPT_SOURCE_CHANGED"
+    assert cite(session, window["receipt_id"])["code"] == "ASSESSMENT_WINDOW_NOT_DELIVERED"
     with store.transaction(write=False) as tx:
         assert not tx.spans(case.case_id)
 
@@ -278,8 +278,20 @@ def test_assessment_retention_is_actor_scoped_exact_and_metered(archive):
         assert (span.start_byte, span.end_byte, span.receipt_id) == (0, 11, identity)
 
 
-def retain(session, receipt_id: str, **fields):
-    return perform(session, operation="retain", receipt_id=receipt_id, **fields)
+def cite(session, receipt_id: str, *, byte_range=None):
+    selector = f"receipt:{receipt_id}"
+    if byte_range:
+        selector += f"@{byte_range[0]}:{byte_range[1]}"
+    try:
+        ref = session.assessment_window(selector)
+        case_id = session.case().case_id
+        with session.store.transaction() as tx:
+            session.commit_assessment_windows(tx, (ref,))
+            span = tx.span(case_id, ref)
+        session.assessment_windows_committed((ref,))
+    except ContractViolation as failure:
+        return {"status": "REJECTED", "code": str(failure).partition(":")[0]}
+    return {"status": "OK", "span": span.model_dump()}
 
 
 # --------------------------------------------------------------------------- #
@@ -294,8 +306,8 @@ def test_unread_window_cannot_be_retained(archive) -> None:
         stream="stdout", byte_range=(0, 5),
     )
     # 只“看过”没有“投递进模型上下文” → 回执不转正，不能留证。
-    assert retain(session, response["windows"][0]["receipt_id"])["code"] == (
-        "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    assert cite(session, response["windows"][0]["receipt_id"])["code"] == (
+        "ASSESSMENT_WINDOW_NOT_DELIVERED"
     )
 
 
@@ -314,7 +326,7 @@ def test_receipt_with_altered_text_is_not_promoted(archive) -> None:
         {"windows": [{"receipt_id": receipt_id, "text": "alpha beta gammz"}]}, "diag:tampered"
     )
     assert receipt_id not in session.receipts
-    assert retain(session, receipt_id)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    assert cite(session, receipt_id)["code"] == "ASSESSMENT_WINDOW_NOT_DELIVERED"
 
 
 def test_receipt_cannot_be_used_by_another_caller(archive) -> None:
@@ -325,9 +337,9 @@ def test_receipt_cannot_be_used_by_another_caller(archive) -> None:
     receipt_id = window["receipt_id"]
 
     other = access(actor="verifier")
-    assert retain(other, receipt_id)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    assert cite(other, receipt_id)["code"] == "ASSESSMENT_WINDOW_NOT_DELIVERED"
     # 同一调用方、同一会话内仍可留证（证明拒绝来自“回执归属”，不是整体不可用）。
-    assert retain(owner, receipt_id)["status"] == "OK"
+    assert cite(owner, receipt_id)["status"] == "OK"
 
 
 def test_retain_range_must_stay_inside_the_delivered_window(archive) -> None:
@@ -337,13 +349,13 @@ def test_retain_range_must_stay_inside_the_delivered_window(archive) -> None:
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
     receipt_id = window["receipt_id"]
 
-    assert retain(session, receipt_id, byte_range=(0, 9))["code"] == (
-        "EVIDENCE_RETAIN_RANGE_NOT_DELIVERED"
+    assert cite(session, receipt_id, byte_range=(0, 9))["code"] == (
+        "ASSESSMENT_WINDOW_NOT_DELIVERED"
     )
-    assert retain(session, receipt_id, byte_range=(0, 2049))["code"] == (
-        "EVIDENCE_RETAIN_RANGE_NOT_DELIVERED"
+    assert cite(session, receipt_id, byte_range=(0, 2049))["code"] == (
+        "ASSESSMENT_WINDOW_INVALID_RANGE"
     )
-    assert retain(session, receipt_id, byte_range=(0, 5))["status"] == "OK"
+    assert cite(session, receipt_id, byte_range=(0, 5))["status"] == "OK"
 
 
 def test_receipt_content_change_is_rejected(archive, monkeypatch) -> None:
@@ -357,7 +369,7 @@ def test_receipt_content_change_is_rejected(archive, monkeypatch) -> None:
         return RawOutputWindow(0, b"ALPHA", len(b"alpha"))
 
     monkeypatch.setattr(store, "read_raw_output", drifted)
-    assert retain(session, receipt_id)["code"] == "EVIDENCE_RECEIPT_CONTENT_CHANGED"
+    assert cite(session, receipt_id)["code"] == "ASSESSMENT_WINDOW_SOURCE_CHANGED"
 
 
 # --------------------------------------------------------------------------- #
@@ -377,7 +389,7 @@ def test_span_source_change_is_rejected(archive, monkeypatch) -> None:
     observation = record("obs:span-source", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = retain(session, window["receipt_id"])["span"]
+    span = cite(session, window["receipt_id"])["span"]
 
     original = store.authorized_raw_ref
 
@@ -397,7 +409,7 @@ def test_span_digest_change_is_rejected(archive, monkeypatch) -> None:
     observation = record("obs:span-digest", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = retain(session, window["receipt_id"])["span"]
+    span = cite(session, window["receipt_id"])["span"]
 
     def swapped(*_args, **_kwargs):
         return RawOutputWindow(0, b"ALPHA", len(b"alpha beta gamma"))
@@ -417,10 +429,10 @@ def test_retain_rejects_non_utf8_boundary(archive) -> None:
     receipt_id = window["receipt_id"]
 
     # 1..3 把 3 字节的“接”切开，落在 UTF-8 字符中间。
-    assert retain(session, receipt_id, byte_range=(1, 3))["code"] == (
-        "EVIDENCE_RETAIN_TEXT_BOUNDARY"
+    assert cite(session, receipt_id, byte_range=(1, 3))["code"] == (
+        "ASSESSMENT_WINDOW_TEXT_BOUNDARY"
     )
-    assert retain(session, receipt_id, byte_range=(1, 1 + len(data)))["status"] == "OK"
+    assert cite(session, receipt_id, byte_range=(1, 1 + len(data)))["status"] == "OK"
 
 
 def test_cursor_source_change_is_rejected(archive, monkeypatch) -> None:
@@ -460,7 +472,7 @@ def test_span_access_is_case_local(archive) -> None:
     observation = record("obs:local", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = retain(session, window["receipt_id"])["span"]
+    span = cite(session, window["receipt_id"])["span"]
 
     cross = access(case_record=other)
     assert perform(cross, operation="inspect", ref=span["span_id"])["code"] == (
@@ -511,7 +523,7 @@ def test_restored_material_is_reauthorized_and_reverified(tmp_path, archive) -> 
     observation = record("obs:restored", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = retain(session, window["receipt_id"])["span"]
+    span = cite(session, window["receipt_id"])["span"]
 
     # 重开同一个库 + 新会话：留证与归档必须仍然可用（不是靠内存缓存）。
     reopened = SQLiteDomainStore(store.path)
@@ -548,7 +560,7 @@ def test_archived_blob_tampering_is_not_consumable(archive) -> None:
     observation = record("obs:tamper", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = retain(session, window["receipt_id"])["span"]
+    span = cite(session, window["receipt_id"])["span"]
 
     (blob,) = Path(store.path.parent).rglob(span["blob_digest"])
     blob.write_bytes(b"ALPHA" + b" " * (len(b"alpha beta gamma") - 5))
@@ -579,7 +591,7 @@ def test_span_retention_cannot_exceed_service_limits(archive) -> None:
     kept = 0
     for index in range(9):
         start = index * 128
-        response = retain(session, receipt_id, byte_range=(start, start + 128))
+        response = cite(session, receipt_id, byte_range=(start, start + 128))
         if response["status"] == "REJECTED":
             assert response["code"] == "SPAN_RETENTION_LIMIT"
             break

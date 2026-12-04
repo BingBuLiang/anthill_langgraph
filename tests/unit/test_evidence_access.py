@@ -6,7 +6,6 @@ from sqlite3 import IntegrityError
 import pytest
 from pydantic import ValidationError
 
-from anthill.case import evidence_access
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
@@ -15,7 +14,7 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, ObservationStatus
-from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -80,6 +79,29 @@ def read(session, oid, start, end):
                    byte_range=(start, end))
 
 
+def send(session, invocation, *feedbacks, terminal=False):
+    windows = session.select_working_set(
+        [dict(feedback) for feedback in feedbacks], terminal=terminal,
+    )
+    session.dispatch_working_set(invocation, windows)
+    session.confirm_working_set(invocation, windows)
+    return windows
+
+
+def cite(session, receipt, bounds=None):
+    selector = f"{receipt}@{bounds[0]}:{bounds[1]}" if bounds else receipt
+    ref = session.assessment_window(selector)
+    case_id = session.case().case_id
+    try:
+        with session.store.transaction() as tx:
+            session.commit_assessment_windows(tx, (ref,))
+        session.assessment_windows_committed((ref,))
+    finally:
+        session.discard_assessment_windows()
+    with session.store.transaction(write=False) as tx:
+        return tx.span(case_id, ref)
+
+
 def test_rejected_read_audits_target_without_raw_content(archive):
     record, open_access, _, _ = archive
     record("obs:restricted", b"private raw content")
@@ -94,101 +116,84 @@ def test_rejected_read_audits_target_without_raw_content(archive):
     assert "observation_id_sha256" not in feedback
 
 
-def test_working_set_uses_task_priority_and_keeps_distinct_sources(archive):
+def test_working_set_refreshes_only_explicit_ranges_and_retains_display_order(archive):
     record, open_access, _, _ = archive
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
-    for index, device in enumerate(("CE", "CE2", "CE3", "CE4", "CE2")):
-        text = f"substantive evidence {index}".encode()
-        oid = f"obs:{index}"
-        record(oid, text, device=device)
-        feedback = read(session, oid, 0, len(text))
-        session.dispatch_working_set(f"diag:{index}", feedback, [])
-        session.delivered(feedback, f"diag:{index}")
-
-    carried = session.carried_windows(None, priority={"obs:0", "obs:1"}, capacity=44)
-    assert [window["observation_id"] for window in carried] == ["obs:1", "obs:0"]
-    assert len(session.carried_windows(None)) == 5
-    raw = BudgetResource.MODEL_RAW_BYTES
-    scans = BudgetResource.ARCHIVE_SCAN_BYTES
-    access = BudgetResource.EVIDENCE_ACCESS
-    before = dict(session.budget.used)
-    session.dispatch_working_set("comparison", None, carried)
-    session.confirm_carried_windows("comparison", carried)
-    assert session.budget.used[raw] - before[raw] == 44
-    assert session.budget.used[scans] == before[scans]
-    assert session.budget.used[access] == before[access]
-
-    session.permits_raw = lambda row, stream: row.observation_id != "obs:4"
-    assert len(session.carried_windows(None)) == 4
-    session.epochs = ContextEpochs(config_epoch="new")
-    assert session.carried_windows(None) == []
+    for index, device in enumerate(("CE", "CE2", "CE3")):
+        record(f"obs:{index}", b"0123456789", device=device)
+        send(session, f"collect:{index}", read(session, f"obs:{index}", 0, 10))
+    feedback = read(session, "obs:0", 0, 10)
+    assert feedback["status"] == "ALREADY_IN_CONTEXT" and not feedback.get("windows")
+    for index in range(5):
+        windows = send(session, f"followup:{index}", *([feedback] if not index else []))
+        assert [row["observation_id"] for row in windows] == ["obs:0", "obs:1", "obs:2"]
+    session.raw_turn_bytes = 20
+    windows = send(session, "pressure")
+    assert [row["observation_id"] for row in windows] == ["obs:0", "obs:2"]
+    session.raw_turn_bytes = 30
+    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:0", "obs:2"]
+    assert session.delivered_answer_receipts("obs:1")
+    recalled = read(session, "obs:1", 0, 10)
+    assert recalled["status"] == "OK"
+    windows = send(session, "recall", recalled)
+    assert [row["observation_id"] for row in windows] == ["obs:0", "obs:2", "obs:1"]
 
 
 @pytest.mark.parametrize("capacity, count", [(8192, 2), (16384, 4), (32768, 6)])
-def test_working_set_byte_capacity_and_utf8(archive, monkeypatch, capacity, count):
+def test_working_set_byte_capacity_and_utf8(archive, capacity, count):
     record, open_access, _, _ = archive
-    monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", capacity)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
+    session.raw_turn_bytes = capacity
     for index in range(6):
         data = (f"{index}é" + "a").encode() * 1024
         oid = f"obs:{index}"
         record(oid, data)
-        feedback = read(session, oid, 0, len(data))
-        session.delivered(feedback, f"diag:{index}")
-    windows = session.carried_windows(None)
+        send(session, f"diag:{index}", read(session, oid, 0, len(data)))
+    windows = session.select_working_set([])
     assert [row["observation_id"] for row in windows] == [
-        f"obs:{index}" for index in range(5, 5 - count, -1)
+        f"obs:{index}" for index in range(6 - count, 6)
     ]
     assert sum(len(row["text"].encode()) for row in windows) == 4096 * count
     quota = BudgetResource.MODEL_RAW_BYTES
-    session.budget.limits[quota] = count * 4096
-    session.dispatch_working_set("dispatch", None, windows)
-    assert session.carried_windows(None) == []
-    assert session.budget.used[quota] == count * 4096
+    before = session.budget.used[quota]
+    session.budget.limits[quota] = before + count * 4096
+    session.dispatch_working_set("dispatch", windows)
+    assert session.select_working_set([]) == []
+    assert session.budget.used[quota] - before == count * 4096
 
 
 @pytest.mark.parametrize("length", [2048, 2049, 2832, 4096])
-def test_working_set_has_no_per_window_carry_threshold(archive, length):
+def test_working_set_has_no_per_window_threshold(archive, length):
     record, open_access, _, _ = archive
     data = b"x" * length
     row = record("obs:sized", data)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
-    feedback = read(session, row.observation_id, 0, length)
-    session.delivered(feedback, "first")
-    [window] = session.carried_windows(None)
+    send(session, "first", read(session, row.observation_id, 0, length))
+    [window] = session.select_working_set([])
     assert (window["start_byte"], window["end_byte"]) == (0, length)
     assert window["slice_digest"] == sha256(data).hexdigest()
 
 
-def test_working_set_exact_duplicates_and_union_coverage(archive, monkeypatch):
+def test_working_set_exact_duplicates_and_union_coverage(archive):
     record, open_access, _, _ = archive
-    record("obs:ranges", b"abcdefghijklmnopqrstuv")
+    data = b"abcdefghijklmnopqrstuv"
+    record("obs:ranges", data)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
-    monkeypatch.setattr(evidence_access, "WORKING_SET_LOCATORS", 3)
-    for index, (start, end) in enumerate(((0, 4), (8, 12), (0, 4), (3, 9), (2, 10))):
-        feedback = read(session, "obs:ranges", start, end)
-        if index == 2:
-            assert (0, 4) not in {
-                (row["start_byte"], row["end_byte"]) for row in session.carried_windows(feedback)
-            }
-            assert [(row["start_byte"], row["end_byte"])
-                    for row in session.carried_windows(feedback)] == [(8, 12)]
-        session.delivered(feedback, f"diag:{index}")
-    deliveries = [row["payload"] for row in session.trace.events
-                  if row["kind"] == "evidence_window_delivered"]
-    assert [row["new_coverage_bytes"] for row in deliveries] == [4, 4, 0, 4, 0]
-    assert len(session._recent_windows) == 3
-    assert len(session.receipts) == 5
-    assert all(sha256(row["text"].encode()).hexdigest() == row["slice_digest"]
-               for row in session.carried_windows(None))
+    send(session, "first", read(session, "obs:ranges", 0, 4))
+    send(session, "second", read(session, "obs:ranges", 8, 12))
+    feedback = read(session, "obs:ranges", 2, 10)
+    assert feedback["visible_ranges"] == [[2, 4], [8, 10]]
+    assert [(row["start_byte"], row["end_byte"]) for row in feedback["windows"]] == [(4, 8)]
+    sent = send(session, "joint", feedback, read(session, "obs:ranges", 3, 7))
+    assert EvidenceAccess.merge_ranges([(row["start_byte"], row["end_byte"]) for row in sent]) == [[0, 12]]
+    assert sum(len(row["text"].encode()) for row in sent) == 12
+    deliveries = [row["payload"] for row in session.trace.events if row["kind"] == "evidence_window_delivered"]
+    assert sum(row["new_coverage_bytes"] for row in deliveries) == 12
+    assert all(data[row["start_byte"]:row["end_byte"]] == row["text"].encode() for row in sent)
 
 
 def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatch):
@@ -200,34 +205,34 @@ def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatc
     record("obs:revoked", text + b"!")
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
     for oid in ("obs:valid", "obs:revoked"):
         feedback = read(session, oid, 0, len(text))
         prepared = session.prepare_delivery(feedback, oid)
-        session.delivered(prepared, oid)
+        send(session, oid, prepared)
     before = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
-    windows = session.carried_windows(None)
+    windows = session.select_working_set([])
     assert len(windows) == 2
     after = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
     assert after - before == 2 * len(text) + 1
 
     session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
-    assert [row["observation_id"] for row in session.carried_windows(None)] == ["obs:valid"]
+    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:valid"]
     assert not session.delivered_answer_receipts("obs:revoked")
     session.permits_raw = None
     raw = BudgetResource.MODEL_RAW_BYTES
-    prepared = session.carried_windows(None)
+    usage = session.budget.used[raw]
+    prepared = session.select_working_set([])
     session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
     with pytest.raises(PermissionDenied, match="RAW_CAPTURE_OUTSIDE_ASSIGNMENT"):
-        session.dispatch_working_set("revoked-after-preparation", None, prepared)
-    assert session.budget.used.get(raw, 0) == 0
+        session.dispatch_working_set("revoked-after-preparation", prepared)
+    assert session.budget.used[raw] == usage
     session.permits_raw = None
     session.budget.limits[raw] = 0
-    assert session.carried_windows(None) == []
+    assert session.select_working_set([]) == []
     session.budget.limits[raw] = ACCESS_LIMITS[raw]
     scan = BudgetResource.ARCHIVE_SCAN_BYTES
     session.budget.limits[scan] = session.budget.used[scan]
-    assert session.carried_windows(None) == []
+    assert session.select_working_set([]) == []
     session.budget.limits[scan] = ACCESS_LIMITS[scan]
     read_output = store.read_raw_output
 
@@ -237,7 +242,7 @@ def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatc
         return read_output(case, observation_id, stream, **options)
 
     monkeypatch.setattr(store, "read_raw_output", corrupt)
-    assert [row["observation_id"] for row in session.carried_windows(None)] == ["obs:valid"]
+    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:valid"]
     assert not session.delivered_answer_receipts("obs:revoked")
     assert any(row["payload"].get("code") == "RAW_OUTPUT_CORRUPT"
                for row in session.trace.events if row["kind"] == "evidence_carry_revalidated")
@@ -255,8 +260,10 @@ def test_detached_feedback_preserves_each_window_until_delivery(archive):
         states.append(session.detach_feedback())
     ids = [state[0]["windows"][0]["receipt_id"] for state in states]
     assert all(identity not in session.receipts for identity in ids)
-    for state in states:
-        session.deliver_detached(state, "scoping:2", sent=state[0])
+    send(session, "scoping:2", *(
+        session.revalidate_detached(state, f"scoping:2:{index}")[0]
+        for index, state in enumerate(states)
+    ))
     assert all(identity in session.receipts for identity in ids)
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == 2
 
@@ -272,7 +279,7 @@ def test_detached_feedback_rechecks_revoked_raw_permission(archive):
     checked = session.revalidate_detached(state)
     assert checked[0]["status"] == "REJECTED"
     assert not checked[1]
-    session.deliver_detached(checked, "scoping:2", sent=checked[0])
+    send(session, "scoping:2", checked[0])
     assert not session.receipts
 
 
@@ -288,7 +295,7 @@ def test_detached_feedback_is_not_acknowledged_by_later_rejection(archive):
         "stream": "stdout", "byte_range": [0, 5]}))
     assert session.rejection_code is not None
     assert identity not in session.receipts
-    session.deliver_detached(state, "scoping:2", sent=state[0])
+    send(session, "scoping:2", session.revalidate_detached(state)[0])
     assert identity in session.receipts
 
 
@@ -348,9 +355,10 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
         return feedback["windows"][0]["receipt_id"]
 
     receipt = delivered_window(first, "obs:one")
-    assert perform(second, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-    first_span = perform(first, operation="retain", receipt_id=receipt, byte_range=(0, 16))["span"]
-    span_id = first_span["span_id"]
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(second, receipt)
+    first_span = cite(first, receipt, (0, 16))
+    span_id = first_span.span_id
     assert second.has_span(span_id)
     with pytest.raises(ReferenceIssue, match="EVIDENCE_SPAN_NOT_DELIVERED"):
         second.resolve_span(span_id, "span_refs", delivered=True)
@@ -359,13 +367,12 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
         second.resolve_span(span_id, "span_refs", delivered=True)
     second.permits_observation = None
     second_receipt = delivered_window(second, "obs:one")
-    same = perform(second, operation="retain", receipt_id=second_receipt, byte_range=(0, 16))
-    assert same["span"]["span_id"] == first_span["span_id"] and not same["created"]
-    overlapping = perform(second, operation="retain", receipt_id=second_receipt, byte_range=(8, 24))["span"]
+    same = cite(second, second_receipt, (0, 16))
+    assert same.span_id == first_span.span_id
+    overlap = cite(second, second_receipt, (8, 24))
     different_receipt = delivered_window(second, "obs:two")
-    different = perform(second, operation="retain", receipt_id=different_receipt, byte_range=(0, 16))["span"]
-    from anthill.contracts.evidence_access import EvidenceSpan
-    original, overlap, separate = (EvidenceSpan.model_validate(item) for item in (first_span, overlapping, different))
+    separate = cite(second, different_receipt, (0, 16))
+    original = first_span
     assert original.overlaps(overlap)
     assert not original.overlaps(separate)
     assert original.span_id != separate.span_id
@@ -419,20 +426,22 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     with store.transaction() as tx:
         tx.retain_span(case.case_id, legacy)
     session = open_access(actor="verifier")
+    session.epochs = ContextEpochs(config_epoch="old")
     feedback = read(session, obs.observation_id, start, end)
     receipt = feedback["windows"][0]["receipt_id"]
-    assert perform(session, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(session, receipt)
     feedback = read(session, obs.observation_id, start, end)
     session.delivered(feedback, "test")
     receipt = feedback["windows"][0]["receipt_id"]
-    result = perform(session, operation="retain", receipt_id=receipt)
-    assert result["span"]["span_id"] == legacy_id and result["created"] is False
+    assert cite(session, receipt).span_id == legacy_id
     with store.transaction(write=False) as tx:
         assert len(tx.spans(case.case_id)) == 1
     denied = open_access(actor="denied")
     denied.permits_raw = lambda *_: False
     assert perform(denied, operation="inspect", ref=legacy_id)["status"] == "REJECTED"
-    assert perform(denied, operation="retain", receipt_id=receipt)["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(denied, receipt)
 
 
 def test_conflicting_legacy_span_source_is_rejected(archive):
@@ -454,10 +463,11 @@ def test_conflicting_legacy_span_source_is_rejected(archive):
     with store.transaction() as tx:
         tx.retain_span(case.case_id, legacy)
     session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
     feedback = read(session, obs.observation_id, 0, len(data))
     session.delivered(feedback, "test")
-    result = perform(session, operation="retain", receipt_id=feedback["windows"][0]["receipt_id"])
-    assert result["code"] == "EVIDENCE_LEGACY_SPAN_CONFLICT"
+    with pytest.raises(ContractViolation, match="EVIDENCE_LEGACY_SPAN_CONFLICT"):
+        cite(session, feedback["windows"][0]["receipt_id"])
 
 
 def test_large_structure_selection_is_contiguous_and_delivered(archive):
@@ -468,6 +478,7 @@ def test_large_structure_selection_is_contiguous_and_delivered(archive):
     data = prefix + block + suffix
     record("obs:large", data)
     session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
     query = dict(operation="select_structure", observation_ids=["obs:large"], stream="stdout",
                  kind="config_block", anchor_byte=len(prefix) + 30)
     pages = []
@@ -486,12 +497,12 @@ def test_large_structure_selection_is_contiguous_and_delivered(archive):
     assert b"".join(page["text"].encode() for page in pages) == block
     assert all(a["end_byte"] == b["start_byte"] for a, b in zip(pages, pages[1:]))
     receipt = pages[0]["receipt_id"]
-    assert perform(session, operation="retain", receipt_id=receipt, byte_range=(
-        pages[0]["start_byte"], pages[1]["end_byte"]))["code"] == "EVIDENCE_RETAIN_RANGE_NOT_DELIVERED"
-    span = perform(session, operation="retain", receipt_id=receipt, byte_range=(len(prefix), len(prefix) + 16))["span"]
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_TOO_WIDE"):
+        cite(session, receipt, (pages[0]["start_byte"], pages[1]["end_byte"]))
+    span = cite(session, receipt, (len(prefix), len(prefix) + 16))
     other = open_access(actor="verifier")
     other.store = SQLiteDomainStore(store.path)
-    selected = perform(other, operation="inspect", ref=span["span_id"])
+    selected = perform(other, operation="inspect", ref=span.span_id)
     assert selected["windows"][0]["text"].encode() == data[len(prefix):len(prefix) + 16]
     assert store.path.exists() and case.case_id
 
@@ -517,24 +528,21 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
     record, open_access, store, case = archive
     observation = record("obs:seen", b"line one\r\nline two\n\xff")
     session = open_access()
+    session.epochs = ContextEpochs(config_epoch="old")
     first = read(session, observation.observation_id, 0, 8)
     (window,) = first["windows"]
-    def retain(receipt, **fields):
-        return perform(session, operation="retain", receipt_id=receipt, **fields)
-
-    def code(response):
-        return response["code"]
-
-    assert code(retain(window["receipt_id"])) == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(session, window["receipt_id"])
     delivered = read(session, observation.observation_id, 0, 8)
     (window,) = delivered["windows"]
     session.delivered(delivered, "diag:1")
     receipt = window["receipt_id"]
     later = read(session, observation.observation_id, 10, 17)
     session.delivered(later, "diag:2")
-    assert code(retain(receipt, byte_range=(0, 17))) == "EVIDENCE_RETAIN_RANGE_NOT_DELIVERED"
-    assert code(perform(open_access(actor="verifier"), operation="retain",
-                        receipt_id=receipt)) == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(session, receipt, (0, 17))
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(open_access(actor="verifier"), receipt)
     invalid = read(session, observation.observation_id, 19, 20)
     assert invalid["windows"][0]["receipt_id"] is None
     original = DomainTransaction.retain_span
@@ -545,23 +553,21 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
 
     with monkeypatch.context() as patch:
         patch.setattr(DomainTransaction, "retain_span", fail)
-        assert retain(receipt)["status"] == "REJECTED"
+        with pytest.raises(ContractViolation, match="rollback"):
+            cite(session, receipt)
     with store.transaction(write=False) as tx:
         assert not tx.spans(case.case_id)
-    result = retain(receipt, byte_range=(1, 7))
-    assert result["created"]
-    retained = result["span"]
-    duplicate = retain(receipt, byte_range=(1, 7))
-    assert duplicate["span"] == retained and duplicate["created"] is False
-
+    retained = cite(session, receipt, (1, 7))
+    assert cite(session, receipt, (1, 7)) == retained
     other = open_access(actor="verifier")
-    selected = perform(other, operation="inspect", ref=retained["span_id"])
+    selected = perform(other, operation="inspect", ref=retained.span_id)
     assert selected["windows"][0]["text"] == "ine on"
-    (blob,) = Path(store.path.parent).rglob(retained["blob_digest"])
+    (blob,) = Path(store.path.parent).rglob(retained.blob_digest)
     blob.write_bytes(b"x" * observation.raw_output_refs[0].captured_bytes)
-    rejected = perform(other, operation="inspect", ref=retained["span_id"])
+    rejected = perform(other, operation="inspect", ref=retained.span_id)
     assert rejected["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
-    assert retain(receipt)["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
+    with pytest.raises(ContractViolation, match="RAW_OUTPUT_DIGEST_MISMATCH"):
+        cite(session, receipt)
 
 
 @pytest.mark.parametrize(("options", "expected"), [
@@ -605,35 +611,29 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     used = session.budget.used[BudgetResource.EVIDENCE_ACCESS]
     session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = used
 
-    session.dispatch_working_set("llm:failed", first, [])
+    first_sent = session.select_working_set([dict(first)])
+    session.dispatch_working_set("llm:failed", first_sent)
     redelivery = session.prepare_delivery(feedback, "llm:success")
-    session.dispatch_working_set("llm:success", redelivery, [])
+    second_sent = session.select_working_set([dict(redelivery)])
+    session.dispatch_working_set("llm:success", second_sent)
     assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == 2 * len(b"valid historical bytes")
     assert redelivery["windows"] == first["windows"]
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == used
-    session.delivered(redelivery, "llm:success")
-    session.delivered(redelivery, "llm:success")
+    session.confirm_working_set("llm:success", second_sent)
     session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = ACCESS_LIMITS[
         BudgetResource.EVIDENCE_ACCESS
     ]
-    retained = perform(session, operation="retain", receipt_id=receipt)
-    span = retained["span"]["span_id"]
-    assert not session.delivered_span(span)
-
+    assert not session.delivered_answer_receipts(receipt)
     other_input = read(other, source.observation_id, 0, 22)
     other_receipt = other_input["windows"][0]["receipt_id"]
     other.delivered(other_input, "llm:other")
-    assert perform(other, operation="retain", receipt_id=receipt)["code"] == (
-        "EVIDENCE_RECEIPT_NOT_DELIVERED"
-    )
+    assert not other.delivered_answer_receipts(receipt)
     read(session, source.observation_id, 0, 5)
     session.discard_feedback()
     assert not session._pending and receipt in session.receipts and other_receipt in other.receipts
     events = [event["payload"] for event in session.trace.events
               if event["kind"] == "evidence_window_delivered"]
     assert [row["invocation"] for row in events] == ["llm:success", "llm:other"]
-    with store.transaction(write=False) as tx:
-        assert tx.span(case.case_id, span) is not None
 
 
 def test_identical_window_bytes_are_new_for_each_observation_until_delivered(archive):
@@ -678,19 +678,16 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
     second = open_access(actor="assignment:two")
     for access in (first, second):
         access.epochs = ContextEpochs(config_epoch="old")
-        access.carry_delivered_windows = True
     feedback = read(first, row.observation_id, 0, 24)
-    first.dispatch_working_set("first", feedback, [])
-    first.delivered(feedback, "first")
-    [window] = first.carried_windows(None)
+    send(first, "first", feedback)
+    [window] = first.select_working_set([])
     assert first.confirmed_stdout_receipt(window["receipt_id"]) is not None
-    assert not second.carried_windows(None)
+    assert not second.select_working_set([])
     assert not second.delivered_answer_receipts(window["receipt_id"])
     assert second.confirmed_stdout_receipt(window["receipt_id"]) is None
     other = read(second, row.observation_id, 0, 24)
-    second.dispatch_working_set("second", other, [])
-    second.delivered(other, "second")
-    [own_window] = second.carried_windows(None)
+    send(second, "second", other)
+    [own_window] = second.select_working_set([])
     assert own_window["slice_digest"] == window["slice_digest"]
     assert own_window["receipt_id"] != window["receipt_id"]
 
@@ -698,7 +695,7 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
     with store.transaction() as tx:
         tx.create(another_case)
     first.case = lambda: another_case
-    assert first.carried_windows(None) == []
+    assert first.select_working_set([]) == []
     assert not first.delivered_answer_receipts(window["receipt_id"])
     assert first.confirmed_stdout_receipt(window["receipt_id"]) is None
 
@@ -708,137 +705,65 @@ def test_working_set_preserves_each_authorized_stream_without_granting_answer_ba
     row = record("obs:streams", b"route selected", stderr=b"operator notice")
     access = open_access()
     access.epochs = ContextEpochs(config_epoch="old")
-    access.carry_delivered_windows = True
     for stream in ("stdout", "stderr"):
         feedback = perform(access, operation="read", observation_ids=[row.observation_id],
                            stream=stream, byte_range=(0, 12))
-        access.dispatch_working_set(stream, feedback, [])
-        access.delivered(feedback, stream)
-    windows = access.carried_windows(None)
-    assert [window["stream"] for window in windows] == ["stderr", "stdout"]
-    assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[1]['receipt_id']}",)
+        send(access, stream, feedback)
+    windows = access.select_working_set([])
+    assert [window["stream"] for window in windows] == ["stdout", "stderr"]
+    assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[0]['receipt_id']}",)
 
 
-@pytest.mark.parametrize("reserve", [0, 4096])
-async def test_sdk_fixed_size_projection_comparison(archive, monkeypatch, tmp_path, reserve):
-    import json
-
-    import httpx
-    import openai
-
-    from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
-    from anthill.diagnosis.general_diagnosis.native_tools import diagnosis_native_tools
-    from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
-
-    record, open_access, _, case = archive
-    observations = [
-        record(f"obs:handoff:{i}", bytes([65 + i]) * length, device=device)
-        for i, (length, device) in enumerate(zip(
-            (2000, 2200, 2500, 2847), ("CE", "CE2", "CE3", "CE4"), strict=True,
-        ))
-    ]
-    new = record("obs:later", b"F" * 4785)
-    access = open_access()
-    access.epochs = ContextEpochs(config_epoch="old")
-    access.carry_delivered_windows = True
-    access.budget.limits[BudgetResource.MODEL_RAW_BYTES] = 109_500
-    requests = []
-    client = openai.AsyncOpenAI
-
-    def provider(request):
-        body = json.loads(request.content)
-        wire = json.loads(body["messages"][-1]["content"])
-        requests.append(wire)
-        return httpx.Response(200, json={
-            "id": "fixture", "object": "chat.completion", "created": 1, "model": "fixture",
-            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-                "role": "assistant", "tool_calls": [{"id": "fixture", "type": "function",
-                    "function": {"name": "inspect_evidence", "arguments": "{}"}}],
-            }}],
-        })
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client(
-        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
-    ))
-    sdk = OpenAIStructuredModel(
-        DiagnosisTrace(case.case_id, None), api_key="fixture", model="fixture",
-        base_url="https://fixture.invalid/v1",
-    )
-    handoffs = [access.prepare_handoff(row.observation_id, row.raw_output_refs[0].captured_bytes)
-                for row in observations]
-    handoff_windows = [w | {"projection_source": "HANDOFF"}
-                       for state in handoffs for w in state[0]["windows"]]
-    for index in range(13):
-        explicit = (
-            read(access, new.observation_id, 0, 4096) if index == 11 else
-            read(access, new.observation_id, 4096, 4785) if index == 12 else None
-        )
-        if explicit is not None:
-            explicit = access.bound_feedback(
-                access.prepare_delivery(explicit, f"fixture:{index}"), set(),
-                access.raw_turn_capacity(),
-            )
-        windows = handoff_windows if index == 0 else access.carried_windows(
-            explicit, reserve=reserve, carry_rounds=2 if reserve else None,
-        )
-        payload = {"previously_delivered_windows": windows, "evidence_access_feedback": explicit}
-
-        def confirm(current, _, invocation, first=index == 0):
-            sent = current["previously_delivered_windows"]
-            feedback = current["evidence_access_feedback"]
-            if first:
-                for state in handoffs:
-                    access.deliver_detached(state, invocation, sent={"windows": sent})
-            access.delivered(feedback, invocation)
-            access.confirm_request([*sent, *(feedback or {}).get("windows", [])])
-
-        def dispatch(current, _, invocation):
-            access.dispatch_working_set(
-                invocation, current["evidence_access_feedback"], current["previously_delivered_windows"],
-            )
-
-        messages = [{"role": "user", "content": json.dumps(payload)}]
-        await invoke_with_delivery(
-            sdk.propose_tools("diagnosis.general", "", messages, diagnosis_native_tools({})),
-            ModelDelivery("diagnosis.general", f"fixture:{index}", confirm, on_dispatch=dispatch),
-            messages, managed=True,
-        )
-    replayed = [sum(len(window["text"].encode()) for window in row["previously_delivered_windows"])
-                for row in requests]
-    assert replayed[:3] == [9547] * 3
-    if reserve:
-        assert replayed[3:12] == [0] * 9
-        assert replayed[12] == 4096
-    else:
-        assert replayed[:11] == [9547] * 11
-    for wire, length in zip(requests[-2:], (4096, 689 if reserve else 387), strict=True):
-        [window] = wire["evidence_access_feedback"]["windows"]
-        assert window["end_byte"] - window["start_byte"] == length
-    dispatches = [row["payload"] for row in access.trace.events
-                  if row["kind"] == "evidence_working_set_dispatched"]
-    assert sum(row["charged_bytes"] for row in dispatches) == access.budget.used[BudgetResource.MODEL_RAW_BYTES]
-    (tmp_path / "p1c-dispatch.json").write_text(json.dumps(dispatches))
-
-
-def test_visible_range_uses_trusted_request_and_allows_force_and_expired_reads(archive):
+def test_visibility_partitions_capacity_closure_and_subrange(archive):
     record, open_access, _, _ = archive
-    source = record("obs:visible", b"abcdefghij")
+    source = record("obs:visible", b"x" * 4785)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
-    session.carry_delivered_windows = True
-    feedback = read(session, source.observation_id, 0, 6)
-    assert session.delivered(feedback, "first")
-    assert read(session, source.observation_id, 0, 6)["status"] == "OK"
-    session.confirm_request(feedback["windows"])
-    assert read(session, source.observation_id, 0, 6)["status"] == "ALREADY_IN_CONTEXT"
-    partial = read(session, source.observation_id, 4, 10)
-    assert partial["visible_ranges"] == [[4, 6]]
-    assert partial["missing_ranges"] == [[6, 10]]
-    forced = perform(session, operation="read", observation_ids=[source.observation_id],
-                     stream="stdout", byte_range=(0, 6), force_reproject=True)
-    assert forced["status"] == "OK" and forced["windows"][0]["text"] == "abcdef"
-    session.confirm_request([])
-    assert read(session, source.observation_id, 0, 6)["status"] == "OK"
-    session.confirm_request(feedback["windows"])
+    first = send(session, "first", read(session, source.observation_id, 0, 2048))
+    send(session, "second", read(session, source.observation_id, 2048, 4096))
+    assert read(session, source.observation_id, 2048, 4096)["status"] == "ALREADY_IN_CONTEXT"
+    session.raw_turn_bytes = 2048
+    feedback = read(session, source.observation_id, 2048, 4096)
+    windows = session.select_working_set([feedback])
+    assert feedback["archive_visibility"] == {
+        "captured_bytes": 4785, "max_window_bytes": 4096, "in_context": [[2048, 4096]],
+        "evicted": [[0, 2048]], "unread": [[4096, 4785]],
+    }
+    session.dispatch_working_set("smaller", windows)
+    session.confirm_working_set("smaller", windows)
+    receipt = first[0]["receipt_id"]
+    assert cite(session, receipt, (640, 980)).end_byte == 980
+    assert cite(session, receipt, (2000, 2050)).end_byte == 2050
+    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+        cite(session, windows[0]["receipt_id"], (4000, 4200))
+    recalled = read(session, source.observation_id, 0, 2048)
+    assert recalled["status"] == "OK"
+    tail = read(session, source.observation_id, 4096, 4785)
+    sent = send(session, "terminal", recalled, tail, terminal=True)
+    assert [(row["start_byte"], row["end_byte"]) for row in sent] == [(4096, 4785)]
     session.permits_observation = lambda _: False
-    assert read(session, source.observation_id, 0, 6)["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
+    assert read(session, source.observation_id, 0, 2048)["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
+
+
+@pytest.mark.parametrize("capacity", [12, 25])
+def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, capacity):
+    record, open_access, _, _ = archive
+    for source, body in (("old", b"older"), ("fresh", b"fresh material"), ("recall", b"recall")):
+        record("obs:" + source, body)
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    send(access, "prior", read(access, "obs:old", 0, 5))
+    fresh = read(access, "obs:fresh", 0, 14) | {"_projection_source": "TOOL_RESULT"}
+    recall = read(access, "obs:recall", 0, 6)
+    access.raw_turn_bytes = capacity
+    windows = access.select_working_set([recall, fresh])
+    if capacity == 12:
+        assert [(row["observation_id"], row["end_byte"]) for row in windows] == [("obs:fresh", 12)]
+        assert recall["undelivered_ranges"] == [[0, 6]]
+        assert fresh["undelivered_ranges"] == [[12, 14]]
+        assert fresh["code"] == recall["code"] == "WORKING_SET_CAPACITY"
+    else:
+        assert [(row["observation_id"], row["end_byte"]) for row in windows] == [
+            ("obs:old", 5), ("obs:recall", 6), ("obs:fresh", 14),
+        ]
+        assert not fresh.get("undelivered_ranges") and not recall.get("undelivered_ranges")

@@ -177,7 +177,11 @@ class OpenAIStructuredModel:
         deepseek_thinking: bool = True,
         local_debug_dir: Path | None = None,
         roles: AgentRoleRegistry | None = None,
+        context_limit_tokens: int | None = None,
     ) -> None:
+        if context_limit_tokens is not None and context_limit_tokens < 1:
+            raise ValueError("context_limit_tokens must be positive")
+        self._context_limit_tokens = context_limit_tokens
         self._trace = trace
         self._api_key = api_key
         self._base_url = base_url
@@ -353,18 +357,36 @@ class OpenAIStructuredModel:
                 system_bytes = system.encode()
                 tool_bytes = schema_json.encode() if tools is not None else b""
                 payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
+                def messages_for(candidate: object, serialized: bytes) -> list[dict]:
+                    system_message = {"role": "system", "content": system}
+                    if tools is not None:
+                        assert isinstance(candidate, list)
+                        return [system_message, *candidate]
+                    return [system_message, {"role": "user", "content": serialized.decode()}]
+
+                def fits(candidate: object) -> bool:
+                    serialized = to_json(candidate)
+                    if len(serialized) > payload_capacity:
+                        return False
+                    if self._context_limit_tokens is None:
+                        return True
+                    messages = messages_for(candidate, serialized)
+                    # Use serialized UTF-8 as an upper bound for byte-level tokenizers,
+                    # with framing allowance per message/tool and the actual output reserve.
+                    request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
+                    framing_tokens = 32 * (1 + len(messages) + len(tools or []))
+                    return (
+                        request_bytes + framing_tokens + max_output_tokens <= self._context_limit_tokens
+                    )
+
                 if delivery is not None and delivery.role == role and delivery.prepare is not None:
-                    payload = delivery.prepare(payload, lambda value: len(to_json(value)) <= payload_capacity)
+                    payload = delivery.prepare(payload, fits)
                 content = to_json(payload)
-                if len(content) > payload_capacity:
+                if not fits(payload):
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
                 if self.remaining_seconds() <= 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
-                messages = [{"role": "system", "content": system}]
-                if tools is not None:
-                    messages.extend(payload)
-                else:
-                    messages.append({"role": "user", "content": content.decode()})
+                messages = messages_for(payload, content)
                 quota = {BudgetResource.LLM_CALL: 1}
                 if call:
                     call.on_dispatch()
@@ -385,7 +407,7 @@ class OpenAIStructuredModel:
                 ]
                 raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
                 raw_bytes += sum(
-                    EvidenceAccess.raw_bytes({"windows": node.get("previously_delivered_windows", [])})
+                    EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
                     for node in (current_input, *paired_results)
                 )
                 admission_correction = {

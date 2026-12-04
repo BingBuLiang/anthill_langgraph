@@ -44,7 +44,8 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
             return completion(
                 content={**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
             )
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1:
@@ -62,7 +63,7 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
                         }
                     },
                 )
-            [window] = payload["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             return verification_report(
                 payload, window, "PROVISIONAL", "The comparison interface is visible.",
                 "The local mechanism remains untested.",
@@ -141,7 +142,8 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     else SCOPING
                 )
             )
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1:
@@ -159,7 +161,10 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                         }
                     },
                 )
-            access = payload["evidence_access_feedback"]
+            access = next(
+                value["evidence_access_feedback"] for message in messages if message["role"] == "tool"
+                if "evidence_access_feedback" in (value := json.loads(message["content"]))
+            )
             if mode != "other_device":
                 if mode == "corrupt_archive" and sdk_windows:
                     assert access["status"] == "REJECTED" and not access.get("windows")
@@ -168,7 +173,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                         "report", {"summary": "The archive changed before the retry."}
                     )
                 assert access["status"] == "OK", access
-                [window] = access["windows"]
+                [window] = payload["evidence_working_set"]
                 sdk_windows.append(window)
                 if mode == "cancel":
                     raise CancelledError
@@ -299,14 +304,20 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
         [delivery] = deliveries
         assert delivery["receipt_id"] == window["receipt_id"]
         assert delivery["invocation"] != "diagnosis:2"
-        [gda_delivery] = [
-            row
-            for row in events(result, "evidence_window_delivered")
-            if not row["actor"].startswith("assignment:")
+        gda_deliveries = [
+            row for row in events(result, "evidence_window_delivered")
+            if row["actor"].startswith("diagnosis.general:")
         ]
-        assert delivery["actor"] != gda_delivery["actor"]
-        assert delivery["receipt_id"] != gda_delivery["receipt_id"]
-        assert delivery["observation_id"] == gda_delivery["observation_id"]
+        assert gda_deliveries
+        assert all(row["observation_id"] == delivery["observation_id"] for row in gda_deliveries)
+        assert delivery["receipt_id"] not in {row["receipt_id"] for row in gda_deliveries}
+        assert gda_deliveries[0]["new_coverage_bytes"] == 24
+        if len(gda_deliveries) > 1:
+            with store.transaction(write=False) as tx:
+                [source] = tx.observations(result.case_id)
+            assert sum(row["new_coverage_bytes"] for row in gda_deliveries) == (
+                source.raw_output_refs[0].captured_bytes
+            )
         with store.transaction(write=False) as tx:
             assert len(tx.observations(result.case_id)) == 1
             _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -332,7 +343,8 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         names = {tool["function"]["name"] for tool in wire["tools"]}
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert mode != "blocked"
@@ -367,7 +379,11 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             if mode == "outside_command":
                 return tools_reply("report", {"summary": "Requested command is outside the grant."})
             if hva == 2:
-                graph = payload["evidence_access_feedback"]["reasoning_graph"]
+                graph = next(
+                    value["evidence_access_feedback"]["reasoning_graph"]
+                    for message in messages if message["role"] == "tool"
+                    if "evidence_access_feedback" in (value := json.loads(message["content"]))
+                )
                 assert any(row["id"] == proof["goal_ref"] for row in graph["nodes"])
                 return tools_reply("read_cli", {"request": CLI})
             if hva == 3:
@@ -383,7 +399,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                         }
                     },
                 )
-            [window] = payload["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             proof.update(window)
             return verification_report(
                 payload, window, "REFUTED", "The captured state rules out the stated condition.",
@@ -455,7 +471,8 @@ async def test_terminal_abstain_requires_current_question_ref(tmp_path, monkeypa
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if not payload["final_turn"]:
             return tools_reply(
                 "submit_reasoning_update",

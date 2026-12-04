@@ -1,10 +1,10 @@
 """Bounded, shared access to committed Case material for one Agent invocation."""
 
-from collections import OrderedDict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
+from re import fullmatch
 from uuid import uuid4
 
 from pydantic import JsonValue
@@ -31,7 +31,6 @@ from anthill.contracts.evidence_access import (
     InspectMaterialAction,
     QueryTopologyAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
     SearchEvidenceAction,
     SelectStructureAction,
 )
@@ -55,12 +54,9 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-MODEL_RAW_TURN_BYTES = 16 * 1024
-# A bounded index of recent locators. The archive remains the only text cache.
-AUTO_CARRY_CONFIRMED_ROUNDS = 2
-WORKING_SET_LOCATORS = 256
+ROLE_RAW_TURN_BYTES = {"scoping": 8192, "general": 16384, "verifier": 12288}
 
-_TEXT_OPERATIONS = {"search", "read", "retain", "select_structure"}
+_TEXT_OPERATIONS = {"search", "read", "select_structure"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 
 
@@ -117,8 +113,7 @@ class EvidenceAccess:
         path_query: Callable[[PathGoal | None], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
-        project_retained_text: bool = False,
-        carry_delivered_windows: bool = False,
+        raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
         availability: Callable[[BudgetResource], int] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         reasoning_graph: Callable[[tuple[str, ...]], ExplanationGraphSummary] | None = None,
@@ -140,14 +135,14 @@ class EvidenceAccess:
         self.topology_devices: Callable[[], frozenset[str]] | None = None
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
-        self.project_retained_text = project_retained_text
-        self.carry_delivered_windows = carry_delivered_windows
+        self.raw_turn_bytes = raw_turn_bytes
         self.available = availability or budget.available
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
-        self._recent_windows: OrderedDict[tuple[object, ...], str] = OrderedDict()
-        self._confirmed_round = 0
-        self._fresh_window_round: dict[str, int] = {}
+        self._working_set: dict[str, tuple[int, int]] = {}
+        self._working_plan: dict[str, tuple[Receipt, int, int]] = {}
+        self._access_sequence = 0
+        self._working_set_omissions: list[dict] = []
         self._visible_receipts: tuple[str, ...] = ()
         self._unavailable_windows: set[tuple[object, ...]] = set()
         self._retained_deliveries: dict[str, bool] = {}
@@ -536,61 +531,101 @@ class EvidenceAccess:
 
     def assessment_window(self, reference: str) -> str:
         """Prepare a verified, metered window for atomic assessment persistence."""
-        receipts = self.delivered_answer_receipts(reference)
+        base, separator, coordinates = reference.partition("@")
+        if not (base.startswith("receipt:") or base in self.receipts):
+            base, separator = reference, ""
+        receipts = self.delivered_answer_receipts(base)
         if len(receipts) != 1:
             if receipts:
                 raise ContractViolation(
-                    "AMBIGUOUS_DELIVERED_WINDOW: cite one exact receipt_id from "
-                    + ", ".join(receipts)
+                    "AMBIGUOUS_DELIVERED_WINDOW: cite one exact receipt_id from " + ", ".join(receipts)
                 )
-            examples = [
-                receipt for row in self.delivered_windows()
-                if isinstance(receipt := row.get("receipt_id"), str)
-                and self.delivered_answer_receipts(receipt)
-            ]
             raise ContractViolation(
-                "ASSESSMENT_WINDOW_NOT_DELIVERED: cite delivered receipt_id values "
-                f"({', '.join(examples[:5]) or 'none currently available'}) for raw windows, "
-                "or cite a delivered Evidence ID for a normalized fact."
+                "ASSESSMENT_WINDOW_NOT_DELIVERED: cite a confirmed receipt or delivered Evidence ID."
             )
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
         identity = receipts[0].removeprefix("receipt:")
         receipt = self.receipts[identity]
-        if receipt.end - receipt.start > 2048:
-            raise ContractViolation("ASSESSMENT_WINDOW_TOO_WIDE: use a narrower delivered window")
-        row, ref = self._raw_ref(receipt.observation_id, receipt.stream)
+        row, ref = self._current_receipt_source(receipt)
         if any(expected is not None and row.payload.get(key) != expected
                for key, expected in self.epochs.model_dump().items()):
             raise ContractViolation("ASSESSMENT_WINDOW_EPOCH_NOT_CURRENT")
-        span_id = self._span_identity(receipt)
-        if (
-            span_id in self._retained_deliveries and self.assessment_span_source(span_id)
-            or span_id in self._assessment_windows
-        ):
-            return span_id
+        start, end = receipt.start, receipt.end
+        if separator:
+            if not (match := fullmatch(r"([0-9]{1,12}):([0-9]{1,12})", coordinates)):
+                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE: use receipt:<id>@start:end")
+            start, end = map(int, match.groups())
+            if not (0 <= start < end <= ref.captured_bytes and start < receipt.end and receipt.start < end):
+                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE")
+            coverage = [(other.start, other.end, ref_id) for ref_id, other in self.receipts.items()
+                        if other.source == receipt.source and ref_id in self._substantive_receipts]
+            if self._range_gaps((start, end), coverage):
+                raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+        if end - start > 2048:
+            raise ContractViolation(
+                "ASSESSMENT_WINDOW_TOO_WIDE: cite a confirmed subrange using receipt:<id>@start:end"
+            )
+        position = replace(receipt, start=start, end=end)
+        if separator:
+            staged = next((span for span in self._assessment_windows.values()
+                           if (span.observation_id, span.stream, span.blob_digest, span.start_byte, span.end_byte)
+                           == (receipt.observation_id, receipt.stream, receipt.blob_digest, start, end)), None)
+            if staged is not None:
+                return staged.span_id
+        else:
+            span_id = self._span_identity(position)
+            if (span_id in self._retained_deliveries and self.assessment_span_source(span_id)
+                    or span_id in self._assessment_windows):
+                return span_id
         call = uuid4().hex
         spent = {BudgetResource.EVIDENCE_ACCESS: 1}
+        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1:
+            raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
+        if ref.captured_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
+            raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
         self.budget.reserve(call, {**spent, BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes})
         try:
-            def account(count: int) -> None:
-                spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
-
-            _, _, span = self._read(
-                EvidenceAction(root=RetainEvidenceAction(operation="retain", receipt_id=identity)),
-                "", ((row, ref),), None, receipt, 0, 0, 0, account,
+            window = self.store.read_raw_output(
+                self.case(), row.observation_id, ref.stream, byte_range=(start, end),
+                account=lambda count: spent.update({BudgetResource.ARCHIVE_SCAN_BYTES: count}),
             )
-            assert span is not None
+            try:
+                text = window.data.decode()
+            except UnicodeDecodeError as exc:
+                raise ContractViolation("ASSESSMENT_WINDOW_TEXT_BOUNDARY") from exc
+            if window.start_byte != start or len(window.data) != end - start or not _substantive_text(text):
+                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE")
+            digest = sha256(window.data).hexdigest()
+            if window.ref != ref or (not separator and digest != receipt.slice_digest):
+                raise ContractViolation("ASSESSMENT_WINDOW_SOURCE_CHANGED")
             if self.seconds() <= 0:
                 raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
-            self._assessment_windows[span_id] = span
+            span_id = self._span_identity(replace(position, slice_digest=digest))
+            self._assessment_windows[span_id] = EvidenceSpan(
+                span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
+                start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
+                retained_by=self.actor, receipt_id=identity,
+            )
         finally:
             self.budget.commit(call, spent)
         return span_id
 
+    def resolve_anchor_span(self, reference: str, field: str) -> tuple[EvidenceSpan, ObservationRecord]:
+        if not reference.startswith("receipt:"):
+            return self.resolve_span(reference, field, delivered=True)
+        span_id = self.assessment_window(reference)
+        if (staged := self._assessment_windows.get(span_id)) is not None:
+            row, _ = self._raw_ref(staged.observation_id, staged.stream)
+            return staged, row
+        return self.resolve_span(span_id, field, delivered=True)
+
     def commit_assessment_windows(self, tx: DomainTransaction, refs: Collection[str]) -> None:
         for ref in sorted(self._assessment_windows.keys() & refs):
             tx.retain_span(self.case().case_id, self._assessment_windows[ref])
+
+    def discard_assessment_windows(self) -> None:
+        self._assessment_windows.clear()
 
     def assessment_windows_committed(self, refs: Collection[str]) -> None:
         for ref in self._assessment_windows.keys() & refs:
@@ -599,13 +634,8 @@ class EvidenceAccess:
 
     @staticmethod
     def raw_bytes(feedback: dict | None) -> int:
-        if not feedback:
-            return 0
-        return (
-            sum(len(window["text"].encode()) for window in feedback.get("windows", [])
-                if isinstance(window.get("text"), str))
-            + len(feedback.get("retained_text", "").encode())
-        )
+        return sum(len(window["text"].encode()) for window in (feedback or {}).get("windows", ())
+                   if isinstance(window.get("text"), str))
 
     @staticmethod
     def projection_bytes(feedback: dict | None) -> int:
@@ -620,192 +650,393 @@ class EvidenceAccess:
             "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
         ))
 
-    @classmethod
-    def bound_feedback(cls, feedback: dict, seen: set[tuple], capacity: int) -> dict:
-        """Preserve tool metadata and explicitly mark raw material omitted from this request."""
-        windows = feedback.get("windows", [])
-        span = feedback.get("span")
-        if isinstance(span, dict) and isinstance(feedback.get("retained_text"), str):
-            key = cls.window_key(span)
-            if key in seen:
-                feedback = {key: value for key, value in feedback.items() if key != "retained_text"}
-                feedback["retained_text_omitted"] = True
-            elif cls.raw_bytes({"retained_text": feedback["retained_text"]}) <= capacity:
-                seen.add(key)
-        selected = []
-        room = capacity - cls.projection_bytes({**feedback, "windows": []})
-        if room < 0:
-            return {"operation": feedback.get("operation"), "status": "REJECTED",
-                    "code": "MODEL_RAW_BYTES_EXHAUSTED"}
-        omissions = []
-        for window in windows:
-            key = cls.window_key(window)
-            size = cls.raw_bytes({"windows": [window]})
-            if key in seen or size > room:
-                omissions.append({
-                    **{field: window.get(field) for field in (
-                        "receipt_id", "observation_id", "stream", "start_byte", "end_byte",
-                    )},
-                    "code": "WINDOW_ALREADY_PROJECTED" if key in seen else "MODEL_RAW_BYTES_EXHAUSTED",
-                })
-                continue
-            selected.append(window)
-            seen.add(key)
-            room -= size
-        if omissions:
-            if not selected and all(row["code"] == "MODEL_RAW_BYTES_EXHAUSTED" for row in omissions):
-                return {"operation": feedback.get("operation"), "status": "REJECTED",
-                        "code": "MODEL_RAW_BYTES_EXHAUSTED", "omitted_windows": omissions}
-            return {**feedback, "windows": selected, "omitted_windows": omissions}
-        return feedback
-
     def raw_turn_capacity(self) -> int:
-        return min(MODEL_RAW_TURN_BYTES, self.available(BudgetResource.MODEL_RAW_BYTES))
+        return min(self.raw_turn_bytes, self.available(BudgetResource.MODEL_RAW_BYTES))
 
-    def carried_windows(
-        self, feedback: dict[str, JsonValue] | None, *,
-        priority: Collection[str] = (), capacity: int | None = None,
-        tool_feedback: Collection[dict] = (), reserve: int = 0,
-        carry_rounds: int | None = None,
-    ) -> list[dict[str, JsonValue]]:
-        """Select current, authorized excerpts by locator under the remaining capacity."""
-        if not self.allow_text or self.seconds() <= 0:
-            return []
-        projections = (feedback or {}, *tool_feedback)
-        capacity = self.raw_turn_capacity() if capacity is None else capacity
-        capacity = max(0, min(
-            capacity, self.available(BudgetResource.MODEL_RAW_BYTES) - reserve,
-        ) - sum(self.projection_bytes(row) for row in projections))
-        seen = {self.window_key(window) for row in projections for window in row.get("windows", [])}
-        seen.update(
-            self.window_key(row["span"]) for row in projections
-            if isinstance(row.get("retained_text"), str)
-        )
-        identities = sorted(
-            reversed(self._recent_windows.values()),
-            key=lambda identity: not (
-                identity in priority or self.receipts[identity].observation_id in priority
-            ),
-        )
-        windows: list[dict[str, JsonValue]] = []
-        for identity in identities:
-            if (
-                carry_rounds is not None
-                and self._confirmed_round - self._fresh_window_round[identity] > carry_rounds
-            ):
-                continue
-            receipt = self.receipts[identity]
-            coordinates = (receipt.observation_id, receipt.stream, receipt.blob_digest,
-                           receipt.start, receipt.end)
-            size = receipt.end - receipt.start
-            if not capacity:
-                break
-            if coordinates in seen or size > capacity:
-                continue
-            spent: dict[BudgetResource, int] = {}
-            try:
-                row, ref = self._current_receipt_source(receipt)
-                data = self._scan_receipt(receipt, spent)
-                windows.append({
-                    **receipt.audit(identity), "text": data.decode("utf-8"),
-                    "device": row.device, "operation": row.operation,
-                    "captured_bytes": ref.captured_bytes, "capture_complete": ref.capture_complete,
-                    "epoch_match": receipt.epoch_match, "task_revision": receipt.task_revision,
-                    "projection_source": "REPROJECT",
-                })
-                seen.add(coordinates)
-                capacity -= size
-                reason = None
-            except _ACCESS_ERRORS as exc:
-                reason = _access_code(exc)
+    def _active_window(self, identity: str) -> dict:
+        receipt = self.receipts[identity]
+        spent: dict[BudgetResource, int] = {}
+        reason = None
+        try:
+            row, ref = self._current_receipt_source(receipt)
+            data = self._scan_receipt(receipt, spent)
+            return {
+                **receipt.audit(identity), "text": data.decode(), "device": row.device,
+                "operation": row.operation, "captured_bytes": ref.captured_bytes,
+                "capture_complete": ref.capture_complete, "epoch_match": receipt.epoch_match,
+                "task_revision": receipt.task_revision, "projection_source": "REPROJECT",
+            }
+        except _ACCESS_ERRORS as exc:
+            reason = _access_code(exc)
+            raise
+        finally:
             self.trace.append("evidence_carry_revalidated", {
                 "actor": self.actor, **receipt.audit(identity), "code": reason,
                 "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
             }, commit=self.persist_budget)
-        return windows
+
+    def _window_receipt(self, window: dict) -> Receipt:
+        if not self.allow_text:
+            raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+        row, ref = self._raw_ref(window["observation_id"], window["stream"])
+        start, end = window["start_byte"], window["end_byte"]
+        if (
+            ref.digest != window["blob_digest"] or not 0 <= start < end <= ref.captured_bytes
+            or window.get("epoch_match", self._epoch(row)) != self._epoch(row)
+            or window.get("task_revision", self.case().task.revision) != self.case().task.revision
+        ):
+            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+        if not window.get("text_lossy") and sha256(window["text"].encode()).hexdigest() != window["slice_digest"]:
+            raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
+        epoch, epochs = self._epoch_snapshot(row)
+        return Receipt(row.case_id, row.observation_id, ref.stream, start, end,
+                       ref.digest, window["slice_digest"], ref, epoch, epochs, self.case().task.revision)
+
+    def _working_piece(self, window: dict, start: int, end: int) -> dict | None:
+        if (start, end) == (window["start_byte"], window["end_byte"]):
+            return window
+        if window.get("text_lossy"):
+            return None
+        offset = window["start_byte"]
+        data = window["text"].encode()[start-offset:end-offset]
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            return None
+        digest = sha256(data).hexdigest()
+        identity = sha256(dumps([window["receipt_id"], start, end, digest]).encode()).hexdigest()
+        piece = {**window, "start_byte": start, "end_byte": end, "text": text,
+                 "slice_digest": digest, "receipt_id": identity}
+        if isinstance(piece.get("start_line"), int):
+            piece["start_line"] += window["text"].encode()[:start-offset].count(b"\n")
+        if "next_byte" in piece and end < window["end_byte"]:
+            piece["next_byte"] = end
+        return piece
+
+    def select_working_set(
+        self, feedbacks: Collection[dict], *,
+        fits: Callable[[list[dict]], bool] = lambda _: True,
+        terminal: bool = False,
+    ) -> list[dict]:
+        """Select one request's locators and remove inline text from tool results."""
+        self._working_plan = {}
+        if self.seconds() <= 0:
+            raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+        capacity = self.raw_turn_capacity()
+        byte_limit = ("MODEL_RAW_BYTES_EXHAUSTED"
+                      if capacity < self.raw_turn_bytes else "WORKING_SET_CAPACITY")
+        candidates = []
+        requested = []
+        active = self._working_set if not terminal else {}
+        materialized: dict[str, dict] = {}
+
+        def active_window(identity: str) -> dict:
+            if identity not in materialized:
+                materialized[identity] = self._active_window(identity)
+            return materialized[identity]
+
+        original_windows = [(feedback, feedback.pop("windows", [])) for feedback in feedbacks]
+        for feedback, original in original_windows:
+            demand = list(original)
+            source = feedback.pop("_projection_source", "ACCESS")
+            if not terminal and feedback.get("requested_range"):
+                bounds = tuple(feedback["requested_range"])
+                for identity in active:
+                    prior = self.receipts[identity]
+                    if (prior.observation_id, prior.stream) != (
+                        feedback.get("observation_id"), feedback.get("stream"),
+                    ) or not prior.start < bounds[1] or not bounds[0] < prior.end:
+                        continue
+                    try:
+                        piece = self._working_piece(
+                            active_window(identity), max(prior.start, bounds[0]), min(prior.end, bounds[1]),
+                        )
+                    except _ACCESS_ERRORS:
+                        continue
+                    if piece is not None:
+                        demand.append(piece)
+            projection = self.projection_bytes(feedback)
+            if projection:
+                if projection <= capacity and fits([]):
+                    capacity -= projection
+                else:
+                    operation = feedback.get("operation")
+                    feedback.clear()
+                    feedback.update(operation=operation, status="REJECTED",
+                                    code=byte_limit if projection > capacity else "MODEL_INPUT_CAPACITY")
+            requests = []
+            for window in demand:
+                try:
+                    receipt = self._window_receipt(window)
+                except _ACCESS_ERRORS as exc:
+                    feedback.update(status="REJECTED", code=_access_code(exc))
+                    continue
+                kind = window.get("projection_source", source)
+                historical = self._historical_ranges(receipt)
+                gaps = self._range_gaps((receipt.start, receipt.end), historical)
+                if terminal and not gaps:
+                    continue
+                if terminal or kind == "HANDOFF":
+                    for left, right in gaps:
+                        if (piece := self._working_piece(window, left, right)) is not None:
+                            candidates.append((1 if kind == "HANDOFF" else 2, len(candidates), receipt,
+                                               {**piece, "projection_source": kind}))
+                    if terminal:
+                        requests.append(receipt)
+                        continue
+                priority = 0 if kind == "TOOL_RESULT" else 2
+                candidates.append((priority, len(candidates), receipt,
+                                   {**window, "projection_source": kind}))
+                requests.append(receipt)
+            requested.append((feedback, requests, feedback.copy()))
+
+        # Historical order is LRU. Display order is derived separately from old membership.
+        for identity, (_, order) in sorted(active.items(), key=lambda item: (-item[1][0], item[1][1])):
+            receipt = self.receipts[identity]
+            candidates.append((3, order, receipt, identity))
+
+        confirmed_locators = {receipt.locator: (identity, receipt.slice_digest)
+                              for identity, receipt in self.receipts.items()}
+        selected: list[tuple[int, int, dict]] = []
+        coverage: dict[tuple, list[tuple[int, int, str]]] = {}
+        selection_order = []
+        omitted = []
+        for priority, index, receipt, candidate in sorted(
+            candidates, key=lambda item: (item[0], 0 if item[0] == 3 else item[1]),
+        ):
+            ranges = coverage.setdefault(receipt.source, [])
+            bounds = ((receipt.start, receipt.end) if isinstance(candidate, str)
+                      else (candidate["start_byte"], candidate["end_byte"]))
+            for left, right in self._range_gaps(bounds, ranges):
+                selected_end = right
+                if right - left > capacity:
+                    prefix = left + capacity if priority == 0 else left
+                    if prefix > left and isinstance(candidate, dict) and not candidate.get("text_lossy"):
+                        data = candidate["text"].encode()
+                        offset = candidate["start_byte"]
+                        while prefix > left and data[prefix - offset] & 0xC0 == 0x80:
+                            prefix -= 1
+                    else:
+                        prefix = left
+                    selected_end = prefix
+                    omitted.append({**receipt.audit(""), "start_byte": selected_end, "end_byte": right,
+                                    "code": byte_limit})
+                    if selected_end == left:
+                        continue
+                right = selected_end
+                try:
+                    window = active_window(candidate) if isinstance(candidate, str) else candidate
+                    piece = self._working_piece(window, left, right)
+                except _ACCESS_ERRORS as exc:
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": _access_code(exc)})
+                    continue
+                if piece is None:
+                    continue
+                size = len(piece["text"].encode())
+                if size > capacity:
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": byte_limit})
+                    continue
+                overlaps = [
+                    (access, order) for identity, (access, order) in active.items()
+                    if (old := self.receipts[identity]).source == receipt.source
+                    and old.start < right and left < old.end
+                ]
+                display = min((order for _, order in overlaps), default=len(active) + index)
+                touched = (self._access_sequence + 1 if priority < 3 else
+                           active[candidate][0])
+                prior = confirmed_locators.get((*receipt.source, left, right))
+                if prior is not None and prior[1] == piece["slice_digest"] and piece["receipt_id"]:
+                    piece = {**piece, "receipt_id": prior[0]}
+                entry = display, left, piece
+                trial = sorted([*selected, entry], key=lambda item: item[:2])
+                if not fits([item[2] for item in trial]):
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": "MODEL_INPUT_CAPACITY"})
+                    continue
+                if identity := piece["receipt_id"]:
+                    self._working_plan[identity] = (
+                        replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"]),
+                        touched, display,
+                    )
+                selected = trial
+                selection_order.append((receipt.source, piece))
+                ranges.append((left, right, piece.get("receipt_id") or ""))
+                capacity -= size
+
+        self._annotate_window_delivery(requested, coverage, omitted, terminal=terminal)
+        while selected and not fits([entry[2] for entry in selected]):
+            source, removed = selection_order.pop()
+            selected = [entry for entry in selected if entry[2] is not removed]
+            coverage[source].remove((removed["start_byte"], removed["end_byte"], removed["receipt_id"] or ""))
+            self._working_plan.pop(removed["receipt_id"], None)
+            omitted.append({**{key: removed[key] for key in (
+                "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
+            )}, "code": "MODEL_INPUT_CAPACITY"})
+            self._annotate_window_delivery(requested, coverage, omitted, terminal=terminal)
+
+        self._working_set_omissions = omitted
+        return [entry[2] for entry in selected]
+
+    def _annotate_window_delivery(
+        self, requested: list[tuple[dict, list[Receipt], dict]],
+        coverage: dict[tuple, list[tuple[int, int, str]]],
+        omissions: list[dict], *, terminal: bool,
+    ) -> None:
+        for feedback, receipts, original_feedback in requested:
+            feedback.clear()
+            feedback.update(original_feedback)
+            if not receipts:
+                if feedback.get("status") == "ALREADY_IN_CONTEXT" and not terminal:
+                    feedback.update(delivery_code="EVIDENCE_WORKING_SET_UNAVAILABLE",
+                                    ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
+                elif terminal and feedback.get("requested_range"):
+                    feedback.update(status="OMITTED", code="TERMINAL_NO_NEW_COVERAGE")
+                continue
+            visible = []
+            missing = []
+            refs = []
+            for receipt in receipts:
+                ranges = coverage[receipt.source]
+                visible.extend((max(left, receipt.start), min(right, receipt.end))
+                               for left, right, _ in ranges
+                               if left < receipt.end and receipt.start < right)
+                refs.extend("receipt:" + ref for left, right, ref in ranges
+                            if ref and left < receipt.end and receipt.start < right)
+                missing.extend(self._range_gaps((receipt.start, receipt.end), ranges))
+            if (bounds := feedback.get("requested_range")) and len({r.source for r in receipts}) == 1:
+                missing = self._range_gaps(tuple(bounds), coverage[receipts[0].source])
+            if len({r.source for r in receipts}) == 1:
+                receipt = receipts[0]
+                archive = (0, receipt.raw_ref.captured_bytes)
+                actual = coverage[receipt.source]
+                historical = self._historical_ranges(receipt)
+                feedback["archive_visibility"] = {
+                    "captured_bytes": archive[1], "max_window_bytes": MAX_WINDOW_BYTES,
+                    "in_context": self.merge_ranges([(left, right) for left, right, _ in actual]),
+                    "evicted": self.merge_ranges([
+                        gap for left, right, _ in historical
+                        for gap in self._range_gaps((left, right), actual)
+                    ]),
+                    "unread": [list(gap) for gap in self._range_gaps(archive, historical + actual)],
+                }
+            feedback["ranges_in_this_request"] = self.merge_ranges(visible)
+            feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
+            feedback["next_delivery"] = (
+                "PENDING_REQUEST_CONFIRMATION" if visible else "NO_NEW_WINDOW_SCHEDULED"
+            )
+            if missing:
+                reason = next((
+                    row["code"] for row in omissions
+                    for receipt in receipts
+                    if self.window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
+                    and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
+                ), "RAW_RANGE_INCOMPLETE")
+                feedback["undelivered_ranges"] = self.merge_ranges(missing)
+                if feedback.get("status") == "ALREADY_IN_CONTEXT":
+                    feedback["delivery_code"] = reason
+                else:
+                    feedback.update(status="PARTIAL" if visible else "REJECTED", code=reason)
+            else:
+                feedback.pop("undelivered_ranges", None)
+                if feedback.get("code") == "RAW_RANGE_INCOMPLETE":
+                    feedback.update(status="OK")
+                    feedback.pop("code")
+
+    def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
+        return [(other.start, other.end, identity) for identity, other in self.receipts.items()
+                if other.source == receipt.source]
+
+    def release_working_set(self) -> None:
+        self._working_set.clear()
+        self._working_plan.clear()
+        self._visible_receipts = ()
 
     def dispatch_working_set(
-        self, invocation: str, feedback: dict | None, windows: list[dict], *,
-        tool_feedback: Collection[dict] = (),
+        self, invocation: str, windows: list[dict], *, feedbacks: Collection[dict] = (),
     ) -> None:
-        projections = ((feedback or {}), *tool_feedback)
-        raw_bytes = sum(self.raw_bytes(row) for row in projections) + self.raw_bytes({"windows": windows})
-        charged = sum(self.projection_bytes(row) for row in projections) + self.raw_bytes({"windows": windows})
-        manifest = [
-            (source, window)
-            for source, rows in (
-                ("ACCESS", (feedback or {}).get("windows", [])),
-                ("TOOL_RESULT", [item for row in tool_feedback for item in row.get("windows", [])]),
-                ("HANDOFF", windows),
-                ("RETAINED", [
-                    {**row["span"], "text": row["retained_text"]}
-                    for row in projections if isinstance(row.get("retained_text"), str)
-                ]),
-            )
-            for window in rows
-        ]
-        seen = set()
-        for _, window in manifest:
-            key = self.window_key(window)
-            if key in seen:
-                raise ContractViolation("DUPLICATE_MODEL_WINDOW")
-            seen.add(key)
-            if not self.allow_text:
-                raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-            row, ref = self._raw_ref(window["observation_id"], window["stream"])
-            if (
-                ref.digest != window["blob_digest"] or window["end_byte"] > ref.captured_bytes
-                or ("epoch_match" in window and window["epoch_match"] != self._epoch(row))
-                or ("task_revision" in window and window["task_revision"] != self.case().task.revision)
-            ):
-                raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
-            if not window.get("text_lossy") and sha256(window["text"].encode()).hexdigest() != window["slice_digest"]:
-                raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
-        if charged:
-            if charged > self.raw_turn_capacity():
-                raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
-            quota = {BudgetResource.MODEL_RAW_BYTES: charged}
-            call = f"{self.actor}:{invocation}:raw"
-            self.budget.reserve(call, quota)
-            self.budget.commit(call, quota)
-        if feedback is not None and ":retry:" in invocation:
-            self.trace.append("evidence_feedback_redelivery", {
-                "actor": self.actor, "invocation": invocation,
-                "operation": feedback.get("operation"), "status": feedback.get("status"),
-                "code": feedback.get("code"), "raw_bytes": self.raw_bytes(feedback),
-                "receipt_ids": [row.get("receipt_id") for row in feedback.get("windows", [])],
-                "remaining": self.remaining(),
-            }, commit=self.persist_budget)
+        if self.seconds() <= 0:
+            raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+        raw_bytes = self.raw_bytes({"windows": windows})
+        charged = raw_bytes + sum(self.projection_bytes(row) for row in feedbacks)
         if not charged:
             return
+        if charged > self.raw_turn_capacity():
+            raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
+        coverage: dict[tuple, list[tuple[int, int, str]]] = {}
+        reprojected = 0
+        for window in windows:
+            receipt = self._window_receipt(window)
+            if window["receipt_id"] and self._working_plan.get(window["receipt_id"], (None,))[0] != receipt:
+                raise ContractViolation("EVIDENCE_WORKING_SET_CHANGED")
+            ranges = coverage.setdefault(receipt.source, [])
+            if any(left < receipt.end and receipt.start < right for left, right, _ in ranges):
+                raise ContractViolation("DUPLICATE_MODEL_WINDOW")
+            ranges.append((receipt.start, receipt.end, ""))
+            if not window.get("text_lossy"):
+                historical = self._historical_ranges(receipt)
+                reprojected += receipt.end - receipt.start - sum(
+                    right - left for left, right in self._range_gaps((receipt.start, receipt.end), historical)
+                )
+        quota = {BudgetResource.MODEL_RAW_BYTES: charged}
+        call = f"{self.actor}:{invocation}:raw"
+        self.budget.reserve(call, quota)
+        self.budget.commit(call, quota)
         self.trace.append("evidence_working_set_dispatched", {
             "actor": self.actor, "invocation": invocation, "raw_bytes": raw_bytes,
-            "charged_bytes": charged,
+            "charged_bytes": charged, "reprojected_bytes": reprojected,
+            "unconfirmed_at_dispatch_bytes": raw_bytes - reprojected,
             "windows": [
                 {**{key: window.get(key) for key in (
                     "receipt_id", "observation_id", "stream", "start_byte", "end_byte",
                     "blob_digest", "slice_digest",
                 )}, **{key: window[key] for key in ("tool_call_id", "query_invocation") if key in window},
-                 "source": (
-                    window.get("projection_source", source)
-                )}
-                for source, window in manifest
+                 "source": window.get("projection_source", "ACCESS")}
+                for window in windows
             ],
+            "omitted_windows": self._working_set_omissions,
             "remaining": self.remaining(),
         }, commit=self.persist_budget)
 
-    def confirm_request(self, windows: list[dict]) -> None:
-        """Advance only on a trusted response and retain its exact visible receipt identities."""
-        self._confirmed_round += 1
-        self._visible_receipts = tuple(dict.fromkeys(
-            identity for window in windows
-            if (receipt := self.receipts.get(identity := window.get("receipt_id"))) is not None
-            and isinstance(text := window.get("text"), str)
-            and sha256(text.encode()).hexdigest() == receipt.slice_digest
-            and self.window_key(window) == (
-                receipt.observation_id, receipt.stream, receipt.blob_digest, receipt.start, receipt.end,
-            )
-        ))
+    def confirm_working_set(self, invocation: str, windows: list[dict]) -> tuple[str, ...]:
+        """Commit exactly the authorized locators in the trusted request."""
+        old_pending = self._pending
+        before = self.receipts.copy()
+        self._pending = {identity: row[0] for identity, row in self._working_plan.items()}
+        try:
+            new_refs = self.delivered({"windows": windows}, invocation)
+        finally:
+            self._pending = old_pending
+        visible = {}
+        for index, window in enumerate(windows):
+            identity = window.get("receipt_id")
+            if identity in self._working_plan and identity in self.receipts:
+                _, access, _ = self._working_plan[identity]
+                if self.receipts[identity].epoch_match != "HISTORICAL":
+                    visible[identity] = (access, index)
+        newly_confirmed = sum(
+            right - left for identity, receipt in self.receipts.items()
+            if identity not in before and identity in self._working_plan
+            for left, right in self._range_gaps((receipt.start, receipt.end), [
+                (row.start, row.end, old_id) for old_id, row in before.items()
+                if row.source == receipt.source
+            ])
+        )
+        if windows:
+            self.trace.append("evidence_working_set_confirmed", {
+                "actor": self.actor, "invocation": invocation,
+                "receipt_ids": list(visible), "new_confirmed_bytes": newly_confirmed,
+            })
+        elif self._working_set_omissions:
+            self.trace.append("evidence_working_set_omitted", {
+                "actor": self.actor, "invocation": invocation, "windows": self._working_set_omissions,
+            })
+        self._visible_receipts = tuple(visible)
+        self._working_set = visible
+        self._working_plan.clear()
+        self._access_sequence += 1
+        return new_refs
 
     def current_range(self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int]) -> dict:
         return self._range_feedback(row, ref, bounds, current=True, verify_archive=True)
@@ -849,6 +1080,9 @@ class EvidenceAccess:
         cursor, end = bounds
         missing = []
         for left, right, _ in sorted(spans):
+            if right <= cursor or left >= end:
+                continue
+            right = min(right, end)
             if left > cursor:
                 missing.append((cursor, left))
             cursor = max(cursor, right)
@@ -879,36 +1113,6 @@ class EvidenceAccess:
             "missing_ranges": [list(gap) for gap in missing],
             "receipt_refs": ["receipt:" + identity for _, _, identity in spans],
         }
-
-    def _scoping_reuse(
-        self, row: ObservationRecord, raw: RawOutputRef, ranges: list[tuple[int, int]],
-    ) -> dict:
-        """Return receipt locators when every selected byte was already delivered."""
-        matches = [self._receipt_coverage(row, raw, bounds) for bounds in ranges]
-        if not matches or any(missing for _, missing in matches):
-            return {}
-        current = all(not self._receipt_coverage(row, raw, bounds, current=True)[1]
-                      for bounds in ranges)
-        return {
-            "status": "ALREADY_IN_CONTEXT" if current else "ALREADY_DELIVERED",
-            "receipt_refs": list(dict.fromkeys(
-                "receipt:" + identity for spans, _ in matches for _, _, identity in spans
-            )),
-            "unread_ranges": [
-                list(gap) for gap in self._receipt_coverage(row, raw, (0, raw.captured_bytes))[1]
-            ],
-            "next_step": "Cite a confirmed receipt, read an unread range, or set force_reproject on read.",
-        }
-
-    def confirm_carried_windows(self, invocation: str, windows: list[dict]) -> None:
-        carried = [window for window in windows if window.get("receipt_id") in self.receipts]
-        if carried:
-            self.trace.append("evidence_windows_carried", {
-                "actor": self.actor, "invocation": invocation,
-                "receipt_ids": [window["receipt_id"] for window in carried],
-                "raw_bytes": self.projection_bytes({"windows": carried}),
-                "new_coverage": False,
-            })
 
     def delivered_windows(self) -> list[dict[str, JsonValue]]:
         """Project bounded locators for your already delivered, reusable raw windows."""
@@ -985,12 +1189,12 @@ class EvidenceAccess:
         self._feedback_epoch = None
         return state
 
-    def prepare_handoff(self, observation_id: str, end: int):
+    def prepare_handoff(self, observation_id: str, end: int, *, start: int = 0):
         """Stage a receiver-owned window without replacing its active tool result."""
         staged = self.detach_feedback()
         try:
             self.execute(EvidenceAction(root=ReadEvidenceAction(
-                observation_ids=(observation_id,), stream="stdout", byte_range=(0, end),
+                observation_ids=(observation_id,), stream="stdout", byte_range=(start, end),
             )), automatic=True)
             return self.detach_feedback()
         finally:
@@ -1003,7 +1207,7 @@ class EvidenceAccess:
     ):
         """Recheck authorization and archive identity immediately before tool dispatch."""
         feedback, pending, origin, original_ref, original_epoch = state
-        if origin is None or feedback.get("status") not in {"OK", "PARTIAL"}:
+        if origin is None or feedback.get("status") not in {"OK", "PARTIAL", "ALREADY_IN_CONTEXT"}:
             return state
         old_pending, old_origin, old_ref, old_epoch = (
             self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch,
@@ -1014,7 +1218,7 @@ class EvidenceAccess:
             if original_ref is not None:
                 if not self.allow_text:
                     raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-                sources, _, _ = self._sources(origin[1])
+                sources, _ = self._sources(origin[1])
                 observation_id = self._feedback_observation_id(feedback)
                 source = next(
                     (pair for pair in sources if pair[0].observation_id == observation_id), None,
@@ -1039,18 +1243,6 @@ class EvidenceAccess:
                 old_pending, old_origin, old_ref, old_epoch,
             )
 
-    def deliver_detached(
-        self, state, invocation: str, *, sent: object,
-    ) -> tuple[tuple[str, ...], str | None]:
-        _, pending, origin, raw_ref, _ = state
-        old_pending, old_origin, old_ref = self._pending, self._feedback_origin, self._feedback_raw_ref
-        try:
-            self._pending, self._feedback_origin, self._feedback_raw_ref = pending, origin, raw_ref
-            new_refs = self.delivered(sent, invocation)
-            return new_refs, self.delivered_inspected_evidence(sent)
-        finally:
-            self._pending, self._feedback_origin, self._feedback_raw_ref = old_pending, old_origin, old_ref
-
     def knows_cursor(self, action: EvidenceAction) -> bool:
         cursor = getattr(action.root, "cursor", None)
         return not cursor or cursor in self._cursors
@@ -1068,6 +1260,14 @@ class EvidenceAccess:
         """Refresh an acquired projection without executing its EvidenceAction again."""
         if feedback.get("status") not in {"OK", "PARTIAL"}:
             prepared = {**feedback, "remaining": self.remaining()}
+            if feedback.get("status") == "ALREADY_IN_CONTEXT":
+                try:
+                    row, ref = self._raw_ref(feedback["observation_id"], feedback["stream"])
+                    if ref != self._feedback_raw_ref or self._epoch_snapshot(row) != self._feedback_epoch:
+                        raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                except _ACCESS_ERRORS as exc:
+                    return {"operation": feedback["operation"], "status": "REJECTED",
+                            "code": _access_code(exc), "remaining": self.remaining()}
             if feedback.get("status") == "REUSED":
                 try:
                     for ref in feedback["material_refs"]:
@@ -1154,7 +1354,7 @@ class EvidenceAccess:
     ) -> dict[str, JsonValue]:
         if not self.allow_text:
             raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-        sources, span, _ = self._sources(action)
+        sources, span = self._sources(action)
         original = self._feedback_raw_ref
         source = next((pair for pair in sources if pair[1] == original
                        and pair[0].observation_id == self._feedback_observation_id(feedback)), None)
@@ -1199,37 +1399,28 @@ class EvidenceAccess:
             rebuilt.append({**window, "epoch_match": epoch})
         if "windows" in feedback:
             result["windows"] = rebuilt
-        retained = feedback.get("span")
-        if isinstance(retained, dict):
-            span_id = retained.get("span_id")
-            assert isinstance(span_id, str)
-            span = self._span(span_id)
-            if span.model_dump(mode="json") != retained:
-                raise ContractViolation("EVIDENCE_FEEDBACK_SPAN_CHANGED")
         if span is not None:
-            if isinstance(text := feedback.get("retained_text"), str):
-                ranges.append((span.start_byte, span.end_byte, text, span.slice_digest))
             result["epoch_match"] = epoch
-        # RawOutputStore verifies the entire blob, including on an empty search result.
-        scans = ranges or [(0, 0, "", None)]
-        scan_bytes = ref.captured_bytes * len(scans)
+        scan_bytes = ref.captured_bytes
         if scan_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
             raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
-        self.budget.reserve(invocation + ":scan", {BudgetResource.ARCHIVE_SCAN_BYTES: scan_bytes})
-        quota[BudgetResource.ARCHIVE_SCAN_BYTES] = scan_bytes
-
-        def account(count: int) -> None:
-            resource = BudgetResource.ARCHIVE_SCAN_BYTES
-            spent[resource] = spent.get(resource, 0) + count
-
-        for start, end, text, digest in scans:
-            window = self.store.read_raw_output(
-                self.case(), row.observation_id, ref.stream,
-                byte_range=(start, end), account=account,
+        resource = BudgetResource.ARCHIVE_SCAN_BYTES
+        self.budget.reserve(invocation + ":scan", {resource: scan_bytes})
+        quota[resource] = scan_bytes
+        archive = self.store.raw_outputs(row.case_id)
+        if scan_bytes:
+            data = archive.read_capture(
+                ref.digest, scan_bytes, account=lambda count: spent.update({resource: count}),
             )
+        else:
+            archive.assert_archived(ref.digest, scan_bytes)
+            data = b""
+        for start, end, text, digest in ranges:
+            piece = data[start:end]
             if (
-                window.ref != ref or window.data.decode("utf-8", errors="replace") != text
-                or (digest is not None and sha256(window.data).hexdigest() != digest)
+                not 0 <= start <= end <= scan_bytes
+                or piece.decode("utf-8", errors="replace") != text
+                or (digest is not None and sha256(piece).hexdigest() != digest)
             ):
                 raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
         return result
@@ -1320,15 +1511,6 @@ class EvidenceAccess:
                 if new_coverage and self.delivered_answer_receipts(identity):
                     new_refs.append("receipt:" + identity)
                 self._unavailable_windows.discard(receipt.locator)
-                if self.carry_delivered_windows and receipt.epoch_match != "HISTORICAL":
-                    if previous := self._recent_windows.get(receipt.locator):
-                        self._fresh_window_round.pop(previous, None)
-                    self._fresh_window_round[identity] = self._confirmed_round
-                    self._recent_windows[receipt.locator] = identity
-                    self._recent_windows.move_to_end(receipt.locator)
-                    if len(self._recent_windows) > WORKING_SET_LOCATORS:
-                        _, expired = self._recent_windows.popitem(last=False)
-                        self._fresh_window_round.pop(expired, None)
         return tuple(new_refs)
 
     def _new_coverage_bytes(self, receipt: Receipt) -> int:
@@ -1350,21 +1532,14 @@ class EvidenceAccess:
         if not isinstance(feedback, dict) or feedback.get("status") != "OK":
             return None
         ref = feedback.get("raw_evidence_ref")
-        origin = self._feedback_origin
-        if (
-            not isinstance(ref, str) or origin is None
-            or not isinstance(origin[1].root, InspectMaterialAction)
-            or ref != origin[1].root.ref or self._feedback_raw_ref is None
-        ):
+        if not isinstance(ref, str):
             return None
         observation_id = self._feedback_observation_id(feedback)
         if not isinstance(observation_id, str):
             return None
-        delivered = self.delivered_answer_receipts(observation_id)
-        return ref if any(
-            f"receipt:{window.get('receipt_id')}" in delivered for window in feedback.get("windows", ())
-            if isinstance(window, dict)
-        ) else None
+        if not set(feedback.get("projected_receipt_refs", ())) & set(self.delivered_answer_receipts(observation_id)):
+            return None
+        return ref
 
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
@@ -1636,7 +1811,7 @@ class EvidenceAccess:
     def execute(
         self, action: EvidenceAction, *, in_context: Collection[str] = (), automatic: bool = False,
         tool_call: tuple[str, str] | None = None, raw_capacity: int | None = None,
-        prefer_unread: bool = False,
+
     ) -> bool:
         """Stage model feedback. Return whether the action revealed new material."""
         inner = action.root
@@ -1648,6 +1823,8 @@ class EvidenceAccess:
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
         self.discard_feedback()
         observation_id = None
+        bounds = None
+        requested_source = None
         repeated_unchanged = False
         try:
             if self.seconds() <= 0:
@@ -1676,7 +1853,7 @@ class EvidenceAccess:
             spent = {} if automatic else {BudgetResource.EVIDENCE_ACCESS: 1}
             quota = dict(spent)
             sources: tuple[tuple[ObservationRecord, RawOutputRef], ...] = ()
-            span = receipt = None
+            span = None
             capacity = 0
             details: dict[str, JsonValue] = {}
             route_source = None
@@ -1699,49 +1876,33 @@ class EvidenceAccess:
                                 raise
                             route_source = self._route_source(observation_id)
             elif op in _TEXT_OPERATIONS:
-                sources, span, receipt = self._sources(action)
+                sources, span = self._sources(action)
             visible_range = None
-            requested_source = None
-            narrowed_range: tuple[int, int] | None = None
-            capacity_limit = (
-                MAX_WINDOW_BYTES if raw_capacity is None else min(MAX_WINDOW_BYTES, raw_capacity)
-            )
+            bounds = None
+            gaps = []
+            capacity_limit = MAX_WINDOW_BYTES if raw_capacity is None else min(MAX_WINDOW_BYTES, raw_capacity)
             if sources:
                 source, ref = sources[index]
                 requested_source = source, ref
-                bounds = getattr(inner, "byte_range", None)
-                if prefer_unread and isinstance(inner, InspectMaterialAction):
-                    bounds = (span.start_byte, span.end_byte) if span else bounds or (
-                        0, min(ref.captured_bytes, MAX_WINDOW_BYTES)
+                if isinstance(inner, InspectMaterialAction):
+                    bounds = (span.start_byte, span.end_byte) if span else inner.byte_range or (
+                        0, min(ref.captured_bytes, MAX_WINDOW_BYTES),
                     )
-                if (
-                    (isinstance(inner, ReadEvidenceAction) or (
-                        prefer_unread and isinstance(inner, InspectMaterialAction)
-                    )) and bounds
-                    and 0 <= bounds[0] < bounds[1] <= ref.captured_bytes
-                    and not automatic and not getattr(inner, "force_reproject", False)
+                elif isinstance(inner, ReadEvidenceAction):
+                    bounds = inner.byte_range
+                if bounds and (
+                    not 0 <= bounds[0] < bounds[1] <= ref.captured_bytes
+                    or bounds[1] - bounds[0] > MAX_WINDOW_BYTES
                 ):
+                    raise ContractViolation("RAW_OUTPUT_INVALID_RANGE")
+                if bounds and not automatic:
                     visible_range = self._range_feedback(
-                        source, ref, bounds, current=True, verify_archive=not prefer_unread,
+                        source, ref, bounds, current=True, verify_archive=True,
                     )
-                    if not visible_range["missing_ranges"]:
-                        details.update(
-                            visible_range, status="ALREADY_IN_CONTEXT", reprojection_guaranteed=False,
-                        )
+                    gaps = visible_range["missing_ranges"]
+                    if not gaps:
+                        details.update(visible_range, status="ALREADY_IN_CONTEXT")
                         sources = ()
-                    elif prefer_unread:
-                        covered, gaps = self._receipt_coverage(source, ref, bounds)
-                        if not gaps:
-                            details.update(self._scoping_reuse(source, ref, [bounds]))
-                            sources = ()
-                        elif covered and span is None:
-                            # A range that overlaps earlier deliveries starts at its first gap.
-                            left, right = gaps[0]
-                            capacity_limit = min(capacity_limit, right - left)
-                            action = EvidenceAction(inner.model_copy(
-                                update={"byte_range": (left, right)},
-                            ))
-                            narrowed_range = bounds
             if sources:
                 _, ref = sources[index]
                 current_digests = tuple(item.digest for _, item in sources)
@@ -1754,10 +1915,8 @@ class EvidenceAccess:
                 capacity = min(
                     capacity_limit, self.available(BudgetResource.MODEL_RAW_BYTES),
                 )
-                if op != "retain":
-                    if not capacity or (span and capacity < span.end_byte - span.start_byte):
-                        raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
-            candidate = None
+                if not capacity or (span and capacity < span.end_byte - span.start_byte):
+                    raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
             if route_source or self._projected_feedback(details):
                 capacity = min(capacity_limit, self.available(BudgetResource.MODEL_RAW_BYTES))
                 if not capacity:
@@ -1791,66 +1950,73 @@ class EvidenceAccess:
                         if count:
                             spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
 
-                    window_result, _, candidate = self._read(
-                        action, key, sources, span, receipt, index, offset, capacity, account,
-                    )
-                    details.update(window_result)
-                    if narrowed_range is not None:
-                        source, raw = sources[index]
-                        details["requested_range"] = list(narrowed_range)
-                        covered = self._receipt_coverage(source, raw, narrowed_range)[0]
-                        staged = [(window.start, window.end, "") for window in self._pending.values()]
-                        unread = self._range_gaps(narrowed_range, [*covered, *staged])
-                        if unread:
-                            undelivered_ranges: list[JsonValue] = [list(gap) for gap in unread]
-                            details.update(
-                                status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
-                                undelivered_ranges=undelivered_ranges,
+                    if gaps and visible_range["visible_ranges"] and span is None:
+                        original = self.store.read_raw_output(
+                            self.case(), source.observation_id, ref.stream,
+                            byte_range=(gaps[0][0], gaps[-1][1]), account=account,
+                        )
+                        windows = []
+                        remaining = capacity
+                        for left, right in gaps:
+                            data = original.data[left-original.start_byte:right-original.start_byte]
+                            piece, used = self._window(
+                                source, ref, RawOutputWindow(left, data, ref.captured_bytes), remaining,
                             )
+                            if used:
+                                windows.append(piece)
+                            remaining -= used
+                            if not remaining:
+                                break
+                        details.update(windows=windows, verified_bytes=ref.captured_bytes)
+                    else:
+                        window_result, _ = self._read(
+                            action, key, sources, span, index, offset, capacity, account,
+                        )
+                        details.update(window_result)
                 elif op == "list_observations":
                     details = self._inventory(action, key, offset)
                 elif isinstance(inner, GetReasoningGraphAction):
                     details = self._reasoning(inner)
                 elif isinstance(inner, QueryTopologyAction):
                     details = self._topology(inner, key, offset)
-                if visible_range is not None:
-                    details.update(visible_range)
-                if isinstance(inner, ReadEvidenceAction) and inner.byte_range and requested_source:
-                    source, raw = requested_source
-                    bounds = inner.byte_range
-                    historical, unread = self._receipt_coverage(source, raw, bounds)
-                    staged = list(self._pending.values())
+                if bounds is None and isinstance(inner, ReadEvidenceAction) and details.get("windows"):
+                    [window] = details["windows"]
+                    source, ref = sources[index]
+                    bounds = window["start_byte"], window["end_byte"]
+                    visible_range = self._range_feedback(source, ref, bounds, current=True)
+                    if not visible_range["missing_ranges"] and bounds[0] < bounds[1]:
+                        details.pop("windows")
+                        self._pending.clear()
+                        details["status"] = "ALREADY_IN_CONTEXT"
+                if bounds:
+                    historical, unread = self._receipt_coverage(source, ref, bounds)
+                    if visible_range is not None:
+                        details.update(visible_range)
                     details.update(
-                        requested_range=list(bounds),
+                        observation_id=source.observation_id, stream=ref.stream,
+                        requested_range=list(bounds), captured_bytes=ref.captured_bytes,
                         previously_delivered_ranges=self.merge_ranges([
                             (left, right) for left, right, _ in historical
                         ]),
                         not_yet_confirmed_ranges=[list(gap) for gap in unread],
                         new_confirmed_coverage_bytes=0,
                         next_delivery=(
-                            "PENDING_REQUEST_CONFIRMATION" if staged else "NO_NEW_WINDOW_SCHEDULED"
+                            "PENDING_REQUEST_CONFIRMATION" if self._pending else "NO_NEW_WINDOW_SCHEDULED"
                         ),
                     )
-                if (
-                    prefer_unread and self._pending and op != "retain"
-                    and not getattr(inner, "force_reproject", False)
-                ):
-                    # Search and line-based selections only identify exact offsets after scanning.
-                    source, raw = sources[index]
-                    ranges = [(window.start, window.end) for window in self._pending.values()]
-                    if reuse := self._scoping_reuse(source, raw, ranges):
-                        details.pop("windows", None)
-                        details.update(reuse)
-                        self._pending.clear()
-                if in_context and op in {"inspect", "read"} and not getattr(inner, "force_reproject", False):
+                    staged = [(row["start_byte"], row["end_byte"], "")
+                              for row in details.get("windows", [])]
+                    current = self._receipt_coverage(source, ref, bounds, current=True)[0]
+                    if missing := self._range_gaps(bounds, current + staged):
+                        details.update(status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
+                                       undelivered_ranges=[list(gap) for gap in missing])
+                if in_context and op == "inspect" and not self._pending:
                     reused = self._current_reuse(details, in_context)
                     if reused:
                         details = reused
-                        self._pending.clear()
             finally:
                 self.budget.commit(call, spent)
 
-            substantive = details.pop("_retained_substantive", False)
             event: dict[str, JsonValue] = {
                 "operation": op, "status": details.get("status", "OK"), "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
@@ -1886,11 +2052,6 @@ class EvidenceAccess:
                 if projection is not None:
                     tx.append_evidence(projection)
                     event["projected_evidence_id"] = projection.evidence_id
-                if candidate is not None:
-                    saved, created = tx.retain_span(self.case().case_id, candidate)
-                    details.update(span=saved.model_dump(mode="json"), created=created)
-                    event.update(span_id=saved.span_id, receipt_id=candidate.receipt_id,
-                                 created=created)
                 self.persist_budget(tx)
 
             event.update(binding)
@@ -1898,8 +2059,6 @@ class EvidenceAccess:
             if projection is not None:
                 assert self.publish_evidence is not None
                 self.publish_evidence(projection)
-            if candidate is not None:
-                self._retained_deliveries[candidate.span_id] = substantive is True
         except _ACCESS_ERRORS as exc:
             self.discard_feedback()
             code = _access_code(exc)
@@ -1916,6 +2075,13 @@ class EvidenceAccess:
                     "with operation=list_observations to locate an authorized Observation, then "
                     "inspect that Observation or search its authorized stdout."
                 )
+            if code == "RAW_OUTPUT_INVALID_RANGE" and bounds is not None:
+                self._feedback["archive_range"] = {
+                    "observation_id": source.observation_id, "stream": ref.stream,
+                    "captured_bytes": ref.captured_bytes, "available_range": [0, ref.captured_bytes],
+                    "max_window_bytes": MAX_WINDOW_BYTES,
+                    "default_inspect_range": [0, min(ref.captured_bytes, MAX_WINDOW_BYTES)],
+                }
             if repeated_unchanged:
                 self._feedback["repeated_unchanged"] = True
             if code in {"RAW_CAPTURE_OUTSIDE_ASSIGNMENT", "PEER_VIEW_PROJECTION_UNAVAILABLE",
@@ -1949,14 +2115,15 @@ class EvidenceAccess:
             return False
 
         self._feedback_origin = self.case().case_id, action, key, offset
-        self._feedback_raw_ref = sources[index][1] if sources else None
-        self._feedback_epoch = self._epoch_snapshot(sources[index][0]) if sources else None
+        if requested_source is not None:
+            row, self._feedback_raw_ref = requested_source
+            self._feedback_epoch = self._epoch_snapshot(row)
         self._feedback = {
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
-        if op in {"retain", "inspect"} and isinstance(event["span_id"], str):
+        if op == "inspect" and isinstance(event["span_id"], str):
             self.used_spans.add(event["span_id"])
-        if details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "ALREADY_DELIVERED"}:
+        if details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT"}:
             return False
         return self._progress(op, key, offset, index, details)
 
@@ -1967,18 +2134,6 @@ class EvidenceAccess:
         if (isinstance(fact, dict) and details.get("active") is True and fact.get("fact")
                 and details.get("epoch_match") != "HISTORICAL" and fact.get("evidence_id") in in_context):
             refs = [fact["evidence_id"]]
-        elif self._pending:
-            current = {
-                identity: self.receipts[identity] for identity in self._substantive_receipts
-                if identity in in_context and self.delivered_answer_receipts(identity)
-            }
-            matches = [
-                next((identity for identity, receipt in current.items() if receipt.covers(window)), None)
-                for window in self._pending.values()
-            ]
-            if None in matches:
-                return {}
-            refs = ["receipt:" + identity for identity in dict.fromkeys(matches)]
         else:
             return {}
         return {
@@ -1989,8 +2144,6 @@ class EvidenceAccess:
     def _progress(
         self, op: str, key: str, offset: int, index: int, details: dict[str, JsonValue],
     ) -> bool:
-        if op == "retain":
-            return details["created"] is True
         if (row := self._projected_feedback(details)) is not None:
             return (
                 "route_projection", self.case().task.revision, row["evidence_id"],
@@ -2027,30 +2180,15 @@ class EvidenceAccess:
 
     def _sources(
         self, action: EvidenceAction,
-    ) -> tuple[
-        tuple[tuple[ObservationRecord, RawOutputRef], ...], EvidenceSpan | None, Receipt | None,
-    ]:
+    ) -> tuple[tuple[tuple[ObservationRecord, RawOutputRef], ...], EvidenceSpan | None]:
         inner = action.root
-        targets: tuple[tuple[str, OutputStream], ...]
-        span = None
-        receipt = None
-        if isinstance(inner, RetainEvidenceAction):
-            receipt = self.receipts.get(inner.receipt_id)
-            if receipt is None:
-                raise ContractViolation("EVIDENCE_RECEIPT_NOT_DELIVERED")
-            targets = ((receipt.observation_id, receipt.stream),)
-        elif isinstance(inner, InspectMaterialAction):
+        if isinstance(inner, InspectMaterialAction):
             _, observation_id, span = self._inspect(inner)
             if observation_id is None:
                 raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
-            return self._inspect_raw_sources(inner, observation_id, span), span, None
-        else:
-            assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction))
-            targets = tuple((oid, inner.stream) for oid in inner.observation_ids)
-        sources = tuple(
-            self._raw_ref(oid, stream) for oid, stream in targets
-        )
-        return sources, span, receipt
+            return self._inspect_raw_sources(inner, observation_id, span), span
+        assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction))
+        return tuple(self._raw_ref(oid, inner.stream) for oid in inner.observation_ids), None
 
     def _inspect_raw_sources(
         self, action: InspectMaterialAction, observation_id: str, span: EvidenceSpan | None,
@@ -2063,9 +2201,9 @@ class EvidenceAccess:
     def _read(
         self, action: EvidenceAction, key: str,
         sources: tuple[tuple[ObservationRecord, RawOutputRef], ...],
-        span: EvidenceSpan | None, receipt: Receipt | None,
+        span: EvidenceSpan | None,
         index: int, offset: int, capacity: int, account: Callable[[int], None],
-    ) -> tuple[dict[str, JsonValue], int, EvidenceSpan | None]:
+    ) -> tuple[dict[str, JsonValue], int]:
         row, ref = sources[index]
         inner = action.root
         def read(**kwargs):
@@ -2099,7 +2237,7 @@ class EvidenceAccess:
                 "structure_range": [start, end], "next_cursor": cursor,
                 "archive_complete": ref.capture_complete and not ref.truncated,
                 "meaning": "Contiguous archive bytes; configuration boundaries are heuristic.",
-            }, used, None
+            }, used
 
         if isinstance(inner, SearchEvidenceAction):
             needle = inner.query.encode()
@@ -2132,44 +2270,7 @@ class EvidenceAccess:
                 "meaning": "Literal matches in the reported archive range only.",
                 **({"status": "PARTIAL", "code": "RAW_RANGE_INCOMPLETE",
                     "undelivered_ranges": omitted} if omitted else {}),
-            }, text_bytes, None
-
-        if receipt:
-            assert isinstance(inner, RetainEvidenceAction)
-            if (ref != receipt.raw_ref or self._epoch(row) != receipt.epoch_match
-                    or tuple(row.payload.get(key) for key in ContextEpochs.model_fields) != receipt.epochs):
-                raise ContractViolation("EVIDENCE_RECEIPT_SOURCE_CHANGED")
-            start, end = inner.byte_range or (receipt.start, receipt.end)
-            if not receipt.start <= start < end <= receipt.end or end - start > 2048:
-                raise ContractViolation("EVIDENCE_RETAIN_RANGE_NOT_DELIVERED")
-            original = read(byte_range=(receipt.start, receipt.end))
-            if (ref.digest != receipt.blob_digest
-                    or sha256(original.data).hexdigest() != receipt.slice_digest):
-                raise ContractViolation("EVIDENCE_RECEIPT_CONTENT_CHANGED")
-            data = original.data[start-receipt.start:end-receipt.start]
-            # A selected subrange must align to actual UTF-8 text boundaries.
-            try:
-                selected_text = data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ContractViolation("EVIDENCE_RETAIN_TEXT_BOUNDARY") from exc
-            digest = sha256(data).hexdigest()
-            span_id = self._span_identity(
-                replace(receipt, start=start, end=end, slice_digest=digest),
-            )
-            candidate = EvidenceSpan(
-                span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
-                start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
-                retained_by=self.actor, receipt_id=inner.receipt_id,
-            )
-            details: dict[str, JsonValue] = {
-                "_retained_substantive": _substantive_text(selected_text),
-            }
-            if self.project_retained_text:
-                if len(data) <= capacity:
-                    details["retained_text"] = selected_text
-                    return details, len(data), candidate
-                details["retained_text_omitted"] = True
-            return details, 0, candidate
+            }, text_bytes
 
         if span:
             window = read(byte_range=(span.start_byte, span.end_byte))
@@ -2191,12 +2292,12 @@ class EvidenceAccess:
         end = window.start_byte + len(window.data)
         if isinstance(inner, (ReadEvidenceAction, InspectMaterialAction)) and inner.byte_range:
             end = inner.byte_range[1]
-        elif isinstance(inner, InspectMaterialAction) and span is None and receipt is None:
+        elif isinstance(inner, InspectMaterialAction) and span is None:
             end = min(ref.captured_bytes, MAX_WINDOW_BYTES)
         if result["end_byte"] < end:
             details.update(status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
                            undelivered_ranges=[[result["end_byte"], end]])
-        return details, used, None
+        return details, used
 
 
 def _substantive_text(text: str) -> bool:

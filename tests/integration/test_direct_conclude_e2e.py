@@ -103,7 +103,7 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
             if not self.checked:
                 self.checked = True
                 return schema.model_validate({"action": inspect_stdout(source["observation_id"], query)})
-            assert any(query in row["text"] for row in payload["evidence_access_feedback"]["windows"])
+            assert any(query in row["text"] for row in payload["evidence_working_set"])
             return schema.model_validate({"action": {
                 "kind": "STOP", "reason": "The supplied observation answers the scoped question.",
                 "assessments": [{

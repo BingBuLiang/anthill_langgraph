@@ -15,7 +15,6 @@ from anthill.contracts.evidence_access import (
     ListObservationsAction,
     QueryTopologyAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
     SearchEvidenceAction,
     SelectStructureAction,
 )
@@ -112,7 +111,7 @@ class ScopingLoadSkill(SkillLoadProposal):
 
 class ScopingEvidenceRequest(RootModel[Annotated[
     ListObservationsAction | SearchEvidenceAction | ReadEvidenceAction | SelectStructureAction
-    | RetainEvidenceAction | InspectMaterialAction | QueryTopologyAction,
+    | InspectMaterialAction | QueryTopologyAction,
     Field(discriminator="operation"),
 ]]):
     @property

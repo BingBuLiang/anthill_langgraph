@@ -38,7 +38,11 @@ material covers the claimed domain or directly establishes the negation.
 A failed read, incomplete capture, search miss, or permission denial
 leaves a gap.
 
-Cite exact delivered Evidence, Findings, spans, or receipt IDs. Use
+Cite exact delivered Evidence, Findings, spans, or receipt IDs. For a precise byte
+subrange, cite `receipt:<id>@start:end` using half-open offsets and at most 2048
+confirmed bytes per span. Long reading windows can supply several spans. Use up
+to four independent archive queries in one archive-only batch. Current excerpts
+appear in `evidence_working_set` with locators in the paired tool results. Use
 `context.evidence_access_options` to distinguish delivered facts and
 windows from references available for retrieval. Structural discovery
 and skills can guide investigation. Confirm their field premises with

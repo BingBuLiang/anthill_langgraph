@@ -2260,7 +2260,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         assert not reopened.orphan_raw_digests(case_id)
 
 
-async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
+async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
     tmp_path, monkeypatch, fake_docker,
 ) -> None:
 
@@ -2283,14 +2283,14 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
     store = SQLiteDomainStore(tmp_path / "p0c.sqlite")
     case_id = "case:p0c"
     obs: list[str] = []
-    spans: list[str] = []
-    receipt = cursor = None
+    ranges: list[tuple[int, int]] = []
+    cursor = None
 
     class Model:
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
         ) -> T:
-            nonlocal receipt, cursor
+            nonlocal cursor
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE", "ISP"]}})
@@ -2300,6 +2300,7 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
             ctx = ContextPack.model_validate(payload["context_pack"])
             turn = {"hypotheses": [], "critical_unknowns": []}
             reply = ctx.evidence_access_feedback
+            windows = payload.get("evidence_working_set", [])
             def inspect(**action):
                 return validate_scripted_turn(schema, payload, turn | {
                     "action": {"kind": "INSPECT_EVIDENCE", "request": action},
@@ -2332,44 +2333,35 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
                 return inspect(operation="search", query="Vlanif120", observation_ids=obs,
                                stream="stdout")
             if rev == 5:
-                (window,) = reply["windows"]
+                (window,) = windows
                 assert window["match_start"] == raw.encode().index(b"Vlanif120")
                 assert window["observation_id"] == obs[0]
                 cursor = reply["next_cursor"]
                 return inspect(operation="read", observation_ids=[obs[0]], stream="stdout",
                                line=2, after=2)
             if rev == 6:
-                (window,) = reply["windows"]
-                assert window["text"].startswith("interface Vlanif120\r\n")
-                receipt = window["receipt_id"]
-                return inspect(operation="retain", receipt_id=receipt)
-            if rev == 7:
-                spans.append(reply["span"]["span_id"])
+                ranges.append(tuple(reply["requested_range"]))
                 return inspect(operation="search", query="Vlanif120", observation_ids=obs,
                                stream="stdout", cursor=cursor)
-            if rev == 8:
-                (window,) = reply["windows"]
-                assert window["observation_id"] == obs[1]
+            if rev == 7:
+                assert any(row["observation_id"] == obs[1] for row in windows)
                 return inspect(operation="read", observation_ids=[obs[1]], stream="stdout",
                                line=2, after=2)
+            if rev == 8:
+                ranges.append(tuple(reply["requested_range"]))
+                assert not ctx.finding_summary
+                return inspect(operation="read", observation_ids=[obs[0]], stream="stdout", byte_range=ranges[0])
             if rev == 9:
-                (window,) = reply["windows"]
-                return inspect(operation="retain", receipt_id=window["receipt_id"],
-                               byte_range=(window["start_byte"], window["end_byte"] - 2))
+                assert reply["status"] == "ALREADY_IN_CONTEXT"
+                return inspect(operation="read", observation_ids=[obs[1]], stream="stdout", byte_range=ranges[1])
             if rev == 10:
-                spans.append(reply["span"]["span_id"])
-                assert len(set(spans)) == 2 and not ctx.finding_summary
-                return inspect(operation="inspect", ref=spans[0])
-            if rev == 11:
-                assert reply["windows"][0]["observation_id"] == obs[0]
-                assert "10.1.120.2" in reply["windows"][0]["text"]
-                return inspect(operation="inspect", ref=spans[1])
-            if rev == 12:
-                assert reply["windows"][0]["observation_id"] == obs[1]
+                assert reply["status"] == "ALREADY_IN_CONTEXT"
+                assert {row["observation_id"] for row in windows} == set(obs)
+                assert any("10.1.120.2" in row["text"] for row in windows)
                 return inspect(operation="read", observation_ids=[obs[1]], stream="stdout",
                                line=2, before=1, after=2)
-            assert rev == 13
-            assert "header for this experiment" in reply["windows"][0]["text"]
+            assert rev == 11
+            assert any("header for this experiment" in row["text"] for row in windows)
             return validate_scripted_turn(schema, payload, turn | {
                 "action": {"kind": "ABSTAIN", "reason": "The actual broadcast domain and conflict remain unknown."},
             })
@@ -2389,10 +2381,10 @@ async def test_p0c_raw_only_evidence_is_retained_and_inspected_by_diagnosis(
         assert not tx.findings(case_id)
         assert len(tx.evidence(case_id)) == 2
         assert all(row.fact["kind"] == "raw_cli" for row in tx.evidence(case_id))
-        retained = tx.spans(case_id)
-        assert {span.span_id for span in retained} == set(spans)
-        assert {span.observation_id for span in retained} == set(obs)
-        assert len({span.blob_digest for span in retained}) == 1
+        assert not tx.spans(case_id)
+        observations = tx.observations(case_id)
+        assert {row.observation_id for row in observations} == set(obs)
+        assert len({row.raw_output_refs[0].digest for row in observations}) == 1
         _, budget = tx.budget(case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 2
         assert budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] > len(raw) * 4

@@ -48,6 +48,7 @@ from anthill.diagnosis.scoping.native_tools import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
 def _scoping_context_view(context: ContextPack) -> dict:
@@ -85,8 +86,6 @@ MAX_NO_PROGRESS = 2
 INITIAL_DIAGNOSIS_READ_RESERVE = 2
 SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
-AUTO_ECHO_ITEM_BYTES = 4096
-AUTO_ECHO_BATCH_BYTES = 8192
 MAX_CLOSING_TURNS = 2
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
@@ -363,10 +362,8 @@ async def investigate_structure(
                 messages = messages[last_assistant:] if last_assistant is not None else []
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 invocation = f"{delegation_id}:{calls}"
-                sent_tool_deliveries = []
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
-                    nonlocal sent_tool_deliveries
                     assert isinstance(wire, list)
                     if access is None:
                         return wire
@@ -377,43 +374,27 @@ async def investigate_structure(
                     projected = [dict(message) for message in wire]
                     by_call = {message["tool_call_id"]: message for message in projected
                                if message["role"] == "tool"}
-                    seen: set[tuple] = set()
-                    capacity = access.raw_turn_capacity()
-                    sent_tool_deliveries = []
-                    fresh_feedback = []
+                    entries = []
 
-                    def set_feedback(message: dict, result: dict, *, direct: bool = False) -> dict:
-                        nonlocal capacity
-                        # Test the request with this payload in place. Later tool
-                        # messages initially contain metadata only.
-                        keys = seen.copy()
-                        selected = EvidenceAccess.bound_feedback(result, keys, capacity)
+                    def include(message: dict, result: dict, *, direct: bool = False) -> None:
                         content = loads(message["content"])
                         target = content["context_pack"] if direct else content
-
-                        def put(value: dict) -> None:
-                            target["evidence_access_feedback"] = value
-                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-
-                        put(selected)
-                        if not fits(projected):
-                            selected = {"status": "REJECTED", "operation": result.get("operation"),
-                                        "code": "MODEL_INPUT_CAPACITY"}
-                            put(selected)
-                        else:
-                            seen.update(keys)
-                        capacity -= EvidenceAccess.projection_bytes(selected)
-                        return selected
+                        target["evidence_access_feedback"] = result
+                        entries.append((message, content, result))
 
                     if prepared is not None:
                         direct = access.prepare_delivery(prepared, delivery.invocation + ":direct")
-                        fresh_feedback.append(set_feedback(projected[-1], direct, direct=True))
+                        include(projected[-1], direct, direct=True)
                     for index, (message, state) in enumerate(pending_tool_deliveries):
-                        state = access.revalidate_detached(
+                        checked = access.revalidate_detached(
                             state, f"{delivery.invocation}:tool:{index}",
-                        )
-                        fresh_feedback.append(set_feedback(by_call[message["tool_call_id"]], state[0]))
-                        sent_tool_deliveries.append(state)
+                        )[0]
+                        if checked.get("windows"):
+                            checked = {**checked, "windows": [
+                                {**window, "tool_call_id": message["tool_call_id"]}
+                                for window in checked["windows"]
+                            ]}
+                        include(by_call[message["tool_call_id"]], checked)
                     for message, observation_id in pending_hints:
                         sent = by_call[message["tool_call_id"]]
                         content = loads(sent["content"])
@@ -423,29 +404,35 @@ async def investigate_structure(
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                    if any(row.get("windows") for row in fresh_feedback) and capacity:
-                        carried = access.carried_windows(
-                            None, tool_feedback=fresh_feedback, carry_rounds=1,
-                        )
-                        if carried:
-                            content = loads(projected[-1]["content"])
-                            original = projected[-1]["content"]
-                            content["previously_delivered_windows"] = carried
-                            projected[-1]["content"] = dumps(
-                                agent.project_payload(content), ensure_ascii=False,
-                            )
-                            if not fits(projected):
-                                projected[-1]["content"] = original
-                    return projected
+                    current = next((content for message, content, _ in entries if message is projected[-1]),
+                                   None)
+                    if current is None:
+                        current = loads(projected[-1]["content"])
+
+                    def encode(windows: list[dict]) -> list[dict]:
+                        if windows:
+                            current["evidence_working_set"] = windows
+                        else:
+                            current.pop("evidence_working_set", None)
+                        for message, content, _ in entries:
+                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                        projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
+                        return projected
+
+                    windows = access.select_working_set(
+                        [result for _, _, result in entries],
+                        fits=lambda windows: fits(encode(windows)), terminal=closing,
+                    )
+                    return encode(windows)
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
                     if access:
                         access.dispatch_working_set(
-                            invocation, current.get("context_pack", {}).get("evidence_access_feedback"),
-                            current.get("previously_delivered_windows", []), tool_feedback=[
-                                row["evidence_access_feedback"] for row in tool_results
-                                if isinstance(row.get("evidence_access_feedback"), dict)
-                            ],
+                            invocation, current.get("evidence_working_set", []),
+                            feedbacks=[row for row in (
+                                current.get("context_pack", {}).get("evidence_access_feedback"),
+                                *(result.get("evidence_access_feedback") for result in tool_results),
+                            ) if isinstance(row, dict)],
                         )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
@@ -453,22 +440,11 @@ async def investigate_structure(
                     direct = wire.get("evidence_access_feedback")
                     batch = [row["evidence_access_feedback"] for row in tool_results
                              if isinstance(row.get("evidence_access_feedback"), dict)]
-                    visible_windows = [
-                        window for row in ([direct] if isinstance(direct, dict) else []) + batch
-                        for window in row.get("windows", [])
-                    ]
                     if access:
+                        access.confirm_working_set(invocation, current.get("evidence_working_set", []))
                         access.delivered(direct, invocation)
-                        windows = {"windows": visible_windows}
-                        for state in sent_tool_deliveries:
-                            access.deliver_detached(state, invocation, sent=windows)
                         for row in batch:
-                            if row.get("operation") == "query_topology":
-                                access.delivered(row, invocation)
-                        carried = current.get("previously_delivered_windows", [])
-                        access.confirm_request([*visible_windows, *carried])
-                        if carried:
-                            access.confirm_carried_windows(invocation, carried)
+                            access.delivered(row, invocation)
                     sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
                     retrieved.update(
@@ -567,7 +543,7 @@ async def investigate_structure(
                                 refs = tuple(getattr(request, "observation_ids", ()))
                                 if isinstance(request, InspectMaterialAction):
                                     refs += (request.ref,)
-                                raw_only = request.operation in {"search", "read", "select_structure", "retain"}
+                                raw_only = request.operation in {"search", "read", "select_structure"}
                                 if (access.allow_text or not raw_only) and any(
                                     ref not in reference_snapshot for ref in refs
                                 ):
@@ -635,8 +611,6 @@ async def investigate_structure(
             ):
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
-        batch_echo_bytes = 0
-        batch_raw_bytes = 0
         new_observations = cognitive_changes = 0
         batch_progress = False
         hard_stop = None
@@ -709,7 +683,7 @@ async def investigate_structure(
                 })
                 continue
             action = turn.kind
-            raw_room = max(0, access.raw_turn_capacity() - batch_raw_bytes) if access else None
+            raw_room = access.raw_turn_capacity() if access else None
             unavailable_resource = None
             if action in {"READ_CLI", "READ_NETWORK"} and reads_left <= 0:
                 unavailable_resource = BudgetResource.NETWORK_READ
@@ -767,7 +741,7 @@ async def investigate_structure(
                     accesses += 1
                     progress = access.execute(
                         EvidenceAction(turn.request.root), tool_call=(invocation, tool_id),
-                        raw_capacity=raw_room, prefer_unread=True,
+                        raw_capacity=raw_room,
                     )
                     rejection = access.rejection_code
                     feedback = None if rejection is None else _scoping_issue(rejection)
@@ -779,7 +753,6 @@ async def investigate_structure(
                         evidence_feedback = agent.project_payload(state[0])
                         if isinstance(evidence_feedback, dict):
                             auto_state = (evidence_feedback, *state[1:])
-                            batch_raw_bytes += EvidenceAccess.projection_bytes(evidence_feedback)
             elif action == "LOAD_SKILL":
                 proposal = SkillLoadProposal.model_validate(turn.model_dump(exclude={"kind"}))
                 progress, feedback = load_skill(proposal)
@@ -815,31 +788,26 @@ async def investigate_structure(
                         hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
                         if hint is not None:
                             evidence_feedback = {"status": "AVAILABLE", "archive": hint}
-                            capacity = min(AUTO_ECHO_ITEM_BYTES, AUTO_ECHO_BATCH_BYTES - batch_echo_bytes)
-                            if capacity > 0 and raw_room and accesses_left > 0:
+                            if raw_room and accesses_left > 0:
                                 archived_size = hint["captured_bytes"]
                                 assert isinstance(archived_size, int)
-                                size = min(archived_size, AUTO_ECHO_ITEM_BYTES)
+                                size = min(archived_size, MAX_WINDOW_BYTES)
                                 accesses += 1
                                 request = EvidenceAction.model_validate({
                                     "operation": "read", "observation_ids": [observation_id],
                                     "stream": "stdout", "byte_range": [0, size],
                                 })
                                 access.execute(
-                                    request, raw_capacity=min(capacity, raw_room), prefer_unread=True,
+                                    request, raw_capacity=raw_room,
                                 )
                                 state = access.detach_feedback()
                                 if state is not None:
                                     evidence_feedback = agent.project_payload({
                                         **state[0], "archive": hint,
+                                        "_projection_source": "TOOL_RESULT" if progress else "ACCESS",
                                     })
                                     if isinstance(evidence_feedback, dict):
                                         auto_state = (evidence_feedback, *state[1:])
-                                        staged_raw = EvidenceAccess.projection_bytes(evidence_feedback)
-                                        batch_echo_bytes += staged_raw
-                                        batch_raw_bytes += staged_raw
-                            elif capacity <= 0:
-                                evidence_feedback["code"] = "SCOPING_ECHO_BATCH_LIMIT"
                             else:
                                 resource = (
                                     BudgetResource.EVIDENCE_ACCESS if accesses_left <= 0

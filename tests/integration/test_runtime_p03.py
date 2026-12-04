@@ -85,7 +85,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                 material = record["evidence_id"]
                 return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": material}})
             if hva == 3:
-                assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
+                assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 evaluation = {
                     "ref": "local:result", "subject_ref": payload["goal"]["subject_ref"],
                     "judgment": "PROVISIONAL", "basis_refs": [material],

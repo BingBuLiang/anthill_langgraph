@@ -292,7 +292,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
 
     def first_gda(payload):
         assert any("exec" in call and call[-1] == BGP_CLI for call in fake_docker.calls())
-        assert not any(row.get("text") for row in payload.get("previously_delivered_windows", []))
+        assert not any(row.get("text") for row in payload.get("evidence_working_set", []))
         assert payload["context_pack"]["evidence_summary"][0]["fact"].get("kind") != "raw_cli"
         return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
@@ -370,14 +370,8 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
             }
         }
 
-    def retain(payload):
-        assert model.tool_feedback["status"] == "ALREADY_IN_CONTEXT"
-        assert "windows" not in model.tool_feedback
-        [receipt] = model.tool_feedback["receipt_refs"]
-        return {"inspect_evidence": {"operation": "retain", "receipt_id": receipt.removeprefix("receipt:")}}
-
     def finish(payload):
-        span = model.tool_feedback["span"]["span_id"]
+        [span] = model.tool_feedback["receipt_refs"]
         return {
             "submit_discovery_update": {
                 "objects": [{
@@ -412,23 +406,23 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         pack = payload["context_pack"]
         assert "evidence_access_feedback" not in pack
         assert all("raw_text" not in row["fact"] for row in pack["evidence_summary"])
-        [span] = pack["scoping_result"]["span_refs"]
+        [observation] = pack["scoping_result"]["observation_refs"]
         return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "inspect", "ref": span,
+            "operation": "inspect", "ref": observation,
         }}}
 
     def finish_diagnosis(payload):
-        [window] = payload["context_pack"]["evidence_access_feedback"]["windows"]
+        [window] = payload["evidence_working_set"]
         assert window["text"] == RAW
         delivered.append(window)
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The other side is unobserved."}}
 
     model = Model(
-        [load_adjacency, read_cli, inspect, retain, finish],
+        [load_adjacency, read_cli, inspect, finish],
         [inspect_handoff, finish_diagnosis],
     )
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
-    assert model.roles == ["diagnosis.scoping"] * 6 + ["diagnosis.general"] * 2
+    assert model.roles == ["diagnosis.scoping"] * 5 + ["diagnosis.general"] * 2
     pack = model.first_gda["context_pack"]
     [window] = delivered
     assert pack["evidence_summary"]
@@ -454,11 +448,12 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         assert candidate["ref"] in returned.discovery_refs
         [stored_candidate] = [row for row in tx.network_view(result.case_id).discoveries
                               if row.kind == "CANDIDATE"]
-        assert [source.ref for source in stored_candidate.sources] == list(returned.span_refs)
+        [source] = stored_candidate.sources
+        assert source.ref.startswith("window:") and source.observation_refs == returned.observation_refs
     deliveries = event_rows(result, "evidence_window_delivered")
     child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
-    assert len(general_deliveries) == 2  # automatic handoff and selected span
+    assert len(general_deliveries) == 1  # the ordinary inspect reuses the handoff
     general_delivery = general_deliveries[-1]
     assert len(child_deliveries) == 1  # explicit inspection reuses the automatic echo
     child_delivery = child_deliveries[-1]
@@ -468,10 +463,9 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert Counter(call[-1] for call in fake_docker.calls() if "exec" in call) == {CLI: 1}
     with store.transaction(write=False) as tx:
         assert tx.evidence(result.case_id) and not tx.findings(result.case_id)
-        (span,) = tx.spans(result.case_id)
+        assert not tx.spans(result.case_id)
         (observation,) = tx.observations(result.case_id)
-        assert span.retained_by == child_delivery["actor"]
-        assert span.observation_id == window["observation_id"] == observation.observation_id
+        assert window["observation_id"] == observation.observation_id
         assert observation.normalization_error == "RAW_CLI_UNPARSED"
     save_capture(tmp_path / "ospf-capture.json", model, result)
 
@@ -766,7 +760,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         }}}
 
     def after_read(payload):
-        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == raw
+        assert payload["evidence_working_set"][0]["text"] == raw
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}
 
     model = Model(
@@ -787,7 +781,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     assert pack["evidence_summary"] and not pack["finding_summary"]
     if raw:
         assert pack["scoping_result"]["outcome"] == "PARTIAL"
-        assert len(event_rows(result, "evidence_window_delivered")) == 2  # automatic and explicit GDA reads
+        assert len(event_rows(result, "evidence_window_delivered")) == 1  # ordinary revisit reuses the handoff
     else:
         assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
         assert not event_rows(result, "evidence_window_delivered")
@@ -804,7 +798,7 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
             if role == "diagnosis.general":
                 from json import loads
                 self.first_gda = loads(messages[-1]["content"])
-                assert self.first_gda["previously_delivered_windows"][0]["text"] == RAW
+                assert self.first_gda["evidence_working_set"][0]["text"] == RAW
                 raise ModelCallFailed("simulated transport failure")
             return await super().propose_tools(role, instructions, messages, tools)
 
@@ -943,7 +937,7 @@ async def test_cached_probe_results_are_reused(tmp_path, monkeypatch, fake_docke
 
 async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypatch, fake_docker):
     def inspect(payload):
-        [window] = model.tool_feedback["windows"]
+        [window] = payload["evidence_working_set"]
         assert window["text"] == RAW
         return {"inspect_evidence": {
             "operation": "read",
@@ -969,7 +963,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         }}}
 
     def general_stop(payload):
-        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == RAW
+        assert payload["evidence_working_set"][0]["text"] == RAW
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}
 
     model = Model(
@@ -994,7 +988,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
     deliveries = event_rows(result, "evidence_window_delivered")
     [child] = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     gda = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
-    assert len(gda) == 2
+    assert len(gda) == 1
     assert all(row["receipt_id"] != child["receipt_id"] for row in gda)
 
 

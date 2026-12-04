@@ -18,7 +18,6 @@ from anthill.contracts.enums import BudgetResource, EvidenceReadStatus, Observat
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -220,16 +219,7 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     assert isinstance(windows, list) and isinstance(windows[0], dict)
     receipt_id = windows[0]["receipt_id"]
     assert isinstance(receipt_id, str)
-    assert access.execute(
-        EvidenceAction(
-            RetainEvidenceAction(
-                operation="retain",
-                receipt_id=receipt_id,
-                byte_range=(0, len(ospf_out.encode())),
-            )
-        )
-    ) is True
-    assert len(access.spans()) == 1
+    assert access.confirmed_stdout_receipt(receipt_id) is not None
 
 
 @pytest.mark.asyncio

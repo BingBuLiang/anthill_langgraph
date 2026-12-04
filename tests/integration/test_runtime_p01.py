@@ -7,6 +7,8 @@ import openai
 import pytest
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
+from gda_fixtures import verifier_evidence_feedback
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.policies.resolution import HostPolicy
@@ -138,7 +140,8 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         requests.append(payload)
         pack = payload["context_pack"]
         match len(requests):
@@ -154,7 +157,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
                 if invalid == "cropped":
                     assert "evidence_access_feedback" not in pack
                 else:
-                    [window] = pack["evidence_access_feedback"]["windows"]
+                    [window] = payload["evidence_working_set"]
                     assert PREFIX in window["text"]
                     material["receipt"] = window["receipt_id"]
                 extra = (("abstain", {"reason": "Second call"}),) if invalid == "multiple" else ()
@@ -198,7 +201,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
     assert persisted_receipts == received
     if invalid != "cropped":
         # The correction request carries the previously confirmed exact window.
-        [carried] = requests[3]["previously_delivered_windows"]
+        [carried] = requests[3]["evidence_working_set"]
         assert carried["receipt_id"] == material["receipt"]
         assert PREFIX in carried["text"]
         assert result.context_pack.epistemic_state.hypotheses[0].ref == "H"
@@ -231,7 +234,8 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         pack = payload["context_pack"]
         turns.append(payload)
         if len(turns) == 1:
@@ -247,14 +251,14 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
         if len(turns) == 2:
             return read(0, 24)
         if len(turns) == 3:
-            assert pack["evidence_access_feedback"]["windows"]
+            assert payload["evidence_working_set"]
             return read(24, 48)
         feedback = pack["evidence_access_feedback"]
         if failure == "byte_budget" and len(turns) == 5:
             assert feedback["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
             assert "windows" not in feedback
             return tools_reply("abstain", {"reason": "Retry raw budget exhausted"})
-        [window] = feedback["windows"]
+        window = next(row for row in payload["evidence_working_set"] if row["start_byte"] == 24)
         failed.append(window["receipt_id"])
         if failure == "invalidated":
             store = SQLiteDomainStore(tmp_path / "p01.db")
@@ -277,10 +281,10 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
     [receipt] = events(result, "evidence_window_delivered")
     assert receipt["receipt_id"] not in failed
     assert receipt["invocation"] == "diagnosis:2"
-    retry = events(result, "evidence_feedback_redelivery")
-    assert len(retry) == {"byte_budget": 1, "invalidated": 0}.get(failure, 3)
+    retry = [row for row in events(result, "evidence_working_set_dispatched") if ":retry:" in row["invocation"]]
+    assert len(retry) == {"byte_budget": 0, "invalidated": 0}.get(failure, 3)
     if retry:
-        assert retry[0]["raw_bytes"] == (0 if failure == "byte_budget" else 24)
+        assert retry[0]["raw_bytes"] == 48
     if failure == "invalidated":
         assert events(result, "diagnosis_stopped")[-1]["reason"] == "DIAGNOSIS_RETRY_CONTEXT_CHANGED"
     with store.transaction(write=False) as tx:
@@ -296,6 +300,7 @@ async def test_native_open_to_rca_requires_independent_support(
     tmp_path, monkeypatch, state, relation,
 ):
     general = verifier = 0
+    gda_anchor = None
     claim = None
     wire_requests = []
     mixed = relation in {"mixed", "mixed_raw_zero"}
@@ -329,9 +334,10 @@ async def test_native_open_to_rca_requires_independent_support(
         monkeypatch.setattr(supervisor, "_compact_diagnosis_view", omit_graph)
 
     def provider(request):
-        nonlocal general, verifier, claim
+        nonlocal general, verifier, gda_anchor, claim
         wire = json.loads(request.content)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
         if not mixed and not wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
@@ -351,7 +357,7 @@ async def test_native_open_to_rca_requires_independent_support(
             if verifier == 1:
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(raw["observation_id"], "deny 5")["request"]})
             if verifier == 2:
-                assert "deny 5" in payload["evidence_access_feedback"]["windows"][0]["text"]
+                assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 if relation == "unrelated":
                     return tools_reply(
                         "report", {"summary": "This reply must be rejected"},
@@ -396,9 +402,11 @@ async def test_native_open_to_rca_requires_independent_support(
                 "request": inspect_stdout(raw["observation_id"], "deny 5")["request"],
             })
         if general == 3:
-            [window] = pack["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
+            gda_anchor = "receipt:" + window["receipt_id"]
             return tools_reply("inspect_evidence", {"request": {
-                "operation": "retain", "receipt_id": window["receipt_id"],
+                "operation": "read", "observation_ids": [window["observation_id"]],
+                "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
             }})
         if general == 4:
             return tools_reply("submit_reasoning_update", {"hypotheses": [
@@ -431,7 +439,7 @@ async def test_native_open_to_rca_requires_independent_support(
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
                     tx.mark_evidence_invalid("case:p01", raw["evidence_id"], "Dependency superseded")
             if mixed:
-                span = pack["retained_spans"][0]["span_id"]
+                span = gda_anchor
                 return tools_reply("conclude", {
                     "selected_hypotheses": ["H"],
                     "anchors": [{
@@ -454,7 +462,7 @@ async def test_native_open_to_rca_requires_independent_support(
                 ]}],
             }]})
         if general == 7:
-            span = pack["retained_spans"][0]["span_id"]
+            span = gda_anchor
             return tools_reply("conclude", {
                 "selected_hypotheses": ["H"],
                 "anchors": [{
@@ -532,7 +540,8 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
             return tools_reply("read_network", READ_ROUTE)
         if scoping == 2:
             [feedback] = [json.loads(msg["content"]) for msg in messages if msg["role"] == "tool"]
-            [window] = feedback["evidence_access_feedback"]["windows"]
+            assert not feedback["evidence_access_feedback"].get("windows")
+            [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
             assert PREFIX in window["text"]
             receipt = window["receipt_id"]
             calls = [
@@ -570,7 +579,8 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
     def provider(request):
         nonlocal general, verifier, raw_ref, route_ref
         wire = json.loads(request.content)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
@@ -718,7 +728,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             if hva == 1:
                 return tools_reply("query_topology", {"mode": "GET_NEIGHBORS", "device": "CE"})
             if hva == 2:
-                feedback = payload["evidence_access_feedback"]
+                feedback = verifier_evidence_feedback(payload, messages)
                 assert feedback["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE"
                 assert not feedback["relations"]
                 return tools_reply("request_discovery", {
@@ -729,7 +739,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 })
             [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
             if collect and hva == 4:
-                material = payload["evidence_access_feedback"]
+                material = verifier_evidence_feedback(payload, messages)
                 assert material["status"] == "REUSED" and material["material_refs"] == [basis]
                 [previous] = [row for row in payload["context"]["evidence_summary"]
                               if row["evidence_id"] == basis]
@@ -850,13 +860,8 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
-            if verifier == 3:
-                window = next(row for row in payload["evidence_access_feedback"]["windows"]
-                              if needle in row["text"])
-                return tools_reply("inspect_evidence", {"request": {
-                    "operation": "retain", "receipt_id": window["receipt_id"],
-                }})
-            ref = payload["evidence_access_feedback"]["span"]["span_id"]
+            window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
+            ref = "receipt:" + window["receipt_id"]
             statement = f"The matched sequence is configured to {disposition} the prefix."
             return tools_reply("submit_verification_update", {"assessments": [{
                 "ref": "local:answer", "subject_ref": payload["goal"]["subject_ref"],
@@ -893,7 +898,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
     config = CONFIG.replace("route-map FROM-ISP deny 5", needle)
     result, _ = await run_case(tmp_path, monkeypatch, provider, config=config)
     assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert (general, verifier) == (4, 4), result.diagnosis_trace[-8:]
+    assert (general, verifier) == (4, 3), result.diagnosis_trace[-8:]
     [row] = result.context_pack.epistemic_state.hypotheses
     assert row.evidence_assessment == expected
     basis = row.supports if expected == "SUPPORTED" else row.conflicts
@@ -923,12 +928,13 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                 })
             [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             feedback = tool["evidence_access_feedback"]
+            window = next(row for row in payload["evidence_working_set"] if "neighbor" in row["text"])
             if scoping == 2:
-                window = next(row for row in feedback["windows"] if "neighbor" in row["text"])
                 return tools_reply("inspect_evidence", {"request": {
-                    "operation": "retain", "receipt_id": window["receipt_id"],
+                    "operation": "read", "observation_ids": [window["observation_id"]],
+                    "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
                 }})
-            span = feedback["span"]["span_id"]
+            span = "receipt:" + window["receipt_id"]
             return tools_reply("submit_discovery_update", {
                 "objects": [{
                     "ref": "local:peer",
@@ -960,7 +966,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
         assert candidate["provenance"] == "AGENT_PROPOSED"
         assert candidate["current"] and candidate["authority"] == "EXPLORATORY"
         assert candidate["ref"].startswith("discovery:")
-        assert candidate["sources"][0]["ref"].startswith("span:")
+        assert candidate["sources"][0]["ref"].startswith("window:")
         return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
@@ -1015,7 +1021,8 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1 and not already_collected:
@@ -1034,7 +1041,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                         "operation": "inspect", "ref": row["evidence_id"],
                     }})
             if phase == (2 if automatic_projection else 3):
-                feedback = payload["evidence_access_feedback"]
+                feedback = verifier_evidence_feedback(payload, messages)
                 observed["access_status"] = feedback["status"]
                 observed["access_code"] = feedback.get("code")
                 if feedback["status"] != "OK":
@@ -1046,7 +1053,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                     assert projection["fact"]["present"] is True
                     basis = projection["evidence_id"]
                 else:
-                    assert expect in feedback["windows"][0]["text"]
+                    assert any(expect in row["text"] for row in payload["evidence_working_set"])
                     basis = observed["evidence_id"]
                 return tools_reply("submit_verification_update", {"assessments": [{
                     "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
@@ -1126,7 +1133,8 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
         if "tools" not in wire:
             return completion(content=SCOPING)
         wires.append(wire)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         rows = payload["context_pack"]["evidence_summary"]
         match len(wires):
             case 1:
@@ -1147,7 +1155,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
             case 5:
                 if evict:
                     from anthill.case import evidence_access
-                    monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", 24)
+                    original = evidence_access.EvidenceAccess.raw_turn_capacity
+                    monkeypatch.setattr(evidence_access.EvidenceAccess, "raw_turn_capacity",
+                                        lambda access: min(24, original(access)))
                 return tools_reply("submit_reasoning_update", {"hypotheses": [{
                     "ref": "local:H", "mechanism": "Local routing and configuration may be related",
                     "rationale": "Compare the current routing and configuration observations",
@@ -1169,8 +1179,7 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     for wire in wires:
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
-        feedback = payload["context_pack"].get("evidence_access_feedback", {})
-        windows = [*feedback.get("windows", []), *payload.get("previously_delivered_windows", [])]
+        windows = payload.get("evidence_working_set", [])
         projected.append([])
         sent_ranges.append([])
         for window in windows:
@@ -1195,9 +1204,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     (tmp_path / "projection.json").write_text(json.dumps(projected))
 
     assert [[row["source"] for row in turn] for turn in projected] == [
-        [], [], ["E1"], ["E1"], ["E2", "E1"], [] if evict else ["E2"],
+        [], [], ["E1"], ["E1"], ["E1", "E2"], ["E1"] if evict else ["E1", "E2"],
     ]
-    expected_bytes = [0, 0, 24, 24, 2856, 0 if evict else 2832]
+    expected_bytes = [0, 0, 24, 24, 2856, 24 if evict else 2856]
     assert [event["input_component_bytes"]["model_raw_bytes"]
             for event in events(result, "llm_started")
             if event["role"] == "diagnosis.general"] == expected_bytes
@@ -1207,8 +1216,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     delivered = events(result, "evidence_window_delivered")
     assert [row["new_coverage_bytes"] for row in delivered] == [24, 2832]
     assert [row["slice_digest"] for row in delivered] == [projected[2][0]["digest"],
-                                                         projected[4][0]["digest"]]
-    assert all(not row["new_coverage"] for row in events(result, "evidence_windows_carried"))
+                                                         projected[4][1]["digest"]]
+    assert all(row["reprojected_bytes"] <= row["raw_bytes"]
+               for row in events(result, "evidence_working_set_dispatched"))
     assert result.status is CaseStatus.ABSTAINED
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert hypothesis.ref == "H"
@@ -1234,12 +1244,10 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
                     "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
                     "purpose": "Collect the current local configuration",
                 })
-            tool = next(row for row in messages if row["role"] == "tool")
-            feedback = json.loads(tool["content"])["evidence_access_feedback"]
-            [window] = feedback["windows"]
+            [window] = payload["evidence_working_set"]
             sent.append(window)
             return tools_reply("return_result", {"summary": "Configuration window collected."})
-        [window] = payload["previously_delivered_windows"]
+        [window] = payload["evidence_working_set"]
         sent.append(window)
         return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})
 
@@ -1276,7 +1284,8 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         gda_requests.append(payload)
         if len(gda_requests) == 1:
             return tools_reply("read_network", READ_ROUTE)
@@ -1289,14 +1298,14 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
                 "stream": "stdout", "byte_range": [0, 24],
             }})
         if len(gda_requests) in {3, 4}:
-            [window] = payload["context_pack"]["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             retries.append(window["receipt_id"])
             if interrupt == "cancel":
                 raise CancelledError
             if len(gda_requests) == 3:
                 return httpx.Response(503, json={"error": "controlled provider failure"})
             return tools_reply("submit_reasoning_update", {"hypotheses": []})
-        [window] = payload["previously_delivered_windows"]
+        [window] = payload["evidence_working_set"]
         assert window["receipt_id"] == retries[0]
         return tools_reply("abstain", {"reason": "Controlled termination."})
 
@@ -1336,7 +1345,8 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         calls += 1
         if calls == 1:
             return tools_reply("read_network", READ_ROUTE)
@@ -1356,11 +1366,11 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
     assert events(result, "diagnosis_stopped")[-1]["stop_code"] == "NO_PROGRESS"
     assert [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")] == [24]
     assert [row["status"] for row in events(result, "evidence_access")] == [
-        "OK", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "OK",
+        "OK", *["ALREADY_IN_CONTEXT"] * 4,
     ]
-    assert len(events(result, "evidence_windows_carried")) == 2
     raw_sends = events(result, "evidence_working_set_dispatched")
-    assert [row["raw_bytes"] for row in raw_sends] == [24, 24, 24]
+    assert [row["raw_bytes"] for row in raw_sends] == [24] * 4
+    assert [row["reprojected_bytes"] for row in raw_sends] == [0, 24, 24, 24]
 
 
 @pytest.mark.parametrize("mode", [
@@ -1379,7 +1389,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     source = {}
     bad_id = "obs:outside-batch-authority"
     if mode == "turn_capacity":
-        monkeypatch.setattr(evidence_access, "MODEL_RAW_TURN_BYTES", 24)
+        monkeypatch.setitem(evidence_access.ROLE_RAW_TURN_BYTES, "general", 24)
     if mode == "hard":
         inspect = DiagnosisActionExecutor.inspect_evidence
 
@@ -1479,20 +1489,20 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     for wire in requests[3:]:
         tools = [(item["tool_call_id"], json.loads(item["content"])) for item in wire["messages"]
                  if item["role"] == "tool"]
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         response_calls = next(
             item["tool_calls"] for item in wire["messages"] if item["role"] == "assistant"
         )
         assert [call_id for call_id, _ in tools] == [item["id"] for item in response_calls]
         if mode == "topology":
             assert tools[1][1]["evidence_access_feedback"]["devices"] == ["CE"]
-        windows = [window for _, item in tools
-                   for window in item.get("evidence_access_feedback", {}).get("windows", [])]
-        user_windows = payload["context_pack"].get("evidence_access_feedback", {}).get("windows", [])
+        assert all(not item.get("evidence_access_feedback", {}).get("windows") for _, item in tools)
+        user_windows = payload.get("evidence_working_set", [])
         observed.append({
             "tool_results": [
                 {"id": call_id, "status": item["status"], "code": item.get("code"),
-                 "omitted": item.get("evidence_access_feedback", {}).get("omitted_windows", [])}
+                 "omitted": item.get("evidence_access_feedback", {}).get("undelivered_ranges", [])}
                 for call_id, item in tools
             ],
             "windows": [
@@ -1500,7 +1510,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
                                 if value == window["observation_id"]),
                  "start": window["start_byte"], "end": window["end_byte"],
                  "sha256": sha256(window["text"].encode()).hexdigest()}
-                for window in [*windows, *user_windows]
+                for window in user_windows
             ],
         })
     with store.transaction(write=False) as tx:
@@ -1532,7 +1542,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
         assert [row["id"] for row in receipts] == [f"call-{i}" for i in range(len(receipts))]
         assert [row["status"] for row in receipts] == statuses
         if mode in {"capacity", "turn_capacity"}:
-            assert receipts[1]["omitted"][0]["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
+            assert receipts[1]["omitted"] == [[0, 24]]
         reason = {
             "archive": "ARCHIVE_SCAN_BYTES_EXHAUSTED", "access": "EVIDENCE_ACCESS_EXHAUSTED",
             "limit": "POOL_BATCH_LIMIT", "partial": "EVIDENCE_ACCESS_DENIED",
@@ -1563,7 +1573,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
                      "targets": [{"device": "CE"}]}), "SINGLE_ACTION_REQUIRED"),
     (("abstain", {"reason": "Fixture stop"}), "SINGLE_ACTION_REQUIRED"),
     (("inspect_evidence", {"request": {"operation": "retain", "receipt_id": "receipt:future"}}),
-     "SINGLE_ACTION_REQUIRED"),
+     "INVALID_TOOL_ARGUMENTS"),
     (("inspect_evidence", {"request": {"operation": "read", "stream": "stdout"}}),
      "INVALID_TOOL_ARGUMENTS"),
     (("inspect_evidence", {"request": {"operation": "inspect", "ref": "span:future"}}),
@@ -1711,7 +1721,8 @@ async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
         calls += 1
         if calls == 1:
             return tools_reply("read_network", READ_ROUTE)
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         if payload["required_stop"] == "NO_PROGRESS":
             return tools_reply("abstain", {"reason": "The fixture exhausted new coverage."})
         [row] = payload["context_pack"]["observation_summary"]
@@ -1737,11 +1748,11 @@ async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
     progress = [row for row in events(result, "diagnosis_progress") if row["outcome"] == "EVIDENCE_ACCESS"]
     assert [row["consecutive_no_progress"] for row in progress] == [0, 0, 1, 2, 3, 4]
     coverage = [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")]
-    assert coverage == [24, 12, 0]
+    assert coverage == [24, 12]
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 12
     assert budget.used[BudgetResource.MODEL_RAW_BYTES] == sum(
         row["raw_bytes"] for row in events(result, "evidence_working_set_dispatched")
     )
-    assert budget.used[BudgetResource.MODEL_RAW_BYTES] < 216
+    assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 168

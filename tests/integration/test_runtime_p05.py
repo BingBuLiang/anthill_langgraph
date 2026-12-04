@@ -6,6 +6,8 @@ import pytest
 from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import verifier_evidence_feedback
+
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -73,7 +75,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
                     "operation": "inspect", "ref": source["evidence_id"],
                 }})
             if hva == 3:
-                feedback = payload["evidence_access_feedback"]
+                feedback = verifier_evidence_feedback(payload, messages)
                 assert feedback["status"] == "OK", feedback
                 view = feedback["normalized_evidence"]
                 assert "windows" not in feedback and view.get("source_span") is None
@@ -193,7 +195,7 @@ async def test_repeated_reference_error_reaches_wire_and_closes(tmp_path, monkey
                     "operation": "inspect", "ref": source["evidence_id"],
                     "stream": "stdout", "byte_range": [0, 16],
                 }})
-            feedback = payload["evidence_access_feedback"]
+            feedback = verifier_evidence_feedback(payload, messages)
             [reply] = [row for row in messages if row["role"] == "tool"]
             assert reply["tool_call_id"] == "call-0"
             code = "RAW_CAPTURE_OUTSIDE_ASSIGNMENT" if hva == 3 else "EVIDENCE_NOT_FOUND"
@@ -276,7 +278,8 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "H", "rationale": f"Revision {general} of an unverified explanation.",
             }]})
-        payload = json.loads(wire["messages"][-1]["content"])
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
         assert payload["required_stop"] == "NO_PROGRESS"
         assert payload["available_tools"] == ["abstain"]
         return tools_reply("abstain", {"reason": "Rephrasing supplied no further evidence."})

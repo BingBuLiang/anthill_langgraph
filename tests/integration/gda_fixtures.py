@@ -1,5 +1,7 @@
 """Encode scripted diagnosis scenarios using the current model-facing contract."""
 
+from json import loads
+
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
 
 
@@ -78,3 +80,14 @@ def native_reasoning_delta(payload, proposal):
                 row.pop("kind", None)
             delta.setdefault(target, []).append(row)
     return delta
+
+
+def verifier_evidence_feedback(payload, messages):
+    direct = payload.get("evidence_access_feedback")
+    if direct is not None:
+        return direct
+    for message in reversed(messages):
+        if message.get("role") == "tool":
+            if feedback := loads(message["content"]).get("evidence_access_feedback"):
+                return feedback
+    return {}

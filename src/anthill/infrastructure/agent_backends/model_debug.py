@@ -20,7 +20,7 @@ _PAYLOAD_KEYS = {
     "goal", "allowed_addresses_refs", "allowed_operations", "observation_operations",
     "allow_decisive_claims", "exact_targets", "context", "progress", "remaining_case_resources",
     "candidate_interpretations", "verification_capabilities", "binding_discovery",
-    "evidence_access_feedback", "previously_delivered_windows",
+    "evidence_access_feedback", "evidence_working_set", "previously_delivered_windows",
 }
 _REDACTED = "<redacted>"
 

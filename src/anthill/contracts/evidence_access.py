@@ -78,7 +78,6 @@ class ReadEvidenceAction(StrictModel):
     stream: OutputStream
     byte_range: tuple[Offset, Offset] | None = Field(default=None, description="Nonempty half-open byte interval. Omit when using line.")
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
-    force_reproject: bool = False
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)
 
@@ -114,17 +113,6 @@ class SelectStructureAction(StrictModel):
     kind: Literal["config_block", "json_object"]
     anchor_byte: Offset
     cursor: str | None = Field(default=None, max_length=80)
-
-
-class RetainEvidenceAction(StrictModel):
-    operation: Literal["retain"] = "retain"
-    receipt_id: str = Field(min_length=1, max_length=80)
-    byte_range: tuple[Offset, Offset] | None = None
-
-    @model_validator(mode="after")
-    def check_retain(self) -> Self:
-        _validate_byte_range(self.byte_range)
-        return self
 
 
 class InspectMaterialAction(StrictModel):
@@ -210,7 +198,6 @@ EvidenceActionUnion = Annotated[
     | SearchEvidenceAction
     | ReadEvidenceAction
     | SelectStructureAction
-    | RetainEvidenceAction
     | InspectMaterialAction
     | QueryTopologyAction,
     Field(discriminator="operation"),

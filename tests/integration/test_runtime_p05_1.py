@@ -7,6 +7,8 @@ from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p05 import PEER_TARGET, _goal, _hypothesis, _read_peer
 
+from gda_fixtures import verifier_evidence_feedback
+
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -97,7 +99,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 [source] = pack["evidence_summary"]
                 return inspect(source["evidence_id"])
             case 3:
-                projection = payload["evidence_access_feedback"]["normalized_evidence"]
+                projection = verifier_evidence_feedback(payload, messages)["normalized_evidence"]
                 refs["projection"] = projection["evidence_id"]
                 return tools_reply("submit_verification_update", assessment_actions(
                     assessment(refs["projection"], "The prefix is advertised on this peer view."),
@@ -118,7 +120,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 return tools_reply("read_network", CONFIG_READ)
             case 6:
                 if second == "reuse":
-                    projection = payload["evidence_access_feedback"]["normalized_evidence"]
+                    projection = verifier_evidence_feedback(payload, messages)["normalized_evidence"]
                     assert projection["evidence_id"] == refs["projection"]
                     return tools_reply("submit_verification_update", assessment_actions(
                         assessment(refs["projection"], "The peer view contains the route.", "route"),
@@ -147,11 +149,11 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                     return tools_reply("report", {
                         "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
                     })
-                feedback = payload["evidence_access_feedback"]
+                feedback = verifier_evidence_feedback(payload, messages)
                 if second == "undelivered":
                     assert not feedback.get("windows")
                 else:
-                    assert "deny 5" in feedback["windows"][0]["text"]
+                    assert any("deny 5" in row["text"] for row in payload["evidence_working_set"])
                 ref = refs["projection"] if outside else refs["config"]
                 return tools_reply(
                     "submit_verification_update",
@@ -286,7 +288,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
                     "bad_args": "INVALID_TOOL_ARGUMENTS", "bad_selector": "INVALID_TOOL_ARGUMENTS",
                     "unexposed": "TOOL_NOT_EXPOSED", "business_write": "INVALID_TOOL_ARGUMENTS",
                     "delegate": "INVALID_TOOL_ARGUMENTS", "terminal": "INVALID_VERIFICATION_BATCH",
-                    "retain": "SINGLE_ACTION_REQUIRED",
+                    "retain": "INVALID_TOOL_ARGUMENTS",
                 }[variant]
                 assert all(row["status"] == "REJECTED" and row["code"] == code
                            for row in [first, *rest])
@@ -309,6 +311,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
                 "bad_args": "INVALID_TOOL_ARGUMENTS",
                 "bad_selector": "INVALID_TOOL_ARGUMENTS",
                 "unexposed": "TOOL_NOT_EXPOSED",
+                "retain": "INVALID_TOOL_ARGUMENTS",
             }.get(variant, "SINGLE_ACTION_REQUIRED")
             assert first["code"] == rejected["code"] == expected
 

@@ -90,7 +90,7 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
                 assert {row["code"] for row in results} == {"VERIFICATION_BATCH_READ_NOT_AUTHORIZED"}
                 assert not payload["progress"]["admitted_assessments"]
             if verifier == 1:
-                window = next(row for row in payload["evidence_access_feedback"]["windows"]
+                window = next(row for row in payload["evidence_working_set"]
                               if "route-map FROM-ISP deny 5" in row["text"])
                 evidence = window["receipt_id"]
             update = {"assessments": [{
@@ -338,9 +338,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
                 assert reply["status"] == "REJECTED"
                 assert "CLAIM_OBJECT_NOT_GROUNDED" in reply["codes"]
                 return tools_reply("report", {"summary": "The comparison remains unresolved."})
-            windows = payload["evidence_access_feedback"]["windows"] + payload.get(
-                "previously_delivered_windows", [],
-            )
+            windows = payload["evidence_working_set"]
             assert {window["device"] for window in windows} == {"CE", "ISP"}
             receipts = {window["device"]: window["receipt_id"] for window in windows}
             assert len(set(receipts.values())) == 2
@@ -418,7 +416,7 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             if verifier == 1:
-                [window] = payload["evidence_access_feedback"]["windows"]
+                [window] = payload["evidence_working_set"]
                 basis = window["receipt_id"]
             else:
                 candidates = payload["context"]["authorized_investigation"]["reusable_local_assessments"]
@@ -488,7 +486,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
             [claim] = payload["candidate_interpretations"]
             assert claim["ref"] == "claim"
             assert claim["claim_text"] == prior_statement
-            [window] = payload["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             if verifier == 2:
                 assert independent_review and "permit 5" in window["text"]
                 candidates = payload["context"]["authorized_investigation"]["reusable_local_assessments"]
@@ -615,14 +613,14 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             if verifier == 1:
-                [window] = payload["evidence_access_feedback"]["windows"]
+                [window] = payload["evidence_working_set"]
                 assert "deny 5" in window["text"]
                 receipt = window["receipt_id"]
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
             assert payload["progress"]["remaining_budget"].get(resource, 0) == 0
             if resource == "MODEL_RAW_BYTES":
-                assert not payload.get("previously_delivered_windows")
-                assert not payload["evidence_access_feedback"].get("windows")
+                assert not payload.get("evidence_working_set")
+                assert not (payload.get("evidence_access_feedback") or {}).get("windows")
             elif resource == "NETWORK_READ":
                 assert {"read_cli", "read_network"}.isdisjoint(payload["available_tools"])
             else:

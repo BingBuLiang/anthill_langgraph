@@ -114,15 +114,16 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
              or isinstance(action, InspectEvidenceAction) and action.request.operation in {
                  "search", "list_observations", "inspect", "read", "get_reasoning_graph",
              }]
+    archive_queries = sum(isinstance(action, InspectEvidenceAction) for action in reads)
     if len(updates) > 1 or len(reports) > 1 or (
         reports and len(actions) != len(updates) + 1
     ) or (len(actions) > 1 and not reports and (
         len(reads) > 4 or len(updates) + len(reads) != len(actions)
-        or sum(isinstance(action, InspectEvidenceAction) for action in reads) > 1
+        or (archive_queries > 1 and archive_queries != len(actions))
     )):
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
-            "Use one update, up to four independent reads, or one update and one report.",
+            "Use up to four independent reads. Multiple archive queries form an archive-only batch. An update may accompany existing independent actions, and REPORT may accompany an update.",
         )
     if reports:
         aliases = {row.ref for row in updates[0].assessments} if updates else set()

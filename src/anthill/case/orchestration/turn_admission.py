@@ -8,7 +8,7 @@ from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.evidence_access import AUTO_CARRY_CONFIRMED_ROUNDS, EvidenceAccess
+from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
@@ -55,6 +55,7 @@ from anthill.contracts.diagnosis import (
     DiagnosisResult,
 )
 from anthill.contracts.enums import (
+    ObservationStatus,
     BudgetResource,
     CaseStatus,
     DiagnosisDecision,
@@ -239,7 +240,7 @@ def _span_reference_verdict(
                 else [
                     "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
                     "use the owning object's evidence_refs where supported; otherwise omit "
-                    "the reference or obtain a retained span through evidence access."
+                    "the reference or cite its confirmed receipt in a basis field."
                 ],
                 "reason": (
                     "Evidence access is unavailable to the host."
@@ -682,7 +683,7 @@ class TurnAdmissionService:
         default_factory=lambda: {"consecutive_rejections": 0},
         init=False,
     )
-    handoff_states: list[object] = dataclass_field(default_factory=list, init=False)
+    dispatched_handoffs: set[tuple[str, int, int | None]] = dataclass_field(default_factory=set, init=False)
     pool_feedback: dict[str, tuple[str, object, bool]] = dataclass_field(
         default_factory=dict, init=False,
     )
@@ -1668,9 +1669,7 @@ class TurnAdmissionService:
                         permitted=self.permits_general_source,
                         delivered=session.delivered_question_basis.__contains__,
                         claim_evidence=frozenset(claim_evidence),
-                        resolve_span=(
-                            lambda ref, field: session.access.resolve_span(ref, field, delivered=True)
-                        ) if session.access else None,
+                        resolve_span=session.access.resolve_anchor_span if session.access else None,
                     )
                     records, _ = self.projector.assessment_records(
                         session.completed_assessments.values()
@@ -1693,6 +1692,8 @@ class TurnAdmissionService:
                     ]
                     payload["host_admission"] = candidate_result.host_admission
                     completed = session.case.advance(CaseStatus.COMPLETED, result=candidate_result)
+                    anchor_spans = {binding.span.span_id for binding in candidate_result.anchor_bindings.values()
+                                    if binding.span is not None}
 
                     def validate_snapshot(tx: DomainTransaction) -> None:
                         if tool_call is not None:
@@ -1705,10 +1706,15 @@ class TurnAdmissionService:
                         )
                         if snapshot != ready.evidence_version:
                             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
+                        if session.access is not None:
+                            session.access.commit_assessment_windows(tx, anchor_spans)
+                        session.persist_budget(tx)
 
                     session.trace.append(
                         "diagnosis_turn", payload, completion=completed, commit=validate_snapshot
                     )
+                    if session.access is not None:
+                        session.access.assessment_windows_committed(anchor_spans)
                     session.case, session.formal_result = completed, candidate_result
                 elif turn.decision is DiagnosisDecision.CONTINUE:
                     successor = session.case if no_change else session.case.advance(CaseStatus.RUNNING)
@@ -1896,6 +1902,8 @@ class TurnAdmissionService:
                     )
                 verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
+            if session.access is not None:
+                session.access.discard_assessment_windows()
             if verdict.rejected_fault_targets or verdict.constraints:
                 payload["rejected_hypothesis_refs"] = list(verdict.rejected_hypothesis_refs)
                 payload["rejected_fault_targets"] = list(verdict.rejected_fault_targets)
@@ -2149,22 +2157,22 @@ class TurnAdmissionService:
         delivered_feedback = [feedback]
         if session.access is not None:
             first_event = len(session.trace.events)
-            new_refs = list(session.access.delivered(feedback, invocation))
+            windows = payload.get("evidence_working_set", [])
+            new_refs = list(session.access.confirm_working_set(invocation, windows))
+            new_refs.extend(session.access.delivered(feedback, invocation))
             metadata_delivered = (
                 self.progress.pending_metadata_delivery and isinstance(feedback, dict)
                 and feedback.get("status") in {"OK", "PARTIAL"}
             )
             for result in tool_results:
-                if (binding := self.pool_feedback.get(result.get("call_id"))) is not None:
-                    _, state, _ = binding
+                if result.get("call_id") in self.pool_feedback:
                     sent = result.get("evidence_access_feedback")
                     if isinstance(sent, dict):
-                        refs, inspected = session.access.deliver_detached(state, invocation, sent=sent)
-                        new_refs.extend(refs)
+                        new_refs.extend(session.access.delivered(sent, invocation))
                         delivered_feedback.append(sent)
                         if result.get("call_id") in self.pending_pool_metadata:
                             metadata_delivered |= sent.get("status") in {"OK", "PARTIAL"}
-                        if inspected is not None:
+                        if inspected := session.access.delivered_inspected_evidence(sent):
                             session.delivered_question_basis.add(inspected)
             self.pool_feedback.clear()
             self.pending_pool_metadata.clear()
@@ -2188,15 +2196,9 @@ class TurnAdmissionService:
                 self.pending_pool_knowledge.clear()
             if ref := session.access.delivered_inspected_evidence(feedback):
                 session.delivered_question_basis.add(ref)
-            windows = payload.get("previously_delivered_windows", [])
-            session.access.confirm_carried_windows(invocation, windows)
-            for state in self.handoff_states:
-                session.access.deliver_detached(state, invocation, sent={"windows": windows})
-            session.access.confirm_request([
-                *windows, *(window for item in delivered_feedback if isinstance(item, dict)
-                            for window in item.get("windows", [])),
-            ])
-            self.handoff_states.clear()
+            for locator in self.dispatched_handoffs:
+                session.verification_handoff_windows.pop(locator, None)
+            self.dispatched_handoffs.clear()
         self.progress.round_invocation = invocation
         session.delivered_structure.update(
             row["ref"]
@@ -2389,116 +2391,49 @@ class TurnAdmissionService:
                 **access_options, "raw_window_available_after_dispatch": False,
             }
 
-        def omit_terminal_replay(result: dict, pending_coverage: bool) -> dict | None:
-            if not terminal or pending_coverage or not result.get("windows"):
-                return None
-            return {"operation": result.get("operation"), "status": "OMITTED",
-                    "code": "TERMINAL_NO_NEW_COVERAGE", "windows": []}
-
         feedback = wire.get("evidence_access_feedback")
         if feedback is not None:
-            # Validate the blob and slice even for a first send. The SDK charges the
-            # exact surviving projection after checking the whole request size.
-            omitted = omit_terminal_replay(feedback, self.progress.pending_evidence_progress)
-            feedback = omitted or access.bound_feedback(
-                access.prepare_delivery(feedback, invocation), set(), access.raw_turn_capacity(),
-            )
+            feedback = access.prepare_delivery(feedback, invocation)
             wire["evidence_access_feedback"] = feedback
-            if not fits(payload):
-                feedback = {"status": "REJECTED", "operation": feedback.get("operation"),
-                            "code": "MODEL_INPUT_CAPACITY", "windows": []}
-                wire["evidence_access_feedback"] = feedback
-        batch_feedback: list[dict] = []
-        seen = {access.window_key(window) for window in (feedback or {}).get("windows", [])}
-        if isinstance((feedback or {}).get("retained_text"), str):
-            seen.add(access.window_key(feedback["span"]))
-        room = access.raw_turn_capacity() - access.projection_bytes(feedback)
+        batch_feedback = []
         for index, result in enumerate(tool_results or ()):
             if (binding := self.pool_feedback.get(result.get("call_id"))) is None:
                 continue
-            original_invocation, state, pending_coverage = binding
-            checked = omit_terminal_replay(state[0], pending_coverage) or access.revalidate_detached(
-                state, f"{invocation}:pool:{index}",
-            )[0]
-            selected = access.bound_feedback(checked, candidate_seen := seen.copy(), room)
-            if selected.get("windows"):
-                selected = {**selected, "windows": [
+            original_invocation, state, _ = binding
+            checked = access.revalidate_detached(state, f"{invocation}:pool:{index}")[0]
+            if checked.get("windows"):
+                checked = {**checked, "windows": [
                     {**window, "tool_call_id": result["call_id"], "query_invocation": original_invocation}
-                    for window in selected["windows"]
+                    for window in checked["windows"]
                 ]}
-            result["evidence_access_feedback"] = selected
-            if not fits(payload):
-                selected = {"operation": checked.get("operation"), "status": "REJECTED",
-                            "code": "MODEL_INPUT_CAPACITY"}
-                result["evidence_access_feedback"] = selected
+            result["evidence_access_feedback"] = checked
+            batch_feedback.append(checked)
+        handoffs, handoff_ranges = self._general_handoffs(invocation) if not terminal else ([], {})
+        all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
+
+        def fits_windows(windows: list[dict]) -> bool:
+            if windows:
+                payload["evidence_working_set"] = windows
             else:
-                seen = candidate_seen
-            room -= access.projection_bytes(selected)
-            batch_feedback.append(selected)
-        priority = {
-            item.split(":", 1)[1] if item.startswith("receipt:") else item
-            for hypothesis in current.epistemic_state.hypotheses
-            for item in (
-                *hypothesis.evidence_refs,
-                *(ref for basis in (*hypothesis.supports, *hypothesis.conflicts)
-                  for ref in basis.basis_ids),
-            )
-        }
-        priority.update(
-            row.observation_id for row in current.evidence_summary if row.evidence_id in priority
-        )
-        windows = []
-        self.handoff_states.clear()
-        if (
-            not terminal and (handoff := self.projector.general_scoping) is not None
-            and handoff.delegation_id != self.scoping.delivered_scoping_id
-        ):
-            staged = {
-                str(window["observation_id"])
-                for item in (feedback or {}, *batch_feedback) for window in item.get("windows", [])
-            }
-            self._append_handoff_windows(current, windows, room, staged, invocation)
-        handoff_projection = {"windows": windows}
-        if not terminal:
-            windows = [*windows, *access.carried_windows(
-                feedback, priority=priority, tool_feedback=[*batch_feedback, handoff_projection],
-                reserve=MAX_WINDOW_BYTES, carry_rounds=AUTO_CARRY_CONFIRMED_ROUNDS,
-            )]
+                payload.pop("evidence_working_set", None)
+            return fits(payload)
+
+        windows = access.select_working_set(all_feedback, fits=fits_windows, terminal=terminal)
         if windows:
-            payload["previously_delivered_windows"] = windows
-            while windows and not fits(payload):
-                omitted = windows.pop()
-                session.trace.append("evidence_carry_revalidated", {
-                    "actor": access.actor, "invocation": invocation, "code": "MODEL_INPUT_CAPACITY",
-                    "receipt_id": omitted.get("receipt_id"), "archive_scan_bytes": 0,
-                })
-            if not windows:
-                del payload["previously_delivered_windows"]
-        projected = [
-            window
-            for row in (feedback or {}, *batch_feedback, {"windows": windows})
-            for window in row.get("windows", []) if isinstance(window.get("receipt_id"), str)
-        ]
-        visible = {"receipt:" + window["receipt_id"] for window in projected}
-        for row in (feedback or {}, *batch_feedback):
-            if row.get("status") == "ALREADY_IN_CONTEXT":
-                row["not_reprojected"] = not set(row["receipt_refs"]) <= visible
-            if bounds := row.get("requested_range"):
-                start, end = bounds
-                ranges = access.merge_ranges([
-                    (max(start, window["start_byte"]), min(end, window["end_byte"]))
-                    for window in projected
-                    if window["observation_id"] == row.get("observation_id")
-                    and window["stream"] == row.get("stream")
-                    and window["start_byte"] < end and window["end_byte"] > start
-                ])
-                row["ranges_in_this_request"] = ranges
-                row["next_delivery"] = (
-                    "PENDING_REQUEST_CONFIRMATION" if ranges else "NO_NEW_WINDOW_SCHEDULED"
-                )
-        raw_cost = sum(
-            access.projection_bytes(row) for row in (feedback, *batch_feedback, {"windows": windows})
-        )
+            payload["evidence_working_set"] = windows
+        else:
+            payload.pop("evidence_working_set", None)
+        self.dispatched_handoffs.clear()
+        for locator, bounds in handoff_ranges.items():
+            observation_id, _, _ = locator
+            covered = access.merge_ranges([
+                (window["start_byte"], window["end_byte"]) for window in windows
+                if window["observation_id"] == observation_id and window["stream"] == "stdout"
+                and window.get("receipt_id")
+            ])
+            if any(left <= bounds[0] < bounds[1] <= right for left, right in covered):
+                self.dispatched_handoffs.add(locator)
+        raw_cost = sum(access.projection_bytes(row) for row in all_feedback) + access.raw_bytes({"windows": windows})
         remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
         remaining["MODEL_RAW_BYTES"] -= raw_cost
         if isinstance(access_options, dict):
@@ -2523,47 +2458,48 @@ class TurnAdmissionService:
             self.pending_pool_knowledge.clear()
             self.pending_pool_metadata.clear()
 
-    def _append_handoff_windows(
-        self, context: ContextPack, windows: list[dict], room: int, staged: set[str], invocation: str,
-    ) -> None:
+    def _general_handoffs(
+        self, invocation: str,
+    ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
-        result = self.projector.scoping.result
-        assert access is not None and result is not None
-        applicable = {
-            row.observation_id
-            for row in context.evidence_summary
-            if row.active and row.epoch_match is EpochMatch.MATCH
-            and row.fact.get("kind") == "raw_cli"
-            and row.evidence_id in result.evidence_refs
-        }
-        for index, observation_id in enumerate(result.observation_refs):
-            if room <= 0 or self.session.read_seconds() <= 0:
-                break
-            if (
-                observation_id not in applicable or observation_id in staged
-                or access.delivered_answer_receipts(observation_id)
-            ):
+        assert access is not None
+        locators = self.session.verification_handoff_windows.copy()
+        if (
+            (handoff := self.projector.general_scoping) is not None
+            and handoff.delegation_id != self.scoping.delivered_scoping_id
+        ):
+            raw_evidence = {
+                row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
+                if row.fact.get("kind") == "raw_cli"
+            }
+            for row in self.session.committed_observations:
+                if row.observation_id in handoff.observation_refs and (
+                    row.observation_id in raw_evidence or row.status is not ObservationStatus.SUCCEEDED
+                ):
+                    locators[row.observation_id, 0, None] = None
+            for ref in handoff.span_refs:
+                if (span := access.visible_span(ref)) is not None and span.stream == "stdout":
+                    if (span.observation_id, 0, None) not in locators or span.end_byte > MAX_WINDOW_BYTES:
+                        locators[span.observation_id, span.start_byte, span.end_byte] = None
+        sources = {row.observation_id: row for row in self.session.committed_observations}
+        feedbacks = []
+        staged = {}
+        for index, locator in enumerate(locators):
+            observation_id, start, end = locator
+            row = sources.get(observation_id)
+            if row is None or not self.permits_general_source(row):
                 continue
-            hint = access.archived_stdout_hint(observation_id)
-            if hint is None:
+            if (hint := access.archived_stdout_hint(observation_id, include_incomplete=True)) is None:
                 continue
-            size = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
-            if size > room:
-                self.session.trace.append("evidence_carry_revalidated", {
-                    "actor": access.actor, "invocation": invocation,
-                    "observation_id": observation_id, "code": "HANDOFF_WINDOW_CAPACITY",
-                    "archive_scan_bytes": 0,
-                })
-                continue
-            state = access.prepare_handoff(observation_id, size)
-            if state is None:
-                continue
-            state = access.revalidate_detached(state, f"{invocation}:handoff:{index}")
-            if state[0].get("status") == "OK":
-                room -= access.projection_bytes(state[0])
-                self.handoff_states.append(state)
-                windows.extend({**window, "projection_source": "HANDOFF"}
-                               for window in state[0].get("windows", []))
+            if end is None:
+                end = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
+            state = access.prepare_handoff(observation_id, end, start=start)
+            if state is not None:
+                feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
+                feedbacks.append({**feedback, "_projection_source": "HANDOFF"})
+                if locator in self.session.verification_handoff_windows:
+                    staged[locator] = start, end
+        return feedbacks, staged
 
     def dispatch_general_evidence(
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
@@ -2572,12 +2508,11 @@ class TurnAdmissionService:
         self.session.require_current_model_context()
         if access is not None:
             access.dispatch_working_set(
-                invocation, payload["context_pack"].get("evidence_access_feedback"),
-                payload.get("previously_delivered_windows", []),
-                tool_feedback=[
-                    row["evidence_access_feedback"] for row in tool_results
-                    if isinstance(row.get("evidence_access_feedback"), dict)
-                ],
+                invocation, payload.get("evidence_working_set", []),
+                feedbacks=[row for row in (
+                    payload["context_pack"].get("evidence_access_feedback"),
+                    *(result.get("evidence_access_feedback") for result in tool_results),
+                ) if isinstance(row, dict)],
             )
         self.session.trace.append("diagnosis_action_space_dispatched", {
             "invocation": invocation,

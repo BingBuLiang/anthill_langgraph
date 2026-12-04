@@ -316,7 +316,7 @@ class _ScopingPass:
             self.goal.path_goal,
             availability=self.scoping_availability if self.limits else None,
             relations=self.relation_projection,
-            carry_delivered_windows=True,
+            raw_role="scoping",
             access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_LIMITS)
                            if self.parent is not None else None),
         )
@@ -408,6 +408,8 @@ class _ScopingPass:
             if self.child_access
             else ()
         )
+        if self.child_access is not None:
+            self.child_access.release_working_set()
         discoveries = tuple(
             row for row in self.relation_projection().discoveries
             if row.delegation_id == self.delegation_id

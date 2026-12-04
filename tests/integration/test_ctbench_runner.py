@@ -111,7 +111,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
 
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             turns["hva"] += 1
-            [window] = payload["evidence_access_feedback"]["windows"]
+            [window] = payload["evidence_working_set"]
             assert window["text"] == body and window["receipt_id"] != refs["gda_receipt"]
             assert window["observation_id"] == refs["observation"]
             assert "parallel_tool_calls" not in wire
@@ -128,16 +128,17 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         assert payload["available_tools"] == list(tools)
         assert "read_network" not in tools
         if step == 1:
-            [window] = payload["previously_delivered_windows"]
+            [window] = payload["evidence_working_set"]
             assert window["projection_source"] == "HANDOFF" and window["text"] == body
             [source] = pack["evidence_summary"]
             refs.update(gda_receipt=window["receipt_id"], observation=source["observation_id"],
                         evidence=source["evidence_id"])
             return reply("inspect_evidence", {
-                "request": {"operation": "retain", "receipt_id": refs["gda_receipt"]},
+                "request": {"operation": "read", "observation_ids": [refs["observation"]],
+                            "stream": "stdout", "byte_range": [0, len(body)]},
             })
         if step == 2:
-            refs["span"] = pack["evidence_access_feedback"]["span"]["span_id"]
+            refs["span"] = "receipt:" + refs["gda_receipt"]
             return reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "local:h",
                 "mechanism": "Configured shutdown prevents forwarding on CE eth1.",
@@ -159,10 +160,10 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                           for msg in messages if msg["role"] == "tool"}
                 assert set(paired) == {"call-0", "call-1"}
                 access = paired["call-0"]["evidence_access_feedback"]
-                assert access["status"] == ("OK" if step == 5 else "ALREADY_IN_CONTEXT")
+                assert access["status"] == "ALREADY_IN_CONTEXT"
                 assert access["previously_delivered_ranges"] == [[0, len(body)]]
                 assert access["not_yet_confirmed_ranges"] == []
-                assert access["ranges_in_this_request"] == ([[0, len(body)]] if step >= 5 else [])
+                assert access["ranges_in_this_request"] == [[0, len(body)]]
                 assert progress["last_round"]["new_confirmed_coverage_bytes"] == 0
                 assert progress["guidance"]
             if step < pivot:
@@ -573,3 +574,285 @@ def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
     expected = ["SCOPING.PLAN_SCOPE", "DIAGNOSIS.CONCLUDE"]
     assert labels == (expected if enabled else [None, None])
     assert all((label in text) == enabled for label in expected)
+
+
+@pytest.mark.parametrize("scenario", [
+    "four_archives", "long_verification", "long_closing", "scoping_budget",
+    "mixed_fits", "mixed_pressure",
+])
+def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch, scenario):
+    """Exercise the CLI with synthetic captures and authoritative Case persistence."""
+    source_lengths = {
+        "four_archives": (2832, 2830, 217, 181),
+        "long_verification": (4785, 1353),
+        "long_closing": (4785, 1353),
+        "scoping_budget": (4096, 1566),
+        "mixed_fits": (2832, 2830, 217, 181),
+        "mixed_pressure": (2832, 2830, 217, 181),
+    }[scenario]
+    long_case = scenario.startswith("long_")
+    mixed_batch = scenario.startswith("mixed_")
+    commands = ("show running-config", "show ip route", "show interface brief", "show ip ospf neighbor")
+    captures = {
+        command: f"fixture-archive-{index} " + chr(65 + index) * (size - 18)
+        for index, (command, size) in enumerate(zip(commands, source_lengths))
+    }
+    assert [len(body.encode()) for body in captures.values()] == list(source_lengths)
+    parent_command = "show interface brief"
+    parent_body = "fixture-parent-observation " + "P" * 37
+    if long_case:
+        captures[parent_command] = parent_body
+    question = tmp_path / "question.json"
+    question.write_text(json.dumps({
+        "question_number": 99, "scenario_id": "34758557-0a57-41d2-83dc-cbf0e842be72",
+        "question": {"text": "Determine which observations are available for CE's reported routing problem."},
+    }))
+    capture_directory = tmp_path / "99" / "CE"
+    capture_directory.mkdir(parents=True)
+    for command, body in captures.items():
+        (capture_directory / f"{command.replace(' ', '_')}.txt").write_text(body)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "OPENAI_API_KEY=fixture\nOPENAI_BASE_URL=https://api.deepseek.com\n"
+        "ANTHILL_DEEPSEEK_THINKING=false\n"
+    )
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHILL_DEEPSEEK_THINKING"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
+    monkeypatch.setenv("ANTHILL_REPAIR", "false")
+    directory = tmp_path / "run"
+    observed = {"scoping": [], "general": [], "verifier": []}
+    request_failures = []
+
+    def replay(_client, path, payload):
+        if path == "/ip/health":
+            body = {"status": "ok"}
+        elif path == "/ip/api/agent/get_devices_list":
+            body = {"status": "success", "question_id": "99", "device_count": 1, "devices": ["CE"]}
+        else:
+            command = payload["command"]
+            body = {"status": "success", "device_name": "CE", "command_executed": command,
+                    "result": captures[command]}
+        return HTTPReply(200, json.dumps(body).encode())
+
+    def cli_calls(role):
+        return [
+            ("read_cli", {"request": {"device": "CE", "command": command, "purpose": "Collect fixture material."}}
+             if role == "verifier" else
+             {"device": "CE", "command": command, "purpose": "Collect fixture material."})
+            for command in captures if role != "verifier" or command != parent_command
+        ]
+
+    def decode(wire):
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        paired = {row["tool_call_id"]: json.loads(row["content"])
+                  for row in messages if row["role"] == "tool"}
+        windows = payload.get("evidence_working_set", [])
+        assert not any(
+            row.get("evidence_access_feedback", {}).get("windows") for row in paired.values()
+        )
+        for window in windows:
+            assert not any(window["text"] in row["content"] for row in messages[:-1]
+                           if isinstance(row.get("content"), str))
+        return payload, paired, windows
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content={
+                "goal": {"symptoms": [{"symptom_id": "s1", "description": "CE reports a routing issue",
+                                       "object_hints": ["CE"]}]},
+                "scope_prior": {"observation_targets": ["CE"]},
+            })
+        payload, paired, windows = decode(wire)
+        title = wire["messages"][0]["content"].splitlines()[0]
+        role = {"# Scoping Agent": "scoping", "# Hypothesis Verification Agent": "verifier"}            .get(title, "general")
+        observed[role].append(wire)
+        step = len(observed[role])
+        if role == "scoping":
+            if mixed_batch and step == 1:
+                first, *_ = cli_calls(role)
+                return tools_reply(*first)
+            if mixed_batch and step == 2:
+                [prior] = windows
+                _, *fresh = cli_calls(role)
+                end = 2048 if scenario == "mixed_fits" else 2832
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "read", "observation_ids": [prior["observation_id"]],
+                    "stream": "stdout", "byte_range": [0, end],
+                }}, *fresh)
+            if mixed_batch:
+                assert step == 3
+                delivered = {row["tool_call_id"] for row in windows
+                             if row["projection_source"] == "TOOL_RESULT"}
+                assert delivered == {"call-1", "call-2", "call-3"}
+                revisit = paired["call-0"]["evidence_access_feedback"]
+                assert revisit["status"] == "ALREADY_IN_CONTEXT"
+                if scenario == "mixed_fits":
+                    assert revisit["ranges_in_this_request"] == [[0, 2048]]
+                    assert sum(len(row["text"].encode()) for row in windows) == 5276
+                else:
+                    assert revisit["delivery_code"] == "MODEL_RAW_BYTES_EXHAUSTED"
+                    assert revisit["undelivered_ranges"] == [[0, 2832]]
+                    assert sum(len(row["text"].encode()) for row in windows) == 3228
+                return tools_reply("return_result", {"summary": "The archive comparison is complete."})
+            if long_case and step == 1:
+                return tools_reply("read_cli", {"device": "CE", "command": parent_command,
+                                                "purpose": "Collect an independent parent observation."})
+            if not long_case and step == 1:
+                [first, *rest] = cli_calls(role)
+                return tools_reply(*first, *rest)
+            if scenario == "scoping_budget" and step == 2:
+                assert sum(len(row["text"].encode()) for row in windows) == 5662
+                return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
+            if scenario == "scoping_budget" and step == 3:
+                assert sum(len(row["text"].encode()) for row in windows) <= 2530
+                assert "submit_discovery_update" in {item["function"]["name"] for item in wire["tools"]}
+            return tools_reply("return_result", {"summary": "Scoping is complete."})
+        if role == "general" and scenario == "four_archives":
+            assert sorted(len(row["text"].encode()) for row in windows) == sorted(source_lengths)
+            if step > 1:
+                _, _, first_windows = decode(observed["general"][0])
+                assert [row["observation_id"] for row in windows] == [
+                    row["observation_id"] for row in first_windows
+                ]
+            if step == 1:
+                return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
+            if step == 2:
+                return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
+            if step == 3:
+                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                    "ref": "local:h", "mechanism": "The symptoms may depend on CE's local route selection.",
+                    "rationale": "The records describe different views whose implications need verification.",
+                }]})
+            if step == 4:
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "read", "observation_ids": [windows[-1]["observation_id"]],
+                    "stream": "stdout", "byte_range": [0, windows[-1]["end_byte"]],
+                }}, ("inspect_evidence", {"request": {"operation": "list_observations"}}))
+            assert paired["call-0"]["evidence_access_feedback"]["status"] == "ALREADY_IN_CONTEXT"
+        elif role == "general" and long_case:
+            if step == 1:
+                assert [row["text"] for row in windows] == [parent_body]
+                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                    "ref": "local:h", "mechanism": "CE's local configuration may account for the symptom.",
+                    "rationale": "Verify the local operational and configured views.", "fault_targets": ["CE"],
+                }]})
+            if step == 2:
+                return tools_reply("verify_open", {
+                    "hypothesis_refs": payload["committed_hypothesis_refs"],
+                    "verification_scope": "FULL_MECHANISM", "question": "Do the local views support the mechanism?",
+                    "targets": [{"device": "CE"}],
+                    "cli_reads": [{"device": "CE", "command": command} for command in captures
+                                  if command != parent_command],
+                })
+            [assessment] = payload["feedback"]["accepted_assessments"]
+            assert assessment["proposal"]["assessment"] in {"SUPPORTED", "PROVISIONAL"}
+            assert assessment["assessment_id"] in payload["feedback"]["current_assessment_refs"]
+            assert len(assessment["provenance_only"]["grounding_span_refs"]) == 2
+            first_payload = json.loads(observed["general"][0]["messages"][-1]["content"])
+            assert windows[0]["receipt_id"] == first_payload["evidence_working_set"][0]["receipt_id"]
+            assert windows[0]["text"] == parent_body and windows[0]["projection_source"] == "REPROJECT"
+            expected_ranges = [(0, 1353), (0, 4096)]
+            if scenario == "long_closing":
+                expected_ranges.append((4200, 4320))
+            assert sorted((row["start_byte"], row["end_byte"])
+                          for row in windows[1:]) == expected_ranges
+            assert all(row["projection_source"] == "HANDOFF" for row in windows[1:])
+        elif role == "verifier":
+            if step == 1:
+                [first, *rest] = cli_calls(role)
+                return tools_reply(*first, *rest)
+            if step == 2:
+                rows = [row for row in payload["context"]["observation_summary"]
+                        if row["raw_output_refs"][0]["captured_bytes"] in source_lengths]
+                assert len(rows) == 2
+                queries = [("inspect_evidence", {"request": {"operation": "inspect", "ref": row["observation_id"]}})
+                           for row in rows]
+                return tools_reply(*queries[0], queries[1], ("inspect_evidence", {
+                    "request": {"operation": "inspect", "ref": "obs:unavailable"},
+                }))
+            if step == 3:
+                assert sorted(row["end_byte"] for row in windows) == [1353, 4096]
+                assert {window["tool_call_id"] for window in windows} == {"call-0", "call-1"}
+                assert paired["call-2"]["evidence_access_feedback"]["status"] == "REJECTED"
+                long = next(row for row in windows if row["end_byte"] == 4096)
+                assert any(p["evidence_access_feedback"].get("archive_visibility", {}).get("unread") == [[4096, 4785]]
+                           for p in paired.values())
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "inspect", "ref": long["observation_id"], "byte_range": [0, 6000],
+                }})
+            if step == 4:
+                assert any(row["evidence_access_feedback"]["code"] == "RAW_OUTPUT_INVALID_RANGE"
+                           and row["evidence_access_feedback"]["archive_range"]["max_window_bytes"] == 4096
+                           for row in paired.values())
+                if scenario == "long_closing":
+                    long = next(row for row in windows if row["end_byte"] == 4096)
+                    return tools_reply("inspect_evidence", {"request": {
+                        "operation": "read", "observation_ids": [long["observation_id"]],
+                        "stream": "stdout", "byte_range": [4096, 4785],
+                    }})
+            if step == (5 if scenario == "long_closing" else 4):
+                long = next(row for row in windows if row["end_byte"] == 4096)
+                receipt = long["receipt_id"]
+                basis = [f"receipt:{receipt}@640:980"]
+                if scenario == "long_closing":
+                    tail = next(row for row in windows if row["start_byte"] == 4096)
+                    basis.append(f"receipt:{tail['receipt_id']}@4200:4320")
+                    followup = ()
+                else:
+                    basis.append(f"receipt:{receipt}@3000:3120")
+                    followup = (("report", {"assessment_refs": ["local:joint"]}),)
+                return tools_reply("submit_verification_update", {"assessments": [{
+                    "ref": "local:joint", "subject_ref": payload["goal"]["subject_ref"], "judgment": "PROVISIONAL",
+                    "basis_refs": basis, "rationale": "Two precise citation ranges from verified reading windows.",
+                }]}, *followup)
+            [assessment] = payload["progress"]["admitted_assessments"]
+            if payload["execution_phase"] == "CLOSING":
+                assert not windows
+                assert {"report", "submit_verification_update"} == {
+                    tool["function"]["name"] for tool in wire["tools"]
+                }
+                return tools_reply("report", {"assessment_refs": [assessment["assessment_id"]]})
+            assert step < 9
+            return tools_reply("inspect_evidence", {"request": {
+                "operation": "inspect", "ref": windows[0]["observation_id"],
+                "byte_range": [windows[0]["start_byte"], windows[0]["end_byte"]],
+            }})
+        return tools_reply("abstain", {"reason": "The fixture does not establish a definitive cause."})
+
+    def checked_provider(request):
+        try:
+            return provider(request)
+        except Exception as exc:
+            request_failures.append(exc)
+            raise
+
+    client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(checked_provider)),
+    ))
+    monkeypatch.setattr(runner.CTBenchClient, "_request", replay)
+    exit_code = runner.main([str(question), "--run-dir", str(directory), "--dotenv", str(dotenv),
+                             "--model", "fixture"])
+    (directory / "sdk-wire.json").write_text(json.dumps(observed, indent=2))
+    if request_failures:
+        raise request_failures[0]
+    assert exit_code == 0
+    result = json.loads((directory / "run.json").read_text())
+    assert result["status"] == "ABSTAINED"
+    store = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
+    with store.transaction(write=False) as tx:
+        trace = tx.diagnosis_events(result["case_id"])
+        _, budget = tx.budget(result["case_id"], "VERIFICATION")
+        spans = tx.spans(result["case_id"])
+    dispatched = [row["payload"] for row in trace if row["kind"] == "evidence_working_set_dispatched"]
+    assert sum(row["charged_bytes"] for row in dispatched) == budget.used[BudgetResource.MODEL_RAW_BYTES]
+    if scenario == "four_archives":
+        assert len(observed["general"]) == 5
+        assert sum(row["raw_bytes"] for row in dispatched if row["actor"].startswith("diagnosis.general")) == 30300
+    if long_case:
+        second = (4200, 4320) if scenario == "long_closing" else (3000, 3120)
+        assert {(span.start_byte, span.end_byte) for span in spans} == {(640, 980), second}
+        assert any(row["kind"] == "verification_report_delivered" for row in trace)

@@ -11,7 +11,7 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
@@ -204,6 +204,7 @@ class DiagnosisSession:
     delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
     delivered_claims: set[str] = field(default_factory=set)
     delivered_structure: set[str] = field(default_factory=set)
+    verification_handoff_windows: dict[tuple[str, int, int | None], None] = field(default_factory=dict)
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     epistemic_commits: list[EpistemicCommit] = field(default_factory=list)
     historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)
@@ -255,7 +256,7 @@ class DiagnosisSession:
         goal: PathGoal | None = None,
         *,
         access_budget: BudgetLedger | None = None,
-        carry_delivered_windows: bool = False,
+        raw_role: str = "general",
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
@@ -277,8 +278,7 @@ class DiagnosisSession:
             remaining_seconds=seconds,
             permits_observation=permits_observation,
             permits_raw=permits_raw,
-            project_retained_text=permits_observation is not None,
-            carry_delivered_windows=carry_delivered_windows,
+            raw_turn_bytes=ROLE_RAW_TURN_BYTES[raw_role],
             availability=availability,
             observation_is_fresh=observation_is_fresh,
             publish_evidence=self.ledger.append_once if project_route_captures else None,

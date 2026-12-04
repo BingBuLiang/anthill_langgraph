@@ -166,7 +166,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
     assert [e[1]["status"] for e in events if e[0] == "scoping_turn"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
 
 
-async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
+async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_response():
     class Access:
         relations = path_query = None
         allow_text = True
@@ -174,9 +174,15 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
             self.receipts = []
             self.pending = None
         def available(self, _): return 100
-        def confirm_request(self, _): pass
         def remaining(self): return {}
-        def carried_windows(self, *_, **__): return []
+        def select_working_set(self, feedbacks, **_):
+            if not feedbacks:
+                return []
+            assert len(feedbacks) == 3
+            first, second, omitted = [feedback.pop("windows") for feedback in feedbacks]
+            assert all(len(batch[0]["text"]) == 4096 for batch in (first, second, omitted))
+            feedbacks[2].update(code="WORKING_SET_CAPACITY", undelivered_ranges=[[0, 4096]])
+            return first + second
         def take_feedback(self): return None
         def spans(self, **_): return ()
         def delivered(self, *_): pass
@@ -192,7 +198,7 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
         def raw_turn_capacity(self): return 8192
         def dispatch_working_set(self, *_args, **_kwargs): pass
         def revalidate_detached(self, state, _invocation): return state
-        def deliver_detached(self, state, invocation, *, sent): self.receipts.append(state[0])
+        def confirm_working_set(self, _, windows): self.receipts.extend(windows)
 
     access = Access()
     class Model:
@@ -207,11 +213,14 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
                 return {"role": "assistant", "tool_calls": [
                     {"id": str(i), "type": "function", "function": {
                         "name": "read_network", "arguments": json.dumps(READ)}} for i in range(3)]}
-            assert [json.loads(m["content"])["projection_count"] for m in messages[1:4]] == [1, 1, 2]
+            assert [json.loads(m["content"])["projection_count"] for m in messages[1:4]] == [1, 1, 1]
             assert not access.receipts
             results = [json.loads(m["content"])["evidence_access_feedback"] for m in messages[1:4]]
-            assert [len(row["windows"][0]["text"]) for row in results[:2]] == [4096, 4096]
-            assert results[2]["code"] == "SCOPING_ECHO_BATCH_LIMIT"
+            windows = json.loads(messages[-1]["content"])["evidence_working_set"]
+            assert [len(row["text"]) for row in windows] == [4096, 4096]
+            assert all("windows" not in row for row in results[:2])
+            assert results[2]["code"] == "WORKING_SET_CAPACITY"
+            assert results[2]["undelivered_ranges"] == [[0, 4096]]
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
                 "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
     goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),), structural_unknowns=("Which peer?",),
@@ -330,9 +339,9 @@ async def test_evidence_batch_delivers_every_result():
             self.staged = None
             self.deliveries = []
             self.rejection_code = None
-        def confirm_request(self, _): pass
         def remaining(self): return {}
-        def carried_windows(self, *_, **__): return []
+        def select_working_set(self, feedbacks, **_):
+            return [row for feedback in feedbacks for row in feedback.pop("windows", [])]
         def take_feedback(self):
             return None
         def available(self, resource):
@@ -341,8 +350,9 @@ async def test_evidence_batch_delivers_every_result():
             return ()
         def delivered_span(self, *args, **kwargs):
             return False
-        def delivered(self, *args):
-            pass
+        def delivered(self, feedback, _):
+            if feedback and "normalized_evidence" in feedback:
+                self.deliveries.append(feedback["normalized_evidence"]["evidence_id"])
         def execute(self, request, **_):
             number = len(ledger.completed) + 1
             ledger.reserve(str(number), {BudgetResource.EVIDENCE_ACCESS: 1})
@@ -360,8 +370,8 @@ async def test_evidence_batch_delivers_every_result():
             pass
         def revalidate_detached(self, state, _invocation):
             return state
-        def deliver_detached(self, state, invocation, *, sent):
-            self.deliveries.append(state[0]["normalized_evidence"]["evidence_id"])
+        def confirm_working_set(self, *_):
+            pass
 
     access = Access()
     def call(id, name, args):

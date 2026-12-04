@@ -32,14 +32,14 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
             return await super().propose(role, instructions, payload, schema)
 
     def inspect_origin(payload):
-        assert any(row["text"] == raw for row in payload["previously_delivered_windows"])
+        assert any(row["text"] == raw for row in payload["evidence_working_set"])
         observation = payload["context_pack"]["scoping_result"]["observation_refs"][0]
         return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
             "operation": "read", "observation_ids": [observation], "stream": "stdout", "line": 1,
         }}}
 
     def finish_general(payload):
-        assert payload["context_pack"]["evidence_access_feedback"]["windows"][0]["text"] == raw
+        assert payload["evidence_working_set"][0]["text"] == raw
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Further investigation needed."}}
 
     def finish(payload):
@@ -105,7 +105,7 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
                 "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
 
     def cite_delivered(payload):
-        assert any(row["text"] == RAW for row in payload["previously_delivered_windows"])
+        assert any(row["text"] == RAW for row in payload["evidence_working_set"])
         evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
         return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
             "rationale": "The peer state may explain the symptom.", "supports": [{
@@ -132,7 +132,7 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
             "summary": "Local adjacency observed.", "unresolved": ["Remote side"]}}
 
     def cite_undelivered(payload):
-        assert not payload.get("previously_delivered_windows")
+        assert not payload.get("evidence_working_set")
         evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
         return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
             "rationale": "The peer state may explain the symptom.", "supports": [{

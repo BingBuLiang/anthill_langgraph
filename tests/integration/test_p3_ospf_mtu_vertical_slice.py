@@ -20,7 +20,6 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.evidence_access import (
     EvidenceAction,
     ReadEvidenceAction,
-    RetainEvidenceAction,
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -188,15 +187,15 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                 ),
             )
         elif s == 5:
-            ev_fb = pack["evidence_access_feedback"]
+            window = payload["evidence_working_set"][-1]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
-                        RetainEvidenceAction(
-                            operation="retain",
-                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        ReadEvidenceAction(
+                            operation="read", observation_ids=(window["observation_id"],),
+                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
                         )
                     ),
                 ),
@@ -208,7 +207,10 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                     "purpose": "Inspect CE OSPF interface MTU after the independent handoff.",
                 }}})
             # Read CE OSPF interface
-            span_ce_neigh = pack["retained_spans"][0]["span_id"]
+            span_ce_neigh = next(
+                row["evidence_id"] for row in pack["evidence_summary"]
+                if row["observation_id"] == payload["evidence_working_set"][0]["observation_id"]
+            )
             turn = DiagnosisTurn(
                 hypotheses=(
                     Hypothesis(
@@ -216,7 +218,7 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                         mechanism="OSPF ExStart stall may be caused by MTU mismatch",
                         assessment="PROPOSED",
                         rationale="CE neighbor is in ExStart",
-                        span_refs=(span_ce_neigh,),
+                        evidence_refs=(span_ce_neigh,),
                         knowledge_refs=("diagnostic.ospf",),
                         alternative_to=("h_auth_or_area",),
                         fault_targets=("CE",),
@@ -237,7 +239,7 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                         kind="DIRECT_READING",
                         claim_text="CE eth0 neighbor 10.0.0.2 is in ExStart/-",
                         target_objects=("CE:eth0",),
-                        span_refs=(span_ce_neigh,),
+                        evidence_refs=(span_ce_neigh,),
                         knowledge_refs=("vendor.frr:ospf",),
                         hypothesis_refs=("h_mtu_mismatch",),
                         relation_to_hypothesis="INDICATES",
@@ -275,15 +277,15 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                 ),
             )
         elif s == 8:
-            ev_fb = pack["evidence_access_feedback"]
+            window = payload["evidence_working_set"][-1]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
-                        RetainEvidenceAction(
-                            operation="retain",
-                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        ReadEvidenceAction(
+                            operation="read", observation_ids=(window["observation_id"],),
+                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
                         )
                     ),
                 ),
@@ -317,15 +319,15 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                 ),
             )
         elif s == 11:
-            ev_fb = pack["evidence_access_feedback"]
+            window = payload["evidence_working_set"][-1]
             turn = DiagnosisTurn(
                 hypotheses=(),
                 critical_unknowns=(),
                 action=InspectEvidenceDiagnosisAction(
                     request=EvidenceAction(
-                        RetainEvidenceAction(
-                            operation="retain",
-                            receipt_id=ev_fb["windows"][0]["receipt_id"],
+                        ReadEvidenceAction(
+                            operation="read", observation_ids=(window["observation_id"],),
+                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
                         )
                     ),
                 ),
@@ -367,9 +369,9 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                 action=AbstainAction(reason="Should be rejected due to invalid knowledge_ref"),
             )
         else:
-            spans = pack["retained_spans"]
-            span_ce_if = spans[1]["span_id"]
-            span_isp_if = spans[2]["span_id"]
+            raw = [row["evidence_id"] for row in pack["evidence_summary"]
+                   if row["fact"].get("kind") == "raw_cli"]
+            _, span_ce_if, span_isp_if = raw
             turn = DiagnosisTurn(
                 hypotheses=(
                     Hypothesis(
@@ -377,7 +379,7 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                         mechanism="OSPF ExStart stall between CE (MTU 1500) and ISP (MTU 1400)",
                         assessment="PROPOSED",
                         rationale="Combined raw CLI readings indicate MTU mismatch",
-                        span_refs=(span_ce_if, span_isp_if),
+                        evidence_refs=(span_ce_if, span_isp_if),
                         knowledge_refs=("diagnostic.ospf", "vendor.frr:ospf"),
                         interpretation_refs=("interp_mtu_mismatch",),
                         alternative_to=("h_auth_or_area",),
@@ -390,7 +392,7 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
                         kind="COMBINATION_INFERENCE",
                         claim_text="CE eth0 MTU 1500 differs from ISP eth0 MTU 1400",
                         target_objects=("CE:eth0", "ISP:eth0"),
-                        span_refs=(span_ce_if, span_isp_if),
+                        evidence_refs=(span_ce_if, span_isp_if),
                         depends_on_interpretations=("interp_ce_exstart",),
                         knowledge_refs=("diagnostic.ospf",),
                         hypothesis_refs=("h_mtu_mismatch",),
@@ -476,7 +478,8 @@ async def test_p3_ospf_mtu_vertical_slice_and_candidate_rca(tmp_path: Path) -> N
     interps = partial["candidate_interpretations"]
     assert isinstance(interps, list) and len(interps) == 2
     assert {i["ref"] for i in interps} == {"interp_ce_exstart", "interp_mtu_mismatch"}
-    assert len(partial["supporting_spans"]) == 3
+    assert len({row["payload"]["observation_id"] for row in result.diagnosis_trace
+                if row["kind"] == "evidence_window_delivered"}) == 3
     assert len(partial["used_knowledge"]) == 2
 
     graph_sum = partial["explanation_graph_summary"]

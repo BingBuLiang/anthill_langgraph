@@ -84,7 +84,10 @@ class ExperimentTransport(httpx.AsyncBaseTransport):
             for node in (payload, payload.get("context_pack", {})):
                 feedback = node.get("evidence_access_feedback") or {}
                 retained_bytes += len(feedback.get("retained_text", "").encode())
-                for item in (*feedback.get("windows", []), *node.get("previously_delivered_windows", [])):
+                for item in (
+                    *node.get("evidence_working_set", []), *feedback.get("windows", []),
+                    *node.get("previously_delivered_windows", []),
+                ):
                     data = item["text"].encode()
                     windows.append({
                         **{key: item.get(key) for key in (

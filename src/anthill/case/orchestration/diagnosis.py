@@ -184,7 +184,7 @@ async def run_diagnosis(
     )
 
     session.access = session.local_access(
-        f"diagnosis.general:{uuid4().hex}", session.read_seconds, carry_delivered_windows=True,
+        f"diagnosis.general:{uuid4().hex}", session.read_seconds, raw_role="general",
         relations=projector.read_relation_projection, query_path=projector.query_path,
     )
 
