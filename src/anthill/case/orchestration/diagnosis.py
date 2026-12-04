@@ -1,10 +1,10 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from sqlite3 import Error as SQLiteError
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from anthill.case.assembly import AssembleDelegation
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.discovery import DiscoveryPass
@@ -65,6 +65,7 @@ from anthill.case.orchestration.turn_admission import (
 from anthill.case.orchestration.turn_admission import (
     _span_reference_verdict as _span_reference_verdict,
 )
+from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.orchestration.verification_runner import (
     VERIFICATION_OPERATIONS as VERIFICATION_OPERATIONS,
 )
@@ -86,11 +87,7 @@ from anthill.contracts.diagnosis import (
 from anthill.contracts.errors import (
     ContractViolation,
 )
-from anthill.contracts.goals import (
-    CliCaptureAccess,
-    VerificationGoal,
-)
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.contracts.scopes import InvestigationScope
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisStop,
@@ -105,9 +102,6 @@ from anthill.network.capabilities import (
 )
 from anthill.network.context import NetworkContextView
 from anthill.network.gateway import GatekeepingReadGateway
-
-if TYPE_CHECKING:
-    from anthill.case.application import _Assembly
 
 
 async def run_diagnosis(
@@ -133,17 +127,7 @@ async def run_diagnosis(
     read_gateway: Callable[
         [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
     ],
-    assemble: Callable[
-        [
-            InvestigationScope,
-            VerificationGoal,
-            Sequence[InvestigationTarget],
-            BudgetLedger,
-            str | None,
-            dict[str, dict[str, CliCaptureAccess]],
-        ],
-        "_Assembly",
-    ],
+    assemble: AssembleDelegation[VerificationHost],
     persist_material: Callable[
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],

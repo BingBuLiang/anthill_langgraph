@@ -60,7 +60,7 @@ from __future__ import annotations
 
 from asyncio import timeout, to_thread
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,6 +70,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
+from anthill.case.assembly import Assembly
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
@@ -126,7 +127,6 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     CliCaptureAccess,
     EvaluateAction,
-    VerificationAssignment,
     VerificationGoal,
     VerificationPurpose,
     VerificationReport,
@@ -228,19 +228,6 @@ def _evaluation_for(
         })
 
     return build
-
-
-@dataclass(frozen=True, slots=True)
-class _Assembly:
-    r"""一次委派所需的已装配依赖（只在 `start()` 内使用）。"""
-
-    goal: VerificationGoal
-    assignment: VerificationAssignment
-    host: VerificationHost
-    gateway: GatekeepingReadGateway
-    capabilities: CapabilityRegistry
-    findings: MemoryFindingStore
-    observations: InMemoryObservationStore
 
 
 class DiagnosisTopology(Protocol):
@@ -1094,7 +1081,7 @@ class VerificationCaseApplication:
     def _persist_verification(
         store: SQLiteDomainStore,
         case: CaseRecord,
-        assembly: _Assembly,
+        assembly: Assembly[VerificationHost],
         findings: Mapping[str, VerificationFinding],
         report: VerificationReport,
         epochs: ContextEpochs,
@@ -1360,7 +1347,7 @@ class VerificationCaseApplication:
         ledger: InMemoryEvidenceLedger | None = None,
         requested_operation: str | None = None,
         cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
-    ) -> _Assembly:
+    ) -> Assembly[VerificationHost]:
         r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
         live = goal is not None
@@ -1473,7 +1460,7 @@ class VerificationCaseApplication:
             observations=observations,
             permissions=permissions,
         )
-        return _Assembly(
+        return Assembly(
             goal=goal,
             assignment=assignment,
             host=host,

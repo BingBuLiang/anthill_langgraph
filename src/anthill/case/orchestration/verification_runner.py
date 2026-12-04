@@ -1,6 +1,6 @@
 """Authorize verification work and bind each assignment’s host callbacks."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -8,12 +8,12 @@ from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
 from time import monotonic
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
-from anthill.case.budget import BudgetLedger
+from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import ACCESS_LIMITS
@@ -36,6 +36,7 @@ from anthill.case.orchestration.session import DiagnosisSession, _has_completed_
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
+    VerificationHost,
 )
 from anthill.case.orchestration.verification_material import capture_is_exact
 from anthill.case.orchestration.verification_update import Grounding, stage_verification_update
@@ -125,10 +126,6 @@ from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.relation_projection import RelationProjection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.verification.predicates import build_first_registry
-
-if TYPE_CHECKING:
-    from anthill.case.application import _Assembly
-
 
 _ROUTE_PREFIX = TypeAdapter(RoutePrefix)
 _BGP_VERIFICATION_SELECTORS = {
@@ -415,17 +412,7 @@ class VerificationRunner:
     progress: ProgressAndStallTracker
     read_coordinator: DiagnosisReadCoordinator
     model: StructuredModel
-    assemble: Callable[
-        [
-            InvestigationScope,
-            VerificationGoal,
-            Sequence[InvestigationTarget],
-            BudgetLedger,
-            str | None,
-            dict[str, dict[str, CliCaptureAccess]],
-        ],
-        "_Assembly",
-    ]
+    assemble: AssembleDelegation[VerificationHost]
     probe_gw: GatekeepingReadGateway
     max_rounds: int
     installed_operations: frozenset[str]
@@ -862,7 +849,7 @@ class _VerificationAssignmentSession:
     def __init__(
         self,
         runner: VerificationRunner,
-        assembly: "_Assembly",
+        assembly: Assembly[VerificationHost],
         call: VerificationGoalProposal,
         goal: VerificationGoal,
         context: ContextPack,
