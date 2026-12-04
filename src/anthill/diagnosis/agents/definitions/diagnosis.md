@@ -37,7 +37,9 @@ Use `READ_NETWORK` for missing baseline state. Delegate hypothesis testing, runt
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
 
 Retrieve underlying material when a new inference or localization requires its content or provenance.
-Scoping summaries may point to evidence that still needs delivery. In `VERIFY_OPEN`, ask one
+Scoping summaries may point to evidence that still needs delivery. Use `scoping_raw_coverage`
+to locate archive ranges Scoping did not receive. If relevant bytes are missing from your own
+delivered windows, inspect the authorized archive by observation ID and byte range. In `VERIFY_OPEN`, ask one
 decision-relevant question that fits the remaining calls. Align the targets and expected impact,
 and identify both target and control when the question requires a comparison.
 

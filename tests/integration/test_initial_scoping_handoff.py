@@ -371,9 +371,10 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         }
 
     def retain(payload):
-        window = model.tool_feedback["windows"][0]
-        assert window["text"] == RAW
-        return {"inspect_evidence": {"operation": "retain", "receipt_id": window["receipt_id"]}}
+        assert model.tool_feedback["status"] == "ALREADY_IN_CONTEXT"
+        assert "windows" not in model.tool_feedback
+        [receipt] = model.tool_feedback["receipt_refs"]
+        return {"inspect_evidence": {"operation": "retain", "receipt_id": receipt.removeprefix("receipt:")}}
 
     def finish(payload):
         span = model.tool_feedback["span"]["span_id"]
@@ -459,7 +460,7 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
     assert len(general_deliveries) == 2  # automatic handoff and selected span
     general_delivery = general_deliveries[-1]
-    assert len(child_deliveries) == 2  # automatic echo and explicit inspection
+    assert len(child_deliveries) == 1  # explicit inspection reuses the automatic echo
     child_delivery = child_deliveries[-1]
     assert child_delivery["observation_id"] == general_delivery["observation_id"]
     assert child_delivery["receipt_id"] != general_delivery["receipt_id"]
@@ -942,18 +943,20 @@ async def test_cached_probe_results_are_reused(tmp_path, monkeypatch, fake_docke
 
 async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypatch, fake_docker):
     def inspect(payload):
-        read = payload["context_pack"]["read_feedback"]
-        return {
-            "inspect_evidence": {
-                "operation": "read",
-                "observation_ids": [read["observation_id"]],
-                "stream": "stdout",
-                "line": 1,
-            }
-        }
+        [window] = model.tool_feedback["windows"]
+        assert window["text"] == RAW
+        return {"inspect_evidence": {
+            "operation": "read",
+            "observation_ids": [window["observation_id"]],
+            "stream": "stdout",
+            "line": 1,
+        }}
 
     def stop(payload):
-        assert model.tool_feedback["code"] in {"MODEL_RAW_BYTES_EXHAUSTED", "ALREADY_IN_CONTEXT"}
+        assert payload["phase"] == "CLOSING"
+        assert payload["remaining_raw_bytes"] == 0
+        assert payload["admission_feedback"]["code"] == "SKIPPED_BUDGET_EXHAUSTED"
+        assert payload["admission_feedback"]["resource"] == "MODEL_RAW_BYTES"
         return {"return_result": {"summary": "Raw budget reached.", "unresolved": ["Peer state"]}}
 
     def general_read(payload):

@@ -3,6 +3,7 @@
 import json
 from sqlite3 import OperationalError
 
+import httpx
 import pytest
 import test_runtime_p01 as runtime_fixture
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
@@ -14,7 +15,265 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
+from anthill.ctbench.client import CTBenchClient, HTTPReply
+from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network.environment import LabEnvironment
+
+
+@pytest.mark.parametrize("first_update", ["mixed", "deferred"])
+async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkeypatch, first_update):
+    """Exercise the scoped wire, confirmed receipts, SQLite, and GDA handoff together."""
+    short_command, long_command = "display vrrp verbose", "display vlan"
+    short = (
+        "Vlanif31 | Virtual Router 7\n Virtual IP : 192.0.2.254\n"
+        "Vlanif32 | Virtual Router 11\n Virtual IP : 192.0.2.253\n"
+        "Vlanif32 | Virtual Router 11\n Virtual IP : 2001:db8::fe\n"
+    ).ljust(216, " ") + "\n"
+    long = "VLAN membership snapshot\n" + "x" * 3628 + "\nTAIL-MEMBER\n"
+    long = long.ljust(3667, " ") + "\n"
+    assert len(short) == 217 and len(long) == 3668
+    physical = []
+
+    class Replay(CTBenchClient):
+        async def request(self, path, payload=None):
+            if path == "/ip/health":
+                body = {"status": "ok"}
+            elif path.endswith("get_devices_list"):
+                body = {"status": "success", "question_id": 1, "devices": ["EDGE"], "device_count": 1}
+            else:
+                command = payload["command"]
+                physical.append(command)
+                body = {"status": "success", "device_name": "EDGE", "command_executed": command,
+                        "result": {short_command: short, long_command: long}[command]}
+            return HTTPReply(200, json.dumps(body).encode())
+
+    catalog = {"EDGE": (short_command, long_command, "display interface brief")}
+    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: CTBenchEnvironment(Replay(), 1, catalog))
+    scoping = 0
+    gda_windows = []
+    evidence = {}
+
+    def proposal(ref, object_type, **identity):
+        return {"ref": f"local:{ref}", "identity": {
+            "object_type": object_type, "identity": {"device": "EDGE", **identity},
+        }, "basis_refs": [evidence["receipt_id"]]}
+
+    def read(command):
+        return {"device": "EDGE", "command": command, "purpose": "Locate local structure."}
+
+    def provider(request):
+        nonlocal scoping
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content={
+                "goal": {"symptoms": [{"symptom_id": "s1", "description": "The local route is missing.",
+                                       "object_hints": ["EDGE"]}]},
+                "scope_prior": {"observation_targets": ["EDGE"]},
+            })
+        payload = json.loads(messages[-1]["content"])
+        tools = {row["function"]["name"]: row for row in wire["tools"]}
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            gda_windows.extend(payload["previously_delivered_windows"])
+            [gap] = payload["context_pack"]["scoping_result"]["scoping_raw_coverage"]
+            assert gap["captured_bytes"] == 3668 and gap["unread_ranges"] == [[2313, 3668]]
+            assert any(window["observation_id"] == gap["observation_id"]
+                       and window["text"] == long for window in gda_windows)
+            return tools_reply("abstain", {"reason": "The upstream dependency remains unresolved."})
+
+        scoping += 1
+        schema_bytes = len(json.dumps(tools["submit_discovery_update"], separators=(",", ":")).encode())
+        assert 5000 <= schema_bytes <= 8000
+        if scoping == 1:
+            return tools_reply("read_cli", read(short_command), ("read_cli", read(long_command)),
+                               ("read_cli", read("display interface brief")))
+        tool_results = {
+            row["tool_call_id"]: json.loads(row["content"]) for row in messages if row["role"] == "tool"
+        }
+        if scoping == 2:
+            assert tool_results["call-2"] == {"status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED",
+                                               "resource": "NETWORK_READ"}
+            [short_window] = tool_results["call-0"]["evidence_access_feedback"]["windows"]
+            feedback = tool_results["call-1"]["evidence_access_feedback"]
+            [long_window] = feedback["windows"]
+            assert short_window["text"] == short and long_window["text"] == long[:2313]
+            assert feedback["code"] == "RAW_RANGE_INCOMPLETE"
+            assert feedback["undelivered_ranges"] == [[2313, 3668]]
+            evidence.update(short_window)
+            return tools_reply("submit_discovery_update", {
+                "objects": [
+                    proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11"),
+                    *([
+                        proposal("interface", "INTERFACE", name="Vlanif31"),
+                        proposal("identified", "VRRP_INSTANCE", interface="Vlanif31", vrid="7"),
+                    ] if first_update == "mixed" else []),
+                ],
+                **({"relations": [{
+                    "ref": "local:binding", "source": "local:unclear", "target": "local:interface",
+                    "relation_type": "VRRP_INSTANCE_ON_INTERFACE", "basis_refs": [evidence["receipt_id"]],
+                }]} if first_update == "mixed" else {}),
+            }, ("return_result", {}))
+        assert scoping == 3 and payload["phase"] == "CLOSING" and payload["remaining_raw_bytes"] == 0
+        assert set(tools) == {"submit_discovery_update", "return_result"}
+        receipt = tool_results["call-0"]
+        assert receipt["status"] == ("PARTIAL" if first_update == "mixed" else "NEEDS_CORRECTION")
+        assert receipt["deferred"][0]["missing_keys"] == ["family"]
+        assert tool_results["call-1"]["status"] == "REJECTED"
+        repair = {"objects": [
+            proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
+        ]}
+        if first_update == "mixed":
+            assert receipt["deferred"][1]["blocked_by"] == ["local:unclear"]
+            repair["relations"] = [{
+                "source": "local:unclear", "target": receipt["refs"]["local:interface"],
+                "relation_type": "VRRP_INSTANCE_ON_INTERFACE", "basis_refs": [evidence["receipt_id"]],
+            }]
+        return tools_reply("submit_discovery_update", repair, ("return_result", {}))
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, devices=("EDGE",), operations={READ_CLI},
+        initial_scoping=InitialScopingLimits(max_reads=2, max_turns=3, max_raw_bytes=2530, max_no_progress=1),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert physical == [short_command, long_command]
+    [handoff] = events(result, "scoping_result")
+    assert handoff["stop_reason"] == "RETURN_RESULT"
+    assert handoff["model_calls"] == 3 and handoff["budget_used"]["MODEL_RAW_BYTES"] == 2530
+    assert gda_windows and all(window["receipt_id"] != evidence["receipt_id"] for window in gda_windows)
+    with store.transaction(write=False) as tx:
+        view = tx.network_view(result.case_id)
+        instances = {(row.objects[0].identity["vrid"], row.objects[0].identity["family"])
+                     for row in view.discoveries if row.kind == "OBJECT"
+                     and row.objects[0].object_type == "VRRP_INSTANCE"}
+        assert instances == ({("7", "ipv4"), ("11", "ipv6")} if first_update == "mixed" else {("11", "ipv6")})
+        assert view.revision == (2 if first_update == "mixed" else 1)
+        assert not tx.findings(result.case_id)
+
+
+async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp_path, monkeypatch):
+    scoping = 0
+    observation = None
+    charged = None
+
+    def provider(request):
+        nonlocal scoping, observation, charged
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            return tools_reply("abstain", {"reason": "More path evidence is required."})
+        scoping += 1
+        if scoping == 1:
+            return tools_reply("read_cli", {
+                "device": "CE", "command": "show interface brief", "purpose": "Read the interface inventory.",
+            })
+        [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
+                      for row in messages if row["role"] == "tool"]
+        if scoping == 2:
+            [window] = feedback["windows"]
+            observation = window["observation_id"]
+            charged = len(window["text"].encode())
+        else:
+            assert feedback["status"] == ("ALREADY_IN_CONTEXT" if scoping == 3 else "ALREADY_DELIVERED")
+            assert feedback["receipt_refs"] and not feedback.get("windows")
+        if scoping == 4:
+            return tools_reply("return_result", {})
+        return tools_reply("inspect_evidence", {"request": {
+            "operation": "inspect", "ref": observation, "byte_range": [0, charged],
+        }})
+
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, operations={READ_CLI},
+        initial_scoping=InitialScopingLimits(max_no_progress=3),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    [handoff] = events(result, "scoping_result")
+    assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == charged, (
+        handoff, events(result, "scoping_turn"), events(result, "evidence_access"),
+    )
+
+
+async def test_scoping_reads_uncovered_tail_of_overlapping_request(tmp_path, monkeypatch):
+    raw = "interface eth0\n" + "x" * 4800 + "\nremaining membership\n"
+    original_replay = runtime_fixture._fake_docker
+    scoping = 0
+    prefix_width = 0
+
+    def replay(*args, **kwargs):
+        path = original_replay(*args, **kwargs)
+        path.write_text(path.read_text().replace(
+            "        sys.stdout.write(CE_IF)\n", f"        sys.stdout.write({raw!r})\n",
+        ))
+        return path
+
+    monkeypatch.setattr(runtime_fixture, "_fake_docker", replay)
+
+    def provider(request):
+        nonlocal scoping, prefix_width
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            return tools_reply("abstain", {"reason": "Further localization is needed."})
+        scoping += 1
+        if scoping == 1:
+            return tools_reply("read_cli", {
+                "device": "CE", "command": "show interface brief", "purpose": "Read membership.",
+            })
+        [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
+                      for row in messages if row["role"] == "tool"]
+        [window] = feedback["windows"]
+        if scoping == 2:
+            prefix_width = window["end_byte"]
+            assert prefix_width == 4096 and window["text"] == raw[:prefix_width]
+            return tools_reply("inspect_evidence", {"request": {
+                "operation": "inspect", "ref": window["observation_id"], "byte_range": [0, len(raw)],
+            }})
+        assert scoping == 3
+        assert window["start_byte"] == prefix_width and window["text"] == raw[prefix_width:]
+        return tools_reply("return_result", {})
+
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, operations={READ_CLI},
+        initial_scoping=InitialScopingLimits(max_raw_bytes=6000),
+        quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
+    )
+    assert result.status is CaseStatus.ABSTAINED
+    [handoff] = events(result, "scoping_result")
+    assert handoff["stop_reason"] == "RETURN_RESULT"
+    assert not handoff["scoping_raw_coverage"]
+
+
+async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
+    scoping = 0
+
+    def provider(request):
+        nonlocal scoping
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if not messages[0]["content"].startswith("# Scoping Agent"):
+            return tools_reply("abstain", {"reason": "No additional evidence is available."})
+        scoping += 1
+        assert json.loads(messages[-1]["content"])["phase"] == "CLOSING"
+        assert scoping <= 2
+        if scoping == 1:
+            return httpx.Response(503, json={"error": {"message": "temporary fixture failure"}})
+        return tools_reply("submit_discovery_update", {})
+
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, operations={READ_CLI},
+        initial_scoping=InitialScopingLimits(max_raw_bytes=0, max_no_progress=3),
+    )
+    assert result.status is CaseStatus.ABSTAINED
+    [handoff] = events(result, "scoping_result")
+    assert scoping == handoff["model_calls"] == 2
+    assert handoff["stop_reason"] == "SCOPING_CLOSING_LIMIT" and handoff["physical_reads"] == 0
 
 
 @pytest.mark.parametrize("fail_write", [False, True])
@@ -443,8 +702,6 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
 @pytest.mark.parametrize("fault", ["retry-503", "cancel"])
 async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
     from asyncio import CancelledError
-
-    import httpx
 
     scoping = 0
     retry_window = None

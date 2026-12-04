@@ -125,6 +125,15 @@ class ScopingInspectEvidence(StrictModel):
     request: ScopingEvidenceRequest
 
 
+class ScopingRawCoverage(StrictModel):
+    """Archive coordinates still unread by Scoping, in half-open byte ranges."""
+
+    observation_id: str
+    captured_bytes: int
+    capture_complete: bool
+    unread_ranges: tuple[tuple[int, int], ...]
+
+
 class ScopingResult(StrictModel):
     """Host-bound snapshot of one investigation and its committed sources."""
 
@@ -145,6 +154,7 @@ class ScopingResult(StrictModel):
     evidence_accesses: int
     budget_used: dict[str, int] = Field(default_factory=dict)
     observation_refs: tuple[str, ...] = ()
+    scoping_raw_coverage: tuple[ScopingRawCoverage, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
     relations: tuple[NetworkRelation, ...] = ()

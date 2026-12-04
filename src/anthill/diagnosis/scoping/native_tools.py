@@ -61,7 +61,8 @@ _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
     "submit_discovery_update": (
         "SUBMIT_DISCOVERY_UPDATE", ScopingDiscoveryUpdate,
-        "Commit source-backed network discoveries from previously delivered materials.",
+        "Commit discoveries incrementally. Cite delivered receipt, span or evidence IDs in basis_refs. "
+        "Use local:* aliases to link entries. Include identity keys such as VRRP device, interface, vrid and family.",
     ),
     "return_result": ("RETURN_RESULT", ScopingReturnResult, "Finish discovery with optional summary and limits."),
 }
@@ -83,6 +84,18 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     if availability.skills_available:
         names.add("load_skill")
     return names
+
+
+def _discovery_schema(value: Any, *, named: bool = False) -> Any:
+    """Keep the wire constraints and omit repeated descriptions and defaults."""
+    if isinstance(value, dict):
+        return {
+            key: _discovery_schema(item, named=key in {"properties", "$defs"})
+            for key, item in value.items() if named or key not in {"description", "default"}
+        }
+    if isinstance(value, list):
+        return [_discovery_schema(item) for item in value]
+    return value
 
 
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
@@ -107,8 +120,11 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             devices = {name: ops for name, ops in availability.device_operations.items() if ops}
             schema["properties"]["operation"]["enum"] = sorted(set().union(*devices.values()))
             schema["properties"]["device"]["enum"] = sorted(devices)
+        parameters = compact_schema(schema)
+        if name == "submit_discovery_update":
+            parameters = _discovery_schema(parameters)
         definitions.append({"type": "function", "function": {
-            "name": name, "description": description, "parameters": compact_schema(schema),
+            "name": name, "description": description, "parameters": parameters,
         }})
     if "inspect_evidence" in enabled:
         schema = ScopingInspectEvidence.model_json_schema()

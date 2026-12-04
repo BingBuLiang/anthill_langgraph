@@ -61,6 +61,7 @@ from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scoping import (
     ScopingDiscoveryUpdate,
     ScopingGoal,
+    ScopingRawCoverage,
     ScopingResult,
     result_candidates,
 )
@@ -463,6 +464,15 @@ class _ScopingPass:
             discoveries=discoveries,
             unresolved_need_refs=unresolved_needs,
         )
+
+        if self.child_access is not None:
+            result = result.model_copy(update={
+                "scoping_raw_coverage": tuple(
+                    ScopingRawCoverage.model_validate(coverage) for ref in result.observation_refs
+                    if (coverage := self.child_access.stdout_coverage(ref)) is not None
+                    and coverage["unread_ranges"]
+                ),
+            })
 
         path_result = None
         if self.goal.path_goal is not None:

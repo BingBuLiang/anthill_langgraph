@@ -1149,6 +1149,18 @@ class DiagnosisContextProjector:
                                 for row in result.observation_summary
                                 if row.observation_id in self.scoping.result.observation_refs
                             ),
+                            "scoping_raw_coverage": tuple(
+                                coverage for coverage in self.scoping.result.scoping_raw_coverage
+                                if any(
+                                    row.observation_id == coverage.observation_id
+                                    and row.epochs == result.target_epochs
+                                    for row in result.observation_summary
+                                )
+                                and projection_access is not None
+                                and projection_access.archived_stdout_hint(
+                                    coverage.observation_id, include_incomplete=True,
+                                ) is not None
+                            ),
                             "evidence_refs": tuple(
                                 row.evidence_id
                                 for row in result.evidence_summary

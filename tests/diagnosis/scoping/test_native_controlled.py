@@ -169,6 +169,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
 async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
     class Access:
         relations = path_query = None
+        allow_text = True
         def __init__(self):
             self.receipts = []
             self.pending = None
@@ -181,7 +182,7 @@ async def test_auto_echo_batch_limits_and_confirms_only_after_model_response():
         def delivered(self, *_): pass
         def archived_stdout_hint(self, oid, **_):
             return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}
-        def execute(self, action):
+        def execute(self, action, **_):
             row = action.root
             self.pending = {"status": "OK", "windows": [{
                 "text": "x" * row.byte_range[1], "observation_id": row.observation_ids[0],
@@ -252,7 +253,9 @@ async def test_batch_revalidates_calls_and_read_budget():
             assert [row["tool_call_id"] for row in responses] == ["unauthorized", "first", "second"]
             assert json.loads(responses[0]["content"])["code"] == "TOOL_NOT_ADMITTED"
             assert json.loads(responses[1]["content"])["status"] == "executed"
-            assert json.loads(responses[2]["content"])["code"] == "TOOL_NOT_ADMITTED"
+            assert json.loads(responses[2]["content"]) == {
+                "status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED", "resource": "NETWORK_READ",
+            }
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
                 "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
 

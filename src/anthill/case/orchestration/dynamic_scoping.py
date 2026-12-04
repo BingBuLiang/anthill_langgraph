@@ -2,7 +2,7 @@
 
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from json import dumps, loads
 from math import isfinite
 from sqlite3 import Error as SQLiteError
@@ -87,6 +87,13 @@ SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 AUTO_ECHO_ITEM_BYTES = 4096
 AUTO_ECHO_BATCH_BYTES = 8192
+MAX_CLOSING_TURNS = 2
+_EVIDENCE_BUDGET_ERRORS = {
+    f"{resource.value}_EXHAUSTED": resource
+    for resource in (
+        BudgetResource.MODEL_RAW_BYTES, BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
+    )
+}
 
 
 def _scoping_issue(
@@ -238,12 +245,29 @@ async def investigate_structure(
     pending_hints = []
     progress_snapshot: dict[str, JsonValue] = {}
     rounds_without_discovery = 0
+    repair_only = False
+    closing_turns = 0
     max_rounds = limits.max_turns if limits else agent.max_investigation_turns
     max_reads = limits.max_reads if limits else MAX_READS
     max_accesses = limits.max_accesses if limits else MAX_ACCESSES
     max_no_progress = limits.max_no_progress if limits else MAX_NO_PROGRESS
     reserved_calls = 3 if limits else 1
     reserved_reads = INITIAL_DIAGNOSIS_READ_RESERVE if limits else 0
+
+    def closing_available() -> bool:
+        return submit is not None and closing_turns < MAX_CLOSING_TURNS and (
+            repair_only or (
+                access is not None and access.allow_text and access.raw_turn_capacity() == 0
+            )
+        )
+
+    def skip_budget(invocation: str, tool_id: str, resource: BudgetResource) -> dict[str, JsonValue]:
+        code = "SKIPPED_BUDGET_EXHAUSTED"
+        skipped = {"status": "SKIPPED", "code": code, "resource": resource.value}
+        messages.append(tool_result(tool_id, skipped))
+        audit("scoping_tool_result", {"invocation": invocation, "tool_call_id": tool_id, **skipped})
+        return _scoping_issue(code, resource=resource.value)
+
     while calls < max_rounds:
         if seconds() <= 0:
             return None, "SCOPING_DEADLINE", calls
@@ -259,6 +283,10 @@ async def investigate_structure(
             access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
             max_accesses - accesses,
         )
+        raw_remaining = access.raw_turn_capacity() if access else None
+        closing = closing_available()
+        if closing:
+            closing_turns += 1
         calls += 1
         audit("scoping_input", {
             "round": calls,
@@ -292,6 +320,17 @@ async def investigate_structure(
                         remaining - reserved_calls - 1 if remaining is not None else max_rounds,
                     ),
                     "remaining_seconds": max(0, seconds()),
+                    "remaining_raw_bytes": raw_remaining,
+                    "phase": "CLOSING" if closing else "INVESTIGATING",
+                    "confirmed_receipts": (
+                        access.delivered_windows() if access and submit is not None else []
+                    ),
+                    "prior_raw_coverage": [
+                        coverage for row in context.observation_summary
+                        if any(ref.stream == "stdout" for ref in row.raw_output_refs)
+                        and (coverage := access.stdout_coverage(row.observation_id)) is not None
+                        and coverage["unread_ranges"]
+                    ] if access and not closing else [],
                     "progress": progress_snapshot,
                     "admission_feedback": feedback,
                 }
@@ -312,6 +351,9 @@ async def investigate_structure(
                     relations_available=bool(access and getattr(access, "relations", None) is not None),
                     skills_available=True,
                 )
+                if closing:
+                    availability = replace(availability, network_reads_available=False,
+                                           evidence_available=False, skills_available=False)
                 # Preserve the complete latest tool exchange, including parallel calls.
                 last_assistant = next(
                     (index for index in range(len(messages) - 1, -1, -1)
@@ -451,10 +493,12 @@ async def investigate_structure(
                         })
 
                 def retry(wire: object, _attempt: int) -> object:
-                    nonlocal calls
+                    nonlocal calls, closing_turns
                     left = remaining_calls()
                     if calls >= max_rounds or (left is not None and left <= reserved_calls):
                         raise ModelCallFailed("SCOPING_MODEL_RETRY_LIMIT")
+                    if closing and closing_turns >= MAX_CLOSING_TURNS:
+                        raise ModelCallFailed("SCOPING_CLOSING_LIMIT")
                     try:
                         check_retry()
                     except ContractViolation as exc:
@@ -468,6 +512,8 @@ async def investigate_structure(
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED")
                     assert isinstance(wire, list)
                     calls += 1
+                    if closing:
+                        closing_turns += 1
                     invocation = f"{delegation_id}:{calls}"
                     delivery.invocation = invocation
                     return wire
@@ -554,7 +600,9 @@ async def investigate_structure(
                             "status": "REJECTED", "code": exc.code,
                         })
                     no_progress += 1
-                    if no_progress >= max_no_progress:
+                    if closing_turns >= MAX_CLOSING_TURNS or (
+                        no_progress >= max_no_progress and not closing_available()
+                    ):
                         return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
                     continue
         except TimeoutError:
@@ -582,14 +630,18 @@ async def investigate_structure(
             )
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
             no_progress += 1
-            if no_progress >= max_no_progress:
+            if closing_turns >= MAX_CLOSING_TURNS or (
+                no_progress >= max_no_progress and not closing_available()
+            ):
                 return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
             continue
         batch_echo_bytes = 0
+        batch_raw_bytes = 0
         new_observations = cognitive_changes = 0
         batch_progress = False
         hard_stop = None
         update_failed = False
+        correction_needed = False
         order = updates + [index for index in range(len(parsed)) if index not in updates]
         for index in order:
             tool_call = calls_in_response[index]
@@ -602,8 +654,11 @@ async def investigate_structure(
                     check_retry()
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
-            if hard_stop or update_failed:
-                code = hard_stop or "SCOPING_DISCOVERY_UPDATE_REJECTED"
+            if hard_stop or update_failed or (correction_needed and name == "return_result"):
+                code = hard_stop or (
+                    "DISCOVERY_CORRECTION_REQUIRED" if correction_needed
+                    else "SCOPING_DISCOVERY_UPDATE_REJECTED"
+                )
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -622,13 +677,11 @@ async def investigate_structure(
             availability = ScopingToolAvailability(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
-                network_reads_available=reads_left > 0,
+                network_reads_available=True,
                 discovery_available=submit is not None,
-                cli_available=any("READ_CLI" in ops for ops in operations.values()) and (
-                    access is None or access.raw_turn_capacity() > 0
-                ),
+                cli_available=any("READ_CLI" in ops for ops in operations.values()),
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
-                evidence_available=accesses_left > 0, skills_available=True,
+                evidence_available=access is not None, skills_available=True,
                 relations_available=bool(access and getattr(access, "relations", None) is not None),
             )
             progress = False
@@ -656,6 +709,24 @@ async def investigate_structure(
                 })
                 continue
             action = turn.kind
+            raw_room = max(0, access.raw_turn_capacity() - batch_raw_bytes) if access else None
+            unavailable_resource = None
+            if action in {"READ_CLI", "READ_NETWORK"} and reads_left <= 0:
+                unavailable_resource = BudgetResource.NETWORK_READ
+            elif action == "INSPECT_EVIDENCE" and accesses_left <= 0:
+                unavailable_resource = BudgetResource.EVIDENCE_ACCESS
+            elif raw_room == 0 and access and access.allow_text and (
+                action == "READ_CLI" or (
+                    isinstance(turn, ScopingInspectEvidence)
+                    and turn.request.operation in {"read", "search", "select_structure"}
+                ) or (
+                    action == "READ_NETWORK" and access.available(BudgetResource.MODEL_RAW_BYTES) == 0
+                )
+            ):
+                unavailable_resource = BudgetResource.MODEL_RAW_BYTES
+            if unavailable_resource is not None:
+                feedback = skip_budget(invocation, tool_id, unavailable_resource)
+                continue
             if action == "SUBMIT_DISCOVERY_UPDATE":
                 assert submit is not None
                 try:
@@ -670,6 +741,10 @@ async def investigate_structure(
                         len(rows) for key in ("committed_refs", "new_need_refs")
                         if isinstance(rows := receipt.get(key), list)
                     )
+                    progress |= bool(cognitive_changes)
+                    correction_needed = receipt["status"] in {"PARTIAL", "NEEDS_CORRECTION"}
+                    if correction_needed:
+                        feedback = _scoping_issue("DISCOVERY_CORRECTION_REQUIRED")
                     messages.append(tool_result(tool_id, receipt))
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
@@ -683,21 +758,28 @@ async def investigate_structure(
                 })
                 audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
                 return turn, "RETURN_RESULT", calls
-            elif action == "INSPECT_EVIDENCE":
+            elif isinstance(turn, ScopingInspectEvidence):
                 if access is None:
                     feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
                 elif accesses_left <= 0:
                     feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
                 else:
                     accesses += 1
-                    progress = access.execute(EvidenceAction(turn.request.root), tool_call=(invocation, tool_id))
+                    progress = access.execute(
+                        EvidenceAction(turn.request.root), tool_call=(invocation, tool_id),
+                        raw_capacity=raw_room, prefer_unread=True,
+                    )
                     rejection = access.rejection_code
                     feedback = None if rejection is None else _scoping_issue(rejection)
                     state = access.detach_feedback()
+                    if rejection and (resource := _EVIDENCE_BUDGET_ERRORS.get(rejection)):
+                        feedback = skip_budget(invocation, tool_id, resource)
+                        continue
                     if state is not None:
                         evidence_feedback = agent.project_payload(state[0])
                         if isinstance(evidence_feedback, dict):
                             auto_state = (evidence_feedback, *state[1:])
+                            batch_raw_bytes += EvidenceAccess.projection_bytes(evidence_feedback)
             elif action == "LOAD_SKILL":
                 proposal = SkillLoadProposal.model_validate(turn.model_dump(exclude={"kind"}))
                 progress, feedback = load_skill(proposal)
@@ -734,26 +816,38 @@ async def investigate_structure(
                         if hint is not None:
                             evidence_feedback = {"status": "AVAILABLE", "archive": hint}
                             capacity = min(AUTO_ECHO_ITEM_BYTES, AUTO_ECHO_BATCH_BYTES - batch_echo_bytes)
-                            if capacity > 0 and accesses_left > 0:
-                                size = min(int(hint["captured_bytes"]), capacity)
+                            if capacity > 0 and raw_room and accesses_left > 0:
+                                archived_size = hint["captured_bytes"]
+                                assert isinstance(archived_size, int)
+                                size = min(archived_size, AUTO_ECHO_ITEM_BYTES)
                                 accesses += 1
                                 request = EvidenceAction.model_validate({
                                     "operation": "read", "observation_ids": [observation_id],
                                     "stream": "stdout", "byte_range": [0, size],
                                 })
-                                access.execute(request)
+                                access.execute(
+                                    request, raw_capacity=min(capacity, raw_room), prefer_unread=True,
+                                )
                                 state = access.detach_feedback()
                                 if state is not None:
-                                    evidence_feedback = agent.project_payload({**state[0], "archive": hint})
+                                    evidence_feedback = agent.project_payload({
+                                        **state[0], "archive": hint,
+                                    })
                                     if isinstance(evidence_feedback, dict):
                                         auto_state = (evidence_feedback, *state[1:])
-                                        windows = evidence_feedback.get("windows", [])
-                                        batch_echo_bytes += sum(len(row.get("text", "").encode())
-                                            for row in windows if isinstance(row, dict)
-                                            and isinstance(row.get("text"), str))
+                                        staged_raw = EvidenceAccess.projection_bytes(evidence_feedback)
+                                        batch_echo_bytes += staged_raw
+                                        batch_raw_bytes += staged_raw
+                            elif capacity <= 0:
+                                evidence_feedback["code"] = "SCOPING_ECHO_BATCH_LIMIT"
                             else:
-                                evidence_feedback["code"] = ("SCOPING_ECHO_BATCH_LIMIT" if capacity <= 0
-                                                             else "SCOPING_EVIDENCE_ACCESS_LIMIT")
+                                resource = (
+                                    BudgetResource.EVIDENCE_ACCESS if accesses_left <= 0
+                                    else BudgetResource.MODEL_RAW_BYTES
+                                )
+                                evidence_feedback.update(
+                                    code="SKIPPED_BUDGET_EXHAUSTED", resource=resource.value,
+                                )
             message = {
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
@@ -783,15 +877,21 @@ async def investigate_structure(
         }
         rounds_without_discovery = 0 if cognitive_changes else rounds_without_discovery + 1
         progress_snapshot["rounds_without_discovery"] = rounds_without_discovery
-        if new_observations and rounds_without_discovery >= 2:
+        if new_observations or (batch_progress and not cognitive_changes):
             progress_snapshot["guidance"] = (
-                "Review the available material for useful discoveries, or continue "
-                "if another observation can address a remaining gap."
+                "Commit findings from the delivered evidence in your next response. "
+                "You can also request an independent read. Prefer unread_ranges for remaining gaps."
             )
         if access:
             progress_snapshot["remaining_evidence_resources"] = access.remaining()
         no_progress = 0 if batch_progress else no_progress + 1
-        if no_progress >= max_no_progress:
+        if closing_turns >= MAX_CLOSING_TURNS:
+            return None, "SCOPING_CLOSING_LIMIT", calls
+        # A quiet batch can consume the last raw bytes while sending its request.
+        # Keep the first closing turn and one correction within the existing call limit.
+        if closing_turns == 0 and correction_needed and no_progress >= max_no_progress:
+            repair_only = True
+        if no_progress >= max_no_progress and not closing_available():
             return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
