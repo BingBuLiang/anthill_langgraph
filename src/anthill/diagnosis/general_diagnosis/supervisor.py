@@ -7,7 +7,7 @@ from json import dumps, loads
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
-from pydantic_core import PydanticCustomError
+from pydantic_core import PydanticCustomError, to_json
 
 from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.contracts.base import StrictModel
@@ -51,6 +51,11 @@ from anthill.diagnosis.hypothesis_verification.planner import (
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
+TERMINAL_TOOL_GUIDANCE = (
+    "Call one exposed terminal tool. Use abstain when the available assessments "
+    "and configuration grounding cannot support a conclusion."
+)
+
 
 def _compact_verification_feedback(
     feedback: object, applicable: Collection[str] | None = None,
@@ -62,7 +67,8 @@ def _compact_verification_feedback(
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
         "closing_reason", "interaction_error",
         "unresolved_conditions", "limitations", "current_finding_refs", "evidence_reason_codes",
-        "decision_impact", "agent_reported", "cognition_refs",
+        "decision_impact", "agent_reported", "cognition_refs", "goal_analysis",
+        "unresolved_unknown_refs", "reused_goal_ref", "reason_codes",
     })
     result["execution_outcome"] = feedback.execution_outcome
     current = set(feedback.current_assessment_refs)
@@ -800,6 +806,8 @@ class GeneralDiagnosisAgent:
         revise_scope: ReviewScope,
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
+        try_replan: Callable[[ContextPack], bool] = lambda _: False,
+        awaiting_progress_delivery: Callable[[], bool] = lambda: False,
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         load_skill: Callable[[SkillLoadProposal], None] | None = None,
@@ -820,6 +828,11 @@ class GeneralDiagnosisAgent:
             [ConcludeAction | AbstainAction, int, str | None, tuple[str, str], Mapping[str, str]],
             JsonValue | None,
         ] | None = None,
+        review_native_action: Callable[
+            [DiagnosisAction, int, str | None, tuple[str, str]], JsonValue | None
+        ] | None = None,
+        reasoning_receipt: Callable[[], dict[str, JsonValue]] = dict,
+        action_receipt: Callable[[DiagnosisAction], dict[str, JsonValue]] = lambda _: {},
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
@@ -841,6 +854,8 @@ class GeneralDiagnosisAgent:
         closing_after_rejection: str | None = None
         remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
+        replanning = False
+        settle_delivery = False
 
         def reject(
             revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
@@ -873,12 +888,15 @@ class GeneralDiagnosisAgent:
             repeated = prior_repeats >= max_repeats
             remaining = remaining_calls()
             exhausted = repeated or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS
+            recovery_call = replanning or settle_delivery
             closing = (
-                native and exhausted and stop_code is None and remaining is not None
+                native and (exhausted or recovery_call) and stop_code is None
+                and remaining is not None
                 and remaining > 0 and revision + 1 < self._max_turns
             )
             retryable = (
-                not repeated and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
+                not recovery_call and not repeated
+                and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
                 and all(item.get("retryable", True) is not False for item in details)
             )
@@ -892,7 +910,8 @@ class GeneralDiagnosisAgent:
                     0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
                 ) if retryable else 0,
                 "remaining_llm_calls": remaining,
-                **({"closing_reason": "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"} if closing else {}),
+                **({"closing_reason": "NO_PROGRESS" if recovery_call else
+                    "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"} if closing else {}),
                 "detail": list(details),
             }
             if action_blocked and action_kind is not None:
@@ -921,7 +940,7 @@ class GeneralDiagnosisAgent:
             if retryable:
                 return None
             if closing:
-                closing_after_rejection = "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+                closing_after_rejection = str(correction["closing_reason"])
                 return None
             if stop_code is not None:
                 return DiagnosisStop(
@@ -957,6 +976,19 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
+            settle_delivery = (
+                closing_after_rejection is None and stop_code == "NO_PROGRESS"
+                and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
+                and awaiting_progress_delivery()
+            )
+            replanning = (
+                not settle_delivery and closing_after_rejection is None
+                and stop_code == "NO_PROGRESS"
+                and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
+                and try_replan(pack)
+            )
+            if replanning or settle_delivery:
+                stop_code = None
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
             if evidence_feedback is not None:
@@ -978,6 +1010,7 @@ class GeneralDiagnosisAgent:
                         ),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
+                        **({"replanning": True} if replanning else {}),
                         "required_stop": stop_code,
                         "evaluation_context_ref": f"eval:{pack.case_id}",
                         "unavailable_hypothesis_basis": unavailable,
@@ -990,16 +1023,11 @@ class GeneralDiagnosisAgent:
                     }
                 project = getattr(self._model, "project_payload", lambda value: value)
                 managed = getattr(self._model, "manages_model_delivery", False)
-
-                def retry(wire: object, attempt: int) -> object:
-                    delivery.invocation = f"{invocation}:retry:{attempt}"
-                    return wire
+                tools: list[dict] = []
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
                     assert evidence_prepare is not None
                     if isinstance(wire, list):
-                        from pydantic_core import to_json
-
                         tool_payloads = {
                             index: loads(message["content"]) for index, message in enumerate(wire)
                             if message["role"] == "tool"
@@ -1033,16 +1061,54 @@ class GeneralDiagnosisAgent:
                 pool_calls = ()
                 reasoning_call = None
                 receipts = {}
+                calls: list[dict] = []
                 selected_index = 0
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
                     allow_pool_batch=(
                         self._first_action_batch and execute_pool_batch is not None and stop_code is None
                     ),
-                    retry=retry if evidence_prepare is not None else None,
+                    max_retries=0 if replanning or settle_delivery else None,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                 )
+
+                def retry(
+                    wire: object, attempt: int, dispatch: ModelDelivery = delivery,
+                    exposed: list[dict] = tools, base: str = invocation,
+                ) -> object:
+                    nonlocal stop_code
+                    from anthill.diagnosis.general_diagnosis.native_tools import (
+                        diagnosis_native_tools,
+                    )
+
+                    dispatch.invocation = f"{base}:retry:{attempt}"
+                    if not isinstance(wire, list):
+                        return wire
+                    current = loads(wire[-1]["content"])
+                    calls_left = remaining_calls()
+                    current["remaining_llm_calls"] = calls_left
+                    current["remaining_case_seconds"] = remaining_seconds()
+                    availability = (current.get("decision_input") or {}).get(
+                        "action_availability", {},
+                    )
+                    if calls_left is not None and calls_left <= 2 and "VERIFY_OPEN" in availability:
+                        availability["VERIFY_OPEN"]["available"] = False
+                    if calls_left == 1 and stop_code is None:
+                        stop_code = "LLM_LAST_CALL"
+                        dispatch.allow_pool_batch = False
+                        current.update(
+                            final_turn=True, required_stop=stop_code,
+                            execution_phase="TERMINAL_ONLY",
+                            required_next_action=TERMINAL_TOOL_GUIDANCE,
+                        )
+                        current.pop("call_combinations", None)
+                    exposed[:] = diagnosis_native_tools(current)
+                    current["available_tools"] = [tool["function"]["name"] for tool in exposed]
+                    return [*wire[:-1], {**wire[-1], "content": to_json(current).decode()}]
+
+                if evidence_prepare is not None:
+                    delivery.retry = retry
                 if native:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         POOL_BATCH_LIMIT,
@@ -1059,19 +1125,42 @@ class GeneralDiagnosisAgent:
                         if isinstance(inputs, dict) else None
                     )
                     directional = inputs.pop("directional_hva_assessment_ids", ()) if isinstance(inputs, dict) else ()
+                    critiques = (
+                        inputs.pop("verification_goal_critiques", ()) if isinstance(inputs, dict) else ()
+                    )
                     payload["feedback"] = _compact_verification_feedback(
                         payload["feedback"], applicable, directional,
                     )
+                    if isinstance(report := payload["feedback"], dict) and (
+                        matching := [
+                            row for row in critiques if row["goal_id"] == report.get("goal_id")
+                        ]
+                    ):
+                        report["goal_critiques"] = matching
                     _compact_reasoning_graph(payload["context_pack"], payload["feedback"])
-                    from pydantic_core import to_json
-                    tools = diagnosis_native_tools(payload)
+                    tools.extend(diagnosis_native_tools(payload))
                     payload["available_tools"] = [tool["function"]["name"] for tool in tools]
                     payload["execution_phase"] = "TERMINAL_ONLY" if payload["final_turn"] else "INVESTIGATION"
-                    if payload["final_turn"]:
-                        payload["required_next_action"] = (
-                            "Call one exposed terminal tool. Use abstain when the available "
-                            "assessments and configuration grounding cannot support a conclusion."
+                    if not payload["final_turn"]:
+                        payload["call_combinations"] = (
+                            "Use one action. Up to four independent Pool queries may share a "
+                            "response, optionally with one reasoning update. A reasoning update "
+                            "may instead accompany one terminal decision. Physical reads, skills, "
+                            "verification and delegation must each be proposed alone."
+                            if delivery.allow_pool_batch else "Use one tool call per response."
                         )
+                    if replanning:
+                        payload["required_next_action"] = (
+                            "The previous rounds made no observable progress. Choose a different "
+                            "applicable path from decision_input or finish with abstain."
+                        )
+                    if settle_delivery:
+                        payload["required_next_action"] = (
+                            "The prior action is awaiting confirmed delivery. Continue if this "
+                            "request supplies new material. Otherwise use a terminal tool."
+                        )
+                    if payload["final_turn"]:
+                        payload["required_next_action"] = TERMINAL_TOOL_GUIDANCE
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
                     if not managed and delivery.prepare is not None:
@@ -1088,10 +1177,21 @@ class GeneralDiagnosisAgent:
                         rejected_exchange,
                         skipped_native_calls,
                         tool_calls,
+                        tool_failure,
                         tool_result,
                     )
                     calls = tool_calls(message)
                     try:
+                        if settle_delivery and (delivery_stop := required_stop()) is not None:
+                            if any(
+                                call["function"]["name"] not in {"conclude", "abstain"}
+                                for call in calls
+                            ):
+                                raise tool_failure(
+                                    delivery_stop, "tool_calls",
+                                    "Delivery did not restore the investigation.",
+                                )
+                            stop_code = delivery_stop
                         actions = diagnosis_native_actions(
                             calls, tools,
                             audit=lambda data: record_tool_arguments({
@@ -1140,7 +1240,6 @@ class GeneralDiagnosisAgent:
                     ]
                 else:
                     if not managed and delivery.prepare is not None:
-                        from pydantic_core import to_json
                         payload = delivery.prepare(payload, lambda _: True)
                         delivery.dispatch([{"role": "user", "content": to_json(payload)}])
                     turn = await invoke_with_delivery(
@@ -1159,7 +1258,9 @@ class GeneralDiagnosisAgent:
                             "remaining_llm_calls": 0, "detail": list(exc.detail),
                         })
                         return DiagnosisStop(
-                            "LLM_CALL_BUDGET_EXHAUSTED", "No valid terminal tool call before the budget was exhausted.",
+                            ("LLM_CALL_BUDGET_EXHAUSTED"
+                             if stop_code == "LLM_LAST_CALL" else stop_code),
+                            "The terminal response failed admission on the last model call.",
                             interaction_error=exc.code,
                         )
                     admission_feedback = None if native_exchange else f"Correct the previous action. {exc}"
@@ -1189,7 +1290,8 @@ class GeneralDiagnosisAgent:
                     "call_id": call_id, "tool": "submit_reasoning_update",
                     "status": "ADMITTED" if reasoning_issue is None else "REJECTED",
                     "executed": False, "committed": reasoning_issue is None,
-                    **({"local_refs": local_refs} if reasoning_issue is None else {
+                    **({"local_refs": local_refs, **reasoning_receipt()}
+                       if reasoning_issue is None else {
                         "issue": reasoning_issue, "code": reasoning_issue.get("code"),
                     }),
                 }
@@ -1245,12 +1347,17 @@ class GeneralDiagnosisAgent:
                 admission_feedback = review_native_decision(
                     action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]), local_refs,
                 )
+            elif native and review_native_action is not None:
+                admission_feedback = review_native_action(
+                    action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]),
+                )
             else:
                 admission_feedback = review_turn(turn, revision, stop_code)
             if native_exchange and not (reasoning_call is not None and isinstance(action, RecordReasoningAction)):
                 call_id = calls[selected_index]["id"]
                 receipt = {
                     "status": "rejected" if admission_feedback is not None else "admitted",
+                    "executed": False,
                     "committed": admission_feedback is None,
                     "code": admission_feedback.get("code") if isinstance(admission_feedback, dict) else None,
                     **({"issue": admission_feedback} if admission_feedback is not None else {}),
@@ -1376,9 +1483,17 @@ class GeneralDiagnosisAgent:
             elif isinstance(action, AbstainAction):
                 return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
             if native_exchange and reasoning_call is None:
-                from pydantic_core import to_json
                 native_exchange[selected_index + 2]["content"] = to_json({
-                    "status": "admitted", "committed": True,
-                    **({"goal_id": feedback.goal_id} if isinstance(feedback, VerificationReport) else {}),
+                    "status": "admitted", "executed": True, "committed": True,
+                    **action_receipt(action),
+                    **({
+                        "goal_id": feedback.goal_id, "assignment_ref": feedback.assignment_ref,
+                        "status": (
+                            "REUSED" if feedback.reused_goal_ref else feedback.execution_outcome
+                        ),
+                        "executed": not feedback.reused_goal_ref
+                        and not feedback.assignment_ref.startswith("unissued:"),
+                        "code": feedback.stop_reason,
+                    } if isinstance(feedback, VerificationReport) else {}),
                 }).decode()
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

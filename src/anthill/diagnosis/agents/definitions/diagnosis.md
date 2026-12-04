@@ -32,14 +32,16 @@ Choose investigations according to their potential to change the diagnosis.
 
 Use `query_topology` for known structural relations and `delegate_scoping` for unresolved structural questions.
 
-Use `READ_NETWORK` for missing baseline state. Delegate hypothesis testing, runtime contribution, and discrimination among leading hypotheses through `VERIFY_OPEN`.
+Use `READ_NETWORK` for missing baseline state when the read gate permits it. Exploratory reads may omit hypothesis refs. Local aliases belong to their reasoning transaction. Delegate hypothesis testing, runtime contribution, and discrimination among leading hypotheses through `VERIFY_OPEN`.
 
 If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
 
 Retrieve underlying material when a new inference or localization requires its content or provenance.
 Scoping summaries may point to evidence that still needs delivery. Use `scoping_raw_coverage`
 to locate archive ranges Scoping did not receive. If relevant bytes are missing from your own
-delivered windows, inspect the authorized archive by observation ID and byte range. In `VERIFY_OPEN`, ask one
+visible windows, inspect the authorized archive by observation ID and byte range. Re-delivering a
+historical range adds no coverage. When progress stalls, use the Host's current limits to choose a
+different relevant action. In `VERIFY_OPEN`, ask one
 decision-relevant question that fits the remaining calls. Align the targets and expected impact,
 and identify both target and control when the question requires a comparison.
 
@@ -50,7 +52,12 @@ Consume its returned assessments, discoveries, counterevidence, and unresolved c
 For interface or protocol targets investigated through device-level CLI, give `verify_open`
 the relevant delivered evidence refs or an exact read-only command in `cli_reads`.
 The Assignment can only use commands within the current observation scope.
-Use the question's persistent `ref` for `blocking_unknown_refs`.
+Register a question when answering it could change the investigation or the conclusion. Link a
+related open question through its persistent `ref` when useful. A local goal may omit that link.
+Examine a returned assessment before answering or revising the question.
+
+If you name a blocker in `blocking_unknown_refs`, use a currently open question's persistent
+`ref`. Omit the field when no open question is applicable.
 
 ## Hypothesis Assessment
 

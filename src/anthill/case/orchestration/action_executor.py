@@ -33,14 +33,14 @@ class DiagnosisActionExecutor:
     progress: ProgressAndStallTracker
 
     def inspect_evidence(
-        self, action: EvidenceAction, *, tool_call: tuple[str, str] | None = None,
+        self, action: EvidenceAction, *, defer_progress: bool = False,
     ) -> bool:
         session = self.session
         approved, session.pending_access = session.pending_access, None
-        if session.access is None or approved != action:
+        if session.access is None or approved is None or approved[0] != action:
             raise ContractViolation("EVIDENCE_ACCESS_TURN_NOT_COMMITTED")
-        new_material = session.access.execute(action, tool_call=tool_call)
-        if tool_call is not None:
+        new_material = session.access.execute(action, tool_call=approved[1])
+        if defer_progress:
             # The caller settles progress after all independent items have run.
             return new_material
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
@@ -48,12 +48,11 @@ class DiagnosisActionExecutor:
                 action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
             )
             new_material = False
-        elif new_material and session.access.has_pending_raw:
-            self.progress.pending_evidence_progress = True
-            return new_material
         elif new_material:
-            self.progress.consecutive_stalls = 0
-        self.progress.record_progress(outcome="EVIDENCE_ACCESS", new_material=new_material)
+            self.progress.pending_evidence_progress = True
+            self.progress.pending_metadata_delivery = not session.access.has_pending_raw
+            return new_material
+        self.progress.record_progress(outcome="EVIDENCE_ACCESS")
         return new_material
 
     def execute_load_skill(self, proposal: SkillLoadProposal) -> None:
@@ -61,16 +60,12 @@ class DiagnosisActionExecutor:
         approved, session.pending_skill_load = session.pending_skill_load, None
         if approved != proposal:
             raise ContractViolation("SKILL_LOAD_TURN_NOT_COMMITTED")
-        before = {
-            session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]
-        }
+        before = session.skill_state.knowledge_refs()
         status = session.load_skill(
             proposal, session.skill_state, session.known_hypotheses, "diagnosis.general"
         )
-        after = {
-            session.skill_state.canonical_ref(item) for item in session.skill_state.slices()[0]
-        }
-        self.progress.record_progress(outcome=f"SKILL_{status}", new_material=bool(after - before))
+        after = session.skill_state.knowledge_refs()
+        self.progress.record_progress(outcome=f"SKILL_{status}", new_skill_context=bool(after - before))
 
     async def review_scope(self, proposal: ReviseScopeAction | ScopeExpansionRequest) -> str:
         session = self.session

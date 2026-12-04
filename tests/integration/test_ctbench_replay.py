@@ -5,7 +5,7 @@ import pytest
 
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import (
     CONFIG_CAPTURE,
@@ -79,6 +79,7 @@ async def test_q37_replay_uses_selected_question_for_inventory_and_capture():
     ))
     assert observation.status == ObservationStatus.SUCCEEDED
     assert observation.payload["platform"] == "ctbench-ip"
+    assert "command_family" not in observation.payload
 
 
 def test_ctbench_denial_returns_the_target_device_command_catalog() -> None:
@@ -120,9 +121,11 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
     assert observation.normalization_status == "UNSUPPORTED"
     if mismatched:
         assert observation.status == ObservationStatus.FAILED
+        assert "command_family" not in observation.payload
         assert not observation.raw_output_refs
     else:
         assert observation.status == ObservationStatus.SUCCEEDED
+        assert observation.payload["command_family"] == STATIC_REPLAY_CONFIGURATION
         assert observation.payload["source_command"] == CONFIG_CAPTURE
         assert observation.payload["capture_projection"] == {
             "interface": "Vlanif120", "start_line": 3, "end_line": 5,

@@ -27,7 +27,7 @@ from gda_fixtures import validate_scripted_turn
 from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 
-from anthill.case.application import VerificationCaseApplication
+from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -1247,6 +1247,10 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
         environment=environment,
         domain_store=store,
         model_factory=lambda _: Model(),
+        quotas=(
+            {**DEFAULT_QUOTAS, BudgetResource.NETWORK_READ: 0}
+            if force_no_progress else DEFAULT_QUOTAS
+        ),
     )
     outcome = await app.start(
         StartDiagnosisCommand(

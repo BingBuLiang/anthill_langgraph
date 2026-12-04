@@ -302,8 +302,18 @@ def finalize_diagnosis(
         if session.approved_turn and isinstance(session.approved_turn.action, AbstainAction)
         else tuple(sorted(fallback_blockers))
     )
+    terminal_action = (
+        session.approved_turn.action.kind
+        if session.approved_turn
+        and isinstance(session.approved_turn.action, (AbstainAction, ConcludeAction))
+        else None
+    )
+    system_stop_code = stop.code if stop.code not in {"ABSTAIN", "CONCLUDE"} else None
     partial: dict[str, JsonValue] = {
         "stop_code": stop.code,
+        "system_stop_code": system_stop_code,
+        "terminal_action": terminal_action,
+        "interaction_error": stop.interaction_error,
         "decision_stop_code": (
             stop.code
             if session.approved_turn
@@ -326,6 +336,11 @@ def finalize_diagnosis(
             list[JsonValue],
             [item.model_dump(mode="json") for item in _l5_input.unresolved_critical_unknowns],
         ),
+        "unresolved_candidate_preconditions": {
+            item.ref: list(item.unresolved_preconditions)
+            for item in _final_epistemic.hypotheses
+            if item.unresolved_preconditions
+        },
         "blocking_unknown_refs": [ref for ref in blocking_refs],
         "follow_up": (
             session.approved_turn.action.follow_up
@@ -397,12 +412,8 @@ def finalize_diagnosis(
             "reason": stop.reason,
             "status": status.value,
             "stop_code": stop.code,
-            "terminal_action": (
-                session.approved_turn.action.kind
-                if session.approved_turn and isinstance(
-                    session.approved_turn.action, (AbstainAction, ConcludeAction)
-                ) else None
-            ),
+            "terminal_action": terminal_action,
+            "system_stop_code": system_stop_code,
             **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
             **({"interaction_error": stop.interaction_error} if stop.interaction_error else {}),
             "partial_diagnosis": partial if status is not CaseStatus.COMPLETED else None,

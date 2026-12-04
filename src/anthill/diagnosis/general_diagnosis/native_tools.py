@@ -95,13 +95,22 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
         names.difference_update({"verify_open", "verify_formal"})
     operations = payload.get("context_pack", {}).get("task_constraints", {}).get("allowed_operations", ())
+    pool = payload.get("context_pack", {}).get("evidence_access_options", {})
+    pool_exhausted = (pool.get("remaining") or {}).get("EVIDENCE_ACCESS") == 0
     if READ_CLI not in operations:
         names.discard("read_cli")
+    if pool_exhausted:
+        names.discard("inspect_evidence")
     if availability.get("network_read_unavailable_reason"):
         names.difference_update({"read_network", "read_cli"})
+    if (authorized := availability.get("authorized_network_operations")) is not None:
+        if READ_CLI not in authorized:
+            names.discard("read_cli")
+        if not set(authorized) - {READ_CLI}:
+            names.discard("read_network")
     result = []
     if not payload.get("final_turn"):
-        if payload.get("context_pack", {}).get("evidence_access_options", {}).get("available"):
+        if pool.get("available") and not pool_exhausted:
             result.append(base_native_tool("query_topology"))
     for name, model in _ACTIONS.items():
         if name not in names:
@@ -115,6 +124,10 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = _strip_descriptions(compact_schema(action_schema))
+        if model is AbstainAction and payload.get("final_turn") and not (
+            decision.get("investigation_focus", {}).get("open_question_refs")
+        ):
+            parameters["properties"].pop("blocking_unknown_refs", None)
         if model is SubmitReasoningUpdate:
             parameters["anyOf"] = [
                 {"required": [field], "properties": {field: {"minItems": 1}}}

@@ -48,6 +48,8 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     ContractViolation,
+    PermissionDenied,
+    UnsupportedCapability,
 )
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
@@ -58,7 +60,7 @@ from anthill.contracts.goals import (
     GoalAssessment,
     VerificationAssignment,
 )
-from anthill.contracts.network import READ_CLI
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
@@ -1356,6 +1358,19 @@ class DiagnosisContextProjector:
             decision.pop(field, None)
         records, _ = self.assessment_records(session.completed_assessments.values())
         decision["current_hva_assessment_ids"] = sorted(records)
+        decision["verification_goal_critiques"] = [
+            {"goal_id": checkpoint.assignment.goal.goal_id, "ref": row.ref,
+             "kind": row.goal_critique, "statement": row.statement}
+            for checkpoint in session.epistemic_commits[-8:]
+            if checkpoint.termination == "REPORTED" and checkpoint.epochs == session.epochs
+            and checkpoint.task == session.case.task
+            and checkpoint.context.scope_revision == session.scope.revision
+            and (report := session.completed_reports.get(checkpoint.assignment.goal.goal_id))
+            and report.agent_reported and not report.interaction_error
+            for row in checkpoint.cognition
+            if row.ref in report.cognition_refs
+            and row.goal_critique is not None and not row.withdrawn
+        ][-8:]
         material = self.shared_claim_material(context) if records else {}
         decision["directional_hva_assessment_ids"] = sorted(material)
         decision["conclusion_readiness"] = {}
@@ -1453,49 +1468,173 @@ class DiagnosisContextProjector:
                 "alternative_targets": list[JsonValue](self.progress.stall_alternatives()),
                 "next_step": self.progress.stall_guidance(),
             }
-        allowed_reads = sorted(
+        decision["action_availability"] = self.action_availability(context)
+        decision["investigation_progress"] = {
+            "consecutive_no_progress": self.progress.no_progress,
+            "last_round": self.progress.last_round,
+            "replanning_used": self.progress.replanning_used,
+            "awaiting_evidence_confirmation": self.progress.pending_evidence_progress,
+            **({
+                "conditional_paths": self.replanning_paths(context),
+                "guidance": (
+                    "The last completed round added none of the tracked changes. "
+                    "An OK archive reply may only reproduce confirmed material."
+                    if self.progress.no_progress == 1 else
+                    "Repeated rounds have added no observations, coverage, committed knowledge "
+                    "or verification feedback. Use a different applicable path or abstain."
+                ),
+            } if self.progress.no_progress else {}),
+        }
+        return decision
+
+    def action_availability(self, context: ContextPack) -> dict[str, JsonValue]:
+        session = self.session
+        state = context.epistemic_state
+        allowed_reads = (
             session.case.task.allowed_operations
             & (session.capabilities.operations | {READ_CLI}) - session.case.task.denied_operations
         )
+        adapter = getattr(self.probe_gw, "_adapter", None)
+        if (supported := getattr(adapter, "supported_operations", None)) is not None:
+            allowed_reads &= supported
+        verification_devices = sorted(
+            set(context.investigation_scope.observation_targets)
+            & session.case.task.readable_devices - session.case.task.denied_read_devices
+        )
         read_unavailable = (
             "GDA_READS_AWAIT_FIRST_HANDOFF"
-            if session.gda_read_gate_blocked(session.epistemic.summary().hypotheses)
+            if session.gda_read_gate_blocked(state.hypotheses)
             else "RAW_OUTPUT_ARCHIVE_FAILED"
             if session.archive_failed
             else "NETWORK_READ_BUDGET_EXHAUSTED"
             if session.budget.available(BudgetResource.NETWORK_READ) == 0
             else "NO_AUTHORIZED_READ_OPERATION"
-            if not allowed_reads
+            if not allowed_reads or not verification_devices
             else None
         )
-        verification_devices = sorted(
-            set(context.investigation_scope.observation_targets)
-            & session.case.task.readable_devices - session.case.task.denied_read_devices
-        )
-        decision["action_availability"] = {
+        availability: dict[str, JsonValue] = {
             "VERIFY_OPEN": {
                 "available": bool(
                     verification_devices
                     and not session.archive_failed
                     and session.budget.available(BudgetResource.LLM_CALL) > 2
                 ),
-                "target_devices": verification_devices,
+                "target_devices": list[JsonValue](verification_devices),
             },
-            **({"read_gate_guidance": {
-                "hypothesis_refs": [row.ref for row in context.epistemic_state.hypotheses],
-                "open_question_refs": [row.ref for row in questions if row.disposition == "OPEN"],
-                "next_step": (
-                    "Physical reads await a completed HVA handoff. Use admitted hypotheses and "
-                    "an optional open question in verify_open. Cite current source refs or request "
-                    "an exact authorized CLI read. Existing Pool evidence and skills remain "
-                    "available."
-                ),
-            }} if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF" else {}),
-            "authorized_network_operations": allowed_reads if read_unavailable is None else [],
+            "verification_request_guidance": (
+                "Use authorized material or an executable collection path. "
+                "A local goal may omit question_ref."
+            ),
+            "authorized_network_operations": list[JsonValue](sorted(allowed_reads))
+            if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
             "remaining_network_reads": session.budget.available(BudgetResource.NETWORK_READ),
             "remaining_formal_verification_steps": session.budget.available(
                 BudgetResource.VERIFY_STEP
             ),
         }
-        return decision
+        if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF":
+            availability["read_gate_guidance"] = {
+                "hypothesis_refs": [
+                    row.ref for row in state.hypotheses
+                    if row.assessment not in {"REFUTED", "RETIRED"}
+                    and row.investigation_priority != "STOPPED"
+                ],
+                "open_question_refs": [
+                    row.ref for row in state.critical_unknowns if row.disposition == "OPEN"
+                ][:8],
+                "next_step": (
+                    "GDA physical reads, including delegated Scoping reads, await a valid HVA "
+                    "handoff. Propose verify_open with a concrete target and authorized material "
+                    "or collection needs. A local goal may omit question_ref. Pool queries, "
+                    "reasoning revisions and abstain remain available."
+                ),
+            }
+        return availability
+
+    def replanning_paths(self, context: ContextPack) -> list[str]:
+        """Find concrete starting points for another decision using current authority."""
+        session = self.session
+        if self.progress.hard_stop() or session.read_seconds() <= 0:
+            return []
+        paths = []
+        material = any(
+            row.active and row.epoch_match is EpochMatch.MATCH
+            and row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS}
+            for row in context.evidence_summary
+        ) or any(
+            row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
+            for row in context.finding_summary
+        )
+        finding_refs = frozenset(row.finding.finding_id for row in context.finding_summary)
+        delivered = any(self.question_basis_is_current(ref, finding_refs)
+                        for ref in session.delivered_question_basis)
+        access = session.access
+        if material or delivered or (access is not None and access.delivered_windows()):
+            paths.append("Revise reasoning using applicable delivered evidence or assessments.")
+        archive = False
+        if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) > 0:
+            for row in context.observation_summary:
+                coverage = access.stdout_coverage(row.observation_id)
+                if (
+                    coverage is None or not access.raw_turn_capacity()
+                    or 2 * coverage["captured_bytes"]
+                    > access.available(BudgetResource.ARCHIVE_SCAN_BYTES)
+                ):
+                    continue
+                archive = True
+                if coverage["unread_ranges"]:
+                    paths.append("Inspect a relevant uncovered range of an authorized archive.")
+                    break
+        collection = self._recovery_can_collect(context)
+        if collection and not session.gda_read_gate_blocked(context.epistemic_state.hypotheses):
+            paths.append("Collect a different authorized observation.")
+        if (
+            (material or archive or collection)
+            and session.budget.available(BudgetResource.LLM_CALL) > 2
+            and set(context.investigation_scope.observation_targets)
+            & session.case.task.readable_devices - session.case.task.denied_read_devices
+        ):
+            paths.append("Propose a scoped verify_open goal if an authorized HVA path applies.")
+        return paths
+
+    def _recovery_can_collect(self, context: ContextPack) -> bool:
+        session = self.session
+        task = session.case.task
+        if session.budget.available(BudgetResource.NETWORK_READ) == 0:
+            return False
+        devices = (session.scope.observation_targets & task.readable_devices
+                   & session.inventory.devices) - task.denied_read_devices
+        if alternatives := self.progress.stall_alternatives():
+            devices &= set(alternatives)
+        allowed = task.allowed_operations - task.denied_operations
+        adapter = getattr(self.probe_gw, "_adapter", None)
+        if (supported := getattr(adapter, "supported_operations", None)) is not None:
+            allowed &= supported
+        structured = (allowed & session.capabilities.operations) - {READ_CLI}
+        if any(
+            context.device_capabilities.get(device, {}).get(operation) != "UNSUPPORTED"
+            for device in devices for operation in structured
+        ):
+            return True
+        if READ_CLI not in allowed:
+            return False
+        replay = "static_replay" in context.authorized_investigation
+        observed = {
+            (row.device, row.request.args.get("command"))
+            for row in session.committed_observations
+            if row.request is not None and row.operation == READ_CLI
+        } if replay else set()
+        for device in sorted(devices):
+            for command in self.probe_gw.cli_command_examples(device):
+                if (device, command) in observed:
+                    continue
+                try:
+                    self.probe_gw.admit_cli_request(ReadRequest(
+                        request_id="recovery-path-check", case_id=session.case.case_id,
+                        device=device, operation=READ_CLI, args={"command": command},
+                    ))
+                except (PermissionDenied, ContractViolation, UnsupportedCapability):
+                    continue
+                return True
+        return False

@@ -193,6 +193,13 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
                 "verification_scope": "FULL_MECHANISM" if full else "PREMISE_ONLY",
                 "targets": [{"device": "CE"}], "evidence_refs": [evidence],
             })
+        if mode == "critique":
+            report = payload["feedback"]
+            [critique] = report["goal_critiques"]
+            assert critique["goal_id"] == report["goal_id"]
+            assert critique["kind"] == "GOAL_PREMISE_INVALID"
+            assert critique["ref"] in report["cognition_refs"]
+            assert critique["statement"] == "The assumed permit action is absent."
         return tools_reply("abstain", {"reason": "End the synthetic fixture."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, config=config)

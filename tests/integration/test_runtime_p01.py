@@ -1351,11 +1351,12 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED
-    assert calls == 6
+    assert calls == 7
+    assert len(events(result, "diagnosis_replanning")) == 1
     assert events(result, "diagnosis_stopped")[-1]["stop_code"] == "NO_PROGRESS"
     assert [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")] == [24]
     assert [row["status"] for row in events(result, "evidence_access")] == [
-        "OK", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT",
+        "OK", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "ALREADY_IN_CONTEXT", "OK",
     ]
     assert len(events(result, "evidence_windows_carried")) == 2
     raw_sends = events(result, "evidence_working_set_dispatched")
@@ -1382,8 +1383,9 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     if mode == "hard":
         inspect = DiagnosisActionExecutor.inspect_evidence
 
-        def exhaust_pivots(executor, action, *, tool_call=None):
-            material = inspect(executor, action, tool_call=tool_call)
+        def exhaust_pivots(executor, action, *, defer_progress=False):
+            _, tool_call = executor.session.pending_access
+            material = inspect(executor, action, defer_progress=defer_progress)
             if tool_call is not None and tool_call[1] == "call-0":
                 quota = {BudgetResource.SCOPE_PIVOT: executor.session.budget.available(
                     BudgetResource.SCOPE_PIVOT,
@@ -1629,8 +1631,9 @@ async def test_p1a_pool_batch_context_change_and_cancel(tmp_path, monkeypatch, m
     initial = DiagnosisActionExecutor.inspect_evidence
 
     if mode in {"scope", "epoch"}:
-        def external_change(executor, action, *, tool_call=None):
-            value = initial(executor, action, tool_call=tool_call)
+        def external_change(executor, action, *, defer_progress=False):
+            _, tool_call = executor.session.pending_access
+            value = initial(executor, action, defer_progress=defer_progress)
             if tool_call is not None and tool_call[1] == "call-0":
                 session = executor.session
                 if mode == "scope":
@@ -1727,16 +1730,17 @@ async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
 
     result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
-    assert calls == 7
+    assert calls == 8
+    assert len(events(result, "diagnosis_replanning")) == 1
     [stopped] = events(result, "diagnosis_stopped")
     assert stopped["stop_code"] == "NO_PROGRESS"
     progress = [row for row in events(result, "diagnosis_progress") if row["outcome"] == "EVIDENCE_ACCESS"]
-    assert [row["consecutive_no_progress"] for row in progress] == [0, 0, 1, 2, 3]
+    assert [row["consecutive_no_progress"] for row in progress] == [0, 0, 1, 2, 3, 4]
     coverage = [row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")]
     assert coverage == [24, 12, 0]
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")
-    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 10
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 12
     assert budget.used[BudgetResource.MODEL_RAW_BYTES] == sum(
         row["raw_bytes"] for row in events(result, "evidence_working_set_dispatched")
     )

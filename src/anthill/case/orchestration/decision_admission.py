@@ -27,7 +27,7 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.goals import AssessmentRecord
-from anthill.contracts.network import READ_CLI
+from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
 from anthill.network.capabilities import READ_DEVICE_CONFIG
@@ -181,6 +181,10 @@ def bind_fault_anchor(
 ) -> FaultAnchorBinding:
     """Bind source identity from Evidence already resolved for this diagnosis."""
     if anchor.kind == "CONFIGURATION":
+        replay_config = (
+            source.operation == READ_CLI
+            and source.payload.get("command_family") == STATIC_REPLAY_CONFIGURATION
+        )
         if source.device.casefold() != anchor.device.casefold():
             raise ReferenceIssue(
                 "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH",
@@ -189,10 +193,21 @@ def bind_fault_anchor(
         if not (
             (row.origin is EvidenceOrigin.EXPLICIT_CONFIG and row.source_span is not None)
             or source.operation == READ_DEVICE_CONFIG
+            or replay_config
             or (source.operation == READ_CLI
                 and source.payload.get("command_family") == "running_config_daemon")
         ):
             raise ReferenceIssue("CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence_ref", row.evidence_id)
+        if replay_config:
+            _require(anchor.span_ref, "CONFIGURATION_ANCHOR_SPAN_REQUIRED", f"{field}.span_ref")
+            if isinstance(projection := source.payload.get("capture_projection"), dict):
+                interface = projection.get("interface")
+                if anchor.fault_port is not None:
+                    _require(
+                        isinstance(interface, str)
+                        and interface.casefold() == anchor.fault_port.casefold(),
+                        "CONFIGURATION_ANCHOR_INTERFACE_MISMATCH", f"{field}.fault_port",
+                    )
     span = None
     if anchor.span_ref is not None:
         span_field = f"{field}.span_ref"

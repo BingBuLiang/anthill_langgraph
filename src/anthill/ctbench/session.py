@@ -12,7 +12,7 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.contracts.observations import ArchiveStatus, ObservationRecord, RawOutputRef
 from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
@@ -264,6 +264,10 @@ class CTBenchSession:
             "TIMEOUT": ObservationStatus.TIMED_OUT,
             "PERMISSION_DENIED": ObservationStatus.PERMISSION_DENIED,
         }.get(error, ObservationStatus.FAILED)
+        if status is ObservationStatus.SUCCEEDED and command in {
+            CONFIG_CAPTURE, SCOPED_CONFIG, "show running-config",
+        }:
+            payload["command_family"] = STATIC_REPLAY_CONFIGURATION
         return ObservationRecord(
             observation_id=f"obs:{uuid4()}", request_id=request.request_id, case_id=request.case_id,
             device=request.device, operation=request.operation, status=status, request=request,

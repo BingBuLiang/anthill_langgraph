@@ -132,6 +132,7 @@ def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) 
             kind == "verification_report" and ref in started
             and payload.get("rounds", 0) and not payload.get("interaction_error")
             and payload.get("agent_reported", True) is True
+            and payload.get("execution_outcome") != "FAILED"
         ):
             authority = event.get("epistemic_commit")
             if isinstance(authority, Mapping):
@@ -191,7 +192,7 @@ class DiagnosisSession:
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
-    pending_access: EvidenceAction | None = None
+    pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
     pending_scoping: tuple[ScopingGoal, int, str] | None = None
     question_action: QuestionActionLink | None = None
     latest_question_result: QuestionInvestigationResult | None = None

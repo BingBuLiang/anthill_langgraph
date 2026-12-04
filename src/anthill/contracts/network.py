@@ -5,6 +5,7 @@ from pydantic import Field
 from anthill.contracts.base import StrictModel
 
 READ_CLI = "READ_CLI"
+STATIC_REPLAY_CONFIGURATION = "static_replay_configuration"
 BGP_PRE_POLICY_TABLE = "adj_rib_in_pre_policy"
 
 

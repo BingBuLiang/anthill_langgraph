@@ -94,6 +94,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     RecordReasoningAction,
+    ReviseScopeAction,
     SubmitReasoningUpdate,
     VerifyFormalAction,
     VerifyOpenAction,
@@ -682,9 +683,13 @@ class TurnAdmissionService:
         init=False,
     )
     handoff_states: list[object] = dataclass_field(default_factory=list, init=False)
-    pool_feedback: dict[str, tuple[str, object]] = dataclass_field(default_factory=dict, init=False)
+    pool_feedback: dict[str, tuple[str, object, bool]] = dataclass_field(
+        default_factory=dict, init=False,
+    )
     pool_reasoning_progress: dict[str, set[tuple[object, ...]]] = dataclass_field(default_factory=dict, init=False)
     pending_pool_knowledge: set[tuple[object, ...]] = dataclass_field(default_factory=set, init=False)
+    pending_pool_metadata: set[str] = dataclass_field(default_factory=set, init=False)
+    reasoning_receipt: dict[str, JsonValue] = dataclass_field(default_factory=dict, init=False)
     processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
 
     def accept_question_dispositions(
@@ -1002,6 +1007,7 @@ class TurnAdmissionService:
         tool_call: tuple[str, str], *, defer_progress: bool,
     ) -> tuple[dict[str, str], JsonValue | None]:
         session = self.session
+        self.reasoning_receipt = {}
         for event in reversed(session.trace.events):
             payload = event["payload"]
             if (
@@ -1009,6 +1015,9 @@ class TurnAdmissionService:
                 and (payload.get("invocation"), payload.get("tool_call_id")) == tool_call
                 and "local_refs" in payload
             ):
+                receipt = payload.get("reasoning_receipt")
+                if isinstance(receipt, dict):
+                    self.reasoning_receipt = dict(receipt)
                 return dict(payload["local_refs"]), None
 
         session.refresh_projection_evidence()
@@ -1086,6 +1095,21 @@ class TurnAdmissionService:
                     return issue
         except ContractViolation as exc:
             return self._reasoning_rejection(exc, revision, tool_call)
+        return self.review_turn(action, revision, required_stop, tool_call=tool_call)
+
+    def review_native_action(
+        self, action: DiagnosisAction, revision: int, required_stop: str | None,
+        tool_call: tuple[str, str],
+    ) -> JsonValue | None:
+        if isinstance(action, (
+            ReadNetworkDiagnosisAction, ReadCliDiagnosisAction, InspectEvidenceDiagnosisAction,
+            LoadSkillDiagnosisAction, ReviseScopeAction,
+        )):
+            self.session.refresh_projection_evidence()
+            try:
+                self._require_response_snapshot()
+            except ContractViolation as exc:
+                return self._reasoning_rejection(exc, revision, tool_call)
         return self.review_turn(action, revision, required_stop, tool_call=tool_call)
 
     def review_turn(
@@ -1233,6 +1257,11 @@ class TurnAdmissionService:
                 } | {row.ref for row in turn.critical_unknowns}
                 if action.question_ref is not None and action.question_ref not in unknowns:
                     raise ContractViolation(f"UNKNOWN_VERIFICATION_QUESTION: {action.question_ref}")
+                if action.question_ref is not None and action.question_ref not in {
+                    row.ref for row in context.epistemic_state.critical_unknowns
+                    if row.disposition == "OPEN"
+                } | {row.ref for row in turn.critical_unknowns}:
+                    raise ContractViolation("STALE_VERIFICATION_QUESTION")
                 evidence = tuple(
                     row.evidence_id
                     for row in proposal_context.evidence_summary
@@ -1305,6 +1334,7 @@ class TurnAdmissionService:
                 "code": reason.partition(":")[0],
                 "field_path": {
                     "UNKNOWN_VERIFICATION_QUESTION": "action.question_ref",
+                    "STALE_VERIFICATION_QUESTION": "action.question_ref",
                     "UNKNOWN_VERIFICATION_HYPOTHESIS": "action.hypothesis_refs",
                 }.get(reason.partition(":")[0], "hypotheses"),
                 "reason": reason,
@@ -1313,6 +1343,14 @@ class TurnAdmissionService:
                 **(exc.feedback if isinstance(exc, _HypothesisUpdateViolation) else {}),
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
+            if feedback["code"] in {"UNKNOWN_VERIFICATION_QUESTION", "STALE_VERIFICATION_QUESTION"}:
+                feedback["available_question_refs"] = list[JsonValue](sorted(
+                    row.ref for row in context.epistemic_state.critical_unknowns
+                    if row.disposition == "OPEN"
+                )[:8])
+                feedback["next_step"] = (
+                    "Choose a related open question or omit question_ref."
+                )
             session.trace.append(
                 "diagnosis_turn_rejected",
                 {
@@ -1465,6 +1503,15 @@ class TurnAdmissionService:
                     and projected.interpretation_history == session.epistemic.interpretation_history
                     and not disposition_result_refs
                 )
+                if local_refs is not None:
+                    self.reasoning_receipt = {"changed": not no_change}
+                    before_gate = session.gda_read_gate_blocked(context.epistemic_state.hypotheses)
+                    if before_gate != session.gda_read_gate_blocked(state.hypotheses):
+                        availability = self.projector.action_availability(
+                            context.model_copy(update={"epistemic_state": state}),
+                        )
+                        self.reasoning_receipt["capability_change"] = availability
+                    payload["reasoning_receipt"] = self.reasoning_receipt
                 if isinstance(
                     action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)
                 ):
@@ -1766,6 +1813,24 @@ class TurnAdmissionService:
                     feedback.update(cli_issue)
                 if isinstance(exc, ReferenceIssue):
                     feedback.update(exc.feedback())
+                if feedback["code"] == "DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS":
+                    exploratory = not any(
+                        row.assessment not in {"REFUTED", "RETIRED"}
+                        for row in session.epistemic.summary().hypotheses
+                    )
+                    feedback.update(
+                        field_path="hypothesis_refs",
+                        available_hypothesis_refs=list[JsonValue](sorted(projected.hypothesis_refs)[:8]),
+                        can_omit_hypothesis_refs=exploratory,
+                        next_step=(
+                            "Local aliases belong to their reasoning transaction. "
+                            "A permitted exploratory read may omit hypothesis_refs. Committing an "
+                            "active hypothesis can restrict reads until a valid HVA handoff. "
+                            "Use its persisted refs in a separate verify_open request if appropriate."
+                            if exploratory else
+                            "Use persisted hypothesis refs. Local aliases belong to their transaction."
+                        ),
+                    )
                 if activity is not None and feedback["code"] in {
                     "READ_NOT_AUTHORIZED",
                     "PERMISSION_DENIED",
@@ -1869,17 +1934,17 @@ class TurnAdmissionService:
         if not no_change:
             session.latest_question_result = None
         session.pending_access = (
-            action.request if isinstance(action, InspectEvidenceDiagnosisAction) else None
+            (action.request, tool_call) if isinstance(action, InspectEvidenceDiagnosisAction) else None
         )
         session.pending_skill_load = (
             action.request if isinstance(action, LoadSkillDiagnosisAction) else None
         )
         # L4-P1：受理即写入持久认识状态（假设快照 + 关键未知生命周期）。
-        before = session.epistemic.summary()
+        before = session.epistemic
         session.epistemic = projected
         if isinstance(action, RecordReasoningAction):
             knowledge = set() if no_change else self.progress.committed_revisions(
-                before, projected.summary(),
+                before.summary(), projected.summary(), projected.interpretations(),
             )
             if defer_progress:
                 assert tool_call is not None
@@ -1969,13 +2034,13 @@ class TurnAdmissionService:
             for ref in (event["payload"].get("local_refs") or {}).values()
         }
         hard_stop = None
-        has_new_material = has_pending_coverage = False
+        has_pending_coverage = False
         empty_search = None
         ran_query = False
         results: list[dict] = []
         for (call_id, name, action), known_cursor in zip(calls, known_cursors, strict=True):
             item = {"call_id": call_id, "tool": name, "executed": False}
-            hard_stop = hard_stop or self.progress.required_stop()
+            hard_stop = hard_stop or self.progress.hard_stop()
             if session.read_seconds() <= 0:
                 hard_stop = "LLM_CASE_DEADLINE"
             if hard_stop is None:
@@ -2015,36 +2080,33 @@ class TurnAdmissionService:
             expected_revision += 1
             ran_query = True
             assert access is not None
-            new_material = executor.inspect_evidence(action.request, tool_call=(invocation, call_id))
+            new_material = executor.inspect_evidence(action.request, defer_progress=True)
             if access.exhausted_empty_search:
                 empty_search = action.request.root.model_dump(mode="json", exclude_none=True)
                 new_material = False
             if new_material:
-                if access.has_pending_raw:
-                    has_pending_coverage = True
-                else:
-                    has_new_material = True
+                has_pending_coverage = True
+                if not access.has_pending_raw:
+                    self.pending_pool_metadata.add(call_id)
             state = access.detach_feedback()
             assert state is not None
-            self.pool_feedback[call_id] = invocation, state
+            self.pool_feedback[call_id] = invocation, state, new_material
             status = state[0]["status"]
             results.append({
                 **item, "status": status, "executed": status != "REJECTED",
                 "access_attempted": True,
                 **({"code": state[0]["code"]} if status == "REJECTED" else {}),
             })
-        if has_new_material:
-            self.progress.consecutive_stalls = 0
-        elif empty_search is not None:
+        if not has_pending_coverage and empty_search is not None:
             self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
         knowledge = self.pool_reasoning_progress.pop(invocation, None)
-        if has_pending_coverage and not has_new_material:
+        if has_pending_coverage:
             self.pending_pool_knowledge = knowledge or set()
             self.progress.pending_evidence_progress = True
         elif ran_query or knowledge is not None:
             self.progress.record_progress(
                 outcome="EVIDENCE_ACCESS" if ran_query else "SUBMIT_REASONING_UPDATE",
-                new_material=has_new_material, committed_knowledge=knowledge,
+                committed_knowledge=knowledge,
             )
         return results
 
@@ -2086,25 +2148,42 @@ class TurnAdmissionService:
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
         delivered_feedback = [feedback]
         if session.access is not None:
+            first_event = len(session.trace.events)
             new_refs = list(session.access.delivered(feedback, invocation))
+            metadata_delivered = (
+                self.progress.pending_metadata_delivery and isinstance(feedback, dict)
+                and feedback.get("status") in {"OK", "PARTIAL"}
+            )
             for result in tool_results:
                 if (binding := self.pool_feedback.get(result.get("call_id"))) is not None:
-                    _, state = binding
+                    _, state, _ = binding
                     sent = result.get("evidence_access_feedback")
                     if isinstance(sent, dict):
                         refs, inspected = session.access.deliver_detached(state, invocation, sent=sent)
                         new_refs.extend(refs)
                         delivered_feedback.append(sent)
+                        if result.get("call_id") in self.pending_pool_metadata:
+                            metadata_delivered |= sent.get("status") in {"OK", "PARTIAL"}
                         if inspected is not None:
                             session.delivered_question_basis.add(inspected)
             self.pool_feedback.clear()
+            self.pending_pool_metadata.clear()
             if self.progress.pending_evidence_progress:
                 self.progress.pending_evidence_progress = False
-                if new_refs:
+                self.progress.pending_metadata_delivery = False
+                if new_refs or metadata_delivered:
                     self.progress.consecutive_stalls = 0
                 self.progress.record_progress(
-                    outcome="EVIDENCE_ACCESS", new_material=bool(new_refs),
+                    outcome="EVIDENCE_ACCESS", new_material=bool(new_refs) or metadata_delivered,
                     committed_knowledge=self.pending_pool_knowledge,
+                    confirmed_coverage_bytes=sum(
+                        amount
+                        for event in session.trace.events[first_event:]
+                        if event["kind"] == "evidence_window_delivered"
+                        and isinstance(row := event["payload"], dict)
+                        and row.get("epoch_match") == "MATCH"
+                        and isinstance(amount := row.get("new_coverage_bytes"), int)
+                    ),
                 )
                 self.pending_pool_knowledge.clear()
             if ref := session.access.delivered_inspected_evidence(feedback):
@@ -2118,6 +2197,7 @@ class TurnAdmissionService:
                             for window in item.get("windows", [])),
             ])
             self.handoff_states.clear()
+        self.progress.round_invocation = invocation
         session.delivered_structure.update(
             row["ref"]
             for item in delivered_feedback
@@ -2251,6 +2331,19 @@ class TurnAdmissionService:
         access = self.session.access
         return access.take_feedback(consume=False) if access is not None else None
 
+    def action_receipt(self, action: DiagnosisAction) -> dict[str, JsonValue]:
+        if isinstance(action, InspectEvidenceDiagnosisAction):
+            feedback = self.take_general_evidence() or {}
+            status = feedback.get("status", "UNAVAILABLE")
+            return {"execution_status": status, "executed": status != "REJECTED",
+                    "code": feedback.get("code")}
+        if isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
+            feedback = self.session.read_feedback
+            if feedback is not None:
+                return {"execution_status": feedback.status.value, "executed": not feedback.reused,
+                        "observation_id": feedback.observation_id}
+        return {}
+
     def prepare_general_evidence(
         self, payload: dict, invocation: str, fits: Callable[[dict], bool],
         tool_results: list[dict] | None = None,
@@ -2280,11 +2373,34 @@ class TurnAdmissionService:
             return payload
         wire = dict(payload["context_pack"])
         payload = {**payload, "context_pack": wire}
+        remaining = {
+            resource.value: session.budget.available(resource) for resource in session.budget.limits
+        }
+        call_limit = payload.get("remaining_llm_calls")
+        if isinstance(call_limit, int):
+            calls = min(call_limit, remaining.get("LLM_CALL", call_limit))
+            payload["remaining_llm_calls"] = calls
+            remaining["LLM_CALL"] = max(0, calls - 1)
+        terminal = payload.get("final_turn") is True
+        payload["remaining_after_planned_dispatch"] = remaining
+        access_options = wire.get("evidence_access_options")
+        if isinstance(access_options, dict):
+            wire["evidence_access_options"] = access_options = {
+                **access_options, "raw_window_available_after_dispatch": False,
+            }
+
+        def omit_terminal_replay(result: dict, pending_coverage: bool) -> dict | None:
+            if not terminal or pending_coverage or not result.get("windows"):
+                return None
+            return {"operation": result.get("operation"), "status": "OMITTED",
+                    "code": "TERMINAL_NO_NEW_COVERAGE", "windows": []}
+
         feedback = wire.get("evidence_access_feedback")
         if feedback is not None:
             # Validate the blob and slice even for a first send. The SDK charges the
             # exact surviving projection after checking the whole request size.
-            feedback = access.bound_feedback(
+            omitted = omit_terminal_replay(feedback, self.progress.pending_evidence_progress)
+            feedback = omitted or access.bound_feedback(
                 access.prepare_delivery(feedback, invocation), set(), access.raw_turn_capacity(),
             )
             wire["evidence_access_feedback"] = feedback
@@ -2300,8 +2416,10 @@ class TurnAdmissionService:
         for index, result in enumerate(tool_results or ()):
             if (binding := self.pool_feedback.get(result.get("call_id"))) is None:
                 continue
-            original_invocation, state = binding
-            checked = access.revalidate_detached(state, f"{invocation}:pool:{index}")[0]
+            original_invocation, state, pending_coverage = binding
+            checked = omit_terminal_replay(state[0], pending_coverage) or access.revalidate_detached(
+                state, f"{invocation}:pool:{index}",
+            )[0]
             selected = access.bound_feedback(checked, candidate_seen := seen.copy(), room)
             if selected.get("windows"):
                 selected = {**selected, "windows": [
@@ -2332,7 +2450,7 @@ class TurnAdmissionService:
         windows = []
         self.handoff_states.clear()
         if (
-            (handoff := self.projector.general_scoping) is not None
+            not terminal and (handoff := self.projector.general_scoping) is not None
             and handoff.delegation_id != self.scoping.delivered_scoping_id
         ):
             staged = {
@@ -2341,10 +2459,11 @@ class TurnAdmissionService:
             }
             self._append_handoff_windows(current, windows, room, staged, invocation)
         handoff_projection = {"windows": windows}
-        windows = [*windows, *access.carried_windows(
-            feedback, priority=priority, tool_feedback=[*batch_feedback, handoff_projection],
-            reserve=MAX_WINDOW_BYTES, carry_rounds=AUTO_CARRY_CONFIRMED_ROUNDS,
-        )]
+        if not terminal:
+            windows = [*windows, *access.carried_windows(
+                feedback, priority=priority, tool_feedback=[*batch_feedback, handoff_projection],
+                reserve=MAX_WINDOW_BYTES, carry_rounds=AUTO_CARRY_CONFIRMED_ROUNDS,
+            )]
         if windows:
             payload["previously_delivered_windows"] = windows
             while windows and not fits(payload):
@@ -2355,15 +2474,54 @@ class TurnAdmissionService:
                 })
             if not windows:
                 del payload["previously_delivered_windows"]
-        visible = {
-            "receipt:" + window["receipt_id"]
+        projected = [
+            window
             for row in (feedback or {}, *batch_feedback, {"windows": windows})
             for window in row.get("windows", []) if isinstance(window.get("receipt_id"), str)
-        }
+        ]
+        visible = {"receipt:" + window["receipt_id"] for window in projected}
         for row in (feedback or {}, *batch_feedback):
             if row.get("status") == "ALREADY_IN_CONTEXT":
                 row["not_reprojected"] = not set(row["receipt_refs"]) <= visible
+            if bounds := row.get("requested_range"):
+                start, end = bounds
+                ranges = access.merge_ranges([
+                    (max(start, window["start_byte"]), min(end, window["end_byte"]))
+                    for window in projected
+                    if window["observation_id"] == row.get("observation_id")
+                    and window["stream"] == row.get("stream")
+                    and window["start_byte"] < end and window["end_byte"] > start
+                ])
+                row["ranges_in_this_request"] = ranges
+                row["next_delivery"] = (
+                    "PENDING_REQUEST_CONFIRMATION" if ranges else "NO_NEW_WINDOW_SCHEDULED"
+                )
+        raw_cost = sum(
+            access.projection_bytes(row) for row in (feedback, *batch_feedback, {"windows": windows})
+        )
+        remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
+        remaining["MODEL_RAW_BYTES"] -= raw_cost
+        if isinstance(access_options, dict):
+            access_options["raw_window_available_after_dispatch"] = (
+                not terminal and session.allow_model_raw_output and all(
+                    remaining[resource.value] > 0 for resource in (
+                        BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES,
+                        BudgetResource.EVIDENCE_ACCESS,
+                    )
+                )
+            )
         return payload
+
+    def settle_unconfirmed_progress(self) -> None:
+        if self.progress.pending_evidence_progress:
+            self.progress.pending_evidence_progress = False
+            self.progress.pending_metadata_delivery = False
+            self.progress.record_progress(
+                outcome="EVIDENCE_DELIVERY_UNCONFIRMED",
+                committed_knowledge=self.pending_pool_knowledge,
+            )
+            self.pending_pool_knowledge.clear()
+            self.pending_pool_metadata.clear()
 
     def _append_handoff_windows(
         self, context: ContextPack, windows: list[dict], room: int, staged: set[str], invocation: str,
@@ -2411,6 +2569,7 @@ class TurnAdmissionService:
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
     ) -> None:
         access = self.session.access
+        self.session.require_current_model_context()
         if access is not None:
             access.dispatch_working_set(
                 invocation, payload["context_pack"].get("evidence_access_feedback"),
@@ -2420,6 +2579,21 @@ class TurnAdmissionService:
                     if isinstance(row.get("evidence_access_feedback"), dict)
                 ],
             )
+        self.session.trace.append("diagnosis_action_space_dispatched", {
+            "invocation": invocation,
+            "tools": payload.get("available_tools", []),
+            "combinations": payload.get("call_combinations"),
+            "required_stop": payload.get("required_stop"),
+            "action_availability": (payload.get("decision_input") or {}).get("action_availability"),
+            "planned_remaining": payload.get("remaining_after_planned_dispatch"),
+            "actual_remaining": {
+                resource.value: self.session.budget.available(resource)
+                for resource in self.session.budget.limits
+            },
+        })
+        if payload.get("replanning"):
+            progress = payload["decision_input"]["investigation_progress"]
+            self.progress.begin_replanning(progress["conditional_paths"], invocation)
 
     def record_correction(self, payload: dict[str, JsonValue]) -> None:
         session = self.session

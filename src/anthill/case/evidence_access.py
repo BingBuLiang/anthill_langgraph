@@ -833,6 +833,16 @@ class EvidenceAccess:
         return spans, self._range_gaps(bounds, spans)
 
     @staticmethod
+    def merge_ranges(ranges: Collection[tuple[int, int]]) -> list[list[int]]:
+        merged: list[list[int]] = []
+        for start, end in sorted(ranges):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(end, merged[-1][1])
+            else:
+                merged.append([start, end])
+        return merged
+
+    @staticmethod
     def _range_gaps(
         bounds: tuple[int, int], spans: list[tuple[int, int, str]],
     ) -> list[tuple[int, int]]:
@@ -865,7 +875,7 @@ class EvidenceAccess:
                     }, commit=self.persist_budget)
         return {
             "observation_id": row.observation_id, "stream": ref.stream,
-            "visible_ranges": [[left, right] for left, right, _ in spans],
+            "visible_ranges": self.merge_ranges([(left, right) for left, right, _ in spans]),
             "missing_ranges": [list(gap) for gap in missing],
             "receipt_refs": ["receipt:" + identity for _, _, identity in spans],
         }
@@ -1691,12 +1701,14 @@ class EvidenceAccess:
             elif op in _TEXT_OPERATIONS:
                 sources, span, receipt = self._sources(action)
             visible_range = None
+            requested_source = None
             narrowed_range: tuple[int, int] | None = None
             capacity_limit = (
                 MAX_WINDOW_BYTES if raw_capacity is None else min(MAX_WINDOW_BYTES, raw_capacity)
             )
             if sources:
                 source, ref = sources[index]
+                requested_source = source, ref
                 bounds = getattr(inner, "byte_range", None)
                 if prefer_unread and isinstance(inner, InspectMaterialAction):
                     bounds = (span.start_byte, span.end_byte) if span else bounds or (
@@ -1803,6 +1815,22 @@ class EvidenceAccess:
                     details = self._topology(inner, key, offset)
                 if visible_range is not None:
                     details.update(visible_range)
+                if isinstance(inner, ReadEvidenceAction) and inner.byte_range and requested_source:
+                    source, raw = requested_source
+                    bounds = inner.byte_range
+                    historical, unread = self._receipt_coverage(source, raw, bounds)
+                    staged = list(self._pending.values())
+                    details.update(
+                        requested_range=list(bounds),
+                        previously_delivered_ranges=self.merge_ranges([
+                            (left, right) for left, right, _ in historical
+                        ]),
+                        not_yet_confirmed_ranges=[list(gap) for gap in unread],
+                        new_confirmed_coverage_bytes=0,
+                        next_delivery=(
+                            "PENDING_REQUEST_CONFIRMATION" if staged else "NO_NEW_WINDOW_SCHEDULED"
+                        ),
+                    )
                 if (
                     prefer_unread and self._pending and op != "retain"
                     and not getattr(inner, "force_reproject", False)

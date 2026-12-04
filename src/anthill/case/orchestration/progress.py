@@ -32,10 +32,14 @@ class ProgressAndStallTracker:
     consecutive_stalls: int = 0
     no_progress: int = 0
     pending_evidence_progress: bool = False
+    pending_metadata_delivery: bool = False
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
     known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
     known_context: set[tuple[str, str]] = field(default_factory=set)
     known_knowledge: set[tuple[object, ...]] = field(default_factory=set)
+    replanning_used: bool = False
+    round_invocation: str | None = None
+    last_round: dict[str, JsonValue] = field(default_factory=dict)
 
     def stall_scope(self) -> str:
         session = self.session
@@ -163,26 +167,53 @@ class ProgressAndStallTracker:
     @staticmethod
     def committed_revisions(
         before: EpistemicStateSummary, after: EpistemicStateSummary,
+        interpretations: tuple[dict, ...] = (),
     ) -> set[tuple[object, ...]]:
         old_questions = {row.ref: row for row in before.critical_unknowns}
-        return {
-            ("hypothesis_basis", row.ref, ref)
+        old_hypotheses = {row.ref: row for row in before.hypotheses}
+        mechanisms = {row.ref: " ".join(row.mechanism.split()) for row in after.hypotheses}
+        changes: set[tuple[object, ...]] = {
+            ("hypothesis_basis", " ".join(row.mechanism.split()), direction, ref)
             for row in after.hypotheses
-            for item in (*row.supports, *row.conflicts) for ref in item.basis_ids
+            for direction, entries in (("support", row.supports), ("conflict", row.conflicts))
+            for item in entries for ref in item.basis_ids
             if ref not in row.unavailable_assessment_basis
-        } | {
-            ("competitor", *sorted((row.ref, ref)))
-            for row in after.hypotheses for ref in row.alternative_to
-        } | {
-            ("necessary_condition", row.ref, row.disposition, tuple(sorted(row.answer_basis_refs)))
-            for row in after.critical_unknowns
-            if row.ref in {ref for hyp in after.hypotheses for ref in hyp.necessary_unknown_refs}
-            and row.ref in old_questions
-            and (
-                row.disposition == "ANSWERED" and row.answer_basis_refs
-                or row.disposition == "OPEN" and old_questions[row.ref].disposition == "ANSWERED"
-            )
         }
+        changes.update(
+            ("hypothesis_mechanism", mechanisms[row.ref], tuple(sorted(row.fault_targets)))
+            for row in after.hypotheses if row.ref not in old_hypotheses
+        )
+        changes.update(
+            ("competitor", *sorted((mechanisms[row.ref], mechanisms[ref])))
+            for row in after.hypotheses for ref in row.alternative_to
+            if ref in mechanisms
+        )
+        changes.update(
+            ("question", " ".join(row.question.split()), row.disposition,
+             " ".join((row.answer or "").split()), tuple(sorted(row.answer_basis_refs)))
+            for row in after.critical_unknowns
+            if old_questions.get(row.ref) != row
+        )
+        changes.update(
+            ("hypothesis_revision", mechanisms[row.ref],
+             tuple(sorted(row.fault_targets)), row.investigation_priority,
+             tuple(sorted(" ".join(value.split()) for value in row.unresolved_preconditions)),
+             tuple(sorted(row.necessary_unknown_refs)))
+            for row in after.hypotheses
+            if (old := old_hypotheses.get(row.ref)) is not None
+            and (row.mechanism, row.fault_targets, row.investigation_priority,
+                 row.unresolved_preconditions, row.necessary_unknown_refs)
+            != (old.mechanism, old.fault_targets, old.investigation_priority,
+                old.unresolved_preconditions, old.necessary_unknown_refs)
+        )
+        changes.update(
+            ("interpretation", row["kind"], " ".join(row["claim_text"].split()),
+             *(tuple(sorted(row[field])) for field in (
+                 "target_objects", "span_refs", "evidence_refs", "depends_on_interpretations",
+             )))
+            for row in interpretations
+        )
+        return changes
 
     def record_progress(
         self,
@@ -192,6 +223,10 @@ class ProgressAndStallTracker:
         capability_gaps: tuple[str, ...] = (),
         formal_result_key: tuple[object, ...] | None = None,
         committed_knowledge: set[tuple[object, ...]] | None = None,
+        confirmed_coverage_bytes: int = 0,
+        verification_handoff: bool = False,
+        new_observation: bool = False,
+        new_skill_context: bool = False,
         outcome: str = "SCOPE_REVIEW",
     ) -> None:
         session = self.session
@@ -202,7 +237,10 @@ class ProgressAndStallTracker:
         changes: list[JsonValue] = [
             code
             for code, changed in (
-                ("NEW_EVIDENCE_ACCESS", new_material),
+                ("NEW_EVIDENCE_ACCESS", new_material or confirmed_coverage_bytes > 0),
+                ("NEW_OBSERVATION", new_observation),
+                ("NEW_SKILL_CONTEXT", new_skill_context),
+                ("FIRST_VERIFICATION_HANDOFF", verification_handoff),
                 ("NEW_TRUSTED_CONTEXT", bool(new_context)),
                 ("NEW_STRUCTURE", any(kind == "relation" for kind, _ in new_context)),
                 ("NEW_COMMITTED_KNOWLEDGE", bool(knowledge - self.known_knowledge)),
@@ -222,13 +260,16 @@ class ProgressAndStallTracker:
         if formal_result_key is not None:
             self.known_formal_results.add(formal_result_key)
         self.known_gaps.update(gaps)
-        session.trace.append(
-            "diagnosis_progress",
-            {"outcome": outcome, "changes": changes, "scope_changed": scope_changed,
-             "consecutive_no_progress": self.no_progress},
-        )
+        self.last_round = {
+            "invocation": self.round_invocation,
+            "outcome": outcome, "changes": changes, "scope_changed": scope_changed,
+            "new_observations": int(new_observation),
+            "new_confirmed_coverage_bytes": confirmed_coverage_bytes,
+            "consecutive_no_progress": self.no_progress,
+        }
+        session.trace.append("diagnosis_progress", self.last_round)
 
-    def required_stop(self) -> str | None:
+    def hard_stop(self) -> str | None:
         session = self.session
         if session.archive_failed:
             return "RAW_OUTPUT_ARCHIVE_FAILED"
@@ -242,4 +283,18 @@ class ProgressAndStallTracker:
             )
         ):
             return "INVESTIGATION_BUDGET_EXHAUSTED"
-        return "NO_PROGRESS" if self.no_progress >= MAX_NO_PROGRESS else None
+        return None
+
+    def required_stop(self) -> str | None:
+        return self.hard_stop() or ("NO_PROGRESS" if self.no_progress >= MAX_NO_PROGRESS else None)
+
+    def begin_replanning(self, paths: list[str], invocation: str) -> bool:
+        if self.replanning_used or not paths:
+            return False
+        self.replanning_used = True
+        self.session.trace.append("diagnosis_replanning", {
+            "invocation": invocation,
+            "reason": "NO_PROGRESS", "consecutive_no_progress": self.no_progress,
+            "conditional_paths": list[JsonValue](paths),
+        })
+        return True

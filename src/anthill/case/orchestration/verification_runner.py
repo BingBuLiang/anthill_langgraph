@@ -1,6 +1,6 @@
 """Authorize verification work and bind each assignment’s host callbacks."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -32,7 +32,7 @@ from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.case.orchestration.session import DiagnosisSession, _has_completed_verification_handoff
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
@@ -371,6 +371,7 @@ def _bind_delivered_route_input(
 
 def _goal_key(
     call: VerificationGoalProposal, context: ContextPack, goal: VerificationGoal,
+    cli_capture_commands: Mapping[str, Mapping[str, CliCaptureAccess]],
 ) -> tuple[object, ...]:
     return (
         context.investigation_scope.revision,
@@ -384,7 +385,10 @@ def _goal_key(
         ),
         goal.purpose,
         tuple(sorted(goal.hypothesis_refs)),
-        tuple(sorted(goal.critical_unknown_refs)),
+        tuple(sorted(
+            (row.ref, row.last_revision) for row in context.epistemic_state.critical_unknowns
+            if row.ref in goal.critical_unknown_refs
+        )),
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(call.evidence_refs)),
@@ -400,6 +404,8 @@ def _goal_key(
         goal.mechanism_statement,
         # A peer selector alone does not express which property the verifier should check.
         goal.question,
+        tuple((device, tuple(sorted(commands.items())))
+              for device, commands in sorted(cli_capture_commands.items())),
     )
 
 
@@ -620,10 +626,7 @@ class VerificationRunner:
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
             cli_capture_commands = self.cli_capture_grants(call)
-            key = (*_goal_key(call, context, goal), tuple(
-                (device, tuple(sorted(commands.items())))
-                for device, commands in sorted(cli_capture_commands.items())
-            ))
+            key = _goal_key(call, context, goal, cli_capture_commands)
             if (
                 call.requested_operation is None
                 and (previous_open := self.completed_open_goals.get(key)) is not None
@@ -661,7 +664,9 @@ class VerificationRunner:
                         },
                     )
                     self.progress.record_progress(outcome="REUSED_ASSESSMENT_FEEDBACK")
-                    return previous_report.model_copy(deep=True)
+                    return previous_report.model_copy(
+                        deep=True, update={"reused_goal_ref": previous_report.goal_id},
+                    )
             if previous := self.answered_goals.get(key):
                 report, evidence_ids = previous
                 visible = {item.finding.finding_id for item in context.finding_summary}
@@ -794,7 +799,9 @@ class VerificationRunner:
             report = VerificationReport.from_journal(related_reports[result_ref])
             if not set(report.evidence_refs) <= session.active_evidence_ids():
                 raise ContractViolation("VERIFICATION_REPORT_STALE")
-            return report
+            return report if result_ref == goal_id else report.model_copy(
+                update={"reused_goal_ref": result_ref},
+            )
         if any(
             event["kind"] == "verification_requested" and event["payload"].get("goal_id") == goal_id
             for event in events
@@ -818,11 +825,12 @@ class VerificationRunner:
         work = self.authorize(turn, goal, turn.verification_goal)
         report = work if isinstance(work, VerificationReport) else await work.run()
         session.trace.append("verification_report_available", {
-            "primitive": "REPORT" if report.agent_reported else "STATUS",
+            "primitive": "REPORT" if report.agent_reported and not report.reused_goal_ref else "STATUS",
             "task_type": "VERIFY", "diagnosis_revision": revision,
             "requested_goal_id": goal_id,
             "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
             "status": report.status.value, "stop_reason": report.stop_reason,
+            "reused_goal_ref": report.reused_goal_ref,
         })
         session.question_report = None
         if link is not None and link.action == "VERIFY":
@@ -2424,6 +2432,10 @@ class _VerificationAssignmentSession:
 
     def commit(self, report: VerificationReport | None, interruption: str | None) -> None:
         session = self.runner.session
+        first_handoff = (
+            report is not None and report.agent_reported and not report.interaction_error
+            and not _has_completed_verification_handoff(session.trace.events)
+        )
         checkpoint = self.capture_checkpoint(
             self.host.assessments(self.assignment),
             "REPORTED" if report else "INTERRUPTED",
@@ -2547,15 +2559,17 @@ class _VerificationAssignmentSession:
                 # assignment, including evidence the verifier just acquired.
                 # Later material changes still produce a different identity.
                 completed_context = self.runner.projector.pack()
-                completed_call = self.call.model_copy(update={
-                    "evidence_refs": tuple(
-                        row.evidence_id for row in completed_context.evidence_summary
-                        if row.active and row.epoch_match is EpochMatch.MATCH
-                    ),
-                    "span_refs": tuple(row.span_id for row in completed_context.retained_spans[:8]),
-                })
-                completed_key = _goal_key(completed_call, completed_context, self.goal)
-                self.runner.completed_open_goals[completed_key] = (
+                evidence = self.call.evidence_refs if self.call.evidence_handoff_requested else tuple(
+                    row.evidence_id for row in completed_context.evidence_summary
+                    if row.active and row.epoch_match is EpochMatch.MATCH
+                )
+                spans = tuple(row.span_id for row in completed_context.retained_spans[:8])
+                completed_call = self.call.model_copy(update={"evidence_refs": evidence, "span_refs": spans})
+                completed_goal = self.goal.model_copy(update={"span_refs": spans})
+                completed_key = _goal_key(
+                    completed_call, completed_context, completed_goal, self.assignment.cli_capture_commands,
+                )
+                cached = (
                     report,
                     session.active_evidence_ids(),
                     tuple(row.observation_id for row in session.committed_observations),
@@ -2564,13 +2578,23 @@ class _VerificationAssignmentSession:
                         for resource in session.budget.limits
                     },
                 )
+                self.runner.completed_open_goals[self.key] = cached
+                self.runner.completed_open_goals[completed_key] = cached
         material_sources = (
             report.agent_assessment.material_observation_refs if report.agent_assessment else {}
         )
-        committed_knowledge = {
+        committed_knowledge: set[tuple[object, ...]] = {
             ("claim", item.claim_id)
             for item in report.obligations
         }
+        if report.agent_reported and not report.interaction_error:
+            committed_knowledge.update(
+                ("goal_critique", self.goal.proposition, row.goal_critique,
+                 " ".join(row.statement.split()))
+                for row in checkpoint.cognition
+                if row.ref in report.cognition_refs and row.goal_critique is not None
+                and not row.withdrawn
+            )
         hypothesis_refs = tuple(sorted(self.goal.hypothesis_refs))
         for item in report.accepted_assessments:
             if item.assessment_id not in report.current_assessment_refs:
@@ -2580,10 +2604,14 @@ class _VerificationAssignmentSession:
                 for ref in (*item.grounding_span_refs, *item.proposal.evidence_refs,
                             *item.proposal.finding_refs)
             }
-            committed_knowledge.update(("assessment_basis", hypothesis_refs, ref) for ref in basis)
+            committed_knowledge.update(
+                ("assessment_basis", hypothesis_refs, item.proposal.assessment, ref)
+                for ref in basis
+            )
         self.runner.progress.record_progress(
             formal_result_key=formal_result_key,
             committed_knowledge=committed_knowledge,
+            verification_handoff=first_handoff and _has_completed_verification_handoff(session.trace.events),
             capability_gaps=tuple(
                 f"{self.call.requested_operation or 'OPEN_ASSESSMENT'}:{code}"
                 for code in capability_reasons

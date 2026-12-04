@@ -541,5 +541,5 @@ class DiagnosisReadCoordinator:
                 if cli
                 else f"DIAGNOSIS_READ_{feedback.evidence_status.value}"
             ),
-            new_material=fresh_raw,
+            new_observation=fresh_raw,
         )

@@ -272,7 +272,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         general += 1
         if general == 1:
             return _hypothesis()
-        if general <= 3:
+        if general <= 4:
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "H", "rationale": f"Revision {general} of an unverified explanation.",
             }]})
@@ -281,12 +281,16 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         assert payload["available_tools"] == ["abstain"]
         return tools_reply("abstain", {"reason": "Rephrasing supplied no further evidence."})
 
-    result, _ = await run_case(tmp_path, monkeypatch, provider)
-    assert general == 4 and result.status is CaseStatus.ABSTAINED
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, quotas={BudgetResource.NETWORK_READ: 0},
+    )
+    assert general == 5 and result.status is CaseStatus.ABSTAINED
+    assert not events(result, "diagnosis_replanning")
     steps = [row for row in events(result, "diagnosis_progress")
              if row["outcome"] == "SUBMIT_REASONING_UPDATE"]
-    assert [step["consecutive_no_progress"] for step in steps] == [1, 2, 3]
-    assert all(step["changes"] == [] for step in steps)
+    assert [step["consecutive_no_progress"] for step in steps] == [0, 1, 2, 3]
+    assert steps[0]["changes"] == ["NEW_COMMITTED_KNOWLEDGE"]
+    assert all(step["changes"] == [] for step in steps[1:])
 
 
 @pytest.mark.parametrize("child_calls", [0, 2])

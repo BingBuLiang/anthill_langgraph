@@ -269,11 +269,17 @@ async def run_diagnosis(
                 actions, calls, revision, invocation,
             ),
             review_turn=admission.review_turn,
+            review_native_action=admission.review_native_action,
             review_reasoning=lambda delta, revision, stop, call, defer: admission.review_reasoning(
                 delta, revision, stop, call, defer_progress=defer,
             ),
             review_native_decision=admission.review_native_decision,
             required_stop=progress.required_stop,
+            try_replan=lambda pack: not progress.replanning_used
+            and bool(projector.replanning_paths(pack)),
+            awaiting_progress_delivery=lambda: progress.pending_evidence_progress,
+            reasoning_receipt=lambda: admission.reasoning_receipt,
+            action_receipt=admission.action_receipt,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
             delivered_hypothesis_findings=lambda: session.delivered_question_basis,
             record_correction=admission.record_correction,
@@ -292,6 +298,7 @@ async def run_diagnosis(
             "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
         )
 
+    admission.settle_unconfirmed_progress()
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         no_progress=progress.no_progress,
