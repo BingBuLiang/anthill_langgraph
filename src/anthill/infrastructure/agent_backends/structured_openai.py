@@ -325,25 +325,6 @@ class OpenAIStructuredModel:
                     timeout=httpx.Timeout(seconds, connect=min(CONNECT_TIMEOUT_SECONDS, seconds)),
                 ) as client,
             ):
-                allow_pool_batch = (
-                    role == "diagnosis.general" and delivery is not None
-                    and delivery.role == role and delivery.allow_pool_batch
-                )
-                allow_verification_batch = tools is not None and call is not None
-                provider_single_action = (
-                    single_action and not (allow_pool_batch or allow_verification_batch)
-                    and client.base_url.host == "api.openai.com"
-                )
-                terminal_tools = bool(single_action and tools) and all(
-                    tool["function"]["name"] in (
-                        {"submit_verification_update", "report"} if allow_verification_batch
-                        else {"conclude", "abstain", "report"}
-                    ) for tool in tools
-                )
-                provider_requires_terminal_tool = terminal_tools and (
-                    provider_single_action or thinking_mode == "disabled"
-                    or allow_verification_batch and client.base_url.host == "api.openai.com"
-                )
                 if call is not None:
                     payload = call.project(call.prepare())
                     instructions = call.instructions()
@@ -381,6 +362,29 @@ class OpenAIStructuredModel:
 
                 if delivery is not None and delivery.role == role and delivery.prepare is not None:
                     payload = delivery.prepare(payload, fits)
+                allow_pool_batch = (
+                    role == "diagnosis.general" and delivery is not None
+                    and delivery.role == role and delivery.allow_pool_batch
+                )
+                allow_verification_batch = tools is not None and call is not None
+                provider_single_action = (
+                    single_action and not (allow_pool_batch or allow_verification_batch)
+                    and client.base_url.host == "api.openai.com"
+                )
+                terminal_tools = bool(single_action and tools) and all(
+                    tool["function"]["name"] in (
+                        {"submit_verification_update", "report"} if allow_verification_batch
+                        else {"conclude", "abstain", "report"}
+                    ) for tool in tools
+                )
+                provider_requires_terminal_tool = terminal_tools and (
+                    provider_single_action or thinking_mode == "disabled"
+                    or allow_verification_batch and client.base_url.host == "api.openai.com"
+                )
+                if tools is not None:
+                    schema_json = json.dumps(tools, separators=(",", ":"))
+                    tool_bytes = schema_json.encode()
+                    payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
                 content = to_json(payload)
                 if not fits(payload):
                     raise ModelCallFailed("LLM_INPUT_LIMIT")

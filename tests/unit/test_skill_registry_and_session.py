@@ -374,7 +374,10 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
     content = state.slices()[0][0].content
     payloads = []
 
+    from types import SimpleNamespace
+
     class ProjectedPack:
+        investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=0)
         case_id = "case:test"
         finding_summary = ()
         available_capabilities = ()
@@ -397,7 +400,7 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
                 ))
             if len(payloads) == 3:
                 return DiagnosisProposal(action=ReviseScopeAction.model_validate({
-                    "base_revision": 0, "proposed_targets": [{"device": "router-1"}],
+                    "proposed_targets": [{"device": "router-1"}],
                     "rationale": "Continue",
                 }))
             return DiagnosisProposal(action=AbstainAction(reason="Done"))

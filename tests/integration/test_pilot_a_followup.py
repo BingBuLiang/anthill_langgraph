@@ -286,7 +286,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
                 assert projection["fact"]["presence"] == "ABSENT"
                 update = native_call("submit_verification_update", {"assessments": [{
-                    "ref": "local:route", "subject_ref": payload["goal"]["subject_ref"],
+                    "ref": "local:route", "subject": "current_goal",
                     "judgment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
                     "rationale": "The exact host lookup returns an empty route collection.",
                 }]})
@@ -318,11 +318,19 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                     "supports": [{"meaning": "Observed local route lookup.", "basis_ids": [ref]}],
                 }]})
             if rev == 3:
-                return native_call("verify_open", {
-                    "hypothesis_refs": ["H1"], "verification_scope": "FULL_MECHANISM",
-                    "question": "Is the destination's exact route missing at CE?",
-                    "targets": [{**target, "prefix": "10.10.10.10/32"}],
-                })
+                return native_call(
+                    "verify_open",
+                    {
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "H1",
+                            "investigation_focus": (
+                                "Is the destination's exact route missing at CE?"
+                            ),
+                        },
+                        "targets": [{**target, "prefix": "10.10.10.10/32"}],
+                    },
+                )
             if rev == 4:
                 [claim] = payload["feedback"]["current_assessment_refs"]
                 return native_call("submit_reasoning_update", {"hypotheses": [{

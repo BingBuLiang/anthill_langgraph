@@ -18,8 +18,12 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
         "rationale": "The scoped report is compatible with filtering.",
     }
     goal = {
-        "question": "Does the inbound policy filter the prefix?",
-        "targets": [{"device": "CE"}], "hypothesis_refs": ["H"],
+        "goal": {
+            "mode": "premise",
+            "question": "Does the inbound policy filter the prefix?",
+            "related_hypotheses": ["H"],
+        },
+        "targets": [{"device": "CE"}],
     }
 
     def provider(request):
@@ -88,7 +92,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             return tools_reply("submit_verification_update", {
                 "conditions": [{"ref": "local:condition", "statement": "An earlier local proposition.",
                                 "role": "NECESSARY"}],
-                "assessments": [{"ref": "local:a", "subject_ref": "local:condition",
+                "assessments": [{"ref": "local:a", "subject": "local:condition",
                                  "judgment": "UNDETERMINED", "rationale": "No complete view."}],
             })
         if hva == 1 + with_prior:
@@ -137,7 +141,7 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
         hva += 1
         if hva == 1:
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                "ref": "local:a", "subject": "current_goal",
                 "judgment": "GUESSED", "rationale": "No observations.",
             }]})
         [correction] = [row for row in messages if row["role"] == "tool"]
@@ -194,14 +198,14 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
             window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
-            span = "receipt:" + window["receipt_id"]
+            span = {"source": window["observation_id"], "quote": window["text"]}
             assessment = {
-                "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                "ref": "local:a", "subject": "current_goal",
                 "judgment": "SUPPORTED", "basis_refs": [span],
                 "rationale": "The inbound filter prevents acceptance of the reported prefix.",
             }
             if explicit_link:
-                assessment["causal_effect_ref"] = payload["reported_symptoms"][0]["symptom_id"]
+                assessment["claims_causal_effect"] = True
             return tools_reply("submit_verification_update", {"assessments": [assessment]},
                                ("report", {"assessment_refs": ["local:a"]}))
 
@@ -210,12 +214,19 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
         if gda == 1:
             return _hypothesis()
         if gda == 2:
-            return tools_reply("verify_open", {
-                "question": "Does the configured CE policy filter the reported route?",
-                "hypothesis_refs": ["H"], "targets": [{"device": "CE"}],
-                "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
-                "verification_scope": "FULL_MECHANISM",
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "full_mechanism",
+                        "hypothesis": "H",
+                        "investigation_focus": (
+                            "Does the configured CE policy filter the reported route?"
+                        ),
+                    },
+                    "targets": [{"device": "CE"}],
+                },
+            )
         if gda == 3:
             assert payload["feedback"]["accepted_assessments"]
             return tools_reply("inspect_evidence", {

@@ -261,7 +261,9 @@ async def run_diagnosis(
             required_stop=progress.required_stop,
             try_replan=lambda pack: not progress.replanning_used
             and bool(projector.replanning_paths(pack)),
-            awaiting_progress_delivery=lambda: progress.pending_evidence_progress,
+            awaiting_progress_delivery=lambda: (
+                progress.pending_evidence_progress or progress.verification_settlement is not None
+            ),
             reasoning_receipt=lambda: admission.reasoning_receipt,
             action_receipt=admission.action_receipt,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
@@ -282,7 +284,8 @@ async def run_diagnosis(
             "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
         )
 
-    admission.settle_unconfirmed_progress()
+    finally:
+        admission.settle_unconfirmed_progress()
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         no_progress=progress.no_progress,

@@ -604,12 +604,16 @@ class _ScopingPass:
     def submit_discovery(
         self, update: ScopingDiscoveryUpdate, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
-        return commit_discovery_update(
-            self.runner.session, update, access=self.child_access,
-            delivered_evidence=delivered, visible=self.relation_projection().discoveries,
-            devices=self.boundary_devices, permits=self.permits_observation,
-            delegation_id=self.delegation_id,
-        )
+        try:
+            return commit_discovery_update(
+                self.runner.session, update, access=self.child_access,
+                delivered_evidence=delivered, visible=self.relation_projection().discoveries,
+                devices=self.boundary_devices, permits=self.permits_observation,
+                delegation_id=self.delegation_id,
+            )
+        finally:
+            if self.child_access is not None:
+                self.child_access.discard_assessment_windows()
 
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session

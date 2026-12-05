@@ -7,9 +7,11 @@ from hashlib import sha256
 from json import dumps
 
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.goals import (
     AssessmentPremise,
     AssessmentRecord,
+    PremiseConflict,
     SubmitVerificationUpdate,
     VerificationArgument,
     VerificationAssignment,
@@ -63,11 +65,12 @@ def stage_verification_update(
     history: tuple[AssessmentRecord, ...],
     cognition: tuple[VerificationCognitionRecord, ...],
     now: datetime,
-    ground: Callable[[str, str], Grounding],
+    ground: Callable[[str | EvidenceQuote, str], Grounding],
     conflict_revision: Callable[[str], int | None],
-    reported_symptoms: frozenset[str] = frozenset(),
+    reported_symptoms: tuple[str, ...] = (),
     claim_subject: Callable[[str], tuple[str, int] | None] = lambda _: None,
     reviewable_conflicts: dict[str, AssessmentRecord] | None = None,
+    recheck_evidence: Callable[[str, str], None] | None = None,
 ) -> VerificationUpdate:
     goal = assignment.goal
     owner = assignment.assignment_ref
@@ -108,6 +111,14 @@ def stage_verification_update(
             raise ContractViolation(f"ASSESSMENT_OUTSIDE_ASSIGNMENT_OR_STALE: {path}")
         return row
 
+    def include_evidence(result: Grounding, refs: tuple[str, ...], path: str) -> Grounding:
+        # An exact quote names a span. Keep its explicitly cited Evidence dependency
+        # when a later judgment reuses the committed claim or assessment.
+        for evidence in refs:
+            if evidence not in result.evidence and recheck_evidence is not None:
+                recheck_evidence(evidence, path)
+        return _merge(result.ref, (result, Grounding(result.ref, evidence=refs)))
+
     def grounds(ref: str, path: str, lineage: frozenset[str] = frozenset()) -> Grounding:
         if ref in lineage or len(lineage) >= 32:
             reject("INVALID_VERIFICATION_LINEAGE", path)
@@ -117,6 +128,8 @@ def stage_verification_update(
             normalized = _merge(
                 ref, tuple(grounds(item, path, lineage | {ref}) for item in row.basis_refs),
             )
+            cited_evidence = tuple(item for item in row.field_basis_refs if item.startswith("ev:"))
+            normalized = include_evidence(normalized, cited_evidence, path)
             return Grounding(
                 ref, normalized.evidence, normalized.spans, normalized.findings,
                 normalized.observations, row.target_objects or normalized.objects,
@@ -129,24 +142,28 @@ def stage_verification_update(
                 reject("ASSESSMENT_NOT_DIRECTIONAL", path)
             # Traverse immutable, previously staged refs and recheck every source.
             basis = tuple(grounds(item, path, lineage | {ref}) for item in row.argument.basis_refs)
-            return _merge(ref, basis)
+            return include_evidence(_merge(ref, basis), row.proposal.evidence_refs, path)
         return ground(ref, path)
 
-    def material(refs: tuple[str, ...], path: str) -> tuple[tuple[str, ...], Grounding]:
-        resolved = tuple(resolve(ref, path) for ref in refs)
-        rows = tuple(grounds(ref, path) for ref in resolved)
+    def material(
+        refs: tuple[str | EvidenceQuote, ...], path: str
+    ) -> tuple[tuple[str, ...], Grounding]:
+        rows = tuple(
+            ground(ref, f"{path}[{i}]") if isinstance(ref, EvidenceQuote)
+            else grounds(resolve(ref, path), path) for i, ref in enumerate(refs)
+        )
         if len({row.ref for row in rows}) != len(rows):
             reject("DUPLICATE_VERIFICATION_BASIS", path)
         return tuple(row.ref for row in rows), _merge("", rows)
 
     def stage_assessment(item: VerificationJudgment, path: str) -> str:
-        subject = resolve(item.subject_ref, path + ".subject_ref")
-        direct = subject == goal.subject_ref
+        direct = item.subject == "current_goal"
+        subject = goal.subject_ref if direct else resolve(item.subject, path + ".subject")
         subject_record = current_cognition.get(subject)
         external_subject = claim_subject(subject)
-        if not (direct or subject == goal.goal_id or
+        if not (direct or
                 subject_record and subject_record.kind in {"condition", "claim"} or external_subject):
-            reject("INVALID_VERIFICATION_SUBJECT", path + ".subject_ref")
+            reject("INVALID_VERIFICATION_SUBJECT", path + ".subject")
         basis, field = material(item.basis_refs, path + ".basis_refs")
         if item.judgment != "UNDETERMINED" and not field.observations:
             reject("ASSESSMENT_REQUIRES_FIELD_EVIDENCE", path + ".basis_refs")
@@ -166,7 +183,9 @@ def stage_verification_update(
             )
             if not counter.observations or not set(counterbasis) <= set(basis):
                 reject("PREMISE_CONFLICT_REQUIRES_REFUTING_BASIS", path + ".premise_conflict")
-            conflict = conflict.model_copy(update={"conflict_evidence_refs": counterbasis})
+            conflict = PremiseConflict(
+                invalidated_ref=conflict.invalidated_ref, conflict_evidence_refs=counterbasis
+            )
         coverage = "FULL_MECHANISM" if direct and goal.mechanism_subject else "PREMISE_ONLY"
         observed = frozenset(field.observations)
         review_refs = item.reviewed_conflict_refs
@@ -183,12 +202,25 @@ def stage_verification_update(
                 or not observed.difference(previous_argument.observation_refs)
             ):
                 reject("INVALID_CONFLICT_REVIEW", path + ".reviewed_conflict_refs")
-        if item.causal_effect_ref is not None and (
-            coverage != "FULL_MECHANISM" or item.judgment != "SUPPORTED"
-            or item.causal_effect_ref not in reported_symptoms
-            or not (assignment.allow_decisive_claims or goal.causal_scope == "ACTUAL_FAULT_CONTRIBUTION")
-        ):
-            reject("INVALID_VERIFICATION_CAUSAL_EFFECT", path + ".causal_effect_ref")
+        effect = None
+        if item.claims_causal_effect:
+            if (
+                coverage != "FULL_MECHANISM" or item.judgment != "SUPPORTED"
+                or goal.causal_scope != "ACTUAL_FAULT_CONTRIBUTION"
+            ):
+                reject("INVALID_VERIFICATION_CAUSAL_EFFECT", path + ".claims_causal_effect")
+            if len(reported_symptoms) == 1 and not item.target_symptom_indices:
+                effect = reported_symptoms[0]
+            elif (
+                len(reported_symptoms) > 1
+                and len(item.target_symptom_indices) == 1
+                and item.target_symptom_indices[0] < len(reported_symptoms)
+            ):
+                effect = reported_symptoms[item.target_symptom_indices[0]]
+            else:
+                reject("VERIFICATION_SYMPTOM_SELECTION_REQUIRED", path + ".target_symptom_indices")
+        elif item.target_symptom_indices:
+            reject("UNCLAIMED_VERIFICATION_EFFECT", path + ".target_symptom_indices")
         argument = VerificationArgument(
             subject_ref=subject, coverage=coverage, basis_refs=basis,
             subject_revision=external_subject[1] if external_subject else None,
@@ -196,7 +228,7 @@ def stage_verification_update(
             observation_refs=tuple(sorted(set(field.observations))), premise_conflict=conflict,
             conflict_revision=disputed_revision,
             reviewed_conflict_refs=review_refs,
-            causal_effect_ref=item.causal_effect_ref,
+            causal_effect_ref=effect,
         )
         statement = goal.proposition if direct else goal.question
         if subject_record:
@@ -262,7 +294,7 @@ def stage_verification_update(
             if critique == "GOAL_PREMISE_INVALID" and not any(
                 (assessment := current_assessments.get(resolve(ref, path))) is not None
                 and assessment.proposal.assessment == "REFUTED"
-                for ref in item.basis_refs
+                for ref in basis
             ):
                 reject("GOAL_CRITIQUE_REQUIRES_REFUTED_PREMISE", path + ".basis_refs")
             field_refs = _unique((*field.evidence, *field.spans, *field.findings))

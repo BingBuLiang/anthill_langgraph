@@ -244,7 +244,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     requests = []
     states = ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
     assessments = [
-        {"ref": f"local:a{index}", "subject_ref": "goal:fixture",
+        {"ref": f"local:a{index}", "subject": "goal:fixture",
          "judgment": state, "rationale": "Scoped proposition."}
         for index, state in enumerate(states)
     ]

@@ -29,6 +29,7 @@ from anthill.contracts.goals import (
     InspectEvidenceAction,
     InvestigationProgress,
     ReadNetworkAction,
+    ReportVerification,
     RetryObligationAction,
     SubmitVerificationUpdate,
     VerificationAction,
@@ -41,7 +42,7 @@ from anthill.contracts.goals import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
-    compact_context_capabilities,
+    compact_model_context,
     exposed_tools,
     rejected_exchange,
     tool_calls,
@@ -204,6 +205,10 @@ class ModelVerificationPlanner:
         if not self._pending_actions:
             self.finish_batch()
 
+    def reject_dependent_report(self) -> None:
+        if any(isinstance(action, ReportVerification) for _, action in self._pending_actions):
+            self.finish_batch("VERIFICATION_UPDATE_REJECTED")
+
     def take_pending_action(self) -> VerificationAction | None:
         if not self._pending_actions:
             return None
@@ -268,8 +273,10 @@ class ModelVerificationPlanner:
                 payload["available_tools"] = sorted(exposed)
                 if "read_network" not in exposed and "read_cli" not in exposed:
                     payload.pop("executable_read_targets", None)
-                if "retry_obligation" not in exposed and progress.closing_reason:
-                    payload.pop("verification_capabilities", None)
+                if "check_claims" in exposed or "retry_obligation" in exposed:
+                    payload["verification_capabilities"] = self._capabilities()
+                    payload["allowed_addresses_refs"] = sorted(goal.plan_addressable_refs)
+                if progress.closing_reason:
                     payload.pop("binding_discovery", None)
                     payload.pop("allowed_operations", None)
                 if correction:
@@ -327,13 +334,17 @@ class ModelVerificationPlanner:
                     self._assignment,
                     formal=self._formal_requested and resources.get("VERIFY_STEP") != 0,
                     discovery=self._discovery_available,
-                    evidence=self._evidence_available and resources.get(
-                        "EVIDENCE_ACCESS", int(self._remaining_assignment_resources is None),
-                    ) > 0,
+                    evidence=self._evidence_available
+                    and resources.get(
+                        "EVIDENCE_ACCESS",
+                        int(self._remaining_assignment_resources is None),
+                    )
+                    > 0,
                     closing=progress.closing_reason is not None,
                     network_reads=resources.get("NETWORK_READ") != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
                     request_read=self._request_read_available(),
+                    symptom_count=len(self._reported_symptoms),
                 )
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
@@ -383,7 +394,9 @@ class ModelVerificationPlanner:
                     calls = tool_calls(response)
                     try:
                         actions = validate_native_actions(
-                            calls, exposed, verification_native_action,
+                            calls, exposed, lambda name, args: verification_native_action(
+                                name, args, symptom_count=len(self._reported_symptoms),
+                            ),
                             first_action=True, role="verification",
                             case_id=goal.case_id, capabilities=self._runtime.resolver.capabilities,
                             audit=lambda data, invocation=call.call_id: self._record(
@@ -498,8 +511,19 @@ class ModelVerificationPlanner:
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
         context = self._context.model_dump(
-            mode="json", exclude_defaults=True, exclude={"budget_stage", "hypothesis_lineage"},
+            mode="json",
+            exclude_defaults=True,
+            exclude={
+                "case_id",
+                "target_epochs",
+                "remaining_budget",
+                "budget_stage",
+                "hypothesis_lineage",
+            },
         )
+        if scope := context.get("investigation_scope"):
+            scope.pop("scope_id", None)
+            scope.pop("revision", None)
         for hypothesis in context.get("epistemic_state", {}).get("hypotheses", ()):
             hypothesis.pop("assessment", None)
         if graph := context.get("reasoning_graph"):
@@ -521,19 +545,27 @@ class ModelVerificationPlanner:
             payload_claims = {}
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
+            "mechanism_subject", "mechanism_revision", "mechanism_statement",
+            "requested_scope_ref", "evaluation_context_ref", "question",
         })
+        if goal.question != goal.proposition:
+            goal_view["investigation_focus"] = goal.question
+        context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
         goal_view["evidence_refs"] = [
             ref for ref in goal.evidence_refs if ref in goal_material or ref in visible_evidence
         ]
         payload: dict[str, object] = {
-            "goal": {**goal_view, "subject_ref": goal.subject_ref, "proposition": goal.proposition},
+            "goal": {**goal_view, "proposition": goal.proposition},
             "reported_symptoms": [
-                row.model_dump(mode="json", include={"symptom_id", "description", "source"})
-                for row in self._reported_symptoms
+                {
+                    "description": row.description,
+                    **({"object_hints": list(row.object_hints)} if row.object_hints else {}),
+                    **({"index": i} if len(self._reported_symptoms) > 1 else {}),
+                }
+                for i, row in enumerate(self._reported_symptoms)
             ],
-            "allowed_addresses_refs": sorted(goal.plan_addressable_refs),
             "allowed_operations": sorted(self._assignment.allowed_operations),
             "executable_read_targets": self._read_targets(),
             "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
@@ -541,26 +573,29 @@ class ModelVerificationPlanner:
             "action_contract": (
                 "Submit grounded judgments with submit_verification_update. "
                 "Use report to select committed assessments."
-                if not self._formal_requested else
-                "Formal completion requires discharged obligations. Use report for outstanding work."
+                if not self._formal_requested
+                else (
+                    "Formal completion requires discharged obligations. Use report for "
+                    "outstanding work."
+                )
             ),
             "allow_decisive_claims": self._assignment.allow_decisive_claims,
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
             ],
-            "context": compact_context_capabilities(context),
+            "context": compact_model_context(context),
             "progress": replace(
                 progress,
                 remaining_budget=self._assignment_resources(progress),
                 remaining_seconds=(
-                    progress.remaining_seconds if self._remaining_seconds is None
+                    progress.remaining_seconds
+                    if self._remaining_seconds is None
                     else self._remaining_seconds()
                 ),
             ),
             "remaining_case_resources": self._remaining_case_resources(),
             "candidate_interpretations": self._candidate_interpretations(),
-            "verification_capabilities": self._capabilities(),
         }
         progress_view = to_jsonable_python(payload["progress"])
         progress_view["admitted_assessments"] = _compact_assessment_records(
@@ -620,6 +655,8 @@ class ModelVerificationPlanner:
         capabilities = []
         for spec in self._runtime.resolver.predicates.specifications:
             operations = set(spec.acquisition_operations) & available
+            if spec.checker_id not in installed or not operations.intersection(approved):
+                continue
             model = spec.semantic_model
             profiles = [
                 profile for profile in self._runtime.profiles.all_profiles()
@@ -632,8 +669,6 @@ class ModelVerificationPlanner:
                 "identity": self._runtime.resolver.predicates.identity_schema(spec.subject_type),
                 "checker_id": spec.checker_id,
                 "proof_scope": spec.proof_scope,
-                "checker_installed": spec.checker_id in installed,
-                "platform_read_operations": sorted(operations),
                 "authorized_operations": sorted(operations & approved),
                 "semantic_scope": None if model is None else {
                     "model_version": model.model_version,
@@ -653,7 +688,6 @@ class ModelVerificationPlanner:
                 },
             })
         return capabilities
-
 
 
 def _issue_signature(issues: tuple[dict[str, JsonValue], ...]) -> str:

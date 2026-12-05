@@ -25,7 +25,7 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
                 },))
             if revision == 3:
                 return DiagnosisProposal.model_validate({"action": {
-                    "kind": "REVISE_SCOPE", "base_revision": 0,
+                    "kind": "REVISE_SCOPE",
                     "proposed_targets": [{"device": "router-1"}],
                     "rationale": "Revise the scope.",
                 }})
@@ -38,6 +38,7 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
         return None
 
     class Pack:
+        investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
         finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
@@ -90,6 +91,7 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
             return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
 
     class Pack:
+        investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
         finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
@@ -141,6 +143,7 @@ async def test_missing_access_is_host_failure_without_retry():
             return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
 
     class Pack:
+        investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
         finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()

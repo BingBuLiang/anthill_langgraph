@@ -24,7 +24,7 @@ from anthill.contracts.diagnosis import (
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
+from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.goals import AssessmentRecord
 from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION
@@ -176,8 +176,12 @@ def independent_assessment_refs(
 
 
 def bind_fault_anchor(
-    anchor: FaultAnchor, row: EvidenceRecord, source: ObservationRecord, field: str,
-    resolve_span: Callable[[str, str], tuple[EvidenceSpan, ObservationRecord]] | None = None,
+    anchor: FaultAnchor,
+    row: EvidenceRecord,
+    source: ObservationRecord,
+    field: str,
+    resolve_span: Callable[[str | EvidenceQuote, str], tuple[EvidenceSpan, ObservationRecord]]
+    | None = None,
 ) -> FaultAnchorBinding:
     """Bind source identity from Evidence already resolved for this diagnosis."""
     if anchor.kind == "CONFIGURATION":
@@ -211,11 +215,16 @@ def bind_fault_anchor(
     span = None
     if anchor.span_ref is not None:
         span_field = f"{field}.span_ref"
+        reference = (
+            anchor.span_ref.source
+            if isinstance(anchor.span_ref, EvidenceQuote)
+            else anchor.span_ref
+        )
         if resolve_span is None:
-            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", span_field, anchor.span_ref)
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", span_field, reference)
         span, origin = resolve_span(anchor.span_ref, span_field)
         if origin.observation_id != source.observation_id or span.stream != "stdout":
-            raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", span_field, anchor.span_ref)
+            raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", span_field, reference)
     return FaultAnchorBinding(
         evidence_id=row.evidence_id,
         observation_id=source.observation_id,
@@ -244,7 +253,8 @@ def admit_conclusion(
     permitted: Callable[[ObservationRecord], bool] = lambda _: True,
     delivered: Callable[[str], bool] = lambda _: True,
     claim_evidence: frozenset[str] = frozenset(),
-    resolve_span: Callable[[str, str], tuple[EvidenceSpan, ObservationRecord]] | None = None,
+    resolve_span: Callable[[str | EvidenceQuote, str], tuple[EvidenceSpan, ObservationRecord]]
+    | None = None,
 ) -> DiagnosisResult:
     """Accept current evidence references without judging the agent's causal interpretation."""
     proposal = turn.decision_proposal
@@ -359,7 +369,10 @@ def admit_conclusion(
     return DiagnosisResult(
         case_id=case.case_id,
         case_revision=case.revision + 1,
-        proposal=proposal,
+        proposal=proposal.model_copy(update={"anchors": tuple(
+            anchor.model_copy(update={"span_ref": bindings[anchor.hypothesis_ref].span.span_id})
+            if isinstance(anchor.span_ref, EvidenceQuote) else anchor for anchor in proposal.anchors
+        )}),
         localization={
             row.ref: anchors[row.ref].localization if anchors[row.ref].kind == "CONFIGURATION"
             else row.most_specific_localization or anchors[row.ref].localization

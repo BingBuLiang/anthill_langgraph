@@ -97,10 +97,16 @@ async def test_historical_admission_shapes_then_independent_read(tmp_path, fake_
                 assert payload["admission_feedback"]["code"] == "HYPOTHESIS_DESCRIPTION_REQUIRED"
                 with pytest.raises(ValidationError, match="investigate_question"):
                     schema.model_validate({"action": {**read, "investigate_question": "need:unregistered"}})
-                return schema.model_validate({"action": {
-                    "kind": "VERIFY_OPEN", "question": "Does the local route exist?",
-                    "question_ref": "need:unregistered", "targets": [{"device": "CE"}],
-                }})
+                return schema.model_validate(
+                    {
+                        "action": {
+                            "kind": "VERIFY_OPEN",
+                            "goal": {"mode": "premise", "question": "Does the local route exist?"},
+                            "question_ref": "need:unregistered",
+                            "targets": [{"device": "CE"}],
+                        }
+                    }
+                )
             if rev == 3:
                 assert payload["admission_feedback"]["code"] == "UNKNOWN_VERIFICATION_QUESTION"
                 return schema.model_validate({"action": read})

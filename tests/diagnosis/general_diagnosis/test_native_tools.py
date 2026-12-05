@@ -113,7 +113,7 @@ def test_wire_schemas_have_resolvable_references():
     ("submit_reasoning_update", {"hypotheses": [{"ref": "H", "mechanism": "x" * 601}]},
      "hypotheses[0].mechanism", "string_too_long", "600"),
     ("revise_scope", {"base_revision": -1, "rationale": "test"},
-     "base_revision", "greater_than_equal", "0"),
+     "<extra>", "extra_forbidden", "Remove undeclared"),
     ("submit_reasoning_update", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
      "hypotheses[0].fault_targets", "diagnosis_unique_fault_targets", "unique"),
 ])
@@ -240,9 +240,13 @@ async def test_native_turn_uses_host_admission_before_dispatch():
             conversations.append(messages)
             payloads.append(json.loads(messages[-1]["content"]))
             if len(payloads) == 1:
-                return call("verify_open", {
-                    "question": "Is it reachable?", "targets": [{"device": "CE"}],
-                })
+                return call(
+                    "verify_open",
+                    {
+                        "goal": {"mode": "premise", "question": "Is it reachable?"},
+                        "targets": [{"device": "CE"}],
+                    },
+                )
             return call("abstain", {"reason": "Blocked"})
 
     def review(turn, revision, stop_code):

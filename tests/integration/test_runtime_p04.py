@@ -53,8 +53,8 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 return raw_call("submit_verification_update", (
                     '{"conditions":[{"ref":"local:gap","role":"NECESSARY",'
                     '"statement":"Actual route receipt remains unknown",},],'
-                    '"assessments":[{"ref":"local:a","subject_ref":'
-                    + json.dumps(payload["goal"]["subject_ref"]) +
+                    '"assessments":[{"ref":"local:a","subject":'
+                    + json.dumps("current_goal") +
                     ',"judgment":"UNDETERMINED","rationale":"Operational contribution remains open",},],}'
                 ))
             return tools_reply("report", {
@@ -69,10 +69,18 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 "rationale": "The target route is missing.",
             }]})
         if general == 2:
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H"], "question": "Does the rule affect reachability?",
-                "targets": [{"device": "CE"}], "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does the rule affect reachability?",
+                        "related_hypotheses": ["H"],
+                        "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                    },
+                    "targets": [{"device": "CE"}],
+                },
+            )
         return tools_reply("abstain", {"reason": "Retain the unresolved assessment."})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)

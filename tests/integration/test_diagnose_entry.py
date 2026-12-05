@@ -1217,7 +1217,9 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 )
                 assert payload["feedback"].stop_reason == expected
                 assert not payload["feedback"].observation_refs
-            return validate_scripted_turn(schema, payload,
+            return validate_scripted_turn(
+                schema,
+                payload,
                 {
                     "hypotheses": [hypothesis],
                     "critical_unknowns": [
@@ -1234,13 +1236,16 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                             if step == 1 or force_no_progress
                             else "READ_BGP_ROUTE"
                         ),
-                        "question": "Does the selected route exist?",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_refs": ["H1"],
+                        "goal": {
+                            "mode": "premise",
+                            "question": "Does the selected route exist?",
+                            "related_hypotheses": ["H1"],
+                            "purpose": "RESOLVE_CAUSAL_LINK",
+                        },
                         "question_ref": "U1",
                         "targets": [{"device": "ISP" if step == 0 else "CE", **selector}],
                     },
-                }
+                },
             )
 
     app = VerificationCaseApplication(
@@ -1460,19 +1465,30 @@ async def test_goal_reference_repair_and_result_reuse(
                     "meaning": "Route absence",
                     "basis_ids": [context.finding_summary[0].finding.finding_id],
                 }]
-            return validate_scripted_turn(schema, payload,
+            return validate_scripted_turn(
+                schema,
+                payload,
                 {
                     **turn,
                     "action": {
                         "kind": "VERIFY_FORMAL",
                         "requested_operation": "READ_BGP_ROUTE",
                         "targets": [selector],
-                        "question": "Does the selected route exist?",
-                        "purpose": "RESOLVE_CAUSAL_LINK",
-                        "hypothesis_refs": ["invented" if revision == 0 and invalid_goal_field == "hypothesis" else hypothesis],
-                        "question_ref": "invented" if revision == 0 and invalid_goal_field == "question" else unknown,
+                        "goal": {
+                            "mode": "premise",
+                            "question": "Does the selected route exist?",
+                            "related_hypotheses": [
+                                "invented"
+                                if revision == 0 and invalid_goal_field == "hypothesis"
+                                else hypothesis
+                            ],
+                            "purpose": "RESOLVE_CAUSAL_LINK",
+                        },
+                        "question_ref": "invented"
+                        if revision == 0 and invalid_goal_field == "question"
+                        else unknown,
                     },
-                }
+                },
             )
 
     outcome = await VerificationCaseApplication(
@@ -1690,7 +1706,6 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
                 return validate_scripted_turn(schema, payload, {**state, "action": {
                     "kind": "REVISE_SCOPE",
-                    "base_revision": scope.revision,
                     "proposed_targets": [{"device": dependency}],
                     "rationale": "Compare the selected route with the upstream hop.",
                     "supporting_evidence_refs": evidence_refs,
@@ -2538,7 +2553,10 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     "unresolved": goal["structural_unknowns"],
                 }})
             assert role == "diagnosis.general"
-            ctx = ContextPack.model_validate(payload["context_pack"])
+            from anthill.contracts.scoping import ScopingResult
+
+            handoff = payload["context_pack"].get("scoping_result")
+            scoping_result = ScopingResult.model_validate(handoff) if handoff else None
             empty = {"hypotheses": [], "critical_unknowns": []}
             revision = payload["diagnosis_revision"]
             if revision == 0 and mode in {"invalid-hypothesis", "foreign-span"}:
@@ -2558,23 +2576,23 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
             assert revision == 1
             if mode in rejections:
-                assert ctx.scoping_result is None
+                assert scoping_result is None
                 assert payload["admission_feedback"]["code"] == rejections[mode]
             else:
-                assert ctx.scoping_result is not None
+                assert scoping_result is not None
                 stop = {
                     "reserve-diagnosis": "DIAGNOSIS_MODEL_CALL_RESERVED",
                     "deadline": "SCOPING_DEADLINE",
                     "bad-relation": "SCOPING_INVALID_MODEL_OUTPUT",
                 }.get(mode)
                 if stop:
-                    assert ctx.scoping_result.stop_reason == stop
-                assert ctx.scoping_result.outcome != "ANSWERED"
-                assert ctx.scoping_result.unresolved == tuple(goal["structural_unknowns"])
-                assert not ctx.scoping_result.relations
+                    assert scoping_result.stop_reason == stop
+                assert scoping_result.outcome != "ANSWERED"
+                assert scoping_result.unresolved == tuple(goal["structural_unknowns"])
+                assert not scoping_result.relations
                 if mode == "advice-only":
-                    assert ctx.scoping_result.summary.startswith("The link is reported")
-                    assert not ctx.scoping_result.suggested_next_steps
+                    assert scoping_result.summary.startswith("The link is reported")
+                    assert not scoping_result.suggested_next_steps
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(

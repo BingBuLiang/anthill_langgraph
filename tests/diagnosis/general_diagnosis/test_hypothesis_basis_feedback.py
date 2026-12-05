@@ -22,7 +22,7 @@ def proposal(refs):
     return DiagnosisProposal.model_validate({
         "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r",
                          "supports": [{"meaning": "support", "basis_ids": refs}]}],
-        "action": {"kind": "REVISE_SCOPE", "base_revision": 0,
+        "action": {"kind": "REVISE_SCOPE",
                    "proposed_targets": [{"device": "r1"}], "rationale": "r"},
     })
 
@@ -122,8 +122,14 @@ def test_support_and_conflict_findings_keep_their_directions_across_turns():
 
 async def test_next_turn_feedback_accepts_visible_evidence():
     payloads = []
-    pack = NS(finding_summary=[], evidence_summary=[evidence("ev:visible")], case_id="case:test",
-              available_capabilities=[], model_dump=lambda **kwargs: {})
+    pack = NS(
+        finding_summary=[],
+        evidence_summary=[evidence("ev:visible")],
+        case_id="case:test",
+        investigation_scope=NS(scope_id="scope:fixture", revision=1),
+        available_capabilities=[],
+        model_dump=lambda **kwargs: {},
+    )
 
     class Model:
         async def propose(self, role, instructions, payload, schema):

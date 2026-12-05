@@ -1469,7 +1469,11 @@ class DiagnosisContextProjector:
                 "next_step": self.progress.stall_guidance(),
             }
         decision["action_availability"] = self.action_availability(context)
-        decision["investigation_progress"] = {
+        decision["investigation_progress"] = self.investigation_progress(context)
+        return decision
+
+    def investigation_progress(self, context: ContextPack) -> dict[str, JsonValue]:
+        return {
             "consecutive_no_progress": self.progress.no_progress,
             "last_round": self.progress.last_round,
             "replanning_used": self.progress.replanning_used,
@@ -1485,7 +1489,6 @@ class DiagnosisContextProjector:
                 ),
             } if self.progress.no_progress else {}),
         }
-        return decision
 
     def action_availability(self, context: ContextPack) -> dict[str, JsonValue]:
         session = self.session

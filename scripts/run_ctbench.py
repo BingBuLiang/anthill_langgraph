@@ -48,7 +48,8 @@ from anthill.repair.workflow import run_repair
 Q1_CHANGE_DEVICES = frozenset({"CORE_SW_01"})
 
 REPLAY_GUIDANCE = (
-    "These are static CTBench captures. Use only authorized READ_CLI requests selected from "
+    "These are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
+    "from "
     "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
     "Revisit archived stdout through EvidenceAccess. Keep causal claims within what the "
     "captured configuration and runtime output directly support. On CONCLUDE, fill each anchor "

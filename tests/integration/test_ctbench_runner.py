@@ -1,7 +1,9 @@
 """Stage selection and repair-only preflight for the CTBench Q1 command."""
 
 import json
+from asyncio import CancelledError
 from collections import Counter
+from contextlib import nullcontext
 from argparse import Namespace
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -138,7 +140,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                             "stream": "stdout", "byte_range": [0, len(body)]},
             })
         if step == 2:
-            refs["span"] = "receipt:" + refs["gda_receipt"]
+            refs["span"] = {"source": refs["observation"], "quote": disposition}
             return reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "local:h",
                 "mechanism": "Configured shutdown prevents forwarding on CE eth1.",
@@ -172,12 +174,28 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                 return reply("inspect_evidence", {"request": read},
                              ("inspect_evidence", {"request": {"operation": "list_observations"}}))
             assert bool(payload.get("replanning")) == (mode == "recover")
-            return reply("verify_open", {
-                "question": "Does the configured shutdown explain loss of forwarding on CE eth1?",
-                "hypothesis_refs": [hypothesis], "targets": [{"device": "CE", "interface": "eth1"}],
-                "evidence_refs": [refs["evidence"]],
-                "verification_scope": "PREMISE_ONLY" if mode == "premise" else "FULL_MECHANISM",
-            })
+            return reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": (
+                            "Does the configured shutdown explain loss of forwarding on CE eth1?"
+                        ),
+                        "related_hypotheses": [hypothesis],
+                    }
+                    if mode == "premise"
+                    else {
+                        "mode": "full_mechanism",
+                        "hypothesis": hypothesis,
+                        "investigation_focus": (
+                            "Does the configured shutdown explain loss of forwarding on CE eth1?"
+                        ),
+                    },
+                    "targets": [{"device": "CE", "interface": "eth1"}],
+                    "evidence_refs": [refs["evidence"]],
+                },
+            )
         if step == pivot + 1:
             assert "read_cli" in tools
             report = payload["feedback"]
@@ -578,28 +596,48 @@ def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
 
 @pytest.mark.parametrize("scenario", [
     "four_archives", "long_verification", "long_closing", "scoping_budget",
-    "mixed_fits", "mixed_pressure",
+    "mixed_fits", "mixed_pressure", "blocked_handoff", "blocked_503", "blocked_cancel",
+    "blocked_budget", "blocked_stale", "blocked_partial",
 ])
 def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch, scenario):
     """Exercise the CLI with synthetic captures and authoritative Case persistence."""
+    blocked = scenario.startswith("blocked_")
     source_lengths = {
         "four_archives": (2832, 2830, 217, 181),
+        "blocked_handoff": (3668, 4785, 2830),
         "long_verification": (4785, 1353),
         "long_closing": (4785, 1353),
         "scoping_budget": (4096, 1566),
         "mixed_fits": (2832, 2830, 217, 181),
         "mixed_pressure": (2832, 2830, 217, 181),
-    }[scenario]
-    long_case = scenario.startswith("long_")
+    }["blocked_handoff" if blocked else scenario]
+    long_case = scenario.startswith("long_") or blocked
     mixed_batch = scenario.startswith("mixed_")
     commands = ("show running-config", "show ip route", "show interface brief", "show ip ospf neighbor")
     captures = {
         command: f"fixture-archive-{index} " + chr(65 + index) * (size - 18)
         for index, (command, size) in enumerate(zip(commands, source_lengths))
     }
+    if scenario.startswith("long_"):
+        body = bytearray(captures[commands[0]].encode())
+        for start, end, label in ((640, 980, "first record"), (3000, 3120, "second record"),
+                                  (4200, 4320, "tail record")):
+            body[start - 1:end + 1] = b"\n" + label.encode().ljust(end - start, b".") + b"\n"
+        captures[commands[0]] = body.decode()
     assert [len(body.encode()) for body in captures.values()] == list(source_lengths)
-    parent_command = "show interface brief"
+    parent_command = commands[3] if blocked else "show interface brief"
     parent_body = "fixture-parent-observation " + "P" * 37
+    if scenario == "blocked_partial":
+        from anthill.case.orchestration.turn_admission import TurnAdmissionService
+
+        permits = TurnAdmissionService.permits_general_source
+
+        def parent_scope(self, row):
+            return permits(self, row) and row.request.args.get("command") != commands[1]
+
+        monkeypatch.setattr(TurnAdmissionService, "permits_general_source", parent_scope)
+    if scenario == "blocked_budget":
+        parent_body = parent_body.ljust(256, "P")
     if long_case:
         captures[parent_command] = parent_body
     question = tmp_path / "question.json"
@@ -607,6 +645,14 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
         "question_number": 99, "scenario_id": "34758557-0a57-41d2-83dc-cbf0e842be72",
         "question": {"text": "Determine which observations are available for CE's reported routing problem."},
     }))
+    if scenario == "blocked_budget":
+        # Negative case: a Case-wide limit covers the six parent-source sends and three
+        # verifier requests, leaving less than the smallest new parent window.
+        from anthill.case.application import DEFAULT_QUOTAS
+
+        monkeypatch.setitem(
+            DEFAULT_QUOTAS, BudgetResource.MODEL_RAW_BYTES, 6 * len(parent_body) + 3 * 10594
+        )
     capture_directory = tmp_path / "99" / "CE"
     capture_directory.mkdir(parents=True)
     for command, body in captures.items():
@@ -739,14 +785,76 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     "ref": "local:h", "mechanism": "CE's local configuration may account for the symptom.",
                     "rationale": "Verify the local operational and configured views.", "fault_targets": ["CE"],
                 }]})
-            if step == 2:
-                return tools_reply("verify_open", {
-                    "hypothesis_refs": payload["committed_hypothesis_refs"],
-                    "verification_scope": "FULL_MECHANISM", "question": "Do the local views support the mechanism?",
-                    "targets": [{"device": "CE"}],
-                    "cli_reads": [{"device": "CE", "command": command} for command in captures
-                                  if command != parent_command],
-                })
+            if blocked and 2 <= step < 5:
+                return tools_reply(
+                    "inspect_evidence", {"request": {"operation": "list_observations"}}
+                )
+            if step == (5 if blocked else 2):
+                if blocked:
+                    assert payload["replanning"]
+                    assert (
+                        payload["decision_input"]["investigation_progress"][
+                            "consecutive_no_progress"
+                        ]
+                        == 3
+                    )
+                return tools_reply(
+                    "verify_open",
+                    {
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": (payload["committed_hypothesis_refs"])[0],
+                            "investigation_focus": "Do the local views support the mechanism?",
+                        },
+                        "targets": [{"device": "CE"}],
+                        "cli_reads": [
+                            {"device": "CE", "command": command}
+                            for command in captures
+                            if command != parent_command
+                        ],
+                    },
+                )
+            if blocked:
+                tools = payload["available_tools"]
+                assert "read_cli" not in tools
+                if step == 6:
+                    if scenario == "blocked_budget":
+                        assert tools == ["abstain"] and payload["required_stop"] == "NO_PROGRESS"
+                        assert not windows
+                        return tools_reply(
+                            "abstain", {"reason": "No new material fits the remaining quota."}
+                        )
+                    assert "inspect_evidence" in tools and not payload["final_turn"]
+                    assert payload["feedback"]["execution_outcome"] == "BLOCKED"
+                    assert not payload["feedback"].get("accepted_assessments")
+                    assert payload["decision_input"]["investigation_progress"][
+                        "awaiting_evidence_confirmation"
+                    ]
+                    delivered = [row for row in windows if row["projection_source"] == "HANDOFF"]
+                    expected_sizes = (
+                        [2830, 3668] if scenario == "blocked_partial" else [2830, 3668, 4096]
+                    )
+                    assert sorted(len(row["text"].encode()) for row in delivered) == expected_sizes
+                    if scenario == "blocked_partial":
+                        assert captures[commands[1]][:128] not in json.dumps(wire)
+                    if scenario == "blocked_cancel":
+                        raise CancelledError
+                    if scenario == "blocked_503":
+                        return httpx.Response(503, json={"error": {"message": "fixture outage"}})
+                    if scenario == "blocked_stale":
+                        with SQLiteDomainStore(directory / "state.sqlite3").transaction() as tx:
+                            scope = tx.scope(payload["context_pack"]["case_id"])
+                            tx.replace_scope(
+                                scope.model_copy(update={"revision": scope.revision + 1}),
+                                expected_revision=scope.revision,
+                            )
+                    return tools_reply(
+                        "inspect_evidence", {"request": {"operation": "list_observations"}}
+                    )
+                assert step == 7
+                return tools_reply(
+                    "abstain", {"reason": "The observations lack an independent assessment."}
+                )
             [assessment] = payload["feedback"]["accepted_assessments"]
             assert assessment["proposal"]["assessment"] in {"SUPPORTED", "PROVISIONAL"}
             assert assessment["assessment_id"] in payload["feedback"]["current_assessment_refs"]
@@ -764,6 +872,28 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
             if step == 1:
                 [first, *rest] = cli_calls(role)
                 return tools_reply(*first, *rest)
+            if blocked:
+                if step == 2:
+                    rows = [row for row in payload["context"]["observation_summary"]
+                            if row["raw_output_refs"][0]["captured_bytes"] in source_lengths]
+                    assert len(rows) == 3
+                    queries = [("inspect_evidence", {"request": {"operation": "inspect",
+                               "ref": row["observation_id"]}}) for row in rows]
+                    return tools_reply(*queries[0], *queries[1:])
+                return tools_reply(
+                    "submit_verification_update",
+                    {
+                        "assessments": [
+                            {
+                                "ref": "local:unbound",
+                                "subject": "local:undeclared",
+                                "judgment": "PROVISIONAL",
+                                "basis_refs": ["local:undeclared"],
+                                "rationale": "An unresolved comparison.",
+                            }
+                        ]
+                    },
+                )
             if step == 2:
                 rows = [row for row in payload["context"]["observation_summary"]
                         if row["raw_output_refs"][0]["captured_bytes"] in source_lengths]
@@ -795,17 +925,22 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     }})
             if step == (5 if scenario == "long_closing" else 4):
                 long = next(row for row in windows if row["end_byte"] == 4096)
-                receipt = long["receipt_id"]
-                basis = [f"receipt:{receipt}@640:980"]
+                def cite(window, prefix):
+                    line = next(
+                        line for line in window["text"].splitlines() if line.startswith(prefix)
+                    )
+                    return {"source": window["observation_id"], "quote": line}
+
+                basis = [cite(long, "first record")]
                 if scenario == "long_closing":
                     tail = next(row for row in windows if row["start_byte"] == 4096)
-                    basis.append(f"receipt:{tail['receipt_id']}@4200:4320")
+                    basis.append(cite(tail, "tail record"))
                     followup = ()
                 else:
-                    basis.append(f"receipt:{receipt}@3000:3120")
+                    basis.append(cite(long, "second record"))
                     followup = (("report", {"assessment_refs": ["local:joint"]}),)
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:joint", "subject_ref": payload["goal"]["subject_ref"], "judgment": "PROVISIONAL",
+                    "ref": "local:joint", "subject": "current_goal", "judgment": "PROVISIONAL",
                     "basis_refs": basis, "rationale": "Two precise citation ranges from verified reading windows.",
                 }]}, *followup)
             [assessment] = payload["progress"]["admitted_assessments"]
@@ -834,25 +969,61 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
         **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(checked_provider)),
     ))
     monkeypatch.setattr(runner.CTBenchClient, "_request", replay)
-    exit_code = runner.main([str(question), "--run-dir", str(directory), "--dotenv", str(dotenv),
-                             "--model", "fixture"])
+    with pytest.raises(CancelledError) if scenario == "blocked_cancel" else nullcontext():
+        exit_code = runner.main(
+            [
+                str(question),
+                "--run-dir",
+                str(directory),
+                "--dotenv",
+                str(dotenv),
+                "--model",
+                "fixture",
+            ]
+        )
     (directory / "sdk-wire.json").write_text(json.dumps(observed, indent=2))
     if request_failures:
         raise request_failures[0]
-    assert exit_code == 0
-    result = json.loads((directory / "run.json").read_text())
-    assert result["status"] == "ABSTAINED"
+    interrupted = scenario in {"blocked_503", "blocked_cancel", "blocked_stale"}
+    if scenario != "blocked_cancel":
+        assert exit_code == (2 if interrupted else 0)
+        result = json.loads((directory / "run.json").read_text())
+        assert result["status"] == ("FAILED" if interrupted else "ABSTAINED")
     store = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
     with store.transaction(write=False) as tx:
-        trace = tx.diagnosis_events(result["case_id"])
-        _, budget = tx.budget(result["case_id"], "VERIFICATION")
-        spans = tx.spans(result["case_id"])
+        [case_id] = tx.case_ids()
+        trace = tx.diagnosis_events(case_id)
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        spans = tx.spans(case_id)
     dispatched = [row["payload"] for row in trace if row["kind"] == "evidence_working_set_dispatched"]
     assert sum(row["charged_bytes"] for row in dispatched) == budget.used[BudgetResource.MODEL_RAW_BYTES]
     if scenario == "four_archives":
         assert len(observed["general"]) == 5
         assert sum(row["raw_bytes"] for row in dispatched if row["actor"].startswith("diagnosis.general")) == 30300
-    if long_case:
+    if blocked:
+        assert not spans
+        [report] = [row["payload"] for row in trace if row["kind"] == "verification_report"]
+        assert report["execution_outcome"] == "BLOCKED" and not report["agent_reported"]
+        assert not report["accepted_assessments"]
+        deliveries = [row["payload"] for row in trace if row["kind"] == "evidence_window_delivered"]
+        child = {row["observation_id"]: row["receipt_id"] for row in deliveries
+                 if row["actor"] == report["assignment_ref"]}
+        parent = [row for row in deliveries if row["actor"].startswith("diagnosis.general")
+                  and row["observation_id"] in child]
+        settlements = [row["payload"] for row in trace if row["kind"] == "diagnosis_progress"]
+        if interrupted or scenario == "blocked_budget":
+            assert not parent and len(observed["general"]) == 6
+            assert settlements[-1]["consecutive_no_progress"] == 4
+            assert settlements[-1]["new_confirmed_coverage_bytes"] == 0
+        else:
+            assert len(parent) == (2 if scenario == "blocked_partial" else 3)
+            assert all(row["receipt_id"] != child[row["observation_id"]] for row in parent)
+            assert [
+                (row["consecutive_no_progress"], row["new_confirmed_coverage_bytes"])
+                for row in settlements[-2:]
+            ] == [(0, 6498 if scenario == "blocked_partial" else 10594), (1, 0)]
+        assert len([row for row in trace if row["kind"] == "diagnosis_replanning"]) == 1
+    elif long_case:
         second = (4200, 4320) if scenario == "long_closing" else (3000, 3120)
         assert {(span.start_byte, span.end_byte) for span in spans} == {(640, 980), second}
         assert any(row["kind"] == "verification_report_delivered" for row in trace)

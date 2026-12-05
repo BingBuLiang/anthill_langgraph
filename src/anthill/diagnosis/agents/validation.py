@@ -177,6 +177,14 @@ def validation_detail(
             if isinstance(item, int):
                 path += f"[{item}]"
             else:
+                if index == 1 and loc[0] == "goal":
+                    # Pydantic inserts the selected discriminator tag into the error
+                    # location. It is a value of goal.mode, not an argument key.
+                    discriminator, tags = _discriminator_info(
+                        schema, _schema_node_at(schema, ("goal",))
+                    )
+                    if discriminator == "mode" and item in tags:
+                        continue
                 if error_type == "extra_forbidden" and index == len(loc) - 1:
                     known_host_field = (
                         path == "verify_hypothesis.goal" and item in VerificationGoal.model_fields

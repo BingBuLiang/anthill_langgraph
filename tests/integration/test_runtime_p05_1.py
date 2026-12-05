@@ -29,7 +29,7 @@ def inspect(ref):
 def assessment(ref, statement, label="a"):
     return (
         {"ref": f"local:condition-{label}", "statement": statement, "role": "SUPPORTING"},
-        {"ref": f"local:{label}", "subject_ref": f"local:condition-{label}",
+        {"ref": f"local:{label}", "subject": f"local:condition-{label}",
          "basis_refs": [ref], "judgment": "PROVISIONAL",
          "rationale": "The delivered source supports this local observation."},
     )
@@ -74,9 +74,14 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 return tools_reply(
                     "verify_open",
                     {
-                        "hypothesis_refs": ["H"],
-                        "question": "Do local facts distinguish a binding from route membership?",
-                        "assessment_scope": "Local evidence relevant to the mechanism",
+                        "goal": {
+                            "mode": "premise",
+                            "question": (
+                                "Do local facts distinguish a binding from route membership?"
+                            ),
+                            "related_hypotheses": ["H"],
+                        },
+                        "conclusion_scope": "Local evidence relevant to the mechanism",
                         "targets": [
                             PEER_TARGET
                             if second == "reuse"
@@ -155,6 +160,8 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 else:
                     assert any("deny 5" in row["text"] for row in payload["evidence_working_set"])
                 ref = refs["projection"] if outside else refs["config"]
+                if second == "config":
+                    ref = {"source": ref, "quote": "deny 5"}
                 return tools_reply(
                     "submit_verification_update",
                     assessment_actions(assessment(ref, "The local policy contains a deny entry.")),
@@ -418,12 +425,18 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         if gda == 1:
             return _hypothesis()
         if gda == 2:
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H"],
-                "question": "Is the route advertised to the selected peer?",
-                "targets": [PEER_TARGET],
-                "cli_reads": [{"device": "CE", "command": "show ip ospf neighbor json"}],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Is the route advertised to the selected peer?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [PEER_TARGET],
+                    "cli_reads": [{"device": "CE", "command": "show ip ospf neighbor json"}],
+                },
+            )
         return tools_reply("abstain", {"reason": "Stop."})
 
     result, store = await run_case(

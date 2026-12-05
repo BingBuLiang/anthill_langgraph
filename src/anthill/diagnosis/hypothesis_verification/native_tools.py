@@ -59,14 +59,24 @@ def _action_tool(name: str, model: type, description: str) -> dict:
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return base_native_tool(name)
     tool = function_tool(name, model, description, "kind")
-    tool["function"]["parameters"] = compact_schema(tool["function"]["parameters"])
+    tool["function"]["parameters"] = compact_schema(
+        tool["function"]["parameters"],
+        description_limit=0 if name in {"request_discovery", "check_claims"} else None,
+    )
     return tool
 
 
 def verification_native_tools(
-    assignment: VerificationAssignment, *, formal: bool, discovery: bool, evidence: bool,
-    closing: bool = False, network_reads: bool = True,
-    read_operations: Collection[str] | None = None, request_read: bool = False,
+    assignment: VerificationAssignment,
+    *,
+    formal: bool,
+    discovery: bool,
+    evidence: bool,
+    closing: bool = False,
+    network_reads: bool = True,
+    read_operations: Collection[str] | None = None,
+    request_read: bool = False,
+    symptom_count: int = 0,
 ) -> list[dict]:
     names = set(_ACTIONS)
     if closing:
@@ -91,12 +101,25 @@ def verification_native_tools(
         _action_tool(name, model, description)
         for name, (model, description) in _ACTIONS.items() if name in names
     ]
+    update = next(
+        tool["function"]
+        for tool in tools
+        if tool["function"]["name"] == "submit_verification_update"
+    )
+    update["parameters"]["anyOf"] = [
+        {"required": [name], "properties": {name: {"minItems": 1}}}
+        for name in update["parameters"]["properties"]
+    ]
+    if symptom_count <= 1:
+        update["parameters"]["$defs"]["VerificationJudgment"]["properties"].pop("target_symptom_indices")
     if evidence and not closing:
         tools.append(base_native_tool("query_topology"))
     return tools
 
 
-def verification_native_action(name: str, arguments: dict) -> VerificationAction:
+def verification_native_action(
+    name: str, arguments: dict, *, symptom_count: int = 0,
+) -> VerificationAction:
     if name == "query_topology":
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
@@ -104,7 +127,17 @@ def verification_native_action(name: str, arguments: dict) -> VerificationAction
     if name == "check_claims":
         return EvaluateAction(kind="EVALUATE", claims=validate_arguments(FormalChecks, arguments).claims)
     model, _ = _ACTIONS[name]
-    return validate_arguments(model, arguments, kind=_KINDS.get(name, name.upper()))
+    action = validate_arguments(model, arguments, kind=_KINDS.get(name, name.upper()))
+    if isinstance(action, SubmitVerificationUpdate) and symptom_count <= 1:
+        for index, judgment in enumerate(action.assessments):
+            if "target_symptom_indices" in judgment.model_fields_set:
+                raise tool_failure(
+                    "SYMPTOM_SELECTOR_UNAVAILABLE", f"assessments[{index}].target_symptom_indices",
+                    "Use claims_causal_effect to declare the effect on the single reported "
+                    "symptom.",
+                    stage="TOOL_ARGUMENT_VALIDATION",
+                )
+    return action
 
 
 def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
@@ -123,7 +156,9 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
     )):
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
-            "Use up to four independent reads. Multiple archive queries form an archive-only batch. An update may accompany existing independent actions, and REPORT may accompany an update.",
+            "Use load_skill alone. Use up to four independent reads. Multiple archive queries "
+            "form an archive-only batch. An update may accompany existing independent actions, "
+            "and REPORT may accompany an update.",
         )
     if reports:
         aliases = {row.ref for row in updates[0].assessments} if updates else set()

@@ -204,7 +204,9 @@ class DiagnosisSession:
     delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
     delivered_claims: set[str] = field(default_factory=set)
     delivered_structure: set[str] = field(default_factory=set)
-    verification_handoff_windows: dict[tuple[str, int, int | None], None] = field(default_factory=dict)
+    verification_handoff_windows: dict[tuple[str, int, int | None], str] = field(
+        default_factory=dict
+    )
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     epistemic_commits: list[EpistemicCommit] = field(default_factory=list)
     historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)

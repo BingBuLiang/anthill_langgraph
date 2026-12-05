@@ -25,9 +25,9 @@ def verification_report(payload, window, judgment, rationale, gap=None):
         "conditions": [{"ref": "local:gap", "statement": gap, "role": "DISCRIMINATING"}]
         if gap else [],
         "assessments": [{
-            "ref": "local:checked", "subject_ref": payload["goal"]["subject_ref"],
+            "ref": "local:checked", "subject": "current_goal",
             "judgment": judgment, "rationale": rationale,
-            "basis_refs": [window["receipt_id"]],
+            "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
         }],
     }, ("report", {"assessment_refs": ["local:checked"]}))
 
@@ -78,8 +78,11 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
             return tools_reply(
                 "verify_open",
                 {
-                    "question": "Is the comparison interface present?",
-                    "hypothesis_refs": [ref],
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Is the comparison interface present?",
+                        "related_hypotheses": [ref],
+                    },
                     "targets": [{"device": "ISP", "interface": "eth1"}],
                     "cli_reads": [{"device": "ISP", "command": CLI["command"]}],
                 },
@@ -223,8 +226,13 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
             return tools_reply(
                 "verify_open",
                 {
-                    "question": "Does the local interface exist in the captured interface state?",
-                    "hypothesis_refs": [ref],
+                    "goal": {
+                        "mode": "premise",
+                        "question": (
+                            "Does the local interface exist in the captured interface state?"
+                        ),
+                        "related_hypotheses": [ref],
+                    },
                     "targets": [
                         {"device": "ISP" if mode == "other_device" else "CE", "interface": "eth1"}
                     ],
@@ -420,8 +428,11 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             return tools_reply(
                 "verify_open",
                 {
-                    "question": "Does the interface state satisfy the local condition?",
-                    "hypothesis_refs": [ref],
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does the interface state satisfy the local condition?",
+                        "related_hypotheses": [ref],
+                    },
                     "targets": [{"device": "CE", "interface": "eth1"}],
                     "cli_reads": []
                     if mode == "blocked"

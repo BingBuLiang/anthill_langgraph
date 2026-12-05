@@ -185,29 +185,66 @@ class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
             if not self.claim:
                 self.claim = "inspected"
                 return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
-            return schema.model_validate({"action": {
-                "kind": "STOP", "reason": "The route was observed.",
-                "assessments": [{
-                    "assessment": "SUPPORTED", "basis_refs": [evidence["evidence_id"]],
-                    "hypothesis_relations": [{
-                        "hypothesis_ref": "H", "relation": "SUPPORTS",
-                        "explanation": "Supports the assigned route hypothesis.",
-                    }],
-                    "explanation": "The route is present in the delivered output.",
-                }],
-            }})
+            return schema.model_validate(
+                {
+                    "action": {
+                        "kind": "STOP",
+                        "reason": "The route was observed.",
+                        "assessments": [
+                            {
+                                "assessment": "SUPPORTED",
+                                "basis_refs": [
+                                    {
+                                        "source": evidence["evidence_id"],
+                                        "quote": payload["evidence_working_set"][0]["text"],
+                                    }
+                                ],
+                                "hypothesis_relations": [
+                                    {
+                                        "hypothesis_ref": "H",
+                                        "relation": "SUPPORTS",
+                                        "explanation": "Supports the assigned route hypothesis.",
+                                    }
+                                ],
+                                "explanation": "The route is present in the delivered output.",
+                            }
+                        ],
+                    }
+                }
+            )
         self.calls += 1
         pack = payload["context_pack"]
         if self.calls == 2:
-            return schema.model_validate({
-                "hypotheses": [{"ref": "H", "mechanism": "The route is present",
-                                "rationale": "Check the local route", "fault_targets": ["CE"]}],
-                "action": {"kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
-                           "verification_scope": "FULL_MECHANISM",
-                           "question": "Is the local route present?", "targets": [
-                               {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                                "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}]},
-            })
+            return schema.model_validate(
+                {
+                    "hypotheses": [
+                        {
+                            "ref": "H",
+                            "mechanism": "The route is present",
+                            "rationale": "Check the local route",
+                            "fault_targets": ["CE"],
+                        }
+                    ],
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "H",
+                            "investigation_focus": "Is the local route present?",
+                        },
+                        "targets": [
+                            {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": "10.10.10.0/24",
+                            },
+                            {"device": "CE"},
+                        ],
+                    },
+                }
+            )
         evidence = pack["evidence_summary"][0]
         self.evidence_id = evidence["evidence_id"]
         if self.calls == 3:

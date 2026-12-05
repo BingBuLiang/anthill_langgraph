@@ -25,8 +25,9 @@ from anthill.contracts.diagnosis import (
 )
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.evidence_access import EvidenceAction, EvidenceQuote
 from anthill.contracts.goals import (
+    CausalScope,
     EvidenceAssessment,
     ProposalText,
     ScopingProposal,
@@ -34,7 +35,6 @@ from anthill.contracts.goals import (
     VerificationGoalProposal,
     VerificationPurpose,
     VerificationReport,
-    _AssessmentGoal,
 )
 from anthill.contracts.scopes import (
     CandidateDomainProposal,
@@ -42,7 +42,7 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import compact_context_capabilities
+from anthill.diagnosis.agents.native_tools import compact_model_context
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, invoke_with_delivery
 from anthill.diagnosis.hypothesis_verification.planner import (
@@ -55,6 +55,57 @@ TERMINAL_TOOL_GUIDANCE = (
     "Call one exposed terminal tool. Use abstain when the available assessments "
     "and configuration grounding cannot support a conclusion."
 )
+
+
+def _expose_native_actions(
+    current: dict,
+    delivery: ModelDelivery,
+    tools: list[dict],
+    *,
+    replanning: bool,
+    settle_delivery: bool,
+) -> None:
+    """Publish one action menu for initial dispatch, retry and final preparation."""
+    from anthill.diagnosis.general_diagnosis.native_tools import diagnosis_native_tools
+
+    tools[:] = diagnosis_native_tools(current)
+    current["available_tools"] = [tool["function"]["name"] for tool in tools]
+    terminal = current["final_turn"]
+    current["execution_phase"] = "TERMINAL_ONLY" if terminal else "INVESTIGATION"
+    if terminal:
+        delivery.allow_pool_batch = False
+        current.pop("call_combinations", None)
+        current.pop("formal_verification_operations", None)
+        decision = current["decision_input"]
+        decision.pop("action_availability", None)
+        decision.pop("stalled_investigations", None)
+        progress = decision.get("investigation_progress", {})
+        progress.pop("conditional_paths", None)
+        progress.pop("guidance", None)
+        for key in (
+            "available_capabilities", "capability_transparency", "skill_catalog",
+            "evidence_access_options", "authorized_investigation",
+        ):
+            current["context_pack"].pop(key, None)
+        current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+        return
+    current["call_combinations"] = (
+        "Use one action. Up to four independent Pool queries may share a "
+        "response, optionally with one reasoning update. A reasoning update "
+        "may instead accompany one terminal decision. Physical reads, skills, "
+        "verification and delegation must each be proposed alone."
+        if delivery.allow_pool_batch else "Use one tool call per response."
+    )
+    if replanning:
+        current["required_next_action"] = (
+            "The previous rounds made no observable progress. Choose a different "
+            "applicable path from decision_input or finish with abstain."
+        )
+    if settle_delivery:
+        current["required_next_action"] = (
+            "The prior action is awaiting confirmed delivery. Continue if this "
+            "request supplies new material. Otherwise use a terminal tool."
+        )
 
 
 def _compact_verification_feedback(
@@ -71,6 +122,10 @@ def _compact_verification_feedback(
         "unresolved_unknown_refs", "reused_goal_ref", "reason_codes",
     })
     result["execution_outcome"] = feedback.execution_outcome
+    for issue in feedback.reference_issues:
+        if issue.code == "STALE_VERIFICATION_HYPOTHESIS":
+            result["reference_issue"] = {"field_path": issue.field, "code": issue.code,
+                                         "next_step": issue.reference_source}
     current = set(feedback.current_assessment_refs)
     if applicable is not None:
         current.intersection_update(applicable)
@@ -117,7 +172,7 @@ def _compact_verification_feedback(
 
 
 def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
-    compact_context_capabilities(pack_view)
+    compact_model_context(pack_view)
     if isinstance(rows := pack_view.get("evidence_summary"), list):
         pack_view["evidence_summary"] = [row for row in rows if (
             (row.get("fact") or {}).get("kind") not in ROUTE_PROJECTION_KINDS
@@ -130,9 +185,13 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
             for item in hypotheses
         ]
         if isinstance(decision_view, dict) and isinstance(candidates := decision_view.get("hypotheses"), list):
-            decision_view["hypotheses"] = [
-                {"ref": item["ref"]} for item in candidates if isinstance(item, dict) and "ref" in item
+            candidate_refs = [
+                item["ref"] for item in candidates if isinstance(item, dict) and "ref" in item
             ]
+            if set(candidate_refs) == {row.get("ref") for row in state["hypotheses"]}:
+                decision_view.pop("hypotheses")
+            else:
+                decision_view["hypotheses"] = [{"ref": ref} for ref in candidate_refs]
     if isinstance(state, dict):
         unknowns = state.get("critical_unknowns")
         if isinstance(unknowns, list):
@@ -412,9 +471,12 @@ class QuestionDisposition(StrictModel):
     )
     reason: ProposalText = Field(max_length=600)
     answer: ProposalText | None = Field(default=None, max_length=600)
-    basis_refs: tuple[ProposalText, ...] = Field(
+    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
         default=(), max_length=8,
-        description="For ANSWERED, cite current delivered evidence, a substantive receipt or span, current finding, or applicable direct report basis.",
+        description=(
+            "Cite a normalized fact, retained span, exact raw source and quote, current finding, "
+            "or applicable direct report basis."
+        ),
     )
 
     @model_validator(mode="after")
@@ -496,74 +558,49 @@ class DelegateScopingAction(StrictModel):
     )
 
 
-class VerifyOpenAction(_AssessmentGoal):
-    """Delegate a focused question for independent in-depth investigation.
+class VerificationPremise(StrictModel):
+    mode: Literal["premise"]
+    question: ProposalText
+    related_hypotheses: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
+    causal_scope: CausalScope | None = None
 
-    Align the question, targets and expected decision impact. Use applicable prior evaluations
-    and remaining resources to decide which uncertainty warrants independent investigation.
-    """
 
-    kind: Literal["VERIFY_OPEN"] = Field(
-        default="VERIFY_OPEN",
-        description="Delegate investigation of a material uncertain proposition to the Hypothesis Verification Agent.",
-    )
-    question: ProposalText = Field(description="Open proposition or knowledge gap for the verifier to investigate using authorized evidence.")
+class FullMechanism(StrictModel):
+    mode: Literal["full_mechanism"]
+    hypothesis: ProposalText
+    investigation_focus: ProposalText | None = Field(default=None, max_length=600)
+
+
+class _VerificationRequest(StrictModel):
+    goal: Annotated[VerificationPremise | FullMechanism, Field(discriminator="mode")]
+    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+    question_ref: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+    conclusion_scope: ProposalText | None = None
+
+
+class VerifyOpenAction(_VerificationRequest):
+    """Delegate a premise or a single committed mechanism for independent in-depth investigation."""
+
+    kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
     expected_decision_impact: ProposalText = Field(
         default="Determine how this result affects the current diagnosis.", max_length=600,
-        description="Explain which competing explanation, necessary condition or diagnostic choice the result could change.",
-    )
-    targets: tuple[InvestigationTarget, ...] = Field(
-        min_length=1, max_length=4,
-        description="Use devices in the current VERIFY_OPEN target boundary. Specify the selectors needed for the relevant investigation.",
     )
     evidence_refs: tuple[ProposalText, ...] | None = Field(default=None, max_length=12)
     cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
-    object_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=8,
-        description="For a structured comparison, cite each participant's current evidence subject_key.",
-    )
-    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
-    hypothesis_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=4,
-        description="Committed or same-turn hypothesis refs. Confirming or falsifying requires at least one. Distinguishing requires at least two.",
-    )
-    question_ref: ProposalText | None = Field(
-        default=None, max_length=64,
-        description="Optional live persistent question ref from this case or declared in this turn. The delegation objective is separate.",
-    )
-    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+    object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
-class VerifyFormalAction(_AssessmentGoal):
-    """Delegate a proposition that may use an authorized deterministic analysis."""
+class VerifyFormalAction(_VerificationRequest):
+    """Delegate a premise or mechanism requiring an authorized deterministic operation."""
 
-    kind: Literal["VERIFY_FORMAL"] = Field(
-        default="VERIFY_FORMAL",
-        description="Delegate a proposition with a specific authorized deterministic operation; use VERIFY_OPEN for open investigation without requiring a checker.",
-    )
-    requested_operation: ProposalText = Field(
-        max_length=80, description="An operation listed in formal_verification_operations.",
-    )
-    targets: tuple[InvestigationTarget, ...] = Field(
-        min_length=1, max_length=4,
-        description="Targets within the authorized investigation boundary, with selectors required by the operation.",
-    )
-    question: ProposalText = Field(description="Proposition the verifier should investigate.")
-    purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
-    hypothesis_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=4,
-        description="Committed or same-turn hypothesis refs. Confirming or falsifying requires at least one. Distinguishing requires at least two.",
-    )
-    question_ref: ProposalText | None = Field(
-        default=None, max_length=64,
-        description="Optional live persistent question ref from this case or declared in this turn. The delegation objective is separate.",
-    )
-    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+    kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
+    requested_operation: ProposalText = Field(max_length=80)
 
 
 class ReviseScopeAction(StrictModel):
     kind: Literal["REVISE_SCOPE"] = "REVISE_SCOPE"
-    base_revision: int = Field(strict=True, ge=0)
     proposed_targets: tuple[InvestigationTarget, ...] = ()
     candidate_domains: tuple[CandidateDomainProposal, ...] = ()
     rationale: ProposalText
@@ -586,13 +623,14 @@ class ReviseScopeAction(StrictModel):
         goal_id: str,
         case_id: str,
         current_scope_ref: str,
+        base_revision: int,
     ) -> ScopeExpansionRequest:
         return ScopeExpansionRequest(
             request_id=request_id,
             goal_id=goal_id,
             case_id=case_id,
             current_scope_ref=current_scope_ref,
-            base_revision=self.base_revision,
+            base_revision=base_revision,
             proposed_targets=self.proposed_targets,
             candidate_domains=self.candidate_domains,
             rationale=self.rationale,
@@ -722,7 +760,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
 
 
 VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
-ReviewScope = Callable[[ReviseScopeAction], Awaitable[str]]
+ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
 ReviewTurn = Callable[[DiagnosisAction | DiagnosisProposal, int, str | None], JsonValue | None]
 
 
@@ -976,10 +1014,11 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
+            awaiting_material = awaiting_progress_delivery()
             settle_delivery = (
                 closing_after_rejection is None and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
-                and awaiting_progress_delivery()
+                and awaiting_material
             )
             replanning = (
                 not settle_delivery and closing_after_rejection is None
@@ -1012,7 +1051,6 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         **({"replanning": True} if replanning else {}),
                         "required_stop": stop_code,
-                        "evaluation_context_ref": f"eval:{pack.case_id}",
                         "unavailable_hypothesis_basis": unavailable,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
@@ -1025,7 +1063,12 @@ class GeneralDiagnosisAgent:
                 managed = getattr(self._model, "manages_model_delivery", False)
                 tools: list[dict] = []
 
-                def prepare(wire: object, fits: Callable[[object], bool]) -> object:
+                def prepare(
+                    wire: object, fits: Callable[[object], bool], *,
+                    awaiting: bool = awaiting_material, request_pack: ContextPack = pack,
+                    request_tools: list[dict] = tools,
+                ) -> object:
+                    nonlocal stop_code, replanning, settle_delivery
                     assert evidence_prepare is not None
                     if isinstance(wire, list):
                         tool_payloads = {
@@ -1044,6 +1087,27 @@ class GeneralDiagnosisAgent:
                             loads(wire[-1]["content"]), delivery.invocation,
                             lambda candidate: fits(encode(candidate)), list(tool_payloads.values()),
                         )
+                        if awaiting and not awaiting_progress_delivery() and not stop_code:
+                            # The real selection found no deliverable Assignment material.
+                            # Apply the original stop/recovery rule before sending any request.
+                            settle_delivery = False
+                            stop_code = required_stop()
+                            if stop_code == "NO_PROGRESS" and try_replan(request_pack):
+                                replanning = current["replanning"] = True
+                                stop_code = None
+                            if stop_code:
+                                current.update(final_turn=True, required_stop=stop_code)
+                                omitted = current.pop("evidence_working_set", ())
+                                current["remaining_after_planned_dispatch"]["MODEL_RAW_BYTES"] += (
+                                    sum(len(row["text"].encode()) for row in omitted)
+                                )
+                            _expose_native_actions(
+                                current,
+                                delivery,
+                                request_tools,
+                                replanning=replanning,
+                                settle_delivery=settle_delivery,
+                            )
                         return encode(current)
                     assert isinstance(wire, dict)
                     return project(evidence_prepare(
@@ -1075,13 +1139,9 @@ class GeneralDiagnosisAgent:
 
                 def retry(
                     wire: object, attempt: int, dispatch: ModelDelivery = delivery,
-                    exposed: list[dict] = tools, base: str = invocation,
+                    base: str = invocation, request_tools: list[dict] = tools,
                 ) -> object:
                     nonlocal stop_code
-                    from anthill.diagnosis.general_diagnosis.native_tools import (
-                        diagnosis_native_tools,
-                    )
-
                     dispatch.invocation = f"{base}:retry:{attempt}"
                     if not isinstance(wire, list):
                         return wire
@@ -1103,8 +1163,9 @@ class GeneralDiagnosisAgent:
                             required_next_action=TERMINAL_TOOL_GUIDANCE,
                         )
                         current.pop("call_combinations", None)
-                    exposed[:] = diagnosis_native_tools(current)
-                    current["available_tools"] = [tool["function"]["name"] for tool in exposed]
+                    # The retried payload carries its investigation guidance from preparation.
+                    _expose_native_actions(current, dispatch, request_tools,
+                                           replanning=False, settle_delivery=False)
                     return [*wire[:-1], {**wire[-1], "content": to_json(current).decode()}]
 
                 if evidence_prepare is not None:
@@ -1113,7 +1174,6 @@ class GeneralDiagnosisAgent:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         POOL_BATCH_LIMIT,
                         diagnosis_native_actions,
-                        diagnosis_native_tools,
                         independent_pool_query,
                     )
                     payload["context_pack"] = _compact_diagnosis_view(
@@ -1138,29 +1198,8 @@ class GeneralDiagnosisAgent:
                     ):
                         report["goal_critiques"] = matching
                     _compact_reasoning_graph(payload["context_pack"], payload["feedback"])
-                    tools.extend(diagnosis_native_tools(payload))
-                    payload["available_tools"] = [tool["function"]["name"] for tool in tools]
-                    payload["execution_phase"] = "TERMINAL_ONLY" if payload["final_turn"] else "INVESTIGATION"
-                    if not payload["final_turn"]:
-                        payload["call_combinations"] = (
-                            "Use one action. Up to four independent Pool queries may share a "
-                            "response, optionally with one reasoning update. A reasoning update "
-                            "may instead accompany one terminal decision. Physical reads, skills, "
-                            "verification and delegation must each be proposed alone."
-                            if delivery.allow_pool_batch else "Use one tool call per response."
-                        )
-                    if replanning:
-                        payload["required_next_action"] = (
-                            "The previous rounds made no observable progress. Choose a different "
-                            "applicable path from decision_input or finish with abstain."
-                        )
-                    if settle_delivery:
-                        payload["required_next_action"] = (
-                            "The prior action is awaiting confirmed delivery. Continue if this "
-                            "request supplies new material. Otherwise use a terminal tool."
-                        )
-                    if payload["final_turn"]:
-                        payload["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+                    _expose_native_actions(payload, delivery, tools, replanning=replanning,
+                                           settle_delivery=settle_delivery)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
                     if not managed and delivery.prepare is not None:
@@ -1182,7 +1221,9 @@ class GeneralDiagnosisAgent:
                     )
                     calls = tool_calls(message)
                     try:
-                        if settle_delivery and (delivery_stop := required_stop()) is not None:
+                        if awaiting_material and not replanning and (
+                            delivery_stop := required_stop()
+                        ) is not None:
                             if any(
                                 call["function"]["name"] not in {"conclude", "abstain"}
                                 for call in calls
@@ -1194,8 +1235,8 @@ class GeneralDiagnosisAgent:
                             stop_code = delivery_stop
                         actions = diagnosis_native_actions(
                             calls, tools,
-                            audit=lambda data: record_tool_arguments({
-                                "invocation": delivery.invocation, **data,
+                            audit=lambda data, dispatch=delivery: record_tool_arguments({
+                                "invocation": dispatch.invocation, **data,
                             }), first_action=self._first_action_batch,
                             case_id=pack.case_id, capabilities=self._capabilities,
                             allow_pool_queries=delivery.allow_pool_batch,
@@ -1301,12 +1342,12 @@ class GeneralDiagnosisAgent:
                             "call_id": call["id"], "tool": call["function"]["name"],
                             "status": "SKIPPED", "executed": False, "code": "REASONING_REJECTED",
                         }
-                        for call in calls if call["id"] != call_id
+                        for call in calls if call["id"] != call_id and not pool_calls
                     })
                     turn = RecordReasoningAction()
                     selected_index = index
 
-            if pool_calls and reasoning_issue is None:
+            if pool_calls:
                 assert execute_pool_batch is not None
                 results = execute_pool_batch(pool_calls, revision, delivery.invocation)
                 receipts.update({row["call_id"]: row for row in results})
@@ -1452,7 +1493,12 @@ class GeneralDiagnosisAgent:
                     raise RuntimeError("Verification dispatcher is unavailable")
                 feedback = await verify_hypothesis(action)
             elif isinstance(action, ReviseScopeAction):
-                feedback = await revise_scope(action)
+                feedback = await revise_scope(action.to_scope_expansion_request(
+                    request_id=f"scope-req:{pack.case_id}:{revision}",
+                    goal_id=f"diagnosis:{pack.case_id}", case_id=pack.case_id,
+                    current_scope_ref=pack.investigation_scope.scope_id,
+                    base_revision=pack.investigation_scope.revision,
+                ))
             elif isinstance(action, ReadNetworkDiagnosisAction):
                 if read_network is None:
                     raise RuntimeError("Diagnosis read dispatcher is unavailable")

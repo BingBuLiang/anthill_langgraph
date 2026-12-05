@@ -6,11 +6,14 @@ from pydantic import Field, JsonValue, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
+from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import ContextNeedProposal
 
-type BasisRefs = Annotated[tuple[ProposalText, ...], Field(min_length=1, max_length=8)]
+type BasisRefs = Annotated[
+    tuple[ProposalText | EvidenceQuote, ...], Field(min_length=1, max_length=8)
+]
 type ObjectRefs = Annotated[tuple[ProposalText, ...], Field(min_length=1, max_length=8)]
 type Modality = Literal["CONFIGURED", "OPERATIONAL", "STRUCTURAL"]
 type Derivation = Literal["EXTRACTED", "INFERRED"]
@@ -41,7 +44,13 @@ class DiscoveryAttribute(DiscoveryBasis):
 
 
 class DiscoveryObject(StrictModel):
-    ref: ProposalText | None = Field(default=None, description="Delta-local alias, e.g. local:i1.")
+    ref: ProposalText | None = Field(
+        default=None,
+        description=(
+            "Optional alias declared in this update, e.g. o1. Start with a letter "
+            "and use letters, digits, underscores or hyphens."
+        ),
+    )
     identity: ObjectRef
     basis_refs: BasisRefs
     attributes: tuple[DiscoveryAttribute, ...] = Field(default=(), max_length=12)
@@ -72,7 +81,7 @@ class DiscoveryLead(DiscoveryBasis):
 class DiscoveryNeedAnswer(StrictModel):
     need_ref: ProposalText
     answer: ProposalText = Field(max_length=600)
-    discovery_refs: BasisRefs
+    discovery_refs: ObjectRefs
     completeness: Literal["PARTIAL", "ANSWERED"] = "PARTIAL"
 
 

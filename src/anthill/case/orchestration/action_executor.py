@@ -22,9 +22,6 @@ from anthill.contracts.evidence_access import (
     SearchEvidenceAction,
 )
 from anthill.contracts.scopes import ScopeExpansionRequest
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    ReviseScopeAction,
-)
 
 
 @dataclass
@@ -67,18 +64,8 @@ class DiagnosisActionExecutor:
         after = session.skill_state.knowledge_refs()
         self.progress.record_progress(outcome=f"SKILL_{status}", new_skill_context=bool(after - before))
 
-    async def review_scope(self, proposal: ReviseScopeAction | ScopeExpansionRequest) -> str:
+    async def review_scope(self, request: ScopeExpansionRequest) -> str:
         session = self.session
-        request = (
-            proposal.to_scope_expansion_request(
-                request_id=f"scope-req:{session.case.case_id}:{session.case.revision}",
-                goal_id=f"diagnosis:{session.case.case_id}",
-                case_id=session.case.case_id,
-                current_scope_ref=session.scope.scope_id,
-            )
-            if isinstance(proposal, ReviseScopeAction)
-            else proposal
-        )
         lease = f"scope:{request.request_id}"
         quota = {BudgetResource.SCOPE_PIVOT: 1}
         try:

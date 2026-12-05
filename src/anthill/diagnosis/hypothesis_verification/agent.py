@@ -1117,7 +1117,8 @@ class HypothesisVerificationAgent:
                             }),
                         })
                     if isinstance(action, SubmitVerificationUpdate) and outcome == "REJECTED":
-                        finish_batch("VERIFICATION_UPDATE_REJECTED")
+                        if reject_report := getattr(self._planner, "reject_dependent_report", None):
+                            reject_report()
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes

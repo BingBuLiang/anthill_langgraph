@@ -22,8 +22,11 @@ def _request(request):
 
 def _goal(hypothesis, question=None):
     return {
-        "question": "Does the selected interface satisfy the local condition?",
-        "hypothesis_refs": [hypothesis],
+        "goal": {
+            "mode": "premise",
+            "question": "Does the selected interface satisfy the local condition?",
+            "related_hypotheses": [hypothesis],
+        },
         "targets": [{"device": "CE", "interface": "eth1"}],
         "cli_reads": [{"device": "CE", "command": CLI["command"]}],
         **({"question_ref": question} if question is not None else {}),

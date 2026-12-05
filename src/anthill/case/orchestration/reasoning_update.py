@@ -146,7 +146,7 @@ def bind_reasoning_update(
         path = f"question_updates[{index}]"
         grounds = []
         for ref in row.basis_refs:
-            if ref.startswith("local:"):
+            if isinstance(ref, str) and ref.startswith("local:"):
                 resolved = local_refs.get(ref)
                 if row.outcome == "ANSWERED" or types.get(resolved) not in {"hyp", "interp"}:
                     problem = "NOT_FOUND" if resolved is None else "WRONG_TYPE"

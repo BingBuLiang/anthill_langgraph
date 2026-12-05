@@ -78,9 +78,12 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
                             "action": {
                                 "kind": "VERIFY_FORMAL",
                                 "requested_operation": "READ_BGP_ROUTE",
-                                "question": "Is the route present?",
-                                "purpose": "RESOLVE_CAUSAL_LINK",
-                                "hypothesis_refs": ["H1"],
+                                "goal": {
+                                    "mode": "premise",
+                                    "question": "Is the route present?",
+                                    "related_hypotheses": ["H1"],
+                                    "purpose": "RESOLVE_CAUSAL_LINK",
+                                },
                                 "question_ref": "U1",
                                 "targets": [
                                     {

@@ -33,7 +33,7 @@ def native_action(action: dict, payload: dict | None = None) -> dict:
         conditions = []
         judgments = []
         for index, row in enumerate(action["assessments"]):
-            subject = payload["goal"]["subject_ref"]
+            subject = "current_goal"
             if row.get("statement"):
                 subject = f"local:condition-{index}"
                 conditions.append({
@@ -44,16 +44,34 @@ def native_action(action: dict, payload: dict | None = None) -> dict:
                     "ref": f"local:gap-{len(conditions)}",
                     "statement": gap, "role": "DISCRIMINATING",
                 })
-            judgments.append({
-                "ref": f"local:judgment-{index}", "subject_ref": subject,
-                "judgment": row["assessment"], "rationale": row["explanation"],
-                "basis_refs": list(dict.fromkeys(
-                    ref for field in ("basis_refs", "span_refs", "evidence_refs", "finding_refs",
-                                      "interpretation_refs", "knowledge_refs")
-                    for ref in row.get(field, ())
-                )),
-                **({"absence_domain": row["absence_domain"]} if row.get("absence_domain") else {}),
-            })
+            judgments.append(
+                {
+                    "ref": f"local:judgment-{index}",
+                    "subject": subject,
+                    "judgment": row["assessment"],
+                    "rationale": row["explanation"],
+                    "basis_refs": [
+                        loads(value)
+                        for value in dict.fromkeys(
+                            dumps(ref, sort_keys=True)
+                            for field in (
+                                "basis_refs",
+                                "span_refs",
+                                "evidence_refs",
+                                "finding_refs",
+                                "interpretation_refs",
+                                "knowledge_refs",
+                            )
+                            for ref in row.get(field, ())
+                        )
+                    ],
+                    **(
+                        {"absence_domain": row["absence_domain"]}
+                        if row.get("absence_domain")
+                        else {}
+                    ),
+                }
+            )
         message = native_call("submit_verification_update", {
             "conditions": conditions, "assessments": judgments,
         })

@@ -418,7 +418,7 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
     import json
     from copy import deepcopy
 
-    from anthill.diagnosis.agents.native_tools import compact_context_capabilities
+    from anthill.diagnosis.agents.native_tools import compact_model_context
     from anthill.diagnosis.hypothesis_verification.planner import _compact_assessment_records
 
     schema = {
@@ -431,7 +431,7 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
         "required": ["table"], "additionalProperties": False,
     }
     original = {"available_capabilities": [{"operation": "READ", "parameters": schema}]}
-    context = compact_context_capabilities(deepcopy(original))
+    context = compact_model_context(deepcopy(original))
     parameters = context["available_capabilities"][0]["parameters"]
     assert parameters["required"] == ["table"]
     assert parameters["properties"]["table"]["enum"] == ["loc-rib"]

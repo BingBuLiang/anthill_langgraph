@@ -18,7 +18,7 @@ def test_verification_actions_delegate_without_granting_authority(kind, action_t
     assert mapping[kind] == f"#/$defs/{action_type.__name__}"
     assert "CONCLUDE" in mapping
     raw = {
-        "kind": kind, "question": "Does CE have the selected route?",
+        "kind": kind, "goal": {"mode": "premise", "question": "Does CE have the selected route?"},
         "targets": [{"device": "CE"}],
     }
     if kind == "VERIFY_FORMAL":

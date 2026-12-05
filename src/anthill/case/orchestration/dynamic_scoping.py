@@ -30,7 +30,7 @@ from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
     argument_failure,
-    compact_context_capabilities,
+    compact_model_context,
     error_result,
     exposed_tools,
     rejected_exchange,
@@ -57,7 +57,7 @@ def _scoping_context_view(context: ContextPack) -> dict:
         "epistemic_state": True,
         "finding_summary": True,
     })
-    compact_context_capabilities(view)
+    compact_model_context(view)
     # This host bookkeeping stage does not describe the Scoping assignment.
     view.pop("budget_stage", None)
     network = view.get("network_context", {})
@@ -308,7 +308,9 @@ async def investigate_structure(
                     "delegation_id": delegation_id,
                     "mode": goal.mode,
                     "scoping_goal": goal.model_dump(
-                        mode="json", exclude_defaults=True, exclude={"hypothesis_refs"}
+                        mode="json",
+                        exclude_defaults=True,
+                        exclude={"hypothesis_refs", "mode", "boundary_devices"},
                     ),
                     "authorized_boundary_devices": sorted(devices),
                     "context_pack": _scoping_context_view(context),
@@ -321,15 +323,15 @@ async def investigate_structure(
                     "remaining_seconds": max(0, seconds()),
                     "remaining_raw_bytes": raw_remaining,
                     "phase": "CLOSING" if closing else "INVESTIGATING",
-                    "confirmed_receipts": (
-                        access.delivered_windows() if access and submit is not None else []
-                    ),
                     "prior_raw_coverage": [
-                        coverage for row in context.observation_summary
+                        coverage
+                        for row in context.observation_summary
                         if any(ref.stream == "stdout" for ref in row.raw_output_refs)
                         and (coverage := access.stdout_coverage(row.observation_id)) is not None
                         and coverage["unread_ranges"]
-                    ] if access and not closing else [],
+                    ]
+                    if access and not closing
+                    else [],
                     "progress": progress_snapshot,
                     "admission_feedback": feedback,
                 }
@@ -339,6 +341,7 @@ async def investigate_structure(
                     for name, ops in operations.items() if ops
                 }
                 availability = ScopingToolAvailability(
+                    historical_available=goal.mode != "INITIAL_SCOPE",
                     device_operations=device_operations,
                     network_reads_available=reads_left > 0,
                     discovery_available=submit is not None,
@@ -614,7 +617,7 @@ async def investigate_structure(
         new_observations = cognitive_changes = 0
         batch_progress = False
         hard_stop = None
-        update_failed = False
+        update_issue = None
         correction_needed = False
         order = updates + [index for index in range(len(parsed)) if index not in updates]
         for index in order:
@@ -628,11 +631,8 @@ async def investigate_structure(
                     check_retry()
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
-            if hard_stop or update_failed or (correction_needed and name == "return_result"):
-                code = hard_stop or (
-                    "DISCOVERY_CORRECTION_REQUIRED" if correction_needed
-                    else "SCOPING_DISCOVERY_UPDATE_REJECTED"
-                )
+            if hard_stop or (name == "return_result" and (correction_needed or update_issue)):
+                code = hard_stop or "DISCOVERY_CORRECTION_REQUIRED"
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -649,6 +649,7 @@ async def investigate_structure(
                 max(0, max_accesses - accesses),
             )
             availability = ScopingToolAvailability(
+                historical_available=goal.mode != "INITIAL_SCOPE",
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
                 network_reads_available=True,
@@ -707,8 +708,13 @@ async def investigate_structure(
                     receipt = submit(turn, retrieved)
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
                     reason = str(exc) if isinstance(exc, ContractViolation) else "DISCOVERY_COMMIT_REJECTED"
-                    feedback = _scoping_issue(reason.partition(" ")[0], reason=reason)
-                    update_failed = True
+                    code, _, path = reason.partition(" at ")
+                    if not path:
+                        code, _, path = reason.partition(": ")
+                    feedback = _scoping_issue(
+                        code, reason=reason, **({"field_path": path} if path else {})
+                    )
+                    update_issue = feedback
                 else:
                     progress = receipt["status"] == "COMMITTED"
                     cognitive_changes = sum(
@@ -837,6 +843,7 @@ async def investigate_structure(
                 "status": "REJECTED" if feedback else "EXECUTED", "code": _issue_code(feedback),
             })
             batch_progress |= progress
+        feedback = update_issue or feedback
         if hard_stop:
             return None, hard_stop, calls
         progress_snapshot = {

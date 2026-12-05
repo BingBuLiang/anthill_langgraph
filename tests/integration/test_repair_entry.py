@@ -50,17 +50,38 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
                 return schema.model_validate({
                     "action": inspect_stdout(evidence["observation_id"], "route-map"),
                 })
-            return schema.model_validate({"action": {
-                "kind": "STOP", "reason": "Checked the CE import policy.",
-                "assessments": [{
-                    "assessment": "SUPPORTED", "basis_refs": [self.config_ref],
-                    "explanation": "The configuration contains the matching deny entry.",
-                    "hypothesis_relations": [{
-                        "hypothesis_ref": "H", "relation": "SUPPORTS",
-                        "explanation": "The applied import policy accounts for the missing route.",
-                    }],
-                }],
-            }})
+            return schema.model_validate(
+                {
+                    "action": {
+                        "kind": "STOP",
+                        "reason": "Checked the CE import policy.",
+                        "assessments": [
+                            {
+                                "assessment": "SUPPORTED",
+                                "basis_refs": [
+                                    {
+                                        "source": self.config_ref,
+                                        "quote": payload["evidence_working_set"][0]["text"],
+                                    }
+                                ],
+                                "explanation": (
+                                    "The configuration contains the matching deny entry."
+                                ),
+                                "hypothesis_relations": [
+                                    {
+                                        "hypothesis_ref": "H",
+                                        "relation": "SUPPORTS",
+                                        "explanation": (
+                                            "The applied import policy accounts for the missing "
+                                            "route."
+                                        ),
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                }
+            )
         if role == "diagnosis.general" and self.calls < 2:
             self.calls += 1
             if self.calls == 1:
@@ -75,18 +96,27 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
             }}})
         if role == "diagnosis.general" and self.calls == 3:
             self.calls += 1
-            return schema.model_validate({
-                "hypotheses": [{
-                    "ref": "H", "mechanism": "The CE import policy filters the missing route",
-                    "rationale": "The CE configuration contains a deny entry", "fault_targets": ["CE"],
-                }],
-                "action": {
-                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
-                    "verification_scope": "FULL_MECHANISM",
-                    "question": "Does the CE import policy deny the route?",
-                    "targets": [{"device": "CE"}],
-                },
-            })
+            return schema.model_validate(
+                {
+                    "hypotheses": [
+                        {
+                            "ref": "H",
+                            "mechanism": "The CE import policy filters the missing route",
+                            "rationale": "The CE configuration contains a deny entry",
+                            "fault_targets": ["CE"],
+                        }
+                    ],
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "H",
+                            "investigation_focus": "Does the CE import policy deny the route?",
+                        },
+                        "targets": [{"device": "CE"}],
+                    },
+                }
+            )
         if role == "diagnosis.general":
             # Keep the existing scripted conclusion helper focused on the RCA evidence.
             pack = payload["context_pack"]

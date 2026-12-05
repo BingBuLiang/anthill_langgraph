@@ -8,7 +8,7 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import DiagnosisDecision, EvidenceOrigin
 from anthill.contracts.evidence import ConfigPath, VersionAnchor
-from anthill.contracts.evidence_access import EvidenceSpan
+from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
@@ -26,8 +26,9 @@ class FaultAnchor(StrictModel):
         description="Specific configuration object or observed state in operator-facing terms.",
     )
     evidence_ref: Text
-    span_ref: Text | None = Field(
-        default=None, description="Delivered stdout span or receipt:<id>@start:end from the same Evidence observation.",
+    span_ref: Text | EvidenceQuote | None = Field(
+        default=None,
+        description="A retained stdout span or an exact quote from the anchored observation.",
     )
     contribution: Text
     destination: Text | None = None

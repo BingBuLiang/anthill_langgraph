@@ -26,6 +26,7 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import (
     EvidenceAction,
+    EvidenceQuote,
     EvidenceSpan,
     GetReasoningGraphAction,
     InspectMaterialAction,
@@ -481,24 +482,9 @@ class EvidenceAccess:
             return self.receipts[identity]
         return None
 
-    def scan_confirmed_stdout(self, ref: str) -> bytes | None:
-        """Read exactly the cited actor-delivered window for host-side extraction."""
-        receipt = self.confirmed_stdout_receipt(ref)
-        if receipt is None:
-            return None
-        spent: dict[BudgetResource, int] = {}
-        try:
-            return self._scan_receipt(receipt, spent)
-        except _ACCESS_ERRORS:
-            return None
-        finally:
-            if spent:
-                self.trace.append("evidence_reference_revalidated", {
-                    "actor": self.actor, **receipt.audit(ref.removeprefix("receipt:")),
-                    "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
-                }, commit=self.persist_budget)
-
-    def stdout_coverage(self, observation_id: str) -> dict | None:
+    def stdout_coverage(
+        self, observation_id: str, *, expected_digest: str | None = None
+    ) -> dict | None:
         """Describe archived bytes and this actor's confirmed stdout coverage."""
         if not self.allow_text:
             return None
@@ -508,6 +494,8 @@ class EvidenceAccess:
                 return None
             self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
         except _ACCESS_ERRORS:
+            return None
+        if expected_digest is not None and raw.digest != expected_digest:
             return None
         if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) != "MATCH":
             return None
@@ -528,6 +516,77 @@ class EvidenceAccess:
             return raw.digest == digest
         except _ACCESS_ERRORS:
             return False
+
+    def quote_span(self, anchor: EvidenceQuote, field: str) -> EvidenceSpan:
+        """Locate a unique byte-exact excerpt in this receiver's confirmed intervals."""
+        if not self.allow_text or self.seconds() <= 0:
+            raise ContractViolation(f"QUOTE_SOURCE_UNAVAILABLE: {field}.source")
+        try:
+            needle = anchor.quote.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ContractViolation(f"QUOTE_INVALID_UTF8: {field}.quote") from None
+        if len(needle) > 2048 or not _substantive_text(anchor.quote):
+            raise ContractViolation(f"QUOTE_INVALID_LENGTH_OR_TEXT: {field}.quote")
+        source = anchor.source
+        try:
+            if source.startswith("ev:"):
+                record, origin, active = self._resolve_pool_evidence(source)
+                if not active or record.fact.get("kind") != "raw_cli":
+                    raise ContractViolation("QUOTE_SOURCE_UNAVAILABLE")
+                source = origin.observation_id
+            row, raw = self._raw_ref(source, anchor.stream)
+        except (PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
+            raise ContractViolation(f"{_access_code(exc)}: {field}.source") from exc
+        if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL" or any(
+            expected is not None and row.payload.get(key) != expected
+            for key, expected in self.epochs.model_dump().items()
+        ):
+            raise ContractViolation(f"QUOTE_SOURCE_UNAVAILABLE: {field}.source")
+        coverage, _ = self._receipt_coverage(row, raw, (0, raw.captured_bytes))
+        coverage = [item for item in coverage if item[2] in self._substantive_receipts]
+        if not coverage:
+            raise ContractViolation(f"QUOTE_NOT_DELIVERED: {field}.source")
+        resource = BudgetResource.ARCHIVE_SCAN_BYTES
+        call = uuid4().hex
+        spent = {BudgetResource.EVIDENCE_ACCESS: 1}
+        for key, cost in ((resource, raw.captured_bytes), (BudgetResource.EVIDENCE_ACCESS, 1)):
+            if cost > self.available(key):
+                raise BudgetExceeded(f"{key.value}_EXHAUSTED")
+        self.budget.reserve(call, {**spent, resource: raw.captured_bytes})
+        try:
+            data = self.store.raw_outputs(row.case_id).read_capture(
+                raw.digest,
+                raw.captured_bytes,
+                account=lambda count: spent.update({resource: count}),
+            )
+            match = None
+            for left, right in self.merge_ranges([(a, b) for a, b, _ in coverage]):
+                start = data.find(needle, left, right)
+                if start == -1:
+                    continue
+                if match is not None or data.find(needle, start + 1, right) != -1:
+                    raise ContractViolation(f"QUOTE_AMBIGUOUS: {field}.quote")
+                match = start
+            if match is None:
+                raise ContractViolation(f"QUOTE_NOT_FOUND: {field}.quote")
+            if self.seconds() <= 0:
+                raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+            owner = next(identity for a, b, identity in coverage if a <= match < b)
+            position = replace(self.receipts[owner], start=match, end=match + len(needle),
+                               slice_digest=sha256(needle).hexdigest())
+            span = EvidenceSpan(
+                span_id=self._span_identity(position), observation_id=source, stream=raw.stream,
+                start_byte=position.start, end_byte=position.end, blob_digest=raw.digest,
+                slice_digest=position.slice_digest, retained_by=self.actor, receipt_id=owner,
+            )
+            self._assessment_windows[span.span_id] = span
+            return span
+        finally:
+            self.budget.commit(call, spent)
+            self.trace.append("evidence_reference_revalidated", {
+                "actor": self.actor, "observation_id": source,
+                "archive_scan_bytes": spent.get(resource, 0),
+            }, commit=self.persist_budget)
 
     def assessment_window(self, reference: str) -> str:
         """Prepare a verified, metered window for atomic assessment persistence."""
@@ -611,14 +670,14 @@ class EvidenceAccess:
             self.budget.commit(call, spent)
         return span_id
 
-    def resolve_anchor_span(self, reference: str, field: str) -> tuple[EvidenceSpan, ObservationRecord]:
-        if not reference.startswith("receipt:"):
-            return self.resolve_span(reference, field, delivered=True)
-        span_id = self.assessment_window(reference)
-        if (staged := self._assessment_windows.get(span_id)) is not None:
-            row, _ = self._raw_ref(staged.observation_id, staged.stream)
-            return staged, row
-        return self.resolve_span(span_id, field, delivered=True)
+    def resolve_anchor_span(
+        self, reference: str | EvidenceQuote, field: str,
+    ) -> tuple[EvidenceSpan, ObservationRecord]:
+        if isinstance(reference, EvidenceQuote):
+            span = self.quote_span(reference, field)
+            row, _ = self._raw_ref(span.observation_id, span.stream)
+            return span, row
+        return self.resolve_span(reference, field, delivered=True)
 
     def commit_assessment_windows(self, tx: DomainTransaction, refs: Collection[str]) -> None:
         for ref in sorted(self._assessment_windows.keys() & refs):
@@ -998,6 +1057,16 @@ class EvidenceAccess:
             "omitted_windows": self._working_set_omissions,
             "remaining": self.remaining(),
         }, commit=self.persist_budget)
+
+    def planned_new_handoff(self, windows: list[dict]) -> bool:
+        """Check the receiver's selected, unconfirmed portion of the final request."""
+        return any(
+            window.get("projection_source") == "HANDOFF"
+            and (plan := self._working_plan.get(window.get("receipt_id"))) is not None
+            and plan[0].epoch_match == "MATCH" and _substantive_text(window["text"])
+            and self._new_coverage_bytes(plan[0]) > 0
+            for window in windows
+        )
 
     def confirm_working_set(self, invocation: str, windows: list[dict]) -> tuple[str, ...]:
         """Commit exactly the authorized locators in the trusted request."""
@@ -1890,6 +1959,8 @@ class EvidenceAccess:
                     )
                 elif isinstance(inner, ReadEvidenceAction):
                     bounds = inner.byte_range
+                    if bounds is None and inner.line is None:
+                        bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
                 if bounds and (
                     not 0 <= bounds[0] < bounds[1] <= ref.captured_bytes
                     or bounds[1] - bounds[0] > MAX_WINDOW_BYTES
@@ -2188,14 +2259,42 @@ class EvidenceAccess:
                 raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
             return self._inspect_raw_sources(inner, observation_id, span), span
         assert isinstance(inner, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction))
-        return tuple(self._raw_ref(oid, inner.stream) for oid in inner.observation_ids), None
+        sources = tuple(self._select_stream(oid, inner.stream) for oid in inner.observation_ids)
+        if inner.stream is None and any(raw.stream != "stdout" for _, raw in sources):
+            raise ContractViolation("EVIDENCE_STREAM_REQUIRED")
+        return sources, None
+
+    def _select_stream(
+        self, observation_id: str, stream: OutputStream | None,
+    ) -> tuple[ObservationRecord, RawOutputRef]:
+        if stream is not None:
+            return self._raw_ref(observation_id, stream)
+        with self.store.transaction(write=False) as tx:
+            row = tx.observation(self.case().case_id, observation_id)
+        if row is None or not self._admits(row):
+            raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        permitted = []
+        for raw in row.raw_output_refs:
+            if not raw.captured_bytes:
+                continue
+            try:
+                permitted.append(self._raw_ref(observation_id, raw.stream))
+            except PermissionDenied:
+                continue
+        if len(permitted) > 1:
+            raise ContractViolation("EVIDENCE_STREAM_AMBIGUOUS")
+        if permitted:
+            if permitted[0][1].stream != "stdout":
+                raise ContractViolation("EVIDENCE_STREAM_REQUIRED")
+            return permitted[0]
+        return self._raw_ref(observation_id, "stdout")
 
     def _inspect_raw_sources(
         self, action: InspectMaterialAction, observation_id: str, span: EvidenceSpan | None,
     ) -> tuple[tuple[ObservationRecord, RawOutputRef], ...]:
         if not self.allow_text:
             raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-        row, raw_ref = self._raw_ref(observation_id, span.stream if span else action.stream or "stdout")
+        row, raw_ref = self._select_stream(observation_id, span.stream if span else action.stream)
         return ((row, raw_ref),)
 
     def _read(
@@ -2276,7 +2375,11 @@ class EvidenceAccess:
             window = read(byte_range=(span.start_byte, span.end_byte))
             if sha256(window.data).hexdigest() != span.slice_digest:
                 raise ContractViolation("EVIDENCE_SPAN_DIGEST_MISMATCH")
-        elif isinstance(inner, InspectMaterialAction):
+        elif (
+            isinstance(inner, InspectMaterialAction)
+            or isinstance(inner, ReadEvidenceAction)
+            and inner.line is None
+        ):
             bounds = inner.byte_range or (0, min(ref.captured_bytes, capacity))
             if not ref.captured_bytes:
                 raise ContractViolation("EVIDENCE_ARCHIVE_STREAM_EMPTY")

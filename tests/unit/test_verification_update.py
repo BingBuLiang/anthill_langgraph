@@ -33,7 +33,7 @@ def test_replay_revision_and_withdrawal_preserve_immutable_history(verifier_assi
     payload = {
         "conditions": [{"ref": "local:p", "statement": "An interface is operational.",
                         "role": "NECESSARY"}],
-        "assessments": [{"ref": "local:a", "subject_ref": "local:p", "judgment": "SUPPORTED",
+        "assessments": [{"ref": "local:a", "subject": "local:p", "judgment": "SUPPORTED",
                          "basis_refs": ["ev:fixture"], "rationale": "The interface state is up."}],
     }
     first = stage(verifier_assignment, payload)
@@ -73,7 +73,7 @@ def test_replay_revision_and_withdrawal_preserve_immutable_history(verifier_assi
          "supersedes": "claim:other-assignment"},
     ]}, "INVALID_VERIFICATION_REVISION"),
     ({"assessments": [
-        {"ref": "local:a", "subject_ref": "hypothesis:unrelated", "judgment": "SUPPORTED",
+        {"ref": "local:a", "subject": "hypothesis:unrelated", "judgment": "SUPPORTED",
          "basis_refs": ["ev:fixture"], "rationale": "Independent material."},
     ]}, "INVALID_VERIFICATION_SUBJECT"),
 ])
@@ -102,7 +102,7 @@ def test_comparison_direct_basis_requires_a_fact_for_each_participant(
         return stage_verification_update(
             bound, SubmitVerificationUpdate(
                 kind="SUBMIT_VERIFICATION_UPDATE", assessments=[{
-                    "ref": "local:a", "subject_ref": bound.goal.subject_ref,
+                    "ref": "local:a", "subject": "current_goal",
                     "judgment": "REFUTED", "basis_refs": tuple(evidence),
                     "rationale": "Each interface has a different administrative state.",
                 }],
@@ -119,9 +119,8 @@ def test_comparison_direct_basis_requires_a_fact_for_each_participant(
 
 
 def test_unobserved_object_cannot_ground_a_refutation_or_critique(verifier_assignment):
-    goal = verifier_assignment.goal
     undeclared_absence = {
-        "ref": "local:a", "subject_ref": goal.subject_ref, "judgment": "REFUTED",
+        "ref": "local:a", "subject": "current_goal", "judgment": "REFUTED",
         "rationale": "No data on the allocated interface.", "absence_domain": "interfaces",
     }
     with pytest.raises(ContractViolation, match="ASSESSMENT_REQUIRES_FIELD_EVIDENCE"):
@@ -150,7 +149,7 @@ def test_conflict_review_requires_independent_new_grounded_material(
         verifier_assignment, SubmitVerificationUpdate(
             kind="SUBMIT_VERIFICATION_UPDATE",
             assessments=[{
-                "ref": "local:old", "subject_ref": "interpretation:fixture",
+                "ref": "local:old", "subject": "interpretation:fixture",
                 "judgment": "REFUTED", "basis_refs": ["ev:old"],
                 "rationale": "The earlier recorded observation contradicts the statement.",
                 "premise_conflict": {
@@ -166,7 +165,7 @@ def test_conflict_review_requires_independent_new_grounded_material(
         "assignment_ref": verifier_assignment.assignment_ref if same_assignment else "assignment:independent",
     })
     update = SubmitVerificationUpdate(kind="SUBMIT_VERIFICATION_UPDATE", assessments=[{
-        "ref": "local:review", "subject_ref": "interpretation:fixture", "judgment": "SUPPORTED",
+        "ref": "local:review", "subject": "interpretation:fixture", "judgment": "SUPPORTED",
         "basis_refs": ["ev:new"], "rationale": "The additional path sample supports the statement.",
         "reviewed_conflict_refs": [conflict.assessment_id],
     }])
@@ -186,3 +185,72 @@ def test_conflict_review_requires_independent_new_grounded_material(
     [checked] = review().assessments
     assert checked.argument.reviewed_conflict_refs == (conflict.assessment_id,)
     assert checked.argument.observation_refs == ("obs:new",)
+
+
+@pytest.mark.parametrize(("symptoms", "change", "effect"), [
+    (("one",), {}, None),
+    (("one",), {"claims_causal_effect": False}, None),
+    (("one",), {"claims_causal_effect": True}, "one"),
+    (("one", "two"), {"claims_causal_effect": True, "target_symptom_indices": [1]}, "two"),
+    (("one", "two"), {"claims_causal_effect": True}, "REJECT"),
+    (("one",), {"claims_causal_effect": True, "judgment": "PROVISIONAL"}, "REJECT"),
+    (("one",), {"claims_causal_effect": True, "subject": "local:part"}, "REJECT"),
+    ((), {"claims_causal_effect": True}, "REJECT"),
+])
+def test_explicit_causal_effect_uses_assigned_symptom_order(
+    verifier_assignment, symptoms, change, effect
+):
+    assignment = verifier_assignment.model_copy(
+        update={
+            "goal": verifier_assignment.goal.model_copy(
+                update={
+                    "mechanism_subject": "h",
+                    "mechanism_revision": 2,
+                    "verification_scope": "FULL_MECHANISM",
+                    "causal_scope": "ACTUAL_FAULT_CONTRIBUTION",
+                }
+            ),
+        }
+    )
+    action = SubmitVerificationUpdate.model_validate(
+        {
+            "kind": "SUBMIT_VERIFICATION_UPDATE",
+            "conditions": [
+                {
+                    "ref": "local:part",
+                    "statement": "One participant is reachable.",
+                    "role": "SUPPORTING",
+                }
+            ],
+            "assessments": [
+                {
+                    "ref": "local:a",
+                    "subject": "current_goal",
+                    "judgment": "SUPPORTED",
+                    "basis_refs": ["ev:test"],
+                    "rationale": "The observation supports the proposition.",
+                    **change,
+                }
+            ],
+        }
+    )
+
+    def evaluate():
+        return stage_verification_update(
+            assignment, action, (), (), assignment.issued_at,
+            lambda ref, _: Grounding(ref, evidence=(ref,), observations=("obs:test",)),
+            lambda _: None, symptoms,
+        )
+
+    if effect == "REJECT":
+        with pytest.raises(ContractViolation):
+            evaluate()
+    else:
+        assert evaluate().assessments[0].argument.causal_effect_ref == effect
+        if effect:
+            assignment = assignment.model_copy(update={
+                "allow_decisive_claims": True,
+                "goal": assignment.goal.model_copy(update={"causal_scope": "POSSIBLE_CAUSE"}),
+            })
+            with pytest.raises(ContractViolation, match="INVALID_VERIFICATION_CAUSAL_EFFECT"):
+                evaluate()

@@ -13,6 +13,14 @@ ObservationId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Offset = Annotated[int, Field(strict=True, ge=0)]
 
 
+class EvidenceQuote(StrictModel):
+    """An exact excerpt of confirmed stdout from one visible observation or raw Evidence."""
+
+    source: ObservationId
+    quote: str = Field(min_length=1, max_length=2048)
+    stream: Literal["stdout"] = "stdout"
+
+
 def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
     if byte_range is not None and not 0 <= byte_range[0] < byte_range[1]:
         raise PydanticCustomError(
@@ -40,7 +48,7 @@ class SearchEvidenceAction(StrictModel):
 
     operation: Literal["search"] = "search"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=4)
-    stream: OutputStream
+    stream: OutputStream | None = None
     query: str = Field(min_length=1, max_length=256, description="Search archived text for a literal term relevant to the current question.")
     byte_range: tuple[Offset, Offset] | None = None
     cursor: str | None = Field(default=None, max_length=80)
@@ -64,18 +72,16 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
-    """Read a known archive location. Supply exactly one of line and byte_range."""
+    """Read a location or the first bounded archive window."""
 
     model_config = {"json_schema_extra": {
-        "oneOf": [
-            {"required": ["line"], "properties": {"line": {"type": "integer"}, "byte_range": {"type": "null"}}},
-            {"required": ["byte_range"], "properties": {"byte_range": {"type": "array"}, "line": {"type": "null"}}},
-        ],
+        "not": {"required": ["line", "byte_range"],
+                "properties": {"line": {"type": "integer"}, "byte_range": {"type": "array"}}},
     }}
 
     operation: Literal["read"] = "read"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
-    stream: OutputStream
+    stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(default=None, description="Nonempty half-open byte interval. Omit when using line.")
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)
@@ -87,12 +93,6 @@ class ReadEvidenceAction(StrictModel):
             raise PydanticCustomError(
                 "evidence_read_window_conflict",
                 "Provide either byte_range or line (not both) when reading an observation.",
-                {"field": "byte_range"},
-            )
-        if self.byte_range is None and self.line is None:
-            raise PydanticCustomError(
-                "evidence_read_window_missing",
-                "Provide either byte_range ([start, end)) or line (>= 1) for read.",
                 {"field": "byte_range"},
             )
         if self.line is None and (self.before or self.after):
@@ -109,7 +109,7 @@ class SelectStructureAction(StrictModel):
 
     operation: Literal["select_structure"] = "select_structure"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
-    stream: OutputStream
+    stream: OutputStream | None = None
     kind: Literal["config_block", "json_object"]
     anchor_byte: Offset
     cursor: str | None = Field(default=None, max_length=80)

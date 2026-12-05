@@ -14,6 +14,7 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import ContextNeedProposal
@@ -114,18 +115,17 @@ def commit_discovery_update(
     revised = {row.revises for row in view.discoveries if row.revises is not None}
     root_index = {row.observation_id: row for row in session.committed_observations}
     active = {row.evidence_id: row for row in session.ledger.active_for_case(view.case_id)}
-    sources: dict[str, DiscoverySource] = {}
+    sources: dict[str | EvidenceQuote, DiscoverySource] = {}
     new_needs: list[str] = []
-    scanned: dict[str, bytes | None] = {}
 
     def check_alias(alias: str | None, field: str) -> None:
         if alias is None:
             return
         if (
-            not alias.startswith("local:") or alias == "local:"
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", alias) or alias == "current_goal"
             or alias in aliases or alias in deferred_aliases
         ):
-            raise ContractViolation(f"DISCOVERY_INVALID_LOCAL_REF at {field}")
+            raise ContractViolation(f"DISCOVERY_INVALID_LOCAL_REF at {field}.ref")
 
     def bind(alias: str | None, ref: str, field: str) -> None:
         check_alias(alias, field)
@@ -138,14 +138,14 @@ def commit_discovery_update(
             deferred_aliases[alias] = kind
         deferred.append({"path": field, **({"ref": alias} if alias else {}), **reason})
 
-    def source(ref: str, field: str) -> DiscoverySource:
+    def source(ref: str | EvidenceQuote, field: str) -> DiscoverySource:
         if ref in sources:
             return sources[ref]
-        record = active.get(ref)
+        record = active.get(ref) if isinstance(ref, str) else None
         if record is not None and ref in delivered_evidence and record.fact.get("kind") != "raw_cli":
             roots = tuple(sorted(source_observation_ids((record,))))
             result = DiscoverySource(ref=ref, observation_refs=roots)
-        elif access is not None and ref.startswith("span:"):
+        elif isinstance(ref, str) and access is not None and ref.startswith("span:"):
             try:
                 span, root = access.resolve_span(ref, field, delivered=True)
             except (ContractViolation, PermissionDenied, UnsupportedCapability):
@@ -153,12 +153,11 @@ def commit_discovery_update(
             result = DiscoverySource(
                 ref=ref, observation_refs=(root.observation_id,), digest=span.slice_digest,
             )
-        elif access is not None and (window := access.confirmed_stdout_receipt(ref)) is not None:
-            coordinates = (window.start, window.end)
+        elif isinstance(ref, EvidenceQuote) and access is not None:
+            span = access.quote_span(ref, field)
             result = DiscoverySource(
-                ref=_ref("window", view.case_id, *window.locator, window.slice_digest),
-                observation_refs=(window.observation_id,), digest=window.slice_digest,
-                blob_digest=window.blob_digest, byte_range=coordinates,
+                ref=span.span_id, observation_refs=(span.observation_id,), digest=span.slice_digest,
+                blob_digest=span.blob_digest, byte_range=(span.start_byte, span.end_byte),
             )
         else:
             raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}")
@@ -173,8 +172,8 @@ def commit_discovery_update(
         sources[ref] = result
         return result
 
-    def basis(refs: Collection[str], field: str) -> tuple[DiscoverySource, ...]:
-        materials = (source(ref, field) for ref in refs)
+    def basis(refs: Collection[str | EvidenceQuote], field: str) -> tuple[DiscoverySource, ...]:
+        materials = (source(ref, f"{field}[{i}]") for i, ref in enumerate(refs))
         canonical = {item.ref: item for item in materials}
         return tuple(canonical[ref] for ref in sorted(canonical))
 
@@ -183,7 +182,7 @@ def commit_discovery_update(
             root_index[root].device.upper() for item in materials for root in item.observation_refs
         }
 
-    def infer_family(proposed: ObjectRef, refs: Collection[str]) -> str | None:
+    def infer_family(proposed: ObjectRef, refs: Collection[str | EvidenceQuote]) -> str | None:
         if "vrf" in proposed.identity:
             return None
         identity = proposed.identity
@@ -210,10 +209,11 @@ def commit_discovery_update(
                             and family in {"ipv4", "ipv6"}
                         )
                 continue
-            window = access.confirmed_stdout_receipt(ref) if access else None
-            if access is None or window is None:
+            if not isinstance(ref, EvidenceQuote):
                 continue
-            root = root_index[window.observation_id]
+            item = sources[ref]
+            root = root_index[item.observation_refs[0]]
+            raw = next(r for r in root.raw_output_refs if r.stream == "stdout")
             command = root.request.args.get("command") if root.request is not None else None
             if root.device.upper() != identity["device"].upper() or not isinstance(command, str):
                 continue
@@ -224,17 +224,13 @@ def commit_discovery_update(
                 ["display", "current-configuration", "interface", identity["interface"].casefold()],
             ):
                 continue
-            key = ref.removeprefix("receipt:")
-            if key not in scanned:
-                scanned[key] = access.scan_confirmed_stdout(ref)
-            data = scanned[key]
-            if data is None:
-                # Another cited window could establish a different address family.
-                return None
-            if window.start:
+            assert item.byte_range is not None
+            start, end = item.byte_range
+            data = ref.quote.encode()
+            if start:
                 data = data.partition(b"\n")[2]
             if (
-                (window.end < window.raw_ref.captured_bytes or not window.raw_ref.capture_complete)
+                (end < raw.captured_bytes or not raw.capture_complete)
                 and not data.endswith(b"\n")
             ):
                 data = data.rpartition(b"\n")[0]
@@ -366,6 +362,10 @@ def commit_discovery_update(
     for index, item in enumerate(update.relations):
         field = f"relations[{index}]"
         materials = basis(item.basis_refs, f"{field}.basis_refs")
+        for key in ("source", "target"):
+            ref = getattr(item, key)
+            if ref not in deferred_aliases and aliases.get(ref, ref) not in objects:
+                raise ContractViolation(f"DISCOVERY_OBJECT_REF_UNAVAILABLE at {field}.{key}")
         blocked = blockers((item.source, item.target), "OBJECT")
         if blocked:
             object_refs([ref for ref in (item.source, item.target) if ref not in blocked], field)
@@ -490,10 +490,13 @@ def commit_discovery_update(
         return {"status": "NEEDS_CORRECTION" if deferred else "NO_CHANGE",
                 "refs": mapping, "network_revision": view.revision, **repair}
 
+    all_sources = {item.ref: item for row in staged.values() for item in row.sources}
+
     def persist(tx: "DomainTransaction") -> None:
         if tx.get(view.case_id) != session.case or tx.network_view(view.case_id).revision != view.revision:
             raise ContractViolation("DISCOVERY_CONTEXT_CHANGED")
-        all_sources = {item.ref: item for row in staged.values() for item in row.sources}
+        if access is not None:
+            access.commit_assessment_windows(tx, all_sources.keys())
         session.require_current_read_context(
             tx, tuple(ref for ref in all_sources if ref.startswith("ev:")),
         )
@@ -525,5 +528,7 @@ def commit_discovery_update(
     session.network_context = view.model_copy(update={
         "revision": revision, "discoveries": (*view.discoveries, *staged.values()),
     })
+    if access is not None:
+        access.assessment_windows_committed(all_sources.keys())
     session.case_context = context
     return receipt

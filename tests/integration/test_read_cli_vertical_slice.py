@@ -77,17 +77,33 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                     record["observation_id"], "10.10.10.0/24",
                 )})
             assert "10.10.10.0/24" in payload["evidence_working_set"][0]["text"]
-            return schema.model_validate({"action": {
-                "kind": "STOP", "reason": "CE's delivered Loc-RIB output contains the route.",
-                "assessments": [{
-                    "assessment": "SUPPORTED", "basis_refs": [self.route_evidence],
-                    "explanation": "The route is present in the CE output.",
-                    "hypothesis_relations": [{
-                        "hypothesis_ref": "h_route", "relation": "SUPPORTS",
-                        "explanation": "The exact route appears in CE Loc-RIB.",
-                    }],
-                }],
-            }})
+            return schema.model_validate(
+                {
+                    "action": {
+                        "kind": "STOP",
+                        "reason": "CE's delivered Loc-RIB output contains the route.",
+                        "assessments": [
+                            {
+                                "assessment": "SUPPORTED",
+                                "basis_refs": [
+                                    {
+                                        "source": self.route_evidence,
+                                        "quote": payload["evidence_working_set"][0]["text"],
+                                    }
+                                ],
+                                "explanation": "The route is present in the CE output.",
+                                "hypothesis_relations": [
+                                    {
+                                        "hypothesis_ref": "h_route",
+                                        "relation": "SUPPORTS",
+                                        "explanation": "The exact route appears in CE Loc-RIB.",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                }
+            )
         if role == "diagnosis.scoping":
             return schema.model_validate({
                 "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["ospf", "bgp"]},
@@ -169,11 +185,19 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
             if not self.requested_initial_handoff:
                 self.requested_initial_handoff = True
                 self.general_step -= 1
-                return schema.model_validate({"action": {
-                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_ospf_init"],
-                    "question": "What does CE's available adjacency output show?",
-                    "targets": [{"device": "CE"}],
-                }})
+                return schema.model_validate(
+                    {
+                        "action": {
+                            "kind": "VERIFY_OPEN",
+                            "goal": {
+                                "mode": "premise",
+                                "question": "What does CE's available adjacency output show?",
+                                "related_hypotheses": ["h_ospf_init"],
+                            },
+                            "targets": [{"device": "CE"}],
+                        }
+                    }
+                )
             # Second command in the same reviewed family -> zero new Capabilities/Schemas/Parsers
             turn = DiagnosisProposal(
                 hypotheses=(),
@@ -181,7 +205,8 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 question_dispositions=(QuestionDisposition(
                     question_ref="q-adjacency", outcome="ANSWERED", answer="The captured neighbor is in Init/DROther.",
                     reason="The retained neighbor output identifies its adjacency state.",
-                    basis_refs=("receipt:" + payload["evidence_working_set"][0]["receipt_id"],),
+                    basis_refs=({"source": payload["evidence_working_set"][0]["observation_id"],
+                                 "quote": "Init/DROther"},),
                 ),),
                 action=ReadCliDiagnosisAction(
                     request=CliReadProposal(
@@ -206,17 +231,39 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
             source = pack["read_feedback"]["observation_id"]
             evidence = next(row for row in pack["evidence_summary"] if row["observation_id"] == source)
             self.route_evidence = evidence["evidence_id"]
-            return schema.model_validate({"hypotheses": [{
-                "ref": "h_route", "mechanism": "CE has the observed BGP route",
-                "rationale": "The route was observed on CE.", "fault_targets": ["CE"],
-                "supports": [{"meaning": "Observed route", "basis_ids": [self.route_evidence]}],
-            }], "action": {
-                "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_route"],
-                "verification_scope": "FULL_MECHANISM",
-                "question": "Is the scoped CE Loc-RIB route present?",
-                "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                             "table": "loc_rib", "prefix": "10.10.10.0/24"}, {"device": "CE"}],
-            }})
+            return schema.model_validate(
+                {
+                    "hypotheses": [
+                        {
+                            "ref": "h_route",
+                            "mechanism": "CE has the observed BGP route",
+                            "rationale": "The route was observed on CE.",
+                            "fault_targets": ["CE"],
+                            "supports": [
+                                {"meaning": "Observed route", "basis_ids": [self.route_evidence]}
+                            ],
+                        }
+                    ],
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "h_route",
+                            "investigation_focus": "Is the scoped CE Loc-RIB route present?",
+                        },
+                        "targets": [
+                            {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": "10.10.10.0/24",
+                            },
+                            {"device": "CE"},
+                        ],
+                    },
+                }
+            )
         else:
             [claim] = payload["feedback"].current_assessment_refs
             return schema.model_validate({"hypotheses": [{
@@ -332,8 +379,8 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     assert {row.observation_id for row in evidence if row.fact["kind"] == "raw_cli"} == {
         obs.observation_id for obs in observations
     }
-    assert len(spans) == 1
-    assert spans[0].retained_by.startswith("assignment:")
+    assert len(spans) == 2
+    assert {span.retained_by.split(":")[0] for span in spans} == {"assignment", "diagnosis.general"}
     assert all("question_result" not in e["payload"] for e in result.diagnosis_trace
                if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]

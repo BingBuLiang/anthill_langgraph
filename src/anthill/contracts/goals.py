@@ -15,7 +15,7 @@ from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import Coverage, EvaluationContext
-from anthill.contracts.evidence_access import EvidenceAction
+from anthill.contracts.evidence_access import EvidenceAction, EvidenceQuote
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
@@ -631,7 +631,7 @@ class VerificationCondition(StrictModel):
 class VerificationClaim(StrictModel):
     ref: LocalVerificationRef
     statement: VerificationStatement
-    basis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
+    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(min_length=1, max_length=8)
     target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     supersedes: ProposalText | None = None
 
@@ -640,16 +640,26 @@ class VerificationLead(VerificationClaim):
     goal_critique: Literal["UNCLEAR_GOAL", "GOAL_PREMISE_INVALID"] | None = None
 
 
+class VerificationConflict(StrictModel):
+    invalidated_ref: ProposalText
+    conflict_evidence_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
+        min_length=1, max_length=8
+    )
+
+
 class VerificationJudgment(StrictModel):
     ref: LocalVerificationRef
-    subject_ref: ProposalText
+    subject: ProposalText
     judgment: EvidenceAssessment
-    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(default=(), max_length=8)
     rationale: VerificationStatement
     absence_domain: ProposalText | None = None
-    premise_conflict: PremiseConflict | None = None
+    premise_conflict: VerificationConflict | None = None
     reviewed_conflict_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    causal_effect_ref: ProposalText | None = None
+    claims_causal_effect: bool = Field(default=False, strict=True)
+    target_symptom_indices: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = Field(
+        default=(), max_length=1
+    )
     supersedes: ProposalText | None = None
 
 
@@ -660,6 +670,14 @@ class SubmitVerificationUpdate(StrictModel):
     assessments: tuple[VerificationJudgment, ...] = Field(default=(), max_length=16)
     leads: tuple[VerificationLead, ...] = Field(default=(), max_length=8)
     retract_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")
+    def has_changes(self) -> Self:
+        if not (
+            self.claims or self.conditions or self.assessments or self.leads or self.retract_refs
+        ):
+            raise ValueError("Supply at least one verification change.")
+        return self
 
 
 class VerificationCognitionRecord(StrictModel):

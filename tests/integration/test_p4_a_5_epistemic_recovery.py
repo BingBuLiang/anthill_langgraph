@@ -131,7 +131,7 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
             state = self.states[len(self.verifier_states)]
             self.verifier_states.append(state)
             direct = {
-                "ref": "local:direct", "subject_ref": payload["goal"]["subject_ref"],
+                "ref": "local:direct", "subject": "current_goal",
                 "judgment": state, "rationale": f"Agent's scoped review is {state}.",
             }
             conditions = []
@@ -143,8 +143,16 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
                      "statement": "The original control-plane condition remains uncertain."},
                 ]
                 local = {
-                    "ref": "local:evaluated", "subject_ref": "local:route", "judgment": "SUPPORTED",
-                    "basis_refs": [self.evidence_id], "rationale": "The active route is present.",
+                    "ref": "local:evaluated",
+                    "subject": "local:route",
+                    "judgment": "SUPPORTED",
+                    "basis_refs": [
+                        {
+                            "source": self.evidence_id,
+                            "quote": payload["evidence_working_set"][0]["text"],
+                        }
+                    ],
+                    "rationale": "The active route is present.",
                 }
                 direct["basis_refs"] = ["local:evaluated"]
                 judgments = [local, direct]
@@ -161,19 +169,36 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
         self.calls += 1
         if self.calls == 2:
             self.evidence_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
-            return schema.model_validate({
-                "hypotheses": [{
-                    "ref": "H", "mechanism": "A route failure explains the incident.",
-                    "rationale": "A broader hypothesis about the fault.", "fault_targets": ["CE"],
-                }],
-                "action": {
-                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"], "question": self.proposition,
-                    "targets": [{
-                        "device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                        "table": "loc_rib", "prefix": "10.10.10.0/24",
-                    }, {"device": "CE"}],
-                },
-            })
+            return schema.model_validate(
+                {
+                    "hypotheses": [
+                        {
+                            "ref": "H",
+                            "mechanism": "A route failure explains the incident.",
+                            "rationale": "A broader hypothesis about the fault.",
+                            "fault_targets": ["CE"],
+                        }
+                    ],
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "goal": {
+                            "mode": "premise",
+                            "question": self.proposition,
+                            "related_hypotheses": ["H"],
+                        },
+                        "targets": [
+                            {
+                                "device": "CE",
+                                "vrf": "default",
+                                "afi_safi": "ipv4",
+                                "table": "loc_rib",
+                                "prefix": "10.10.10.0/24",
+                            },
+                            {"device": "CE"},
+                        ],
+                    },
+                }
+            )
         self.report = payload["feedback"]
         pack = payload["context_pack"]
         premise = next(row for row in self.report.accepted_assessments if not row.direct_goal_answer)
@@ -335,7 +360,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 [error] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
                 assert error["detail"][0]["error_type"] == "duplicate_json_key"
                 return reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:unknown", "subject_ref": payload["goal"]["subject_ref"],
+                    "ref": "local:unknown", "subject": "current_goal",
                     "judgment": "UNDETERMINED", "rationale": "No observation yet.",
                 }]})
             elif verifier == 3:
@@ -353,11 +378,21 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 window = payload["evidence_working_set"][0]
                 assert target["prefix"] in window["text"]
                 [previous] = payload["progress"]["admitted_assessments"]
-                answer = native_call("submit_verification_update", {"assessments": [{
-                    "ref": "local:checked", "subject_ref": payload["goal"]["subject_ref"],
-                    "judgment": final_state, "basis_refs": [source_id],
-                    "rationale": "The local route was checked.", "supersedes": previous["assessment_id"],
-                }]})
+                answer = native_call(
+                    "submit_verification_update",
+                    {
+                        "assessments": [
+                            {
+                                "ref": "local:checked",
+                                "subject": "current_goal",
+                                "judgment": final_state,
+                                "basis_refs": [{"source": source_id, "quote": window["text"]}],
+                                "rationale": "The local route was checked.",
+                                "supersedes": previous["assessment_id"],
+                            }
+                        ]
+                    },
+                )
                 answer["tool_calls"].extend(native_call("report", {
                     "summary": "Check the CE import configuration next.",
                     "assessment_refs": ["local:checked"],
@@ -377,11 +412,20 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                      "rationale": "Policy can suppress an advertised prefix."},
                 ]})
             if general == 2:
-                return reply("verify_open", {
-                    "hypothesis_refs": ["H"], "question": "What does the local route observation establish?",
-                    "expected_decision_impact": "Distinguish a missing route from a downstream problem.",
-                    "targets": [target, {"device": "CE"}],
-                })
+                return reply(
+                    "verify_open",
+                    {
+                        "goal": {
+                            "mode": "premise",
+                            "question": "What does the local route observation establish?",
+                            "related_hypotheses": ["H"],
+                        },
+                        "expected_decision_impact": (
+                            "Distinguish a missing route from a downstream problem."
+                        ),
+                        "targets": [target, {"device": "CE"}],
+                    },
+                )
             if general == 3:
                 report = payload["feedback"]
                 assert report["agent_assessment"]["status"] == final_state
@@ -484,33 +528,87 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                 assert "raw_text" not in evidence["fact"]
                 if is_policy and not policy_applies:
                     assert any("IMPORT permit 10" in item["text"] for item in payload["evidence_working_set"])
-                return turn({"kind": "STOP", "reason": "The archived output answers the scoped goal.",
-                             "decision_impact": (
-                                 ("The deny sequence matches the prefix." if policy_applies
-                                  else "The applied policy permits the prefix.") if is_policy
-                                 else "Check the import policy for partial route suppression."
-                             ),
-                             "assessments": [{"assessment": (
-                                 "REFUTED" if is_policy and not policy_applies else "SUPPORTED"
-                             ), "basis_refs": [window["receipt_id"] if is_policy else evidence["evidence_id"]],
-                                 **({"hypothesis_relations": [{
-                                     "hypothesis_ref": "P",
-                                     "relation": "SUPPORTS" if policy_applies else "REFUTES",
-                                     "explanation": "The configured matching sequence determines the policy action.",
-                                 }]} if is_policy else {}),
-                                            "explanation": "The delivered window contains the matching policy or route entry."}]})
+                return turn(
+                    {
+                        "kind": "STOP",
+                        "reason": "The archived output answers the scoped goal.",
+                        "decision_impact": (
+                            (
+                                "The deny sequence matches the prefix."
+                                if policy_applies
+                                else "The applied policy permits the prefix."
+                            )
+                            if is_policy
+                            else "Check the import policy for partial route suppression."
+                        ),
+                        "assessments": [
+                            {
+                                "assessment": (
+                                    "REFUTED" if is_policy and not policy_applies else "SUPPORTED"
+                                ),
+                                "basis_refs": [
+                                    {"source": evidence["evidence_id"], "quote": window["text"]}
+                                ],
+                                **(
+                                    {
+                                        "hypothesis_relations": [
+                                            {
+                                                "hypothesis_ref": "P",
+                                                "relation": "SUPPORTS"
+                                                if policy_applies
+                                                else "REFUTES",
+                                                "explanation": (
+                                                    "The configured matching sequence determines "
+                                                    "the policy action."
+                                                ),
+                                            }
+                                        ]
+                                    }
+                                    if is_policy
+                                    else {}
+                                ),
+                                "explanation": (
+                                    "The delivered window contains the matching policy or route "
+                                    "entry."
+                                ),
+                            }
+                        ],
+                    }
+                )
 
             self.calls += 1
             pack = payload["context_pack"]
             if self.calls == 2:
-                return turn({"kind": "VERIFY_OPEN", "hypothesis_refs": ["H", "P"], "targets": targets,
-                             "question": "Is the target network represented in any path in the archived RIB?",
-                             "expected_decision_impact": "Distinguish total withdrawal from selective policy."},
-                            hypotheses=[
-                                {"ref": "H", "mechanism": "Complete withdrawal", "rationale": "Possible source issue."},
-                                {"ref": "P", "mechanism": "Selective import policy",
-                                 "fault_targets": ["CE"], "rationale": "Possible import issue."},
-                            ])
+                return turn(
+                    {
+                        "kind": "VERIFY_OPEN",
+                        "targets": targets,
+                        "goal": {
+                            "mode": "premise",
+                            "question": (
+                                "Is the target network represented in any path in the archived "
+                                "RIB?"
+                            ),
+                            "related_hypotheses": ["H", "P"],
+                        },
+                        "expected_decision_impact": (
+                            "Distinguish total withdrawal from selective policy."
+                        ),
+                    },
+                    hypotheses=[
+                        {
+                            "ref": "H",
+                            "mechanism": "Complete withdrawal",
+                            "rationale": "Possible source issue.",
+                        },
+                        {
+                            "ref": "P",
+                            "mechanism": "Selective import policy",
+                            "fault_targets": ["CE"],
+                            "rationale": "Possible import issue.",
+                        },
+                    ],
+                )
             if self.calls == 3:
                 report = payload["feedback"]
                 assert report.stop_reason == "AGENT_STOPPED", report.unresolved_conditions
@@ -523,14 +621,33 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
             if self.calls == 4:
                 graph = pack["evidence_access_feedback"]["reasoning_graph"]
                 assert any(node["id"] == self.route_claim for node in graph["nodes"])
-                return turn({"kind": "VERIFY_OPEN", "hypothesis_refs": ["P"], "targets": targets,
-                             "verification_scope": "FULL_MECHANISM",
-                             "question": "Does CE's applied import route-map deny the target prefix?",
-                             "expected_decision_impact": "Localize the affecting configuration."},
-                            hypotheses=[{"ref": "H", "rationale": "The scoped route claim contradicts total withdrawal.",
-                                         "evidence_assessment": "REFUTED", "conflicts": [{
-                                             "meaning": "A path was observed for the target.", "basis_ids": [self.route_claim],
-                                         }]}])
+                return turn(
+                    {
+                        "kind": "VERIFY_OPEN",
+                        "targets": targets,
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "P",
+                            "investigation_focus": (
+                                "Does CE's applied import route-map deny the target prefix?"
+                            ),
+                        },
+                        "expected_decision_impact": "Localize the affecting configuration.",
+                    },
+                    hypotheses=[
+                        {
+                            "ref": "H",
+                            "rationale": "The scoped route claim contradicts total withdrawal.",
+                            "evidence_assessment": "REFUTED",
+                            "conflicts": [
+                                {
+                                    "meaning": "A path was observed for the target.",
+                                    "basis_ids": [self.route_claim],
+                                }
+                            ],
+                        }
+                    ],
+                )
             if self.calls == 5:
                 self.policy_report = payload["feedback"]
             report = self.policy_report
@@ -552,7 +669,10 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
             if self.calls == 6:
                 self.policy_window = next(row for row in payload["evidence_working_set"]
                                           if "IMPORT deny" in row["text"])
-                self.config_span = "receipt:" + self.policy_window["receipt_id"]
+                self.config_span = {
+                    "source": self.policy_window["observation_id"],
+                    "quote": self.policy_window["text"],
+                }
                 route = next(row for row in pack["evidence_summary"] if row["evidence_id"] == self.evidence_id)
                 return turn(inspect_stdout(route["observation_id"], "10.10.10.0/24"))
             return turn({"kind": "CONCLUDE", "selected_hypotheses": ["P"],

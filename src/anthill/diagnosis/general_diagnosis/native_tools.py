@@ -68,15 +68,6 @@ _ACTIONS = {
 }
 
 
-def _strip_descriptions(value: object) -> object:
-    if isinstance(value, dict):
-        return {key: _strip_descriptions(item) for key, item in value.items()
-                if key != "description"}
-    if isinstance(value, list):
-        return [_strip_descriptions(item) for item in value]
-    return value
-
-
 def diagnosis_native_tools(payload: dict) -> list[dict]:
     """Build an exposure snapshot; Host admission remains authoritative."""
     decision = payload.get("decision_input") or {}
@@ -123,7 +114,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
-        parameters = _strip_descriptions(compact_schema(action_schema))
+        parameters = compact_schema(action_schema, description_limit=0)
         if model is AbstainAction and payload.get("final_turn") and not (
             decision.get("investigation_focus", {}).get("open_question_refs")
         ):

@@ -6,9 +6,9 @@ from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
 ROLE_VERSIONS = {
-    "diagnosis.scoping": 12,
-    "diagnosis.general": 34,
-    "diagnosis.verifier": 24,
+    "diagnosis.scoping": 13,
+    "diagnosis.general": 35,
+    "diagnosis.verifier": 25,
 }
 
 REPAIR_ROLE_VERSIONS = {
@@ -90,11 +90,10 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
 def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
-    assert "`UNRESOLVED` or `BLOCKED`" in instructions
-    assert "`READ_DEVICE_CONFIG`" in instructions
-    assert "granted scope, authorization, and budget" in instructions
-    assert "its exact Evidence ID and use `localization`" in instructions
-    assert "Never invent a configuration entry or infer runtime causal contribution from configuration alone" in instructions
+    assert "currently authorized reads" in instructions
+    assert "specific configuration entry and its evidence" in instructions
+    assert "independent, applicable full-mechanism support" in instructions
+    assert "READ_DEVICE_CONFIG" not in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:

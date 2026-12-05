@@ -156,7 +156,10 @@ async def test_reasoning_commit_and_companions(tmp_path, monkeypatch, mode):
         state = payload["context_pack"].get("epistemic_state", {})
         if mode in {"invalid_source", "duplicate", "local_query", "mixed_terminal"}:
             assert not state.get("hypotheses") and not state.get("interpretations")
-            expected = "SKIPPED" if mode == "invalid_source" else "REJECTED"
+            expected = "OK" if mode == "invalid_source" else "REJECTED"
+            if mode == "invalid_source":
+                assert receipts["call-1"]["status"] == "REJECTED"
+                assert receipts["call-2"]["status"] == "OK"
             assert receipts["call-0"]["status"] == expected
         else:
             refs.update(receipts["call-1"]["local_refs"])
@@ -201,7 +204,8 @@ async def test_reasoning_commit_and_companions(tmp_path, monkeypatch, mode):
         assert commit["invocation"] == "diagnosis:2" and commit["tool_call_id"] == "call-1"
         assert commit["local_refs"]["local:h"].startswith("hyp:")
     else:
-        assert not commits and len(events(result, "evidence_access")) == 1
+        assert not commits
+        assert len(events(result, "evidence_access")) == (3 if mode == "invalid_source" else 1)
 
 
 @pytest.mark.parametrize(

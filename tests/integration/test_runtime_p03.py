@@ -87,8 +87,10 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
             if hva == 3:
                 assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 evaluation = {
-                    "ref": "local:result", "subject_ref": payload["goal"]["subject_ref"],
-                    "judgment": "PROVISIONAL", "basis_refs": [material],
+                    "ref": "local:result",
+                    "subject": "current_goal",
+                    "judgment": "PROVISIONAL",
+                    "basis_refs": [{"source": material, "quote": "deny 5"}],
                     "rationale": "The import policy has a deny entry. Traffic contribution remains open.",
                 }
                 if window == "last_call":
@@ -113,10 +115,19 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                 "rationale": "The local route is missing", "fault_targets": ["CE"],
             }]})
         if gda == 2:
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H"], "question": "Does the import policy deny the prefix?",
-                "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4", "prefix": PREFIX}],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does the import policy deny the prefix?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [
+                        {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "prefix": PREFIX}
+                    ],
+                },
+            )
         if window == "delivered":
             if gda == 3:
                 assert payload["feedback"]["accepted_assessments"]

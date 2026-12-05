@@ -377,9 +377,13 @@ async def test_native_open_to_rca_requires_independent_support(
                 assert reply["tool_call_id"] == "call-0"
                 assert json.loads(reply["content"])["code"] == "TOOL_NOT_EXPOSED"
             assessment = {
-                "ref": "local:answer", "subject_ref": payload["goal"]["subject_ref"],
-                "judgment": state, "rationale": "Scoped CE configuration evaluation",
-                "basis_refs": [raw["evidence_id"]] if relation else [],
+                "ref": "local:answer",
+                "subject": "current_goal",
+                "judgment": state,
+                "rationale": "Scoped CE configuration evaluation",
+                "basis_refs": [{"source": raw["evidence_id"], "quote": "route-map FROM-ISP deny 5"}]
+                if relation
+                else [],
             }
             return tools_reply("submit_verification_update", {"assessments": [assessment]},
                                ("report", {"assessment_refs": ["local:answer"]}))
@@ -403,7 +407,7 @@ async def test_native_open_to_rca_requires_independent_support(
             })
         if general == 3:
             [window] = payload["evidence_working_set"]
-            gda_anchor = "receipt:" + window["receipt_id"]
+            gda_anchor = {"source": window["observation_id"], "quote": window["text"]}
             return tools_reply("inspect_evidence", {"request": {
                 "operation": "read", "observation_ids": [window["observation_id"]],
                 "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
@@ -416,13 +420,24 @@ async def test_native_open_to_rca_requires_independent_support(
                  "rationale": "Check another route", "fault_targets": ["CE"]},
             ]})
         if general == 5:
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H", "other"] if relation == "unrelated" else ["H"],
-                "verification_scope": "PREMISE_ONLY" if relation == "unrelated" else "FULL_MECHANISM",
-                "question": "Which mechanism is supported?",
-                "expected_decision_impact": "Qualify the independent conclusion.",
-                "targets": [{"device": "CE"}],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Which mechanism is supported?",
+                        "related_hypotheses": ["H", "other"],
+                    }
+                    if relation == "unrelated"
+                    else {
+                        "mode": "full_mechanism",
+                        "hypothesis": "H",
+                        "investigation_focus": "Which mechanism is supported?",
+                    },
+                    "expected_decision_impact": "Qualify the independent conclusion.",
+                    "targets": [{"device": "CE"}],
+                },
+            )
         if general == 6:
             report = payload["feedback"]
             assert report["agent_assessment"]["status"] == state
@@ -591,7 +606,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             verifier += 1
             if verifier == 1:
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                    "ref": "local:a", "subject": "current_goal",
                     "judgment": "SUPPORTED", "basis_refs": [raw_ref], "rationale": "Check CE.",
                 }]})
             return tools_reply("report", {"summary": "No delivered raw text"})
@@ -633,10 +648,17 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             issue = payload["admission_feedback"]
             assert issue["code"] == code
             assert issue["field_path"] == "hypotheses[0].supports[0].basis_ids"
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H"], "question": "Is the policy applied?",
-                "targets": [{"device": "CE"}],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Is the policy applied?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [{"device": "CE"}],
+                },
+            )
         if general == 7:
             return tools_reply("conclude", {
                 "selected_hypotheses": ["H"],
@@ -711,14 +733,14 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                                  if row["fact"].get("peers"))
                 return tools_reply("submit_discovery_update", {
                     "objects": [{
-                        "ref": "local:peer", "basis_refs": [peer_list["evidence_id"]],
+                        "ref": "peer", "basis_refs": [peer_list["evidence_id"]],
                         "identity": {"object_type": "BGP_PEER", "identity": {
                             "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
                         }},
                     }],
                     "candidates": [{
                         "statement": "The observed peer may be an upstream dependency.",
-                        "object_refs": ["local:peer"], "basis_refs": [peer_list["evidence_id"]],
+                        "object_refs": ["peer"], "basis_refs": [peer_list["evidence_id"]],
                     }],
                 }, ("return_result", ending))
             return tools_reply("return_result", ending)
@@ -745,7 +767,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                               if row["evidence_id"] == basis]
                 assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:neighbor", "subject_ref": payload["goal"]["subject_ref"],
+                    "ref": "local:neighbor", "subject": "current_goal",
                     "judgment": "PROVISIONAL",
                     "rationale": "The child observation identifies an established neighbor.",
                     "basis_refs": [basis],
@@ -777,12 +799,21 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 "rationale": "The device has no usable route.", "fault_targets": ["CE"],
             }]})
         if gda == 2:
-            return tools_reply("verify_open", {
-                "question": "Does CE depend on a neighboring device for the route?",
-                "hypothesis_refs": ["H"], "targets": [
-                    {"device": "CE", "vrf": "default", "afi_safi": "ipv4"} if collect else {"device": "CE"},
-                ],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does CE depend on a neighboring device for the route?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [
+                        {"device": "CE", "vrf": "default", "afi_safi": "ipv4"}
+                        if collect
+                        else {"device": "CE"},
+                    ],
+                },
+            )
         payload = json.loads(messages[-1]["content"])
         assert payload["feedback"]["agent_assessment"]["status"] == ("PROVISIONAL" if collect else None)
         return tools_reply("abstain", {"reason": "The independent investigation is unresolved."})
@@ -861,10 +892,10 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
             window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
-            ref = "receipt:" + window["receipt_id"]
+            ref = {"source": window["observation_id"], "quote": window["text"]}
             statement = f"The matched sequence is configured to {disposition} the prefix."
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:answer", "subject_ref": payload["goal"]["subject_ref"],
+                "ref": "local:answer", "subject": "current_goal",
                 "judgment": expected, "rationale": statement, "basis_refs": [ref],
             }]}, ("report", {
                 "summary": "The matched configured action answers the request.",
@@ -874,11 +905,20 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
         if general == 1:
             return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]})
         if general == 2:
-            return tools_reply("verify_open", {
-                "question": "Does the configured FROM-ISP rule reject the target prefix?",
-                "targets": [{"device": "CE"}], "hypothesis_refs": ["H"],
-                "expected_decision_impact": "Choose between import filtering and an upstream cause.",
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does the configured FROM-ISP rule reject the target prefix?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [{"device": "CE"}],
+                    "expected_decision_impact": (
+                        "Choose between import filtering and an upstream cause."
+                    ),
+                },
+            )
         if general == 3:
             report = payload["feedback"]
             assert report["agent_assessment"]["status"] == expected
@@ -934,10 +974,10 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     "operation": "read", "observation_ids": [window["observation_id"]],
                     "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
                 }})
-            span = "receipt:" + window["receipt_id"]
+            span = {"source": window["observation_id"], "quote": window["text"]}
             return tools_reply("submit_discovery_update", {
                 "objects": [{
-                    "ref": "local:peer",
+                    "ref": "peer",
                     "identity": {"object_type": "BGP_PEER", "identity": {
                         "device": "CE", "peer": "192.0.2.6", "vrf": "default", "afi_safi": "ipv4",
                     }},
@@ -946,7 +986,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                 "candidates": [{
                     "statement": "A neighbor declaration is present in the BGP configuration.",
                     "uncertainty": "Check the operational binding separately.",
-                    "object_refs": ["local:peer"], "basis_refs": [span],
+                    "object_refs": ["peer"], "basis_refs": [span],
                 }],
             }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
         general += 1
@@ -966,7 +1006,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
         assert candidate["provenance"] == "AGENT_PROPOSED"
         assert candidate["current"] and candidate["authority"] == "EXPLORATORY"
         assert candidate["ref"].startswith("discovery:")
-        assert candidate["sources"][0]["ref"].startswith("window:")
+        assert candidate["sources"][0]["ref"].startswith("span:")
         return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
@@ -1054,9 +1094,12 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                     basis = projection["evidence_id"]
                 else:
                     assert any(expect in row["text"] for row in payload["evidence_working_set"])
-                    basis = observed["evidence_id"]
+                    window = next(
+                        row for row in payload["evidence_working_set"] if expect in row["text"]
+                    )
+                    basis = {"source": window["observation_id"], "quote": window["text"]}
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:a", "subject_ref": payload["goal"]["subject_ref"],
+                    "ref": "local:a", "subject": "current_goal",
                     "judgment": "PROVISIONAL", "rationale": "The material establishes one necessary condition.",
                     "basis_refs": [basis],
                 }]})
@@ -1074,10 +1117,17 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                 "rationale": "Check the policy attached to the session", "fault_targets": ["CE"],
             }]})
         if phase == 2:
-            return tools_reply("verify_open", {
-                "hypothesis_refs": ["H"], "question": "Does the import filter deny the route?",
-                "targets": [target],
-            })
+            return tools_reply(
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Does the import filter deny the route?",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [target],
+                },
+            )
         observed["report"] = payload["feedback"]
         return tools_reply("abstain", {"reason": "Controlled stop after verification."})
 
@@ -1561,30 +1611,75 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     ) for row in delivered)
 
 
-@pytest.mark.parametrize(("tail", "expected"), [
-    (("read_cli", {"request": {
-        "device": "CE", "command": "show ip bgp summary", "purpose": "Fixture read",
-    }}),
-     "FIRST_ACTION_ONLY"),
-    (("load_skill", {"skill_id": "diagnostic.bgp", "purpose": "Read the mechanism guide"}),
-     "FIRST_ACTION_ONLY"),
-    (("submit_reasoning_update", {"hypotheses": []}), "INVALID_TOOL_ARGUMENTS"),
-    (("verify_open", {"hypothesis_refs": ["H"], "question": "Check the route",
-                     "targets": [{"device": "CE"}]}), "SINGLE_ACTION_REQUIRED"),
-    (("abstain", {"reason": "Fixture stop"}), "SINGLE_ACTION_REQUIRED"),
-    (("inspect_evidence", {"request": {"operation": "retain", "receipt_id": "receipt:future"}}),
-     "INVALID_TOOL_ARGUMENTS"),
-    (("inspect_evidence", {"request": {"operation": "read", "stream": "stdout"}}),
-     "INVALID_TOOL_ARGUMENTS"),
-    (("inspect_evidence", {"request": {"operation": "inspect", "ref": "span:future"}}),
-     "EVIDENCE_SPAN_NOT_FOUND"),
-    (("unknown_tools", {}), "TOOL_NOT_EXPOSED"),
-    (("query_topology", {"mode": "FIND_PATH", "path_goal": {
-        "kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
-        "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
-    }}), "FIRST_ACTION_ONLY"),
-    (("duplicate_id", {}), "INVALID_TOOL_CALL_ID"),
-])
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [
+        (
+            (
+                "read_cli",
+                {
+                    "request": {
+                        "device": "CE",
+                        "command": "show ip bgp summary",
+                        "purpose": "Fixture read",
+                    }
+                },
+            ),
+            "FIRST_ACTION_ONLY",
+        ),
+        (
+            ("load_skill", {"skill_id": "diagnostic.bgp", "purpose": "Read the mechanism guide"}),
+            "FIRST_ACTION_ONLY",
+        ),
+        (("submit_reasoning_update", {"hypotheses": []}), "INVALID_TOOL_ARGUMENTS"),
+        (
+            (
+                "verify_open",
+                {
+                    "goal": {
+                        "mode": "premise",
+                        "question": "Check the route",
+                        "related_hypotheses": ["H"],
+                    },
+                    "targets": [{"device": "CE"}],
+                },
+            ),
+            "SINGLE_ACTION_REQUIRED",
+        ),
+        (("abstain", {"reason": "Fixture stop"}), "SINGLE_ACTION_REQUIRED"),
+        (
+            (
+                "inspect_evidence",
+                {"request": {"operation": "retain", "receipt_id": "receipt:future"}},
+            ),
+            "INVALID_TOOL_ARGUMENTS",
+        ),
+        (
+            ("inspect_evidence", {"request": {"operation": "read", "stream": "stdout"}}),
+            "INVALID_TOOL_ARGUMENTS",
+        ),
+        (
+            ("inspect_evidence", {"request": {"operation": "inspect", "ref": "span:future"}}),
+            "EVIDENCE_SPAN_NOT_FOUND",
+        ),
+        (("unknown_tools", {}), "TOOL_NOT_EXPOSED"),
+        (
+            (
+                "query_topology",
+                {
+                    "mode": "FIND_PATH",
+                    "path_goal": {
+                        "kind": "TOPOLOGICAL",
+                        "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
+                        "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
+                    },
+                },
+            ),
+            "FIRST_ACTION_ONLY",
+        ),
+        (("duplicate_id", {}), "INVALID_TOOL_CALL_ID"),
+    ],
+)
 async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, tail, expected):
     calls = 0
     captured = []
@@ -1756,3 +1851,130 @@ async def test_p1a_pool_batch_progress_and_overlap_sdk(tmp_path, monkeypatch):
         row["raw_bytes"] for row in events(result, "evidence_working_set_dispatched")
     )
     assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 168
+
+
+async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_change(
+    tmp_path, monkeypatch
+):
+    calls = 0
+    grant = {"device": "CE", "vrf": "new-scope"}
+    store = SQLiteDomainStore(tmp_path / "p01.db")
+
+    def provider(request):
+        nonlocal calls
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls += 1
+        if calls == 1:
+            tool = next(
+                t["function"] for t in wire["tools"] if t["function"]["name"] == "revise_scope"
+            )
+            assert "base_revision" not in tool["parameters"]["properties"]
+            with store.transaction() as tx:
+                scope = tx.scope("case:p01")
+                tx.replace_scope(
+                    scope.model_copy(update={"revision": scope.revision + 1}), scope.revision
+                )
+            return tools_reply(
+                "revise_scope",
+                {
+                    "proposed_targets": [grant],
+                    "rationale": "Review an additional routing instance.",
+                },
+            )
+        return tools_reply("abstain", {"reason": "The scope changed."})
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider)
+    with store.transaction(write=False) as tx:
+        scope = tx.scope(result.case_id)
+        assert scope.revision == 1 and all(target.vrf != grant["vrf"] for target in scope.targets)
+    assert not events(result, "scope_revised")
+    assert any("SCOPE_CHANGED" in json.dumps(row) for row in result.diagnosis_trace)
+
+@pytest.mark.parametrize(("arguments", "path"), [
+    ({"goal": {"mode": "full_mechanism", "related_hypotheses": ["A", "B"]}}, "goal.hypothesis"),
+    ({"question": "Are both explanations sufficient?", "hypothesis_refs": ["A", "B"],
+      "verification_scope": "FULL_MECHANISM"}, "goal"),
+    ({"goal": {"mode": "full_mechanism", "hypothesis": "hyp:other-case"}}, "goal.hypothesis"),
+    ({"goal": {"mode": "premise", "question": "Check adjacency.",
+               "related_hypotheses": ["hyp:other-case"]}}, "goal.related_hypotheses[0]"),
+])
+async def test_invalid_verification_goal_identifies_public_field(
+    tmp_path, monkeypatch, arguments, path
+):
+    feedback = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        if not any(row["role"] == "tool" for row in messages):
+            return tools_reply("verify_open", {**arguments, "targets": [{"device": "CE"}]})
+        for row in messages:
+            if row["role"] == "tool":
+                feedback.append(json.loads(row["content"]))
+        return tools_reply(
+            "abstain", {"reason": "The proposed verification has no current subject."}
+        )
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status is CaseStatus.ABSTAINED
+    assert not events(result, "verification_assignment") and not events(
+        result, "verification_started"
+    )
+    assert path in {
+        issue.get("field_path") for row in feedback
+        for issue in (row.get("issue", {}), *row.get("detail", ()))
+    }
+
+
+async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, monkeypatch):
+    from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+
+    project = DiagnosisContextProjector.model_input
+    projector = None
+    rounds = 0
+
+    def capture(instance, context):
+        nonlocal projector
+        projector = instance
+        return project(instance, context)
+
+    monkeypatch.setattr(DiagnosisContextProjector, "model_input", capture)
+
+    def provider(request):
+        nonlocal rounds
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        rounds += 1
+        payload = json.loads(wire["messages"][-1]["content"])
+        if rounds == 1:
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": "local:h", "mechanism": "An interface loses packets.",
+                "rationale": "The reported connection is intermittent.", "fault_targets": ["CE"],
+            }]})
+        if rounds == 2:
+            [sent] = projector.model_context.epistemic_state.hypotheses
+            # Inject a competing accepted revision while the original request is in flight.
+            projector.session.epistemic.record_turn({"hypotheses": [{
+                **sent.model_dump(mode="json"), "mechanism": "An interface rejects frames.",
+            }]}, revision=sent.last_revision + 1)
+            return tools_reply("verify_open", {
+                "goal": {"mode": "full_mechanism", "hypothesis": sent.ref},
+                "targets": [{"device": "CE"}],
+            })
+        assert payload["feedback"]["reference_issue"]["field_path"] == "goal.hypothesis"
+        return tools_reply(
+            "abstain", {"reason": "The proposed verification used an older mechanism."}
+        )
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status is CaseStatus.ABSTAINED
+    [report] = events(result, "verification_report")
+    assert report["stop_reason"] == "STALE_VERIFICATION_HYPOTHESIS"
+    assert not events(result, "verification_started") and not events(
+        result, "verification_assignment"
+    )

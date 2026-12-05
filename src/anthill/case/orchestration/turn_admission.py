@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import partial
 from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
@@ -68,6 +69,7 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.evidence_access import (
+    EvidenceQuote,
     SearchEvidenceAction,
 )
 from anthill.contracts.goals import (
@@ -97,6 +99,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     RecordReasoningAction,
     ReviseScopeAction,
     SubmitReasoningUpdate,
+    FullMechanism,
     VerifyFormalAction,
     VerifyOpenAction,
     hypothesis_basis_sets,
@@ -240,7 +243,7 @@ def _span_reference_verdict(
                 else [
                     "Use retained raw span IDs in span_refs. For structured Evidence IDs, "
                     "use the owning object's evidence_refs where supported; otherwise omit "
-                    "the reference or cite its confirmed receipt in a basis field."
+                    "the reference or cite an exact quote in a basis field."
                 ],
                 "reason": (
                     "Evidence access is unavailable to the host."
@@ -714,7 +717,7 @@ class TurnAdmissionService:
             for row in context.finding_summary
             if row.finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
         )
-        for item in turn.question_dispositions:
+        for index, item in enumerate(turn.question_dispositions):
             ref = item.question_ref or active_ref
             if ref is None and len(declared) == 1 and item.outcome in {"OPEN", "ANSWERED"}:
                 ref = next(iter(declared))
@@ -761,7 +764,9 @@ class TurnAdmissionService:
                     "use outcome='OPEN', 'NO_CHANGE', 'NOT_APPLICABLE', "
                     "or 'DROPPED' instead of 'ANSWERED'"
                 )
-            direct = self.projector.direct_answer_basis(selected.get(ref), item.basis_refs)
+            direct = self.projector.direct_answer_basis(
+                selected.get(ref), tuple(ref for ref in item.basis_refs if isinstance(ref, str)),
+            )
             grounds: list[str] = [direct[0]] if direct else []
             non_answer_cognition = {
                 *(hyp.ref for hyp in context.epistemic_state.hypotheses),
@@ -770,7 +775,15 @@ class TurnAdmissionService:
                 *(row.ref for row in turn.candidate_interpretations),
             } if item.outcome != "ANSWERED" else set()
             covered = direct[1] if direct else set()
-            for basis in item.basis_refs:
+            for offset, basis in enumerate(item.basis_refs):
+                if isinstance(basis, EvidenceQuote):
+                    if session.access is None:
+                        raise ContractViolation("QUOTE_SOURCE_UNAVAILABLE")
+                    span = session.access.quote_span(
+                        basis, f"question_updates[{index}].basis_refs[{offset}]"
+                    )
+                    grounds.append(span.span_id)
+                    continue
                 if basis in covered:
                     continue
                 if basis in non_answer_cognition:
@@ -787,7 +800,7 @@ class TurnAdmissionService:
                     ev_candidates = [
                         row.evidence_id
                         for row in context.evidence_summary
-                        if row.observation_id == basis
+                        if row.observation_id == basis and row.fact.get("kind") != "raw_cli"
                         and row.evidence_id in session.delivered_question_basis
                         and self.projector.question_basis_is_current(row.evidence_id, terminal)
                     ]
@@ -804,14 +817,7 @@ class TurnAdmissionService:
                         if session.access is not None
                         else []
                     )
-                    receipt_candidates = (
-                        list(session.access.delivered_answer_receipts(basis, verify_archive=True))
-                        if session.access is not None
-                        else []
-                    )
-                    candidates = list(
-                        dict.fromkeys((*ev_candidates, *span_candidates, *receipt_candidates))
-                    )
+                    candidates = list(dict.fromkeys((*ev_candidates, *span_candidates)))
                     if len(candidates) == 1:
                         grounds.append(candidates[0])
                         continue
@@ -832,14 +838,14 @@ class TurnAdmissionService:
                     )
                     raise ContractViolation(
                         f"INVALID_QUESTION_ANSWER_BASIS: {basis} ({detail}). Cite an active "
-                        "delivered Evidence ID, substantive receipt_id/span_id, "
+                        "delivered Evidence ID, exact stdout quote or retained span, "
                         "or current Finding ID."
                     )
-                if session.access is not None and (
-                    receipts := session.access.delivered_answer_receipts(basis, verify_archive=True)
+                if basis.startswith("receipt:") or (
+                    basis.startswith("ev:") and (raw := session.ledger.get(basis))
+                    and raw.fact.get("kind") == "raw_cli"
                 ):
-                    grounds.extend(receipts)
-                    continue
+                    raise ContractViolation("RAW_BASIS_REQUIRES_QUOTE")
                 if (
                     result is not None
                     and result_received
@@ -901,7 +907,7 @@ class TurnAdmissionService:
                     )
                     raise ContractViolation(
                         f"INVALID_QUESTION_ANSWER_BASIS: {basis}. Cite the active Evidence ID "
-                        "from the delivered fact, the receipt_id/span_id of a substantive "
+                        "from the delivered fact, an exact quote or retained span of a substantive "
                         "raw window, "
                         "or the direct report basis_ref for this question. A failed or "
                         "unsupported read supplies a limitation. Keep the question OPEN "
@@ -910,7 +916,9 @@ class TurnAdmissionService:
                 grounds.append(basis)
             data = item.model_dump(mode="json", exclude_none=True)
             data.update(question_ref=ref, basis_refs=list(dict.fromkeys(grounds)))
-            if grounds != list(item.basis_refs):
+            if grounds != list(item.basis_refs) and all(
+                isinstance(ref, str) for ref in item.basis_refs
+            ):
                 data["cited_refs"] = list(item.basis_refs)
             if ref in declared:
                 pending_dispositions.append(data)
@@ -1118,6 +1126,25 @@ class TurnAdmissionService:
         *, tool_call: tuple[str, str] | None = None,
         local_refs: Mapping[str, str] | None = None, defer_progress: bool = False,
     ) -> JsonValue | None:
+        try:
+            return self._review_turn(
+                incoming, revision, required_stop, tool_call=tool_call,
+                local_refs=local_refs, defer_progress=defer_progress,
+            )
+        finally:
+            if self.session.access:
+                self.session.access.discard_assessment_windows()
+
+    def _review_turn(
+        self,
+        incoming: DiagnosisAction | DiagnosisProposal,
+        revision: int,
+        required_stop: str | None,
+        *,
+        tool_call: tuple[str, str] | None = None,
+        local_refs: Mapping[str, str] | None = None,
+        defer_progress: bool = False,
+    ) -> JsonValue | None:
         if isinstance(incoming, DiagnosisProposal):
             turn = incoming
         else:
@@ -1179,12 +1206,14 @@ class TurnAdmissionService:
                 turn,
                 context,
             )
-        except ContractViolation as exc:
+        except (ContractViolation, PermissionDenied, BudgetExceeded, UnsupportedCapability) as exc:
             reason = str(exc)
             feedback = {
                 "stage": "HOST_ADMISSION",
                 "code": reason.partition(":")[0],
-                "field_path": "question_dispositions",
+                "field_path": reason.partition(": ")[2]
+                if reason.startswith("QUOTE_")
+                else "question_dispositions",
                 "reason": reason,
             }
             session.trace.append(
@@ -1198,6 +1227,8 @@ class TurnAdmissionService:
                 },
             )
             return feedback
+        disposition_spans = {ref for item in pending_dispositions for ref in item["basis_refs"]
+                             if isinstance(ref, str) and ref.startswith("span:")}
         turn = turn.model_copy(update={"question_dispositions": ()})
         if self.projector.model_context is not None:
             turn = _bind_interpretation_evidence_refs(
@@ -1241,16 +1272,23 @@ class TurnAdmissionService:
                 known = {row.ref for row in proposal_context.epistemic_state.hypotheses} | {
                     row.ref for row in turn.hypotheses
                 }
-                if invalid := set(action.hypothesis_refs) - known:
-                    raise ContractViolation(
-                        "UNKNOWN_VERIFICATION_HYPOTHESIS: " + ", ".join(sorted(invalid))
+                spec = action.goal
+                full = isinstance(spec, FullMechanism)
+                refs = (spec.hypothesis,) if full else spec.related_hypotheses
+                states = {row.ref: row for row in proposal_context.epistemic_state.hypotheses}
+                for index, ref in enumerate(refs):
+                    goal_error_path = (
+                        "goal.hypothesis" if full else f"goal.related_hypotheses[{index}]"
                     )
-                stopped = {
-                    row.ref for row in proposal_context.epistemic_state.hypotheses
-                    if row.investigation_priority == "STOPPED"
-                }
-                if stopped.intersection(action.hypothesis_refs):
-                    raise ContractViolation("HYPOTHESIS_INVESTIGATION_STOPPED")
+                    if ref not in known:
+                        raise ContractViolation("UNKNOWN_VERIFICATION_HYPOTHESIS")
+                    if ref in states and (
+                        states[ref].investigation_priority == "STOPPED"
+                        or states[ref].assessment == "RETIRED"
+                    ):
+                        raise ContractViolation("HYPOTHESIS_INVESTIGATION_STOPPED")
+                if full and tool_call and spec.hypothesis not in states:
+                    raise ContractViolation("FULL_MECHANISM_SUBJECT_REQUIRED")
                 unknowns = {
                     row.ref
                     for row in proposal_context.epistemic_state.critical_unknowns
@@ -1273,21 +1311,54 @@ class TurnAdmissionService:
                     if set(action.evidence_refs) - set(evidence):
                         raise ContractViolation("UNKNOWN_VERIFICATION_EVIDENCE")
                     selected_evidence = tuple(dict.fromkeys(action.evidence_refs))
+                if full:
+                    selected = states.get(spec.hypothesis)
+                    if selected and any(
+                        not session.case.task.allows_fault_target(device)
+                        for device in selected.fault_targets
+                    ):
+                        raise ContractViolation("VERIFICATION_FAULT_TARGET_EXCLUDED")
+                    focus = spec.investigation_focus or (
+                        selected.mechanism
+                        if selected
+                        else next(
+                            row.mechanism for row in turn.hypotheses if row.ref == spec.hypothesis
+                        )
+                    )
+                else:
+                    focus = spec.question
+                question_ref = action.question_ref
+                if question_ref is None and action.parent_goal_ref:
+                    parent = session.completed_reports.get(action.parent_goal_ref)
+                    parent_questions = {
+                        ref
+                        for checkpoint in session.epistemic_commits
+                        if parent
+                        and parent.agent_reported
+                        and checkpoint.epochs == session.epochs
+                        and checkpoint.task == session.case.task
+                        and checkpoint.context.scope_revision == session.scope.revision
+                        and checkpoint.assignment.goal.goal_id == parent.goal_id
+                        for ref in checkpoint.assignment.goal.critical_unknown_refs
+                        if ref in unknowns
+                    }
+                    if len(parent_questions) == 1:
+                        question_ref = next(iter(parent_questions))
                 request = VerificationGoalProposal(
-                    question=action.question,
-                    purpose=action.purpose,
+                    question=focus,
+                    purpose="CONFIRM_MECHANISM" if full else spec.purpose,
                     **(
                         {"expected_decision_impact": action.expected_decision_impact,
                          "cli_reads": action.cli_reads, "object_refs": action.object_refs}
                         if isinstance(action, VerifyOpenAction)
                         else {}
                     ),
-                    hypothesis_refs=action.hypothesis_refs,
-                    assessment_scope=action.assessment_scope,
-                    causal_scope=action.causal_scope,
-                    verification_scope=action.verification_scope,
+                    hypothesis_refs=refs,
+                    assessment_scope=action.conclusion_scope,
+                    causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else spec.causal_scope,
+                    verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
                     parent_goal_ref=action.parent_goal_ref,
-                    critical_unknown_refs=(action.question_ref,) if action.question_ref else (),
+                    critical_unknown_refs=(question_ref,) if question_ref else (),
                     evidence_refs=selected_evidence,
                     evidence_handoff_requested=isinstance(action, VerifyOpenAction)
                     and action.evidence_refs is not None,
@@ -1325,7 +1396,7 @@ class TurnAdmissionService:
                 str(exc)
                 if isinstance(exc, ContractViolation)
                 else (
-                    "INVALID_ACTION_CONTEXT: unable to bind the requested action"
+                    f"INVALID_VERIFICATION_REQUEST: {exc.errors(include_input=False)[0]['msg']}"
                     if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction))
                     else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
                 )
@@ -1334,9 +1405,9 @@ class TurnAdmissionService:
                 "stage": "HOST_ADMISSION",
                 "code": reason.partition(":")[0],
                 "field_path": {
-                    "UNKNOWN_VERIFICATION_QUESTION": "action.question_ref",
-                    "STALE_VERIFICATION_QUESTION": "action.question_ref",
-                    "UNKNOWN_VERIFICATION_HYPOTHESIS": "action.hypothesis_refs",
+                    "UNKNOWN_VERIFICATION_QUESTION": "question_ref",
+                    "STALE_VERIFICATION_QUESTION": "question_ref",
+                    "UNKNOWN_VERIFICATION_EVIDENCE": "evidence_refs",
                 }.get(reason.partition(":")[0], "hypotheses"),
                 "reason": reason,
                 "committed": False,
@@ -1344,6 +1415,21 @@ class TurnAdmissionService:
                 **(exc.feedback if isinstance(exc, _HypothesisUpdateViolation) else {}),
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
+            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
+                if isinstance(exc, ValidationError):
+                    issue = exc.errors(include_input=False)[0]
+                    field = (issue.get("ctx") or {}).get("field") or next(
+                        iter(issue["loc"]), "goal"
+                    )
+                    feedback["field_path"] = {
+                        "hypothesis_refs": "goal.related_hypotheses", "purpose": "goal.purpose",
+                        "assessment_scope": "conclusion_scope",
+                    }.get(field, field)
+                elif feedback["code"] in {
+                    "HYPOTHESIS_INVESTIGATION_STOPPED", "FULL_MECHANISM_SUBJECT_REQUIRED",
+                    "UNKNOWN_VERIFICATION_HYPOTHESIS", "VERIFICATION_FAULT_TARGET_EXCLUDED",
+                }:
+                    feedback["field_path"] = goal_error_path
             if feedback["code"] in {"UNKNOWN_VERIFICATION_QUESTION", "STALE_VERIFICATION_QUESTION"}:
                 feedback["available_question_refs"] = list[JsonValue](sorted(
                     row.ref for row in context.epistemic_state.critical_unknowns
@@ -1516,9 +1602,11 @@ class TurnAdmissionService:
                 if isinstance(
                     action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)
                 ):
-                    if action.question_ref is not None:
+                    linked_ref = (next(iter(turn.verification_goal.critical_unknown_refs), None)
+                                  if turn.verification_goal else action.question_ref)
+                    if linked_ref is not None:
                         link = projected.link_question(
-                            action.question_ref, revision, turn.next_action.value
+                            linked_ref, revision, turn.next_action.value
                         )
                         payload["question_action"] = link.model_dump(mode="json")
                 for hyp in turn.hypotheses:
@@ -1686,7 +1774,7 @@ class TurnAdmissionService:
                     )
                     if self.validate_conclusion is not None:
                         self.validate_conclusion(candidate_result)
-                    payload["proposal"] = proposal.model_dump(mode="json")
+                    payload["proposal"] = candidate_result.proposal.model_dump(mode="json")
                     payload["host_checks"] = [
                         check.model_dump(mode="json") for check in ready.checks
                     ]
@@ -1707,7 +1795,9 @@ class TurnAdmissionService:
                         if snapshot != ready.evidence_version:
                             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
                         if session.access is not None:
-                            session.access.commit_assessment_windows(tx, anchor_spans)
+                            session.access.commit_assessment_windows(
+                                tx, anchor_spans | disposition_spans
+                            )
                         session.persist_budget(tx)
 
                     session.trace.append(
@@ -1720,6 +1810,9 @@ class TurnAdmissionService:
                     successor = session.case if no_change else session.case.advance(CaseStatus.RUNNING)
 
                     def commit_turn(tx: DomainTransaction) -> None:
+                        if disposition_spans and session.access:
+                            session.require_current_read_context(tx, ())
+                            session.access.commit_assessment_windows(tx, disposition_spans)
                         if local_refs is not None:
                             self._require_response_snapshot(tx)
                         elif tool_call is not None:
@@ -1776,6 +1869,9 @@ class TurnAdmissionService:
                         )
                 else:
                     def commit_stop(tx: DomainTransaction) -> None:
+                        if disposition_spans and session.access:
+                            session.require_current_read_context(tx, ())
+                            session.access.commit_assessment_windows(tx, disposition_spans)
                         if tool_call is not None:
                             self._require_response_snapshot(tx)
                         session.persist_budget(tx)
@@ -1927,6 +2023,9 @@ class TurnAdmissionService:
             ):
                 session.latest_question_result = rejected_result
             return verdict.feedback
+        if disposition_spans and session.access:
+            session.access.assessment_windows_committed(disposition_spans)
+            session.delivered_question_basis.update(disposition_spans)
         session.acknowledged_question_results.update(disposition_result_refs)
         for ref, pending in tuple(session.pending_question_results.items()):
             if pending.link.action_ref in session.acknowledged_question_results:
@@ -2156,6 +2255,8 @@ class TurnAdmissionService:
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
         delivered_feedback = [feedback]
         if session.access is not None:
+            if self.progress.verification_settlement is not None:
+                session.require_current_model_context()
             first_event = len(session.trace.events)
             windows = payload.get("evidence_working_set", [])
             new_refs = list(session.access.confirm_working_set(invocation, windows))
@@ -2181,9 +2282,14 @@ class TurnAdmissionService:
                 self.progress.pending_metadata_delivery = False
                 if new_refs or metadata_delivered:
                     self.progress.consecutive_stalls = 0
-                self.progress.record_progress(
-                    outcome="EVIDENCE_ACCESS", new_material=bool(new_refs) or metadata_delivered,
+                settle = self.progress.verification_settlement
+                self.progress.verification_settlement = None
+                settle = settle or partial(
+                    self.progress.record_progress, outcome="EVIDENCE_ACCESS",
                     committed_knowledge=self.pending_pool_knowledge,
+                )
+                settle(
+                    new_material=bool(new_refs) or metadata_delivered,
                     confirmed_coverage_bytes=sum(
                         amount
                         for event in session.trace.events[first_event:]
@@ -2408,7 +2514,7 @@ class TurnAdmissionService:
                 ]}
             result["evidence_access_feedback"] = checked
             batch_feedback.append(checked)
-        handoffs, handoff_ranges = self._general_handoffs(invocation) if not terminal else ([], {})
+        handoffs, handoff_ranges = self._general_handoffs(invocation)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
 
         def fits_windows(windows: list[dict]) -> bool:
@@ -2433,6 +2539,16 @@ class TurnAdmissionService:
             ])
             if any(left <= bounds[0] < bounds[1] <= right for left, right in covered):
                 self.dispatched_handoffs.add(locator)
+        if self.progress.verification_settlement is not None:
+            if access.planned_new_handoff(windows):
+                self.progress.pending_evidence_progress = True
+                payload["decision_input"]["investigation_progress"][
+                    "awaiting_evidence_confirmation"
+                ] = True
+            else:
+                self.settle_unconfirmed_progress()
+                progress = self.projector.investigation_progress(current)
+                payload["decision_input"]["investigation_progress"] = progress
         raw_cost = sum(access.projection_bytes(row) for row in all_feedback) + access.raw_bytes({"windows": windows})
         remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
         remaining["MODEL_RAW_BYTES"] -= raw_cost
@@ -2448,13 +2564,18 @@ class TurnAdmissionService:
         return payload
 
     def settle_unconfirmed_progress(self) -> None:
-        if self.progress.pending_evidence_progress:
+        if self.progress.pending_evidence_progress or self.progress.verification_settlement:
             self.progress.pending_evidence_progress = False
             self.progress.pending_metadata_delivery = False
-            self.progress.record_progress(
-                outcome="EVIDENCE_DELIVERY_UNCONFIRMED",
-                committed_knowledge=self.pending_pool_knowledge,
-            )
+            settle = self.progress.verification_settlement
+            self.progress.verification_settlement = None
+            if settle:
+                settle()
+            else:
+                self.progress.record_progress(
+                    outcome="EVIDENCE_DELIVERY_UNCONFIRMED",
+                    committed_knowledge=self.pending_pool_knowledge,
+                )
             self.pending_pool_knowledge.clear()
             self.pending_pool_metadata.clear()
 
@@ -2463,7 +2584,7 @@ class TurnAdmissionService:
     ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
         assert access is not None
-        locators = self.session.verification_handoff_windows.copy()
+        locators = dict.fromkeys(self.session.verification_handoff_windows)
         if (
             (handoff := self.projector.general_scoping) is not None
             and handoff.delegation_id != self.scoping.delivered_scoping_id
@@ -2493,6 +2614,13 @@ class TurnAdmissionService:
                 continue
             if end is None:
                 end = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
+            if digest := self.session.verification_handoff_windows.get(locator):
+                coverage = access.stdout_coverage(observation_id, expected_digest=digest)
+                if coverage is None or not any(
+                    left < end and start < right for left, right in coverage["unread_ranges"]
+                ):
+                    self.session.verification_handoff_windows.pop(locator, None)
+                    continue
             state = access.prepare_handoff(observation_id, end, start=start)
             if state is not None:
                 feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]

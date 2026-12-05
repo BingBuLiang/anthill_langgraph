@@ -414,8 +414,12 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
             self.requested_handoff = True
             self.step -= 1
             data["action"] = {
-                "kind": "VERIFY_OPEN", "hypothesis_refs": ["h_mtu_mismatch", "h_auth_or_area"],
-                "question": "What does the existing CE OSPF adjacency output establish?",
+                "kind": "VERIFY_OPEN",
+                "goal": {
+                    "mode": "premise",
+                    "question": "What does the existing CE OSPF adjacency output establish?",
+                    "related_hypotheses": ["h_mtu_mismatch", "h_auth_or_area"],
+                },
                 "targets": [{"device": "CE"}],
             }
         for hypothesis in data["hypotheses"]:

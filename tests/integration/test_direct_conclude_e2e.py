@@ -104,34 +104,68 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
                 self.checked = True
                 return schema.model_validate({"action": inspect_stdout(source["observation_id"], query)})
             assert any(query in row["text"] for row in payload["evidence_working_set"])
-            return schema.model_validate({"action": {
-                "kind": "STOP", "reason": "The supplied observation answers the scoped question.",
-                "assessments": [{
-                    "assessment": "SUPPORTED", "basis_refs": [source["evidence_id"]],
-                    "hypothesis_relations": [{
-                        "hypothesis_ref": "H", "relation": "SUPPORTS",
-                        "explanation": self.proposition,
-                    }],
-                    "explanation": "The delivered source directly shows the stated observation.",
-                }],
-            }})
+            return schema.model_validate(
+                {
+                    "action": {
+                        "kind": "STOP",
+                        "reason": "The supplied observation answers the scoped question.",
+                        "assessments": [
+                            {
+                                "assessment": "SUPPORTED",
+                                "basis_refs": [
+                                    {
+                                        "source": source["evidence_id"],
+                                        "quote": payload["evidence_working_set"][0]["text"],
+                                    }
+                                ],
+                                "hypothesis_relations": [
+                                    {
+                                        "hypothesis_ref": "H",
+                                        "relation": "SUPPORTS",
+                                        "explanation": self.proposition,
+                                    }
+                                ],
+                                "explanation": (
+                                    "The delivered source directly shows the stated observation."
+                                ),
+                            }
+                        ],
+                    }
+                }
+            )
         if role == "diagnosis.general" and self.calls == (3 if self.prior else 2) and not self.requested:
             self.requested = True
             targets = [{"device": "CE"}]
             if not self.cli:
                 targets.append({"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                                 "table": "loc_rib", "prefix": "10.10.10.0/24"})
-            return schema.model_validate({
-                **({} if self.prior else {"hypotheses": [{
-                    "ref": "H", "mechanism": self.proposition,
-                    "rationale": "Check what the captured CE output establishes.", "fault_targets": ["CE"],
-                }]}),
-                "action": {
-                    "kind": "VERIFY_OPEN", "hypothesis_refs": ["H"],
-                    "verification_scope": "FULL_MECHANISM",
-                    "question": self.proposition, "targets": targets,
-                },
-            })
+            return schema.model_validate(
+                {
+                    **(
+                        {}
+                        if self.prior
+                        else {
+                            "hypotheses": [
+                                {
+                                    "ref": "H",
+                                    "mechanism": self.proposition,
+                                    "rationale": "Check what the captured CE output establishes.",
+                                    "fault_targets": ["CE"],
+                                }
+                            ]
+                        }
+                    ),
+                    "action": {
+                        "kind": "VERIFY_OPEN",
+                        "goal": {
+                            "mode": "full_mechanism",
+                            "hypothesis": "H",
+                            "investigation_focus": self.proposition,
+                        },
+                        "targets": targets,
+                    },
+                }
+            )
         turn = await super().propose(role, instructions, payload, schema)
         if role != "diagnosis.general" or turn.action.kind != "CONCLUDE":
             return turn

@@ -32,6 +32,9 @@ class ProgressAndStallTracker:
     consecutive_stalls: int = 0
     no_progress: int = 0
     pending_evidence_progress: bool = False
+    # The Assignment outcome is kept until final preparation determines whether
+    # this GDA request can carry any new receiver-owned material.
+    verification_settlement: Callable[..., None] | None = None
     pending_metadata_delivery: bool = False
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
     known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
@@ -155,7 +158,8 @@ class ProgressAndStallTracker:
             ("archive", dumps([row.device, row.operation, row.request.scope.model_dump(mode="json"),
                                row.request.args, ref.digest], sort_keys=True))
             for row in observations.values()
-            if row.request is not None and session.allow_model_raw_output
+            if row.request is not None and row.initiator != "diagnosis.verifier"
+            and session.allow_model_raw_output
             and row.normalization_error is None
             and all(expected is None or row.payload.get(name) == expected
                     for name, expected in session.epochs.model_dump().items())

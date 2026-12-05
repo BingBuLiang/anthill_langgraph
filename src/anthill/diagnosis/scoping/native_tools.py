@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from anthill.contracts.evidence_access import InspectMaterialAction, QueryTopologyAction
+from anthill.contracts.evidence_access import InspectMaterialAction
 from anthill.contracts.scoping import (
     ScopingDiscoveryUpdate,
     ScopingEvidenceRequest,
@@ -27,7 +27,6 @@ from anthill.diagnosis.agents.native_tools import (
     compact_schema,
     function_tool,
     referenced_definitions,
-    validate_arguments,
 )
 
 
@@ -46,6 +45,7 @@ class ScopingToolAvailability:
     evidence_available: bool = False
     skills_available: bool = False
     cli_devices: frozenset[str] | None = None
+    historical_available: bool = True
     relations_available: bool = False
     discovery_available: bool = True
 
@@ -60,11 +60,17 @@ _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
     "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
     "submit_discovery_update": (
-        "SUBMIT_DISCOVERY_UPDATE", ScopingDiscoveryUpdate,
-        "Commit discoveries incrementally. Cite delivered receipt, span or evidence IDs in basis_refs. "
-        "Use local:* aliases to link entries. Include identity keys such as VRRP device, interface, vrid and family.",
+        "SUBMIT_DISCOVERY_UPDATE",
+        ScopingDiscoveryUpdate,
+        "Cite confirmed source and exact quote, retained spans or normalized evidence. "
+        "Use simple aliases such as o1 to link entries. Include identity keys such as VRRP "
+        "device, interface, vrid and family.",
     ),
-    "return_result": ("RETURN_RESULT", ScopingReturnResult, "Finish discovery with optional summary and limits."),
+    "return_result": (
+        "RETURN_RESULT",
+        ScopingReturnResult,
+        "Finish discovery with optional summary and limits.",
+    ),
 }
 
 
@@ -145,7 +151,11 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         }}
         definitions.append(definitions_tool)
     if "query_topology" in enabled:
-        definitions.append(base_native_tool("query_topology"))
+        definitions.append(
+            base_native_tool(
+                "query_topology", historical_available=availability.historical_available
+            )
+        )
     return definitions
 
 
@@ -163,11 +173,11 @@ def scoping_native_action(
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "query_topology":
+        if not availability.historical_available and "include_historical" in arguments:
+            raise ValueError("include_historical is unavailable during initial scoping")
         return ScopingInspectEvidence(
             kind="INSPECT_EVIDENCE",
-            request=ScopingEvidenceRequest(validate_arguments(
-                QueryTopologyAction, dict(arguments), operation=name,
-            )),
+            request=ScopingEvidenceRequest(base_native_request(name, dict(arguments)).root),
         )
     if name == "inspect_evidence":
         action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})

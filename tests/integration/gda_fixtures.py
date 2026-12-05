@@ -54,7 +54,7 @@ def native_reasoning_delta(payload, proposal):
     }
 
     def alias(ref):
-        return fresh.get(ref, ref)
+        return fresh.get(ref, ref) if isinstance(ref, str) else ref
 
     delta = {}
     for source, target in zip(

@@ -339,7 +339,35 @@ def compact_schema(
     }
 
 
-def compact_context_capabilities(context: dict[str, object]) -> dict[str, object]:
+def compact_model_context(context: dict) -> dict:
+    """Remove duplicate material only when the same source is present in this projection."""
+    constraints = context.get("task_constraints", {})
+    if not {"READ_DEVICE_CONFIG", "READ_CLI"}.intersection(
+        constraints.get("allowed_operations", ())
+    ):
+        constraints.pop("allowed_config_sections", None)
+        constraints.pop("denied_config_sections", None)
+    lineage = context.get("evidence_lineage", {})
+    for entry in context.get("hypothesis_lineage", ()):
+        specific = entry.get("lineage", {})
+        if specific.get("deduplication_note") == lineage.get("deduplication_note"):
+            specific.pop("deduplication_note", None)
+    feedback = context.get("read_feedback") or {}
+    observation = next((row for row in context.get("observation_summary", ())
+                        if row.get("observation_id") == feedback.get("observation_id")), None)
+    if observation:
+        hint = feedback.get("archived_stdout") or {}
+        raw = next((row for row in observation.get("raw_output_refs", ())
+                    if row.get("stream") == "stdout"), None)
+        if raw and hint.get("observation_ids") == [observation["observation_id"]] and all(
+            raw.get(key, False) == hint.get(key, False)
+            for key in ("captured_bytes", "capture_complete", "truncated")
+        ):
+            feedback.pop("archived_stdout", None)
+    for row in context.get("evidence_summary", ()):
+        if row.get("semantic_model_version") is None:
+            row.pop("semantic_model_version", None)
+
     if isinstance(capabilities := context.get("available_capabilities"), list):
         context["available_capabilities"] = [
             {**item, "parameters": compact_schema(item["parameters"], description_limit=200)}
@@ -359,13 +387,36 @@ _BASE_TOOLS = {
 }
 
 
-def base_native_tool(name: str) -> dict:
+# Allowed native selectors, including optional filters, and required selectors by mode.
+_TOPOLOGY_SELECTORS = {
+    "LIST_DEVICES": (("device", "cursor"), ()),
+    "GET_RELATIONS": (("device", "relation_type", "cursor", "include_historical"), ()),
+    "GET_DEPENDENCIES": (("device", "relation_type", "cursor", "include_historical"), ()),
+    "GET_NEIGHBORS": (("device", "relation_type", "cursor", "include_historical"), ("device",)),
+    "GET_RELATION_DETAIL": (("relation_ref", "cursor", "include_historical"), ("relation_ref",)),
+    "FIND_PATH": (("path_goal",), ("path_goal",)),
+}
+
+
+def base_native_tool(name: str, *, historical_available: bool = True) -> dict:
     model, description = _BASE_TOOLS[name]
     bound = {"query_topology": ("operation",), "inspect_evidence": ("kind",)}.get(name, ())
     tool = function_tool(name, model, description, *bound)
     schema = compact_schema(tool["function"]["parameters"])
     if name == "query_topology":
         schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."
+        if not historical_available:
+            schema["properties"].pop("include_historical")
+        schema["oneOf"] = [
+            {
+                "properties": {"mode": {"const": mode}},
+                "propertyNames": {
+                    "enum": ["mode", *(key for key in allowed if key in schema["properties"])]
+                },
+                "required": ["mode", *required],
+            }
+            for mode, (allowed, required) in _TOPOLOGY_SELECTORS.items()
+        ]
     if name == "read_network":
         schema["$defs"]["ReadScope"]["description"] = "Optional VRF, address family and table or view."
     tool["function"]["parameters"] = schema
@@ -375,7 +426,14 @@ def base_native_tool(name: str) -> dict:
 def base_native_request(name: str, arguments: dict):
     model, _ = _BASE_TOOLS[name]
     if name == "query_topology":
-        return EvidenceAction(validate_arguments(QueryTopologyAction, arguments, operation=name))
+        query = validate_arguments(QueryTopologyAction, arguments, operation=name)
+        allowed, _ = _TOPOLOGY_SELECTORS[query.mode]
+        for key in arguments:
+            if key != "mode" and key not in allowed:
+                raise tool_failure(
+                    "TOPOLOGY_FILTER_UNAVAILABLE", key, "Omit this filter for the selected mode."
+                )
+        return EvidenceAction(query)
     if name == "inspect_evidence":
         action = validate_arguments(InspectEvidenceAction, arguments, kind="INSPECT_EVIDENCE")
         if action.request.operation == "query_topology":

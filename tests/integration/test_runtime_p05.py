@@ -27,10 +27,17 @@ LONG_IMPACT = (
 
 
 def _goal(target=PEER_TARGET):
-    return tools_reply("verify_open", {
-        "hypothesis_refs": ["H"], "question": "Is the route advertised to the selected peer?",
-        "targets": [target],
-    })
+    return tools_reply(
+        "verify_open",
+        {
+            "goal": {
+                "mode": "premise",
+                "question": "Is the route advertised to the selected peer?",
+                "related_hypotheses": ["H"],
+            },
+            "targets": [target],
+        },
+    )
 
 
 def _hypothesis():
@@ -88,13 +95,13 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
                 ref = view["evidence_id"]
                 conditions = [{"ref": "local:gap", "role": "DISCRIMINATING",
                                "statement": "Downstream acceptance is unknown."}]
-                subject = payload["goal"]["subject_ref"]
+                subject = "current_goal"
                 if closing == "local_report":
                     subject = "local:peer"
                     conditions.append({"ref": subject, "role": "NECESSARY",
                                        "statement": "The prefix is advertised to this peer."})
                 proposal = {"conditions": conditions, "assessments": [{
-                    "ref": "local:a", "subject_ref": subject, "judgment": "PROVISIONAL",
+                    "ref": "local:a", "subject": subject, "judgment": "PROVISIONAL",
                     "rationale": "The target is advertised on this peer view.", "basis_refs": [ref],
                 }]}
                 if closing == "local_report":

@@ -767,3 +767,84 @@ def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, cap
             ("obs:old", 5), ("obs:recall", 6), ("obs:fresh", 14),
         ]
         assert not fresh.get("undelivered_ranges") and not recall.get("undelivered_ranges")
+
+
+def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):
+    from anthill.contracts.evidence_access import EvidenceQuote
+
+    record, open_access, store, case = archive
+    body = ("same\n界面 active\nsame\nunseen suffix\n").encode()
+    oid = record("obs:quote", body).observation_id
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    key = BudgetResource.ARCHIVE_SCAN_BYTES
+    window = read(access, oid, 0, body.index(b"unseen"))
+
+    def locate(text):
+        return access.quote_span(EvidenceQuote(source=oid, quote=text), "basis_refs[0]")
+
+    with pytest.raises(ContractViolation, match="QUOTE_NOT_DELIVERED"):
+        locate("same")
+    send(access, "confirmed", window)
+    raw_before = access.budget.used[BudgetResource.MODEL_RAW_BYTES]
+    scan_before = access.budget.used[key]
+    for text, code in [("same", "QUOTE_AMBIGUOUS"), ("ACTIVE", "QUOTE_NOT_FOUND"),
+                       ("unseen", "QUOTE_NOT_FOUND")]:
+        with pytest.raises(ContractViolation, match=code):
+            locate(text)
+    span = locate("界面 active")
+    assert body[span.start_byte:span.end_byte].decode() == "界面 active"
+    assert access.budget.used[key] - scan_before == 4 * len(body)
+    assert access.budget.used[BudgetResource.MODEL_RAW_BYTES] == raw_before
+    with store.transaction(write=False) as tx:
+        assert tx.span(case.case_id, span.span_id) is None
+    access.discard_assessment_windows()
+    with pytest.raises(ValidationError):
+        EvidenceQuote(source=oid, quote="same", stream="stderr")
+    access.epochs = ContextEpochs(config_epoch="changed")
+    with pytest.raises(ContractViolation):
+        locate("界面 active")
+
+
+def test_quote_contiguous_receiver_coverage_and_utf8_byte_limit(archive):
+    from anthill.contracts.evidence_access import EvidenceQuote
+
+    record, open_access, _, _ = archive
+    body = ("é" * 1024 + "!").encode()
+    oid = record("obs:limit", body).observation_id
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    for start, end in ((0, 1024), (1026, 2049)):
+        send(access, f"send-{start}", read(access, oid, start, end))
+    quote = EvidenceQuote(source=oid, quote="é" * 1024)
+    with pytest.raises(ContractViolation, match="QUOTE_NOT_FOUND"):
+        access.quote_span(quote, "basis")
+    send(access, "bridge", read(access, oid, 1024, 1026))
+    span = access.quote_span(quote, "basis")
+    assert (span.start_byte, span.end_byte) == (0, 2048)
+    with pytest.raises(ContractViolation, match="QUOTE_INVALID_LENGTH"):
+        access.quote_span(EvidenceQuote(source=oid, quote=quote.quote + "!"), "basis")
+    other = open_access(actor="other-assignment")
+    other.epochs = access.epochs
+    with pytest.raises(ContractViolation, match="QUOTE_NOT_DELIVERED"):
+        other.quote_span(quote, "basis")
+
+
+def test_default_first_read_and_explicit_stream_selection(archive):
+    record, open_access, _, _ = archive
+    oid = record("obs:bounded", b"x" * 4300).observation_id
+    access = open_access()
+    first = perform(access, operation="read", observation_ids=[oid])
+    assert first["windows"][0]["end_byte"] == 4096
+    assert read(access, oid, 0, 4097)["code"] == "RAW_OUTPUT_INVALID_RANGE"
+    other = record("obs:streams", b"output", stderr=b"error").observation_id
+    assert (
+        perform(access, operation="read", observation_ids=[other])["code"]
+        == "EVIDENCE_STREAM_AMBIGUOUS"
+    )
+    assert (
+        perform(access, operation="read", observation_ids=[other], stream="stderr")["windows"][0][
+            "text"
+        ]
+        == "error"
+    )

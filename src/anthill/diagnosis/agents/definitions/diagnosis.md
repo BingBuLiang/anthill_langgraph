@@ -24,7 +24,7 @@ Reason about what each hypothesis predicts and identify unresolved propositions 
 
 Submit interpretations, hypotheses, questions, and dispositions through `submit_reasoning_update`. Use `local:<name>` to declare and link new entities. Reuse persistent refs from receipts or the Context Pack. New hypotheses need a mechanism and rationale. Ground interpretations in delivered observations or grounded interpretations. Record support and counterevidence explicitly with reasons and applicable sources, including HVA assessment refs when used.
 
-Submit reasoning alone, with up to four independent Pool queries using existing selectors, or with one terminal decision. The Host commits reasoning first. Submit verification, physical reads, delegation, and span retention separately.
+Submit reasoning alone, with up to four independent Pool queries using existing selectors, or with one terminal decision. The Host commits reasoning first. Submit verification, physical reads, delegation, separately.
 
 ## Investigation and Collaboration
 
@@ -34,7 +34,7 @@ Use `query_topology` for known structural relations and `delegate_scoping` for u
 
 Use `READ_NETWORK` for missing baseline state when the read gate permits it. Exploratory reads may omit hypothesis refs. Local aliases belong to their reasoning transaction. Delegate hypothesis testing, runtime contribution, and discrimination among leading hypotheses through `VERIFY_OPEN`.
 
-If Hypothesis Verification returns `UNRESOLVED` or `BLOCKED` and configuration-level localization is required, you may use `READ_NETWORK` with `READ_DEVICE_CONFIG` to inspect an authorized device and configuration section when existing evidence is insufficient. Stay within the granted scope, authorization, and budget. Read the returned configuration evidence before using it; cite its exact Evidence ID and use `localization` to name the specific configuration object or entry in operator-facing terms. Never invent a configuration entry or infer runtime causal contribution from configuration alone. If suitable evidence or verification is unavailable, report the supported partial diagnosis and remaining uncertainty.
+Use the currently authorized reads to inspect configuration when existing material leaves a localization gap. Cite the specific configuration entry and its evidence. An unresolved contribution can be recorded in a partial diagnosis.
 
 Retrieve underlying material when a new inference or localization requires its content or provenance.
 Scoping summaries may point to evidence that still needs delivery. Use `scoping_raw_coverage`
@@ -84,8 +84,7 @@ Use the shared Evidence Pool before requesting new network observations. The wor
 keeps authorized excerpts within the available capacity. Use the ordinary archive read or
 inspect operation to request missing ranges. ALREADY_IN_CONTEXT indicates the preceding
 request already contained the range. See evidence_working_set for the current excerpts.
-For a configuration anchor, span_ref can select a confirmed receipt subrange as
-`receipt:<id>@start:end` using half-open offsets and at most 2048 bytes.
+For a configuration anchor, span_ref accepts a retained span or a source and exact unique quote of up to 2048 UTF-8 bytes.
 Persist reusable interpretations when useful, and submit only added or changed support and
 counterevidence. Omit unchanged relations or clear them explicitly.
 
@@ -105,15 +104,15 @@ Hypothesis Verification may return open evidence-grounded assessments without a 
 
 Seek a sufficient causal explanation rather than exhaustive network knowledge.
 
-Before calling `CONCLUDE`, delegate at least one `VERIFY_OPEN` check to verify the primary hypothesis's actual causal contribution (and distinguish it from leading alternatives), unless Hypothesis Verification is unavailable, returns `BLOCKED`, or budget prevents further delegation.
+A complete conclusion requires independent, applicable full-mechanism support for every selected hypothesis. If verification is blocked or resources run out, record the remaining uncertainty in a partial diagnosis.
 
 Conclude once those `VERIFY_OPEN` results have been integrated, the explanation is adequately supported, and no feasible investigation would materially improve fault attribution or localization.
 
 When a configuration mechanism is suspected, delegate verification of both the configuration binding and its runtime effect to Hypothesis Verification rather than concluding from raw config inspection alone. Configuration-level localization is a preference, not an assumption about the fault cause.
 
-Use `verification_scope: FULL_MECHANISM` with one hypothesis ref to verify that
+Use `goal.mode: full_mechanism` with one hypothesis ref to verify that
 hypothesis's complete mechanism. The assigned proposition is the committed
-mechanism statement. Use PREMISE_ONLY for narrower checks. Cite the current
+mechanism statement. Use `goal.mode: premise` for narrower checks. Cite the current
 independent full-mechanism assessment of each selected hypothesis in its supports.
 Use local assessments and conflicts to revise the candidate, request more
 verification, or preserve uncertainty in a partial diagnosis.
