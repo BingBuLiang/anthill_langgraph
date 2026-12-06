@@ -11,6 +11,7 @@ from pydantic import JsonValue, ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
@@ -87,6 +88,7 @@ INITIAL_DIAGNOSIS_READ_RESERVE = 2
 SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 MAX_CLOSING_TURNS = 2
+_FINAL_GUIDANCE = "This is the last request. Use return_result, with an optional small sourced update."
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
     for resource in (
@@ -283,7 +285,14 @@ async def investigate_structure(
             max_accesses - accesses,
         )
         raw_remaining = access.raw_turn_capacity() if access else None
-        closing = closing_available()
+        future_turns = min(
+            max_rounds - calls - 1,
+            remaining - reserved_calls - 1 if remaining is not None else max_rounds,
+        )
+        last_turn = future_turns == 0
+        closing = closing_available() or (
+            last_turn and (_issue_code(feedback) or "").startswith("DISCOVERY_")
+        )
         if closing:
             closing_turns += 1
         calls += 1
@@ -316,13 +325,10 @@ async def investigate_structure(
                     "context_pack": _scoping_context_view(context),
                     "remaining_network_reads": reads_left,
                     "remaining_evidence_accesses": accesses_left,
-                    "remaining_model_turns": min(
-                        max_rounds - calls,
-                        remaining - reserved_calls - 1 if remaining is not None else max_rounds,
-                    ),
+                    "remaining_model_turns": future_turns,
                     "remaining_seconds": max(0, seconds()),
                     "remaining_raw_bytes": raw_remaining,
-                    "phase": "CLOSING" if closing else "INVESTIGATING",
+                    "phase": "CLOSING" if closing or last_turn else "INVESTIGATING",
                     "prior_raw_coverage": [
                         coverage
                         for row in context.observation_summary
@@ -332,7 +338,9 @@ async def investigate_structure(
                     ]
                     if access and not closing
                     else [],
-                    "progress": progress_snapshot,
+                    "progress": {
+                        **progress_snapshot, **({"closing_guidance": _FINAL_GUIDANCE} if last_turn else {}),
+                    },
                     "admission_feedback": feedback,
                 }
                 operations = context.authorized_investigation.get("network_read_operations_by_device", {})
@@ -495,6 +503,13 @@ async def investigate_structure(
                         closing_turns += 1
                     invocation = f"{delegation_id}:{calls}"
                     delivery.invocation = invocation
+                    user_message = loads(wire[-1]["content"])
+                    turns_left = min(max_rounds - calls, left - reserved_calls - 1 if left is not None else max_rounds)
+                    user_message["remaining_model_turns"] = turns_left
+                    if turns_left == 0:
+                        user_message["phase"] = "CLOSING"
+                        user_message["progress"]["closing_guidance"] = _FINAL_GUIDANCE
+                    wire = [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
                     return wire
 
                 delivery = ModelDelivery(
@@ -706,14 +721,22 @@ async def investigate_structure(
                 assert submit is not None
                 try:
                     receipt = submit(turn, retrieved)
+                except ReferenceIssue as exc:
+                    feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
+                    if exc.code == "DISCOVERY_SOURCE_QUOTE_REQUIRED":
+                        feedback["example"] = {"source": exc.ref, "quote": "<exact text already delivered>"}
+                    update_issue = feedback
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
                     reason = str(exc) if isinstance(exc, ContractViolation) else "DISCOVERY_COMMIT_REJECTED"
                     code, _, path = reason.partition(" at ")
                     if not path:
                         code, _, path = reason.partition(": ")
+                    path = path.partition(": ")[0]
                     feedback = _scoping_issue(
                         code, reason=reason, **({"field_path": path} if path else {})
                     )
+                    if code == "DISCOVERY_NEED_REQUIRES_USER_INTENT":
+                        feedback["next_step"] = "Use the case task constraints for authorization. Keep unresolved user intent open."
                     update_issue = feedback
                 else:
                     progress = receipt["status"] == "COMMITTED"
@@ -852,7 +875,12 @@ async def investigate_structure(
         }
         rounds_without_discovery = 0 if cognitive_changes else rounds_without_discovery + 1
         progress_snapshot["rounds_without_discovery"] = rounds_without_discovery
-        if new_observations or (batch_progress and not cognitive_changes):
+        if update_issue:
+            progress_snapshot["guidance"] = (
+                "Correct the first rejected field. Commit a small source-backed discovery before expanding it. "
+                "Use the current task constraints for read and attribution authority."
+            )
+        elif new_observations or (batch_progress and not cognitive_changes):
             progress_snapshot["guidance"] = (
                 "Commit findings from the delivered evidence in your next response. "
                 "You can also request an independent read. Prefer unread_ranges for remaining gaps."
@@ -864,7 +892,7 @@ async def investigate_structure(
             return None, "SCOPING_CLOSING_LIMIT", calls
         # A quiet batch can consume the last raw bytes while sending its request.
         # Keep the first closing turn and one correction within the existing call limit.
-        if closing_turns == 0 and correction_needed and no_progress >= max_no_progress:
+        if closing_turns == 0 and (correction_needed or update_issue) and no_progress >= max_no_progress:
             repair_only = True
         if no_progress >= max_no_progress and not closing_available():
             return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls

@@ -6,6 +6,7 @@ from pydantic import Field, JsonValue, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.relations import NetworkRelationType
@@ -19,6 +20,8 @@ type Modality = Literal["CONFIGURED", "OPERATIONAL", "STRUCTURAL"]
 type Derivation = Literal["EXTRACTED", "INFERRED"]
 type Polarity = Literal["PRESENT", "EXPLICIT_NEGATION", "NOT_OBSERVED", "SCOPED_ABSENCE"]
 type DiscoveryKind = Literal["OBJECT", "ATTRIBUTE", "RELATION", "CANDIDATE", "LEAD", "NEED_ANSWER"]
+
+LOCAL_DISCOVERY_IDENTITIES = (ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE)
 
 
 class DiscoveryBasis(StrictModel):

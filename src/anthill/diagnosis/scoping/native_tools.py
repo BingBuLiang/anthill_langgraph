@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import InspectMaterialAction
 from anthill.contracts.scoping import (
     ScopingDiscoveryUpdate,
@@ -21,6 +22,7 @@ from anthill.contracts.scoping import (
     ScopingReadNetwork,
     ScopingReturnResult,
 )
+from anthill.contracts.scoping_discovery import LOCAL_DISCOVERY_IDENTITIES
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
     base_native_tool,
@@ -28,6 +30,7 @@ from anthill.diagnosis.agents.native_tools import (
     function_tool,
     referenced_definitions,
 )
+from anthill.verification.objects import ObjectSchemaRegistry
 
 
 @dataclass(frozen=True)
@@ -62,9 +65,7 @@ _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "submit_discovery_update": (
         "SUBMIT_DISCOVERY_UPDATE",
         ScopingDiscoveryUpdate,
-        "Cite confirmed source and exact quote, retained spans or normalized evidence. "
-        "Use simple aliases such as o1 to link entries. Include identity keys such as VRRP "
-        "device, interface, vrid and family.",
+        "Commit sourced local structure and remaining environment needs.",
     ),
     "return_result": (
         "RETURN_RESULT",
@@ -104,6 +105,36 @@ def _discovery_schema(value: Any, *, named: bool = False) -> Any:
     return value
 
 
+def _describe_discovery_schema(parameters: dict) -> dict:
+    schema = _discovery_schema(parameters)
+    definitions = schema["$defs"]
+    basis = definitions["BasisRefs"]
+    basis["description"] = (
+        'Use delivered normalized ev: or span: IDs. For stdout use '
+        '{"source":"obs:…","quote":"exact unique text"}.'
+    )
+    for choice in basis["items"]["anyOf"]:
+        if choice.get("type") == "string":
+            choice.update(pattern=r"^(ev:|span:).+", **{"not": {"pattern": r"^ev:.*:raw-cli$"}})
+    catalog = ObjectSchemaRegistry()
+    identity_keys = [
+        f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}"
+        for kind in (ObjectType.DEVICE, *LOCAL_DISCOVERY_IDENTITIES)
+    ]
+    definitions["ObjectRef"]["properties"]["identity"]["description"] = (
+        "; ".join(identity_keys) + ". Device may be omitted for the last three types "
+        "if a unique source device owns the object."
+    )
+    for kind in ("DiscoveryNeedAnswer", "DiscoveryLead"):
+        definitions[kind]["properties"]["discovery_refs"]["description"] = (
+            "Use a current discovery: ID from committed_refs or query_topology, or a record alias. No obj: IDs."
+        )
+    definitions["DiscoveryObject"]["properties"]["ref"]["description"] = (
+        "Optional same-update object alias, e.g. o1."
+    )
+    return schema
+
+
 def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -128,7 +159,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             schema["properties"]["device"]["enum"] = sorted(devices)
         parameters = compact_schema(schema)
         if name == "submit_discovery_update":
-            parameters = _discovery_schema(parameters)
+            parameters = _describe_discovery_schema(parameters)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})

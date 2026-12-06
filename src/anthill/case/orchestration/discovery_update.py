@@ -11,14 +11,16 @@ from pydantic import JsonValue, ValidationError
 
 from anthill.case.context import add_context_needs
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.references import ReferenceIssue
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS
-from anthill.contracts.scopes import ContextNeedProposal
+from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal
 from anthill.contracts.scoping_discovery import (
+    LOCAL_DISCOVERY_IDENTITIES,
     DiscoveryBasis,
     DiscoveryKind,
     DiscoveryNeedProposal,
@@ -138,6 +140,14 @@ def commit_discovery_update(
             deferred_aliases[alias] = kind
         deferred.append({"path": field, **({"ref": alias} if alias else {}), **reason})
 
+    def current_root(root: ObservationRecord | None) -> bool:
+        return (
+            root is not None and root.case_id == view.case_id
+            and root.status is ObservationStatus.SUCCEEDED and permits(root)
+            and root.payload.get("config_epoch") == session.epochs.config_epoch
+            and root.payload.get("state_epoch") == session.epochs.state_epoch
+        )
+
     def source(ref: str | EvidenceQuote, field: str) -> DiscoverySource:
         if ref in sources:
             return sources[ref]
@@ -160,14 +170,13 @@ def commit_discovery_update(
                 blob_digest=span.blob_digest, byte_range=(span.start_byte, span.end_byte),
             )
         else:
+            if isinstance(ref, str) and access is not None:
+                observation = record.observation_id if record and record.fact.get("kind") == "raw_cli" else ref
+                if current_root(root_index.get(observation)) and access.delivered_answer_receipts(observation):
+                    raise ReferenceIssue("DISCOVERY_SOURCE", "QUOTE_REQUIRED", field, ref)
             raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}")
         for observation_ref in result.observation_refs:
-            root = root_index.get(observation_ref)
-            if (
-                root is None or root.status is not ObservationStatus.SUCCEEDED or not permits(root)
-                or root.payload.get("config_epoch") != session.epochs.config_epoch
-                or root.payload.get("state_epoch") != session.epochs.state_epoch
-            ):
+            if not current_root(root_index.get(observation_ref)):
                 raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}")
         sources[ref] = result
         return result
@@ -246,11 +255,16 @@ def commit_discovery_update(
         return canonical
 
     def antecedents(refs: Collection[str], field: str) -> tuple[DiscoveryRecord, ...]:
-        canonical = tuple(dict.fromkeys(aliases.get(ref, ref) for ref in refs))
-        for ref in canonical:
-            if ref in revised or ref not in available or available[ref].withdrawn:
-                raise ContractViolation(f"DISCOVERY_REF_UNAVAILABLE at {field}")
-        return tuple(available[ref] for ref in canonical)
+        rows = {}
+        for index, ref in enumerate(refs):
+            target = aliases.get(ref, ref)
+            path = f"{field}.discovery_refs[{index}]"
+            if target in objects:
+                raise ReferenceIssue("DISCOVERY_REF", "OBJECT_NOT_RECORD", path, ref)
+            if target in revised or target not in available or available[target].withdrawn:
+                raise ContractViolation(f"DISCOVERY_REF_UNAVAILABLE at {path}")
+            rows[target] = available[target]
+        return tuple(rows.values())
 
     def blockers(refs: Collection[str], *kinds: str) -> list[JsonValue]:
         return list(dict.fromkeys(ref for ref in refs if deferred_aliases.get(ref) in kinds))
@@ -313,26 +327,33 @@ def commit_discovery_update(
     for index, item in enumerate(update.objects):
         field = f"objects[{index}]"
         materials = basis(item.basis_refs, f"{field}.basis_refs")
-        declared_device = item.identity.identity.get("device")
+        proposed = item.identity
+        owner_devices = source_devices_for(materials)
+        if "device" not in proposed.identity and proposed.object_type in LOCAL_DISCOVERY_IDENTITIES:
+            if len(owner_devices) == 1:
+                proposed = proposed.model_copy(update={"identity": {
+                    **proposed.identity, "device": next(iter(owner_devices)),
+                }})
+        declared_device = proposed.identity.get("device")
         if declared_device is not None:
             if declared_device.upper() not in devices:
                 raise ContractViolation(f"DISCOVERY_OBJECT_OUTSIDE_SCOPE at {field}")
-            if source_devices_for(materials) != {declared_device.upper()}:
+            if owner_devices != {declared_device.upper()}:
                 raise ContractViolation(f"DISCOVERY_SOURCE_OBJECT_MISMATCH at {field}")
         try:
             try:
-                identity = _identity(item.identity)
+                identity = _identity(proposed)
             except IncompleteObjectIdentity as exc:
                 family = (
-                    infer_family(item.identity, item.basis_refs)
-                    if item.identity.object_type is ObjectType.VRRP_INSTANCE
+                    infer_family(proposed, item.basis_refs)
+                    if proposed.object_type is ObjectType.VRRP_INSTANCE
                     and exc.missing_keys == {"family"}
                     else None
                 )
                 if family is None:
                     raise exc from None
-                identity = _identity(item.identity.model_copy(update={
-                    "identity": {**item.identity.identity, "family": family},
+                identity = _identity(proposed.model_copy(update={
+                    "identity": {**proposed.identity, "family": family},
                 }))
         except IncompleteObjectIdentity as exc:
             for number, attribute in enumerate(item.attributes):
@@ -466,6 +487,10 @@ def commit_discovery_update(
                   blocked_by=blocked_need + blocked_refs)
             continue
         assert need is not None
+        if need.kind is ContextNeedKind.INTENT_CLARIFICATION:
+            raise ContractViolation(
+                f"DISCOVERY_NEED_REQUIRES_USER_INTENT at {field}.need_ref"
+            )
         refs = tuple(dict.fromkeys(ref for row in related for ref in row.object_refs))
         target_devices = {
             hint.upper() for hint in need.related_object_hints

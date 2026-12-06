@@ -55,7 +55,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
 
     def proposal(ref, object_type, **identity):
         return {"ref": f"{ref}", "identity": {
-            "object_type": object_type, "identity": {"device": "EDGE", **identity},
+            "object_type": object_type, "identity": identity,
         }, "basis_refs": [{"source": evidence["observation_id"], "quote": evidence["text"]}]}
 
     def read(command):
@@ -178,6 +178,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
                      for row in view.discoveries if row.kind == "OBJECT"
                      and row.objects[0].object_type == "VRRP_INSTANCE"}
         assert instances == ({("7", "ipv4"), ("11", "ipv6")} if first_update == "mixed" else {("11", "ipv6")})
+        assert all(obj.identity["device"] == "EDGE" for row in view.discoveries for obj in row.objects)
         assert view.revision == (2 if first_update == "mixed" else 1)
         assert not tx.findings(result.case_id)
 
@@ -961,6 +962,8 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
     ("old_alias", "objects[0].ref"),
     ("duplicate", "objects[1].ref"),
     ("undeclared", "relations[0].source"),
+    ("bare-observation", "objects[0].basis_refs[0]"),
+    ("bare-raw-evidence", "objects[0].basis_refs[0]"),
     ("bad_envelope", None),
 ])
 async def test_invalid_alias_and_independent_cli_on_native_wire(
@@ -1000,6 +1003,9 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
                 "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
             }
             update = {"objects": [item]}
+            if defect in {"bare-observation", "bare-raw-evidence"}:
+                obs = window["observation_id"]
+                item.update(ref="o1", basis_refs=[obs if defect == "bare-observation" else f"ev:{obs}:raw-cli"])
             if defect == "duplicate":
                 update["objects"] = [dict(item, ref="o1"), dict(item, ref="o1")]
             elif defect == "undeclared":
@@ -1034,3 +1040,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
     if not invalid_envelope:
         assert results["call-0"]["feedback"]["field_path"] == error_path
         assert results["call-1"]["status"] == "executed"
+        if defect in {"bare-observation", "bare-raw-evidence"}:
+            issue = results["call-0"]["feedback"]
+            assert issue["code"] == "DISCOVERY_SOURCE_QUOTE_REQUIRED"
+            assert issue["example"]["source"] == issue["invalid_refs"][0]

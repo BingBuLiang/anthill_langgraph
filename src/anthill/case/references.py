@@ -25,6 +25,8 @@ _GUIDANCE = {
     ),
     "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
     "WRONG_TYPE": "Use a reference of the type required by this field.",
+    "QUOTE_REQUIRED": "Replace the bare ID with source and an exact, unique excerpt of delivered stdout.",
+    "OBJECT_NOT_RECORD": "Use a current discovery: record from committed_refs or query_topology. An obj: ID or object alias identifies an endpoint, not a sourced record.",
 }
 
 

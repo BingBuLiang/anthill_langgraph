@@ -1,13 +1,17 @@
+import re
+
 import pytest
 from pydantic import ValidationError
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.contracts.enums import ObjectType
 from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,
 )
+from anthill.verification.objects import ObjectSchemaRegistry
 
 
 def names(state):
@@ -80,6 +84,22 @@ def test_evidence_and_return_keep_existing_contract_validation():
         scoping_native_action("return_result", {"answered": True}, state)
     result = scoping_native_action("return_result", {"unresolved": ["unknown path"]}, state)
     assert result.kind == "RETURN_RESULT"
+
+
+def test_discovery_wire_names_source_types_and_catalog_keys():
+    tool = next(item["function"] for item in scoping_native_tools(ScopingToolAvailability({}))
+                if item["function"]["name"] == "submit_discovery_update")
+    definitions = tool["parameters"]["$defs"]
+    text, quote = definitions["BasisRefs"]["items"]["anyOf"]
+    assert re.match(text["pattern"], "ev:obs:current:normalized")
+    assert re.match(text["pattern"], "span:current")
+    assert not re.match(text["pattern"], "obs:current")
+    assert re.match(text["not"]["pattern"], "ev:obs:current:raw-cli")
+    assert quote == {"$ref": "#/$defs/EvidenceQuote"}
+    identity = definitions["ObjectRef"]["properties"]["identity"]["description"]
+    catalog = ObjectSchemaRegistry()
+    for kind in (ObjectType.DEVICE, ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE):
+        assert f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}" in identity
 
 
 def test_topology_follows_view_and_budget_availability():
