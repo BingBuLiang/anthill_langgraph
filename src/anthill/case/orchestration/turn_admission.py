@@ -28,6 +28,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     validate_scoping_goal,
 )
 from anthill.case.orchestration.epistemic_state import (
+    topology_citation_pins,
     HypothesisSnapshot,
 )
 from anthill.case.orchestration.progress import ProgressAndStallTracker
@@ -1247,9 +1248,10 @@ class TurnAdmissionService:
                 interpretation_refs = self._validate_interpretation_delta(turn, context, revision)
                 records, _ = self.projector.assessment_records(session.completed_assessments.values())
                 neutral_claim_refs = frozenset(records.keys() & session.delivered_claims)
+                current = self.projector.structural_projection().citation_basis()
                 neutral_claim_refs |= frozenset(
-                    row.ref for row in self.projector.structural_projection().discoveries
-                    if row.ref in session.delivered_structure
+                    ref for ref, basis in session.delivered_structure.items()
+                    if current.get(ref) == basis
                 )
             turn = _bind_hypothesis_updates(
                 turn,
@@ -1546,6 +1548,19 @@ class TurnAdmissionService:
             mode="json",
             exclude={"action"} if isinstance(action, InspectEvidenceDiagnosisAction) else set(),
         )
+        previous_pins = topology_citation_pins(session.trace.events)
+        structure_basis = {}
+        for hypothesis in turn.hypotheses:
+            prior = previous_pins.get(hypothesis.ref, {})
+            pins = {
+                ref: prior.get(ref, session.delivered_structure.get(ref))
+                for ref in hypothesis.basis_refs
+                if ref in prior or ref in session.delivered_structure
+            }
+            if pins or prior:
+                structure_basis[hypothesis.ref] = pins
+        if structure_basis:
+            payload["structure_basis"] = structure_basis
         if isinstance(action, InspectEvidenceDiagnosisAction):
             payload["action"] = {"kind": action.kind, "operation": action.request.operation}
         payload.update(
@@ -1639,7 +1654,7 @@ class TurnAdmissionService:
                         hypothesis_refs=tuple(sorted(projected.hypothesis_refs))[:4],
                     )
                     goal = goal.model_copy(update={"path_goal": derive_path_goal(goal)})
-                    scoped_refs = self.projector.structural_projection().groups
+                    scoped_refs = self.projector.structural_projection().citation_basis()
                     visible_observations = {
                         row.observation_id
                         for row in session.committed_observations
@@ -1650,7 +1665,7 @@ class TurnAdmissionService:
                         session.case.task,
                         projected.hypothesis_refs,
                         visible_observations,
-                        {row.source.record_ref for group in scoped_refs for row in group.rows},
+                        set(scoped_refs),
                         {
                             ref
                             for ref in goal.evidence_refs
@@ -2067,12 +2082,11 @@ class TurnAdmissionService:
         neutral: bool = False,
     ) -> None:
         session = self.session
-        if ref.startswith("discovery:"):
+        if ref.startswith(("topology:node:", "topology:edge:")):
             if not neutral:
                 raise ReferenceIssue("STRUCTURE", "NO_DIRECTIONAL_BASIS", field, ref)
-            if ref not in session.delivered_structure or not any(
-                row.ref == ref for row in self.projector.structural_projection().discoveries
-            ):
+            basis = session.delivered_structure.get(ref)
+            if basis is None or self.projector.structural_projection().citation_basis().get(ref) != basis:
                 raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
             return
         if ref.startswith("span:"):
@@ -2221,11 +2235,11 @@ class TurnAdmissionService:
         session = self.session
         wire = payload.get("context_pack", {})
         feedback = wire.get("evidence_access_feedback")
-        network = wire.get("network_context", {})
-        session.delivered_structure.update(
-            row["ref"] for row in network.get("discoveries", [])
-            if isinstance(row, dict) and isinstance(row.get("ref"), str)
-        )
+        topology = wire.get("topology", {})
+        current = self.projector.structural_projection().citation_basis() if topology else {}
+        for row in (*topology.get("nodes", ()), *topology.get("edges", ())):
+            if isinstance(row, dict) and row.get("id") in current:
+                session.delivered_structure[row["id"]] = current[row["id"]]
         if (
             self.projector.general_scoping is not None
             and (wire.get("scoping_result") or {}).get("delegation_id")
@@ -2238,17 +2252,9 @@ class TurnAdmissionService:
                     "delegation_id": self.projector.general_scoping.delegation_id,
                     "case_revision": session.case.revision,
                     "diagnosis_revision": int(invocation.split(":")[1]),
-                    "network_revision": session.network_context.revision,
                     "invocation": invocation,
-                    "relation_refs": [
-                        row.relation_id for row in self.projector.general_scoping.relations
-                    ],
-                    "candidate_refs": [
-                        row["ref"] for row in network.get("discoveries", [])
-                        if row.get("kind") == "CANDIDATE"
-                        and row["ref"] in self.projector.general_scoping.discovery_refs
-                    ],
-                    "discovery_refs": (wire.get("scoping_result") or {}).get("discovery_refs", []),
+                    "topology_refs": (wire.get("scoping_result") or {}).get("topology_refs", []),
+                    "lead_refs": (wire.get("scoping_result") or {}).get("lead_refs", []),
                     "observation_refs": list(self.projector.general_scoping.observation_refs),
                     "evidence_refs": list(self.projector.general_scoping.evidence_refs),
                     "span_refs": list(self.projector.general_scoping.span_refs),
@@ -2308,13 +2314,15 @@ class TurnAdmissionService:
                 session.verification_handoff_windows.pop(locator, None)
             self.dispatched_handoffs.clear()
         self.progress.round_invocation = invocation
-        session.delivered_structure.update(
-            row["ref"]
-            for item in delivered_feedback
-            if isinstance(item, dict) and item.get("operation") == "query_topology"
-            for row in item.get("discoveries", [])
-            if isinstance(row, dict) and row.get("current") is True and isinstance(row.get("ref"), str)
-        )
+        for item in delivered_feedback:
+            if not isinstance(item, dict) or item.get("operation") != "query_topology":
+                continue
+            current = self.projector.structural_projection().citation_basis()
+            nodes = (*item.get("nodes", ()), item.get("node"))
+            edges = (*item.get("edges", ()), item.get("edge"))
+            for row in (*nodes, *edges):
+                if isinstance(row, dict) and row.get("id") in current:
+                    session.delivered_structure[row["id"]] = current[row["id"]]
         if self.projector.general_knowledge:
             session.trace.append(
                 "diagnosis_knowledge_delivered",

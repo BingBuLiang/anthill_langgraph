@@ -753,7 +753,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
             if scenario == "scoping_budget" and step == 3:
                 assert sum(len(row["text"].encode()) for row in windows) <= 2530
-                assert "submit_discovery_update" in {item["function"]["name"] for item in wire["tools"]}
+                assert "submit_topology_update" in {item["function"]["name"] for item in wire["tools"]}
             return tools_reply("return_result", {"summary": "Scoping is complete."})
         if role == "general" and scenario == "four_archives":
             assert sorted(len(row["text"].encode()) for row in windows) == sorted(source_lengths)

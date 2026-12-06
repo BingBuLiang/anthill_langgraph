@@ -244,17 +244,11 @@ capability_transparency` 把这四个面并列呈现（L1 初始化输出同样�
 以 `PermissionDenied` 拒绝——两者都不会伪装成“查询结果为空”。所以“检测不到
 VRRP / 策略”绝不等于“VRRP / 策略不存在”。
 
-`NetworkContextView` 只做登记（append-only）、查询（按对象 / 设备 / 类型 / 版本）
-与按语义键聚合：同一语义关系的多条来源记录并存，聚合不会丢掉 Provenance。两条
-约束写在接口上，而不是写在注释里：
-
-- $(u,v)\notin\widehat T_t \not\Rightarrow (u,v)\notin T$：查询返回空元组只是
-  “本视图没有记录”，因此没有 `exists()` / `absent()` 接口；
-- `co_temporal()` / `relations_at_epoch()`：跨 `config_epoch` / `state_epoch` 的
-  关系不能被当作同时成立，`None` 是“版本未知”而非通配符。
-
-新增关系不产生新的范围版本，也不会自动把某条 `ContextNeed` 标成 `RESOLVED`
-（Context Need Evaluation 属于 P2-C/P3）。
+`TopologyPool` 保存当前 Case 的一张属性图。节点按规范对象身份去重，边按关系类型和
+规范端点去重。同一节点或边可以有多项材料来源，属性各自保留来源。Scoping 经
+`submit_topology_update` 提交材料和结构，确定性解析把派生关系写入同一张图。
+`query_topology` 使用当前授权和 Evidence 的有效性过滤结果，结构路径的运行状态为
+`UNVERIFIED`。尚需核实的线索由 Case Leads 承接。
 
 **关系只从明确的连接陈述与观测派生**（P2-B3：`src/anthill/network/derivation.py`）。
 节点清单不会变成边：Containerlab 发现五台设备，也只得到一个空视图。$\eta$ 里只有
@@ -269,20 +263,16 @@ VRRP / 策略”绝不等于“VRRP / 策略不存在”。
 设备级陈述的端点是完整的 `DEVICE` 身份（键只有 `device`），关系类型是
 `REPORTED_CONNECTIVITY`（`kind=UNSPECIFIED`）——“CE 与 ISP 相连”没有说明是直连、
 经交换机还是二层邻接，因此既不是 `PHYSICAL_LINK`，也不是“缺接口名的 `INTERFACE`”。
-接口级观测（`device` + `name`）得到的是 `PHYSICAL_LINK` 与另一个语义键，两条记录
-不会被合并成“同一条边”。用户报告没有网络版本，`epoch: none` 表示未知，不能与某个
-版本切片的观测直接组合成“当前已验证路径”。观测侧同理：非 `SUCCEEDED` 的执行结果
-只留缺口，不产生“没有邻接”的结论；载荷条目解析失败逐条留痕。观测的版本锚点保留
-观测时间与已知的那一维 Epoch，`None` 只表示该维度未知；`co_temporal()` 仍然拒绝
-把半锚点当作“版本一致”。
+接口级物理连接使用 `PHYSICAL_LINK`。单侧 LLDP 使用有方向的 `NEIGHBOR_REPORTED`，
+保留报告设备和远端局部身份。查询从原始观测和 Evidence 检查采集时间、Epoch 及关系
+前提。执行失败、解析缺口或单侧报告的含义分别保留。
 
 **候选机制领域随范围版本演进，但不被关系自动改写**（P2-C1：`revise_scope()`）。
 一次范围修订可以只提议新的调查方向（`candidate_domains`），也可以同时提议新设备；
 两者都通过审查才提交新版本，而且只有内容真的变化才 `revision + 1`（重复提议返回
 原范围）。就绪状态不被方向改变：只增补 $\Phi_t$ 时，`DISCOVERY_REQUIRED` 与
 `BLOCKED` 都保持原状——多一个方向不等于多一个可调查对象。请求必须带
-`base_revision`，避免两份基于旧版本的提议互相覆盖。新增一条网络关系只增长视图
-版本，不会自动把某个机制领域塞进 $\Phi_t$。
+`base_revision`，避免两份基于旧版本的提议互相覆盖。关系提交只更新拓扑与调用明确指定的 Case 元数据。
 
 **需求是否被回答要单独评估**（P2-C2：`src/anthill/case/need_evaluation.py`）。
 评估分三步：找相关关系 → 按来源与版本筛适用 → 判断关系类型是否足以回答。只有
@@ -291,10 +281,8 @@ VRRP / 策略”绝不等于“VRRP / 策略不存在”。
 `supporting_refs` 只写 Evidence Ledger 里的 `evidence_id`，不写关系记录 ID。
 评估本身不改状态，只有 `resolve_need_if_sufficient()` 才会提交 `RESOLVED`。
 
-**三个版本并列展示，不合成统一版本**（P2-C3：`src/anthill/case/coordination.py`）。
-`revisions: scope=rev R | network-view=rev T | case-context=rev C` 每次从三个真实记录
-读取，`context-gaps` 只统计仍未回答的需求（`BLOCKED` 也算未回答）。它们不是新的
-权威状态仓储，也不保证跨仓储原子性——那属于持久化阶段。
+`revisions` 展示调查范围和 Case Context 的修订号。`context-gaps` 统计仍待回答的
+需要。当前拓扑通过稳定 ID 查询，写入沿用 Case CAS 和 SQLite 事务。
 
 **回答条件与需求类型分开**（P3-A：`src/anthill/case/need_evaluation.py`）。
 `resolve_answer_requirement()` 给出每类需求“什么材料才算回答”：

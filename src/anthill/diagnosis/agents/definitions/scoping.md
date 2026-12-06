@@ -6,6 +6,6 @@ Extract relevant local objects, attributes and relationships. Interpret reported
 
 Keep uncertain structure as a candidate. Use leads for conditional local impacts and worthwhile checks. Leave incident-level attribution to diagnosis. Task constraints set the access and attribution boundaries. An attribution exclusion supplies no evidence about device health.
 
-Use references from material you have consumed in the evidence working set or tool results. Use submit_discovery_update as useful discoveries arise. Pair an update with an independent read when it helps answer a remaining question. New tool results can inform the next response. A skill supplies network semantics.
+Use references from material you have consumed in the evidence working set or tool results. Use submit_topology_update as useful discoveries arise. Pair an update with an independent read when it helps answer a remaining question. New tool results can inform the next response. A skill supplies network semantics.
 
 Follow field feedback when a submission needs correction. Use return_result when the known environment offers a reasonable starting point or the remaining gaps cannot be answered within scope. In CLOSING, use confirmed material for any final update and state the remaining gaps.

@@ -291,13 +291,15 @@ def test_reported_topology_becomes_a_local_network_context(
     answer = json.loads(capsys.readouterr().out)["rendered_answer"]
     # 节点清单里的五台设备不会自动连成一条链；只有 η 里的连接陈述才成边。
     # 设备级报告只得到 REPORTED_CONNECTIVITY，不是接口级 PHYSICAL_LINK。
-    assert "network-context (local relations rev 4" in answer
+    assert "topology (5 nodes, 4 edges)" in answer
     assert (
-        "REPORTED_CONNECTIVITY [USER_REPORTED] DEVICE(device=CLIENT) — DEVICE(device=CE)"
-        in answer
+        any(
+            f"REPORTED_CONNECTIVITY [USER_REPORTED] DEVICE(device={left}) — DEVICE(device={right})"
+            in answer for left, right in (("CLIENT", "CE"), ("CE", "CLIENT"))
+        )
     )
     _assert_only_model_expressible("PHYSICAL_LINK", answer)
-    assert "refs: reported-context:0 | epoch: none" in answer
+    assert "refs: reported-context:0" in answer
     assert "gaps: (none)" in answer
     # 这只是初始化：没有设备读取，也没有任何结论。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
@@ -679,7 +681,7 @@ def test_initialization_preserves_an_answerable_need_without_reading(
     with SQLiteDomainStore(tmp_path / "initialized.sqlite3").transaction(write=False) as tx:
         assert tx.evidence(result["case_id"]) == ()
         assert tx.observations(result["case_id"]) == ()
-        assert tx.network_view(result["case_id"]).relations == ()
+        assert tx.topology(result["case_id"]).edges == {}
         assert tx.get(result["case_id"]).status is CaseStatus.CREATED
         assert tx.context(result["case_id"]).need(logical["need_id"]).status.value == "PENDING"
         assert tx.budget(result["case_id"], "INITIALIZATION")[1].limits == {
@@ -2137,7 +2139,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     if child_rounds == 1:
                         return validate_scripted_turn(schema, payload, {"read_network": read})
                     assert ctx["read_feedback"]["physical_reads"] == 1
-                    assert not ctx["network_context"]["relevant_relations"]
+                    assert not ctx.get("topology", {}).get("edges")
                     assert "finding_summary" not in ctx
                 return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "No trustworthy conclusion about adjacency or isolation.",
@@ -2174,13 +2176,13 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 stop = {
                     "reserve-diagnosis": "DIAGNOSIS_MODEL_CALL_RESERVED",
                     "deadline": "SCOPING_DEADLINE",
-                    "bad-relation": "SCOPING_INVALID_MODEL_OUTPUT",
+                    "bad-relation": "SCOPING_CLOSING_LIMIT",
                 }.get(mode)
                 if stop:
                     assert scoping_result.stop_reason == stop
                 assert scoping_result.outcome != "ANSWERED"
                 assert scoping_result.unresolved == tuple(goal["structural_unknowns"])
-                assert not scoping_result.relations
+                assert not scoping_result.topology_refs
                 if mode == "advice-only":
                     assert scoping_result.summary.startswith("The link is reported")
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
@@ -2201,12 +2203,13 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     assert sum("vtysh" in call for call in fake_docker.calls()) == physical
     assert child_rounds == (
         0 if mode in {*rejections, "deadline"}
+        else 3 if mode == "bad-relation"
         else 1 if mode in {"reserve-diagnosis", "advice-only"} else 2
     )
     with store.transaction(write=False) as tx:
         assert len(tx.observations(case_id)) == physical
         assert not tx.findings(case_id)
-        assert not tx.network_view(case_id).relations
+        assert not tx.topology(case_id).edges
 
 
 async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redelegation(

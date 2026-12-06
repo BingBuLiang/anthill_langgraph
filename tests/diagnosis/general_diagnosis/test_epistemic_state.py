@@ -242,7 +242,7 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
     from anthill.contracts.scopes import InvestigationScope
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.network.capabilities import CapabilityRegistry
-    from anthill.network.context import initial_network_context
+    from anthill.network.context import TopologyPool
 
     case = CaseRecord(
         case_id="case:p1-pack",
@@ -259,7 +259,7 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
             observation_targets=frozenset({_RTR}),
         ),
         context=CaseContext(case_id=case.case_id),
-        network_view=initial_network_context(case.case_id),
+        network_view=TopologyPool(case_id=case.case_id),
         ledger=InMemoryEvidenceLedger(),
         capabilities=CapabilityRegistry([]),
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 1}),

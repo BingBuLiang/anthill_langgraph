@@ -13,6 +13,8 @@ r"""P2-B3：从 $\eta$ 与观测派生关系记录。
 
 from __future__ import annotations
 
+from anthill.contracts.relations import relation_spec
+
 from datetime import UTC, datetime
 
 import pytest
@@ -35,7 +37,7 @@ from anthill.contracts.relations import (
 )
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import READ_BGP_PEER_STATUS
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 from anthill.network.derivation import (
     ADJACENCY_PAYLOAD_KEY,
     DerivationGapReason,
@@ -164,21 +166,20 @@ def test_node_inventory_alone_creates_no_relations() -> None:
 
     assert derivation.relations == ()
     assert derivation.gaps == ()
-    assert initial_network_context(_CASE).revision == 0
+    assert not TopologyPool(case_id=_CASE).nodes
 
 
 def test_a_plain_link_statement_becomes_a_user_reported_relation() -> None:
     derivation = _reported("The Linux host named client is directly connected to router CE.")
 
     (relation,) = derivation.relations
-    assert relation.origin is RelationOrigin.USER_REPORTED
+    assert relation.material.origin is RelationOrigin.USER_REPORTED
     assert relation.relation_type is NetworkRelationType.REPORTED_CONNECTIVITY
     # 用户没有说明连接层次：这是 UNSPECIFIED，不是物理链路。
-    assert relation.kind is NetworkRelationKind.UNSPECIFIED
-    assert relation.source_refs == ("reported-context:0",)
+    assert relation_spec(relation.relation_type).kind is NetworkRelationKind.UNSPECIFIED
+    assert relation.material.refs == ("reported-context:0",)
     assert relation.case_id == _CASE
     # 用户没有给出网络版本：没有锚点，而不是“与所有版本兼容”。
-    assert relation.version_anchor is None
     assert derivation.gaps == ()
 
 
@@ -199,12 +200,12 @@ def test_reported_connectivity_is_not_an_interface_level_physical_link() -> None
     (relation,) = derivation.relations
     assert relation.relation_type is not NetworkRelationType.PHYSICAL_LINK
     # 设备级端点查询不到接口级记录，也不会被接口选择器误命中。
-    view = register_relations(initial_network_context(_CASE), derivation.relations).view
+    view = TopologyPool(case_id=_CASE).ingest(derivation.relations)
     interface_selector = ObjectRef(
         object_type=ObjectType.INTERFACE, identity={"device": "CE", "name": "eth1"}
     )
-    assert view.relations_for(interface_selector) == ()
-    assert view.relations_for(relation.source_object) == (relation,)
+    assert view.node_id(interface_selector) not in view.nodes
+    assert view.node_id(relation.source_object) in view.nodes
 
 
 def test_only_topology_hints_are_turned_into_relations() -> None:
@@ -236,10 +237,8 @@ def test_chain_with_an_ordering_cue_yields_adjacent_pairs_only() -> None:
               relation.target_object.identity["device"]) for relation in derivation.relations]
     # 只有相邻两对：不补 CE—ORIGIN 这条“首尾相连”的边。
     assert pairs == [("CE", "ISP"), ("ISP", "ORIGIN")]
-    assert [relation.relation_id for relation in derivation.relations] == [
-        "relation:reported:0:0",
-        "relation:reported:0:1",
-    ]
+    graph = TopologyPool(case_id=_CASE).ingest(derivation.relations)
+    assert len(graph.edges) == len(derivation.relations)
 
 
 def test_the_rest_of_a_chained_sentence_is_parsed_separately() -> None:
@@ -308,14 +307,10 @@ def test_successful_observation_yields_an_observed_relation_with_its_anchor() ->
     )
 
     (relation,) = derivation.relations
-    assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
-    assert relation.source_refs == ("observation:obs:1",)
+    assert relation.material.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert relation.material.refs == ("observation:obs:1",)
     assert relation.source_object.identity == {"device": "CE", "name": "eth1"}
     assert relation.target_object.identity == {"device": "ISP", "name": "eth1"}
-    assert relation.version_anchor is not None
-    assert relation.version_anchor.config_epoch == "cfg-1"
-    assert relation.version_anchor.state_epoch == "state-1"
-    assert relation.version_anchor.observed_at == _NOW
     assert derivation.gaps == ()
 
 
@@ -333,8 +328,8 @@ def test_failed_observation_is_a_gap_not_an_absence_proof() -> None:
     assert gap.reason is DerivationGapReason.OBSERVATION_NOT_SUCCEEDED
     assert gap.source_ref == "observation:obs:1"
     # 执行失败不会改动视图，也不会留下“没有邻接”的记录。
-    view = register_relations(initial_network_context(_CASE), derivation.relations).view
-    assert view.revision == 0
+    view = TopologyPool(case_id=_CASE).ingest(derivation.relations)
+    assert not view.edges
 
 
 def test_empty_adjacency_list_reports_nothing_and_proves_nothing() -> None:
@@ -342,7 +337,7 @@ def test_empty_adjacency_list_reports_nothing_and_proves_nothing() -> None:
 
     assert derivation.relations == ()
     assert derivation.gaps == ()
-    assert initial_network_context(_CASE).relations == ()
+    assert not TopologyPool(case_id=_CASE).edges
 
 
 def test_malformed_entry_is_kept_as_a_gap_while_valid_entries_survive() -> None:
@@ -372,7 +367,7 @@ def test_payload_without_adjacency_list_is_a_gap() -> None:
     assert "'adjacencies'" in gap.detail
 
 
-def test_mutual_observations_group_but_keep_two_records() -> None:
+def test_mutual_physical_observations_merge_sources() -> None:
     first = relations_from_observation(_observation(payload=_payload(_adjacency())))
     second = relations_from_observation(
         _observation(
@@ -382,79 +377,45 @@ def test_mutual_observations_group_but_keep_two_records() -> None:
         )
     )
 
-    view = initial_network_context(_CASE)
+    view = TopologyPool(case_id=_CASE)
     for derivation in (first, second):
-        view = register_relations(view, derivation.relations).view
+        view = view.ingest(derivation.relations)
 
-    assert view.revision == 2
-    (group,) = view.groups()
-    assert len(group.records) == 2
-    assert group.origins == frozenset({RelationOrigin.OBSERVATION_DERIVED})
-    assert [record.source_refs for record in group.records] == [
-        ("observation:obs:1",),
-        ("observation:obs:2",),
-    ]
+    assert len(view.edges) == 1
+    assert {source.refs for edge in view.edges.values() for source in edge.sources} == {
+        ("observation:obs:1",), ("observation:obs:2",),
+    }
 
 
 def test_replaying_the_same_observation_is_idempotent() -> None:
     derivation = relations_from_observation(_observation(payload=_payload(_adjacency())))
 
-    view = register_relations(initial_network_context(_CASE), derivation.relations).view
-    replay = register_relations(view, derivation.relations)
-
-    assert replay.added == ()
-    assert replay.skipped == ("relation:observation:obs:1:0",)
-    assert replay.view.revision == 1
+    view = TopologyPool(case_id=_CASE).ingest(derivation.relations)
+    assert view.ingest(derivation.relations) == view
+    assert len(view.edges) == 1
 
 
-def test_missing_epoch_keeps_the_observation_time_and_the_known_dimension() -> None:
-    derivation = relations_from_observation(
-        _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
+def test_incomplete_observation_epochs_keep_only_the_applicable_edge():
+    from anthill.contracts.context_pack import ContextEpochs
+    from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.network.capabilities import containerlab_capabilities
+    from anthill.network.topology_query import select_topology
+
+    partial = _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
+    unknown = _observation(observation_id="obs:2", device="ISP", payload=_payload(
+        _adjacency("ISP", "eth1", "CE", "eth1"), config=None, state=None,
+    ))
+    graph = TopologyPool(case_id=_CASE)
+    for observation in (partial, unknown):
+        graph = graph.ingest(relations_from_observation(observation).relations)
+    selection = select_topology(
+        topology=graph, observations=(partial, unknown), ledger=InMemoryEvidenceLedger(),
+        capabilities=containerlab_capabilities(),
+        epochs=ContextEpochs(config_epoch="cfg-1", state_epoch="state-1"),
     )
-
-    (relation,) = derivation.relations
-    # 缺 state 不丢锚点：观测时间与已知的配置版本仍然保留。
-    assert relation.version_anchor is not None
-    assert relation.version_anchor.observed_at == _NOW
-    assert relation.version_anchor.config_epoch == "cfg-1"
-    assert relation.version_anchor.state_epoch is None
-    view = register_relations(initial_network_context(_CASE), derivation.relations).view
-    assert view.versions() == (("cfg-1", None),)
-    # 半锚点不能被当成“版本一致”：跨记录组合仍然不可确认。
-    assert view.co_temporal([relation.relation_id]) is True
-    assert view.relations_at_epoch(config_epoch="cfg-1", state_epoch="state-1") == ()
-
-
-def test_observation_without_any_epoch_still_records_when_it_was_made() -> None:
-    derivation = relations_from_observation(
-        _observation(payload=_payload(_adjacency(), config=None, state=None))
-    )
-
-    (relation,) = derivation.relations
-    assert relation.version_anchor is not None
-    assert relation.version_anchor.observed_at == _NOW
-    assert relation.version_anchor.config_epoch is None
-    assert relation.version_anchor.state_epoch is None
-
-
-def test_partial_anchors_are_not_co_temporal() -> None:
-    first = relations_from_observation(
-        _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
-    )
-    second = relations_from_observation(
-        _observation(
-            observation_id="obs:2",
-            payload=_payload(_adjacency("ISP", "eth1", "CE", "eth1")),
-        )
-    )
-
-    view = initial_network_context(_CASE)
-    for derivation in (first, second):
-        view = register_relations(view, derivation.relations).view
-
-    assert view.versions() == (("cfg-1", None), ("cfg-1", "state-1"))
-    ids = [first.relations[0].relation_id, second.relations[0].relation_id]
-    assert view.co_temporal(ids) is False
+    assert partial.collected_at == unknown.collected_at == _NOW
+    assert len(graph.edges) == 1
+    assert not selection.citation_basis()
 
 
 # ------------------------------------------------------------- BGP peer evidence
@@ -469,9 +430,9 @@ def test_bgp_peer_listing_derives_peer_on_device_with_evidence_sources() -> None
     derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
 
     (relation,) = derivation.relations
-    assert relation.kind is NetworkRelationKind.LOGICAL
+    assert relation_spec(relation.relation_type).kind is NetworkRelationKind.LOGICAL
     assert relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE
-    assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert relation.material.origin is RelationOrigin.OBSERVATION_DERIVED
     assert relation.source_object.object_type is ObjectType.BGP_PEER
     assert relation.source_object.identity == {
         "device": "CE",
@@ -483,8 +444,8 @@ def test_bgp_peer_listing_derives_peer_on_device_with_evidence_sources() -> None
     assert relation.target_object == ObjectRef(
         object_type=ObjectType.DEVICE, identity={"device": "CE"}
     )
-    assert relation.source_refs == (evidence.evidence_id,)
-    assert relation.version_anchor == evidence.version
+    assert relation.material.refs == (evidence.evidence_id,)
+    assert evidence.version.config_epoch == observation.payload.get("config_epoch")
     assert derivation.gaps == ()
 
 
@@ -501,7 +462,7 @@ def test_each_bgp_peer_gets_its_own_relation() -> None:
         "192.0.2.2",
         "192.0.2.6",
     ]
-    assert len({relation.relation_id for relation in derivation.relations}) == 2
+    assert len(TopologyPool(case_id=_CASE).ingest(derivation.relations).edges) == 2
 
 
 def test_bgp_peer_listing_without_evidence_is_a_gap_not_a_relation() -> None:
@@ -589,7 +550,7 @@ def test_unified_entry_uses_evidence_refs_for_adjacency_relations() -> None:
 
     (relation,) = derivation.relations
     assert relation.relation_type is NetworkRelationType.PHYSICAL_LINK
-    assert relation.source_refs == ("ev:obs:1:lldp",)
+    assert relation.material.refs == ("ev:obs:1:lldp",)
     assert derivation.gaps == ()
 
 
@@ -614,27 +575,24 @@ def test_reported_and_observed_links_are_not_merged_into_one_edge() -> None:
         _observation(payload=_payload(_adjacency("CE", "eth1", "ISP", "eth1")))
     )
 
-    view = initial_network_context(_CASE)
+    view = TopologyPool(case_id=_CASE)
     for derivation in (reported, observed):
-        view = register_relations(view, derivation.relations).view
+        view = view.ingest(derivation.relations)
 
     # 模糊（设备级）与具体（接口级）是两个语义键：不因“同一对设备”而合并。
-    assert view.revision == 2
-    assert len(view.groups()) == 2
-
-    reported_id = reported.relations[0].relation_id
-    observed_id = observed.relations[0].relation_id
-    # 用户报告没有版本，观测有版本：不能直接组合成“当前已验证路径”。
-    assert view.co_temporal([reported_id, observed_id]) is False
-    assert [relation.relation_id for relation in
-            view.relations_at_epoch(config_epoch="cfg-1", state_epoch="state-1")] == [observed_id]
+    assert {edge.relation_type for edge in view.edges.values()} == {
+        NetworkRelationType.REPORTED_CONNECTIVITY, NetworkRelationType.PHYSICAL_LINK,
+    }
+    assert {source.origin for edge in view.edges.values() for source in edge.sources} == {
+        RelationOrigin.USER_REPORTED, RelationOrigin.OBSERVATION_DERIVED,
+    }
 
 
 def test_derived_relations_do_not_resolve_context_needs() -> None:
     derivation = _reported("Router CE is directly connected to router ISP.")
 
-    view = register_relations(initial_network_context(_CASE), derivation.relations).view
+    view = TopologyPool(case_id=_CASE).ingest(derivation.relations)
 
-    assert view.revision == 1
+    assert len(view.edges) == 1
     # 视图没有需求状态：关系存在不代表某条 Context Need 被回答。
     assert not hasattr(view, "needs")

@@ -134,17 +134,19 @@ class QueryTopologyAction(StrictModel):
     operation: Literal["query_topology"] = "query_topology"
     mode: Literal[
         "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
-        "FIND_PATH", "GET_RELATION_DETAIL",
+        "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE",
     ]
     device: str | None = Field(default=None, max_length=120)
     relation_type: str | None = Field(default=None, max_length=100)
     relation_ref: str | None = Field(default=None, max_length=400)
     path_goal: PathGoal | None = None
     cursor: str | None = Field(default=None, max_length=80)
-    include_historical: bool = False
+    node_ref: str | None = Field(default=None, max_length=400)
 
     @model_validator(mode="after")
     def validate_query(self) -> "QueryTopologyAction":
+        if (self.mode == "GET_NODE") != bool(self.node_ref):
+            raise ValueError("Supply node_ref for GET_NODE. Omit it for other modes.")
         if (self.mode == "GET_RELATION_DETAIL") != bool(self.relation_ref):
             raise PydanticCustomError(
                 "evidence_topology_relation_selector",
@@ -163,19 +165,19 @@ class QueryTopologyAction(StrictModel):
                 "Supply device for GET_NEIGHBORS.",
                 {"field": "device"},
             )
-        if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL"} and (self.device or self.relation_type):
+        if self.mode in {"FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE"} and (self.device or self.relation_type):
             raise PydanticCustomError(
                 "evidence_topology_exclusive_selector",
                 "For FIND_PATH or GET_RELATION_DETAIL, use its selector and omit extra filters.",
                 {"field": "mode"},
             )
-        if self.mode == "FIND_PATH" and (self.cursor or self.include_historical):
+        if self.mode == "FIND_PATH" and self.cursor:
             raise PydanticCustomError(
                 "evidence_topology_path_scope",
-                "FIND_PATH searches current structural relationships. Omit cursor and include_historical.",
+                "FIND_PATH searches current structural relationships. Omit cursor.",
                 {"field": "mode"},
             )
-        if self.mode == "LIST_DEVICES" and (self.relation_type or self.include_historical):
+        if self.mode == "LIST_DEVICES" and self.relation_type:
             raise PydanticCustomError(
                 "evidence_topology_inventory_filter",
                 "For LIST_DEVICES, omit other filters or choose GET_RELATIONS.",

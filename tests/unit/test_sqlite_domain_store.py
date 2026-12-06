@@ -23,8 +23,8 @@ from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatu
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.relations import (
-    NetworkRelation,
-    NetworkRelationKind,
+    RelationInput,
+    TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
@@ -59,7 +59,6 @@ def store(tmp_path: Path) -> SQLiteDomainStore:
         tx.create(CaseRecord(case_id=CASE_ID, task=task))
         tx.create_scope(scope)
         tx.create_context(CaseContext(case_id=CASE_ID, revision=2, needs=needs))
-        tx.create_network_view(CASE_ID)
         tx.create_budget(CASE_ID, "VERIFICATION", BudgetLedger({READ: 3}))
     return store
 
@@ -118,7 +117,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -155,15 +154,16 @@ def test_new_schema_only_creates_current_tables(store):
     assert forbidden.isdisjoint(objects)
     assert tables == {
         "cases", "scopes", "case_contexts", "context_needs", "observations", "evidence",
-        "evidence_invalidations", "findings", "network_views", "network_relations",
+        "evidence_invalidations", "findings", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "repair_runs", "repair_events", "topology_discoveries",
+        "repair_runs", "repair_events",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [8, 9, SCHEMA_VERSION + 1])
+def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 
     def unexpected(_):
@@ -174,7 +174,7 @@ def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, 
         db.execute("PRAGMA journal_mode = WAL")
         db.execute("PRAGMA wal_autocheckpoint = 0")
         db.execute("CREATE TABLE discovery_executions (result TEXT)")
-        db.execute("PRAGMA user_version = 8")
+        db.execute(f"PRAGMA user_version = {version}")
         before = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
         for read_only in (False, True):
             with pytest.raises(ContractViolation, match="unsupported SQLite schema version"):
@@ -271,46 +271,41 @@ def test_need_cas_conflict_and_same_answer_replay(store: SQLiteDomainStore) -> N
         with pytest.raises(ContractViolation, match="CONTEXT_NEED_ANSWER_CONFLICT"):
             tx.resolve_need(CASE_ID, "need-1", expected_revision=1, resolution_refs=("other",))
         assert tx.scope(CASE_ID).revision == 0
-        assert tx.network_view(CASE_ID).revision == 0
+        assert tx.topology(CASE_ID).edges == {}
 
 
-def test_relation_replay_preserves_view_revision_and_distinct_sources(
-    store: SQLiteDomainStore,
-) -> None:
-    reported = NetworkRelation(
-        relation_id="relation:reported",
-        case_id=CASE_ID,
-        kind=NetworkRelationKind.PHYSICAL,
-        relation_type=NetworkRelationType.PHYSICAL_LINK,
-        source_object=ObjectRef(
-            object_type=ObjectType.INTERFACE, identity={"device": "CE", "name": "eth1"}
-        ),
-        target_object=ObjectRef(
-            object_type=ObjectType.INTERFACE, identity={"device": "ISP", "name": "eth1"}
-        ),
-        origin=RelationOrigin.USER_REPORTED,
-        source_refs=("report:link",),
+def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStore) -> None:
+    def endpoint(device):
+        return ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": device, "name": "eth1"})
+
+    reported = RelationInput(
+        case_id=CASE_ID, relation_type=NetworkRelationType.PHYSICAL_LINK,
+        source_object=endpoint("CE"), target_object=endpoint("ISP"),
+        material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("report:link",)),
     )
-    declared = reported.model_copy(
-        update={
-            "relation_id": "relation:declared",
-            "origin": RelationOrigin.LAB_DECLARED,
-            "source_refs": ("lab:topology",),
-        }
-    )
+    declared = reported.model_copy(update={
+        "source_object": reported.target_object, "target_object": reported.source_object,
+        "material": TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:topology",)),
+    })
     with store.transaction() as tx:
-        assert tx.register_relations(CASE_ID, [reported], expected_revision=0).view.revision == 1
-    with SQLiteDomainStore(store.path).transaction() as tx:
-        assert tx.register_relations(CASE_ID, [reported], expected_revision=0).view.revision == 1
-        with pytest.raises(ContractViolation, match="NETWORK_VIEW_REVISION_CONFLICT"):
-            tx.register_relations(CASE_ID, [declared], expected_revision=0)
-        conflict = reported.model_copy(update={"source_refs": ("report:other",)})
-        with pytest.raises(ContractViolation, match="CONFLICTING_RELATION_ID"):
-            tx.register_relations(CASE_ID, [conflict], expected_revision=1)
-        view = tx.register_relations(CASE_ID, [declared], expected_revision=1).view
-        assert view.revision == 2
-        assert view.groups()[0].records == (reported, declared)
+        empty = tx.topology(CASE_ID)
+        current = empty.ingest((reported,))
+        tx.replace_topology(empty, current)
+    reopened = SQLiteDomainStore(store.path)
+    with reopened.transaction() as tx:
+        assert tx.topology(CASE_ID) == current
+        assert current.ingest((reported,)) == current
+        combined = current.ingest((declared,))
+        tx.replace_topology(current, combined)
+        assert len(combined.nodes) == 2
+        assert set(combined.edges) == set(current.edges)
+        assert set(combined.edges[next(iter(combined.edges))].sources[0].refs) == {"lab:topology"}
+        assert {row.origin for edge in combined.edges.values() for row in edge.sources} == {
+            RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
+        }
         assert tx.context(CASE_ID).revision == 2
+    with reopened.transaction(write=False) as tx:
+        assert tx.topology(CASE_ID) == combined
 
 
 def test_conflicting_observation_rolls_back_transaction(store: SQLiteDomainStore) -> None:

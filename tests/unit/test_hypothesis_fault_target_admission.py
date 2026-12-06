@@ -25,7 +25,7 @@ from anthill.contracts.context_pack import (
     EpochMatch,
     FindingSummary,
     PackContextNeeds,
-    PackNetworkContext,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
 )
@@ -103,7 +103,7 @@ def _pack(*, finding_summaries: tuple[FindingSummary, ...] = ()) -> ContextPack:
             candidate_domains=(),
         ),
         target_epochs=ContextEpochs(config_epoch="C1", state_epoch="S1"),
-        network_context=PackNetworkContext(revision=0, relevant_relations=()),
+        topology=PackTopology(),
         context_needs=PackContextNeeds(revision=0),
         evidence_summary=(),
         finding_summary=finding_summaries,

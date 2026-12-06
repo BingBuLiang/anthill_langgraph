@@ -17,16 +17,16 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
-    StructuralRelationGroup,
+    TopologyEdgeDetail,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.context import NetworkContextView
+from anthill.network.context import TopologyPool
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.network.relation_projection import RelationProjection, project_relations
+from anthill.network.topology_query import TopologySelection, select_topology
 
 CASE = "case:projection"
 NOW = datetime(2026, 11, 26, tzinfo=UTC)
@@ -92,9 +92,9 @@ def project_lldp(observations, inventories=(), epochs=EPOCHS, *, devices=None):
         for record in records:
             ledger.append_once(record)
         relations.extend(relations_from_observation_evidence(observation, records).relations)
-    view = NetworkContextView(case_id=CASE, relations=tuple(relations))
-    return view, project_relations(
-        view=view,
+    view = TopologyPool(case_id=CASE).ingest(relations)
+    return view, select_topology(
+        topology=view,
         observations=observations,
         ledger=ledger,
         capabilities=capabilities,
@@ -104,10 +104,8 @@ def project_lldp(observations, inventories=(), epochs=EPOCHS, *, devices=None):
     )
 
 
-def detail(projection: RelationProjection, ref: str) -> StructuralRelationGroup:
-    group = projection.detail(ref)
-    assert group is not None
-    return group
+def detail(projection: TopologySelection, ref: str) -> TopologyEdgeDetail:
+    return next(edge.summary for edge in projection.edges if edge.summary.id == ref)
 
 
 def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked():
@@ -117,16 +115,16 @@ def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked(
     aliases = inventory((a, "shared-name", "b1", "B"), (a2, "shared-name", "b1", "B"))
 
     view, initial = project_lldp((a, a2, c))
-    assert len(initial.groups) == 3
-    assert {row.relation_type for row in view.relations} == {NetworkRelationType.NEIGHBOR_REPORTED}
-    assert all("device" not in row.target_object.identity for row in view.relations)
+    assert len(initial.edges) == 2
+    assert {row.relation_type for row in view.edges.values()} == {NetworkRelationType.NEIGHBOR_REPORTED}
+    assert all("device" not in view.endpoints(row)[1].identity for row in view.edges.values())
     _, resolved = project_lldp((a, a2, c), (aliases,))
-    assert len(resolved.groups) == 2
-    group = detail(resolved, view.relations[0].relation_id)
+    assert len(resolved.edges) == 2
+    group = detail(resolved, next(iter(view.edges)))
     assert group.target_object.identity == {"device": "B", "name": "b1"}
-    assert group.record_count == group.root_observation_count == 2
+    assert len({ref for row in group.sources for ref in row.observation_refs}) == 2
     assert group.sources[0].alias_refs == (aliases.source_ref,)
-    assert view.relations[0].target_object.identity["reported_device"] == "SHARED-NAME"
+    assert view.endpoints(next(iter(view.edges.values())))[1].identity["reported_device"] == "SHARED-NAME"
     assert group.compositions[0].unmet_premises[0].reason == "REVERSE_QUERY_NOT_OBSERVED"
 
     _, changed = project_lldp(
@@ -137,15 +135,15 @@ def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked(
             state_epoch="S2",
         ),
     )
-    assert len(changed.groups) == 3
-    restored = detail(changed, view.relations[0].relation_id)
+    assert len(changed.edges) == 2
+    restored = detail(changed, next(iter(view.edges)))
     assert "reported_device" in restored.target_object.identity
     assert not restored.sources[0].alias_refs
     assert restored.sources[0].applicability == "STALE"
 
     competing = inventory((a, "shared-name", "b1", "C"), ref="inventory:competing")
     _, ambiguous = project_lldp((a, a2), (aliases, competing))
-    group = detail(ambiguous, view.relations[0].relation_id)
+    group = detail(ambiguous, next(iter(view.edges)))
     assert "reported_device" in group.target_object.identity
     assert "IDENTITY_CONFLICT" in group.sources[0].reasons
     assert set(group.sources[0].alias_refs) == {aliases.source_ref, competing.source_ref}
@@ -172,8 +170,8 @@ def test_reciprocity_requires_both_directions_and_a_joint_slice(
     aliases = inventory((a, "B", "b1", "B"), (b, "A", "a1", "A"))
     view, projected = project_lldp((a, b), (aliases,))
 
-    assert len(projected.groups) == 2
-    projection = detail(projected, view.relations[0].relation_id)
+    assert len(projected.edges) == 2
+    projection = detail(projected, next(iter(view.edges)))
     corroboration = projection.compositions[0]
     reverse = corroboration.required_premises[-1]
     assert reverse.status == premise
@@ -187,7 +185,7 @@ def test_reverse_transport_failure_leaves_an_unknown_premise():
     a = lldp("A", "a1", "B", "b1")
     b = lldp("B", "b1", "A", "a1").model_copy(update={"status": ObservationStatus.FAILED})
     view, projected = project_lldp((a, b), (inventory((a, "B", "b1", "B")),))
-    required = detail(projected, view.relations[0].relation_id).compositions[0].unmet_premises[0]
+    required = detail(projected, next(iter(view.edges))).compositions[0].unmet_premises[0]
     assert required.status == "UNKNOWN"
     assert required.reason == "REVERSE_QUERY_FAILED"
 
@@ -206,20 +204,24 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
         row for row in relations if row.source_object.identity["policy_name"] == "FROM-ISP"
     )
     capabilities = containerlab_capabilities()
+    view = TopologyPool(case_id=CASE).ingest(relations)
+    first_ref = view.edge_id(
+        first.relation_type, view.node_id(first.source_object), view.node_id(first.target_object),
+    )
 
-    def project() -> StructuralRelationGroup:
-        projected = project_relations(
-            view=NetworkContextView(case_id=CASE, relations=relations),
+    def project() -> TopologyEdgeDetail:
+        projected = select_topology(
+            topology=TopologyPool(case_id=CASE).ingest(relations),
             observations=(observation,),
             ledger=ledger,
             invalidations=ledger.invalidations,
             capabilities=capabilities,
             epochs=EPOCHS,
         )
-        return detail(projected, first.relation_id)
+        return detail(projected, first_ref)
 
     group = project()
-    assert group.record_count == 1 and group.root_observation_count == 1
+    assert len(group.sources) == 1 and len(group.sources[0].observation_refs) == 1
     assert len(group.conflicting_relation_refs) == 1
     assert group.compositions[0].unmet_premises[0].status == "UNKNOWN"
     case = CaseRecord(
@@ -231,7 +233,7 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
             allowed_operations=frozenset({"READ_DEVICE_CONFIG"}),
         ),
     )
-    view = NetworkContextView(case_id=CASE, relations=relations)
+    view = TopologyPool(case_id=CASE).ingest(relations)
     pack = build_context_pack(
         case=case,
         scope=InvestigationScope(
@@ -248,23 +250,19 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
         budget_stage="VERIFICATION",
         epochs=EPOCHS,
         observations=(observation,),
-        focus=ContextPackFocus(relation_refs=(first.relation_id,), max_items=1),
-        relation_projection=project_relations(
-            view=view,
+        focus=ContextPackFocus(topology_refs=(first_ref,), max_items=1),
+        relation_projection=select_topology(
+            topology=view,
             observations=(observation,),
             ledger=ledger,
             capabilities=capabilities,
             epochs=EPOCHS,
         ),
     )
-    (visible,) = pack.network_context.relation_groups
+    (visible,) = pack.topology.edges
     assert visible.conflicting_relation_refs == group.conflicting_relation_refs
-    assert not pack.network_context.relevant_relations
-    assert pack.network_context.omitted_relevant_conflict_groups == 1
-    opposing = next(
-        row for row in relations if row.relation_id == group.conflicting_relation_refs[0]
-    )
-    ledger.mark_invalid(opposing.source_refs[0], "withdrawn", kind=InvalidationKind.RELIABILITY)
+    opposing = view.edges[group.conflicting_relation_refs[0]]
+    ledger.mark_invalid(opposing.sources[0].refs[0], "withdrawn", kind=InvalidationKind.RELIABILITY)
     group = project()
     assert not group.conflicting_relation_refs
     assert not group.compositions[0].unmet_premises
@@ -291,8 +289,8 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
 
     def at(time):
         return (
-            project_relations(
-                view=view,
+            select_topology(
+                topology=view,
                 observations=(a,),
                 ledger=ledger,
                 capabilities=capabilities,
@@ -300,12 +298,12 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
                 epochs=EPOCHS,
                 evaluated_at=time,
             )
-            .groups[0]
+            .edges[0]
             .summary.target_object.identity
         )
 
     assert at(NOW)["device"] == "B"
-    assert at(NOW + timedelta(seconds=1)) == view.relations[0].target_object.identity
+    assert at(NOW + timedelta(seconds=1)) == view.endpoints(next(iter(view.edges.values())))[1].identity
 
 
 def test_p1c_path_honors_joint_time_and_bounds():
@@ -370,7 +368,7 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
     assert result.operational_status == "UNVERIFIED"
     hop = result.paths[0].hops[0]
     assert hop.corroborated and hop.relation_type == "NEIGHBOR_REPORTED"
-    assert set(hop.record_refs) == {relation.relation_id for relation in view.relations}
+    assert set(hop.edge_refs) == set(view.edges)
     assert set(hop.observation_refs) == {a.observation_id, b.observation_id}
     assert hop.evidence_refs and hop.alias_refs == ("inventory:laboratory",)
     assert result.paths[0].root_observation_count == 2
@@ -396,29 +394,25 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
 def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
     observation = lldp("A", "a1", "B", "b1")
     view, visible = project_lldp((observation,), devices=frozenset({"A", "B"}))
-    ref = view.relations[0].relation_id
+    ref = next(iter(view.edges))
     query = dict(mode="GET_NEIGHBORS", device="A", relation_type=None, offset=0,
-                 relation_ref=None, historical=False)
-    [group] = visible.topology_groups(**query)
-    assert group.sources[0].record_ref == ref
+                 edge_ref=None)
+    [group] = visible.select_edges(**query)
+    assert group.sources[0].edge_ref == ref
     assert group.sources[0].applicability == "CURRENT"
     _, narrow = project_lldp((observation,), devices=frozenset({"A"}))
-    assert not narrow.topology_groups(**query)
-    assert narrow.detail(ref) is None
+    assert not narrow.select_edges(**query)
+    assert ref not in narrow.citation_basis()
     _, changed = project_lldp(
         (observation,), epochs=ContextEpochs(config_epoch="C2", state_epoch="S2"),
         devices=frozenset({"A", "B"}),
     )
-    assert not changed.topology_groups(**query)
-    [historical] = changed.topology_groups(**(query | {"historical": True}))
-    assert historical.sources[0].applicability == "STALE"
+    assert not changed.select_edges(**query)
+    assert ref not in changed.citation_basis()
 
 
 def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
-    from dataclasses import replace
-
     from anthill.contracts.paths import PathGoal, PathKind
-    from anthill.contracts.scoping_discovery import DiscoveryRecord, DiscoverySource
     from anthill.network.path_reconstruction import reconstruct_path
 
     a_to_b = lldp("A", "a1", "B", "b1")
@@ -436,14 +430,6 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
             (c_to_b, "B", "b2", "B"), (b_to_c, "C", "c2", "C"),
         ),),
     )
-    projection = replace(projection, discoveries=(DiscoveryRecord(
-        kind="ATTRIBUTE", ref="discovery:reported-down", object_refs=("obj:a1",),
-        objects=(ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": "A", "name": "a1"}),),
-        content={"name": "state", "value": "Down", "modality": "OPERATIONAL"},
-        sources=(DiscoverySource(ref="fixture:window", observation_refs=(a_to_b.observation_id,)),),
-        config_epoch="C1", state_epoch="S1", revision=1, delegation_id="fixture",
-        provenance="AGENT_PROPOSED", authority="EXPLORATORY",
-    ),))
     goal = PathGoal.model_validate({
         "kind": "TOPOLOGICAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
@@ -461,3 +447,74 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
     assert any(gap.reason == "CAPABILITY_GAP" for gap in forwarding.gaps)
     assert not any(hop.end is not None and hop.end.identity.get("device") == "unattested"
                    for path in forwarding.paths for hop in path.hops)
+
+
+def test_path_no_physical_connectivity_for_logical_configuration():
+    from anthill.contracts.paths import PathGoal
+    from anthill.contracts.relations import RelationInput, RelationOrigin, TopologySource
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    def endpoint(kind, device, **identity):
+        return ObjectRef(object_type=kind, identity={"device": device, **identity})
+
+    graph = TopologyPool(case_id=CASE)
+    declared = TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:configuration",))
+    pairs = (
+        (NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE,
+         endpoint("VLAN", "A", vlan_id="120"), endpoint("INTERFACE", "A", name="eth1")),
+        (NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+         endpoint("VRRP_INSTANCE", "A", interface="eth1", vrid="3", family="ipv4"),
+         endpoint("INTERFACE", "A", name="eth1")),
+        (NetworkRelationType.BGP_PEER_CONFIGURED,
+         endpoint("BGP_PEER", "A", vrf="default", afi_safi="ipv4", peer="192.0.2.2"),
+         endpoint("BGP_PEER", "B", vrf="default", afi_safi="ipv4", peer="192.0.2.1")),
+    )
+    graph = graph.ingest(tuple(
+        RelationInput(case_id=CASE, relation_type=kind, source_object=left,
+                      target_object=right, material=declared)
+        for kind, left, right in pairs
+    ))
+    goal = PathGoal(kind="TOPOLOGICAL", start=endpoint("DEVICE", "A"), target=endpoint("DEVICE", "B"))
+
+    def path(topology):
+        selection = select_topology(
+            topology=topology, observations=(), ledger=InMemoryEvidenceLedger(),
+            capabilities=containerlab_capabilities(), epochs=EPOCHS,
+        )
+        return reconstruct_path(goal, selection, lambda _: None)
+
+    absent = path(graph)
+    assert absent.completeness == "UNKNOWN" and not absent.paths
+    graph = graph.ingest((RelationInput(
+        case_id=CASE, relation_type=NetworkRelationType.PHYSICAL_LINK, material=declared,
+        source_object=endpoint("INTERFACE", "A", name="eth1"),
+        target_object=endpoint("INTERFACE", "B", name="eth1"),
+    ),))
+    found = path(graph)
+    assert found.paths and found.paths[0].reaches_target
+    assert found.operational_status == "UNVERIFIED"
+
+
+def test_path_state_budget_and_required_target(monkeypatch):
+    from pydantic import ValidationError
+
+    from anthill.contracts.paths import PathGoal
+    from anthill.network import path_reconstruction
+
+    a = lldp("A", "a1", "B", "b1")
+    b = lldp("B", "b2", "C", "c1")
+    c = lldp("C", "c2", "A", "a2")
+    _, selection = project_lldp((a, b, c), (inventory(
+        (a, "B", "b1", "B"), (b, "C", "c1", "C"), (c, "A", "a2", "A"),
+    ),))
+    start = ObjectRef(object_type="DEVICE", identity={"device": "A"})
+    with pytest.raises(ValidationError, match="Provide either target"):
+        PathGoal(kind="TOPOLOGICAL", start=start)
+    goal = PathGoal(
+        kind="TOPOLOGICAL", start=start, target=ObjectRef(object_type="DEVICE", identity={"device": "X"}),
+    )
+    monkeypatch.setattr(path_reconstruction, "_MAX_STATES", 1)
+    limited = path_reconstruction.reconstruct_path(goal, selection, lambda _: None)
+    assert limited.search_limited and limited.states_examined == 1
+    assert limited.completeness in {"PARTIAL", "UNKNOWN"}
+    assert "SEARCH_LIMIT_REACHED" in {gap.reason for gap in limited.gaps}

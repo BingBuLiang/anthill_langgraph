@@ -31,7 +31,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 
 DEVICE = "edge-a"
@@ -235,7 +235,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         case=case,
         scope=scope,
         context=initial_case_context(case_id=case.case_id, scope=scope),
-        network_view=initial_network_context(case.case_id),
+        network_view=TopologyPool(case_id=case.case_id),
         ledger=ledger,
         capabilities=containerlab_capabilities(),
         budget=BudgetLedger({}),

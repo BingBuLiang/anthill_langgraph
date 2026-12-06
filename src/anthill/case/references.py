@@ -27,7 +27,7 @@ _GUIDANCE = {
     "WRONG_TYPE": "Use a reference of the type required by this field.",
     "QUOTE_REQUIRED": "Replace the bare ID with source and an exact, unique excerpt of delivered stdout.",
     "OBJECT_NOT_RECORD": (
-        "Use a current discovery: record or a same-update record alias in discovery_refs. "
+        "Use a current topology node or edge ID, or a same-update alias in topology_refs. "
         "For a Lead with an object alias or obj: ID, put it in object_refs and supply basis_refs."
     ),
 }

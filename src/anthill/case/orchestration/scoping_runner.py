@@ -5,6 +5,8 @@ from __future__ import annotations
 from asyncio import CancelledError
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from hashlib import sha256
+from json import dumps
 from time import monotonic
 
 from pydantic import JsonValue
@@ -12,7 +14,7 @@ from pydantic import JsonValue
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.discovery_update import commit_discovery_update
+from anthill.case.orchestration.topology_update import commit_topology_update
 from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_DIAGNOSIS_READ_RESERVE,
     SCOPING_ROLE,
@@ -59,7 +61,7 @@ from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scoping import (
-    ScopingDiscoveryUpdate,
+    ScopingTopologyUpdate,
     ScopingGoal,
     ScopingRawCoverage,
     ScopingResult,
@@ -72,7 +74,7 @@ from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.relation_projection import RelationProjection, object_within_devices
+from anthill.network.topology_query import TopologySelection, object_within_devices
 
 
 @dataclass
@@ -112,13 +114,14 @@ class ScopingRunner:
             session.case.task.revision,
             session.scope.revision,
             session.case_context.revision,
-            session.network_context.revision,
+            sha256(dumps(
+                self.projector.read_relation_projection().citation_basis(), sort_keys=True,
+            ).encode()).hexdigest(),
             session.epochs.config_epoch,
             session.epochs.state_epoch,
             tuple(row.observation_id for row in session.committed_observations),
             session.active_evidence_ids(),
             tuple(span.span_id for span in session.access.spans()) if session.access else (),
-            tuple(row.ref for row in session.network_context.discoveries),
             path_material,
         )
 
@@ -182,7 +185,7 @@ class ScopingRunner:
                     and not row.truncated
                     for row in context.observation_summary
                 )
-                or bool(context.network_context.relevant_relations)
+                or bool(context.topology.edges)
             )
             if not reusable:
                 session.trace.append(
@@ -319,7 +322,9 @@ class _ScopingPass:
             self.child_access.permits_observation = self.permits_observation
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
             self.child_access.path_query = self.query_path
-        self.initial_relations = {row.relation_id for row in session.network_context.relations}
+        self.initial_topology = session.network_context.fingerprints()
+        self.topology_refs: set[str] = set()
+        self.lead_refs: set[str] = set()
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
         )
@@ -343,7 +348,6 @@ class _ScopingPass:
         self.searched_skills: set[str] = set()
 
         self.audit("scoping_started", {
-            "network_revision": session.network_context.revision,
             "primitive": "REQUEST" if self.parent or self.parent_action_id else None,
             "task_type": "DISCOVER",
         })
@@ -359,7 +363,7 @@ class _ScopingPass:
                 budget=session.budget,
                 limits=self.limits,
                 check_retry=self.check_action_context,
-                submit=self.submit_discovery if session.store is not None else None,
+                submit=self.submit_topology if session.store is not None else None,
                 evidence_delivered=self.delivered_evidence.update,
                 remaining_calls=(
                     lambda: self.parent_budget(BudgetResource.LLM_CALL) if self.parent else self.runner.model_calls_remaining()
@@ -374,10 +378,7 @@ class _ScopingPass:
         except CancelledError:
             self.audit("scoping_interrupted", {
                 "stop_reason": "CANCELLED",
-                "committed_discovery_refs": [
-                    row.ref for row in session.network_context.discoveries
-                    if row.delegation_id == self.delegation_id
-                ],
+                "committed_topology_refs": sorted(self.topology_refs),
             })
             raise
         observation_ids = {
@@ -405,16 +406,23 @@ class _ScopingPass:
         )
         if self.child_access is not None:
             self.child_access.release_working_set()
-        discoveries = tuple(
-            row for row in self.relation_projection().discoveries
-            if row.delegation_id == self.delegation_id
+        visible = self.relation_projection()
+        refs = visible.citation_basis().keys()
+        changed = {
+            ref for ref, fingerprint in session.network_context.fingerprints().items()
+            if self.initial_topology.get(ref) != fingerprint
+        }
+        handoff_topology = (self.topology_refs | changed) & refs
+        anchor_devices = {obj.identity.get("device", "").upper() for obj in self.goal.known_objects}
+        relevant_topology = bool(self.topology_refs & refs) or any(
+            edge.summary.id in handoff_topology
+            and any(
+                obj.identity.get("device", "").upper() in anchor_devices
+                for obj in (edge.summary.source_object, edge.summary.target_object)
+            )
+            for edge in visible.edges
         )
         unresolved_needs = self.unresolved_needs()
-        new_relations = tuple(
-            row
-            for row in session.network_context.relations
-            if row.relation_id not in self.initial_relations
-        )
         used = {
             resource.value: count - self.initial_budget.get(resource, 0)
             for resource, count in session.budget.used.items()
@@ -436,10 +444,10 @@ class _ScopingPass:
             model_calls=calls,
             case_revision=successor.revision,
             scope_revision=session.scope.revision,
-            network_revision=session.network_context.revision,
-            new_relations=new_relations,
+            topology_refs=tuple(sorted(handoff_topology)),
+            relevant_topology=relevant_topology,
+            lead_refs=tuple(sorted(self.lead_refs)),
             observation_operations={row.observation_id: row.operation for row in rows},
-            active_evidence_ids=session.active_evidence_ids(),
             new_evidence=new_evidence,
             new_spans=new_spans,
             budget_used=used,
@@ -458,7 +466,6 @@ class _ScopingPass:
                 and self.permits_observation(row)
             ),
             read_limitations=tuple(self.read_limitations),
-            discoveries=discoveries,
             unresolved_need_refs=unresolved_needs,
         )
 
@@ -535,7 +542,7 @@ class _ScopingPass:
             if any(tx.span(session.case.case_id, ref) is None for ref in cited_spans):
                 raise ContractViolation("SCOPING_SPAN_CONTEXT_CHANGED")
             session.persist_budget(tx)
-            if tx.network_view(session.case.case_id).revision != session.network_context.revision:
+            if tx.topology(session.case.case_id) != session.network_context:
                 raise ContractViolation("SCOPING_NETWORK_CONTEXT_CHANGED")
 
         if self.parent is not None:
@@ -569,8 +576,9 @@ class _ScopingPass:
             new_material=bool(
                 new_spans
                 or new_evidence
-                or new_relations
-                or discoveries
+                or changed
+                or self.topology_refs
+                or self.lead_refs
             ),
         )
 
@@ -596,15 +604,21 @@ class _ScopingPass:
             assignment, host = self.parent
             host.authorize_turn(assignment)
 
-    def submit_discovery(
-        self, update: ScopingDiscoveryUpdate, delivered: Collection[str],
+    def submit_topology(
+        self, update: ScopingTopologyUpdate, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
-        return commit_discovery_update(
+        selection = self.relation_projection()
+        receipt = commit_topology_update(
             self.runner.session, update, access=self.child_access,
-            delivered_evidence=delivered, visible=self.relation_projection().discoveries,
-            devices=self.boundary_devices, permits=self.permits_observation,
+            delivered_evidence=delivered,
+            visible_refs=selection.citation_basis().keys(),
+            devices=frozenset(self.boundary_devices), permits=self.permits_observation,
             delegation_id=self.delegation_id,
         )
+        for key, refs in (("topology_refs", self.topology_refs), ("lead_refs", self.lead_refs)):
+            if isinstance(items := receipt.get(key), list):
+                refs.update(item for item in items if isinstance(item, str))
+        return receipt
 
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session
@@ -620,14 +634,10 @@ class _ScopingPass:
 
     def unresolved_needs(self) -> tuple[str, ...]:
         session = self.runner.session
-        resolved = {
-            row.content.get("need_ref") for row in self.relation_projection().discoveries
-            if row.kind == "NEED_ANSWER" and row.content.get("completeness") == "ANSWERED"
-        }
         outside = session.inventory.devices - self.boundary_devices
         return tuple(
             need.need_id for need in session.case_context.needs
-            if not need.terminal and need.need_id not in resolved
+            if not need.terminal
             and not any(hint.upper() in outside for hint in need.related_object_hints)
         )
 
@@ -651,7 +661,7 @@ class _ScopingPass:
             deadline=monotonic() + max(0, self.seconds()),
         ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
-    def relation_projection(self) -> RelationProjection:
+    def relation_projection(self) -> TopologySelection:
         return self.runner.projector.structural_projection(
             permitted=self.permits_observation, role_access=self.child_access,
             devices=frozenset(self.boundary_devices),
@@ -735,11 +745,9 @@ class _ScopingPass:
         }
         return self.runner.projector.pack(
             self.goal,
-            relation_refs=tuple(
-                row.relation_id
-                for row in session.network_context.relations
-                if row.relation_id not in self.initial_relations
-            ),
+            relation_refs=tuple(sorted(
+                self.topology_refs | (session.network_context.edges.keys() - self.initial_topology.keys())
+            )),
             evidence_refs=tuple(
                 row.evidence_id
                 for row in session.ledger.active_for_case(session.case.case_id)

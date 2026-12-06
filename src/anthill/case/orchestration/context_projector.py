@@ -1,7 +1,7 @@
 """Project the case and model-visible diagnosis context."""
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from time import monotonic
 
@@ -16,6 +16,7 @@ from anthill.case.orchestration.decision_admission import (
     mechanism_binding_current,
 )
 from anthill.case.orchestration.epistemic_state import (
+    topology_citation_pins,
     project_hypothesis_basis,
 )
 from anthill.case.orchestration.explanation_graph import (
@@ -65,7 +66,6 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
-    RelationApplicability,
     ScopingGoal,
     ScopingResult,
 )
@@ -74,10 +74,9 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
-from anthill.network.discovery_projection import visible_discoveries
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.relation_projection import RelationProjection, project_relations
+from anthill.network.topology_query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 
@@ -126,48 +125,29 @@ class DiagnosisContextProjector:
         permitted: Callable[[ObservationRecord], bool] | None = None,
         role_access: EvidenceAccess | None = None,
         devices: frozenset[str] | None = None,
-    ) -> RelationProjection:
+    ) -> TopologySelection:
         session = self.session
         inventories = ()
         if session.store is not None:
             with session.store.transaction(write=False) as tx:
                 inventories = tx.inventories(session.case.case_id)
         span_access = session.access if permitted is None else role_access
-        projection = project_relations(
-            view=session.network_context,
+        return select_topology(
+            topology=session.network_context,
             observations=session.committed_observations,
             ledger=session.ledger,
             epochs=session.epochs,
             capabilities=session.capabilities,
             inventories=inventories,
             permits=permitted or session.permits_relation_source,
-            devices=devices,
+            devices=devices if devices is not None else frozenset(
+                name for name in session.scope.observation_targets if session.case.task.can_read(name)
+            ),
             invalidations=session.ledger.invalidations,
-        )
-        if not session.network_context.discoveries:
-            return projection
-        allowed_devices = devices if devices is not None else session.scope.observation_targets
-        selection = dict(
-            config_epoch=session.epochs.config_epoch,
-            state_epoch=session.epochs.state_epoch,
-            active_evidence=session.active_evidence_ids(),
-            permits=permitted or session.permits_relation_source,
-            permits_span=span_access.permits_discovery_span if span_access else lambda _: False,
-            permits_window=span_access.permits_discovery_window if span_access else lambda *_: False,
-            devices=allowed_devices,
-        )
-        return replace(
-            projection,
-            discoveries=visible_discoveries(
-                session.network_context.discoveries, session.committed_observations, **selection,
-            ),
-            historical_discoveries=visible_discoveries(
-                session.network_context.discoveries, session.committed_observations,
-                historical=True, **selection,
-            ),
+            raw_material=span_access.topology_raw_observation if span_access else None,
         )
 
-    def read_relation_projection(self) -> RelationProjection:
+    def read_relation_projection(self) -> TopologySelection:
         session = self.session
         return self.structural_projection(
             devices=frozenset(device for device in session.scope.observation_targets if session.case.task.can_read(device)),
@@ -680,9 +660,8 @@ class DiagnosisContextProjector:
                 row["ref"], row["revision"], self.interpretation_source_is_current,
             )
         }
-        current_discovery_refs = {
-            record.ref for record in self.structural_projection().discoveries
-        } if session.network_context.discoveries else set()
+        structure = self.structural_projection().citation_basis() if session.network_context.nodes else {}
+        pins_by_hypothesis = topology_citation_pins(session.trace.events)
         hypotheses = []
         for row in summary.hypotheses:
             pins = dict(session.epistemic._hypotheses[row.ref].current.interpretation_revisions)
@@ -692,7 +671,8 @@ class DiagnosisContextProjector:
                     ref in current_claims
                     or ref in valid_findings
                     or ref in valid_evidence
-                    or ref in current_discovery_refs
+                    or (ref in structure
+                        and structure[ref] == pins_by_hypothesis.get(row.ref, {}).get(ref))
                     or (ref in interpretations and pins.get(ref) == interpretations[ref]["revision"])
                     or (ref.startswith("span:") and session.access is not None
                         and session.access.assessment_span_source(ref) is not None)
@@ -852,9 +832,7 @@ class DiagnosisContextProjector:
             else (self.scoping.result.evidence_refs if self.scoping.result else ())
         )
         if goal is None and self.scoping.result is not None:
-            relation_refs = (
-                *(row.relation_id for row in self.scoping.result.relations),
-            )
+            relation_refs = self.scoping.result.topology_refs
         if goal is not None:
             relation_refs = (*relation_refs, *goal.relation_refs)
         goal_hints = (
@@ -903,6 +881,26 @@ class DiagnosisContextProjector:
             active_hypotheses=() if goal else session.known_hypotheses,
         )
         projection_access = role_access if goal else session.access
+        scoped_observations = {
+            row.observation_id for row in observations
+            if (permitted or session.permits_relation_source)(row)
+        }
+
+        def context_material_visible(ref: str) -> bool:
+            if ref.startswith(("span:", "receipt:")):
+                return projection_access is not None and (
+                    projection_access.topology_raw_observation(ref) in scoped_observations
+                )
+            if ref.startswith(("obs:", "observation:")):
+                return ref.removeprefix("observation:") in scoped_observations
+            row = ledger.get(ref)
+            return (
+                row is not None and ref in active_ids
+                and source_observation_ids((row,)) <= scoped_observations
+                and row.version.config_epoch == session.epochs.config_epoch
+                and row.version.state_epoch == session.epochs.state_epoch
+            )
+
         boundary = {name.upper() for name in goal.boundary_devices} if goal else set()
         normalized_goal_hints = {hint.casefold() for hint in goal_hints}
         outside_boundary = session.inventory.devices - boundary
@@ -920,7 +918,7 @@ class DiagnosisContextProjector:
                 and not any(hint.upper() in outside_boundary for hint in need.related_object_hints)
             ),
             evidence_max_items=24 if goal is None else None,
-            relation_refs=relation_refs,
+            topology_refs=relation_refs,
             observation_refs=goal.observation_refs
             if goal
             else (self.scoping.result.observation_refs if self.scoping.result else ()),
@@ -963,6 +961,7 @@ class DiagnosisContextProjector:
             read_feedback=feedback,
             observations=observations,
             relation_projection=projection,
+            permitted_context_material=context_material_visible,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
             knowledge_slices=knowledge_slices,
@@ -984,12 +983,8 @@ class DiagnosisContextProjector:
             },
             focus=focus,
         )
-        answers = {
-            row.content.get("need_ref"): row.ref for row in projection.discoveries
-            if row.kind == "NEED_ANSWER" and row.content.get("completeness") == "ANSWERED"
-        }
         context_needs = result.context_needs
-        if goal is not None or answers:
+        if goal is not None:
             outside = session.inventory.devices - (scope or session.scope).observation_targets
             open_needs, resolved_needs, blocked_needs = [], [], []
             for need in (*context_needs.open, *context_needs.resolved, *context_needs.blocked):
@@ -997,12 +992,6 @@ class DiagnosisContextProjector:
                     continue
                 if need.status is ContextNeedStatus.RESOLVED:
                     resolved_needs.append(need)
-                elif need.need_id in answers:
-                    resolved_needs.append(need.model_copy(update={
-                        "status": ContextNeedStatus.RESOLVED,
-                        "resolution_refs": (answers[need.need_id],),
-                        "blocked_reason": "", "block_code": None,
-                    }))
                 elif need.status is not ContextNeedStatus.BLOCKED:
                     open_needs.append(need)
                 elif need.block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY:
@@ -1061,13 +1050,10 @@ class DiagnosisContextProjector:
                     "policy_allowed_operations": tuple(sorted(allowed)),
                 }),
             })
+        current_refs = projection.citation_basis()
         return result.model_copy(
             update={
                 "context_needs": context_needs,
-                "network_context": result.network_context.model_copy(update={
-                    "discoveries": projection.discoveries[-32:],
-                    "omitted_discoveries": max(0, len(projection.discoveries) - 32),
-                }),
                 "question": session.case.task.question,
                 "inventory_devices": tuple(visible_devices) if goal is None else (),
                 "omitted_inventory_devices": len(session.inventory.devices) - len(visible_devices) if goal is None else 0,
@@ -1142,33 +1128,13 @@ class DiagnosisContextProjector:
                 "scoping_result": (
                     self.scoping.result.model_copy(
                         update={
-                            "relations": tuple(
-                                row.relation
-                                for row in result.network_context.relevant_relations
-                                if row.relation.relation_id in relation_refs
-                                and row.applicability is RelationApplicability.CURRENT
+                            "topology_refs": tuple(
+                                ref for ref in self.scoping.result.topology_refs
+                                if ref in current_refs
                             ),
-                            # Objects are bounded by the committed Scoping snapshot, not
-                            # reconstructed from the separately filtered relation view.
-                            "discovered_objects": self.scoping.result.discovered_objects[:32],
-                            "omitted_discovered_objects": (
-                                self.scoping.result.omitted_discovered_objects
-                                + max(0, len(self.scoping.result.discovered_objects) - 32)
-                            ),
-                            "limitations": tuple(
-                                dict.fromkeys(
-                                    (
-                                        *self.scoping.result.limitations,
-                                        "SCOPING_HANDOFF_SOURCE: discovered objects are "
-                                        "Scoping snapshot leads; "
-                                        "references are indexes, not proof of raw content "
-                                        "delivered to diagnosis.",
-                                    )
-                                )
-                            ),
-                            "discovery_refs": tuple(
-                                row.ref for row in projection.discoveries
-                                if row.ref in self.scoping.result.discovery_refs
+                            "lead_refs": tuple(
+                                lead.id for lead in result.leads
+                                if lead.id in self.scoping.result.lead_refs
                             ),
                             "observation_refs": tuple(
                                 row.observation_id
@@ -1296,7 +1262,7 @@ class DiagnosisContextProjector:
                             ref
                             for chain in path.paths
                             for hop in chain.hops
-                            for ref in hop.record_refs
+                            for ref in hop.edge_refs
                         )
                     ),
                     "gaps": [gap.reason for gap in path.gaps],

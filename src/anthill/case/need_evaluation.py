@@ -3,7 +3,7 @@ r"""P2-C2 Context Need Evaluation：判断现有上下文是否足以回答一�
 **评估与提交分开**
 
 ```text
-ContextNeed + NetworkContextView + Evidence Ledger + 目标版本
+ContextNeed + TopologyPool + Evidence Ledger + 目标版本
         │  evaluate_context_need()      # 只读，不改任何记录
         ▼
 ContextNeedAssessment (SUFFICIENT / PARTIAL / INSUFFICIENT)
@@ -35,7 +35,7 @@ ContextNeedAssessment (SUFFICIENT / PARTIAL / INSUFFICIENT)
    只能让评估停在 `PARTIAL`。它们回答“谁说过什么”，不回答“网络现在是什么状态”。
    只有当需求本身就是“用户报告了什么”时，报告来源才可能足够——当前没有这种需求
    类型，因此本模块不提供该通道。
-2. **关系记录 ID 不是证据**：`NetworkRelation.relation_id` 是视图里的投影身份，
+2. **关系记录 ID 不是证据**：拓扑边 ID 指向当前结构，
    不能写进 `resolution_refs`。`supporting_refs` 只接受 Evidence Ledger 中真实存在、
    属于同一 Case、且当前有效的 `evidence_id`。一条关系的 `source_refs` 如果只是
    `observation:<oid>` 而没有对应证据记录，就只能算 `PARTIAL`。
@@ -131,13 +131,14 @@ from anthill.contracts.enums import CoverageCompleteness
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
-    NetworkRelation,
+    TopologyEdge,
+    TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
 from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.context import NetworkContextView
+from anthill.network.context import TopologyPool
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.verification.objects import validate_object
 
@@ -418,7 +419,7 @@ def resolve_answer_requirement(need: ContextNeed) -> NeedAnswerRequirement | Non
 def evaluate_context_need(
     need: ContextNeed,
     *,
-    network_view: NetworkContextView,
+    topology: TopologyPool,
     ledger: InMemoryEvidenceLedger,
     inventory: AttestedInventory | None = None,
     context: NeedEvaluationContext | None = None,
@@ -453,10 +454,10 @@ def evaluate_context_need(
     Raises:
         ContractViolation: 视图与需求不属于同一 Case（`CASE_MISMATCH`）。
     """
-    if need.case_id != network_view.case_id:
+    if need.case_id != topology.case_id:
         raise ContractViolation(
             f"CASE_MISMATCH: need {need.need_id} belongs to {need.case_id}, "
-            f"view belongs to {network_view.case_id}"
+            f"view belongs to {topology.case_id}"
         )
     target = context or NeedEvaluationContext()
     requirement = resolve_answer_requirement(need)
@@ -482,7 +483,7 @@ def evaluate_context_need(
 
     active = {record.evidence_id: record for record in ledger.active_for_case(need.case_id)}
 
-    candidates = _relevant_relations(need, network_view)
+    candidates = _relevant_relations(need, topology)
     if not candidates:
         return ContextNeedAssessment(
             need_id=need.need_id,
@@ -498,20 +499,20 @@ def evaluate_context_need(
     for relation in candidates:
         if relation.relation_type not in decisive:
             continue
-        version_issue = _version_issue(relation.version_anchor, target)
-        if version_issue is not None:
+        left, right = topology.endpoints(relation)
+        if not (_specific(left) and _specific(right)):
             continue
-        if requirement.requires_state_bearing and relation.origin not in _STATE_BEARING:
-            continue
-        if not (_specific(relation.source_object) and _specific(relation.target_object)):
-            continue
-        refs = _supporting_evidence(relation, active, target)
+        refs = tuple(dict.fromkeys(
+            ref for source in relation.sources
+            if not requirement.requires_state_bearing or source.origin in _STATE_BEARING
+            for ref in _supporting_evidence(relation, source, active, target)
+        ))
         if not refs:
             continue
         if relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE:
-            if not hints or not hints <= _identity_values(relation):
+            if not hints or not hints <= _identity_values(topology.endpoints(relation)):
                 continue
-            peer = relation.source_object.identity["peer"]
+            peer = left.identity["peer"]
             if _requires_complete_listing(need, hints, peer):
                 refs = tuple(
                     ref
@@ -528,7 +529,7 @@ def evaluate_context_need(
             reason=AssessmentReason.COVERED,
             supporting_refs=refs,
             considered_relation_ids=tuple(
-                candidate.relation_id for candidate in candidates
+                candidate.id for candidate in candidates
             ),
             detail=(
                 f"{relation.relation_type.value} is applicable and backed by "
@@ -539,14 +540,14 @@ def evaluate_context_need(
     reason = (
         AssessmentReason.INCOMPLETE_COVERAGE
         if incomplete_coverage
-        else _partial_reason(candidates, active, target)
+        else _partial_reason(candidates, topology, active, target)
     )
     return ContextNeedAssessment(
         need_id=need.need_id,
         kind=need.kind,
         coverage=NeedCoverage.PARTIAL,
         reason=reason,
-        considered_relation_ids=tuple(candidate.relation_id for candidate in candidates),
+        considered_relation_ids=tuple(candidate.id for candidate in candidates),
         detail=_partial_detail(need.kind, reason, len(candidates)),
     )
 
@@ -667,26 +668,26 @@ def _inventory_version_issue(
 
 
 def _relevant_relations(
-    need: ContextNeed, view: NetworkContextView
-) -> tuple[NetworkRelation, ...]:
+    need: ContextNeed, view: TopologyPool
+) -> tuple[TopologyEdge, ...]:
     r"""按类型与对象线索挑出相关关系；线索只做精确值匹配。"""
     allowed = _TYPE_RELEVANCE[need.kind]
     hints = {hint.casefold() for hint in need.related_object_hints}
-    relevant: list[NetworkRelation] = []
-    for relation in view.relations:
+    relevant: list[TopologyEdge] = []
+    for relation in view.edges.values():
         if relation.relation_type not in allowed:
             continue
-        if hints and not hints & _identity_values(relation):
+        if hints and not hints & _identity_values(view.endpoints(relation)):
             continue
         relevant.append(relation)
     return tuple(relevant)
 
 
-def _identity_values(relation: NetworkRelation) -> frozenset[str]:
+def _identity_values(endpoints: tuple[ObjectRef, ObjectRef]) -> frozenset[str]:
     r"""关系两端身份值的规范化集合；不补键，也不做别名归一化。"""
     values = {
         value.casefold()
-        for endpoint in (relation.source_object, relation.target_object)
+        for endpoint in endpoints
         for value in endpoint.identity.values()
     }
     return frozenset(values)
@@ -723,7 +724,8 @@ def _version_issue(
 
 
 def _supporting_evidence(
-    relation: NetworkRelation,
+    relation: TopologyEdge,
+    source: TopologySource,
     active: dict[str, EvidenceRecord],
     target: NeedEvaluationContext,
 ) -> tuple[str, ...]:
@@ -732,7 +734,7 @@ def _supporting_evidence(
     关系记录身份不参与：`relation_id` 是视图投影，不是可信材料。
     """
     refs: list[str] = []
-    for ref in relation.source_refs:
+    for ref in source.refs:
         record = active.get(ref)
         if record is None or (
             relation.relation_type is NetworkRelationType.PHYSICAL_LINK
@@ -756,31 +758,26 @@ def _specific(ref: ObjectRef) -> bool:
 
 
 def _partial_reason(
-    candidates: Sequence[NetworkRelation],
+    candidates: Sequence[TopologyEdge],
+    topology: TopologyPool,
     active: dict[str, EvidenceRecord],
     target: NeedEvaluationContext,
 ) -> AssessmentReason:
-    r"""选择最能解释“为什么还不够”的原因；版本问题优先于来源问题。"""
-    version_reasons = [
-        reason
-        for reason in (
-            _version_issue(relation.version_anchor, target)
-            for relation in candidates
-        )
-        if reason is not None
-    ]
-    if AssessmentReason.VERSION_MISMATCH in version_reasons:
+    sources = tuple(source for relation in candidates for source in relation.sources)
+    reasons = {
+        _version_issue(record.version, target)
+        for source in sources for ref in source.refs if (record := active.get(ref)) is not None
+    }
+    if AssessmentReason.VERSION_MISMATCH in reasons:
         return AssessmentReason.VERSION_MISMATCH
-    if AssessmentReason.VERSION_UNKNOWN in version_reasons:
+    if AssessmentReason.VERSION_UNKNOWN in reasons:
         return AssessmentReason.VERSION_UNKNOWN
-    if any(relation.origin not in _STATE_BEARING for relation in candidates):
+    if any(source.origin not in _STATE_BEARING for source in sources):
         return AssessmentReason.SOURCE_NOT_EVIDENCE
-    if any(
-        not (_specific(relation.source_object) and _specific(relation.target_object))
-        for relation in candidates
-    ):
+    if any(not all(map(_specific, topology.endpoints(relation))) for relation in candidates):
         return AssessmentReason.IDENTITY_INCOMPLETE
-    if any(not _supporting_evidence(relation, active, target) for relation in candidates):
+    if any(not any(_supporting_evidence(relation, source, active, target) for source in relation.sources)
+           for relation in candidates):
         return AssessmentReason.SOURCE_NOT_EVIDENCE
     return AssessmentReason.CONTEXT_NOT_DECISIVE
 

@@ -7,7 +7,7 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.evidence import VersionAnchor
+from anthill.contracts.relations import TopologySource
 from anthill.contracts.evidence_access import (
     InspectMaterialAction,
     ListObservationsAction,
@@ -19,10 +19,10 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.network import ReadScope
 from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.relations import NetworkRelation, RelationOrigin
+from anthill.contracts.relations import RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus
 from anthill.contracts.relations import RelationPremise as RelationPremise
-from anthill.contracts.scoping_discovery import DiscoveryUpdate
+from anthill.contracts.topology_update import TopologyUpdate
 
 
 class ScopingGoal(StrictModel):
@@ -50,8 +50,8 @@ class ScopingReturnResult(StrictModel):
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
-class ScopingDiscoveryUpdate(DiscoveryUpdate):
-    kind: Literal["SUBMIT_DISCOVERY_UPDATE"]
+class ScopingTopologyUpdate(TopologyUpdate):
+    kind: Literal["SUBMIT_TOPOLOGY_UPDATE"]
 
 
 class ScopingReadNetwork(StrictModel):
@@ -114,9 +114,9 @@ class ScopingResult(StrictModel):
     case_revision: int
     scope_revision: int
     path_result: PathResult | None = None
-    network_revision: int
     model_calls: int
-    discovery_refs: tuple[str, ...] = ()
+    topology_refs: tuple[str, ...] = ()
+    lead_refs: tuple[str, ...] = ()
     unresolved_need_refs: tuple[str, ...] = ()
     agent_sufficiency: Literal["SUFFICIENT", "PARTIAL"] | None = None
     physical_reads: int
@@ -126,10 +126,6 @@ class ScopingResult(StrictModel):
     scoping_raw_coverage: tuple[ScopingRawCoverage, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
-    relations: tuple[NetworkRelation, ...] = ()
-    discovered_objects: tuple[ObjectRef, ...] = ()
-    omitted_relations: int = 0
-    omitted_discovered_objects: int = 0
     summary: str | None = None
     unresolved: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
@@ -160,27 +156,27 @@ class RelationComposition(StrictModel):
         return self
 
 
-class RelationSource(StrictModel):
-    record_ref: str
+class TopologySupport(StrictModel):
+    edge_ref: str
     origin: RelationOrigin
     applicability: RelationApplicability
     reasons: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     alias_refs: tuple[str, ...] = ()
-    version_anchor: VersionAnchor | None = None
     declared_source_refs: tuple[str, ...] = ()
+    material_refs: tuple[str, ...] = ()
 
 
-class StructuralRelationGroup(StrictModel):
+class TopologyEdgeDetail(StrictModel):
+    id: str
     relation_type: str
     source_object: ObjectRef
     target_object: ObjectRef
-    sources: tuple[RelationSource, ...]
-    record_count: int
-    root_observation_count: int
-    current_root_observation_count: int
-    historical_count: int
+    attributes: dict[str, JsonValue] = Field(default_factory=dict)
+    attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
+    sources: tuple[TopologySupport, ...]
+    omitted_sources: int = 0
     conflicting_relation_refs: tuple[str, ...] = ()
     omitted_conflicts: int = 0
     compositions: tuple[RelationComposition, ...] = ()

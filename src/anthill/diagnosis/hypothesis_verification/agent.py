@@ -852,8 +852,7 @@ class HypothesisVerificationAgent:
                                 "outcome": report.outcome, "stop_reason": report.stop_reason,
                                 "summary": report.summary, "unresolved": report.unresolved,
                                 "limitations": report.limitations,
-                                "relation_refs": [row.relation_id for row in report.relations],
-                                "discovery_refs": report.discovery_refs,
+                                "topology_refs": report.topology_refs,
                                 "unresolved_need_refs": report.unresolved_need_refs,
                                 "observation_refs": report.observation_refs,
                             }

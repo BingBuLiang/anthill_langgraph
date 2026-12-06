@@ -35,7 +35,7 @@ from anthill.contracts.context_pack import (
     FindingSummary,
     HypothesisLineage,
     PackContextNeeds,
-    PackNetworkContext,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
 )
@@ -61,7 +61,7 @@ from anthill.network.capabilities import (
     BgpPeerStatusCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 
 _CASE = "case:hyp-lineage"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
@@ -201,7 +201,7 @@ def _pack(finding_summaries: tuple[FindingSummary, ...] = ()) -> ContextPack:
             candidate_domains=(),
         ),
         target_epochs=_EPOCHS,
-        network_context=PackNetworkContext(revision=0, relevant_relations=()),
+        topology=PackTopology(),
         context_needs=PackContextNeeds(revision=0),
         evidence_summary=(),
         finding_summary=finding_summaries,
@@ -244,7 +244,7 @@ def _materials(records: list[EvidenceRecord], findings=()) -> dict:
         case=case,
         scope=scope,
         context=context,
-        network_view=initial_network_context(_CASE),
+        network_view=TopologyPool(case_id=_CASE),
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,

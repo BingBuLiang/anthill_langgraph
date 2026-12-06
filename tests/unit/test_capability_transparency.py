@@ -32,8 +32,8 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
-    NetworkRelation,
-    NetworkRelationKind,
+    RelationInput,
+    TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
@@ -47,7 +47,7 @@ from anthill.network.capabilities import (
     BgpRouteCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 
 _CASE = "case:transparency"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
@@ -81,25 +81,17 @@ def _evidence(evidence_id: str, device: str) -> EvidenceRecord:
     )
 
 
-def _peer_relation() -> NetworkRelation:
-    return NetworkRelation(
-        relation_id="relation:peer",
-        case_id=_CASE,
-        kind=NetworkRelationKind.LOGICAL,
-        relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
-        source_object=ObjectRef(
+def _peer_relation() -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+               source_object=ObjectRef(
             object_type=ObjectType.BGP_PEER,
             identity={"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.2"},
         ),
-        target_object=_device("CE"),
-        origin=RelationOrigin.OBSERVATION_DERIVED,
-        source_refs=("ev:peer",),
-        version_anchor=VersionAnchor(
-            config_epoch="config:2",
-            state_epoch="state:2",
-            observed_at=datetime(2026, 11, 21, tzinfo=UTC),
-        ),
-    )
+               target_object=_device("CE"),
+               material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("ev:peer",)),
+           )
 
 
 def _need(need_id: str, device: str) -> ContextNeed:
@@ -119,10 +111,7 @@ def transparency_materials():
     record = _evidence("ev:peer", "CE")
     ledger = InMemoryEvidenceLedger()
     ledger.append_once(record)
-    view = register_relations(
-        initial_network_context(_CASE),
-        (_peer_relation(),),
-    ).view
+    view = TopologyPool(case_id=_CASE).ingest((_peer_relation(),))
     case = CaseRecord(
         case_id=_CASE,
         task=TaskContract(

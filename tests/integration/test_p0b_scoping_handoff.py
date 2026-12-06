@@ -3,9 +3,7 @@
 from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, RAW, Model, run
 from test_p4_a_2_vertical_slices import event_rows
 
-import anthill.case.orchestration.scoping_runner as scoping_runner
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
-from anthill.contracts.claims import ObjectRef
 
 
 async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeypatch, fake_docker):
@@ -69,31 +67,31 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
     assert not event_rows(result, "diagnosis_turn_rejected")
 
 
-async def test_handoff_preserves_bounded_snapshot_objects_without_relations(
-    tmp_path, monkeypatch, fake_docker,
-):
-    original = scoping_runner.build_scoping_result
-    objects = tuple(ObjectRef.model_validate({
-        "object_type": "DEVICE", "identity": {"device": f"LEAD-{i}"},
-    }) for i in range(35))
+async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, fake_docker):
+    def finish(payload):
+        [evidence] = payload["context_pack"]["evidence_summary"]
+        return {
+            "submit_topology_update": {"objects": [{
+                "object_type": "DEVICE", "identity": {"device": "CE"},
+                "attributes": {"protocol": "BGP"}, "basis_refs": [evidence["evidence_id"]],
+            }]},
+            "return_result": {
+                "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
+            },
+        }
 
-    def result_with_independent_objects(**kwargs):
-        result = original(**kwargs)
-        return result.model_copy(update={"discovered_objects": objects})
-
-    monkeypatch.setattr(scoping_runner, "build_scoping_result", result_with_independent_objects)
-    model = Model([{"read_network": BGP_READ}, {"return_result": {
-        "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
-    }}])
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
-    scoping = model.first_gda["context_pack"]["scoping_result"]
-    assert scoping["discovered_objects"] == [obj.model_dump(mode="json") for obj in objects[:32]]
-    assert scoping["omitted_discovered_objects"] == 3
+    model = Model([{"read_network": BGP_READ}, finish])
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
+    pack = model.first_gda["context_pack"]
+    scoping = pack["scoping_result"]
+    [node] = [row for row in pack["topology"]["nodes"] if row["object"]["object_type"] == "DEVICE"]
+    assert node["id"] in scoping["topology_refs"]
+    assert node["attributes"] == {"protocol": "BGP"}
+    assert not {"relations", "discovered_objects", "suggested_next_steps"} & scoping.keys()
     assert scoping["summary"] == "A peer lead was observed."
     assert scoping["unresolved"] == ["Peer identity"]
-    assert not scoping.get("suggested_next_steps")
-    assert "references are indexes" in scoping["limitations"][-1]
-    assert event_rows(result, "scoping_result")
+    with store.transaction(write=False) as tx:
+        assert node["id"] in tx.topology(result.case_id).nodes
 
 
 async def test_scoping_raw_automatically_delivered_before_general_citation(

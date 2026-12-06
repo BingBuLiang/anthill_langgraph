@@ -73,8 +73,8 @@ from anthill.network.capabilities import (
     READ_BGP_ROUTE,
     CapabilityRegistry,
 )
-from anthill.network.context import NetworkContextView
-from anthill.network.relation_projection import RelationProjection
+from anthill.network.context import TopologyPool
+from anthill.network.topology_query import TopologySelection
 
 
 def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
@@ -156,7 +156,7 @@ class DiagnosisSession:
     case: CaseRecord
     scope: InvestigationScope
     case_context: CaseContext
-    network_context: NetworkContextView
+    network_context: TopologyPool
     capabilities: CapabilityRegistry
     epochs: ContextEpochs
     ledger: InMemoryEvidenceLedger
@@ -201,7 +201,7 @@ class DiagnosisSession:
     delivered_question_basis: set[str] = field(default_factory=set)
     delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
     delivered_claims: set[str] = field(default_factory=set)
-    delivered_structure: set[str] = field(default_factory=set)
+    delivered_structure: dict[str, dict] = field(default_factory=dict)
     verification_handoff_windows: dict[tuple[str, int, int | None], str] = field(
         default_factory=dict
     )
@@ -260,7 +260,7 @@ class DiagnosisSession:
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         availability: Callable[[BudgetResource], int] | None = None,
-        relations: Callable[[], RelationProjection] | None = None,
+        relations: Callable[[], TopologySelection] | None = None,
         query_path: _QueryPath | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         project_route_captures: bool = False,

@@ -22,7 +22,7 @@ from anthill.network.environment import LabEnvironment
 
 
 @pytest.mark.parametrize("first_update", ["mixed", "deferred"])
-async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkeypatch, first_update):
+async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatch, first_update):
     """Exercise the scoped wire, confirmed receipts, SQLite, and GDA handoff together."""
     short_command, long_command = "display vrrp verbose", "display vlan"
     short = (
@@ -91,7 +91,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
             return tools_reply("abstain", {"reason": "The upstream dependency remains unresolved."})
 
         scoping += 1
-        schema_bytes = len(json.dumps(tools["submit_discovery_update"], separators=(",", ":")).encode())
+        schema_bytes = len(json.dumps(tools["submit_topology_update"], separators=(",", ":")).encode())
         assert 5000 <= schema_bytes <= 9000
         if scoping == 1:
             assert not physical
@@ -122,7 +122,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
             assert feedback["undelivered_ranges"] == [[2313, 3668]]
             evidence.update(short_window)
             return tools_reply(
-                "submit_discovery_update",
+                "submit_topology_update",
                 {
                     "objects": [
                         proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11"),
@@ -159,38 +159,48 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
             )
         assert scoping == 3 and payload["phase"] == "CLOSING" and payload["remaining_raw_bytes"] == 0
         assert payload["remaining_evidence_accesses"] == 0
-        assert set(tools) == {"submit_discovery_update", "return_result"}
+        assert set(tools) == {"submit_topology_update", "return_result"}
         receipt = tool_results["call-0"]
-        assert receipt["status"] == ("PARTIAL" if first_update == "mixed" else "NEEDS_CORRECTION")
-        assert receipt["deferred"][0]["missing_keys"] == ["family"]
+        assert receipt["status"].lower() == "rejected"
+        assert "family" in str(receipt["feedback"])
         assert tool_results["call-1"]["status"] == "REJECTED"
+        with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
+            assert not tx.topology("case:p01").nodes
         repair = {"objects": [
-            proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
+            proposal("vr32", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
             {**proposal("device", "DEVICE", device="EDGE"), "basis_refs": [long_source]},
         ], "context_need_updates": [{
             "kind": "PHYSICAL_ADJACENCY", "question": "What is the physical uplink?",
         }]}
         if first_update == "mixed":
-            assert receipt["deferred"][1]["blocked_by"] == ["unclear"]
-            repair["relations"] = [
-                {
-                    "source": "unclear",
-                    "target": receipt["refs"]["interface"],
-                    "relation_type": "VRRP_INSTANCE_ON_INTERFACE",
-                    "basis_refs": [
-                        evidence["observation_id"]
-                    ],
-                }
+            repair["objects"] += [
+                proposal("interface", "INTERFACE", name="Vlanif31"),
+                proposal("vr31", "VRRP_INSTANCE", interface="Vlanif31", vrid="7", family="ipv4"),
             ]
-        return tools_reply("submit_discovery_update", repair, ("return_result", {}))
+            repair["relations"] = [{
+                "source": "vr31", "target": "interface",
+                "relation_type": "VRRP_INSTANCE_ON_INTERFACE", "basis_refs": [evidence["observation_id"]],
+            }]
+        return tools_reply("submit_topology_update", repair, ("return_result", {}))
+
+    failures = []
+
+    def checked_provider(request):
+        try:
+            return provider(request)
+        except Exception as exc:
+            failures.append(exc)
+            raise
 
     result, store = await run_case(
-        tmp_path, monkeypatch, provider, devices=("EDGE",), operations={READ_CLI},
+        tmp_path, monkeypatch, checked_provider, devices=("EDGE",), operations={READ_CLI},
         initial_scoping=InitialScopingLimits(
             max_reads=2, max_turns=3, max_raw_bytes=2530, max_no_progress=1, max_accesses=2,
         ),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
+    if failures:
+        raise failures[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert physical == [short_command, long_command]
     [handoff] = events(result, "scoping_result")
@@ -201,17 +211,19 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         _, runtime_budget = tx.budget(result.case_id, "VERIFICATION")
         assert runtime_budget.used[BudgetResource.NETWORK_READ] == 2
         assert runtime_budget.reservations == {}
-        view = tx.network_view(result.case_id)
-        instances = {(row.objects[0].identity["vrid"], row.objects[0].identity["family"])
-                     for row in view.discoveries if row.kind == "OBJECT"
-                     and row.objects[0].object_type == "VRRP_INSTANCE"}
+        graph = tx.topology(result.case_id)
+        instances = {(node.object.identity["vrid"], node.object.identity["family"])
+                     for node in graph.nodes.values() if node.object.object_type == "VRRP_INSTANCE"}
         assert instances == ({("7", "ipv4"), ("11", "ipv6")} if first_update == "mixed" else {("11", "ipv6")})
-        assert all(obj.identity["device"] == "EDGE" for row in view.discoveries for obj in row.objects)
-        assert view.revision == (2 if first_update == "mixed" else 1)
-        [device] = [row for row in view.discoveries if row.objects[0].object_type == "DEVICE"]
+        assert all(node.object.identity["device"] == "EDGE" for node in graph.nodes.values())
+        assert len(graph.edges) == int(first_update == "mixed")
+        [device] = [node for node in graph.nodes.values() if node.object.object_type == "DEVICE"]
         [source] = device.sources
-        assert source.ref == long_source and source.stream == "stdout"
-        assert source.delivered_ranges == ((0, 2313),)
+        [receipt_ref] = source.refs
+        [window] = [row for row in events(result, "evidence_window_delivered")
+                    if row["receipt_id"] == receipt_ref.removeprefix("receipt:")]
+        assert window["observation_id"] == long_source and window["stream"] == "stdout"
+        assert (window["start_byte"], window["end_byte"]) == (0, 2313)
         assert tx.context(result.case_id).open_needs
         assert not tx.spans(result.case_id)
         assert not tx.findings(result.case_id)
@@ -331,7 +343,7 @@ async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
         assert scoping <= 2
         if scoping == 1:
             return httpx.Response(503, json={"error": {"message": "temporary fixture failure"}})
-        return tools_reply("submit_discovery_update", {})
+        return tools_reply("submit_topology_update", {})
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI},
@@ -344,7 +356,7 @@ async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fail_write", [False, "sqlite", "budget"])
-async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, monkeypatch, fail_write):
+async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monkeypatch, fail_write):
     """Keep independently sourced same-name interfaces and hand them to GDA."""
     scoping_requests = []
     scoping_request_bytes = []
@@ -352,7 +364,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
     windows = {}
     delta = {}
     state = {"write_failed": False}
-    write = DomainTransaction.append_topology_discoveries
+    write = DomainTransaction.replace_topology
     current_epistemic = DiagnosisContextProjector.current_epistemic
     original_replay = runtime_fixture._fake_docker
 
@@ -377,16 +389,16 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
 
     monkeypatch.setattr(DiagnosisContextProjector, "current_epistemic", deny_scoping_causal_projection)
 
-    def fail_once(tx, *args, **kwargs):
-        write(tx, *args, **kwargs)
-        if not state["write_failed"]:
+    def fail_once(tx, before, after):
+        write(tx, before, after)
+        if after.edges and not state["write_failed"]:
             state["write_failed"] = True
             if fail_write == "budget":
                 raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED at objects[0].basis_refs[0]")
-            raise OperationalError("injected failure after discovery INSERT")
+            raise OperationalError("injected failure after topology write")
 
     if fail_write:
-        monkeypatch.setattr(DomainTransaction, "append_topology_discoveries", fail_once)
+        monkeypatch.setattr(DomainTransaction, "replace_topology", fail_once)
 
     def provider(request):
         wire = json.loads(request.content)
@@ -401,12 +413,12 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             pack = payload["context_pack"]
             handoff = pack["scoping_result"]
             assert handoff["outcome"] == "PARTIAL" and handoff["stop_reason"] == "SCOPING_MODEL_TURN_LIMIT"
-            assert len(handoff["discovery_refs"]) == 11 and handoff["unresolved_need_refs"]
-            assert {row["ref"] for row in pack["network_context"]["discoveries"]} == set(
-                handoff["discovery_refs"]
+            assert len(handoff["topology_refs"]) == 3 and handoff["unresolved_need_refs"]
+            assert {row["id"] for row in (*pack["topology"]["nodes"], *pack["topology"]["edges"])} == set(
+                handoff["topology_refs"]
             )
             assert len(payload["evidence_working_set"]) == 2
-            assert pack["network_context"]["relevant_relations"] == []
+            assert len(pack["leads"]) == 1
             return tools_reply("abstain", {"reason": "The far-end dependency remains unverified."})
 
         scoping_requests.append(wire)
@@ -421,7 +433,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         turn = len(scoping_requests)
         if turn == 4 and not fail_write:
             assert payload["phase"] == "CLOSING"
-            return tools_reply("submit_discovery_update", {})
+            return tools_reply("submit_topology_update", {})
         if turn <= 2:
             return tools_reply("read_cli", {
                 "device": "CE" if turn == 1 else "ISP",
@@ -446,26 +458,11 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                             "basis_refs": [
                                 window["observation_id"]
                             ],
-                            "attributes": [
-                                {
-                                    "name": "address",
-                                    "value": addresses[device]["address"],
-                                    "modality": "CONFIGURED",
-                                    "derivation": "EXTRACTED",
-                                },
-                                {
-                                    "name": "mtu",
-                                    "value": addresses[device]["configuredMtu"],
-                                    "modality": "CONFIGURED",
-                                    "derivation": "EXTRACTED",
-                                },
-                                {
-                                    "name": "mtu",
-                                    "value": addresses[device]["operationalMtu"],
-                                    "modality": "OPERATIONAL",
-                                    "derivation": "EXTRACTED",
-                                },
-                            ],
+                            "attributes": {
+                                "address": addresses[device]["address"],
+                                "configured_mtu": addresses[device]["configuredMtu"],
+                                "operational_mtu": addresses[device]["operationalMtu"],
+                            },
                         }
                         for device, window in windows.items()
                     ],
@@ -480,7 +477,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                             ],
                         }
                     ],
-                    "candidates": [
+                    "leads": [
                         {
                             "ref": "dependency",
                             "object_refs": ["CE", "ISP"],
@@ -492,12 +489,6 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                                 window["observation_id"]
                                 for window in windows.values()
                             ],
-                        }
-                    ],
-                    "leads": [
-                        {
-                            "discovery_refs": ["dependency"],
-                            "statement": "Check the dependency with far-end material.",
                         }
                     ],
                     "context_need_updates": [
@@ -514,8 +505,8 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             )
         else:
             assert fail_write and turn in {4, 5}
-            expected = "DISCOVERY_SOURCE_OBJECT_MISMATCH" if turn == 4 else (
-                "ARCHIVE_SCAN_BYTES_EXHAUSTED" if fail_write == "budget" else "DISCOVERY_COMMIT_REJECTED"
+            expected = "TOPOLOGY_SOURCE_SCOPE_MISMATCH" if turn == 4 else (
+                "ARCHIVE_SCAN_BYTES_EXHAUSTED" if fail_write == "budget" else "TOPOLOGY_COMMIT_REJECTED"
             )
             issue = payload["admission_feedback"]
             assert issue["code"] == expected
@@ -528,7 +519,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                 assert all(row["status"].lower() == "executed" for row in rejected[1:])
             else:
                 assert len(rejected) == 1
-            assert not payload["context_pack"]["network_context"].get("discoveries")
+            assert not payload["context_pack"]["topology"].get("nodes")
         # Place cognition last on the wire. The Host commits it before either lookup.
         state["scoping_finished"] = not fail_write or turn == 5
         proposed = delta
@@ -546,12 +537,12 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             }
         if fail_write and turn == 3:
             return tools_reply("query_topology", {"mode": "GET_RELATIONS"},
-                               ("submit_discovery_update", proposed))
+                               ("submit_topology_update", proposed))
         if fail_write and turn >= 4:
-            return tools_reply("submit_discovery_update", proposed)
+            return tools_reply("submit_topology_update", proposed)
         return tools_reply("query_topology", {"mode": "GET_RELATIONS"},
                            ("inspect_evidence", {"request": {"operation": "list_observations"}}),
-                           ("submit_discovery_update", proposed))
+                           ("submit_topology_update", proposed))
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
@@ -561,12 +552,11 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    [commit] = events(result, "scoping_discovery_committed")
-    assert commit["network_revision"] == 1
+    [commit] = events(result, "scoping_topology_committed")
     assert set(commit["refs"]) == {"CE", "ISP", "dependency", "need"}
     assert len(set(commit["refs"].values())) == 4
-    assert commit["refs"]["CE"].startswith("obj:")
-    assert commit["refs"]["ISP"].startswith("obj:")
+    assert commit["refs"]["CE"].startswith("topology:node:")
+    assert commit["refs"]["ISP"].startswith("topology:node:")
     final_invocation = events(result, "scoping_result")[0]["delegation_id"] + (
         ":5" if fail_write else ":3"
     )
@@ -582,20 +572,17 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
     )
     assert events(result, "topology_delivered")
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
-        view = tx.network_view(result.case_id)
-        assert not view.relations
-        assert len(view.discoveries) == 11
-        assert {row.objects[0].identity["device"] for row in view.discoveries if row.kind == "ATTRIBUTE"} == {
-            "CE", "ISP",
-        }
+        graph = tx.topology(result.case_id)
+        assert len(graph.nodes) == 2 and len(graph.edges) == 1
         assert len(tx.observations(result.case_id)) == 2
         assert {
-            (row.objects[0].identity["device"], row.content["modality"], row.content["value"])
-            for row in view.discoveries if row.kind == "ATTRIBUTE" and row.content["name"] == "mtu"
-        } == {
-            ("CE", "CONFIGURED", 1500), ("CE", "OPERATIONAL", 1400),
-            ("ISP", "CONFIGURED", 1500), ("ISP", "OPERATIONAL", 1450),
-        }
+            (node.object.identity["device"], node.attributes["configured_mtu"], node.attributes["operational_mtu"])
+            for node in graph.nodes.values()
+        } == {("CE", 1500, 1400), ("ISP", 1500, 1450)}
+        assert all(
+            base[0].refs[0].startswith("receipt:") for node in graph.nodes.values()
+            for base in node.attribute_sources.values()
+        )
         assert tx.context(result.case_id).open_needs
         assert not tx.findings(result.case_id)
         assert tx.budget(result.case_id, "VERIFICATION")[1].used[BudgetResource.NETWORK_READ] == 2
@@ -612,8 +599,8 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         "scoping_requests": scoping_requests,
         "scoping_request_bytes": scoping_request_bytes,
         "gda_requests": gda_requests,
-        "commits": events(result, "scoping_discovery_committed"),
-        "discoveries": [row.model_dump(mode="json") for row in view.discoveries],
+        "commits": events(result, "scoping_topology_committed"),
+        "topology": graph.model_dump(mode="json"),
         "scoping_result": events(result, "scoping_result"),
         "delivery": deliveries,
         "dispatch": events(result, "evidence_working_set_dispatched"),
@@ -621,12 +608,8 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
     }, ensure_ascii=False, indent=2))
 
 
-@pytest.mark.parametrize("invalid", ["future-source", "unbound-object", "unsupported-absence"])
-async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, monkeypatch, invalid):
-    """A versioned discovery can inform a hypothesis without supporting a causal claim."""
+async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_path, monkeypatch):
     scoping = general = 0
-    requests = []
-    first_delta = {}
     refs = {}
 
     def provider(request):
@@ -635,9 +618,9 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
         messages = wire["messages"]
         if "tools" not in wire:
             return completion(content=SCOPING)
-        requests.append(wire)
         payload = json.loads(messages[-1]["content"])
         pack = payload["context_pack"]
+        replies = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
         if messages[0]["content"].startswith("# Scoping Agent"):
             scoping += 1
             if scoping == 1:
@@ -645,200 +628,82 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
                     "device": "CE", "operation": "READ_BGP_PEER_STATUS",
                     "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Observe peer state",
                 })
-            if scoping == 2:
+            if scoping in {2, 3}:
                 peer_list = next(row for row in pack["evidence_summary"] if row["fact"].get("peers"))
                 refs["evidence"] = peer_list["evidence_id"]
-                first_delta.update(
-                    {
-                        "objects": [
-                            {
-                                "ref": "peer",
-                                "basis_refs": [refs["evidence"]],
-                                "object_type": "BGP_PEER",
-                                "identity": {
-                                    "device": "CE",
-                                    "vrf": "default",
-                                    "afi_safi": "ipv4",
-                                    "peer": "192.0.2.6",
-                                },
-                            }
-                        ],
-                        "candidates": [
-                            {
-                                "ref": "candidate",
-                                "statement": "The local list identifies 192.0.2.6.",
-                                "object_refs": ["peer"],
-                                "basis_refs": [refs["evidence"]],
-                            },
-                            {
-                                "ref": "absence",
-                                "statement": (
-                                    "The inventory lists no second peer in this VRF and family."
-                                ),
-                                "polarity": "SCOPED_ABSENCE",
-                                "coverage_domain": peer_list["coverage"]["domain"],
-                                "object_refs": ["peer"],
-                                "basis_refs": [refs["evidence"]],
-                            },
-                            {
-                                "statement": "The list does not say which peer supplied the route.",
-                                "polarity": "NOT_OBSERVED",
-                                "object_refs": ["peer"],
-                                "basis_refs": [refs["evidence"]],
-                            },
-                            {
-                                "statement": "The reported session is not down.",
-                                "polarity": "EXPLICIT_NEGATION",
-                                "object_refs": ["peer"],
-                                "basis_refs": [refs["evidence"]],
-                            },
-                        ],
-                        "leads": [
-                            {
-                                "ref": "peer-lead",
-                                "statement": "Investigate the peer's route dependencies.",
-                                "object_refs": ["peer"],
-                                "basis_refs": [refs["evidence"]],
-                            }
-                        ],
-                        "context_need_updates": [
-                            {
-                                "ref": "need",
-                                "kind": "LOGICAL_RELATION",
-                                "question": "Which peer supplies this route?",
-                                "purpose": "Find the upstream dependency.",
-                                "object_refs": ["peer"],
-                                "related_symptom_indices": [0],
-                            },
-                            {
-                                "ref": "inventory-need",
-                                "kind": "PROTOCOL_CONTEXT",
-                                "question": "Which peer is reported?",
-                                "purpose": "Identify the adjacent session.",
-                                "object_refs": ["peer"],
-                                "related_symptom_indices": [0],
-                            },
-                            {
-                                "need_ref": "inventory-need",
-                                "discovery_refs": ["candidate"],
-                                "answer": "The observed peer is 192.0.2.6.",
-                                "completeness": "ANSWERED",
-                            },
-                        ],
-                    }
-                )
-                return tools_reply("submit_discovery_update", first_delta)
-            replies = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
-            if scoping == 3:
-                refs.update(replies[-1]["refs"])
-                assert refs["inventory-need"] in {
-                    row["need_id"] for row in pack["context_needs"]["open"]
-                }
-                [answer] = [row for row in pack["network_context"]["discoveries"]
-                            if row["kind"] == "NEED_ANSWER"]
-                assert answer["content"]["completeness"] == "PARTIAL"
-                assert {"SCOPED_ABSENCE", "NOT_OBSERVED", "EXPLICIT_NEGATION"} <= {
-                    row["content"].get("polarity") for row in pack["network_context"]["discoveries"]
-                    if row["kind"] == "CANDIDATE"
-                }
-                return tools_reply("submit_discovery_update", first_delta)
-            if scoping == 4:
-                assert replies[-1]["status"] == "NO_CHANGE"
-                candidate = {
-                    "statement": "No backup path appears in the current material.",
-                    "object_refs": [refs["peer"]],
-                    "basis_refs": [refs["evidence"]],
-                }
-                if invalid == "future-source":
-                    candidate["basis_refs"] = ["obs:not-yet-collected"]
-                elif invalid == "unbound-object":
-                    candidate["object_refs"] = ["missing"]
-                else:
-                    candidate["polarity"] = "SCOPED_ABSENCE"
-                    candidate["coverage_domain"] = "routing-path-inventory"
-                return tools_reply("submit_discovery_update", {"candidates": [candidate]},
-                                   ("query_topology", {"mode": "LIST_DEVICES"}))
-            if scoping == 5:
-                assert payload["admission_feedback"]["code"] == {
-                    "future-source": "DISCOVERY_SOURCE_UNAVAILABLE",
-                    "unbound-object": "DISCOVERY_OBJECT_REF_UNAVAILABLE",
-                    "unsupported-absence": "DISCOVERY_ABSENCE_REQUIRES_SEMANTIC_COVERAGE",
-                }[invalid]
-                assert replies[-1]["status"].lower() == "executed"
-                return tools_reply("submit_discovery_update", {
-                    "candidates": [{
-                        "ref": "replacement",
-                        "statement": "Peer adjacency is known; source of the route is open.",
-                        "object_refs": [refs["peer"]], "basis_refs": [refs["evidence"]],
-                        "revises": refs["candidate"],
-                        "revision_reason": "A neighbor listing does not establish route provenance.",
-                    }, {
-                        "statement": "Withdraw the inventory absence assertion.",
-                        "object_refs": [refs["peer"]], "basis_refs": [refs["evidence"]],
-                        "revises": refs["absence"],
-                        "revision_reason": "The assignment only needs the observed peer.",
-                        "withdraw": True,
+                [parser_edge] = pack["topology"]["edges"]
+                if scoping == 2:
+                    assert parser_edge["sources"][0]["origin"] == "OBSERVATION_DERIVED"
+                    refs["parser_edge"] = parser_edge["id"]
+                [device] = [item for item in pack["topology"]["nodes"]
+                            if item["object"]["object_type"] == "DEVICE"]
+                if scoping == 3:
+                    refs.update(replies[-1]["refs"])
+                return tools_reply("submit_topology_update", {
+                    "objects": [{
+                        "ref": "peer", "basis_refs": [refs["evidence"]], "object_type": "BGP_PEER",
+                        "identity": {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6"},
+                        "attributes": {"oper_status": "Established"},
+                    }],
+                    "relations": [{
+                        "ref": "binding", "source": "peer", "target": device["id"],
+                        "relation_type": "BGP_PEER_ON_DEVICE", "basis_refs": [refs["evidence"]],
+                    }],
+                    "leads": [{
+                        "ref": "lead", "statement": "Check the peer's upstream dependencies.",
+                        "object_refs": ["peer"], "basis_refs": [refs["evidence"]],
                     }],
                     "context_need_updates": [{
-                        "need_ref": refs["need"], "discovery_refs": ["replacement"],
-                        "answer": "The peer is known. The selected route source remains unknown.",
-                        "completeness": "PARTIAL",
+                        "ref": "need", "kind": "PROTOCOL_CONTEXT", "question": "Which route is received?",
+                        "object_refs": ["peer"],
+                    }, {
+                        "ref": "peer-need", "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
+                        "question": "Which peer is observed on CE?",
+                        "object_refs": ["peer"],
                     }],
                 })
-            refs.update(replies[-1]["refs"])
-            visible = {row["ref"] for row in pack["network_context"]["discoveries"]}
-            assert refs["candidate"] not in visible and refs["absence"] not in visible
-            assert refs["inventory-need"] in {
-                row["need_id"] for row in pack["context_needs"]["open"]
-            }
-            return tools_reply("return_result", {"unresolved": ["Route source"]})
+            if scoping == 4:
+                assert not replies[-1]["topology_refs"] and replies[-1]["refs"]["peer"] == refs["peer"]
+                assert refs["binding"] == refs["parser_edge"]
+                return tools_reply("submit_topology_update", {
+                    "close_leads": [refs["lead"]],
+                    "context_need_updates": [{
+                        "need_ref": refs["need"], "topology_refs": [refs["peer"]],
+                        "answer": "The peer is known. The upstream route remains open.",
+                        "completeness": "PARTIAL",
+                    }, {
+                        "need_ref": refs["peer-need"], "topology_refs": [refs["binding"]],
+                        "answer": "The normalized local observation lists peer 192.0.2.6.",
+                        "completeness": "ANSWERED",
+                    }],
+                }, ("return_result", {"unresolved": ["Upstream route"]}))
+            pytest.fail("unexpected Scoping turn")
 
         general += 1
         if general == 1:
-            assert pack["network_context"]["relevant_relations"]
-            assert any(
-                row["ref"] == refs["replacement"] for row in pack["network_context"]["discoveries"]
-            )
+            assert any(node["id"] == refs["peer"] for node in pack["topology"]["nodes"])
+            assert any(lead["id"] == refs["lead"] and lead["status"] == "CLOSED" for lead in pack["leads"])
+            [need] = [row for row in pack["context_needs"]["open"] if row["need_id"] == refs["need"]]
+            assert need["answer_refs"] == [refs["evidence"]]
+            [resolved] = [row for row in pack["context_needs"]["resolved"] if row["need_id"] == refs["peer-need"]]
+            assert resolved["resolution_refs"] == [refs["evidence"]]
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": "local:upstream", "mechanism": "The peer session may be down.",
+                "ref": "local:upstream", "mechanism": "The peer session may be unavailable.",
                 "rationale": "Check whether the session is available to carry routes.",
-                "basis_refs": [refs["replacement"]],
+                "basis_refs": [refs["peer"]],
             }]})
         [hypothesis] = pack["epistemic_state"]["hypotheses"]
-        assert hypothesis["basis_refs"] == [refs["replacement"]]
+        assert hypothesis["basis_refs"] == [refs["peer"]]
         if general == 2:
-            return tools_reply(
-                "submit_reasoning_update",
-                {
-                    "hypotheses": [
-                        {
-                            "ref": hypothesis["ref"],
-                            "evidence_assessment": "SUPPORTED",
-                            "supports": [
-                                {
-                                    "meaning": "A discovery was recorded.",
-                                    "basis_ids": [refs["replacement"]],
-                                }
-                            ],
-                        }
-                    ]
-                },
-            )
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "ref": hypothesis["ref"],
+                "supports": [{"meaning": "A peer was recorded.", "basis_ids": [refs["peer"]]}],
+            }]})
         if general == 3:
             assert "NO_DIRECTIONAL_BASIS" in json.dumps(payload["admission_feedback"])
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": hypothesis["ref"], "evidence_assessment": "REFUTED",
-                "conflicts": [{"meaning": "The current neighbor listing reports Established.",
-                               "basis_ids": [refs["evidence"]]}],
-            }]})
-        assert hypothesis["evidence_assessment"] == "REFUTED"
-        if general == 4:
-            return tools_reply("query_topology", {
-                "mode": "GET_RELATION_DETAIL", "relation_ref": refs["peer-lead"],
-            })
-        [lead] = pack["evidence_access_feedback"]["discoveries"]
-        assert lead["ref"] == refs["peer-lead"] and lead["current"] is True
-        return tools_reply("abstain", {"reason": "Route provenance requires independent evidence."})
+            return tools_reply("query_topology", {"mode": "GET_NODE", "node_ref": refs["peer"]})
+        assert pack["evidence_access_feedback"]["node"]["id"] == refs["peer"]
+        return tools_reply("abstain", {"reason": "Independent route evidence is required."})
 
     failures = []
 
@@ -861,45 +726,47 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
     if failures:
         raise failures[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert (scoping, general) == (6, 5)
-    commits = events(result, "scoping_discovery_committed")
-    assert len(commits) == 2 and commits[1]["network_revision"] == commits[0]["network_revision"] + 1
-    [handoff] = events(result, "scoping_result")
-    assert refs["need"] in handoff["unresolved_need_refs"]
-    assert handoff["physical_reads"] == 1
+    assert (scoping, general) == (4, 4)
+    assert len(events(result, "scoping_topology_committed")) == 2
+    [accepted] = [row for row in events(result, "diagnosis_turn") if row.get("structure_basis")]
+    [frozen] = accepted["structure_basis"].values()
+    assert frozen[refs["peer"]]["attributes"] == {"oper_status": "Established"}
     with store.transaction(write=False) as tx:
-        view = tx.network_view(result.case_id)
-        assert len(view.discoveries) == 10
-        successor = next(row for row in view.discoveries if row.ref == refs["replacement"])
-        assert successor.revises == refs["candidate"]
-        assert any(row.ref == successor.revises for row in view.discoveries)
-        assert any(row.withdrawn and row.revises == refs["absence"] for row in view.discoveries)
+        graph = tx.topology(result.case_id)
+        assert set(graph.edges) == {refs["parser_edge"]}
+        assert {source.origin for source in graph.edges[refs["parser_edge"]].sources} == {
+            "OBSERVATION_DERIVED", "AGENT_PROPOSED",
+        }
+        assert tx.context(result.case_id).leads[0].status == "CLOSED"
+        assert tx.context(result.case_id).need(refs["peer-need"]).status == "RESOLVED"
         [observation] = tx.observations(result.case_id)
     epochs = ContextEpochs(
-        config_epoch=observation.payload["config_epoch"],
-        state_epoch=observation.payload["state_epoch"],
+        config_epoch=observation.payload["config_epoch"], state_epoch=observation.payload["state_epoch"],
     )
     restarted = VerificationCaseApplication(
         environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
                                    docker_cli="/unavailable-device-transport"),
         domain_store=SQLiteDomainStore(store.path), allow_model_raw_output=True,
     )
-    current = await restarted.recover_diagnosis(result.case_id, current_epochs=epochs)
-    stale = await restarted.recover_diagnosis(
-        result.case_id, current_epochs=epochs.model_copy(update={"state_epoch": "new-epoch"}),
-    )
-    assert current["current_epistemic"]["epistemic_state"]["hypotheses"][0]["basis_refs"] == [
-        successor.ref,
-    ]
-    assert stale["current_epistemic"]["epistemic_state"]["hypotheses"][0]["basis_refs"] == []
-    (tmp_path / "normalized-proof.json").write_text(json.dumps({
-        "requests": requests, "commits": commits, "handoff": handoff,
-        "discoveries": [row.model_dump(mode="json") for row in view.discoveries],
-    }, ensure_ascii=False, indent=2))
+
+    async def recovered_basis(accepted_epochs):
+        recovered = await restarted.recover_diagnosis(result.case_id, current_epochs=accepted_epochs)
+        [hypothesis] = recovered["current_epistemic"]["epistemic_state"]["hypotheses"]
+        return hypothesis["basis_refs"]
+
+    assert await recovered_basis(epochs) == [refs["peer"]]
+    assert await recovered_basis(epochs.model_copy(update={"state_epoch": "new-epoch"})) == []
+    changed = graph.model_copy(deep=True)
+    peer = changed.nodes[refs["peer"]]
+    changed.nodes[peer.id] = peer.model_copy(update={"attributes": {"oper_status": "Idle"}})
+    with store.transaction() as tx:
+        tx.replace_topology(graph, changed)
+    assert await recovered_basis(epochs) == []
+    assert frozen[refs["peer"]]["attributes"] == {"oper_status": "Established"}
 
 
 @pytest.mark.parametrize("fault", ["retry-503", "cancel"])
-async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
+async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
     from asyncio import CancelledError
 
     scoping = 0
@@ -934,8 +801,8 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
             "basis_refs": [window["observation_id"]],
         }]}
         if fault == "cancel":
-            return tools_reply("submit_discovery_update", update)
-        return tools_reply("submit_discovery_update", update, ("return_result", {
+            return tools_reply("submit_topology_update", update)
+        return tools_reply("submit_topology_update", update, ("return_result", {
             "unresolved": ["Which downstream path uses the interface?"],
         }))
 
@@ -948,7 +815,7 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
             await run_case(tmp_path, monkeypatch, provider, **options)
         store = SQLiteDomainStore(tmp_path / "p01.db")
         with store.transaction(write=False) as tx:
-            assert len(tx.network_view("case:p01").discoveries) == 1
+            assert len(tx.topology("case:p01").nodes) == 1
             assert len(tx.observations("case:p01")) == 1
             trace = tx.diagnosis_events("case:p01")
         assert any(row["kind"] == "scoping_interrupted" for row in trace)
@@ -968,7 +835,7 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
     (tmp_path / "transport-proof.json").write_text(json.dumps({
         "fault": fault, "requests": captured,
         "trace": [row for row in trace if row["kind"] in {
-            "scoping_interrupted", "scoping_discovery_committed", "scoping_result",
+            "scoping_interrupted", "scoping_topology_committed", "scoping_result",
             "evidence_window_delivered", "evidence_working_set_dispatched", "llm_finished",
         }],
     }, ensure_ascii=False, indent=2))
@@ -980,12 +847,11 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
     ("undeclared", "relations[0].source"),
     ("undelivered-observation", "objects[0].basis_refs[0]"),
     ("bare-raw-evidence", "objects[0].basis_refs[0]"),
-    ("old-exact-quote", "objects[0].basis_refs"),
-    ("object-as-record", "leads[0].discovery_refs[0]"),
-    ("missing-lead-basis", "leads[0].basis_refs"),
+    ("old-exact-quote", "objects[0].basis_refs[0]"),
+    ("obsolete-lead-field", "leads[0].<extra>"),
     ("expired-local-alias", "leads[0].object_refs"),
     ("wrong-relation-endpoint", "relations[0]"),
-    ("open-world-absence", "candidates[0]"),
+    ("open-world-absence", "<extra>"),
     ("bad_envelope", None),
 ])
 async def test_invalid_alias_and_independent_cli_on_native_wire(
@@ -1038,13 +904,11 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
                     "source": "missing", "target": "o1", "relation_type": "PHYSICAL_LINK",
                     "basis_refs": item["basis_refs"],
                 }]}
-            elif defect in {"object-as-record", "missing-lead-basis", "expired-local-alias"}:
+            elif defect in {"obsolete-lead-field", "expired-local-alias"}:
                 lead = {"statement": "Check the local attachment."}
                 update = {"objects": [dict(item, ref="o1")], "leads": [lead]}
-                if defect == "object-as-record":
+                if defect == "obsolete-lead-field":
                     lead["discovery_refs"] = ["o1"]
-                elif defect == "missing-lead-basis":
-                    lead["object_refs"] = ["o1"]
                 else:
                     update.pop("objects")
                     lead.update(object_refs=["o1"], basis_refs=item["basis_refs"])
@@ -1065,7 +929,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
                     "polarity": "SCOPED_ABSENCE", "coverage_domain": "attachments:CE",
                 }]}
             name = "unknown_read" if invalid_envelope else "read_cli"
-            return tools_reply("submit_discovery_update", update,
+            return tools_reply("submit_topology_update", update,
                                (name, {**command, "device": "ISP"}))
         results = {
             row["tool_call_id"]: json.loads(row["content"])
@@ -1081,7 +945,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
     )
     assert result.status is CaseStatus.ABSTAINED and scoping == 3
     with store.transaction(write=False) as tx:
-        assert not tx.network_view(result.case_id).discoveries
+        assert not tx.topology(result.case_id).nodes and not tx.topology(result.case_id).edges
         assert not tx.spans(result.case_id)
         observations = tx.observations(result.case_id)
         assert {row.device for row in observations} == (
@@ -1090,23 +954,14 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
         assert all(row.raw_output_refs for row in observations)
     if not invalid_envelope:
         rejected = results["call-0"]
-        if defect == "old-exact-quote":
+        if defect in {"old-exact-quote", "obsolete-lead-field", "open-world-absence"}:
             assert rejected["code"] == "INVALID_TOOL_ARGUMENTS"
             assert rejected["detail"][0]["field_path"] == error_path
         else:
             assert rejected["feedback"]["field_path"] == error_path
         assert results["call-1"]["status"] == "executed"
         if defect in {"undelivered-observation", "bare-raw-evidence"}:
-            assert results["call-0"]["feedback"]["code"] == "DISCOVERY_SOURCE_UNAVAILABLE"
-        if defect == "object-as-record":
-            assert rejected["feedback"]["invalid_refs"] == ["o1"]
-            assert "put it in object_refs and supply basis_refs" in rejected["feedback"]["next_step"]
-        if defect == "missing-lead-basis":
-            assert "Supply basis_refs" in rejected["feedback"]["reason"]
-        if defect == "expired-local-alias":
-            assert "object alias declared in this update" in rejected["feedback"]["reason"]
+            assert rejected["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
         if defect == "wrong-relation-endpoint":
             assert "INTERFACE <-> INTERFACE" in rejected["feedback"]["reason"]
-            assert "Received DEVICE, INTERFACE" in rejected["feedback"]["reason"]
-        if defect == "open-world-absence":
-            assert rejected["feedback"]["code"] == "DISCOVERY_ABSENCE_REQUIRES_SEMANTIC_COVERAGE"
+        assert not events(result, "scoping_topology_committed")

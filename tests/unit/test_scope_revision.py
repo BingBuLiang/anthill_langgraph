@@ -30,7 +30,7 @@ from anthill.contracts.scopes import (
     ScopePrior,
     ScopeReadiness,
 )
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 from anthill.network.derivation import relations_from_reported_context
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
@@ -250,11 +250,11 @@ def test_a_new_network_relation_does_not_touch_scope_or_candidate_domains() -> N
         reported_context=task.reported_context,
         known_devices=_NODES,
     )
-    view = register_relations(initial_network_context(scope.case_id), derivation.relations).view
+    view = TopologyPool(case_id=scope.case_id).ingest(derivation.relations)
 
     # 关系只是网络上下文：它不会自己变成调查方向，也不会产生新的范围版本。
     assert len(derivation.relations) == 1
-    assert view.revision == 1
+    assert len(view.edges) == 1
     assert scope.revision == 0
     # Φ₀ 只有内置播种给的方向；这条拓扑提示没有增补任何领域。
     assert {proposal.domain for proposal in scope.candidate_domains} == set(_SEEDED_DOMAINS)

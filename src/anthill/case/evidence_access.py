@@ -41,7 +41,7 @@ from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
-from anthill.network.relation_projection import RelationProjection, object_within_devices
+from anthill.network.topology_query import TopologySelection, object_within_devices
 from anthill.network.route_projection import (
     LOC_RIB_PROJECTION_VERSION,
     PEER_PROJECTION_VERSION,
@@ -110,7 +110,7 @@ class EvidenceAccess:
         allow_text: bool, budget: BudgetLedger, trace: DiagnosisTrace, epochs: ContextEpochs,
         remaining_seconds: Callable[[], float],
         persist_budget: Callable[[DomainTransaction], None],
-        relations: Callable[[], RelationProjection] | None = None,
+        relations: Callable[[], TopologySelection] | None = None,
         path_query: Callable[[PathGoal | None], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
@@ -507,40 +507,60 @@ class EvidenceAccess:
             ],
         }
 
-    def permits_discovery_window(self, observation_id: str, digest: str) -> bool:
+    def permits_topology_window(self, observation_id: str, digest: str) -> bool:
         try:
-            _, raw = self._discovery_capture(observation_id)
+            _, raw = self._topology_capture(observation_id)
             return raw.digest == digest
         except _ACCESS_ERRORS:
             return False
 
-    def permits_discovery_span(self, span_id: str) -> bool:
+    def permits_topology_span(self, span_id: str) -> bool:
         span = self.visible_span(span_id)
-        return span is not None and span.stream == "stdout" and self.permits_discovery_window(
+        return span is not None and span.stream == "stdout" and self.permits_topology_window(
             span.observation_id, span.blob_digest,
         )
 
-    def _discovery_capture(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+    def _topology_capture(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
         if not self.allow_text:
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
         row, raw = self._raw_ref(observation_id, "stdout")
+        if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL":
+            raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
         with self.store.transaction(write=False) as tx:
             if tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli"):
                 raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
         self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
         return row, raw
 
-    def discovery_delivery(
-        self, observation_id: str,
-    ) -> tuple[RawOutputRef, tuple[tuple[int, int], ...]]:
-        """Bind confirmed stdout coverage using delivery metadata only."""
-        row, raw = self._discovery_capture(observation_id)
-        coverage, _ = self._receipt_coverage(row, raw, (0, raw.captured_bytes))
-        ranges = self.merge_ranges([
-            (start, end) for start, end, identity in coverage
-            if identity in self._substantive_receipts
-        ])
-        return raw, tuple((start, end) for start, end in ranges)
+    def topology_raw_observation(self, ref: str) -> str | None:
+        """Resolve a current archived source using existing spans and delivery events."""
+        if ref.startswith("span:"):
+            span = self.visible_span(ref)
+            return span.observation_id if span and self.permits_topology_span(ref) else None
+        if ref.startswith("receipt:"):
+            identity = ref.removeprefix("receipt:")
+            for item in reversed(self.trace.events):
+                if item.get("kind") != "evidence_window_delivered":
+                    continue
+                row = item["payload"]
+                if row.get("receipt_id") != identity or not row.get("substantive"):
+                    continue
+                observation, digest = row.get("observation_id"), row.get("blob_digest")
+                if (
+                    isinstance(observation, str) and isinstance(digest, str)
+                    and row.get("stream") == "stdout" and self.permits_topology_window(observation, digest)
+                ):
+                    return observation
+                return None
+        if ref.startswith("ev:"):
+            try:
+                evidence, root, active = self._resolve_pool_evidence(ref)
+            except _ACCESS_ERRORS:
+                return None
+            digest = evidence.fact.get("archive_digest")
+            if active and isinstance(digest, str) and self.permits_topology_window(root.observation_id, digest):
+                return root.observation_id
+        return None
 
     def quote_span(self, anchor: EvidenceQuote, field: str) -> EvidenceSpan:
         """Locate a unique byte-exact excerpt in this receiver's confirmed intervals."""
@@ -1838,65 +1858,43 @@ class EvidenceAccess:
                 "interpretation": "Structural relationships only. Forwarding requires separate evidence.",
                 "path_result": path.model_dump(mode="json", exclude_defaults=True),
             }
+        selection = self.relations()
         if query.mode == "LIST_DEVICES":
-            rows = sorted({device} if device else devices)
+            rows = [
+                node.model_dump(mode="json", include={"id", "object"})
+                for node in selection.nodes if node.object.object_type.value == "DEVICE"
+                and (not device or node.object.identity.get("device") == device)
+            ]
             return {
                 "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
             }
-        projection = self.relations()
-        groups = projection.topology_groups(
+        if query.mode == "GET_NODE":
+            node = next((item for item in selection.nodes if item.id == query.node_ref), None)
+            return {
+                "mode": query.mode, "coverage": coverage,
+                "node": node.model_dump(mode="json") if node else None,
+                "gap": None if node else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            }
+        rows = selection.select_edges(
             mode=query.mode, device=device,
             relation_type=query.relation_type.upper() if query.relation_type else None,
-            historical=query.include_historical, offset=offset, relation_ref=query.relation_ref,
+            offset=offset, edge_ref=query.relation_ref,
         )
-        if query.relation_ref:
-            more = bool(groups and (
-                groups[0].record_count > offset + 4 or groups[0].omitted_conflicts
-                or groups[0].omitted_compositions
-            ))
-            page_size = 4
-        else:
-            more = len(groups) > 12
-            page_size = 12
-        discovery_rows = (
-            projection.historical_discoveries if query.include_historical else projection.discoveries
+        more = (
+            bool(rows and any((rows[0].omitted_sources, rows[0].omitted_conflicts, rows[0].omitted_compositions)))
+            if query.relation_ref else len(rows) > 12
         )
-        if query.relation_ref:
-            discoveries = [row for row in discovery_rows if row.ref == query.relation_ref]
-        elif query.mode in {"GET_RELATIONS", "GET_DEPENDENCIES", "GET_NEIGHBORS"}:
-            discoveries = [
-                row for row in discovery_rows
-                if (not device or any(obj.identity.get("device") == device for obj in row.objects))
-                and (not query.relation_type
-                     or row.content.get("relation_type") == query.relation_type.upper())
-                and (query.mode != "GET_NEIGHBORS" or row.content.get("relation_type") in {
-                    "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
-                })
-            ]
-        else:
-            discoveries = []
-        more = more or len(discoveries) > offset + page_size
-        current_refs = {row.ref for row in projection.discoveries}
+        page_size = 4 if query.relation_ref else 12
         return {
             "mode": query.mode,
             "coverage": coverage,
-            "gap": None if groups or discoveries else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
-            "relations": [
-                {
-                    **group.model_dump(mode="json", exclude_defaults=True),
-                    "direction": (
-                        ("DIRECTED" if spec.directed else "UNDIRECTED")
-                        if (spec := RELATION_SPECS.get(group.relation_type)) is not None
-                        else "PROPOSED_SOURCE_TO_TARGET"
-                    ),
-                }
-                for group in groups[:12]
+            "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            "edges": [
+                {**row.model_dump(mode="json", exclude_defaults=True),
+                 "direction": "DIRECTED" if RELATION_SPECS[row.relation_type].directed else "UNDIRECTED"}
+                for row in rows[:12]
             ],
-            **({"discoveries": [
-                {**row.model_dump(mode="json"), "current": row.ref in current_refs}
-                for row in discoveries[offset:offset + page_size]
-            ]} if discoveries else {}),
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
         }
 
@@ -2127,7 +2125,7 @@ class EvidenceAccess:
             if "path_result" in details:
                 path = PathResult.model_validate(details["path_result"])
                 path_relation_refs: list[JsonValue] = list(dict.fromkeys(
-                    ref for chain in path.paths for hop in chain.hops for ref in hop.record_refs
+                    ref for chain in path.paths for hop in chain.hops for ref in hop.edge_refs
                 ))
                 path_gaps: list[JsonValue] = [gap.reason for gap in path.gaps]
                 event.update(

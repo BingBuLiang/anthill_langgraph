@@ -48,7 +48,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     FactSummary,
 )
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 
 _CASE = "case:t06"
 _EPOCHS = ContextEpochs(config_epoch="config:1", state_epoch="state:1")
@@ -155,7 +155,7 @@ def _materials(
             observation_targets=frozenset({"CE"}),
         ),
         context=CaseContext(case_id=_CASE),
-        network_view=initial_network_context(_CASE),
+        network_view=TopologyPool(case_id=_CASE),
         ledger=ledger,
         capabilities=capabilities,
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 4}),

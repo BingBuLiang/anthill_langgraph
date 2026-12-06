@@ -96,7 +96,7 @@ from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, Skil
 from anthill.network.capabilities import (
     CapabilityRegistry,
 )
-from anthill.network.context import NetworkContextView
+from anthill.network.context import TopologyPool
 from anthill.network.gateway import GatekeepingReadGateway
 
 
@@ -105,7 +105,7 @@ async def run_diagnosis(
     case: CaseRecord,
     scope: InvestigationScope,
     case_context: CaseContext,
-    network_context: NetworkContextView,
+    network_context: TopologyPool,
     capabilities: CapabilityRegistry,
     epochs: ContextEpochs,
     ledger: InMemoryEvidenceLedger,

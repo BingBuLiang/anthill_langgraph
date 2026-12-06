@@ -12,7 +12,7 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 
 _CASE = "case:p4a0r"
 _NOW = datetime(2026, 11, 27, tzinfo=UTC)
@@ -53,7 +53,7 @@ def _pack_inputs() -> dict[str, object]:
         "case": case,
         "scope": scope,
         "context": CaseContext(case_id=_CASE),
-        "network_view": initial_network_context(_CASE),
+        "network_view": TopologyPool(case_id=_CASE),
         "ledger": InMemoryEvidenceLedger(),
         "capabilities": CapabilityRegistry(()),
         "budget": BudgetLedger(limits={BudgetResource.NETWORK_READ: 5}),

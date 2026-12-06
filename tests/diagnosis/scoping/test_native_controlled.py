@@ -18,7 +18,7 @@ from anthill.contracts.context_pack import (
     EpochMatch,
     EvidenceSummary,
     PackContextNeeds,
-    PackNetworkContext,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
 )
@@ -58,7 +58,7 @@ def context(*, evidence=False, operations=None):
             readiness_detail="", observation_targets=("CE",), fault_search_targets=("CE",),
             frontier_targets=(), protocol_domains=(), candidate_domains=()),
         target_epochs=ContextEpochs(config_epoch="config:1", state_epoch="state:1"),
-        network_context=PackNetworkContext(revision=0, relevant_relations=()),
+        topology=PackTopology(),
         context_needs=PackContextNeeds(revision=0), evidence_summary=summary, finding_summary=(),
         available_capabilities=(), budget_stage="VERIFICATION", remaining_budget={},
         authorized_investigation={"network_read_operations_by_device": operations if operations is not None else {"CE": [OP]}},
@@ -80,21 +80,23 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 
 
-def test_scoping_view_deduplicates_only_exact_single_source_relations():
-    relation = {"relation_id": "rel:1", "relation_type": "LINK", "source_object": {"device": "CE"}, "target_object": {"device": "ISP"}, "origin": "OBSERVED"}
-    identical = {"relation_type": "LINK", "source_object": {"device": "CE"}, "target_object": {"device": "ISP"}, "sources": [{"record_ref": "rel:1", "reasons": ["current"]}]}
-    different = {**identical, "target_object": {"device": "OTHER"}}
-    multiple = {**identical, "sources": [{"record_ref": "rel:1"}, {"record_ref": "candidate:1"}]}
-    class FakeContext:
-        def model_dump(self, **kwargs):
-            import copy
-            return copy.deepcopy({"network_context": {"relevant_relations": [{"relation": relation}], "relation_groups": [identical, different, multiple]}})
-    view = _scoping_context_view(FakeContext())
-    network = view["network_context"]
-    assert network["relevant_relations"][0]["relation"] == relation
-    assert network["relation_groups"][0] == {"sources": identical["sources"]}
-    assert network["relation_groups"][1] == different
-    assert network["relation_groups"][2] == multiple
+def test_scoping_view_keeps_one_edge_with_multiple_sources():
+    from anthill.contracts.claims import ObjectRef
+    from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
+
+    left, right = (ObjectRef(object_type="INTERFACE", identity={"device": dev, "name": "eth0"})
+                   for dev in ("CE", "ISP"))
+    edge = TopologyEdgeDetail(
+        id="topology:edge:fixture", relation_type="PHYSICAL_LINK",
+        source_object=left, target_object=right,
+        sources=tuple(TopologySupport(
+            edge_ref="topology:edge:fixture", origin=origin, applicability="CURRENT",
+            material_refs=(ref,),
+        ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
+    )
+    pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
+    [visible] = _scoping_context_view(pack)["topology"]["edges"]
+    assert visible == edge.model_dump(mode="json", exclude_defaults=True)
 
 
 class ScriptedNativeModel:
@@ -150,7 +152,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
                 arguments = json.dumps(READ) if sibling == "read_network" else "{}"
                 return {"role": "assistant", "tool_calls": [
                     {"type": "function", "id": "bad", "function": {
-                        "name": "submit_discovery_update", "arguments": '{"objects": [],}'}},
+                        "name": "submit_topology_update", "arguments": '{"objects": [],}'}},
                     {"type": "function", "id": "sibling", "function": {
                         "name": sibling, "arguments": arguments}},
                 ]}
@@ -158,7 +160,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
             assert payload["admission_feedback"]["code"] == "json_invalid"
             if sibling == "return_result":
                 assert payload["phase"] == "CLOSING"
-                assert tool_names(tools) == {"submit_discovery_update", "return_result"}
+                assert tool_names(tools) == {"submit_topology_update", "return_result"}
             return {"role": "assistant", "tool_calls": [
                 {"type": "function", "id": "done", "function": {
                     "name": "return_result", "arguments": "{}"}},
@@ -180,7 +182,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
     if sibling == "read_network":
         assert seen == ["CE"] and results["sibling"]["status"] == "EXECUTED"
     else:
-        assert not seen and results["sibling"]["code"] == "DISCOVERY_CORRECTION_REQUIRED"
+        assert not seen and results["sibling"]["code"] == "TOPOLOGY_CORRECTION_REQUIRED"
 
 
 async def test_invalid_result_does_not_start_closing_after_context_expires():

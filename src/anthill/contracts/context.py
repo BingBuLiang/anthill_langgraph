@@ -60,11 +60,12 @@ CaseContext.needs                       # 唯一权威：状态 / 版本 / 解�
 """
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.scopes import ContextNeedKind, NeedAnswerTarget
 
 
@@ -189,6 +190,8 @@ class ContextNeed(StrictModel):
     status: ContextNeedStatus = ContextNeedStatus.PENDING
     revision: int = Field(default=0, ge=0)
     resolution_refs: tuple[str, ...] = ()
+    answer_summary: str | None = None
+    answer_refs: tuple[str, ...] = ()
     blocked_reason: str = ""
     block_code: ContextBlockReason | None = None
     superseded_by: str | None = None
@@ -256,12 +259,20 @@ class ContextNeed(StrictModel):
         return self.status in (ContextNeedStatus.RESOLVED, ContextNeedStatus.SUPERSEDED)
 
 
+class CaseLead(StrictModel):
+    id: str
+    statement: str = Field(min_length=1, max_length=600)
+    objects: tuple[ObjectRef, ...] = ()
+    basis_refs: tuple[str, ...] = ()
+    status: Literal["OPEN", "CLOSED"] = "OPEN"
+
+
 class CaseContext(StrictModel):
     r"""一个 Case 的上下文需求集合 $N_t=(\mathrm{id},\nu,\{n_i\})$，Case 级权威记录。
 
     **它不保存什么**
 
-    - 不保存网络事实：物理 / 逻辑 / 配置依赖关系属于 Network Context（P2-B）；
+    - 不保存网络事实：物理 / 逻辑 / 配置依赖关系属于 Topology Pool；
     - 不保存诊断结论：Need 被回答不等于故障被定位；
     - 不保存 Scope 字段：范围仍是 `InvestigationScope`，两者靠 `source_refs` 关联。
 
@@ -284,10 +295,13 @@ class CaseContext(StrictModel):
     case_id: str = Field(min_length=1)
     revision: int = Field(default=0, ge=0)
     needs: tuple[ContextNeed, ...] = ()
+    leads: tuple[CaseLead, ...] = ()
 
     @model_validator(mode="after")
     def single_authoritative_record(self) -> Self:
         r"""身份唯一、同 Case、活跃问题唯一（见类文档不变量 1–4）。"""
+        if len({lead.id for lead in self.leads}) != len(self.leads):
+            raise ValueError("Case Lead ids must be unique")
         ids = [need.need_id for need in self.needs]
         if len(set(ids)) != len(ids):
             raise ValueError("context need ids must be unique")

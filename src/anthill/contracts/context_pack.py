@@ -9,7 +9,7 @@ from pydantic import Field, JsonValue, StringConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import AtomicClaim
-from anthill.contracts.context import ContextNeed
+from anthill.contracts.context import CaseLead, ContextNeed
 from anthill.contracts.enums import (
     BudgetResource,
     EvidenceOrigin,
@@ -25,10 +25,9 @@ from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.relations import NetworkRelation
+from anthill.contracts.relations import TopologyNode
 from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
-from anthill.contracts.scoping import RelationApplicability, ScopingResult, StructuralRelationGroup
-from anthill.contracts.scoping_discovery import DiscoveryRecord
+from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -41,7 +40,7 @@ class ContextPackFocus(StrictModel):
     # 请求按证据 ID 投影**已提交**证据的明细（如被裁剪的 prefix-list 条目 /
     # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
     evidence_detail_ids: tuple[FocusRef, ...] = ()
-    relation_refs: tuple[FocusRef, ...] = ()
+    topology_refs: tuple[FocusRef, ...] = ()
     observation_refs: tuple[FocusRef, ...] = ()
     max_items: int = Field(default=12, ge=1, le=100)
     evidence_max_items: int | None = Field(default=None, ge=1, le=100)
@@ -84,21 +83,11 @@ class PackScope(StrictModel):
     omitted_candidate_domains: int = 0
 
 
-class RelationSummary(StrictModel):
-    relation: NetworkRelation
-    epoch_match: EpochMatch
-    applicability: RelationApplicability | None = None
-
-
-class PackNetworkContext(StrictModel):
-    revision: int
-    relevant_relations: tuple[RelationSummary, ...]
-    omitted: int = 0
-    relation_groups: tuple[StructuralRelationGroup, ...] = ()
-    omitted_groups: int = 0
-    omitted_relevant_conflict_groups: int = 0
-    discoveries: tuple[DiscoveryRecord, ...] = ()
-    omitted_discoveries: int = 0
+class PackTopology(StrictModel):
+    nodes: tuple[TopologyNode, ...] = ()
+    edges: tuple[TopologyEdgeDetail, ...] = ()
+    omitted_nodes: int = 0
+    omitted_edges: int = 0
 
 
 class PackContextNeeds(StrictModel):
@@ -492,7 +481,8 @@ class ContextPack(StrictModel):
     task_constraints: PackTaskConstraints
     investigation_scope: PackScope
     target_epochs: ContextEpochs
-    network_context: PackNetworkContext
+    topology: PackTopology
+    leads: tuple[CaseLead, ...] = ()
     context_needs: PackContextNeeds
     protocol_knowledge: tuple[PackProtocolKnowledge, ...] = ()
     r"""范围已确立协议域的结构化知识投影（供辅助 Agent 消费）。

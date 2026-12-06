@@ -99,7 +99,7 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "submit_discovery_update" in instructions
+    assert "submit_topology_update" in instructions
     assert "incident-level attribution" in instructions
     assert "VLAN membership, physical adjacency and end-to-end forwarding" in instructions
     for leaked_detail in (
@@ -143,7 +143,7 @@ async def test_scoping_scope_interpretation_and_investigation_have_distinct_inst
     await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
     packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
     assert "unresolved_constraint_quotes" in captured[0]
-    assert "submit_discovery_update" not in captured[0]
+    assert "submit_topology_update" not in captured[0]
     assert captured[1] == packaged
 
 

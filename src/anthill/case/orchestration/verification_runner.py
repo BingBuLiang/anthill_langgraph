@@ -122,11 +122,10 @@ from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
     READ_IP_ROUTE,
 )
-from anthill.network.context import register_relations
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
-from anthill.network.relation_projection import RelationProjection
+from anthill.network.topology_query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.verification.predicates import build_first_registry
 
@@ -1007,7 +1006,7 @@ class _VerificationAssignmentSession:
             formal_requested=self.call.requested_operation is not None,
             discovery_available=(
                 self.runner.scoping_runner is not None
-                and bool(self.executable_read_targets() or self.verifier_relations().groups)
+                and bool(self.executable_read_targets() or self.verifier_relations().edges)
             ),
             evidence_available=self.verifier_access is not None,
         )
@@ -1188,7 +1187,7 @@ class _VerificationAssignmentSession:
             return True
         if not self.verifier_access or not resources.get("EVIDENCE_ACCESS", 0):
             return False
-        if self.verifier_relations().groups:
+        if self.verifier_relations().edges:
             return True
         scan_budget = resources.get("ARCHIVE_SCAN_BYTES", 0)
         if not resources.get("MODEL_RAW_BYTES", 0) or not scan_budget:
@@ -1827,7 +1826,7 @@ class _VerificationAssignmentSession:
             deadline=monotonic() + max(0, self.verifier_seconds()),
         ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
-    def verifier_relations(self) -> RelationProjection:
+    def verifier_relations(self) -> TopologySelection:
         return self.runner.projector.structural_projection(
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
@@ -1880,6 +1879,17 @@ class _VerificationAssignmentSession:
                     ),
                 }
             )
+        scoped_observations = {row.observation_id for row in self.visible_rows()}
+
+        def permitted_context_material(ref: str) -> bool:
+            if ref.startswith(("span:", "receipt:")):
+                return self.verifier_access is not None and (
+                    self.verifier_access.topology_raw_observation(ref) in scoped_observations
+                )
+            if ref.startswith(("obs:", "observation:")):
+                return ref.removeprefix("observation:") in scoped_observations
+            return material.get(ref) is not None
+
         result = build_context_pack(
             case=session.case,
             scope=self.assignment.granted_scope,
@@ -1893,6 +1903,7 @@ class _VerificationAssignmentSession:
             findings=applicable_pairs,
             observations=self.visible_rows(),
             relation_projection=self.verifier_relations(),
+            permitted_context_material=permitted_context_material,
             read_feedback=feedback,
             skill_catalog=catalog,
             omitted_skills=omitted_catalog,
@@ -2449,11 +2460,8 @@ class _VerificationAssignmentSession:
                 | {ref for row in checkpoint.cognition for ref in row.field_basis_refs if ref.startswith("span:")}
             )
         self.persist_formal_material(tx)
-        tx.register_relations(
-            session.case.case_id,
-            self.assembly.host.relations,
-            expected_revision=tx.network_view(session.case.case_id).revision,
-        )
+        topology = tx.topology(session.case.case_id)
+        tx.replace_topology(topology, topology.ingest(self.assembly.host.relations))
         for finding in self.assembly.findings.all():
             tx.append_finding(session.case.case_id, finding)
         checkpoint.validate_commit(tx, report)
@@ -2583,9 +2591,7 @@ class _VerificationAssignmentSession:
             row for row in rows if row.observation_id not in committed_ids
         )
         session.archive_failed |= any(row.raw_archive_status == "FAILED" for row in rows)
-        session.network_context = register_relations(
-            session.network_context, self.assembly.host.relations
-        ).view
+        session.network_context = session.network_context.ingest(self.assembly.host.relations)
         pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
         for ref in report.current_finding_refs:
             claim = self.assembly.host.claim_for_finding(ref)

@@ -391,23 +391,22 @@ _BASE_TOOLS = {
 # Allowed native selectors, including optional filters, and required selectors by mode.
 _TOPOLOGY_SELECTORS = {
     "LIST_DEVICES": (("device", "cursor"), ()),
-    "GET_RELATIONS": (("device", "relation_type", "cursor", "include_historical"), ()),
-    "GET_DEPENDENCIES": (("device", "relation_type", "cursor", "include_historical"), ()),
-    "GET_NEIGHBORS": (("device", "relation_type", "cursor", "include_historical"), ("device",)),
-    "GET_RELATION_DETAIL": (("relation_ref", "cursor", "include_historical"), ("relation_ref",)),
+    "GET_RELATIONS": (("device", "relation_type", "cursor"), ()),
+    "GET_DEPENDENCIES": (("device", "relation_type", "cursor"), ()),
+    "GET_NEIGHBORS": (("device", "relation_type", "cursor"), ("device",)),
+    "GET_RELATION_DETAIL": (("relation_ref", "cursor"), ("relation_ref",)),
     "FIND_PATH": (("path_goal",), ("path_goal",)),
+    "GET_NODE": (("node_ref",), ("node_ref",)),
 }
 
 
-def base_native_tool(name: str, *, historical_available: bool = True) -> dict:
+def base_native_tool(name: str) -> dict:
     model, description = _BASE_TOOLS[name]
     bound = {"query_topology": ("operation",), "inspect_evidence": ("kind",)}.get(name, ())
     tool = function_tool(name, model, description, *bound)
     schema = compact_schema(tool["function"]["parameters"])
     if name == "query_topology":
         schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."
-        if not historical_available:
-            schema["properties"].pop("include_historical")
         schema["oneOf"] = [
             {
                 "properties": {"mode": {"const": mode}},

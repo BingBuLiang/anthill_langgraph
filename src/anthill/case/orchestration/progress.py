@@ -17,7 +17,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.scoping import (
     RelationApplicability,
 )
-from anthill.network.relation_projection import RelationProjection
+from anthill.network.topology_query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 MAX_NO_PROGRESS = 3
@@ -26,7 +26,7 @@ MAX_NO_PROGRESS = 3
 @dataclass
 class ProgressAndStallTracker:
     session: DiagnosisSession
-    relation_projection: Callable[[], RelationProjection]
+    relation_projection: Callable[[], TopologySelection]
     stalled_actions: dict[tuple[str, str], dict[str, JsonValue]] = field(default_factory=dict)
     stalled_devices: tuple[str, ...] = ()
     consecutive_stalls: int = 0
@@ -118,7 +118,7 @@ class ProgressAndStallTracker:
     def trusted_context(
         self, *,
         permitted: Callable[[ObservationRecord], bool] | None = None,
-        relations: RelationProjection | None = None,
+        relations: TopologySelection | None = None,
     ) -> set[tuple[str, str]]:
         session = self.session
         observations = {
@@ -147,13 +147,19 @@ class ProgressAndStallTracker:
             and item.fact.get("kind") not in (ROUTE_PROJECTION_KINDS | {"raw_cli"})
             and _epoch_match(item.version, session.epochs) is EpochMatch.MATCH
         } | {
-            ("relation", dumps(row.record.model_dump(mode="json", include={
-                "relation_type", "source_object", "target_object",
-            }), sort_keys=True))
-            for group in projection.groups for row in group.rows
-            if row.record is not None
-            and row.source.applicability is RelationApplicability.CURRENT
-            and _epoch_match(row.record.version_anchor, session.epochs) is EpochMatch.MATCH
+            ("relation", dumps([
+                group.summary.id, group.summary.attributes,
+                group.summary.source_object.model_dump(mode="json"),
+                group.summary.target_object.model_dump(mode="json"),
+            ], sort_keys=True))
+            for group in projection.edges
+            if any(
+                row.source.applicability is RelationApplicability.CURRENT
+                and row.source.observation_refs for row in group.rows
+            )
+        } | {
+            ("node", dumps([node.id, node.attributes], sort_keys=True))
+            for node in projection.nodes if node.attributes
         } | {
             ("archive", dumps([row.device, row.operation, row.request.scope.model_dump(mode="json"),
                                row.request.args, ref.digest], sort_keys=True))

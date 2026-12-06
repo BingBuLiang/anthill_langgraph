@@ -1,5 +1,3 @@
-import re
-
 import pytest
 from pydantic import ValidationError
 
@@ -47,7 +45,7 @@ def test_exposure_tracks_authorization_services_and_budget():
     )
     assert names(state) == {
         "read_network", "read_cli", "inspect_evidence", "load_skill", "return_result",
-        "submit_discovery_update"
+        "submit_topology_update"
     }
     tools = {
         t["function"]["name"]: t["function"]["parameters"] for t in scoping_native_tools(state)
@@ -56,7 +54,7 @@ def test_exposure_tracks_authorization_services_and_budget():
     assert tools["read_network"]["properties"]["operation"]["enum"] == ["READ_IP_ROUTE"]
     assert "kind" not in tools["return_result"]["properties"]
     exhausted = ScopingToolAvailability(state.device_operations, network_reads_available=False)
-    assert names(exhausted) == {"return_result", "submit_discovery_update"}
+    assert names(exhausted) == {"return_result", "submit_topology_update"}
 
 
 def test_action_rechecks_device_operation_pair_and_stale_availability():
@@ -87,28 +85,23 @@ def test_evidence_and_return_keep_existing_contract_validation():
     assert result.kind == "RETURN_RESULT"
 
 
-def test_discovery_wire_names_source_types_and_catalog_keys():
+def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
     tool = next(item["function"] for item in scoping_native_tools(ScopingToolAvailability({}))
-                if item["function"]["name"] == "submit_discovery_update")
-    definitions = tool["parameters"]["$defs"]
-    text = definitions["BasisRefs"]["items"]
-    assert re.match(text["pattern"], "ev:obs:current:normalized")
-    assert re.match(text["pattern"], "span:current")
-    assert re.match(text["pattern"], "obs:current")
-    assert re.match(text["not"]["pattern"], "ev:obs:current:raw-cli")
-    assert "EvidenceQuote" not in definitions
-    identity = definitions["DiscoveryObject"]["properties"]["identity"]["description"]
+                if item["function"]["name"] == "submit_topology_update")
+    schema = tool["parameters"]
+    definitions = schema["$defs"]
+    assert "basis_refs" in schema["properties"]
+    assert not {"revision", "state_epoch", "config_epoch", "candidates"} & schema["properties"].keys()
+    identity = definitions["TopologyObjectUpdate"]["properties"]["identity"]["description"]
     catalog = ObjectSchemaRegistry()
     for kind in (ObjectType.DEVICE, ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE):
         assert f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}" in identity
-    relation = definitions["DiscoveryRelation"]["properties"]["relation_type"]["description"]
+    relation = definitions["TopologyRelationUpdate"]["description"]
     assert "VRRP_INSTANCE_ON_INTERFACE: VRRP_INSTANCE -> INTERFACE" in relation
     assert "PHYSICAL_LINK: INTERFACE <-> INTERFACE" in relation
     assert set(definitions["NetworkRelationType"]["enum"]) == {kind.value for kind in RELATION_SPECS}
-    lead = definitions["DiscoveryLead"]
-    assert lead["required"] == ["statement"]
-    assert "object_refs and basis_refs" in lead["description"]
-    assert "statement with discovery_refs" in lead["description"]
+    assert definitions["CaseLeadProposal"]["required"] == ["statement"]
+    assert "EvidenceQuote" not in definitions
 
 
 def test_topology_follows_view_and_budget_availability():

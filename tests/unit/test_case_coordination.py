@@ -32,7 +32,7 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
     ScopePrior,
 )
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 from anthill.network.derivation import relations_from_reported_context
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
@@ -82,17 +82,15 @@ def _task_and_scope() -> tuple[TaskContract, InvestigationScope]:
 
 def test_revisions_are_read_from_the_three_records_without_synthesis() -> None:
     _, scope = _task_and_scope()
-    view = initial_network_context(scope.case_id)
     context = initial_case_context(case_id=scope.case_id, scope=scope)
 
-    revisions = ContextRevisions.of(scope=scope, network_view=view, case_context=context)
+    revisions = ContextRevisions.of(scope=scope, case_context=context)
 
     assert revisions.scope_revision == 0
-    assert revisions.network_view_revision == 0
     # 每条需求播种都会前进一次版本，因此这里按记录的真实修订号断言。
     assert revisions.case_context_revision == context.revision
     assert revisions.label() == (
-        f"scope=rev 0 | network-view=rev 0 | case-context=rev {context.revision}"
+        f"scope=rev 0 | case-context=rev {context.revision}"
     )
 
 
@@ -101,9 +99,7 @@ def test_absent_records_are_not_reported_as_revision_zero() -> None:
 
     revisions = ContextRevisions.of(scope=scope)
 
-    assert revisions.network_view_revision is None
     assert revisions.case_context_revision is None
-    assert "network-view=rev (none)" in revisions.label()
     assert "case-context=rev (none)" in revisions.label()
 
 
@@ -137,13 +133,11 @@ def test_answer_scope_and_view_revisions_move_independently() -> None:
 
     revisions = ContextRevisions.of(
         scope=revised_scope,
-        network_view=initial_network_context(scope.case_id),
         case_context=resolved,
     )
 
     # 回答需求：只动 Case Context；增补方向：只动 Scope；视图两边都不动。
     assert revisions.scope_revision == 1
-    assert revisions.network_view_revision == 0
     assert revisions.case_context_revision == context.revision + 1
 
 
@@ -164,7 +158,7 @@ def test_context_gaps_include_blocked_needs_and_exclude_resolved_ones() -> None:
     assert all(need.status is not ContextNeedStatus.RESOLVED for need in gaps)
 
 
-def test_render_shows_three_revisions_and_the_current_gap_count() -> None:
+def test_render_shows_context_revisions_and_the_current_gap_count() -> None:
     task, scope = _task_and_scope()
     context = initial_case_context(case_id=scope.case_id, scope=scope)
     first = _need_id(context, _NEED.question)
@@ -176,12 +170,11 @@ def test_render_shows_three_revisions_and_the_current_gap_count() -> None:
         reported_context=task.reported_context,
         known_devices=_NODES,
     )
-    view = register_relations(initial_network_context(scope.case_id), derivation.relations).view
 
+    view = TopologyPool(case_id=scope.case_id).ingest(derivation.relations)
     answer = render_task_initialization(
         task=task, scope=scope, case_context=blocked, network_context=view
     )
 
-    assert f"revisions: scope=rev {scope.revision} | network-view=rev {view.revision}" in answer
     assert f"case-context=rev {blocked.revision}" in answer
     assert f"context-gaps: {len(open_context_gaps(blocked))} open (blocked: 1)" in answer

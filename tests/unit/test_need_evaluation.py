@@ -35,14 +35,14 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.relations import (
-    NetworkRelation,
-    NetworkRelationKind,
+    RelationInput,
+    TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
 from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.context import NetworkContextView, initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 
 _CASE = "case:need-evaluation"
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -77,8 +77,8 @@ def _context(*needs: ContextNeed) -> CaseContext:
     return CaseContext(case_id=_CASE, needs=needs or (_need(ContextNeedKind.PHYSICAL_ADJACENCY),))
 
 
-def _view(*relations: NetworkRelation) -> NetworkContextView:
-    return register_relations(initial_network_context(_CASE), relations).view
+def _view(*relations: RelationInput) -> TopologyPool:
+    return TopologyPool(case_id=_CASE).ingest(relations)
 
 
 def _ledger(*records: EvidenceRecord) -> InMemoryEvidenceLedger:
@@ -122,45 +122,34 @@ def _link(
     origin: RelationOrigin = RelationOrigin.OBSERVATION_DERIVED,
     source_refs: tuple[str, ...] = ("evidence:lldp:1",),
     anchor: VersionAnchor | None = _ANCHOR,
-) -> NetworkRelation:
-    return NetworkRelation(
-        relation_id=relation_id,
-        case_id=_CASE,
-        kind=NetworkRelationKind.PHYSICAL,
-        relation_type=NetworkRelationType.PHYSICAL_LINK,
-        source_object=source,
-        target_object=target,
-        origin=origin,
-        source_refs=source_refs,
-        version_anchor=anchor,
-    )
+) -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.PHYSICAL_LINK,
+               source_object=source,
+               target_object=target,
+               material=TopologySource(origin=origin, refs=source_refs),
+           )
 
 
-def _reported_link() -> NetworkRelation:
-    return NetworkRelation(
-        relation_id="rel:reported",
-        case_id=_CASE,
-        kind=NetworkRelationKind.UNSPECIFIED,
-        relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
-        source_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),
-        target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "ISP"}),
-        origin=RelationOrigin.USER_REPORTED,
-        source_refs=("reported-context:0",),
-    )
+def _reported_link() -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
+               source_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),
+               target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "ISP"}),
+               material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("reported-context:0",)),
+           )
 
 
-def _vrrp_binding() -> NetworkRelation:
-    return NetworkRelation(
-        relation_id="rel:vrrp",
-        case_id=_CASE,
-        kind=NetworkRelationKind.LOGICAL,
-        relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
-        source_object=_CE_VRRP,
-        target_object=_CE_ETH1,
-        origin=RelationOrigin.OBSERVATION_DERIVED,
-        source_refs=("evidence:vrrp:1",),
-        version_anchor=_ANCHOR,
-    )
+def _vrrp_binding() -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+               source_object=_CE_VRRP,
+               target_object=_CE_ETH1,
+               material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("evidence:vrrp:1",)),
+           )
 
 
 # ---------------------------------------------------------------- sufficient
@@ -170,7 +159,7 @@ def test_applicable_evidence_backed_link_is_sufficient() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_link()),
+        topology=_view(_link()),
         ledger=_ledger(_evidence()),
         context=NeedEvaluationContext(config_epoch="cfg-1", state_epoch="state-1"),
     )
@@ -181,14 +170,14 @@ def test_applicable_evidence_backed_link_is_sufficient() -> None:
     assert assessment.supporting_refs == ("evidence:lldp:1",)
     # 关系记录身份是投影，不是证据。
     assert "rel:link" not in assessment.supporting_refs
-    assert assessment.considered_relation_ids == ("rel:link",)
+    assert assessment.considered_relation_ids == tuple(_view(_link()).edges)
 
 
 def test_logical_binding_with_complete_identity_is_sufficient() -> None:
     need = _need(ContextNeedKind.LOGICAL_RELATION, hints=("Vlanif120", "42"))
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_vrrp_binding()),
+        topology=_view(_vrrp_binding()),
         ledger=_ledger(_evidence("evidence:vrrp:1")),
     )
 
@@ -203,7 +192,7 @@ def test_reported_connection_is_partial_and_never_resolves_the_need() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
     context = _context(need)
     assessment = evaluate_context_need(
-        need, network_view=_view(_reported_link()), ledger=_ledger()
+        need, topology=_view(_reported_link()), ledger=_ledger()
     )
 
     assert assessment.coverage is NeedCoverage.PARTIAL
@@ -217,23 +206,16 @@ def test_reported_connection_is_partial_and_never_resolves_the_need() -> None:
     assert record.status.value == "PENDING"
 
 
-def test_incomplete_endpoint_identity_is_partial() -> None:
-    need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
-    assessment = evaluate_context_need(
-        need,
-        network_view=_view(_link(source=_CE_ETH1_UNNAMED, target=_ISP_ETH1_UNNAMED)),
-        ledger=_ledger(_evidence()),
-    )
-
-    assert assessment.coverage is NeedCoverage.PARTIAL
-    assert assessment.reason is AssessmentReason.IDENTITY_INCOMPLETE
+def test_incomplete_endpoint_identity_is_rejected_before_need_evaluation() -> None:
+    with pytest.raises(ContractViolation, match="missing object identity"):
+        _view(_link(source=_CE_ETH1_UNNAMED, target=_ISP_ETH1_UNNAMED))
 
 
 def test_relation_without_real_evidence_is_partial() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_link(source_refs=("observation:obs:1",))),
+        topology=_view(_link(source_refs=("observation:obs:1",))),
         ledger=_ledger(),
     )
 
@@ -247,7 +229,7 @@ def test_protocol_context_has_no_deterministic_answer_criterion() -> None:
     need = _need(ContextNeedKind.PROTOCOL_CONTEXT, hints=("Vlanif120",))
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_vrrp_binding()),
+        topology=_view(_vrrp_binding()),
         ledger=_ledger(_evidence("evidence:vrrp:1")),
     )
 
@@ -262,7 +244,7 @@ def test_protocol_context_has_no_deterministic_answer_criterion() -> None:
 def test_intent_clarification_has_no_deterministic_answer_criterion() -> None:
     need = _need(ContextNeedKind.INTENT_CLARIFICATION, hints=())
     assessment = evaluate_context_need(
-        need, network_view=_view(_link()), ledger=_ledger(_evidence())
+        need, topology=_view(_link()), ledger=_ledger(_evidence())
     )
 
     assert assessment.coverage is NeedCoverage.PARTIAL
@@ -282,7 +264,7 @@ def test_reported_connectivity_is_relevant_but_not_decisive_for_adjacency() -> N
 def test_no_relation_that_mentions_the_asked_objects_is_insufficient() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY, hints=("SERVER",))
     assessment = evaluate_context_need(
-        need, network_view=_view(_link()), ledger=_ledger(_evidence())
+        need, topology=_view(_link()), ledger=_ledger(_evidence())
     )
 
     assert assessment.coverage is NeedCoverage.INSUFFICIENT
@@ -305,7 +287,7 @@ def test_object_identity_is_answered_by_the_attested_inventory() -> None:
     need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
     assessment = evaluate_context_need(
         need,
-        network_view=_view(),
+        topology=_view(),
         ledger=_ledger(),
         inventory=_inventory(),
     )
@@ -320,7 +302,7 @@ def test_object_identity_is_answered_by_the_attested_inventory() -> None:
 def test_inventory_does_not_answer_a_finer_object_identity() -> None:
     need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE", "eth1"))
     assessment = evaluate_context_need(
-        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+        need, topology=_view(), ledger=_ledger(), inventory=_inventory()
     )
 
     # 线索里带接口名：问的是接口，目录只覆盖设备级身份。
@@ -331,7 +313,7 @@ def test_inventory_does_not_answer_a_finer_object_identity() -> None:
 def test_inventory_without_the_asked_device_is_not_an_answer() -> None:
     need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("SERVER",))
     assessment = evaluate_context_need(
-        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+        need, topology=_view(), ledger=_ledger(), inventory=_inventory()
     )
 
     assert assessment.coverage is NeedCoverage.INSUFFICIENT
@@ -341,7 +323,7 @@ def test_inventory_without_the_asked_device_is_not_an_answer() -> None:
 def test_inventory_is_not_used_for_adjacency_needs() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY, hints=("CE", "ISP"))
     assessment = evaluate_context_need(
-        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
+        need, topology=_view(), ledger=_ledger(), inventory=_inventory()
     )
 
     # 设备目录知道“有 CE 和 ISP”，不说明它们相连。
@@ -353,14 +335,14 @@ def test_inventory_answer_must_match_the_target_deployment() -> None:
     need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
     stale = evaluate_context_need(
         need,
-        network_view=_view(),
+        topology=_view(),
         ledger=_ledger(),
         inventory=_inventory(config_epoch="cfg-1"),
         context=NeedEvaluationContext(config_epoch="cfg-2"),
     )
     unknown = evaluate_context_need(
         need,
-        network_view=_view(),
+        topology=_view(),
         ledger=_ledger(),
         inventory=_inventory(config_epoch=None),
         context=NeedEvaluationContext(config_epoch="cfg-2"),
@@ -375,7 +357,7 @@ def test_inventory_answer_must_match_the_target_deployment() -> None:
 def test_object_identity_still_accepts_an_observed_relation() -> None:
     need = _need(ContextNeedKind.OBJECT_IDENTITY)
     assessment = evaluate_context_need(
-        need, network_view=_view(_link()), ledger=_ledger(_evidence())
+        need, topology=_view(_link()), ledger=_ledger(_evidence())
     )
 
     assert assessment.coverage is NeedCoverage.SUFFICIENT
@@ -389,7 +371,7 @@ def test_stale_anchor_cannot_answer_a_newer_target_version() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_link()),
+        topology=_view(_link()),
         ledger=_ledger(_evidence()),
         context=NeedEvaluationContext(config_epoch="cfg-2", state_epoch="state-1"),
     )
@@ -404,8 +386,8 @@ def test_missing_epoch_in_the_anchor_is_not_a_wildcard() -> None:
     anchor = VersionAnchor(config_epoch=None, state_epoch="state-1", observed_at=_NOW)
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_link(anchor=anchor)),
-        ledger=_ledger(_evidence()),
+        topology=_view(_link()),
+        ledger=_ledger(_evidence().model_copy(update={"version": anchor})),
         context=NeedEvaluationContext(config_epoch="cfg-1"),
     )
 
@@ -417,7 +399,7 @@ def test_stale_evidence_does_not_support_a_current_answer() -> None:
     need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_link()),
+        topology=_view(_link()),
         ledger=_ledger(_evidence(state_epoch="state-9")),
         context=NeedEvaluationContext(config_epoch="cfg-1", state_epoch="state-1"),
     )
@@ -428,14 +410,12 @@ def test_stale_evidence_does_not_support_a_current_answer() -> None:
 
 def test_need_and_view_must_belong_to_the_same_case() -> None:
     foreign_link = _link().model_copy(update={"case_id": "case:other"})
-    foreign_view = NetworkContextView(
-        case_id="case:other", revision=1, relations=(foreign_link,)
-    )
+    foreign_view = TopologyPool(case_id="case:other").ingest((foreign_link,))
 
     with pytest.raises(ContractViolation, match="CASE_MISMATCH"):
         evaluate_context_need(
             _need(ContextNeedKind.PHYSICAL_ADJACENCY),
-            network_view=foreign_view,
+            topology=foreign_view,
             ledger=_ledger(_evidence()),
         )
 
@@ -449,21 +429,17 @@ def _bgp_relation(
     device: str = "CE",
     evidence_id: str = "evidence:bgp:1",
     origin: RelationOrigin = RelationOrigin.OBSERVATION_DERIVED,
-) -> NetworkRelation:
-    return NetworkRelation(
-        relation_id=f"relation:bgp:{device}:{peer}",
-        case_id=_CASE,
-        kind=NetworkRelationKind.LOGICAL,
-        relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
-        source_object=ObjectRef(
+) -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+               source_object=ObjectRef(
             object_type=ObjectType.BGP_PEER,
             identity={"device": device, "vrf": "default", "afi_safi": "ipv4", "peer": peer},
         ),
-        target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device}),
-        origin=origin,
-        source_refs=(evidence_id,),
-        version_anchor=_ANCHOR,
-    )
+               target_object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device}),
+               material=TopologySource(origin=origin, refs=(evidence_id,)),
+           )
 
 
 def _bgp_evidence(
@@ -507,7 +483,7 @@ def test_bgp_peer_lead_accepts_one_entry_from_a_partial_listing() -> None:
     r"""存在性目标：截断回显里已解析出的一条邻居就是可用的线索。"""
     assessment = evaluate_context_need(
         _bgp_lead_need(),
-        network_view=_view(_bgp_relation()),
+        topology=_view(_bgp_relation()),
         ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
     )
 
@@ -528,7 +504,7 @@ def test_partial_bgp_listing_only_answers_a_matching_named_peer(
     need = _bgp_lead_need(None).model_copy(update={"related_object_hints": ("CE", peer)})
     assessment = evaluate_context_need(
         need,
-        network_view=_view(_bgp_relation()),
+        topology=_view(_bgp_relation()),
         ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
     )
     assert assessment.coverage is expected_coverage
@@ -539,7 +515,7 @@ def test_the_same_listing_does_not_answer_an_enumeration_need() -> None:
     r"""同一份材料、同一份证据：默认的“有哪些”问法仍要求覆盖完整。"""
     assessment = evaluate_context_need(
         _bgp_lead_need(None),
-        network_view=_view(_bgp_relation()),
+        topology=_view(_bgp_relation()),
         ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
     )
 
@@ -549,17 +525,13 @@ def test_the_same_listing_does_not_answer_an_enumeration_need() -> None:
 
 def test_bgp_peer_lead_is_not_answered_by_another_logical_relation() -> None:
     r"""问的是 BGP 邻居，一条 VRRP 绑定关系再完整也不算回答。"""
-    relation = NetworkRelation(
-        relation_id="relation:vrrp:1",
-        case_id=_CASE,
-        kind=NetworkRelationKind.LOGICAL,
-        relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
-        source_object=_CE_VRRP,
-        target_object=_CE_ETH1,
-        origin=RelationOrigin.OBSERVATION_DERIVED,
-        source_refs=("evidence:vrrp:1",),
-        version_anchor=_ANCHOR,
-    )
+    relation = RelationInput(
+                   case_id=_CASE,
+                   relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+                   source_object=_CE_VRRP,
+                   target_object=_CE_ETH1,
+                   material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("evidence:vrrp:1",)),
+               )
     evidence = EvidenceRecord(
         evidence_id="evidence:vrrp:1",
         observation_id="obs:vrrp:1",
@@ -577,7 +549,7 @@ def test_bgp_peer_lead_is_not_answered_by_another_logical_relation() -> None:
     )
 
     assessment = evaluate_context_need(
-        _bgp_lead_need(), network_view=_view(relation), ledger=_ledger(evidence)
+        _bgp_lead_need(), topology=_view(relation), ledger=_ledger(evidence)
     )
 
     assert assessment.coverage is NeedCoverage.PARTIAL
@@ -588,7 +560,7 @@ def test_bgp_peer_lead_is_not_answered_by_another_logical_relation() -> None:
 def test_an_empty_listing_is_not_a_negative_proof_for_a_peer_lead() -> None:
     r"""空回显只说明本次没列出邻居，不能据此断言“没有邻居”。"""
     assessment = evaluate_context_need(
-        _bgp_lead_need(), network_view=_view(), ledger=_ledger()
+        _bgp_lead_need(), topology=_view(), ledger=_ledger()
     )
 
     assert assessment.coverage is NeedCoverage.INSUFFICIENT
@@ -600,7 +572,7 @@ def test_bgp_peer_lead_still_requires_state_bearing_provenance() -> None:
     r"""报告里说“有个邻居”不算取证：来源不合格时仍停在 PARTIAL。"""
     assessment = evaluate_context_need(
         _bgp_lead_need(),
-        network_view=_view(_bgp_relation(origin=RelationOrigin.USER_REPORTED)),
+        topology=_view(_bgp_relation(origin=RelationOrigin.USER_REPORTED)),
         ledger=_ledger(_bgp_evidence()),
     )
 

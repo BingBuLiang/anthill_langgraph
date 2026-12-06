@@ -321,8 +321,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 14
     assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
-    [relation] = pack["network_context"]["relevant_relations"]
-    assert relation["relation"]["relation_type"] == "BGP_PEER_ON_DEVICE"
+    [relation] = pack["topology"]["edges"]
+    assert relation["relation_type"] == "BGP_PEER_ON_DEVICE"
     assert pack["scoping_result"]["summary"].startswith("CE's BGP summary")
     assert pack["scoping_result"]["unresolved"]
     assert event_rows(result, "scoping_started")[0]["parent_action_id"] is None
@@ -376,18 +376,16 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         [window] = payload["evidence_working_set"]
         source = window["observation_id"]
         return {
-            "submit_discovery_update": {
+            "submit_topology_update": {
                 "objects": [{
                     "ref": "interface",
                     "object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"},
                     "basis_refs": [source],
                 }],
-                "candidates": [{
-                    "statement": "CE's OSPF peer may depend on the local eth0 segment.",
-                    "object_refs": ["interface"], "basis_refs": [source],
-                    "uncertainty": "Confirm the peer's identity independently.",
-                }],
                 "leads": [{
+                    "statement": "CE's OSPF peer may depend on the local eth0 segment. Confirm the peer's identity independently.",
+                    "object_refs": ["interface"], "basis_refs": [source],
+                }, {
                     "statement": "Check the peer-side OSPF state.",
                     "object_refs": ["interface"], "basis_refs": [source],
                 }],
@@ -435,25 +433,22 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         row["skill_id"] == "diagnostic.ospf" and not row.get("loaded_sections")
         for row in pack["skill_catalog"]
     )
-    assert not pack["network_context"]["relevant_relations"]
-    discoveries = pack["network_context"]["discoveries"]
-    [candidate] = [row for row in discoveries if row["kind"] == "CANDIDATE"]
-    assert candidate["authority"] == "EXPLORATORY"
-    assert next(row for row in discoveries if row["kind"] == "LEAD")["content"]["statement"] == (
-        "Check the peer-side OSPF state."
-    )
+    assert not pack.get("topology", {}).get("edges")
+    [candidate, peer_lead] = pack["leads"]
+    assert candidate["statement"].startswith("CE's OSPF peer may depend")
+    assert peer_lead["statement"] == "Check the peer-side OSPF state."
     assert pack["scoping_result"]["unresolved"]
     assert pack["scoping_result"]["outcome"] == "PARTIAL"
     assert pack["scoping_result"]["summary"].startswith("CE reports OSPF peer")
-    assert "candidates" not in pack["scoping_result"]
     with SQLiteDomainStore(tmp_path / "case.db").transaction(write=False) as tx:
         [returned] = tx.scoping_results(result.case_id)
-        assert candidate["ref"] in returned.discovery_refs
-        [stored_candidate] = [row for row in tx.network_view(result.case_id).discoveries
-                              if row.kind == "CANDIDATE"]
-        [source] = stored_candidate.sources
-        assert (source.ref,) == source.observation_refs == returned.observation_refs
-        assert source.ref.startswith("obs:")
+        assert candidate["id"] in returned.lead_refs
+        [stored_candidate, _] = tx.context(result.case_id).leads
+        [source] = stored_candidate.basis_refs
+        assert source.startswith("receipt:")
+        assert any(row["receipt_id"] == source.removeprefix("receipt:")
+                   and row["observation_id"] in returned.observation_refs
+                   for row in event_rows(result, "evidence_window_delivered"))
     deliveries = event_rows(result, "evidence_window_delivered")
     child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
@@ -468,9 +463,11 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     with store.transaction(write=False) as tx:
         assert tx.evidence(result.case_id) and not tx.findings(result.case_id)
         assert not tx.spans(result.case_id)
-        assert source.delivered_ranges == ((child_delivery["start_byte"], child_delivery["end_byte"]),)
-        assert source.blob_digest == child_delivery["blob_digest"]
+        assert source == f"receipt:{child_delivery['receipt_id']}"
+        assert (child_delivery["start_byte"], child_delivery["end_byte"]) == (0, len(RAW.encode()))
         (observation,) = tx.observations(result.case_id)
+        [stdout] = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
+        assert stdout.digest == child_delivery["blob_digest"]
         assert window["observation_id"] == observation.observation_id
         assert observation.normalization_error == "RAW_CLI_UNPARSED"
     save_capture(tmp_path / "ospf-capture.json", model, result)
@@ -747,7 +744,7 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
         pack = payload["context_pack"]
         [evidence] = pack["evidence_summary"]
         return {
-            "submit_discovery_update": {"objects": [{
+            "submit_topology_update": {"objects": [{
                 "object_type": "DEVICE", "identity": {"device": "CE"},
                 "basis_refs": [evidence["evidence_id"]],
             }]},
@@ -762,13 +759,13 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
     },))
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=probe)
     [dispatch] = event_rows(result, "scoping_read")
-    [update] = event_rows(result, "scoping_discovery_committed")
+    [update] = event_rows(result, "scoping_topology_committed")
     assert dispatch["physical_reads"] == 1
     assert dispatch["remaining_network_reads"] == 7 - int(probe)
     assert len(event_rows(result, "capability_probe_dispatched")) == int(probe)
     assert sum("exec" in call for call in fake_docker.calls()) == 1 + int(probe)
     pack = model.first_gda["context_pack"]
-    assert pack["scoping_result"]["discovery_refs"] == update["committed_refs"]
+    assert set(update["topology_refs"]) <= set(pack["scoping_result"]["topology_refs"])
     assert pack["remaining_budget"]["NETWORK_READ"] == 7 - int(probe)
     assert "discovery_feedback" not in pack
     reopened = SQLiteDomainStore(store.path, read_only=True)
@@ -776,8 +773,8 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
         case = tx.get(result.case_id)
         [observation] = tx.observations(result.case_id)
         assert observation.observation_id == dispatch["observation_id"]
-        [discovery] = tx.network_view(result.case_id).discoveries
-        assert discovery.ref in update["committed_refs"]
+        topology = tx.topology(result.case_id)
+        assert set(update["topology_refs"]) <= topology.nodes.keys()
         assert tx.evidence(result.case_id)
         assert tx.scoping_results(result.case_id)
     assert "192.0.2.2" in reopened.read_raw_output(
@@ -864,7 +861,7 @@ async def test_scoping_read_commit_rolls_back_material_after_journal_failure(
         case = tx.get(result.case_id)
         assert case.status is CaseStatus.FAILED and case.diagnosis_result is None
         assert not tx.observations(result.case_id) and not tx.evidence(result.case_id)
-        assert not tx.network_view(result.case_id).relations
+        assert not tx.topology(result.case_id).edges
         assert all(event["kind"] != "scoping_read" for event in tx.diagnosis_events(result.case_id))
         _, budget = tx.budget(result.case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 1 and not budget.reservations
@@ -1186,15 +1183,15 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
 
     def submit_invalid(payload):
         assert payload["remaining_network_reads"] == 0
-        return {"submit_discovery_update": {"objects": [{
+        return {"submit_topology_update": {"objects": [{
             **identity, "basis_refs": ["ev:invalid"],
         }]}}
 
     def submit_corrected(payload):
-        assert payload["admission_feedback"]["code"] == "DISCOVERY_SOURCE_UNAVAILABLE"
+        assert payload["admission_feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
         [evidence] = payload["context_pack"]["evidence_summary"]
         return {
-            "submit_discovery_update": {"objects": [{
+            "submit_topology_update": {"objects": [{
                 **identity, "basis_refs": [evidence["evidence_id"]],
             }]},
             "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
@@ -1209,10 +1206,11 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
         tmp_path, monkeypatch, fake_docker, model, reads=4, probe=False,
         limits=InitialScopingLimits(max_reads=1),
     )
-    [committed] = event_rows(result, "scoping_discovery_committed")
+    [committed] = event_rows(result, "scoping_topology_committed")
     [handoff] = event_rows(result, "scoping_result")
     assert handoff["physical_reads"] == 1
-    assert handoff["discovery_refs"] == committed["committed_refs"]
+    assert set(committed["topology_refs"]) <= set(handoff["topology_refs"])
     assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "CE investigation handoff."
     with store.transaction(write=False) as tx:
-        assert len(tx.network_view(result.case_id).discoveries) == 1
+        assert len(tx.topology(result.case_id).edges) == 1
+        assert len(tx.topology(result.case_id).nodes) == 2

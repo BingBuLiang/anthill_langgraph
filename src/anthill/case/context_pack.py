@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
@@ -29,11 +29,10 @@ from anthill.contracts.context_pack import (
     ObservationSummary,
     PackCapabilityTransparency,
     PackContextNeeds,
-    PackNetworkContext,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
     ReadFeedback,
-    RelationSummary,
     SkillCatalogEntry,
     SkillLoadFeedback,
 )
@@ -43,17 +42,18 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, RelationOrigin
+from anthill.contracts.relations import RELATION_SPECS, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import PremiseStatus, RelationApplicability
 from anthill.evidence.ledger import source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
-from anthill.network.context import NetworkContextView
-from anthill.network.relation_projection import (
-    ProjectedGroup,
-    RelationProjection,
-    project_relations,
-    summarize_group,
+from anthill.network.context import TopologyPool
+from anthill.network.topology_query import (
+    EdgeQuery,
+    TopologySelection,
+    select_topology,
+    edge_detail,
+    object_within_devices,
 )
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
@@ -71,7 +71,7 @@ def build_context_pack(
     case: CaseRecord,
     scope: InvestigationScope,
     context: CaseContext,
-    network_view: NetworkContextView,
+    network_view: TopologyPool,
     ledger: ContextPackEvidence,
     capabilities: CapabilityRegistry,
     budget: BudgetLedger,
@@ -82,7 +82,7 @@ def build_context_pack(
     hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
-    relation_projection: RelationProjection | None = None,
+    relation_projection: TopologySelection | None = None,
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
     omitted_skills: int = 0,
     knowledge_slices: tuple[KnowledgeSlice, ...] = (),
@@ -90,6 +90,7 @@ def build_context_pack(
     skill_feedback: SkillLoadFeedback | None = None,
     retained_spans: Sequence[EvidenceSpan] = (),
     scoped_operations: frozenset[str] | None = None,
+    permitted_context_material: Callable[[str], bool] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -113,6 +114,16 @@ def build_context_pack(
     limit = selection.max_items
     selected_needs, hints = _select_needs(case, scope, context, selection)
     needs = selected_needs[:limit]
+    if permitted_context_material is not None:
+        needs = [
+            need.model_copy(update={
+                "answer_summary": None, "answer_refs": (), "resolution_refs": (),
+                "status": ContextNeedStatus.PENDING if need.status is ContextNeedStatus.RESOLVED else need.status,
+            })
+            if need.answer_refs and not all(permitted_context_material(ref) for ref in need.answer_refs)
+            else need
+            for need in needs
+        ]
     context_needs = PackContextNeeds(
         revision=context.revision,
         open=tuple(
@@ -138,10 +149,10 @@ def build_context_pack(
         raise ContractViolation(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
-    requested_relations = set(selection.relation_refs)
+    requested_relations = set(selection.topology_refs)
     recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
-    projection = relation_projection or project_relations(
-        view=network_view,
+    projection = relation_projection or select_topology(
+        topology=network_view,
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
         invalidations=getattr(ledger, "invalidations", None),
     )
@@ -149,36 +160,32 @@ def build_context_pack(
         projection, hints, requested_relations, recent_read_refs,
     )
     visible_groups = selected_groups[:limit]
-    relation_summaries: list[RelationSummary] = []
-    for group in visible_groups:
-        if group.summary.conflicting_relation_refs:
-            continue
-        records = sorted(group.rows, key=lambda row: (
-            row.source.record_ref not in requested_relations,
-            row.source.applicability is not RelationApplicability.CURRENT,
-            not recent_read_refs.intersection(row.source.evidence_refs),
-        ))
-        visible = [
-            row for row in records if row.record is not None and (
-                row.source.applicability is RelationApplicability.CURRENT
-                or row.source.record_ref in requested_relations
-                or row.source.origin in (RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED)
+    relations = tuple(
+        edge_detail(
+            tuple(row for row in group.rows if row.source.applicability is RelationApplicability.CURRENT),
+            group.summary.conflicting_relation_refs,
+            group.summary.compositions,
+        )
+        for group in visible_groups
+    )
+    nodes = sorted(
+        projection.nodes,
+        key=lambda row: (
+            row.id not in requested_relations,
+            not bool(hints & _selection_tokens(row.object)),
+        ),
+    )
+    visible_devices = frozenset(scope.observation_targets)
+    leads = tuple(
+        lead for lead in context.leads
+        if all(object_within_devices(obj, visible_devices) for obj in lead.objects)
+        and (
+            not lead.basis_refs
+            or permitted_context_material is not None and all(
+                permitted_context_material(ref) for ref in lead.basis_refs
             )
-        ]
-        for row in visible[:1]:
-            relation = row.record
-            assert relation is not None
-            if relation.relation_type.value != row.key[0]:
-                relation = relation.model_copy(update={
-                    "relation_type": NetworkRelationType(row.key[0]),
-                    "target_object": row.right,
-                })
-            applicability = row.source.applicability
-            relation_summaries.append(RelationSummary(
-                relation=relation, epoch_match=_epoch_match(relation.version_anchor, target),
-                applicability=applicability,
-            ))
-    relations = relation_summaries
+        )
+    )[:limit]
 
     finding_summaries: list[FindingSummary] = []
     for claim, finding in findings:
@@ -207,7 +214,7 @@ def build_context_pack(
     visible_findings = finding_summaries[:limit]
 
     source_refs = (
-        {ref for item in relations for ref in item.relation.source_refs}
+        {ref for item in relations for source in item.sources for ref in source.evidence_refs}
         | {ref for need in needs for ref in (*need.source_refs, *need.resolution_refs)}
         | {
             ref
@@ -287,8 +294,8 @@ def build_context_pack(
         observed_relation_types=tuple(
             sorted(
                 {
-                    row.key[0] for group in projection.groups for row in group.rows
-                    if row.record is not None
+                    row.key[0] for group in projection.edges for row in group.rows
+                    if row.source.origin is RelationOrigin.OBSERVATION_DERIVED
                 }
             )
         ),
@@ -366,21 +373,13 @@ def build_context_pack(
             omitted_candidate_domains=max(0, len(scope.candidate_domains) - limit),
         ),
         target_epochs=target,
-        network_context=PackNetworkContext(
-            revision=network_view.revision,
-            relevant_relations=tuple(relations),
-            omitted=len(selected_groups) - len(visible_groups),
-            relation_groups=tuple(
-                summarize_group(
-                    group.rows, group.summary.conflicting_relation_refs, group.summary.compositions,
-                    requested=requested_relations,
-                ) for group in visible_groups
-            ),
-            omitted_groups=len(projection.groups) - len(visible_groups),
-            omitted_relevant_conflict_groups=sum(
-                _has_relation_conflict(group) for group in selected_groups[limit:]
-            ),
+        topology=PackTopology(
+            nodes=tuple(nodes[:limit]),
+            edges=relations,
+            omitted_nodes=max(0, len(nodes) - limit),
+            omitted_edges=max(0, len(selected_groups) - limit),
         ),
+        leads=leads,
         context_needs=context_needs,
         network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
@@ -416,7 +415,7 @@ def build_context_pack(
     return pack.model_copy(deep=True)
 
 
-def _has_relation_conflict(group: ProjectedGroup) -> bool:
+def _has_relation_conflict(group: EdgeQuery) -> bool:
     return (
         bool(group.summary.conflicting_relation_refs)
         or any(
@@ -440,15 +439,17 @@ def _selection_tokens(endpoint: ObjectRef) -> set[str]:
 
 
 def _select_relation_groups(
-    projection: RelationProjection, hints: set[str], requested: set[str],
+    projection: TopologySelection, hints: set[str], requested: set[str],
     recent: set[str],
-) -> list[ProjectedGroup]:
+) -> list[EdgeQuery]:
     direct, nearby = [], []
     neighborhood = set()
     directly_matched = set()
-    for group in projection.groups:
+    for group in projection.edges:
+        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
+            continue
         endpoints = set(group.rows[0].key[1:])
-        explicit = any(row.source.record_ref in requested for row in group.rows)
+        explicit = any(row.source.edge_ref in requested for row in group.rows)
         just_read = any(recent.intersection(row.source.evidence_refs) for row in group.rows)
         summary = group.summary
         related = bool(hints & (
@@ -466,7 +467,9 @@ def _select_relation_groups(
             direct.append(group)
             directly_matched.add(group.rows[0].key)
             neighborhood.update(endpoints)
-    for group in projection.groups:
+    for group in projection.edges:
+        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
+            continue
         if (
             group.rows[0].key not in directly_matched
             and neighborhood.intersection(group.rows[0].key[1:])
@@ -474,7 +477,7 @@ def _select_relation_groups(
         ):
             nearby.append(group)
     return sorted([*direct, *nearby], key=lambda group: (
-        not any(row.source.record_ref in requested for row in group.rows),
+        not any(row.source.edge_ref in requested for row in group.rows),
         not _has_relation_conflict(group),
         not any(composition.unmet_premises for composition in group.summary.compositions),
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),

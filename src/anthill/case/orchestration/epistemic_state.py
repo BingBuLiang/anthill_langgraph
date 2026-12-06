@@ -5,12 +5,12 @@ Replay preserves accepted question identity, revisions, results, and disposition
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from anthill.contracts.context_pack import (
     CriticalUnknownStateSummary,
@@ -48,6 +48,17 @@ class HypothesisSnapshot:
     evidence_assessment: EvidenceAssessment | None = None
     supports: tuple[HypothesisBasis, ...] = ()
     conflicts: tuple[HypothesisBasis, ...] = ()
+
+
+def topology_citation_pins(events: Sequence[Mapping[str, JsonValue]]) -> dict[str, dict]:
+    pins = {}
+    for event in events:
+        payload = event.get("payload")
+        if event.get("kind") == "diagnosis_turn" and isinstance(payload, dict):
+            recorded = payload.get("structure_basis")
+            if isinstance(recorded, dict):
+                pins.update((key, row) for key, row in recorded.items() if isinstance(row, dict))
+    return pins
 
 
 def distinct_basis(rows: tuple[HypothesisBasis, ...]) -> tuple[HypothesisBasis, ...]:

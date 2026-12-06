@@ -51,7 +51,6 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.context import register_relations
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -387,7 +386,7 @@ class DiagnosisReadCoordinator:
             else ()
         )
         relations = relations_from_observation_evidence(observation, result.records).relations
-        registered = register_relations(session.network_context, relations)
+        topology = session.network_context.ingest(relations)
         successor = session.case.advance(CaseStatus.RUNNING)
         physical_reads = (
             feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
@@ -411,11 +410,7 @@ class DiagnosisReadCoordinator:
                 session.require_current_read_context(tx, ())
             tx.replace(successor, session.case.revision)
             self.persist_material(tx, session.case.case_id, admitted.observations, staged)
-            tx.register_relations(
-                session.case.case_id,
-                relations,
-                expected_revision=session.network_context.revision,
-            )
+            tx.replace_topology(session.network_context, topology)
             session.persist_budget(tx)
 
         event = (
@@ -433,8 +428,7 @@ class DiagnosisReadCoordinator:
                     **feedback.model_dump(mode="json"),
                     "role": role,
                     "delegation_id": admitted.request.task_ref,
-                    "new_relation_refs": list(registered.added),
-                    "network_revision": registered.view.revision,
+                    "new_topology_refs": sorted(topology.edges.keys() - session.network_context.edges.keys()),
                     "initiator": observation.initiator,
                     "executor": observation.executor,
                     "raw_archive_status": observation.raw_archive_status,
@@ -465,7 +459,7 @@ class DiagnosisReadCoordinator:
             session.ledger.record_invalidation(invalidation)
         session.case, session.network_context, session.read_feedback = (
             successor,
-            registered.view,
+            topology,
             feedback,
         )
         raw_key = diagnosis_read_key(admitted.request, session.epochs)

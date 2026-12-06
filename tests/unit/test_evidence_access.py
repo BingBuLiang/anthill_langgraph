@@ -771,13 +771,13 @@ def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, cap
         assert not fresh.get("undelivered_ranges") and not recall.get("undelivered_ranges")
 
 
-def test_discovery_binding_uses_confirmed_ranges_and_current_raw_permission(archive, monkeypatch):
+def test_topology_binding_uses_confirmed_ranges_and_current_raw_permission(archive, monkeypatch):
     record, open_access, store, case = archive
     row = record("obs:discovery", b"first\nunseen\nlast\n")
     access = open_access(actor="scoping")
     access.epochs = ContextEpochs(config_epoch="old")
     first = read(access, row.observation_id, 0, 6)
-    assert access.discovery_delivery(row.observation_id)[1] == ()
+    assert access.delivered_answer_receipts(row.observation_id) == ()
     [window] = send(access, "first", first)
     span = cite(access, window["receipt_id"])
     tail = read(access, row.observation_id, 13, 18)
@@ -790,20 +790,22 @@ def test_discovery_binding_uses_confirmed_ranges_and_current_raw_permission(arch
         patch.setattr(type(store.raw_outputs(case.case_id)), "read_capture", forbid_scan)
         patch.setattr(type(store.raw_outputs(case.case_id)), "read_range", forbid_scan)
         before = access.budget.used.copy()
-        assert access.discovery_delivery(row.observation_id) == (row.raw_output_refs[0], ((0, 6), (13, 18)))
+        refs = access.delivered_answer_receipts(row.observation_id)
+        receipts = [access.confirmed_stdout_receipt(ref) for ref in refs]
+        assert sorted((item.start, item.end) for item in receipts) == [(0, 6), (13, 18)]
+        assert all(item.blob_digest == row.raw_output_refs[0].digest for item in receipts)
         assert access.resolve_span(span.span_id, "basis_refs[0]", delivered=True) == (span, row)
-        assert access.permits_discovery_span(span.span_id)
+        assert access.permits_topology_span(span.span_id)
         assert access.budget.used == before
 
     other = open_access(actor="other")
     other.epochs = access.epochs
-    assert other.discovery_delivery(row.observation_id)[1] == ()
+    assert other.delivered_answer_receipts(row.observation_id) == ()
     access.epochs = ContextEpochs(config_epoch="new")
-    assert access.discovery_delivery(row.observation_id)[1] == ()
+    assert access.delivered_answer_receipts(row.observation_id) == ()
     access.epochs = other.epochs
     access.permits_raw = lambda *_: False
-    with pytest.raises(PermissionDenied):
-        access.discovery_delivery(row.observation_id)
+    assert access.delivered_answer_receipts(row.observation_id) == ()
     access.permits_raw = None
     evidence_id = f"ev:{row.observation_id}:raw-cli"
     with store.transaction() as tx:
@@ -815,10 +817,9 @@ def test_discovery_binding_uses_confirmed_ranges_and_current_raw_permission(arch
             origin="OBSERVED_STATE", parser_version="fixture",
         ))
         tx.mark_evidence_invalid(case.case_id, evidence_id, "Revoked")
-    assert not access.permits_discovery_window(row.observation_id, row.raw_output_refs[0].digest)
-    assert not access.permits_discovery_span(span.span_id)
-    with pytest.raises(ContractViolation, match="EVIDENCE_ARCHIVE_STALE"):
-        access.discovery_delivery(row.observation_id)
+    assert not access.permits_topology_window(row.observation_id, row.raw_output_refs[0].digest)
+    assert not access.permits_topology_span(span.span_id)
+    assert access.topology_raw_observation(span.span_id) is None
 
 
 def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):

@@ -727,7 +727,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
             [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             if scoping == 2:
-                assert tool["evidence_access_feedback"]["devices"] == ["CE"]
+                assert tool["evidence_access_feedback"]["devices"] == []
                 if collect:
                     return tools_reply("read_network", {
                         "device": "CE", "operation": "READ_BGP_PEER_STATUS",
@@ -739,14 +739,14 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 payload = json.loads(messages[-1]["content"])
                 peer_list = next(row for row in payload["context_pack"]["evidence_summary"]
                                  if row["fact"].get("peers"))
-                return tools_reply("submit_discovery_update", {
+                return tools_reply("submit_topology_update", {
                     "objects": [{
                         "ref": "peer", "basis_refs": [peer_list["evidence_id"]],
                         "object_type": "BGP_PEER", "identity": {
                             "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
                         },
                     }],
-                    "candidates": [{
+                    "leads": [{
                         "statement": "The observed peer may be an upstream dependency.",
                         "object_refs": ["peer"], "basis_refs": [peer_list["evidence_id"]],
                     }],
@@ -760,7 +760,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             if hva == 2:
                 feedback = verifier_evidence_feedback(payload, messages)
                 assert feedback["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE"
-                assert not feedback["relations"]
+                assert not feedback["edges"]
                 return tools_reply("request_discovery", {
                     "objective": "Check the structural neighborhood of the target.",
                     "known_objects": [{"object_type": "DEVICE", "identity": {"device": device}}],
@@ -770,7 +770,8 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
             if collect and hva == 4:
                 material = verifier_evidence_feedback(payload, messages)
-                assert material["status"] == "REUSED" and material["material_refs"] == [basis]
+                assert material["operation"] == "read"
+                assert material["status"] in {"OK", "ALREADY_IN_CONTEXT", "OMITTED"}, material
                 [previous] = [row for row in payload["context"]["evidence_summary"]
                               if row["evidence_id"] == basis]
                 assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
@@ -793,12 +794,17 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 assert feedback["discovery_report"]["primitive"] == "REPORT"
                 assert feedback["discovery_report"]["unresolved"] == ["No applicable neighborhood report."]
             if collect:
-                assert feedback["discovery_report"]["relation_refs"]
-                assert len(feedback["discovery_report"]["discovery_refs"]) == 2
+                assert any(ref.startswith("topology:edge:") for ref in feedback["discovery_report"]["topology_refs"])
                 [record] = [row for row in payload["context"]["evidence_summary"]
                             if row["fact"].get("peers")]
                 basis = record["evidence_id"]
-                return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": basis}})
+                windows = [row for row in payload["evidence_working_set"]
+                           if row["observation_id"] == record["observation_id"]]
+                assert any("192.0.2.6" in window["text"] for window in windows)
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "read", "observation_ids": [record["observation_id"]],
+                    "stream": "stdout", "line": 1,
+                }})
             return tools_reply("report", {"summary": "The requested structure remains uncertain."})
         gda += 1
         if gda == 1:
@@ -816,9 +822,8 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                         "related_hypotheses": ["H"],
                     },
                     "targets": [
-                        {"device": "CE", "vrf": "default", "afi_safi": "ipv4"}
-                        if collect
-                        else {"device": "CE"},
+                        {"device": "CE"},
+                        *([{"device": "CE", "vrf": "default", "afi_safi": "ipv4"}] if collect else []),
                     ],
                 },
             )
@@ -835,7 +840,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             "peers": {"192.0.2.6": {"remoteAs": 65001, "state": "Established"}},
         },
     )
-    assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
+    assert result.status == CaseStatus.ABSTAINED, result.rendered_answer
     assert (gda, hva, scoping) == (3, 3 + 2 * collect, 0 if outside else 2 + collect)
     started = events(result, "verification_started")
     with store.transaction(write=False) as tx:
@@ -853,9 +858,21 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             assert report.budget_used["NETWORK_READ"] == 1
             assert report.budget_used["MODEL_RAW_BYTES"] == 167
             assert report.budget_used["ARCHIVE_SCAN_BYTES"] == 334
-            assert len(report.discovery_refs) == 2
+            assert report.topology_refs and len(report.lead_refs) == 1
         else:
             assert set(report.budget_used) == {"LLM_CALL", "EVIDENCE_ACCESS"}
+    if collect:
+        delivered = events(result, "evidence_window_delivered")
+        scoping_sources = {row["observation_id"] for row in delivered if row["actor"].startswith("diagnosis.scoping:")}
+        verifier_sources = {
+            row["observation_id"] for row in delivered if row["actor"] == started[0]["assignment_ref"]
+        }
+        assert scoping_sources & verifier_sources
+        assert any(
+            row["actor"] == started[0]["assignment_ref"] and row["operation"] == "read"
+            and row["status"] in {"OK", "ALREADY_IN_CONTEXT"}
+            for row in events(result, "evidence_access")
+        )
     assert len(events(result, "topology_delivered")) == (1 if outside else 2)
     assert len(events(result, "scoping_read")) == int(collect)
     assert budget.used.get(BudgetResource.NETWORK_READ, 0) == int(collect)
@@ -864,7 +881,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
         "collect": collect,
         "requests": captured_requests,
         "reports": events(result, "scoping_result"),
-        "commits": events(result, "scoping_discovery_committed"),
+        "commits": events(result, "scoping_topology_committed"),
         "tool_results": events(result, "scoping_tool_result"),
         "delivery": events(result, "evidence_window_delivered"),
         "verification_reports": events(result, "verification_report"),
@@ -983,7 +1000,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
                 }})
             source = window["observation_id"]
-            return tools_reply("submit_discovery_update", {
+            return tools_reply("submit_topology_update", {
                 "objects": [{
                     "ref": "peer",
                     "object_type": "BGP_PEER", "identity": {
@@ -991,9 +1008,8 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     },
                     "basis_refs": [source],
                 }],
-                "candidates": [{
+                "leads": [{
                     "statement": "A neighbor declaration is present in the BGP configuration.",
-                    "uncertainty": "Check the operational binding separately.",
                     "object_refs": ["peer"], "basis_refs": [source],
                 }],
             }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
@@ -1010,12 +1026,10 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                 "boundary_devices": ["CE"], "expected_result": "Report the configured neighbor and source.",
             }})
         received.append(feedback)
-        [candidate] = [row for row in feedback["discoveries"] if row["kind"] == "CANDIDATE"]
-        assert candidate["provenance"] == "AGENT_PROPOSED"
-        assert candidate["current"] and candidate["authority"] == "EXPLORATORY"
-        assert candidate["ref"].startswith("discovery:")
-        assert candidate["sources"][0]["ref"].startswith("obs:")
-        assert candidate["sources"][0]["delivered_ranges"]
+        [candidate] = payload["context_pack"]["leads"]
+        assert candidate["statement"].startswith("A neighbor declaration")
+        assert candidate["basis_refs"][0].startswith("receipt:")
+        assert all(edge["relation_type"] != "PHYSICAL_LINK" for edge in feedback["edges"])
         return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
@@ -1555,7 +1569,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
         )
         assert [call_id for call_id, _ in tools] == [item["id"] for item in response_calls]
         if mode == "topology":
-            assert tools[1][1]["evidence_access_feedback"]["devices"] == ["CE"]
+            assert tools[1][1]["evidence_access_feedback"]["devices"] == []
         assert all(not item.get("evidence_access_feedback", {}).get("windows") for _, item in tools)
         user_windows = payload.get("evidence_working_set", [])
         observed.append({

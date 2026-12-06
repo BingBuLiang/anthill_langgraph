@@ -56,9 +56,9 @@ def offline_response(request):
             tool = "read_cli"
             args = {"device": "CORE_SW_01", "command": "display ip interface brief",
                     "purpose": "Check the reported VLAN interface in the local capture."}
-        elif "submit_discovery_update" not in previous_tools:
+        elif "submit_topology_update" not in previous_tools:
             window = next(row for row in payload["evidence_working_set"] if "Vlanif120" in row["text"])
-            tool = "submit_discovery_update"
+            tool = "submit_topology_update"
             args = {"objects": [{"object_type": "INTERFACE", "identity": {
                 "device": "CORE_SW_01", "name": "Vlanif120",
             }, "basis_refs": [window["observation_id"]]}]}
@@ -104,7 +104,7 @@ async def run(args, public, environment, config, *, capture_mock_gda=False):
                 "scope": tx.scope(case_id).model_dump(mode="json"),
                 "context": tx.context(case_id).model_dump(mode="json"),
                 "inventory": [item.model_dump(mode="json") for item in tx.inventories(case_id)],
-                "topology": tx.network_view(case_id).model_dump(mode="json"),
+                "topology": tx.topology(case_id).model_dump(mode="json"),
                 "observations": [row.model_dump(mode="json") for row in tx.observations(case_id)],
                 "evidence": [row.model_dump(mode="json") for row in tx.evidence(case_id, include_invalid=True)],
                 "spans": [row.model_dump(mode="json") for row in tx.spans(case_id, limit=-1)],
@@ -173,16 +173,11 @@ async def run(args, public, environment, config, *, capture_mock_gda=False):
     async def stop_before_gda(agent, *, context_pack, decision_input, **kwargs):
         pack = context_pack()
         projector = decision_input.__self__
-        projection = projector.read_relation_projection()
         access = projector.session.access
         save("handoff.json", {
             "context_pack": pack.model_dump(mode="json"), "model_input": decision_input(pack),
-            "topology_projection": {
-                "groups": [group.summary.model_dump(mode="json") for group in projection.groups],
-                "discoveries": [row.model_dump(mode="json") for row in projection.discoveries],
-                "historical_discoveries": [row.model_dump(mode="json")
-                                           for row in projection.historical_discoveries],
-            },
+            "topology": pack.topology.model_dump(mode="json"),
+            "lead_refs": [row.id for row in pack.leads],
             "authorized_observations": [row.observation_id for row in active_session.committed_observations
                                         if access.permits_observation(row)],
         })
@@ -216,7 +211,7 @@ async def run(args, public, environment, config, *, capture_mock_gda=False):
     if (
         active_session is None or not (directory / "handoff.json").exists()
         or len(end["scoping_results"]) != 1
-        or (offline and not end["topology"]["discoveries"])
+        or (offline and not end["topology"]["nodes"])
         or (capture_mock_gda and not (directory / "mock-gda-wire-001.json").exists())
     ):
         raise RuntimeError("Scoping checkpoint did not meet the experiment preflight")

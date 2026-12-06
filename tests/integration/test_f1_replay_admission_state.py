@@ -20,7 +20,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, fake_docker,
     store = SQLiteDomainStore(path)
     snapshots = []
     tables = ('cases', 'scopes', 'case_contexts', 'context_needs', 'observations',
-              'evidence', 'findings', 'network_views', 'network_relations', 'evidence_spans')
+              'evidence', 'findings', 'topology_nodes', 'topology_edges', 'evidence_spans')
     def snapshot():
         with sqlite3.connect(path) as connection:
             return {table: sorted(connection.execute(f'SELECT * FROM {table}').fetchall()) for table in tables}

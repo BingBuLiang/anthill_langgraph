@@ -34,7 +34,7 @@ from anthill.contracts.goals import VerificationReport
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.context import NetworkContextView
+from anthill.network.context import TopologyPool
 from anthill.network.derivation import DerivationGap
 
 _INIT_NOTE = (
@@ -55,7 +55,7 @@ def render_task_initialization(
     context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
     case_context: CaseContext | None = None,
-    network_context: NetworkContextView | None = None,
+    network_context: TopologyPool | None = None,
     network_gaps: Sequence[DerivationGap] = (),
     capabilities: CapabilityRegistry | None = None,
 ) -> str:
@@ -136,7 +136,7 @@ def render_task_initialization(
         ]
     )
     revisions = ContextRevisions.of(
-        scope=scope, network_view=network_context, case_context=case_context
+        scope=scope, case_context=case_context
     )
     lines.append(f"revisions: {revisions.label()}")
     lines.extend(_candidate_domain_lines(scope))
@@ -238,36 +238,20 @@ def render_verification_report(
 
 
 def _network_context_lines(
-    view: NetworkContextView, gaps: Sequence[DerivationGap]
+    view: TopologyPool, gaps: Sequence[DerivationGap]
 ) -> list[str]:
-    r"""渲染局部网络关系视图 $\widehat T_t$。
-
-    每条关系都带来源与类型：`REPORTED_CONNECTIVITY` 只是“用户说这两台设备之间有
-    连接”，不是物理直连；`PHYSICAL_LINK` 才带接口端点。没有版本锚点的记录直接
-    显示 "epoch=none"，表示“版本未知”，而不是“与所有版本兼容”。缺口单独列出，
-    因为这里**没有**负向覆盖：
-
-    \[
-    (u,v)\notin\widehat T_t\;\not\Rightarrow\;(u,v)\notin T .
-    \]
-    """
-    lines = [
-        f"network-context (local relations rev {view.revision}, "
-        f"{len(view.groups())} semantic groups; reported or observed, not verified topology):"
-    ]
-    if not view.relations:
+    lines = [f"topology ({len(view.nodes)} nodes, {len(view.edges)} edges)"]
+    if not view.edges:
         lines.append("  relations: (none)")
-    for relation in view.relations:
-        anchor = relation.version_anchor
-        epoch = "none" if anchor is None else f"{anchor.config_epoch}/{anchor.state_epoch}"
-        arrow = "→" if relation.directed else "—"
+    for edge in view.edges.values():
+        source, target = view.endpoints(edge)
+        arrow = "→" if RELATION_SPECS[edge.relation_type].directed else "—"
+        origins = ", ".join(sorted({item.origin.value for item in edge.sources}))
         lines.append(
-            f"  - {relation.relation_type.value} [{relation.origin.value}] "
-            f"{_ref_line(relation.source_object)} {arrow} {_ref_line(relation.target_object)}"
+            f"  - {edge.relation_type.value} [{origins}] "
+            f"{_ref_line(source)} {arrow} {_ref_line(target)}"
         )
-        lines.append(
-            f"    refs: {', '.join(relation.source_refs)} | epoch: {epoch}"
-        )
+        lines.append(f"    refs: {', '.join(ref for item in edge.sources for ref in item.refs)}")
     if not gaps:
         lines.append("  gaps: (none)")
         return lines
@@ -376,7 +360,7 @@ def _intent_lines(task: TaskContract) -> list[str]:
 def _capability_transparency_lines(
     task: TaskContract,
     capabilities: CapabilityRegistry | None,
-    network_context: NetworkContextView | None,
+    network_context: TopologyPool | None,
 ) -> list[str]:
     r"""渲染能力透明投影：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。
 
@@ -405,7 +389,7 @@ def _capability_transparency_lines(
         )
     if network_context is not None:
         observed = sorted(
-            {record.relation_type.value for record in network_context.relations}
+            {record.relation_type.value for record in network_context.edges.values()}
         )
         lines.append(
             "  observed relation-types: " + ("(none yet)" if not observed else _join(observed))

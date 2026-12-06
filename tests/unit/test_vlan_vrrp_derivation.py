@@ -16,6 +16,8 @@ r"""Part-3 纵向切片：VRRP 观测与 VLAN 配置派生类型化网络关系�
 
 from __future__ import annotations
 
+from anthill.contracts.relations import relation_spec
+
 from datetime import UTC, datetime
 
 import pytest
@@ -34,7 +36,6 @@ from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
     READ_VRRP_STATUS,
-    VrrpStatusResponse,
 )
 from anthill.network.derivation import (
     DerivationGapReason,
@@ -149,11 +150,11 @@ def test_vrrp_observation_derives_instance_on_interface_relations() -> None:
     (v4, v6) = derivation.relations
     for relation in (v4, v6):
         assert relation.relation_type is NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE
-        assert relation.kind is NetworkRelationKind.LOGICAL
-        assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
-        assert relation.source_refs == ("ev:1",)
-        assert relation.version_anchor.config_epoch == "cfg-1"
-        assert relation.version_anchor.state_epoch == "state-1"
+        assert relation_spec(relation.relation_type).kind is NetworkRelationKind.LOGICAL
+        assert relation.material.origin is RelationOrigin.OBSERVATION_DERIVED
+        assert relation.material.refs == ("ev:1",)
+        assert observation.payload["config_epoch"] == "cfg-1"
+        assert observation.payload["state_epoch"] == "state-1"
         assert relation.source_object.object_type is ObjectType.VRRP_INSTANCE
         assert relation.target_object.object_type is ObjectType.INTERFACE
     # 实例身份用四元键，角色状态不进身份。
@@ -236,13 +237,13 @@ def test_config_derives_vlan_bound_to_subinterface() -> None:
     assert derivation.gaps == ()
     (relation,) = derivation.relations
     assert relation.relation_type is NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE
-    assert relation.kind is NetworkRelationKind.LOGICAL
-    assert relation.origin is RelationOrigin.OBSERVATION_DERIVED
-    assert relation.source_refs == ("ev:cfg:1",)
+    assert relation_spec(relation.relation_type).kind is NetworkRelationKind.LOGICAL
+    assert relation.material.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert relation.material.refs == ("ev:cfg:1",)
     assert relation.source_object.object_type is ObjectType.VLAN
     assert relation.source_object.identity == {"device": "CE", "vlan_id": "100"}
     assert relation.target_object.identity == {"device": "CE", "name": "eth0.100"}
-    assert relation.version_anchor.config_epoch == "cfg-1"
+    assert observation.payload["config_epoch"] == "cfg-1"
 
 
 def test_config_derives_vlan_only_from_encapsulation_lines() -> None:

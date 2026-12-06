@@ -73,7 +73,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     DeviceConfigCapability,
 )
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 
 # --------------------------------------------------------------------------- #
 # 中性占位 fixture：不绑定真实拓扑（负向约束：不硬编码设备/策略/IP）。
@@ -444,7 +444,7 @@ def _materials(records: tuple[EvidenceRecord, ...]) -> dict[str, Any]:
             observation_targets=frozenset({_RTR}),
         ),
         context=CaseContext(case_id=_CASE),
-        network_view=initial_network_context(_CASE),
+        network_view=TopologyPool(case_id=_CASE),
         ledger=ledger,
         capabilities=CapabilityRegistry(
             [

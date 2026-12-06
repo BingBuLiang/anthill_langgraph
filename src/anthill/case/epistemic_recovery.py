@@ -20,6 +20,7 @@ from anthill.case.orchestration.decision_admission import (
     mechanism_binding_current,
 )
 from anthill.case.orchestration.epistemic_state import (
+    topology_citation_pins,
     EpistemicState,
     interpretation_json,
     project_hypothesis_basis,
@@ -40,7 +41,8 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.discovery_projection import visible_discoveries
+from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -558,49 +560,56 @@ def recover_epistemic_projection(
 
     state.refresh_question_answers(question_basis_current)
     summary = state.summary()
-    cited_discoveries = {
-        ref for row in summary.hypotheses for ref in row.basis_refs
-        if ref.startswith("discovery:")
-    }
-    current_discoveries = set()
-    if cited_discoveries and epochs is not None and epochs_known:
-        def discovery_window_current(ref: str, digest: str) -> bool:
-            if not allow_raw or tx.invalidations(case_id, f"ev:{ref}:raw-cli"):
-                return False
-            blob = next((item for item in observations[ref].raw_output_refs
-                         if item.stream == "stdout" and item.digest == digest), None)
-            if blob is None:
-                return False
-            try:
-                archive.assert_archived(blob.digest, blob.captured_bytes)
-            except RawOutputError:
-                return False
-            return True
-
-        def discovery_span_current(ref: str) -> bool:
-            span = all_spans.get(ref)
-            return (
-                span is not None and span.observation_id in observations
-                and discovery_window_current(span.observation_id, span.blob_digest)
-                and question_basis_current(ref)
-            )
-
-        current_discoveries = {
-            row.ref for row in visible_discoveries(
-                tx.network_view(case_id).discoveries, tuple(observations.values()),
-                config_epoch=epochs.config_epoch, state_epoch=epochs.state_epoch,
-                active_evidence=active, devices=scope.observation_targets,
-                permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
-                permits_span=discovery_span_current,
-                permits_window=discovery_window_current,
-            )
-            if row.ref in cited_discoveries
+    pins_by_hypothesis = topology_citation_pins(events)
+    current_structure = {}
+    if pins_by_hypothesis and epochs is not None and epochs_known:
+        delivered_windows = {
+            f"receipt:{payload['receipt_id']}": payload
+            for event in events if event.get("kind") == "evidence_window_delivered"
+            and isinstance(payload := event.get("payload"), dict)
+            and payload.get("substantive") is True and isinstance(payload.get("receipt_id"), str)
         }
+
+        def raw_material(ref: str) -> str | None:
+            if not allow_raw:
+                return None
+            span = all_spans.get(ref)
+            material = span.model_dump(mode="json") if span else delivered_windows.get(ref)
+            if material is None:
+                record = evidence.get(ref)
+                return record.observation_id if record and (
+                    evidence_issue(ref, freshness_seconds) is None
+                ) else None
+            origin = material.get("observation_id")
+            if not isinstance(origin, str) or observation_issue(origin, freshness_seconds):
+                return None
+            if tx.invalidations(case_id, f"ev:{origin}:raw-cli") or material.get("stream") != "stdout":
+                return None
+            blob = next((row for row in observations[origin].raw_output_refs
+                         if row.stream == "stdout" and row.digest == material.get("blob_digest")), None)
+            start, end = material.get("start_byte"), material.get("end_byte")
+            if blob is None or type(start) is not int or type(end) is not int:
+                return None
+            try:
+                data = archive.read_range(blob.digest, blob.captured_bytes, start, end).data
+                return origin if sha256(data).hexdigest() == material.get("slice_digest") else None
+            except RawOutputError:
+                return None
+
+        current_structure = select_topology(
+            topology=tx.topology(case_id), observations=tuple(observations.values()),
+            ledger=ledger, capabilities=containerlab_capabilities(), epochs=epochs,
+            inventories=tx.inventories(case_id), devices=scope.observation_targets,
+            permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
+            invalidations=ledger.invalidations, raw_material=raw_material,
+        ).citation_basis()
     hypothesis_rows = []
     for row in summary.hypotheses:
         pins = dict(state._hypotheses[row.ref].current.interpretation_revisions)
         hypothesis_rows.append(project_hypothesis_basis(row, lambda ref, pins=pins: (
-            ref in current_findings or ref in current_discoveries
+            ref in current_findings
+            or (ref in current_structure
+                and current_structure[ref] == pins_by_hypothesis.get(row.ref, {}).get(ref))
             or ((record := assessments.get(ref)) is not None
                 and (projected := projections.get(record.goal_id)) is not None
                 and ref in projected.applicable_assessment_refs)

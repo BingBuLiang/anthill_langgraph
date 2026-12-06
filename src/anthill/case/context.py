@@ -385,7 +385,7 @@ def _commit(context: CaseContext, updated: ContextNeed) -> CaseContext:
             for need in context.needs
         )
     return CaseContext(
-        case_id=context.case_id, revision=context.revision + 1, needs=needs
+        case_id=context.case_id, revision=context.revision + 1, needs=needs, leads=context.leads
     )
 
 

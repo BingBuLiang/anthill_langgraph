@@ -81,7 +81,8 @@ class PathHop(StrictModel):
     prefix_list: str | None = None
     route_map_sequence: int | None = None
     relation_type: str
-    record_refs: tuple[str, ...]
+    edge_refs: tuple[str, ...]
+    material_refs: tuple[str, ...] = ()
     original_source: ObjectRef
     original_target: ObjectRef
     direction: Literal["FORWARD", "INVERSE_QUERY", "LOCAL_COMPOSITION"]

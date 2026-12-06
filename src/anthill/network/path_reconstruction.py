@@ -16,7 +16,7 @@ from anthill.evidence.applicability import (
     JointEvidenceKind,
     assess_bundle_compatibility,
 )
-from anthill.network.relation_projection import ProjectedRelation, RelationProjection
+from anthill.network.topology_query import EdgeUse, TopologySelection
 
 _TOPOLOGY = {"NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY"}
 _BINDING = "ROUTE_MAP_BOUND_TO_PEER"
@@ -54,16 +54,16 @@ def _matches(query: ObjectRef, actual: ObjectRef, topology: bool) -> bool:
     return object_fingerprint(query) == object_fingerprint(actual)
 
 
-def _make_hop(row: ProjectedRelation, *, inverse: bool = False) -> PathHop:
+def _make_hop(row: EdgeUse, *, inverse: bool = False) -> PathHop:
     source = row.source
-    original = row.record
     return PathHop(
         start=row.right if inverse else row.left,
         end=row.left if inverse else row.right,
-        original_source=original.source_object if original else row.left,
-        original_target=original.target_object if original else row.right,
+        original_source=row.original_source,
+        original_target=row.original_target,
         direction="INVERSE_QUERY" if inverse else "FORWARD",
-        record_refs=(source.record_ref,),
+        edge_refs=(source.edge_ref,),
+        material_refs=source.material_refs,
         origin=source.origin,
         relation_type=row.key[0],
         evidence_refs=source.evidence_refs,
@@ -73,21 +73,22 @@ def _make_hop(row: ProjectedRelation, *, inverse: bool = False) -> PathHop:
 
 
 def _index(
-    projection: RelationProjection,
+    projection: TopologySelection,
     goal: PathGoal,
     lookup: Callable[[str], EvidenceRecord | None],
     deadline: float,
 ) -> tuple[dict[tuple, list[_Edge]], dict[tuple, list[PathGap]], bool]:
     config = goal.kind is PathKind.CONFIGURATION_DEPENDENCY
-    relation_rows: dict[str, ProjectedRelation] = {}
-    for group in projection.groups:
+    relation_rows: dict[str, list[EdgeUse]] = defaultdict(list)
+    for group in projection.edges:
         for row in group.rows:
             if monotonic() >= deadline:
                 return {}, {}, True
-            relation_rows[row.source.record_ref] = row
+            if row.trusted:
+                relation_rows[row.source.edge_ref].append(row)
     edges: dict[tuple, list[_Edge]] = defaultdict(list)
     gaps: dict[tuple, list[PathGap]] = defaultdict(list)
-    for group in projection.groups:
+    for group in projection.edges:
         if monotonic() >= deadline:
             return edges, gaps, True
         kind = group.summary.relation_type
@@ -124,7 +125,7 @@ def _index(
                                 relation_refs=tuple(
                                     dict.fromkeys(
                                         (
-                                            *hop.record_refs,
+                                            *hop.edge_refs,
                                             *group.summary.conflicting_relation_refs[:4],
                                         )
                                     )
@@ -135,7 +136,7 @@ def _index(
                         )
                     continue
                 # Stable grouping retains alternatives with distinct evidence time slices.
-                signature = (inverse, row.trusted, source.version_anchor, source.observation_refs)
+                signature = (inverse, row.trusted, row.anchor, source.observation_refs)
                 if signature in seen:
                     continue
                 seen.add(signature)
@@ -146,7 +147,7 @@ def _index(
                             item
                             for item in group.summary.compositions
                             if item.kind == "RECIPROCAL_LLDP_REPORTS"
-                            and source.record_ref in item.supporting_relation_refs
+                            and source.edge_ref in item.supporting_relation_refs
                         ),
                         None,
                     )
@@ -154,18 +155,20 @@ def _index(
                         references = tuple(
                             dict.fromkeys(
                                 (
-                                    *hop.record_refs,
+                                    *hop.edge_refs,
                                     *reciprocal.supporting_relation_refs,
                                 )
                             )
                         )
+                        local, reverse = reciprocal.required_premises
                         supporting = tuple(
-                            other
-                            for ref in references[1:]
-                            if (other := relation_rows.get(ref)) is not None and other.trusted
+                            other for ref in references[1:] for other in relation_rows[ref]
+                            if other.source.evidence_refs == reverse.evidence_refs
                         )
-                        corroborated = not reciprocal.unmet_premises and (
-                            len(supporting) + 1 == len(references)
+                        corroborated = (
+                            row.trusted and not reciprocal.unmet_premises
+                            and row.source.evidence_refs == local.evidence_refs
+                            and len(supporting) == 1
                         )
                         if corroborated:
                             materials += tuple(
@@ -176,7 +179,11 @@ def _index(
                         hop = hop.model_copy(
                             update={
                                 "corroborated": corroborated,
-                                "record_refs": references if corroborated else hop.record_refs,
+                                "edge_refs": references if corroborated else hop.edge_refs,
+                                "material_refs": tuple(dict.fromkeys((
+                                    *hop.material_refs,
+                                    *(ref for other in supporting for ref in other.source.material_refs),
+                                ))),
                                 "evidence_refs": tuple(
                                     dict.fromkeys(
                                         (
@@ -219,7 +226,7 @@ def _index(
                 for item in group.summary.compositions:
                     if (
                         item.kind != "BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE"
-                        or source.record_ref not in item.supporting_relation_refs
+                        or source.edge_ref not in item.supporting_relation_refs
                         or item.prefix_list != goal.target_prefix_list
                     ):
                         continue
@@ -275,9 +282,12 @@ def _path(
     verdict = _joint(edges, goal.kind is PathKind.CONFIGURATION_DEPENDENCY)
     complete = (
         reached
-        and verdict is EvidenceApplicability.APPLICABLE
         and goal.kind is not PathKind.BEHAVIOR_CANDIDATE
-        and not any(edge.blocked or edge.hop.origin.model_proposed for edge in edges)
+        and not any(edge.blocked for edge in edges)
+        and (
+            verdict is EvidenceApplicability.APPLICABLE
+            or (goal.kind is PathKind.TOPOLOGICAL and len(edges) == 1 and edges[0].hop.origin.model_proposed)
+        )
     )
     return StructuralPath(
         hops=tuple(edge.hop for edge in edges),
@@ -290,7 +300,7 @@ def _path(
 
 def reconstruct_path(
     goal: PathGoal,
-    projection: RelationProjection,
+    projection: TopologySelection,
     lookup: Callable[[str], EvidenceRecord | None],
     *,
     deadline: float | None = None,
@@ -348,20 +358,20 @@ def reconstruct_path(
             if (
                 hop.direction == "LOCAL_COMPOSITION"
                 and chain
-                and not set(hop.record_refs).intersection(chain[-1].hop.record_refs)
+                and not set(hop.edge_refs).intersection(chain[-1].hop.edge_refs)
             ):
                 continue
             end = hop.end
             identity = _node(end, topology) if end is not None else ("prefix_list", hop.prefix_list)
             if identity in nodes:
-                if chain and not set(hop.record_refs).intersection(chain[-1].hop.record_refs):
+                if chain and not set(hop.edge_refs).intersection(chain[-1].hop.edge_refs):
                     remember(
                         (
                             PathGap(
                                 reason="RELATION_GAP",
                                 frontier=frontier,
                                 detail="A cited relation returns to a visited node.",
-                                relation_refs=hop.record_refs,
+                                relation_refs=hop.edge_refs,
                             ),
                         )
                     )
@@ -402,7 +412,7 @@ def reconstruct_path(
                                 frontier=end or hop.start,
                                 detail="No common window or snapshot for all path sources.",
                                 relation_refs=tuple(
-                                    ref for part in result.hops for ref in part.record_refs
+                                    ref for part in result.hops for ref in part.edge_refs
                                 ),
                             ),
                         )
@@ -414,7 +424,7 @@ def reconstruct_path(
                                 reason="IDENTITY_GAP" if unresolved else "EVIDENCE_GAP",
                                 frontier=end or hop.start,
                                 detail="Resolve the endpoint or check the missing premise.",
-                                relation_refs=hop.record_refs,
+                                relation_refs=hop.edge_refs,
                                 evidence_refs=hop.evidence_refs,
                             ),
                         )
@@ -431,7 +441,7 @@ def reconstruct_path(
                         reason="RELATION_GAP",
                         frontier=frontier,
                         detail="Inspect the observations for a connection here.",
-                        relation_refs=chain[-1].hop.record_refs if chain else (),
+                        relation_refs=chain[-1].hop.edge_refs if chain else (),
                     ),
                 )
             )

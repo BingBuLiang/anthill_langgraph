@@ -15,7 +15,7 @@ from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import InspectMaterialAction
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
-    ScopingDiscoveryUpdate,
+    ScopingTopologyUpdate,
     ScopingEvidenceRequest,
     ScopingInspectEvidence,
     ScopingLoadSkill,
@@ -23,7 +23,6 @@ from anthill.contracts.scoping import (
     ScopingReadNetwork,
     ScopingReturnResult,
 )
-from anthill.contracts.scoping_discovery import LOCAL_DISCOVERY_IDENTITIES
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
     base_native_tool,
@@ -49,23 +48,22 @@ class ScopingToolAvailability:
     evidence_available: bool = False
     skills_available: bool = False
     cli_devices: frozenset[str] | None = None
-    historical_available: bool = True
     relations_available: bool = False
-    discovery_available: bool = True
+    topology_update_available: bool = True
 
 
 type ScopingAction = (
     ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence
-    | ScopingReturnResult | ScopingDiscoveryUpdate
+    | ScopingReturnResult | ScopingTopologyUpdate
 )
 
 _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
     "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
-    "submit_discovery_update": (
-        "SUBMIT_DISCOVERY_UPDATE",
-        ScopingDiscoveryUpdate,
+    "submit_topology_update": (
+        "SUBMIT_TOPOLOGY_UPDATE",
+        ScopingTopologyUpdate,
         "Commit sourced local structure and remaining environment needs.",
     ),
     "return_result": (
@@ -78,8 +76,8 @@ _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
 
 def _enabled(availability: ScopingToolAvailability) -> set[str]:
     names = {"return_result"}
-    if availability.discovery_available:
-        names.add("submit_discovery_update")
+    if availability.topology_update_available:
+        names.add("submit_topology_update")
     if availability.network_reads_available and availability.device_operations:
         if any(availability.device_operations.values()):
             names.add("read_network")
@@ -94,82 +92,25 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
-def _discovery_schema(value: Any, *, named: bool = False) -> Any:
-    """Keep the wire constraints and omit repeated descriptions and defaults."""
-    if isinstance(value, dict):
-        return {
-            key: _discovery_schema(item, named=key in {"properties", "$defs"})
-            for key, item in value.items() if named or key not in {"description", "default"}
-        }
-    if isinstance(value, list):
-        return [_discovery_schema(item) for item in value]
-    return value
-
-
-def _describe_discovery_schema(parameters: dict) -> dict:
-    schema = _discovery_schema(parameters)
+def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
     definitions = schema["$defs"]
-    basis = definitions["BasisRefs"]
-    basis["description"] = (
-        "Use delivered obs: observations, normalized ev: evidence, or delivered span: IDs."
-    )
-    basis["items"].update(
-        pattern=r"^(obs:|ev:|span:).+", **{"not": {"pattern": r"^ev:.*:raw-cli$"}},
-    )
+    for name in ("ContextNeedKind", "NeedAnswerTarget", "NetworkRelationType", "ObjectRef", "ObjectType"):
+        definitions[name].pop("description", None)
     catalog = ObjectSchemaRegistry()
-    endpoint_types = {
-        kind for spec in RELATION_SPECS.values() for kind in spec.source_types | spec.target_types
-    }
-    identity_keys = [
+    definitions["TopologyObjectUpdate"]["description"] = (
+        "Identify a new object by type and identity, or update an existing object using node_ref."
+    )
+    properties = definitions["TopologyObjectUpdate"]["properties"]
+    properties["identity"]["description"] = "; ".join(
         f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}"
-        for kind in sorted(endpoint_types | {ObjectType.DEVICE, *LOCAL_DISCOVERY_IDENTITIES})
-    ]
-    definitions["DiscoveryObject"]["properties"]["identity"]["description"] = (
-        "; ".join(identity_keys) + ". One source device can fill device for "
-        + ", ".join(kind.value for kind in LOCAL_DISCOVERY_IDENTITIES) + "."
+        for kind in sorted({ObjectType.DEVICE, *(item for rule in RELATION_SPECS.values()
+                                              for item in rule.source_types | rule.target_types)})
     )
-    for kind in ("DiscoveryNeedAnswer", "DiscoveryLead"):
-        definitions[kind]["properties"]["discovery_refs"]["description"] = (
-            "Use a current discovery: ID or a same-update record alias."
-        )
-    definitions["DiscoveryObject"]["properties"]["ref"]["description"] = (
-        "Object alias for this update only. Committed object IDs start with obj:."
-    )
-    attribute = definitions["DiscoveryAttribute"]["properties"]
-    attribute["derivation"]["description"] = (
-        "EXTRACTED by default. Use INFERRED when interpreting or combining observations."
-    )
-    attribute["basis_refs"]["description"] = (
-        "Omit to inherit this object's sources. Supply refs for a different basis."
-    )
-    attribute["value"]["description"] = (
-        "Arrays list observed values. Coverage requires separate evidence."
-    )
-    relation = definitions["DiscoveryRelation"]
+    relation = definitions["TopologyRelationUpdate"]
     relation["description"] = (
-        "Endpoints are current obj: IDs or object aliases declared in this update."
-    )
-    relation["properties"]["relation_type"]["description"] = (
-        "Endpoint types (source -> target, <-> unordered). "
+        "Use an existing topology:node ID or the alias of an object in this batch. "
         + "; ".join(f"{kind.value}: {spec.endpoint_signature()}" for kind, spec in RELATION_SPECS.items())
     )
-    definitions["DiscoveryCandidate"]["properties"]["statement"]["description"] = (
-        "Tentative structure with what remains uncertain."
-    )
-    definitions["DiscoveryLead"]["description"] = (
-        "Use statement with object_refs and basis_refs, or statement with discovery_refs "
-        "whose applicable records supply both. Use current obj: IDs or same-update object aliases "
-        "in object_refs."
-    )
-    definitions["DiscoveryLead"]["properties"]["statement"]["description"] = (
-        "A sourced next check or conditional local impact."
-    )
-    need = definitions["DiscoveryNeedProposal"]["properties"]
-    need["question"]["description"] = (
-        "An open question. Submit kind and question independently. Add target scope as needed."
-    )
-    need["purpose"]["description"] = "Optional. Include only when it adds a distinct investigation reason."
-    need["related_symptom_indices"]["description"] = "Omit for one reported symptom. Select indices for multiple symptoms."
     return schema
 
 
@@ -192,8 +133,8 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             schema["properties"]["operation"]["enum"] = sorted(set().union(*devices.values()))
             schema["properties"]["device"]["enum"] = sorted(devices)
         parameters = compact_schema(schema)
-        if name == "submit_discovery_update":
-            parameters = _describe_discovery_schema(parameters)
+        if name == "submit_topology_update":
+            parameters = _describe_topology_schema(parameters)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
@@ -216,11 +157,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         }}
         definitions.append(definitions_tool)
     if "query_topology" in enabled:
-        definitions.append(
-            base_native_tool(
-                "query_topology", historical_available=availability.historical_available
-            )
-        )
+        definitions.append(base_native_tool("query_topology"))
     return definitions
 
 
@@ -237,8 +174,6 @@ def scoping_native_action(
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "query_topology":
-        if not availability.historical_available and "include_historical" in arguments:
-            raise ValueError("include_historical is unavailable during initial scoping")
         return ScopingInspectEvidence(
             kind="INSPECT_EVIDENCE",
             request=ScopingEvidenceRequest(base_native_request(name, dict(arguments)).root),

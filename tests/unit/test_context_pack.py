@@ -7,7 +7,7 @@ from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind, ContextNeedStatus
-from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus, EpochMatch
+from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus
 from anthill.contracts.enums import (
     BudgetResource,
     CoverageCompleteness,
@@ -19,8 +19,8 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.relations import (
-    NetworkRelation,
-    NetworkRelationKind,
+    RelationInput,
+    TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
@@ -36,7 +36,7 @@ from anthill.network.capabilities import (
     capability_parameters,
     containerlab_capabilities,
 )
-from anthill.network.context import initial_network_context, register_relations
+from anthill.network.context import TopologyPool
 
 _CASE = "case:pack"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
@@ -79,21 +79,17 @@ def _evidence(evidence_id: str, device: str, epoch: int, *, case_id: str = _CASE
     )
 
 
-def _peer_relation(record: EvidenceRecord) -> NetworkRelation:
-    return NetworkRelation(
-        relation_id=f"relation:{record.evidence_id}",
-        case_id=_CASE,
-        kind=NetworkRelationKind.LOGICAL,
-        relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
-        source_object=ObjectRef(
+def _peer_relation(record: EvidenceRecord) -> RelationInput:
+    return RelationInput(
+               case_id=_CASE,
+               relation_type=NetworkRelationType.BGP_PEER_ON_DEVICE,
+               source_object=ObjectRef(
             object_type=ObjectType.BGP_PEER,
             identity={"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.2"},
         ),
-        target_object=_device("CE"),
-        origin=RelationOrigin.OBSERVATION_DERIVED,
-        source_refs=(record.evidence_id,),
-        version_anchor=record.version,
-    )
+               target_object=_device("CE"),
+               material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(record.evidence_id,)),
+           )
 
 
 def _need(need_id: str, device: str, *, resolution: str | None = None) -> ContextNeed:
@@ -119,27 +115,19 @@ def materials():
     for record in (current, old, unrelated, foreign):
         ledger.append_once(record)
     ledger.mark_invalid(old.evidence_id, "old deployment")
-    reported = NetworkRelation(
-        relation_id="relation:reported",
-        case_id=_CASE,
-        kind=NetworkRelationKind.UNSPECIFIED,
-        relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
-        source_object=_device("CE"),
-        target_object=_device("CORE"),
-        origin=RelationOrigin.USER_REPORTED,
-        source_refs=("reported:0",),
-    )
+    reported = RelationInput(
+                   case_id=_CASE,
+                   relation_type=NetworkRelationType.REPORTED_CONNECTIVITY,
+                   source_object=_device("CE"),
+                   target_object=_device("CORE"),
+                   material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("reported:0",)),
+               )
     lab_declared = reported.model_copy(
         update={
-            "relation_id": "relation:lab",
-            "origin": RelationOrigin.LAB_DECLARED,
-            "source_refs": ("lab:link-1",),
+            "material": TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:link-1",)),
         }
     )
-    view = register_relations(
-        initial_network_context(_CASE),
-        (reported, lab_declared, _peer_relation(old), _peer_relation(current)),
-    ).view
+    view = TopologyPool(case_id=_CASE).ingest((reported, lab_declared, _peer_relation(old), _peer_relation(current)))
     case = CaseRecord(
         case_id=_CASE,
         task=TaskContract(
@@ -187,7 +175,6 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
     pack = build_context_pack(**materials)
 
     assert pack.investigation_scope.revision == 7
-    assert pack.network_context.revision == 4
     assert pack.context_needs.revision == 2
     assert pack.context_needs.resolved[0].resolution_refs == ("ev:current",)
     assert pack.remaining_budget == {BudgetResource.NETWORK_READ: 2}
@@ -197,43 +184,29 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
     ]
     assert pack.task_constraints.excluded_fault_targets == ("ISP",)
 
-    relations = {
-        item.relation.relation_id: item for item in pack.network_context.relevant_relations
-    }
-    assert relations["relation:reported"].relation.origin is RelationOrigin.USER_REPORTED
-    groups = {group.relation_type: group for group in pack.network_context.relation_groups}
-    assert {row.origin for row in groups["REPORTED_CONNECTIVITY"].sources} == {
+    edges = {edge.relation_type: edge for edge in pack.topology.edges}
+    assert {row.origin for row in edges["REPORTED_CONNECTIVITY"].sources} == {
         RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
     }
-    assert relations["relation:reported"].epoch_match is EpochMatch.UNKNOWN
-    assert groups["BGP_PEER_ON_DEVICE"].historical_count == 1
-    assert relations["relation:ev:current"].applicability == "CURRENT"
-    assert relations["relation:ev:current"].epoch_match is EpochMatch.MATCH
-    assert relations["relation:ev:current"].relation.source_refs == ("ev:current",)
+    [peer] = edges["BGP_PEER_ON_DEVICE"].sources
+    assert peer.origin is RelationOrigin.OBSERVATION_DERIVED
+    assert peer.applicability == "CURRENT"
+    assert peer.material_refs == ("ev:current",)
 
     evidence = {item.evidence_id: item for item in pack.evidence_summary}
     assert "ev:foreign" not in evidence
     assert "ev:old" not in evidence
-    (historical,) = [
-        row for row in groups["BGP_PEER_ON_DEVICE"].sources
-        if row.record_ref == "relation:ev:old"
-    ]
-    assert historical.applicability == "SUPERSEDED"
-    assert historical.evidence_refs == ("ev:old",)
     assert evidence["ev:current"].fact["peer_count"] == 2
     assert "private command transcript" not in pack.model_dump_json()
     assert ContextPack.model_validate_json(pack.model_dump_json()) == pack
     assert "discovery_feedback" not in ContextPack.model_fields
-    assert "discoveries" in type(pack.network_context).model_fields
     assert all("discovery_intents" not in type(item).model_fields
                for item in pack.available_capabilities)
 
-    endpoint = relations["relation:ev:current"].relation.source_object
-    endpoint.identity["device"] = "CHANGED"
-    assert (
-        materials["network_view"].relation("relation:ev:current").source_object.identity["device"]
-        == "CE"
-    )
+    edge = edges["BGP_PEER_ON_DEVICE"]
+    edge.source_object.identity["device"] = "CHANGED"
+    topology = materials["network_view"]
+    assert topology.endpoints(topology.edges[edge.id])[0].identity["device"] == "CE"
 
 
 def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None:
@@ -241,10 +214,10 @@ def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None
         **materials, focus=ContextPackFocus(object_hints=("192.0.2.2",), max_items=1)
     )
     assert pack.context_needs.open == ()
-    (relation,) = pack.network_context.relevant_relations
-    assert relation.relation.origin is RelationOrigin.OBSERVATION_DERIVED
-    assert relation.relation.relation_id == "relation:ev:current"
-    assert pack.network_context.relation_groups[0].historical_count == 1
+    [edge] = pack.topology.edges
+    assert edge.relation_type == "BGP_PEER_ON_DEVICE"
+    assert edge.sources[0].origin is RelationOrigin.OBSERVATION_DERIVED
+    assert edge.sources[0].material_refs == ("ev:current",)
     (record,) = pack.evidence_summary
     assert record.evidence_id == "ev:current"
     assert record.omitted_fact_items == 1
@@ -326,3 +299,30 @@ def test_bgp_contract_agrees_with_runtime(table, peer, semantics, valid) -> None
         with pytest.raises(ContractViolation):
             capability.validate_request(request)
     assert schema_valid == valid
+
+
+def test_scoped_pack_hides_lead_and_answer_when_their_material_is_not_authorized(materials):
+    from anthill.contracts.context import CaseLead
+
+    context = materials["context"]
+    need = next(need for need in context.needs if "CE" in need.related_object_hints)
+    resolved = need.model_copy(update={
+        "status": ContextNeedStatus.RESOLVED, "resolution_refs": ("ev:scoped",),
+        "answer_summary": "A scoped material conclusion.", "answer_refs": ("ev:scoped",),
+    })
+    lead = CaseLead(
+        id="lead:private", statement="Check the scoped finding.", basis_refs=("ev:scoped",),
+    )
+    materials["context"] = context.model_copy(update={"needs": (resolved,), "leads": (lead,)})
+
+    allowed = build_context_pack(**materials, permitted_context_material=lambda ref: ref == "ev:scoped")
+    assert allowed.leads == (lead,)
+    assert allowed.context_needs.resolved == (resolved,)
+
+    denied = build_context_pack(**materials, permitted_context_material=lambda _: False)
+    assert not denied.leads and not denied.context_needs.resolved
+    [open_need] = denied.context_needs.open
+    assert open_need.need_id == need.need_id
+    assert open_need.answer_summary is None and not open_need.answer_refs
+    assert not open_need.resolution_refs
+    assert materials["context"].needs == (resolved,)

@@ -41,7 +41,7 @@ from anthill.network.capabilities import (
     BgpPeerStatusCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import initial_network_context
+from anthill.network.context import TopologyPool
 
 _CASE = "case:pack"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")
@@ -114,7 +114,7 @@ def _materials(records: list[EvidenceRecord]) -> dict:
         case=case,
         scope=scope,
         context=context,
-        network_view=initial_network_context(_CASE),
+        network_view=TopologyPool(case_id=_CASE),
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,

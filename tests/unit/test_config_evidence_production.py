@@ -283,7 +283,7 @@ def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sou
 
     from anthill.contracts.relations import NetworkRelationType
     from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
-    from anthill.network.context import initial_network_context, register_relations
+    from anthill.network.context import TopologyPool
     from anthill.network.derivation import relations_from_observation_evidence
 
     alternate_router = b"""router bgp 65010 vrf blue
@@ -318,12 +318,12 @@ exit
         ("blue", "ipv4", "192.0.2.6", "bgp_export"),
         ("blue", "ipv6", "2001:db8::6", "bgp_import"),
     }
-    source_ids = {ref for item in bindings for ref in item.source_refs}
+    source_ids = {ref for item in bindings for ref in item.material.refs}
     assert source_ids == {
         item.evidence_id for item in evidence if item.fact["kind"] == "peer_policy_binding"
     }
-    view = register_relations(initial_network_context(CASE), bindings).view
-    assert register_relations(view, bindings).view == view
+    view = TopologyPool(case_id=CASE).ingest(bindings)
+    assert view.ingest(bindings) == view
 
     ledger = InMemoryEvidenceLedger()
     for record in evidence:
@@ -349,7 +349,10 @@ exit
     assert source_ids <= {item.evidence_id for item in invalidations}
     assert not source_ids & {item.evidence_id for item in ledger.active_for_case(CASE)}
     assert source_ids <= {item.evidence_id for item in ledger.all_for_case(CASE)}
-    assert all(item.relation_id in {row.relation_id for row in view.relations} for item in bindings)
+    assert all(
+        view.edge_id(item.relation_type, view.node_id(item.source_object), view.node_id(item.target_object))
+        in view.edges for item in bindings
+    )
 
 
 def test_missing_route_map_sequence_cannot_change_a_complete_policy_result(records) -> None:

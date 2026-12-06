@@ -383,7 +383,7 @@ def revise_scope(
     \Delta\widehat T_t\ \not\Rightarrow\ \Delta\Phi_t .
     \]
 
-    本函数因此不接受 `NetworkContextView`：它不做“从关系推断领域”的解释，
+    本函数因此不接受 `TopologyPool`：它不做“从关系推断领域”的解释，
     只执行已核定的修订。
 
     Args:

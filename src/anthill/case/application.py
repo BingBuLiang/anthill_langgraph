@@ -141,9 +141,7 @@ from anthill.network.capabilities import (
 )
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.context import (
-    NetworkContextView,
-    initial_network_context,
-    register_relations,
+    TopologyPool,
 )
 from anthill.network.derivation import (
     DerivationGap,
@@ -711,7 +709,7 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         task: TaskContract,
         session: DiagnosisSession,
-    ) -> tuple[CaseContext, NetworkContextView, RelationDerivation]:
+    ) -> tuple[CaseContext, TopologyPool, RelationDerivation]:
         r"""播种 Case Context 与局部网络关系视图。
 
         **需求在这里获得身份与状态**：范围只保留不可变快照，回答一条需求不会产生
@@ -726,9 +724,7 @@ class VerificationCaseApplication:
             reported_context=task.reported_context,
             known_devices=session.topology.devices,
         )
-        network_context = register_relations(
-            initial_network_context(case.case_id), relation_derivation.relations
-        ).view
+        network_context = TopologyPool(case_id=case.case_id).ingest(relation_derivation.relations)
         return case_context, network_context, relation_derivation
 
     async def _initial_result(
@@ -737,7 +733,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         scope: InvestigationScope,
         case_context: CaseContext,
-        network_context: NetworkContextView,
+        network_context: TopologyPool,
         session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         task: TaskContract,
@@ -840,7 +836,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         scope: InvestigationScope,
         case_context: CaseContext,
-        network_context: NetworkContextView,
+        network_context: TopologyPool,
         session: DiagnosisSession,
         capabilities: CapabilityRegistry,
         task: TaskContract,
@@ -885,7 +881,7 @@ class VerificationCaseApplication:
         )
 
         report = await assembly.host.delegate(assembly.assignment.assignment_ref, agent)
-        network_context = register_relations(network_context, assembly.host.relations).view
+        network_context = network_context.ingest(assembly.host.relations)
         committed: dict[str, VerificationFinding] = {}
         finding_claims: list[tuple[AtomicClaim, VerificationFinding]] = []
         for ref in report.finding_refs:
@@ -933,7 +929,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         scope: InvestigationScope,
         context: CaseContext,
-        view: NetworkContextView,
+        view: TopologyPool,
         budget: BudgetLedger,
         stage: str,
     ) -> None:
@@ -941,8 +937,7 @@ class VerificationCaseApplication:
             tx.create(case)
             tx.create_scope(scope)
             tx.create_context(context)
-            tx.create_network_view(case.case_id)
-            tx.register_relations(case.case_id, view.relations, expected_revision=0)
+            tx.replace_topology(TopologyPool(case_id=case.case_id), view)
             tx.create_budget(case.case_id, stage, budget)
 
     @staticmethod
@@ -962,10 +957,8 @@ class VerificationCaseApplication:
             tx.replace_budget(
                 case.case_id, "VERIFICATION", assembly.host.budget, expected_revision=0
             )
-            tx.register_relations(
-                case.case_id, assembly.host.relations,
-                expected_revision=tx.network_view(case.case_id).revision,
-            )
+            topology = tx.topology(case.case_id)
+            tx.replace_topology(topology, topology.ingest(assembly.host.relations))
             for finding in findings.values():
                 tx.append_finding(case.case_id, finding)
             now = datetime.now(UTC)

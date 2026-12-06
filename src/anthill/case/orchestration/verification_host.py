@@ -62,7 +62,7 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
-from anthill.contracts.relations import NetworkRelation
+from anthill.contracts.relations import RelationInput
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.ledger import supersede_stale_evidence
 from anthill.evidence.observations import ObservationRecord
@@ -223,7 +223,7 @@ class VerificationHost:
         self._usage: dict[str, dict[BudgetResource, int]] = {}
         self.reports: dict[str, VerificationReport] = {}
         self._finding_claims: dict[str, AtomicClaim] = {}
-        self._relations: dict[str, NetworkRelation] = {}
+        self._relations: dict[str, RelationInput] = {}
 
     async def delegate(self, assignment_ref: str, agent: _VerificationRunner) -> VerificationReport:
         assignment = self._assignments.get(assignment_ref)
@@ -1201,13 +1201,13 @@ class VerificationHost:
         )
         derivation = relations_from_observation_evidence(observation, records)
         self._relations.update(
-            (relation.relation_id, relation) for relation in derivation.relations
+            (relation.model_dump_json(), relation) for relation in derivation.relations
         )
         return bool(new_records or invalidations)
 
     @property
-    def relations(self) -> tuple[NetworkRelation, ...]:
-        """Relation records staged for the Case's normal NetworkContext commit."""
+    def relations(self) -> tuple[RelationInput, ...]:
+        """Deterministic inputs staged for the Case's topology commit."""
         return tuple(self._relations.values())
 
     def claim_for_finding(self, finding_id: str) -> AtomicClaim | None:

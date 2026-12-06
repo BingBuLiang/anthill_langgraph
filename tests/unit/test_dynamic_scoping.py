@@ -105,25 +105,25 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.enums import ObjectType
     from anthill.contracts.relations import (
-        NetworkRelation,
-        NetworkRelationKind,
+        RelationInput,
+    TopologySource,
         NetworkRelationType,
         RelationOrigin,
     )
     from anthill.contracts.scoping import ScopingReturnResult
 
     def link(device):
-        return NetworkRelation(
-            relation_id="rel:1", case_id="case:1", kind=NetworkRelationKind.PHYSICAL,
-            relation_type=NetworkRelationType.PHYSICAL_LINK,
-            source_object=ObjectRef(
+        return RelationInput(
+                   case_id="case:1",
+                   relation_type=NetworkRelationType.PHYSICAL_LINK,
+                   source_object=ObjectRef(
                 object_type=ObjectType.INTERFACE, identity={"device": device, "name": "eth1"},
             ),
-            target_object=ObjectRef(
+                   target_object=ObjectRef(
                 object_type=ObjectType.INTERFACE, identity={"device": "ISP", "name": "eth1"},
             ),
-            origin=RelationOrigin.OBSERVATION_DERIVED, source_refs=("obs:1",),
-        )
+                   material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("obs:1",)),
+               )
 
     returned = ScopingReturnResult(
         kind="RETURN_RESULT",
@@ -134,8 +134,10 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
         return build_scoping_result(
             delegation_id="d", goal=ScopingGoal.model_validate(goal()), returned=returned,
             stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
-            network_revision=1, new_relations=(relation,),
-            observation_operations={}, active_evidence_ids=frozenset(), new_evidence=(),
+            topology_refs=("topology:edge:example",),
+            relevant_topology=relation.source_object.identity["device"] == "CE",
+            lead_refs=(),
+            observation_operations={}, new_evidence=(),
             new_spans=(), budget_used={}, allow_raw=True, local_access_available=True,
         )
     assert result(link("OTHER")).outcome != "ANSWERED"
@@ -150,20 +152,20 @@ def test_ref_order_and_source_ids_do_not_create_a_new_goal():
     assert scoping_goal_key(first) == scoping_goal_key(second)
 
 
-def test_discovery_identity_preserves_vrrp_namespace_and_requires_family():
-    from anthill.case.orchestration.discovery_update import _identity
+def test_topology_identity_preserves_vrrp_namespace_and_requires_family():
+    from anthill.network.context import canonical_object
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.enums import ObjectType
     from anthill.contracts.errors import ContractViolation
 
     locator = {"device": "ce", "interface": "eth0", "vrid": "17", "family": "ipv4"}
-    first = _identity(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "blue"}))
-    second = _identity(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "red"}))
+    first = canonical_object(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "blue"}))
+    second = canonical_object(ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=locator | {"vrf": "red"}))
     assert first.identity == locator | {"device": "CE", "vrf": "blue"}
     assert second.identity == locator | {"device": "CE", "vrf": "red"}
     assert first != second
     with pytest.raises(ContractViolation, match="family"):
-        _identity(ObjectRef(
+        canonical_object(ObjectRef(
             object_type=ObjectType.VRRP_INSTANCE,
             identity={key: value for key, value in locator.items() if key != "family"},
         ))

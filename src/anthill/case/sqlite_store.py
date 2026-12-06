@@ -27,19 +27,18 @@ from anthill.case.inventory import AttestedInventory
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
+from anthill.contracts.context import CaseContext, CaseLead, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.relations import NetworkRelation
+from anthill.contracts.relations import TopologyEdge, TopologyNode
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import ScopingResult
-from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.network.context import NetworkContextView, RelationRegistration, register_relations
+from anthill.network.context import TopologyPool
 from anthill.network.raw_outputs import (
     RawOutputError,
     RawOutputStore,
@@ -48,11 +47,14 @@ from anthill.network.raw_outputs import (
 )
 
 _BUDGET = TypeAdapter(BudgetLedger)
+_LEADS = TypeAdapter(tuple[CaseLead, ...])
 _BUSY_TIMEOUT_SECONDS = 5
 _NEED_LIFECYCLE_FIELDS = {
     "status",
     "revision",
     "resolution_refs",
+    "answer_summary",
+    "answer_refs",
     "blocked_reason",
     "block_code",
     "superseded_by",
@@ -342,7 +344,7 @@ class DomainTransaction:
         _check_cas(result.rowcount, "SCOPE", scope.case_id)
 
     def context(self, case_id: str) -> CaseContext:
-        row = self._one("SELECT revision FROM case_contexts WHERE case_id = ?", case_id)
+        row = self._one("SELECT revision, leads_json FROM case_contexts WHERE case_id = ?", case_id)
         needs = self._db.execute(
             "SELECT payload FROM context_needs WHERE case_id = ? ORDER BY rowid", (case_id,)
         )
@@ -350,11 +352,13 @@ class DomainTransaction:
             case_id=case_id,
             revision=row["revision"],
             needs=tuple(ContextNeed.model_validate_json(need["payload"]) for need in needs),
+            leads=_LEADS.validate_json(row["leads_json"]),
         )
 
     def create_context(self, context: CaseContext) -> None:
         self._db.execute(
-            "INSERT INTO case_contexts VALUES (?, ?)", (context.case_id, context.revision)
+            "INSERT INTO case_contexts VALUES (?, ?, ?)",
+            (context.case_id, context.revision, _LEADS.dump_json(context.leads).decode()),
         )
         for need in context.needs:
             self._insert_need(need)
@@ -379,7 +383,7 @@ class DomainTransaction:
 
         updates: list[tuple[ContextNeed, ContextNeed]] = []
         additions = context.needs[count:]
-        revision_delta = sum(need.revision + 1 for need in additions)
+        revision_delta = sum(need.revision + 1 for need in additions) + (context.leads != current.leads)
         for old, new in zip(current.needs, context.needs[:count], strict=True):
             if new == old:
                 continue
@@ -402,8 +406,8 @@ class DomainTransaction:
             raise ContractViolation("Context revision must reflect the number of Need changes")
 
         result = self._db.execute(
-            "UPDATE case_contexts SET revision = ? WHERE case_id = ? AND revision = ?",
-            (context.revision, context.case_id, expected_revision),
+            "UPDATE case_contexts SET revision = ?, leads_json = ? WHERE case_id = ? AND revision = ?",
+            (context.revision, _LEADS.dump_json(context.leads).decode(), context.case_id, expected_revision),
         )
         _check_cas(result.rowcount, "CONTEXT", context.case_id)
         for old, new in updates:
@@ -624,25 +628,6 @@ class DomainTransaction:
         )
         return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
 
-    def network_view(self, case_id: str) -> NetworkContextView:
-        row = self._one("SELECT revision FROM network_views WHERE case_id = ?", case_id)
-        relations = self._db.execute(
-            "SELECT payload FROM network_relations WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        discoveries = self._db.execute(
-            "SELECT payload FROM topology_discoveries WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return NetworkContextView(
-            case_id=case_id,
-            revision=row["revision"],
-            relations=tuple(
-                NetworkRelation.model_validate_json(relation["payload"]) for relation in relations
-            ),
-            discoveries=tuple(
-                DiscoveryRecord.model_validate_json(item["payload"]) for item in discoveries
-            ),
-        )
-
     def append_finding(self, case_id: str, finding: VerificationFinding) -> None:
         self._db.execute(
             "INSERT INTO findings VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -783,48 +768,48 @@ class DomainTransaction:
         )
         return tuple(VerificationFinding.model_validate_json(row["payload"]) for row in rows)
 
-    def create_network_view(self, case_id: str) -> None:
-        self._db.execute("INSERT INTO network_views VALUES (?, 0)", (case_id,))
-
-    def append_topology_discoveries(
-        self, case_id: str, records: Sequence[DiscoveryRecord], *, expected_revision: int,
-    ) -> None:
-        if not records:
-            return
-        if any(record.revision != expected_revision + 1 for record in records):
-            raise ContractViolation("DISCOVERY_REVISION_MISMATCH")
-        result = self._db.execute(
-            "UPDATE network_views SET revision = revision + 1 WHERE case_id = ? AND revision = ?",
-            (case_id, expected_revision),
+    def topology(self, case_id: str) -> TopologyPool:
+        self._one("SELECT case_id FROM cases WHERE case_id = ?", case_id)
+        nodes = self._db.execute(
+            "SELECT node_id, payload FROM topology_nodes WHERE case_id = ? ORDER BY node_id",
+            (case_id,),
         )
-        _check_cas(result.rowcount, "NETWORK_VIEW", case_id)
-        self._db.executemany(
-            "INSERT INTO topology_discoveries VALUES (?, ?, ?)",
-            ((case_id, record.ref, record.model_dump_json()) for record in records),
+        edges = self._db.execute(
+            "SELECT edge_id, payload FROM topology_edges WHERE case_id = ? ORDER BY edge_id",
+            (case_id,),
+        )
+        return TopologyPool(
+            case_id=case_id,
+            nodes={row["node_id"]: TopologyNode.model_validate_json(row["payload"]) for row in nodes},
+            edges={row["edge_id"]: TopologyEdge.model_validate_json(row["payload"]) for row in edges},
         )
 
-    def register_relations(
-        self, case_id: str, relations: Sequence[NetworkRelation], *, expected_revision: int
-    ) -> RelationRegistration:
-        if expected_revision < 0:
-            raise ContractViolation("expected Network View revision must be non-negative")
-        current = self.network_view(case_id)
-        registered = register_relations(current, relations)
-        if not registered.added:
-            return registered
-        result = self._db.execute(
-            "UPDATE network_views SET revision = ? WHERE case_id = ? AND revision = ?",
-            (registered.view.revision, case_id, expected_revision),
-        )
-        _check_cas(result.rowcount, "NETWORK_VIEW", case_id)
+    def replace_topology(self, before: TopologyPool, after: TopologyPool) -> None:
+        """Persist a validated graph delta inside the caller's Case transaction."""
+        if before.case_id != after.case_id or self.topology(after.case_id) != before:
+            raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
+        after.validate_graph()
+        case_id = after.case_id
         self._db.executemany(
-            "INSERT INTO network_relations VALUES (?, ?, ?)",
-            (
-                (case_id, relation.relation_id, relation.model_dump_json())
-                for relation in registered.view.relations[len(current.relations) :]
-            ),
+            "DELETE FROM topology_edges WHERE case_id = ? AND edge_id = ?",
+            ((case_id, ref) for ref in before.edges.keys() - after.edges.keys()),
         )
-        return registered
+        self._db.executemany(
+            "DELETE FROM topology_nodes WHERE case_id = ? AND node_id = ?",
+            ((case_id, ref) for ref in before.nodes.keys() - after.nodes.keys()),
+        )
+        self._db.executemany(
+            """INSERT INTO topology_nodes VALUES (?, ?, ?)
+               ON CONFLICT(case_id, node_id) DO UPDATE SET payload = excluded.payload""",
+            ((case_id, ref, node.model_dump_json()) for ref, node in after.nodes.items()
+             if node != before.nodes.get(ref)),
+        )
+        self._db.executemany(
+            """INSERT INTO topology_edges VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(case_id, edge_id) DO UPDATE SET payload = excluded.payload""",
+            ((case_id, ref, edge.source, edge.target, edge.model_dump_json())
+             for ref, edge in after.edges.items() if edge != before.edges.get(ref)),
+        )
 
     def budget(self, case_id: str, stage: str) -> tuple[int, BudgetLedger]:
         row = self._one(

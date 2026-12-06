@@ -692,13 +692,13 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
 
     from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
-    from anthill.network.context import initial_network_context
+    from anthill.network.context import TopologyPool
 
     context = build_context_pack(
         case=case,
         scope=scope,
         context=initial_case_context(case_id=case.case_id, scope=scope),
-        network_view=initial_network_context(case.case_id),
+        network_view=TopologyPool(case_id=case.case_id),
         epochs=ContextEpochs(),
         ledger=host.runtime.ledger,
         findings=(),

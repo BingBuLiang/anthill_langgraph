@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import islice
 from typing import TYPE_CHECKING, Protocol
@@ -24,8 +24,10 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.observations import ObservationRecord, observation_version_scope
 from anthill.contracts.relations import (
     RELATION_SPECS,
-    NetworkRelation,
+    TopologyNode,
+    TopologySource,
     NetworkRelationType,
+    ObjectFingerprint,
     RelationOrigin,
     RelationSemanticKey,
     object_fingerprint,
@@ -35,10 +37,9 @@ from anthill.contracts.scoping import (
     RelationApplicability,
     RelationComposition,
     RelationPremise,
-    RelationSource,
-    StructuralRelationGroup,
+    TopologySupport,
+    TopologyEdgeDetail,
 )
-from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     JointEvidenceKind,
@@ -48,12 +49,12 @@ from anthill.evidence.applicability import (
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.derivation import policy_binding_relation, unresolved_neighbor
+from anthill.network.derivation import policy_binding_relation
 from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
 
 if TYPE_CHECKING:
     from anthill.case.inventory import AttestedInventory
-    from anthill.network.context import NetworkContextView
+    from anthill.network.context import TopologyPool
 
 CURRENT = RelationApplicability.CURRENT
 STALE = RelationApplicability.STALE
@@ -70,115 +71,86 @@ class RelationEvidence(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class ProjectedRelation:
-    source: RelationSource
+class EdgeUse:
+    source: TopologySupport
     key: RelationSemanticKey
     left: ObjectRef
     right: ObjectRef
     evidence: tuple[EvidenceRecord, ...]
-    record: NetworkRelation | None = None
+    original_source: ObjectRef
+    original_target: ObjectRef
+    attributes: Mapping[str, JsonValue]
+    attribute_sources: Mapping[str, tuple[TopologySource, ...]]
+    anchor: VersionAnchor | None = None
     observation: ObservationRecord | None = None
 
     trusted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class ProjectedGroup:
-    summary: StructuralRelationGroup
-    rows: tuple[ProjectedRelation, ...]
+class EdgeQuery:
+    summary: TopologyEdgeDetail
+    rows: tuple[EdgeUse, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class RelationProjection:
-    groups: tuple[ProjectedGroup, ...]
-    discoveries: tuple[DiscoveryRecord, ...] = ()
-    historical_discoveries: tuple[DiscoveryRecord, ...] = ()
+class TopologySelection:
+    """One authorized query of the current graph, including transient premises."""
 
-    def detail(self, ref: str, offset: int = 0) -> StructuralRelationGroup | None:
-        for group in self.groups:
-            selected = next(
-                (row.source for row in group.rows if row.source.record_ref == ref), None
-            )
-            if selected is not None:
-                return summarize_group(
-                    group.rows,
-                    group.summary.conflicting_relation_refs,
-                    group.summary.compositions,
-                    requested={ref},
-                    offset=offset,
-                ).model_copy(deep=True)
-        return None
+    edges: tuple[EdgeQuery, ...]
+    nodes: tuple[TopologyNode, ...] = ()
 
-    def topology_groups(
+    def citation_basis(self) -> dict[str, dict]:
+        basis = {node.id: node.model_dump(mode="json", exclude={"id"}) for node in self.nodes}
+        for edge in self.edges:
+            current = tuple(row for row in edge.rows if row.source.applicability is CURRENT)
+            if current:
+                basis[edge.summary.id] = edge_detail(current, (), ()).model_dump(
+                    mode="json", exclude={"id", "conflicting_relation_refs", "compositions"},
+                )
+        return basis
+
+    def select_edges(
         self, *, mode: str, device: str | None, relation_type: str | None,
-        historical: bool, offset: int, relation_ref: str | None,
-    ) -> tuple[StructuralRelationGroup, ...]:
-        def matches(group: ProjectedGroup) -> bool:
-            left, right = group.summary.source_object, group.summary.target_object
+        offset: int, edge_ref: str | None,
+    ) -> tuple[TopologyEdgeDetail, ...]:
+        def matches(edge: EdgeQuery) -> bool:
+            detail = edge.summary
+            if edge_ref and detail.id != edge_ref:
+                return False
+            if not any(row.source.applicability is CURRENT for row in edge.rows):
+                return False
             if device and not any(
                 endpoint.identity.get(key, "").upper() == device
-                for endpoint in (left, right) for key in ("device", "reported_device")
+                for endpoint in (detail.source_object, detail.target_object)
+                for key in ("device", "reported_device")
             ):
                 return False
-            kind = group.summary.relation_type
-            spec = RELATION_SPECS.get(kind)
+            kind = detail.relation_type
+            spec = RELATION_SPECS[kind]
             if mode == "GET_NEIGHBORS" and kind not in {
                 "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
             }:
                 return False
-            if mode == "GET_DEPENDENCIES" and (
-                (spec is None or spec.kind.value != "CONFIG_DEPENDENCY")
-                and kind not in {"BGP_PEER_ON_DEVICE", "VRRP_INSTANCE_ON_INTERFACE",
-                                 "VLAN_CONFIGURED_ON_INTERFACE"}
-            ):
+            if mode == "GET_DEPENDENCIES" and spec.kind.value != "CONFIG_DEPENDENCY" and kind not in {
+                "BGP_PEER_ON_DEVICE", "VRRP_INSTANCE_ON_INTERFACE", "VLAN_CONFIGURED_ON_INTERFACE",
+            }:
                 return False
             return relation_type is None or kind == relation_type
 
-        if relation_ref:
-            detail = self.detail(relation_ref, offset)
-            return (detail,) if detail else ()
-        output = []
-        for group in islice((group for group in self.groups if matches(group) and (
-            historical or any(row.source.applicability is CURRENT for row in group.rows)
-        )), offset, offset + 13):
-            rows = group.rows if historical else tuple(
-                row for row in group.rows if row.source.applicability is CURRENT
-            )
-            output.append(summarize_group(
-                rows, group.summary.conflicting_relation_refs, group.summary.compositions,
-            ))
-        return tuple(output)
-
-    def inventory(
-        self,
-        *,
-        device: str | None,
-        relation_type: str | None,
-        offset: int,
-    ) -> tuple[dict[str, JsonValue], ...]:
-        matches = (
-            group
-            for group in self.groups
-            if (relation_type is None or group.summary.relation_type == relation_type.upper())
-            and (
-                device is None
-                or any(
-                    endpoint.identity.get("device", "").casefold() == device.casefold()
-                    or endpoint.identity.get("reported_device", "").casefold() == device.casefold()
-                    for endpoint in (group.summary.source_object, group.summary.target_object)
-                )
-            )
-        )
+        matches_in_scope = (edge for edge in self.edges if matches(edge))
+        bounds = (0, 1) if edge_ref else (offset, offset + 13)
         return tuple(
-            {
-                "relation_type": group.summary.relation_type,
-                "record_ref": group.summary.sources[0].record_ref,
-                "source_object": group.summary.source_object.model_dump(mode="json"),
-                "target_object": group.summary.target_object.model_dump(mode="json"),
-                "record_count": group.summary.record_count,
-                "historical_count": group.summary.historical_count,
-            }
-            for group in islice(matches, offset, offset + 13)
+            edge_detail(
+                tuple(row for row in edge.rows if row.source.applicability is CURRENT),
+                edge.summary.conflicting_relation_refs, edge.summary.compositions,
+                offset=offset if edge_ref else 0,
+            )
+            for edge in islice(matches_in_scope, *bounds)
+            if not edge_ref or offset == 0 or offset < max(
+                sum(row.source.applicability is CURRENT for row in edge.rows),
+                len(edge.summary.conflicting_relation_refs), len(edge.summary.compositions),
+            )
         )
 
 
@@ -189,9 +161,9 @@ def object_within_devices(endpoint: ObjectRef, devices: frozenset[str]) -> bool:
     )
 
 
-def project_relations(
+def select_topology(
     *,
-    view: NetworkContextView,
+    topology: TopologyPool,
     observations: Sequence[ObservationRecord],
     ledger: RelationEvidence,
     capabilities: CapabilityRegistry,
@@ -201,8 +173,9 @@ def project_relations(
     devices: frozenset[str] | None = None,
     invalidations: Callable[[str], Sequence[EvidenceInvalidation]] | None = None,
     evaluated_at: datetime | None = None,
-) -> RelationProjection:
-    case_id = view.case_id
+    raw_material: Callable[[str], str | None] | None = None,
+) -> TopologySelection:
+    case_id = topology.case_id
     now = evaluated_at or datetime.now(UTC)
     by_observation = {row.observation_id: row for row in observations if row.case_id == case_id}
     active = {row.evidence_id: row for row in ledger.active_for_case(case_id)}
@@ -349,19 +322,18 @@ def project_relations(
                 return status, tuple(dict.fromkeys(reason for _, reason in checks if reason))
         raise AssertionError("unrecognized relation applicability")
 
-    def project_endpoint(endpoint: ObjectRef) -> tuple[ObjectRef, tuple[str, ...], bool]:
+    def project_endpoint(endpoint: ObjectRef, roots: tuple[str, ...]) -> tuple[ObjectRef, tuple[str, ...], bool]:
         if endpoint.object_type is not ObjectType.INTERFACE:
             return endpoint, (), False
         identity = endpoint.identity
-        targets = aliases.get(
-            (
-                identity.get("observation", ""),
-                identity.get("reporter", ""),
-                identity.get("reported_device", "").upper(),
+        targets: dict[tuple[str, str], set[str]] = {}
+        for root in roots:
+            candidates = aliases.get((
+                root, identity.get("reporter", ""), identity.get("reported_device", "").upper(),
                 identity.get("name", ""),
-            ),
-            {},
-        )
+            ), {})
+            for target, references in candidates.items():
+                targets.setdefault(target, set()).update(references)
         if len(targets) != 1:
             return (
                 endpoint,
@@ -378,102 +350,88 @@ def project_relations(
             False,
         )
 
-    def make_row(
-        kind: str,
-        left: ObjectRef,
-        right: ObjectRef,
-        source: RelationSource,
-        evidence: tuple[EvidenceRecord, ...],
-        record: NetworkRelation | None = None,
-        observation: ObservationRecord | None = None,
-    ) -> ProjectedRelation:
-        canonical_left, left_refs, left_conflict = project_endpoint(left)
-        canonical_right, right_refs, right_conflict = project_endpoint(right)
-        if canonical_left == canonical_right:
-            canonical_left, canonical_right = left, right
-            left_conflict = True
-        inconsistent = left_conflict or right_conflict
-        spec = next((spec for key, spec in RELATION_SPECS.items() if key.value == kind), None)
-        if spec is not None and not spec.directed:
-            canonical_left, canonical_right = sorted(
-                (canonical_left, canonical_right),
-                key=object_fingerprint,
-            )
-        trusted = _is_trusted(kind, source, evidence, record)
-        return ProjectedRelation(
-            source.model_copy(
-                update={
-                    "alias_refs": tuple(dict.fromkeys((*left_refs, *right_refs))),
-                    "reasons": (*source.reasons, *(("IDENTITY_CONFLICT",) if inconsistent else ())),
-                }
-            ),
-            (kind, object_fingerprint(canonical_left), object_fingerprint(canonical_right)),
-            canonical_left,
-            canonical_right,
-            evidence,
-            record=record,
-            observation=observation,
-            trusted=trusted,
-        )
-
-    rows: list[ProjectedRelation] = []
-    for relation in view.relations:
-        if relation.case_id != case_id:
-            continue
-        declared = relation.origin in (RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED)
-        refs = (
-            ()
-            if declared
-            else tuple(ref for ref in relation.source_refs if not ref.startswith("observation:"))
-        )
-        raw = tuple(
-            ref.removeprefix("observation:")
-            for ref in relation.source_refs
-            if ref.startswith("observation:")
-        )
-        material = source_material(refs, raw)
-        if material is None:
-            continue
-        evidence, roots = material
-        kind = relation.relation_type
-        right = relation.target_object
+    def material_status(
+        material: TopologySource, *, config_only: bool,
+    ) -> tuple[tuple[EvidenceRecord, ...], tuple[str, ...], VersionAnchor | None,
+               RelationApplicability, tuple[str, ...]] | None:
+        declared = material.origin in (RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED)
+        if declared:
+            return (), (), None, CURRENT, ()
+        refs: list[str] = []
+        observation_refs: list[str] = []
+        for ref in material.refs:
+            if ref.startswith(("span:", "receipt:")):
+                if raw_material is None or not (root := raw_material(ref)):
+                    return None
+                observation_refs.append(root)
+            elif ref.startswith(("observation:", "obs:")):
+                observation_refs.append(ref.removeprefix("observation:"))
+            elif material.origin is RelationOrigin.AGENT_PROPOSED and (
+                (row := active.get(ref)) is not None and row.fact.get("kind") == "raw_cli"
+            ):
+                if raw_material is None or not (root := raw_material(ref)):
+                    return None
+                observation_refs.append(root)
+                refs.append(ref)
+            else:
+                refs.append(ref)
+        matched = source_material(refs, observation_refs)
+        if matched is None:
+            return None
+        evidence, roots = matched
         root = by_observation.get(roots[0]) if len(roots) == 1 else None
-        is_legacy_lldp = kind is NetworkRelationType.PHYSICAL_LINK and (
-            (root is not None and root.operation == READ_LLDP_NEIGHBORS)
-            or any(row.capability == READ_LLDP_NEIGHBORS for row in evidence)
-        )
-        if is_legacy_lldp:
-            # Older stores kept the local endpoint first, despite the old symmetric type.
-            if root is None or "name" not in right.identity:
-                continue
-            kind, right = LLDP, unresolved_neighbor(right, root)
+        anchor = evidence[0].version if evidence else material_anchor(root) if root else None
         status, reasons = lifecycle(
-            evidence,
-            roots,
-            relation.version_anchor,
-            config_only=kind in (BINDING, NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE),
-            missing=len(evidence) != len(refs),
+            evidence, roots, anchor, config_only=config_only, missing=len(evidence) != len(refs),
         )
-        rows.append(
-            make_row(
-                kind.value,
-                relation.source_object,
-                right,
-                RelationSource(
-                    record_ref=relation.relation_id,
-                    origin=relation.origin,
-                    applicability=status,
-                    reasons=reasons,
-                    observation_refs=roots,
-                    evidence_refs=refs,
-                    version_anchor=relation.version_anchor,
-                    declared_source_refs=relation.source_refs if declared else (),
-                ),
-                evidence,
-                relation,
-                root,
+        return evidence, roots, anchor, status, reasons
+
+    def visible_attributes(entity, *, config_only: bool = False):
+        sources = {
+            name: tuple(
+                source for source in entity.attribute_sources[name]
+                if (status := material_status(source, config_only=config_only)) is not None
+                and status[3] is CURRENT
             )
-        )
+            for name in entity.attributes
+        }
+        visible = {name: support for name, support in sources.items() if support}
+        return {name: entity.attributes[name] for name in visible}, visible
+
+    rows: list[EdgeUse] = []
+    for edge in topology.edges.values():
+        initial_left, initial_right = topology.endpoints(edge)
+        kind = edge.relation_type
+        config_only = kind in (BINDING, NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE)
+        attrs, attribute_sources = visible_attributes(edge, config_only=config_only)
+        for material in edge.sources:
+            resolved = material_status(material, config_only=config_only)
+            if resolved is None:
+                continue
+            evidence, roots, anchor, status, reasons = resolved
+            left, left_refs, left_conflict = project_endpoint(initial_left, roots)
+            right, right_refs, right_conflict = project_endpoint(initial_right, roots)
+            if left == right:
+                left, right, left_conflict = initial_left, initial_right, True
+            if not RELATION_SPECS[kind].directed:
+                left, right = sorted((left, right), key=object_fingerprint)
+            source = TopologySupport(
+                edge_ref=edge.id, origin=material.origin, applicability=status,
+                reasons=(*reasons, *(("IDENTITY_CONFLICT",) if left_conflict or right_conflict else ())),
+                observation_refs=roots,
+                evidence_refs=tuple(row.evidence_id for row in evidence),
+                alias_refs=tuple(dict.fromkeys((*left_refs, *right_refs))),
+                declared_source_refs=material.refs if material.origin in (
+                    RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
+                ) else (),
+                material_refs=material.refs,
+            )
+            rows.append(EdgeUse(
+                source, (kind.value, object_fingerprint(left), object_fingerprint(right)),
+                left, right, evidence, initial_left, initial_right, attrs, attribute_sources, anchor=anchor,
+                observation=by_observation.get(roots[0]) if len(roots) == 1 else None,
+                trusted=_is_trusted(kind.value, source, evidence, initial_left, initial_right),
+            ))
 
     if devices is not None:
         rows = [
@@ -509,10 +467,23 @@ def project_relations(
             is CURRENT
         ):
             lldp_evidence[record.observation_id].append(record)
-    return _organize(rows, usable_evidence, reverse_reads, lldp_evidence)
+    nodes = []
+    for node in topology.nodes.values():
+        if devices is not None and not object_within_devices(node.object, devices):
+            continue
+        sources = tuple(
+            source for source in node.sources
+            if (status := material_status(source, config_only=False)) is not None and status[3] is CURRENT
+        )
+        if sources:
+            attributes, attribute_sources = visible_attributes(node)
+            nodes.append(node.model_copy(deep=True, update={
+                "attributes": attributes, "sources": sources, "attribute_sources": attribute_sources,
+            }))
+    return TopologySelection(_organize(rows, usable_evidence, reverse_reads, lldp_evidence), tuple(nodes))
 
 
-def _raw_anchor(root: ObservationRecord) -> VersionAnchor:
+def material_anchor(root: ObservationRecord) -> VersionAnchor:
     def epoch(key: str) -> str | None:
         value = root.payload.get(key)
         return value if isinstance(value, str) and value else None
@@ -539,7 +510,7 @@ def _observation_status(
         and root.query_dispatched is not False
     ):
         return INVALIDATED, "OBSERVATION_UNUSABLE"
-    anchor = _raw_anchor(root)
+    anchor = material_anchor(root)
     if all(
         (
             epochs.config_epoch,
@@ -552,7 +523,7 @@ def _observation_status(
     return STALE, "OBSERVATION_VERSION_UNALIGNED"
 
 
-def _binding_slot(row: ProjectedRelation) -> tuple[str, ...] | None:
+def _binding_slot(row: EdgeUse) -> tuple[str, ...] | None:
     if (
         row.key[0] != BINDING.value
         or row.left.object_type is not ObjectType.ROUTING_POLICY
@@ -573,8 +544,8 @@ def _binding_slot(row: ProjectedRelation) -> tuple[str, ...] | None:
 
 
 def _joint(
-    left: ProjectedRelation,
-    right: ProjectedRelation,
+    left: EdgeUse,
+    right: EdgeUse,
     kind: JointEvidenceKind,
 ) -> bool:
     bundle = (*left.evidence, *right.evidence)
@@ -589,22 +560,44 @@ def _joint(
 
 
 def _organize(
-    rows: Sequence[ProjectedRelation],
+    rows: Sequence[EdgeUse],
     config_evidence: Iterable[EvidenceRecord],
     reverse_reads: dict[str, list[ObservationRecord]],
     lldp_evidence: dict[str, list[EvidenceRecord]],
-) -> RelationProjection:
-    by_key: dict[RelationSemanticKey, list[ProjectedRelation]] = defaultdict(list)
-    bindings: dict[tuple[str, ...], list[ProjectedRelation]] = defaultdict(list)
+) -> tuple[EdgeQuery, ...]:
+    endpoint_keys: dict[str, set[RelationSemanticKey]] = defaultdict(set)
+    for row in rows:
+        if row.source.applicability is CURRENT:
+            endpoint_keys[row.source.edge_ref].add(row.key)
+    rows = tuple(
+        replace(
+            row, left=row.original_source, right=row.original_target, trusted=False,
+            source=row.source.model_copy(update={
+                "reasons": tuple(dict.fromkeys((*row.source.reasons, "IDENTITY_CONFLICT"))),
+            }),
+        )
+        if len(endpoint_keys[row.source.edge_ref]) > 1 else row
+        for row in rows
+    )
+    by_key: dict[RelationSemanticKey, list[EdgeUse]] = defaultdict(list)
+    bindings: dict[tuple[str, ...], list[EdgeUse]] = defaultdict(list)
+    physical_endpoints: dict[ObjectFingerprint, list[EdgeUse]] = defaultdict(list)
     for row in rows:
         by_key[row.key].append(row)
+        if row.key[0] == NetworkRelationType.PHYSICAL_LINK.value and row.source.applicability is CURRENT:
+            for endpoint in row.key[1:]:
+                physical_endpoints[endpoint].append(row)
         if row.trusted and (slot := _binding_slot(row)) is not None:
             bindings[slot].append(row)
     config: dict[str, list[EvidenceRecord]] = defaultdict(list)
     for evidence in config_evidence:
         config[evidence.observation_id].append(evidence)
-    groups: list[ProjectedGroup] = []
-    for key, members in by_key.items():
+    groups: list[EdgeQuery] = []
+    by_edge: dict[str, list[EdgeUse]] = defaultdict(list)
+    for row in rows:
+        by_edge[row.source.edge_ref].append(row)
+    for members in by_edge.values():
+        key = members[0].key
         trusted = tuple(row for row in members if row.trusted)
         alternatives = [
             alternative
@@ -615,7 +608,14 @@ def _organize(
             and row.trusted
             and _joint(row, alternative, JointEvidenceKind.CONFIG_SNAPSHOT)
         ]
-        conflicts = tuple(dict.fromkeys(row.source.record_ref for row in alternatives))
+        alternatives.extend(
+            other for row in members
+            if row.key[0] == NetworkRelationType.PHYSICAL_LINK.value and row.source.applicability is CURRENT
+            for endpoint in row.key[1:]
+            for other in physical_endpoints[endpoint]
+            if other.source.edge_ref != row.source.edge_ref
+        )
+        conflicts = tuple(dict.fromkeys(row.source.edge_ref for row in alternatives))
         compositions = _compositions(
             key,
             trusted,
@@ -625,40 +625,30 @@ def _organize(
             reverse_reads,
             lldp_evidence,
         )
-        summary = summarize_group(members, conflicts, compositions)
-        groups.append(
-            ProjectedGroup(
-                summary.model_copy(
-                    update={
-                        # Preserve complete references for authorized expansion.
-                        "conflicting_relation_refs": conflicts,
-                        "compositions": compositions,
-                        "omitted_conflicts": 0,
-                        "omitted_compositions": 0,
-                    }
-                ),
-                tuple(members),
-            )
-        )
-    return RelationProjection(tuple(groups))
+        groups.append(EdgeQuery(edge_detail(members, conflicts, compositions, limit=None), tuple(members)))
+    return tuple(groups)
 
 
 def _is_trusted(
     kind: str,
-    source: RelationSource,
+    source: TopologySupport,
     evidence: Sequence[EvidenceRecord],
-    record: NetworkRelation | None,
+    original_source: ObjectRef,
+    original_target: ObjectRef,
 ) -> bool:
     if (
-        record is None
-        or source.origin is not RelationOrigin.OBSERVATION_DERIVED
+        source.origin is not RelationOrigin.OBSERVATION_DERIVED
         or source.applicability is not CURRENT
         or not evidence
         or any(row.fact.get("kind") == "raw_cli" for row in evidence)
     ):
         return False
     if kind == BINDING.value:
-        return any(policy_binding_relation(row) == record for row in evidence)
+        return any(
+            (binding := policy_binding_relation(row)) is not None
+            and binding.source_object == original_source and binding.target_object == original_target
+            for row in evidence
+        )
     if kind == LLDP.value:
         return any(
             row.capability == READ_LLDP_NEIGHBORS and row.origin is EvidenceOrigin.OBSERVED_STATE
@@ -669,8 +659,8 @@ def _is_trusted(
 
 def _compositions(
     key: RelationSemanticKey,
-    trusted: Sequence[ProjectedRelation],
-    groups: dict[RelationSemanticKey, list[ProjectedRelation]],
+    trusted: Sequence[EdgeUse],
+    groups: dict[RelationSemanticKey, list[EdgeUse]],
     config: dict[str, list[EvidenceRecord]],
     conflicts: tuple[str, ...],
     reverse_reads: dict[str, list[ObservationRecord]],
@@ -692,7 +682,7 @@ def _compositions(
             None,
         )
         support = current or (trusted[0],)
-        refs = tuple(row.source.record_ref for row in support)
+        refs = tuple(row.source.edge_ref for row in support)
         return (
             RelationComposition(
                 kind="RECIPROCAL_LLDP_REPORTS",
@@ -702,8 +692,10 @@ def _compositions(
                         requirement="Current report from the local interface",
                         status=PremiseStatus.SATISFIED,
                         relation_refs=refs[:1],
+                        observation_refs=support[0].source.observation_refs,
+                        evidence_refs=support[0].source.evidence_refs,
                     ),
-                    _reverse_premise(support[0], refs[1:], reverse_reads, lldp_evidence),
+                    _reverse_premise(support[0], current[1] if current else None, reverse_reads, lldp_evidence),
                 ),
             ),
         )
@@ -723,7 +715,7 @@ def _compositions(
 
     if compositions:
         return compositions
-    binding_ref = trusted[0].source.record_ref
+    binding_ref = trusted[0].source.edge_ref
     return (
         RelationComposition(
             kind="BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE",
@@ -745,11 +737,12 @@ def _compositions(
 
 
 def _reverse_premise(
-    local: ProjectedRelation,
-    reciprocal_refs: tuple[str, ...],
+    local: EdgeUse,
+    reciprocal: EdgeUse | None,
     reads: dict[str, list[ObservationRecord]],
     evidence: dict[str, list[EvidenceRecord]],
 ) -> RelationPremise:
+    reciprocal_refs = (reciprocal.source.edge_ref,) if reciprocal is not None else ()
     requirement = "Reverse report with resolved endpoints and joint applicability"
     target = local.right.identity
     device, interface = target.get("device"), target.get("name")
@@ -805,11 +798,13 @@ def _reverse_premise(
                 observation_refs=(absent.observation_id,),
                 evidence_refs=(absent.evidence_id,),
             )
-        if reciprocal_refs:
+        if reciprocal is not None:
             return RelationPremise(
                 requirement=requirement,
                 status=PremiseStatus.SATISFIED,
                 relation_refs=reciprocal_refs,
+                observation_refs=reciprocal.source.observation_refs,
+                evidence_refs=reciprocal.source.evidence_refs,
             )
         reason = "REVERSE_SCOPE_TIME_OR_ENDPOINT_MATCH_UNCONFIRMED"
     return RelationPremise(
@@ -821,7 +816,7 @@ def _reverse_premise(
 
 
 def _config_compositions(
-    binding: ProjectedRelation,
+    binding: EdgeUse,
     config: dict[str, list[EvidenceRecord]],
     conflicts: tuple[str, ...],
 ) -> Iterable[RelationComposition]:
@@ -849,7 +844,7 @@ def _config_compositions(
                 is EvidenceApplicability.APPLICABLE
             ):
                 continue
-            refs = (binding.source.record_ref,)
+            refs = (binding.source.edge_ref,)
             definition = next(
                 (
                     row.evidence_id
@@ -893,42 +888,26 @@ def _config_compositions(
             )
 
 
-def summarize_group(
-    rows: Sequence[ProjectedRelation],
+def edge_detail(
+    rows: Sequence[EdgeUse],
     conflicts: tuple[str, ...],
     compositions: tuple[RelationComposition, ...],
-    *,
-    requested: Collection[str] = (),
-    offset: int = 0,
-    limit: int = 4,
-) -> StructuralRelationGroup:
-    ordered = sorted(
-        rows,
-        key=lambda row: (
-            row.source.record_ref not in requested,
-            row.source.applicability is not CURRENT,
-            not row.trusted,
-        ),
-    )
-    first = rows[0]
-    return StructuralRelationGroup(
+    *, offset: int = 0, limit: int | None = 4,
+) -> TopologyEdgeDetail:
+    ordered = sorted(rows, key=lambda row: (row.source.applicability is not CURRENT, not row.trusted))
+    first = ordered[0]
+    stop = offset + limit if limit is not None else max(len(ordered), len(conflicts), len(compositions))
+    return TopologyEdgeDetail(
+        id=first.source.edge_ref,
         relation_type=first.key[0],
-        source_object=first.left,
-        target_object=first.right,
-        sources=tuple(row.source for row in ordered[offset : offset + limit]),
-        record_count=len(rows),
-        root_observation_count=len({ref for row in rows for ref in row.source.observation_refs}),
-        current_root_observation_count=len(
-            {
-                ref
-                for row in rows
-                if row.source.applicability is CURRENT
-                for ref in row.source.observation_refs
-            }
-        ),
-        historical_count=sum(row.source.applicability is not CURRENT for row in rows),
-        conflicting_relation_refs=conflicts[offset : offset + limit],
-        omitted_conflicts=max(0, len(conflicts) - (offset + limit)),
-        compositions=compositions[offset : offset + limit],
-        omitted_compositions=max(0, len(compositions) - (offset + limit)),
+        source_object=first.left.model_copy(deep=True),
+        target_object=first.right.model_copy(deep=True),
+        attributes=first.attributes,
+        attribute_sources=first.attribute_sources,
+        sources=tuple(row.source for row in ordered[offset:stop]),
+        omitted_sources=max(0, len(ordered) - stop),
+        conflicting_relation_refs=conflicts[offset:stop],
+        omitted_conflicts=max(0, len(conflicts) - stop),
+        compositions=compositions[offset:stop],
+        omitted_compositions=max(0, len(compositions) - stop),
     )

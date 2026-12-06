@@ -1,7 +1,7 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 9
-"""First schema without legacy discovery execution tables (versions 1–8)."""
+SCHEMA_VERSION = 10
+"""Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
     CREATE TABLE cases (
@@ -17,7 +17,8 @@ SCHEMA = """
     );
     CREATE TABLE case_contexts (
         case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
-        revision INTEGER NOT NULL CHECK (revision >= 0)
+        revision INTEGER NOT NULL CHECK (revision >= 0),
+        leads_json TEXT NOT NULL
     );
     CREATE TABLE context_needs (
         case_id TEXT NOT NULL REFERENCES case_contexts(case_id),
@@ -52,16 +53,6 @@ SCHEMA = """
         finding_id TEXT NOT NULL,
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, finding_id)
-    );
-    CREATE TABLE network_views (
-        case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
-        revision INTEGER NOT NULL CHECK (revision >= 0)
-    );
-    CREATE TABLE network_relations (
-        case_id TEXT NOT NULL REFERENCES network_views(case_id),
-        relation_id TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, relation_id)
     );
     CREATE TABLE budget_ledgers (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
@@ -105,10 +96,21 @@ SCHEMA = """
         payload TEXT NOT NULL,
         PRIMARY KEY (run_id, sequence)
     );
-    CREATE TABLE topology_discoveries (
-        case_id TEXT NOT NULL REFERENCES network_views(case_id),
-        record_ref TEXT NOT NULL,
+    CREATE TABLE topology_nodes (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        node_id TEXT NOT NULL,
         payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, record_ref)
+        PRIMARY KEY (case_id, node_id)
+    );
+    CREATE TABLE topology_edges (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        edge_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (case_id, edge_id),
+        FOREIGN KEY (case_id, source_id) REFERENCES topology_nodes(case_id, node_id),
+        FOREIGN KEY (case_id, target_id) REFERENCES topology_nodes(case_id, node_id),
+        CHECK (source_id <> target_id)
     );
 """
