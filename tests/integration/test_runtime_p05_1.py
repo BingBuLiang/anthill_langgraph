@@ -196,7 +196,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
         [issue] = final["rejected_assessments"]
         assert issue["code"] == ("EVIDENCE_OUTSIDE_SCOPE" if outside else "EVIDENCE_NOT_DELIVERED")
         assert issue["invalid_refs"] == [refs["projection"] if outside else refs["config"]]
-        assert issue["field"] == "assessments[0].basis_refs"
+        assert issue["field"] == "assessments[0].basis_refs[0]"
         assert reports[-1]["rejected_assessments"] == [issue]
         assert issue["code"] in events(result, "verification_action_result")[-1]["reason_codes"]
         assert not final["accepted_assessments"]

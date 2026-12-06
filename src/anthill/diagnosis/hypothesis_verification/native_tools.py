@@ -37,29 +37,41 @@ class FormalChecks(StrictModel):
 
 
 _ACTIONS = {
-    "read_network": (ReadNetworkAction, "Acquire an authorized structured observation."),
-    "read_cli": (ReadCliAction, "Acquire an authorized read-only CLI observation."),
-    "inspect_evidence": (InspectEvidenceAction, "Find or inspect authorized material or reasoning."),
-    "load_skill": (LoadSkillAction, "Discover or load a relevant skill."),
+    "read_network": (ReadNetworkAction, "Batch up to four independent reads."),
+    "read_cli": (ReadCliAction, "Read an authorized command from executable_read_targets. "
+                               "Batch up to four independent reads."),
+    "inspect_evidence": (InspectEvidenceAction, "See results for locators and evidence_working_set "
+                         "for excerpts. Batch two to four independent archive queries by themselves."),
+    "load_skill": (LoadSkillAction, "Call this tool alone."),
     "submit_verification_update": (
         SubmitVerificationUpdate,
-        "Commit an assessment of the assigned goal with judgment, rationale and basis_refs. "
-        "Add other knowledge incrementally when useful.",
+        "Submit one incremental update per response, alone or with report or independent reads. "
+        "Await any needed read or grant. Use unique local: aliases here and committed IDs across "
+        "responses. Replace active records with supersedes or withdraw with retract_refs. "
+        "Use exact target_objects grounded by the claim. For a directional comparison ground each "
+        "goal.object_refs participant with structured evidence or a claim with that sole target. "
+        "premise_conflict requires REFUTED and counterevidence from basis_refs. With SUPPORTED "
+        "and new evidence on the same subject, reviewed_conflict_refs cites eligible prior conflicts.",
     ),
     "check_claims": (FormalChecks, "Run optional deterministic checks for authorized typed claims."),
     "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
     "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
-    "request_verification_read": (RequestVerificationRead, "Request approval for a specific read-only CLI command."),
+    "request_verification_read": (RequestVerificationRead, "Request one read-only CLI command. "
+                                  "Wait for a grant before reading."),
     "report": (ReportVerification, "Close the assignment. Omit assessment_refs to select the sole "
-                                  "applicable assessment of the assigned goal."),
+               "applicable assigned-goal assessment. Otherwise select distinct current IDs or "
+               "same-response aliases. An explicit [] selects none. GOAL_PREMISE_INVALID needs a "
+               "Lead grounded by selected refutations."),
 }
 _KINDS = {"report": "REPORT_VERIFICATION"}
 
 
 def _action_tool(name: str, model: type, description: str) -> dict:
     if name in {"read_network", "load_skill", "inspect_evidence"}:
-        return base_native_tool(name)
+        tool = base_native_tool(name)
+        tool["function"]["description"] += " " + description
+        return tool
     tool = function_tool(name, model, description, "kind")
     tool["function"]["parameters"] = compact_schema(
         tool["function"]["parameters"],
@@ -113,6 +125,10 @@ def verification_native_tools(
         for name in schema["properties"]
     ]
     judgment = schema["$defs"]["VerificationJudgment"]
+    schema["$defs"]["EvidenceQuote"]["description"] = (
+        "Use the observation ID or delivered raw Evidence ID as source. Copy a unique exact "
+        "stdout excerpt from a delivered window, up to 2048 UTF-8 bytes."
+    )
     if symptom_count <= 1:
         judgment["properties"].pop("target_symptom_indices")
     schema["$defs"]["CurrentGoalJudgment"] = {

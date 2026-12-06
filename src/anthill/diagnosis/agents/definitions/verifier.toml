@@ -1,5 +1,5 @@
 id = "diagnosis.verifier"
-version = 26
+version = 27
 name = "Hypothesis Verification Agent"
 description = "Investigate assigned hypotheses through evidence acquisition, condition analysis, and counterevidence exploration"
 model = "deepseek-flash"

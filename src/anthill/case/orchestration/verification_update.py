@@ -189,7 +189,9 @@ def stage_verification_update(
             reject("ASSESSMENT_ABSENCE_NOT_COVERED", path + ".absence_domain")
         if direct and len(goal.object_refs) > 1 and item.judgment != "UNDETERMINED":
             if not set(goal.object_refs) <= set(field.comparison_objects):
-                reject("COMPARISON_PARTICIPANTS_NOT_GROUNDED", path + ".basis_refs")
+                reject("COMPARISON_PARTICIPANTS_NOT_GROUNDED", path + ".basis_refs",
+                       "Ground every goal.object_refs participant with structured evidence or a "
+                       "grounded claim naming that participant as its sole target.")
         conflict = item.premise_conflict
         disputed_revision = None
         if conflict is not None:
@@ -226,7 +228,9 @@ def stage_verification_update(
                 coverage != "FULL_MECHANISM" or item.judgment != "SUPPORTED"
                 or goal.causal_scope != "ACTUAL_FAULT_CONTRIBUTION"
             ):
-                reject("INVALID_VERIFICATION_CAUSAL_EFFECT", path + ".claims_causal_effect")
+                reject("INVALID_VERIFICATION_CAUSAL_EFFECT", path + ".claims_causal_effect",
+                       "Declare a symptom effect only for a supported full mechanism about "
+                       "actual fault contribution. Otherwise omit this field.")
             if len(reported_symptoms) == 1 and not item.target_symptom_indices:
                 effect = reported_symptoms[0]
             elif (
@@ -236,7 +240,8 @@ def stage_verification_update(
             ):
                 effect = reported_symptoms[item.target_symptom_indices[0]]
             else:
-                reject("VERIFICATION_SYMPTOM_SELECTION_REQUIRED", path + ".target_symptom_indices")
+                reject("VERIFICATION_SYMPTOM_SELECTION_REQUIRED", path + ".target_symptom_indices",
+                       "Select one displayed symptom index when several symptoms are listed.")
         elif item.target_symptom_indices:
             reject("UNCLAIMED_VERIFICATION_EFFECT", path + ".target_symptom_indices")
         argument = VerificationArgument(

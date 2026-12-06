@@ -652,8 +652,8 @@ class VerificationJudgment(StrictModel):
     rationale: VerificationStatement
     basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
         default=(), max_length=8,
-        description='Use {"source": observation_id, "quote": exact_stdout} for raw CLI. '
-                    'Only UNDETERMINED may omit field evidence.',
+        description="Cite delivered facts, substantive spans or exact quotes. "
+                    "Field evidence is required except for UNDETERMINED.",
     )
     ref: LocalVerificationRef | None = Field(
         default=None, description="Optional local: alias for use in this response.",
@@ -665,9 +665,12 @@ class VerificationJudgment(StrictModel):
     absence_domain: ProposalText | None = None
     premise_conflict: VerificationConflict | None = None
     reviewed_conflict_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    claims_causal_effect: bool = Field(default=False, strict=True)
+    claims_causal_effect: bool = Field(
+        default=False, strict=True, description="Only a SUPPORTED full mechanism of actual fault "
+                                                "contribution to a reported symptom.",
+    )
     target_symptom_indices: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = Field(
-        default=(), max_length=1
+        default=(), max_length=1, description="Select one reported symptom for claims_causal_effect.",
     )
     supersedes: ProposalText | None = None
 

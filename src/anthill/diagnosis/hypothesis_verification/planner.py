@@ -584,15 +584,6 @@ class ModelVerificationPlanner:
             "executable_read_targets": self._read_targets(),
             "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
-            "action_contract": (
-                "An overall assessment needs judgment, rationale and basis_refs. "
-                "Submit incremental updates as needed, then call report."
-                if not self._formal_requested
-                else (
-                    "Formal completion requires discharged obligations. Use report for "
-                    "outstanding work."
-                )
-            ),
             "allow_decisive_claims": self._assignment.allow_decisive_claims,
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
@@ -609,6 +600,10 @@ class ModelVerificationPlanner:
                 ),
             ),
         }
+        if self._formal_requested:
+            payload["action_contract"] = (
+                "Formal completion requires discharged obligations. Report outstanding work."
+            )
         candidates = self._candidate_interpretations()
         if candidates or not cli_only:
             payload["candidate_interpretations"] = candidates
@@ -641,8 +636,7 @@ class ModelVerificationPlanner:
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
-                "Use delivered evidence to submit or correct an assessment and explicitly report. "
-                "Use both tools in one response. Report can select the sole overall assessment."
+                "Conclude with the available tools in this response and use delivered evidence."
             )
         if payload_claims:
             payload["progress_finding_claims"] = payload_claims

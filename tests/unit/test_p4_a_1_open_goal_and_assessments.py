@@ -722,12 +722,21 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     assert action.kind == "SUBMIT_VERIFICATION_UPDATE"
     assert action.assessments[0].subject is None
     prompt_text = seen_instructions[0]
-    assert "goal.proposition" in prompt_text and "actual disputed" in prompt_text
+    assert "hidden assumptions" in prompt_text and "counterexample" in prompt_text
+    assert all(field not in prompt_text for field in (
+        "basis_refs", "assessment_refs", "claims_causal_effect", "supersedes",
+    ))
     assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))
     schemas = {row["name"]: row["parameters"] for row in seen_schemas}
     assert "evaluate" not in schemas
-    assert "basis_refs" in schemas["submit_verification_update"]["$defs"]["VerificationJudgment"]["properties"]
+    update = schemas["submit_verification_update"]["$defs"]
+    assert "2048 UTF-8 bytes" in update["EvidenceQuote"]["description"]
+    assert set(update["CurrentGoalJudgment"]["properties"]) == {"judgment", "rationale", "basis_refs"}
+    effect = update["VerificationJudgment"]["properties"]["claims_causal_effect"]["description"]
+    assert "SUPPORTED full mechanism" in effect
     assert set(schemas["report"]["properties"]) == {"summary", "assessment_refs", "stop_intent"}
+    report = next(row for row in seen_schemas if row["name"] == "report")
+    assert "An explicit [] selects none" in report["description"]
 
 
 @pytest.mark.parametrize(
