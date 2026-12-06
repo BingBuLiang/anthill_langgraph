@@ -47,6 +47,7 @@ def _case(case_id: str, devices: set[str]) -> CaseRecord:
             goal=DiagnosisGoal.single_symptom("route missing"),
             readable_devices=devices,
             allowed_operations={"READ_DEVICE_CONFIG"},
+            allowed_config_sections={"bgp"},
         ),
     )
 

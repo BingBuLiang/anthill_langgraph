@@ -53,7 +53,6 @@ from anthill.contracts.case import (
     OutputSpec,
     ReportedContextItem,
     SymptomType,
-    TaskContract,
 )
 from anthill.contracts.scopes import ScopePrior
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -70,8 +69,7 @@ class ScopingAgentRequest(StrictModel):
 
     Attributes:
         case_id: 目标 Case；Agent 输出只对该 Case 有效。
-        question: 原始 Question $u$。
-        draft: 确定性解释已得到的部分；Agent 应在此基础上补齐，而不是整段重写。
+        draft: 原始 Question 和确定性解释；Agent 在此基础上补齐解释缺口。
         gaps: 需要补齐的缺口。
         known_devices: 可信节点清单。
         readable_devices: Host 核定后的可读设备；Agent 建议的目标必须落在其中
@@ -80,13 +78,11 @@ class ScopingAgentRequest(StrictModel):
     """
 
     case_id: str = Field(min_length=1)
-    question: str = Field(min_length=1)
     draft: TaskInterpretationDraft
     gaps: tuple[InterpretationGap, ...] = ()
     known_devices: tuple[str, ...] = ()
     readable_devices: tuple[str, ...] = ()
     allowed_operations: tuple[str, ...] = ()
-    preliminary_task: TaskContract | None = None
     device_platforms: dict[str, str] = {}
     device_capabilities: dict[str, dict[str, str]] = {}
 
@@ -184,15 +180,14 @@ class ScopingAgent(Protocol):
 
 _INTERPRET_SCOPE = """# Scoping Agent
 
-Interpret the reported symptoms and propose an initial investigation scope.
+Resolve the reported task interpretation gaps and identify any missing scope anchors.
 Use requested_devices for explicit restrictions on where investigation may read,
 denied_read_devices for explicit read prohibitions, and excluded_fault_targets for
 explicit attribution exclusions. An authorized device excluded from attribution can
 still supply comparison evidence. A device mentioned only as topology is context.
 Quote exact clauses for restrictions and put ambiguous clauses in
-unresolved_constraint_quotes. The Host determines access. Propose unresolved environment
-questions and relevant protocol domains using the user's report and supplied inventory.
-Treat reported information as leads pending observation."""
+unresolved_constraint_quotes. The Host determines access. Treat reported information
+as leads pending observation. Leave environment investigation to the discovery stage."""
 
 
 class ModelScopingAgent:
@@ -203,10 +198,11 @@ class ModelScopingAgent:
         self._role = AgentRoleRegistry.from_package().get("diagnosis.scoping")
 
     async def interpret(self, request: ScopingAgentRequest) -> ScopingAgentProposal:
+        payload = request.model_dump(mode="json", exclude_defaults=True, exclude={"draft": {"question"}})
         return await self._model.propose(
             "diagnosis.scoping",
             _INTERPRET_SCOPE,
-            request.model_dump(mode="json", exclude_defaults=True),
+            {"question": request.draft.question, **payload},
             ScopingAgentProposal,
         )
 

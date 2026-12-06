@@ -21,9 +21,6 @@ from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_SECONDS,
     InitialScopingLimits,
 )
-from anthill.case.orchestration.epistemic_state import (
-    EpistemicState,
-)
 from anthill.case.orchestration.finalizer import (
     _build_certainty_disclaimer as _build_certainty_disclaimer,
 )
@@ -166,60 +163,50 @@ async def run_diagnosis(
         allow_model_raw_output=allow_model_raw_output,
         gate_gda_reads_until_first_handoff=gate_gda_reads_until_first_handoff,
     )
-    symptom_types = {symptom.symptom_type for symptom in session.case.task.goal.symptoms}
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
-    scoping = ScopingContext.restore(session)
     progress = ProgressAndStallTracker(session, lambda: projector.read_relation_projection())
     read_coordinator = DiagnosisReadCoordinator(
         session, progress, read_gateway, persist_material, read_wall_time_seconds,
     )
 
-    installed_verification_operations = VERIFICATION_OPERATIONS & session.capabilities.operations
-    verification_operations = (
-        installed_verification_operations & session.case.task.allowed_operations
-    ) - session.case.task.denied_operations
     session.start()
     projector = DiagnosisContextProjector(
-        session, scoping, progress, probe_gw, capability_probe_issues,
+        session, ScopingContext(), progress, probe_gw, capability_probe_issues,
     )
-
-    session.access = session.local_access(
-        f"diagnosis.general:{uuid4().hex}", session.read_seconds, raw_role="general",
-        relations=projector.read_relation_projection, query_path=projector.query_path,
-    )
-
-    if session.access is not None:
-        session.access.topology_devices = lambda: frozenset(
-            device for device in session.scope.observation_targets if session.case.task.can_read(device)
-        )
-
-    progress.known_context = progress.trusted_context(relations=projector.structural_projection(()))
+    progress.known_context = progress.trusted_context(relations=projector.structural_projection())
 
     scoping_runner = ScopingRunner(
         session, projector, progress, read_coordinator, model, probe_gw,
         initial_scoping, delegated_scoping_seconds, model_calls_remaining,
     )
 
-    actions = DiagnosisActionExecutor(session, progress)
-    admission = TurnAdmissionService(
-        session, projector, progress, read_coordinator, scoping_runner,
-        model_calls_remaining, symptom_types, validate_conclusion, _bind_delivered_route_input,
-    )
-
-    if session.access is not None:
-        session.access.permits_observation = lambda row: (
-            session.permits_relation_source(row)
-            and (not session.scope.observation_targets or session.scope.observes(row.device))
-        )
-
     failure_already_persisted = False
+    admission = None
     try:
-        try:
-            await scoping_runner.initialize_scoping()
-        finally:
-            session.epistemic = EpistemicState(case_id=case.case_id)
+        await scoping_runner.initialize_scoping()
+        session.access = session.local_access(
+            f"diagnosis.general:{uuid4().hex}", session.read_seconds, raw_role="general",
+            relations=projector.read_relation_projection, query_path=projector.query_path,
+        )
         if session.access is not None:
+            session.access.topology_devices = lambda: frozenset(
+                device for device in session.scope.observation_targets if session.case.task.can_read(device)
+            )
+            session.access.permits_observation = lambda row: (
+                session.permits_relation_source(row)
+                and (not session.scope.observation_targets or session.scope.observes(row.device))
+            )
             session.access.reasoning_graph = lambda refs: projector.reasoning_graph(refs=refs)
+        actions = DiagnosisActionExecutor(session, progress)
+        admission = TurnAdmissionService(
+            session, projector, progress, read_coordinator, scoping_runner, model_calls_remaining,
+            {symptom.symptom_type for symptom in case.task.goal.symptoms},
+            validate_conclusion, _bind_delivered_route_input,
+        )
+        installed_verification_operations = VERIFICATION_OPERATIONS & session.capabilities.operations
+        verification_operations = (
+            installed_verification_operations & session.case.task.allowed_operations
+        ) - session.case.task.denied_operations
         verification = VerificationRunner(
             session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
             installed_verification_operations, verification_operations,
@@ -285,11 +272,12 @@ async def run_diagnosis(
         )
 
     finally:
-        admission.settle_unconfirmed_progress()
+        if admission is not None:
+            admission.settle_unconfirmed_progress()
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         no_progress=progress.no_progress,
-        consecutive_rejections=admission.admission_state["consecutive_rejections"],
+        consecutive_rejections=admission.admission_state["consecutive_rejections"] if admission else 0,
         persist_material=persist_material,
         failure_already_persisted=failure_already_persisted,
     )

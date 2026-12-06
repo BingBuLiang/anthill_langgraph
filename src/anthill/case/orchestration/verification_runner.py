@@ -969,9 +969,7 @@ class _VerificationAssignmentSession:
         if self.verifier_access is not None:
             self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
-            self.verifier_access.relations = lambda: self.verifier_relations(
-                self.verifier_findings()
-            )
+            self.verifier_access.relations = self.verifier_relations
             self.verifier_access.reasoning_graph = lambda refs: (
                 self.runner.projector.reasoning_graph(
                     refs=refs,
@@ -1009,7 +1007,7 @@ class _VerificationAssignmentSession:
             formal_requested=self.call.requested_operation is not None,
             discovery_available=(
                 self.runner.scoping_runner is not None
-                and bool(self.executable_read_targets() or self.verifier_relations(()).groups)
+                and bool(self.executable_read_targets() or self.verifier_relations().groups)
             ),
             evidence_available=self.verifier_access is not None,
         )
@@ -1190,7 +1188,7 @@ class _VerificationAssignmentSession:
             return True
         if not self.verifier_access or not resources.get("EVIDENCE_ACCESS", 0):
             return False
-        if self.verifier_relations(()).groups:
+        if self.verifier_relations().groups:
             return True
         scan_budget = resources.get("ARCHIVE_SCAN_BYTES", 0)
         if not resources.get("MODEL_RAW_BYTES", 0) or not scan_budget:
@@ -1824,17 +1822,13 @@ class _VerificationAssignmentSession:
         if goal is None:
             raise ContractViolation("PATH_GOAL_REQUIRED")
         return reconstruct_path(
-            goal, self.verifier_relations(self.verifier_findings()),
+            goal, self.verifier_relations(),
             self.runner.projector.current_path_evidence,
             deadline=monotonic() + max(0, self.verifier_seconds()),
         ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
-    def verifier_relations(
-        self,
-        pairs: Sequence[tuple[AtomicClaim, VerificationFinding]],
-    ) -> RelationProjection:
+    def verifier_relations(self) -> RelationProjection:
         return self.runner.projector.structural_projection(
-            pairs,
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
             devices=self.assignment.granted_scope.devices,
@@ -1877,6 +1871,7 @@ class _VerificationAssignmentSession:
             self.verifier_skills.canonical_ref(item) for item in slices
         )
         feedback = self.verifier_feedback
+        applicable_pairs = self.verifier_findings()
         if feedback is not None and self.verifier_access is not None:
             feedback = feedback.model_copy(
                 update={
@@ -1895,9 +1890,9 @@ class _VerificationAssignmentSession:
             budget=session.budget,
             budget_stage="VERIFICATION",
             epochs=session.epochs,
-            findings=(applicable_pairs := self.verifier_findings()),
+            findings=applicable_pairs,
             observations=self.visible_rows(),
-            relation_projection=self.verifier_relations(applicable_pairs),
+            relation_projection=self.verifier_relations(),
             read_feedback=feedback,
             skill_catalog=catalog,
             omitted_skills=omitted_catalog,

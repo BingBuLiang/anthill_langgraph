@@ -52,6 +52,7 @@ class RepairReader:
         case = handoff.case
         self.permissions = ReadPermissionPolicy(
             set(case.task.allowed_operations), set(case.task.denied_operations),
+            allowed_config_sections={"bgp"},
         )
         self.capabilities = (
             containerlab_capabilities()

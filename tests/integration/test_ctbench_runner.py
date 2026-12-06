@@ -399,9 +399,8 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         assert role == "diagnosis.scoping"
         assert not payload["context_pack"].get("knowledge_slices")
         pack = payload["context_pack"]
-        assert pack["capability_transparency"]["adapter_can_read_operations"] == ["READ_CLI"]
-        assert pack["capability_transparency"]["policy_allowed_operations"] == ["READ_CLI"]
-        assert [row["operation"] for row in pack["available_capabilities"]] == ["READ_CLI"]
+        assert "capability_transparency" not in pack
+        assert pack["authorized_investigation"]["network_read_operations_by_device"][client] == ["READ_CLI"]
         cli = next(t for t in tools if t["function"]["name"] == "read_cli")
         assert "hypothesis_refs" not in cli["function"]["parameters"]["properties"]
         replay_view = pack["authorized_investigation"]["static_replay"]

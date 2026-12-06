@@ -88,8 +88,6 @@ class PathHop(StrictModel):
     origin: RelationOrigin
     applicability: Literal["CURRENT"] = "CURRENT"
     corroborated: bool = False
-    candidate_disposition: Literal["UNVERIFIED", "CONFIRMED"] | None = None
-    candidate_conditions: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()

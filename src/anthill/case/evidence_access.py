@@ -1672,9 +1672,7 @@ class EvidenceAccess:
                 row for row in tx.evidence(case.case_id) if row.fact.get("kind") != "raw_cli"
             )[:12]
             findings = tx.findings(case.case_id)[-12:]
-        policy = ReadPermissionPolicy(
-            set(case.task.allowed_operations), set(case.task.denied_operations),
-        )
+        policy = ReadPermissionPolicy.for_task(case.task)
         rows: list[JsonValue] = []
         for _, item in page[:12]:
             if item.request is None or not self._admits(item):
@@ -1746,10 +1744,7 @@ class EvidenceAccess:
             )
             origin = tx.observation(case.case_id, row.observation_id) if row else None
             active = not tx.invalidations(case.case_id, evidence_id)
-        policy = ReadPermissionPolicy(
-            set(case.task.allowed_operations), set(case.task.denied_operations),
-            set(case.task.allowed_config_sections), set(case.task.denied_config_sections),
-        )
+        policy = ReadPermissionPolicy.for_task(case.task)
 
         def permitted(source: ObservationRecord) -> bool:
             if source.request is None or not self._admits(source):
@@ -1830,7 +1825,7 @@ class EvidenceAccess:
         if query.relation_ref:
             more = bool(groups and (
                 groups[0].record_count > offset + 4 or groups[0].omitted_conflicts
-                or groups[0].omitted_compositions or groups[0].omitted_selected_authority_refs
+                or groups[0].omitted_compositions
             ))
             page_size = 4
         else:

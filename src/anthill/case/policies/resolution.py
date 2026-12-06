@@ -83,6 +83,7 @@ class HostPolicy(StrictModel):
     allowed_operations: frozenset[str]
     denied_operations: frozenset[str] = frozenset()
     excluded_fault_targets: frozenset[str] = frozenset()
+    allowed_config_sections: frozenset[str] = frozenset()
 
     @model_validator(mode="after")
     def no_conflict(self) -> HostPolicy:
@@ -112,6 +113,7 @@ class EffectivePolicy(StrictModel):
     excluded_fault_targets: frozenset[str] = frozenset()
     allowed_operations: frozenset[str] = Field(min_length=1)
     denied_operations: frozenset[str] = frozenset()
+    allowed_config_sections: frozenset[str] = frozenset()
 
     @model_validator(mode="after")
     def no_conflict(self) -> EffectivePolicy:
@@ -123,7 +125,8 @@ class EffectivePolicy(StrictModel):
 
 
 def default_lab_host_policy(
-    *, deployed_devices: Collection[str], registered_operations: Collection[str]
+    *, deployed_devices: Collection[str], registered_operations: Collection[str],
+    config_sections: frozenset[str] = frozenset(),
 ) -> HostPolicy:
     r"""个人 Containerlab 实验环境的默认 Host 策略。
 
@@ -141,6 +144,7 @@ def default_lab_host_policy(
     return HostPolicy(
         readable_devices=_normalize(deployed_devices),
         allowed_operations=frozenset(registered_operations),
+        allowed_config_sections=config_sections,
     )
 
 
@@ -229,6 +233,10 @@ def resolve_policy(
             | _normalize(user_constraints.excluded_fault_targets)
         ) & deployed,
         allowed_operations=allowed_operations,
+        allowed_config_sections=(
+            host_policy.allowed_config_sections
+            if allowed_operations.intersection({"READ_DEVICE_CONFIG", READ_CLI}) else frozenset()
+        ),
         denied_operations=_normalize_operations(host_policy.denied_operations)
         | _normalize_operations(user_constraints.denied_operations),
     )

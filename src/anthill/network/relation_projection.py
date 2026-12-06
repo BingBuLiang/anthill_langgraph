@@ -4,27 +4,23 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
 from typing import TYPE_CHECKING, Protocol
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
-from anthill.contracts.claims import AtomicClaim, ObjectRef
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
     ObjectType,
     ObservationStatus,
-    PredicateName,
-    TruthValue,
 )
 from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord, observation_version_scope
 from anthill.contracts.relations import (
     RELATION_SPECS,
@@ -35,15 +31,12 @@ from anthill.contracts.relations import (
     object_fingerprint,
 )
 from anthill.contracts.scoping import (
-    CandidateDisposition,
     PremiseStatus,
     RelationApplicability,
     RelationComposition,
     RelationPremise,
     RelationSource,
-    ScopingResult,
     StructuralRelationGroup,
-    result_candidates,
 )
 from anthill.contracts.scoping_discovery import DiscoveryRecord
 from anthill.evidence.applicability import (
@@ -57,7 +50,6 @@ from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, sour
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.derivation import policy_binding_relation, unresolved_neighbor
 from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
-from anthill.verification.args import RelationExistsArgs
 
 if TYPE_CHECKING:
     from anthill.case.inventory import AttestedInventory
@@ -114,7 +106,6 @@ class RelationProjection:
                     group.summary.compositions,
                     requested={ref},
                     offset=offset,
-                    selected_authority=selected.authority_refs,
                 ).model_copy(deep=True)
         return None
 
@@ -201,14 +192,11 @@ def object_within_devices(endpoint: ObjectRef, devices: frozenset[str]) -> bool:
 def project_relations(
     *,
     view: NetworkContextView,
-    results: Sequence[ScopingResult],
     observations: Sequence[ObservationRecord],
-    spans: Sequence[EvidenceSpan],
     ledger: RelationEvidence,
     capabilities: CapabilityRegistry,
     epochs: ContextEpochs,
     inventories: Sequence[AttestedInventory] = (),
-    findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     permits: Callable[[ObservationRecord], bool] | None = None,
     devices: frozenset[str] | None = None,
     invalidations: Callable[[str], Sequence[EvidenceInvalidation]] | None = None,
@@ -217,7 +205,6 @@ def project_relations(
     case_id = view.case_id
     now = evaluated_at or datetime.now(UTC)
     by_observation = {row.observation_id: row for row in observations if row.case_id == case_id}
-    by_span = {span.span_id: span.observation_id for span in spans}
     active = {row.evidence_id: row for row in ledger.active_for_case(case_id)}
     aliases: dict[tuple[str, str, str, str], dict[tuple[str, str], set[str]]] = {}
     for inventory in inventories:
@@ -256,7 +243,6 @@ def project_relations(
         record: EvidenceRecord,
         *,
         config_only: bool,
-        exploratory: bool = False,
     ) -> tuple[RelationApplicability, str | None]:
         if record.evidence_id not in active:
             events = invalidations(record.evidence_id) if invalidations else ()
@@ -288,14 +274,10 @@ def project_relations(
                 return STALE, "RAW_SOURCE_VERSION_MISMATCH"
             return _observation_status(root, epochs)
         if record.capability is None:
-            if exploratory:
-                return _observation_status(by_observation.get(record.observation_id), epochs)
             return STALE, "CAPABILITY_UNKNOWN"
         try:
             capability = capabilities.get(record.capability)
         except UnsupportedCapability:
-            if exploratory:
-                return _observation_status(by_observation.get(record.observation_id), epochs)
             return STALE, "CAPABILITY_UNAVAILABLE"
         evaluation = EvaluationContext(
             config_epoch=epochs.config_epoch,
@@ -336,10 +318,9 @@ def project_relations(
         *,
         config_only: bool,
         missing: bool,
-        exploratory: bool = False,
     ) -> tuple[RelationApplicability, tuple[str, ...]]:
         checks = [
-            evidence_status(row, config_only=config_only, exploratory=exploratory)
+            evidence_status(row, config_only=config_only)
             for row in evidence
         ]
         if missing:
@@ -494,75 +475,11 @@ def project_relations(
             )
         )
 
-    for result in results:
-        for ref, candidate in result_candidates(result):
-            if any(span not in by_span for span in candidate.span_refs):
-                continue
-            material = source_material(
-                candidate.evidence_refs,
-                tuple(by_span[span] for span in candidate.span_refs),
-            )
-            if material is None or len(material[0]) != len(candidate.evidence_refs):
-                continue
-            evidence, roots = material
-            status, reasons = lifecycle(
-                evidence,
-                roots,
-                None,
-                config_only=candidate.relation_type == BINDING.value,
-                missing=False,
-                exploratory=True,
-            )
-            root = by_observation.get(roots[0]) if len(roots) == 1 else None
-            anchor = _raw_anchor(root) if root is not None else None
-            left, right = candidate.source_object, candidate.target_object
-            if candidate.relation_type == LLDP.value:
-                # An LLDP candidate cannot turn its reading of a remote name into canonical
-                # identity. An attestation for its exact report can resolve it in this view.
-                root = by_observation.get(roots[0]) if len(roots) == 1 else None
-                if (
-                    root is None
-                    or root.operation != READ_LLDP_NEIGHBORS
-                    or left.identity.get("device") != root.device.upper()
-                    or left.object_type is not ObjectType.INTERFACE
-                    or right.object_type is not ObjectType.INTERFACE
-                    or not right.identity.get("name")
-                    or not (right.identity.get("reported_device") or right.identity.get("device"))
-                ):
-                    reasons = (*reasons, "LLDP_REPORT_SCOPE_UNRESOLVED")
-                else:
-                    right = unresolved_neighbor(right, root)
-            rows.append(
-                make_row(
-                    candidate.relation_type,
-                    left,
-                    right,
-                    RelationSource(
-                        record_ref=ref,
-                        origin=RelationOrigin.AGENT_PROPOSED,
-                        applicability=status,
-                        reasons=reasons,
-                        observation_refs=roots,
-                        evidence_refs=candidate.evidence_refs,
-                        span_refs=candidate.span_refs,
-                        delegation_id=result.delegation_id,
-                        case_revision=result.case_revision,
-                        candidate=candidate,
-                        version_anchor=anchor,
-                        disposition=CandidateDisposition.UNVERIFIED,
-                    ),
-                    evidence,
-                    observation=root,
-                )
-            )
-
     if devices is not None:
         rows = [
             row for row in rows
             if all(object_within_devices(endpoint, devices) for endpoint in (
                 row.left, row.right,
-                *((row.source.candidate.source_object, row.source.candidate.target_object)
-                  if row.source.candidate else ()),
             ))
         ]
 
@@ -577,36 +494,6 @@ def project_relations(
         )
         and evidence_status(row, config_only=True)[0] is CURRENT
     )
-    determinations: dict[
-        RelationSemanticKey, list[tuple[VerificationFinding, tuple[EvidenceRecord, ...]]]
-    ] = defaultdict(list)
-    for claim, finding in findings:
-        if (
-            claim.predicate is not PredicateName.RELATION_EXISTS
-            or finding.checker_identity != "core.route-map-bound-to-peer.v1"
-            or finding.evaluation.target_time is not None
-            or (
-                epochs.config_epoch is not None
-                and finding.evaluation.config_epoch != epochs.config_epoch
-            )
-        ):
-            continue
-        try:
-            args = RelationExistsArgs.model_validate(claim.args)
-        except ValidationError:
-            continue
-        material = source_material(finding.evidence_refs, ())
-        if material is None:
-            continue
-        evidence, _ = material
-        if (
-            not evidence
-            or len(evidence) != len(finding.evidence_refs)
-            or any(evidence_status(row, config_only=True)[0] is not CURRENT for row in evidence)
-        ):
-            continue
-        key = (BINDING.value, object_fingerprint(args.policy), object_fingerprint(claim.subject))
-        determinations[key].append((finding, evidence))
     reverse_reads: dict[str, list[ObservationRecord]] = defaultdict(list)
     for observation in by_observation.values():
         if observation.operation == READ_LLDP_NEIGHBORS and (not permits or permits(observation)):
@@ -622,7 +509,7 @@ def project_relations(
             is CURRENT
         ):
             lldp_evidence[record.observation_id].append(record)
-    return _organize(rows, usable_evidence, determinations, reverse_reads, lldp_evidence)
+    return _organize(rows, usable_evidence, reverse_reads, lldp_evidence)
 
 
 def _raw_anchor(root: ObservationRecord) -> VersionAnchor:
@@ -701,98 +588,14 @@ def _joint(
     return assess_bundle_compatibility(bundle, kind=kind) is EvidenceApplicability.APPLICABLE
 
 
-def _substitution_applies(candidate: ProjectedRelation, trusted: ProjectedRelation) -> bool:
-    if candidate.source.applicability is not CURRENT:
-        return False
-    if (
-        "IDENTITY_CONFLICT" in candidate.source.reasons
-        or "IDENTITY_CONFLICT" in trusted.source.reasons
-    ):
-        return False
-    if candidate.key[0] == BINDING.value:
-        return _binding_slot(candidate) is not None and (
-            _joint(candidate, trusted, JointEvidenceKind.CONFIG_SNAPSHOT)
-            or _same_config_capture(candidate, trusted)
-        )
-    if candidate.key[0] != LLDP.value:
-        return False
-    left, right = candidate.source.version_anchor, trusted.source.version_anchor
-    return (
-        left is not None
-        and right is not None
-        and left.version_scope == right.version_scope
-        and _common_observation_time(left, right)
-    )
-
-
-def _same_config_capture(left: ProjectedRelation, right: ProjectedRelation) -> bool:
-    first, second = left.observation, right.observation
-    if first is None or second is None or first.request is None or second.request is None:
-        return False
-    if (
-        first.operation != READ_DEVICE_CONFIG
-        or second.operation != READ_DEVICE_CONFIG
-        or first.device != second.device
-        or first.device != left.right.identity.get("device")
-        or first.request.args != second.request.args
-        or first.request.scope != second.request.scope
-    ):
-        return False
-    a = first.payload.get("config_epoch")
-    if a is None or a != second.payload.get("config_epoch"):
-        return False
-    digests = [
-        next(
-            (
-                ref.digest
-                for ref in observation.raw_output_refs
-                if ref.stream == "stdout" and ref.capture_complete is True and not ref.truncated
-            ),
-            None,
-        )
-        for observation in (first, second)
-    ]
-    return digests[0] is not None and digests[0] == digests[1]
-
-
-def _common_observation_time(left: VersionAnchor, right: VersionAnchor) -> bool:
-    if left.observed_at == right.observed_at:
-        return True
-    starts: list[datetime] = []
-    ends: list[datetime] = []
-    for anchor in (left, right):
-        if anchor.collection_started_at is None or anchor.collection_ended_at is None:
-            return False
-        starts.append(anchor.collection_started_at)
-        ends.append(anchor.collection_ended_at)
-    return max(starts) <= min(ends)
-
-
 def _organize(
     rows: Sequence[ProjectedRelation],
     config_evidence: Iterable[EvidenceRecord],
-    determinations: dict[
-        RelationSemanticKey, list[tuple[VerificationFinding, tuple[EvidenceRecord, ...]]]
-    ],
     reverse_reads: dict[str, list[ObservationRecord]],
     lldp_evidence: dict[str, list[EvidenceRecord]],
 ) -> RelationProjection:
     by_key: dict[RelationSemanticKey, list[ProjectedRelation]] = defaultdict(list)
     bindings: dict[tuple[str, ...], list[ProjectedRelation]] = defaultdict(list)
-    candidate_revisions = {
-        row.source.record_ref: row.source.case_revision or 0
-        for row in rows
-        if row.source.candidate is not None
-    }
-    revisions = {
-        candidate.revises
-        for row in rows
-        if (candidate := row.source.candidate) is not None
-        and row.source.applicability is CURRENT
-        and candidate.revises is not None
-        and candidate_revisions.get(candidate.revises, row.source.case_revision or 0)
-        < (row.source.case_revision or 0)
-    }
     for row in rows:
         by_key[row.key].append(row)
         if row.trusted and (slot := _binding_slot(row)) is not None:
@@ -809,109 +612,10 @@ def _organize(
             if (slot := _binding_slot(row)) is not None
             for alternative in bindings[slot]
             if alternative.key != key
-            and (
-                row.trusted
-                and _joint(row, alternative, JointEvidenceKind.CONFIG_SNAPSHOT)
-                or row.source.candidate is not None
-                and _substitution_applies(row, alternative)
-            )
+            and row.trusted
+            and _joint(row, alternative, JointEvidenceKind.CONFIG_SNAPSHOT)
         ]
         conflicts = tuple(dict.fromkeys(row.source.record_ref for row in alternatives))
-        findings = determinations.get(key, ())
-        projected: list[ProjectedRelation] = []
-        for row in members:
-            if row.source.candidate is None:
-                projected.append(row)
-                continue
-            if row.source.record_ref in revisions and row.source.applicability is CURRENT:
-                projected.append(
-                    _update_source(
-                        row,
-                        applicability=SUPERSEDED,
-                        reasons=(*row.source.reasons, "CANDIDATE_REVISED"),
-                    )
-                )
-                continue
-            support = tuple(
-                positive for positive in trusted if _substitution_applies(row, positive)
-            )
-            opposition = tuple(
-                negative for negative in alternatives if _substitution_applies(row, negative)
-            )
-            applicable_findings = tuple(
-                finding
-                for finding, evidence in findings
-                if row.source.applicability is CURRENT
-                and row.evidence
-                and assess_bundle_compatibility(
-                    (*row.evidence, *evidence),
-                    kind=JointEvidenceKind.CONFIG_SNAPSHOT,
-                )
-                is EvidenceApplicability.APPLICABLE
-            )
-            finding_truths = {
-                finding.predicate_truth
-                for finding in applicable_findings
-                if (
-                    finding.predicate_truth is TruthValue.TRUE
-                    and finding.positive_evidence_refs
-                    or finding.predicate_truth is TruthValue.FALSE
-                    and finding.negative_evidence_refs
-                    or finding.predicate_truth is TruthValue.INCONSISTENT
-                )
-            }
-            confirmed = bool(support) or TruthValue.TRUE in finding_truths
-            contradicted = bool(opposition) or TruthValue.FALSE in finding_truths
-            disputed = TruthValue.INCONSISTENT in finding_truths or (
-                confirmed and (contradicted or bool(conflicts))
-            )
-            disposition = CandidateDisposition.UNVERIFIED
-            premise_status = PremiseStatus.UNKNOWN
-            if disputed:
-                disposition = CandidateDisposition.DISPUTED
-            elif contradicted:
-                disposition, premise_status = (
-                    CandidateDisposition.CONTRADICTED,
-                    PremiseStatus.REFUTED,
-                )
-            elif confirmed:
-                disposition, premise_status = (
-                    CandidateDisposition.CONFIRMED,
-                    PremiseStatus.SATISFIED,
-                )
-            relation_refs = tuple(
-                dict.fromkeys(item.source.record_ref for item in (*opposition, *support))
-            )
-            premises = ()
-            if key[0] == BINDING.value:
-                premises = (
-                    RelationPremise(
-                        requirement="This policy occupies the peer and direction binding slot",
-                        status=premise_status,
-                        relation_refs=relation_refs[:4],
-                        finding_refs=tuple(
-                            finding.finding_id for finding in applicable_findings[:4]
-                        ),
-                        evidence_refs=tuple(
-                            dict.fromkeys(
-                                ref
-                                for finding in applicable_findings
-                                for ref in (
-                                    *finding.positive_evidence_refs,
-                                    *finding.negative_evidence_refs,
-                                )
-                            )
-                        )[:4],
-                    ),
-                )
-            projected.append(
-                _update_source(
-                    row,
-                    disposition=disposition,
-                    authority_refs=relation_refs,
-                    required_premises=premises,
-                )
-            )
         compositions = _compositions(
             key,
             trusted,
@@ -921,7 +625,7 @@ def _organize(
             reverse_reads,
             lldp_evidence,
         )
-        summary = summarize_group(projected, conflicts, compositions)
+        summary = summarize_group(members, conflicts, compositions)
         groups.append(
             ProjectedGroup(
                 summary.model_copy(
@@ -933,14 +637,10 @@ def _organize(
                         "omitted_compositions": 0,
                     }
                 ),
-                tuple(projected),
+                tuple(members),
             )
         )
     return RelationProjection(tuple(groups))
-
-
-def _update_source(row: ProjectedRelation, **fields: object) -> ProjectedRelation:
-    return replace(row, source=row.source.model_copy(update=fields))
 
 
 def _is_trusted(
@@ -1201,17 +901,12 @@ def summarize_group(
     requested: Collection[str] = (),
     offset: int = 0,
     limit: int = 4,
-    selected_authority: tuple[str, ...] | None = None,
 ) -> StructuralRelationGroup:
     ordered = sorted(
         rows,
         key=lambda row: (
-            row.source.record_ref not in requested if selected_authority is not None else False,
-            row.source.disposition
-            not in (CandidateDisposition.CONTRADICTED, CandidateDisposition.DISPUTED),
             row.source.record_ref not in requested,
             row.source.applicability is not CURRENT,
-            row.source.disposition is CandidateDisposition.CONFIRMED,
             not row.trusted,
         ),
     )
@@ -1220,15 +915,7 @@ def summarize_group(
         relation_type=first.key[0],
         source_object=first.left,
         target_object=first.right,
-        sources=tuple(
-            row.source.model_copy(
-                update={
-                    "authority_refs": row.source.authority_refs[:4],
-                    "omitted_authority_refs": max(0, len(row.source.authority_refs) - 4),
-                }
-            )
-            for row in ordered[offset : offset + limit]
-        ),
+        sources=tuple(row.source for row in ordered[offset : offset + limit]),
         record_count=len(rows),
         root_observation_count=len({ref for row in rows for ref in row.source.observation_refs}),
         current_root_observation_count=len(
@@ -1240,15 +927,8 @@ def summarize_group(
             }
         ),
         historical_count=sum(row.source.applicability is not CURRENT for row in rows),
-        omitted_adverse_sources=sum(
-            row.source.disposition
-            in (CandidateDisposition.CONTRADICTED, CandidateDisposition.DISPUTED)
-            for row in ordered[offset + limit :]
-        ),
         conflicting_relation_refs=conflicts[offset : offset + limit],
         omitted_conflicts=max(0, len(conflicts) - (offset + limit)),
         compositions=compositions[offset : offset + limit],
         omitted_compositions=max(0, len(compositions) - (offset + limit)),
-        selected_authority_refs=(selected_authority or ())[offset : offset + limit],
-        omitted_selected_authority_refs=max(0, len(selected_authority or ()) - offset - limit),
     )

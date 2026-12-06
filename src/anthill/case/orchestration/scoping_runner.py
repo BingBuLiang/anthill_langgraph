@@ -63,7 +63,6 @@ from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingRawCoverage,
     ScopingResult,
-    result_candidates,
 )
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
@@ -119,11 +118,7 @@ class ScopingRunner:
             tuple(row.observation_id for row in session.committed_observations),
             session.active_evidence_ids(),
             tuple(span.span_id for span in session.access.spans()) if session.access else (),
-            tuple(
-                ref
-                for result in self.projector.scoping.history
-                for ref, _ in result_candidates(result)
-            ),
+            tuple(row.ref for row in session.network_context.discoveries),
             path_material,
         )
 
@@ -483,7 +478,7 @@ class _ScopingPass:
             path_result = reconstruct_path(
                 self.goal.path_goal,
                 self.runner.projector.structural_projection(
-                    (), permitted=self.permits_observation,
+                    permitted=self.permits_observation,
                     role_access=self.child_access, devices=frozenset(self.boundary_devices),
                 ),
                 self.runner.projector.current_path_evidence,
@@ -662,7 +657,7 @@ class _ScopingPass:
 
     def relation_projection(self) -> RelationProjection:
         return self.runner.projector.structural_projection(
-            (), permitted=self.permits_observation, role_access=self.child_access,
+            permitted=self.permits_observation, role_access=self.child_access,
             devices=frozenset(self.boundary_devices),
         )
 
@@ -741,7 +736,7 @@ class _ScopingPass:
         observed = {
             row.observation_id for row in session.committed_observations[self.first_observation :]
         }
-        context = self.runner.projector.pack(
+        return self.runner.projector.pack(
             self.goal,
             relation_refs=tuple(
                 row.relation_id
@@ -758,27 +753,7 @@ class _ScopingPass:
             take_skill_feedback=take_skill_feedback,
             scope=self.child_scope,
             permitted=self.permits_observation,
-        )
-        executable = self.read_operations()
-        replay = self.runner.projector.replay_commands(
-            {device for device, ops in executable.items() if READ_CLI in ops}, cli_allowed=True,
-        )
-        return context.model_copy(
-            update={
-                "retained_spans": self.child_access.spans() if self.child_access else (),
-                "available_capabilities": tuple(
-                    row
-                    for row in context.available_capabilities
-                    if any(row.operation in operations for operations in executable.values())
-                ),
-                "authorized_investigation": {
-                    **({"static_replay": replay} if replay is not None else {}),
-                    "network_read_operations_by_device": executable,
-                    "network_view_capabilities": session.network_view_capabilities(self.permits_observation),
-                    "allowed_config_sections": sorted(session.case.task.allowed_config_sections),
-                    "denied_config_sections": sorted(session.case.task.denied_config_sections),
-                },
-            }
+            scoped_read_operations=self.read_operations(),
         )
 
     async def child_read(

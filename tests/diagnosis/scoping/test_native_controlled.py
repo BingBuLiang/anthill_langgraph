@@ -70,7 +70,10 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
     original = pack.model_dump(mode="json", exclude_defaults=True)
     view = _scoping_context_view(pack)
     assert view["diagnosis_goal"] == original["diagnosis_goal"]
-    assert view["task_constraints"] == original["task_constraints"]
+    assert view["task_constraints"] == {
+        key: value for key, value in original["task_constraints"].items()
+        if key not in {"readable_devices", "allowed_operations"}
+    }
     assert view["authorized_investigation"] == original["authorized_investigation"]
     assert view["evidence_summary"] == original["evidence_summary"]
     assert "budget_stage" not in view

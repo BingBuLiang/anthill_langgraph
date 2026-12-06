@@ -229,10 +229,7 @@ def load_handoff(
     anchor_refs = tuple(anchor.evidence_ref for anchor in result.proposal.anchors)
     rca_refs = tuple(dict.fromkeys((*anchor_refs, *result.evidence_ids, *result.evidence_versions)))
     ordered_refs = dict.fromkeys((*rca_refs, *evidence))
-    permissions = ReadPermissionPolicy(
-        set(case.task.allowed_operations), set(case.task.denied_operations),
-        set(case.task.allowed_config_sections), set(case.task.denied_config_sections),
-    )
+    permissions = ReadPermissionPolicy.for_task(case.task)
     def permitted(origin: ObservationRecord) -> bool:
         request = origin.request
         if request is None or (request.task_ref or "").startswith("repair:"):

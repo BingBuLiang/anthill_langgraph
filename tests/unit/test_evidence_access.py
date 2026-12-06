@@ -25,6 +25,7 @@ def archive(tmp_path):
     case = CaseRecord(case_id="case:access", task=TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
         readable_devices={"CE", "CE2", "CE3", "CE4"}, allowed_operations={"READ_DEVICE_CONFIG"},
+        allowed_config_sections={"bgp"},
     ))
     store = SQLiteDomainStore(tmp_path / "access.sqlite")
     with store.transaction() as tx:

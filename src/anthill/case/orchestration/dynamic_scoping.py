@@ -57,8 +57,10 @@ def _scoping_context_view(context: ContextPack) -> dict:
         "hypothesis_lineage": True,
         "epistemic_state": True,
         "finding_summary": True,
+        "task_constraints": {"readable_devices"},
     })
     compact_model_context(view)
+    view.get("task_constraints", {}).pop("allowed_operations", None)
     # This host bookkeeping stage does not describe the Scoping assignment.
     view.pop("budget_stage", None)
     network = view.get("network_context", {})
@@ -306,10 +308,8 @@ async def investigate_structure(
             "span_refs": [row.span_id for row in context.retained_spans],
             "relation_refs": [row.relation.relation_id
                               for row in context.network_context.relevant_relations],
-            "candidate_refs": [
-                row.record_ref for group in context.network_context.relation_groups
-                for row in group.sources if row.candidate is not None
-            ],
+            "candidate_refs": [row.ref for row in context.network_context.discoveries
+                               if row.kind == "CANDIDATE"],
         })
         try:
             async with timeout(max(0, seconds())):
@@ -432,7 +432,7 @@ async def investigate_structure(
 
                     windows = access.select_working_set(
                         [result for _, _, result in entries],
-                        fits=lambda windows: fits(encode(windows)), terminal=closing,
+                        fits=lambda windows: fits(encode(windows)), terminal=closing and raw_remaining == 0,
                     )
                     return encode(windows)
 

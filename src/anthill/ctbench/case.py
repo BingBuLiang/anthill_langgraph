@@ -27,9 +27,6 @@ class CTBenchCase:
         )))
         return cls(number, scenario, question, excluded)
 
-    def task_payload(self) -> dict:
-        return {"scenario_id": self.scenario_id, "task": {"id": self.question_number, "question": self.question}}
-
     def public_payload(self) -> dict:
         return {"question_number": self.question_number, "scenario_id": self.scenario_id,
                 "question": self.question, "excluded_fault_devices": list(self.excluded_fault_devices)}

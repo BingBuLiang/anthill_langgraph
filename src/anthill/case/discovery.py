@@ -797,9 +797,21 @@ async def run_context_discovery(
     current_context = context
     persisted_context = context
     current_view = network_view
+    candidate_operations = (
+        capabilities.operations & permissions.supported_operations & case.task.allowed_operations
+    ) - permissions.denied_operations - case.task.denied_operations
+    resolve_only = not any(capabilities.get(op).discovery_intents for op in candidate_operations)
 
     for need in context.open_needs:
         if wanted and need.need_id not in wanted:
+            continue
+
+        if resolve_only:
+            current_context, resolution = _resolve_from_context(
+                need, current_context, current_view, ledger, inventory,
+            )
+            if resolution is not None:
+                resolutions.append(resolution)
             continue
 
         plan = plan_context_discovery(
@@ -1056,7 +1068,7 @@ async def run_context_discovery(
         context=current_context,
         network_view=current_view,
     )
-    if persistence is not None:
+    if persistence is not None and (not resolve_only or resolutions or result.progress.scope_changed):
         await persistence.finish_round(result, active_evidence=ledger.active_for_case(case.case_id))
     return result
 

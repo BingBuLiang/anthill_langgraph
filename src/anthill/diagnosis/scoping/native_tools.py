@@ -149,7 +149,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         schema = function_tool(name, model, description, "kind")["function"]["parameters"]
         if name == "read_cli":
             devices = availability.device_operations
-            if name == "read_cli" and availability.cli_devices is not None:
+            if availability.cli_devices is not None:
                 devices = {device: ops for device, ops in devices.items()
                            if device in availability.cli_devices}
             schema["properties"]["device"]["enum"] = sorted(devices)

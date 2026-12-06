@@ -288,13 +288,9 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     agent = Agent()
     app = VerificationCaseApplication(environment=None, scoping_agent=agent)
     agent.proposal = ScopingAgentProposal(requested_constraints=UserTaskConstraints())
-    policy, interpretation, notes, _ = await app._interpret(
-        command, draft_interpretation(text), session=session,
-        capabilities=containerlab_capabilities(),
-    )
-    assert policy.readable_devices == frozenset({"CE", "ISP"})
-    assert interpretation.requested_constraints == UserTaskConstraints()
-    assert not any("Scoping constraint candidate source:" in note for note in notes)
+    with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
+        await app._interpret(command, draft_interpretation(text), session=session,
+                             capabilities=containerlab_capabilities())
     agent.proposal = ScopingAgentProposal(
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=("keep ISP untouched",),
@@ -322,7 +318,8 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
             command, draft_interpretation(text), session=session,
             capabilities=containerlab_capabilities(),
         )
-    explicit = command.model_copy(update={"requested_read_devices": {"ISP"}})
+    text = "Destination unreachable."
+    explicit = command.model_copy(update={"question": text, "requested_read_devices": {"ISP"}})
     policy, interpretation, _, _ = await app._interpret(
         explicit, draft_interpretation(text), session=session,
         capabilities=containerlab_capabilities(),
@@ -496,7 +493,6 @@ def test_request_refuses_readable_devices_outside_the_lab() -> None:
     with pytest.raises(ValidationError, match="must be deployed"):
         ScopingAgentRequest(
             case_id="case:1",
-            question=draft.question,
             draft=draft,
             gaps=(InterpretationGap.CONSTRAINT_WITHOUT_OBJECT,),
             known_devices=("CE",),

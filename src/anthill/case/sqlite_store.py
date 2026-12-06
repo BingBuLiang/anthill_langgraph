@@ -119,9 +119,7 @@ class SQLiteDomainStore:
             or not observation.matches_request(observation.request)
         ):
             raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
-        ReadPermissionPolicy(
-            set(current.task.allowed_operations), set(current.task.denied_operations),
-        ).check(current.task, observation.request)
+        ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
         ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
         if ref is None:
             raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
@@ -767,16 +765,22 @@ class DomainTransaction:
                ORDER BY sequence""",
             (case_id,),
         )
-        return tuple(
-            ScopingResult.model_validate({
-                key: value for key, value in loads(row["result"]).items()
+        results = []
+        for row in rows:
+            result = loads(row["result"])
+            legacy_fields = (result.pop("candidates", ()), result.pop("suggested_next_steps", ()))
+            if any(legacy_fields):
+                raise ContractViolation(
+                    "LEGACY_SCOPING_RESULT_UNSUPPORTED: use the original Git revision to inspect this Case"
+                )
+            results.append(ScopingResult.model_validate({
+                key: value for key, value in result.items()
                 if key not in {
                     "parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs",
                     "primitive", "task_type",
                 }
-            })
-            for row in rows
-        )
+            }))
+        return tuple(results)
 
     def findings(self, case_id: str) -> tuple[VerificationFinding, ...]:
         rows = self._db.execute(

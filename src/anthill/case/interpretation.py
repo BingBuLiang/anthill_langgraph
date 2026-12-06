@@ -85,6 +85,7 @@ NOTE_FORMAT_WITHOUT_FIELDS = "output format is mentioned but no field list was e
 NOTE_CONSTRAINT_WITHOUT_OBJECT = (
     "a device constraint was mentioned but no device identifier was extracted"
 )
+NOTE_AMBIGUOUS_CONSTRAINT = "a device restriction needs interpretation"
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+|(?<=[。！？])")
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\d.])")
@@ -360,6 +361,7 @@ _NARROWING_CUES = (
     re.compile(r"\bonly\b[^.]*\b(?:investigate|look at|read|examine|check)\b", re.IGNORECASE),
     re.compile(r"(?:仅|只)(?:调查|检查|读取|排查)"),
 )
+_AMBIGUOUS_RESTRICTION = re.compile(r"\b(?:keep|leave)\s+[^.!?]+?\s+(?:untouched|alone)\b", re.I)
 _INTENT_CUES = re.compile(
     r"\b(?:not planned|no plan|does not plan|do not plan|is not planned|won't deploy"
     r"|will not deploy|not intended to)\b|不计划|不打算|不会部署|未规划",
@@ -953,6 +955,7 @@ def _constraints(
     denied_read: list[str] = []
     excluded: list[str] = []
     unresolved_cue = False
+    ambiguous = False
     for sentence in sentences:
         devices = object_hints(sentence)
         if any(cue.search(sentence) for cue in _READ_DENIAL_CUES):
@@ -972,13 +975,15 @@ def _constraints(
                 requested.extend(devices)
             else:
                 unresolved_cue = True
+        elif _AMBIGUOUS_RESTRICTION.search(sentence):
+            ambiguous = True
     return (
         UserTaskConstraints(
             requested_devices=frozenset(requested),
             denied_read_devices=frozenset(denied_read),
             excluded_fault_targets=frozenset(excluded),
         ),
-        NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else None,
+        NOTE_CONSTRAINT_WITHOUT_OBJECT if unresolved_cue else NOTE_AMBIGUOUS_CONSTRAINT if ambiguous else None,
     )
 
 

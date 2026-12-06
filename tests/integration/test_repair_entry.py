@@ -150,6 +150,7 @@ async def diagnosed(tmp_path):
     app, store = _app(tmp_path, model, host_policy=HostPolicy(
         readable_devices=frozenset({"CE", "ISP"}),
         allowed_operations=frozenset({READ_CLI, READ_DEVICE_CONFIG}),
+        allowed_config_sections=frozenset({"bgp"}),
     ))
     docker = tmp_path / "fake_docker_p4a1.py"
     docker.write_text(docker.read_text().replace(
@@ -629,7 +630,7 @@ def test_repair_config_sections_reflect_effective_permission():
     reader = RepairReader.__new__(RepairReader)
     reader.handoff = SimpleNamespace(case=SimpleNamespace(task=task))
     reader.capabilities = containerlab_capabilities()
-    reader.permissions = ReadPermissionPolicy({READ_DEVICE_CONFIG})
+    reader.permissions = ReadPermissionPolicy({READ_DEVICE_CONFIG}, allowed_config_sections={"bgp"})
     assert reader.config_sections == {"bgp"}
     task.denied_config_sections = frozenset({"bgp"})
     assert reader.config_sections == set()

@@ -1743,7 +1743,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
     ))
     trace = recover_diagnosis_trace(store, case_id)
     assert result.status is CaseStatus.ABSTAINED
-    assert calls.count("diagnosis.scoping") == 1
+    assert calls.count("diagnosis.scoping") == 0
     observed = {item["device"] for item in trace["observations"]}
     assert observed == ({"CE"} if restrict else {"CE", "ISP"})
     budget = trace["budgets"]["VERIFICATION"]
@@ -2119,7 +2119,7 @@ async def test_p0a_direct_read_guards_and_feedback(
         assert not budget.reservations
         assert all(BudgetResource.NETWORK_READ not in amounts for amounts in budget.planned.values())
         assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
-        assert budget.used[BudgetResource.LLM_CALL] == 2
+        assert budget.used[BudgetResource.LLM_CALL] == 1
         assert not any(e["kind"] == "diagnosis_turn" for e in result.diagnosis_trace)
         return
     if mode == "commit-failure":
@@ -2387,7 +2387,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 2},
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0c",
-        question=f"Destination {PREFIX} is unreachable from CE.",
+        question=f"Destination {PREFIX} is unreachable from CE and ISP.",
     ))
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert len([call for call in fake_docker.calls() if "vtysh" in call]) == 2
@@ -2486,7 +2486,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             }]}
 
         def remaining_calls(self) -> int:
-            return (4 if mode == "reserve-diagnosis" else 50) - calls
+            return (3 if mode == "reserve-diagnosis" else 50) - calls
 
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
@@ -2592,7 +2592,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 assert not scoping_result.relations
                 if mode == "advice-only":
                     assert scoping_result.summary.startswith("The link is reported")
-                    assert not scoping_result.suggested_next_steps
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(

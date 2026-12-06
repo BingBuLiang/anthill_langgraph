@@ -21,7 +21,7 @@ from anthill.case.intent import derive_network_intents
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim, ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
+from anthill.contracts.context import CaseContext, ContextBlockReason, ContextNeed, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextEpochs,
@@ -55,7 +55,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS, NetworkRelationType, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
+from anthill.contracts.scoping import PremiseStatus, RelationApplicability
 from anthill.evidence.ledger import source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
 from anthill.network.context import NetworkContextView
@@ -118,6 +118,7 @@ def build_context_pack(
     omitted_knowledge_slices: int = 0,
     skill_feedback: SkillLoadFeedback | None = None,
     retained_spans: Sequence[EvidenceSpan] = (),
+    scoped_operations: frozenset[str] | None = None,
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
@@ -179,9 +180,9 @@ def build_context_pack(
     requested_relations = set(selection.relation_refs)
     recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
     projection = relation_projection or project_relations(
-        view=network_view, results=(), spans=(),
+        view=network_view,
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
-        findings=findings, invalidations=getattr(ledger, "invalidations", None),
+        invalidations=getattr(ledger, "invalidations", None),
     )
     selected_groups = _select_relation_groups(
         projection, hints, requested_relations, recent_read_refs, new_relations,
@@ -286,7 +287,7 @@ def build_context_pack(
     # P2-1 谱系去重：对**当前 Case 的全部活跃证据**（而非被 limit 裁切的可见子集）
     # 计算 Lineage。同源派生多条证据必须按源去重计权（INV-10），但不得因此删除
     # 任何语义不同的事实；不同源观测也不等于统计独立（见 `EvidenceLineage`）。
-    lineage = _evidence_lineage(tuple(active.values()))
+    lineage = _evidence_lineage(tuple(active.values())) if scoped_operations is None else EvidenceLineage()
     shared_source_counts = _shared_source_counts(tuple(active.values()))
     visible_evidence = tuple(
         _summarize_evidence(
@@ -313,11 +314,13 @@ def build_context_pack(
     allowed_operations = (
         task.allowed_operations & capabilities.operations
     ) - task.denied_operations
+    if scoped_operations is not None:
+        allowed_operations &= scoped_operations
     # P0-3 能力透明：模型可表达 / 适配器可读 / 策略允许 / 案例已观察到 四面对齐。
     # 模型能表达 VRRP 关系 ≠ 适配器能采集 VRRP（注册表无该操作）；被拒绝或未注册
     # 的操作在读取授权层以 PermissionDenied / UnsupportedCapability 显式拒绝，
     # 不会回落成本例观测里的“空”。
-    capability_transparency = PackCapabilityTransparency(
+    capability_transparency = PackCapabilityTransparency() if scoped_operations is not None else PackCapabilityTransparency(
         model_expressible_relation_types=tuple(
             relation_type.value for relation_type in sorted(RELATION_SPECS, key=lambda t: t.value)
         ),
@@ -337,7 +340,10 @@ def build_context_pack(
     )
     feedback = (
         None
-        if discovery is None
+        if discovery is None or not (
+            discovery.reads or discovery.skips or discovery.deferred
+            or discovery.progress.changed_need_ids or discovery.progress.scope_changed
+        )
         else _discovery_feedback(
             discovery,
             needs,
@@ -434,7 +440,7 @@ def build_context_pack(
             ),
         ),
         context_needs=context_needs,
-        network_intents=derive_network_intents(task),
+        network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
         hypothesis_lineage=hypothesis_lineage,
@@ -454,7 +460,7 @@ def build_context_pack(
         budget_stage=budget_stage,
         remaining_budget={
             resource: budget.available(resource) for resource in sorted(budget.limits)
-        },
+        } if scoped_operations is None else {},
         discovery_feedback=feedback,
         read_feedback=read_feedback,
         observation_summary=summaries,
@@ -474,9 +480,7 @@ def _has_relation_conflict(group: ProjectedGroup) -> bool:
     return (
         bool(group.summary.conflicting_relation_refs)
         or any(
-            row.source.disposition in (
-                CandidateDisposition.CONTRADICTED, CandidateDisposition.DISPUTED,
-            ) or "IDENTITY_CONFLICT" in row.source.reasons
+            "IDENTITY_CONFLICT" in row.source.reasons
             for row in group.rows
         )
         or any(
@@ -514,7 +518,7 @@ def _select_relation_groups(
             row.source.applicability is RelationApplicability.CURRENT for row in group.rows
         )
         leads = any(
-            row.source.candidate is not None or row.source.origin in (
+            row.source.origin in (
                 RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
             ) for row in group.rows
         )
@@ -842,6 +846,7 @@ def _discovery_feedback(
     executions = {item.need_id: item for item in discovery.executions}
     increments = {item.need_id: item for item in discovery.increments}
     gaps: list[PackGap] = []
+    unavailable_capabilities: set[str] = set()
     for need in needs:
         if need.need_id not in remaining:
             continue
@@ -871,6 +876,10 @@ def _discovery_feedback(
             code, detail = increment.assessment.reason.value, increment.assessment.detail
         else:
             code, detail = need.status.value, need.question
+        if code == ContextBlockReason.NO_SUPPORTED_CAPABILITY.value:
+            if need.block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY or detail in unavailable_capabilities:
+                continue
+            unavailable_capabilities.add(detail)
         gaps.append(PackGap(need_id=need.need_id, code=code, detail=detail, source_ref=source))
     resolved = (
         tuple(item.need_id for item in discovery.resolutions)

@@ -10,7 +10,7 @@ from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.paths import PathGap, PathGoal, PathHop, PathKind, PathResult, StructuralPath
 from anthill.contracts.relations import object_fingerprint
-from anthill.contracts.scoping import CandidateDisposition, PremiseStatus, RelationApplicability
+from anthill.contracts.scoping import RelationApplicability
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     JointEvidenceKind,
@@ -56,7 +56,7 @@ def _matches(query: ObjectRef, actual: ObjectRef, topology: bool) -> bool:
 
 def _make_hop(row: ProjectedRelation, *, inverse: bool = False) -> PathHop:
     source = row.source
-    original = row.record or source.candidate
+    original = row.record
     return PathHop(
         start=row.right if inverse else row.left,
         end=row.left if inverse else row.right,
@@ -67,21 +67,8 @@ def _make_hop(row: ProjectedRelation, *, inverse: bool = False) -> PathHop:
         origin=source.origin,
         relation_type=row.key[0],
         evidence_refs=source.evidence_refs,
-        span_refs=source.span_refs,
         observation_refs=source.observation_refs,
         alias_refs=source.alias_refs,
-        candidate_conditions=source.candidate.conditions if source.candidate else (),
-        required_premises=source.required_premises,
-        candidate_disposition=(
-            source.disposition.value
-            if source.disposition
-            in (
-                CandidateDisposition.UNVERIFIED,
-                CandidateDisposition.CONFIRMED,
-            )
-            and source.disposition is not None
-            else None
-        ),
     )
 
 
@@ -117,12 +104,6 @@ def _index(
             blocked = (
                 bool(group.summary.conflicting_relation_refs)
                 or "IDENTITY_CONFLICT" in source.reasons
-                or source.disposition
-                in (
-                    CandidateDisposition.CONTRADICTED,
-                    CandidateDisposition.DISPUTED,
-                )
-                or any(p.status is PremiseStatus.REFUTED for p in source.required_premises)
             )
             config_forward = (
                 goal.start.object_type is ObjectType.ROUTING_POLICY
@@ -144,15 +125,11 @@ def _index(
                                     dict.fromkeys(
                                         (
                                             *hop.record_refs,
-                                            *source.authority_refs[:4],
                                             *group.summary.conflicting_relation_refs[:4],
                                         )
                                     )
                                 ),
                                 evidence_refs=hop.evidence_refs,
-                                finding_refs=tuple(
-                                    ref for p in source.required_premises for ref in p.finding_refs
-                                ),
                                 observation_refs=hop.observation_refs,
                             )
                         )

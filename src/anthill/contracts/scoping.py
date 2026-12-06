@@ -4,7 +4,6 @@ from enum import StrEnum
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, RootModel, model_validator
-from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
@@ -40,37 +39,6 @@ class ScopingGoal(StrictModel):
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-
-
-class StructuralCandidate(StrictModel):
-    """A source-backed interpretation with explicit conditions and no relation authority."""
-
-    source_object: ObjectRef
-    target_object: ObjectRef
-    relation_type: ProposalText = Field(default="STRUCTURAL_CANDIDATE", max_length=100)
-    revises: ProposalText | None = Field(default=None, max_length=160)
-    interpretation: ProposalText = Field(max_length=600)
-    conditions: tuple[ProposalText, ...] = Field(min_length=1, max_length=6)
-    evidence_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=8, description="Current delivered Evidence IDs. Supply evidence_refs or span_refs.",
-    )
-    span_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=8, description="Current retained stdout span IDs. Supply span_refs or evidence_refs.",
-    )
-
-    @model_validator(mode="after")
-    def require_support(self) -> Self:
-        if not (self.evidence_refs or self.span_refs):
-            raise PydanticCustomError(
-                "scoping_candidate_sources_required",
-                "A structural candidate requires evidence_refs or span_refs.",
-            )
-        if self.source_object == self.target_object:
-            raise PydanticCustomError(
-                "scoping_candidate_distinct_endpoints",
-                "A structural candidate requires two distinct endpoints.",
-            )
-        return self
 
 
 class ScopingReturnResult(StrictModel):
@@ -161,17 +129,8 @@ class ScopingResult(StrictModel):
     omitted_relations: int = 0
     omitted_discovered_objects: int = 0
     summary: str | None = None
-    candidates: tuple[StructuralCandidate, ...] = ()
-    suggested_next_steps: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
-
-
-def result_candidates(result: ScopingResult) -> tuple[tuple[str, StructuralCandidate], ...]:
-    return tuple(
-        (f"candidate:{result.delegation_id}:{i}", candidate)
-        for i, candidate in enumerate(result.candidates)
-    )
 
 
 class RelationApplicability(StrEnum):
@@ -179,13 +138,6 @@ class RelationApplicability(StrEnum):
     SUPERSEDED = "SUPERSEDED"
     STALE = "STALE"
     INVALIDATED = "INVALIDATED"
-
-
-class CandidateDisposition(StrEnum):
-    UNVERIFIED = "UNVERIFIED"
-    CONFIRMED = "CONFIRMED"
-    DISPUTED = "DISPUTED"
-    CONTRADICTED = "CONTRADICTED"
 
 
 class RelationComposition(StrictModel):
@@ -213,17 +165,9 @@ class RelationSource(StrictModel):
     reasons: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
     alias_refs: tuple[str, ...] = ()
     version_anchor: VersionAnchor | None = None
-    delegation_id: str | None = None
-    case_revision: int | None = None
-    disposition: CandidateDisposition | None = None
-    authority_refs: tuple[str, ...] = ()
     declared_source_refs: tuple[str, ...] = ()
-    required_premises: tuple[RelationPremise, ...] = ()
-    omitted_authority_refs: int = 0
-    candidate: StructuralCandidate | None = None
 
 
 class StructuralRelationGroup(StrictModel):
@@ -235,10 +179,7 @@ class StructuralRelationGroup(StrictModel):
     root_observation_count: int
     current_root_observation_count: int
     historical_count: int
-    omitted_adverse_sources: int = 0
     conflicting_relation_refs: tuple[str, ...] = ()
     omitted_conflicts: int = 0
     compositions: tuple[RelationComposition, ...] = ()
     omitted_compositions: int = 0
-    selected_authority_refs: tuple[str, ...] = ()
-    omitted_selected_authority_refs: int = 0

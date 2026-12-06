@@ -186,7 +186,9 @@ async def run(
         quotas={BudgetResource.NETWORK_READ: reads, BudgetResource.LLM_CALL: call_limit},
     )
     if question is None:
-        question = QUESTION if protocol == "bgp" else "OSPF adjacency on CE is stuck before Full."
+        question = (
+            "CE is behaving unexpectedly." if model.context_needs else QUESTION
+        ) if protocol == "bgp" else "OSPF adjacency on CE is stuck before Full."
     result = await app.start(
         StartDiagnosisCommand(
             case_id="case:initial",
@@ -303,7 +305,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
 
     model = Model([{"read_network": BGP_READ}, finish], [first_gda, reused])
     app, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
-    assert model.roles == ["diagnosis.scoping"] * 3 + ["diagnosis.general"] * 2
+    assert model.roles == ["diagnosis.scoping"] * 2 + ["diagnosis.general"] * 2
     payload = model.first_gda
     pack = payload["context_pack"]
     assert QUESTION == pack["question"]
@@ -316,7 +318,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["device_platforms"] == {"CE": "frr", "ISP": "frr"}
     assert pack["device_capabilities"]["CE"][READ_BGP_PEER_STATUS] == "SUPPORTED"
     assert pack["remaining_budget"]["NETWORK_READ"] == 6  # One probe, one observation.
-    assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 13
+    assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 14
     assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
     [relation] = pack["network_context"]["relevant_relations"]
@@ -341,7 +343,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     calls, docker_calls = list(model.roles), fake_docker.calls()
     recovered = await app.recover_diagnosis(result.case_id)
     assert recovered["budgets"]["VERIFICATION"]["pending_leases"] == {}
-    assert recovered["budgets"]["VERIFICATION"]["used"]["LLM_CALL"] == 5
+    assert recovered["budgets"]["VERIFICATION"]["used"]["LLM_CALL"] == 4
     assert model.roles == calls and fake_docker.calls() == docker_calls
     save_capture(tmp_path / "bgp-capture.json", model, result)
 
@@ -629,7 +631,7 @@ async def test_physical_budget_and_model_turn_limits(
 
 async def test_scoping_reserves_global_model_calls(tmp_path, monkeypatch, fake_docker):
     model = Model([])
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, call_limit=4)
+    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, call_limit=3)
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "DIAGNOSIS_MODEL_CALL_RESERVED"
     assert model.first_gda["remaining_llm_calls"] == 3
 
@@ -649,7 +651,7 @@ async def test_scoping_local_deadline_hands_off(tmp_path, monkeypatch, fake_dock
         limits=InitialScopingLimits(seconds=0.05),
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
-    assert model.first_gda["remaining_llm_calls"] == 14
+    assert model.first_gda["remaining_llm_calls"] == 15
 
 
 async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatch, fake_docker):
@@ -669,7 +671,7 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
     assert event_rows(result, "diagnosis_stopped")[0]["stop_code"] == "LLM_CASE_DEADLINE"
-    assert model.roles == ["diagnosis.scoping"] * 2
+    assert model.roles == ["diagnosis.scoping"]
 
 
 async def test_deterministic_discovery_cost_and_material_carry_forward(
@@ -876,7 +878,7 @@ async def test_zero_case_read_budget_skips_initial_model(tmp_path, monkeypatch, 
     model = Model([])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=0)
     assert event_rows(result, "initial_scoping_skipped")[0]["reason"] == "NO_SAFE_READ_SCOPE"
-    assert model.roles == ["diagnosis.scoping", "diagnosis.general"]
+    assert model.roles == ["diagnosis.general"]
     assert not any("exec" in row for row in fake_docker.calls())
 
 
@@ -902,7 +904,7 @@ def test_live_cli_scoping_toggle(tmp_path, monkeypatch, fake_docker, capsys, dis
         args.append("--no-initial-scoping")
     assert main(args) == 0
     assert '"status": "ABSTAINED"' in capsys.readouterr().out
-    assert model.roles == ["diagnosis.scoping"] * (1 if disable else 2) + ["diagnosis.general"]
+    assert model.roles == ["diagnosis.scoping"] * (0 if disable else 1) + ["diagnosis.general"]
     assert model.first_gda["context_pack"]["device_capabilities"]["CE"]
     assert sum("exec" in call for call in fake_docker.calls()) == 1
 

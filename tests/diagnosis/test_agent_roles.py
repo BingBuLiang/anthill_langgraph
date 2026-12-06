@@ -6,7 +6,7 @@ from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
 ROLE_VERSIONS = {
-    "diagnosis.scoping": 13,
+    "diagnosis.scoping": 14,
     "diagnosis.general": 35,
     "diagnosis.verifier": 25,
 }
@@ -101,7 +101,7 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 
     assert "submit_discovery_update" in instructions
     assert "incident-level attribution" in instructions
-    assert "semantic coverage" in instructions
+    assert "VLAN membership, physical adjacency and end-to-end forwarding" in instructions
     for leaked_detail in (
         "two peers",
         "peer's real interface address",
@@ -136,7 +136,6 @@ async def test_scoping_scope_interpretation_and_investigation_have_distinct_inst
     agent = ModelScopingAgent(Model())
     await agent.interpret(ScopingAgentRequest(
         case_id="case:1",
-        question="VRRP dual master on CORE_SW_01",
         draft=draft_interpretation("VRRP dual master on CORE_SW_01"),
         known_devices=("CORE_SW_01",),
         readable_devices=("CORE_SW_01",),

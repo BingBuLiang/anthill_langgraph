@@ -9,18 +9,14 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.inventory import AttestedInventory, EndpointAlias
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import AtomicClaim, ObjectRef
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
-from anthill.contracts.enums import ObjectType, ObservationStatus, TruthValue
-from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
-    ScopingResult,
-    StructuralCandidate,
     StructuralRelationGroup,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -99,9 +95,7 @@ def project_lldp(observations, inventories=(), epochs=EPOCHS, *, devices=None):
     view = NetworkContextView(case_id=CASE, relations=tuple(relations))
     return view, project_relations(
         view=view,
-        results=(),
         observations=observations,
-        spans=(),
         ledger=ledger,
         capabilities=capabilities,
         epochs=epochs,
@@ -198,55 +192,6 @@ def test_reverse_transport_failure_leaves_an_unknown_premise():
     assert required.reason == "REVERSE_QUERY_FAILED"
 
 
-def config_candidates(relations, material) -> tuple[StructuralCandidate, StructuralCandidate]:
-    template = relations[0]
-    identities = template.source_object.identity
-    target = template.target_object
-    applicable = StructuralCandidate(
-        source_object=template.source_object,
-        target_object=target,
-        relation_type=template.relation_type.value,
-        interpretation="An explicit configuration attachment was reported.",
-        conditions=("Check the peer direction.",),
-        evidence_refs=(material.evidence_id,),
-    )
-    alternative = applicable.model_copy(
-        update={
-            "source_object": ObjectRef(
-                object_type=ObjectType.ROUTING_POLICY,
-                identity=identities | {"policy_name": "UNSUPPORTED-POLICY"},
-            ),
-        }
-    )
-    return applicable, alternative
-
-
-def committed_scoping(candidates, *, index=1):
-    return ScopingResult.model_validate(
-        {
-            "delegation_id": f"delegate:{index}",
-            "goal": {
-                "objective": "Inspect config policy and peer dependencies.",
-                "known_objects": [candidates[0].target_object],
-                "structural_unknowns": ["Confirm the applicable binding."],
-                "expected_result": "Show the current attachment.",
-                "boundary_devices": ["CE"],
-            },
-            "outcome": "PARTIAL",
-            "stop_reason": "RETURN_RESULT",
-            "case_revision": index,
-            "scope_revision": 0,
-            "network_revision": 0,
-            "model_calls": 1,
-            "physical_reads": 0,
-            "evidence_accesses": 0,
-            "summary": "Review the import direction.",
-            "unresolved": ["Check the exact policy."],
-            "candidates": candidates,
-        }
-    )
-
-
 def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     raw = SAMPLE_BGP_RAW.replace(
         b"  neighbor 192.0.2.6 route-map FROM-ISP in\n",
@@ -260,27 +205,22 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     first = next(
         row for row in relations if row.source_object.identity["policy_name"] == "FROM-ISP"
     )
-    candidate = config_candidates((first,), ledger.get(first.source_refs[0]))[0]
-    result = committed_scoping((candidate,))
     capabilities = containerlab_capabilities()
 
     def project() -> StructuralRelationGroup:
         projected = project_relations(
             view=NetworkContextView(case_id=CASE, relations=relations),
-            results=(result,),
             observations=(observation,),
-            spans=(),
             ledger=ledger,
             invalidations=ledger.invalidations,
             capabilities=capabilities,
             epochs=EPOCHS,
         )
-        return detail(projected, "candidate:delegate:1:0")
+        return detail(projected, first.relation_id)
 
     group = project()
-    assert group.record_count == 2 and group.root_observation_count == 1
+    assert group.record_count == 1 and group.root_observation_count == 1
     assert len(group.conflicting_relation_refs) == 1
-    assert group.sources[0].disposition == "DISPUTED"
     assert group.compositions[0].unmet_premises[0].status == "UNKNOWN"
     case = CaseRecord(
         case_id=CASE,
@@ -311,9 +251,7 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
         focus=ContextPackFocus(relation_refs=(first.relation_id,), max_items=1),
         relation_projection=project_relations(
             view=view,
-            results=(result,),
             observations=(observation,),
-            spans=(),
             ledger=ledger,
             capabilities=capabilities,
             epochs=EPOCHS,
@@ -321,7 +259,6 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     )
     (visible,) = pack.network_context.relation_groups
     assert visible.conflicting_relation_refs == group.conflicting_relation_refs
-    assert visible.sources[0].disposition == "DISPUTED"
     assert not pack.network_context.relevant_relations
     assert pack.network_context.omitted_relevant_conflict_groups == 1
     opposing = next(
@@ -329,103 +266,8 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     )
     ledger.mark_invalid(opposing.source_refs[0], "withdrawn", kind=InvalidationKind.RELIABILITY)
     group = project()
-    assert group.sources[0].disposition == "CONFIRMED"
     assert not group.conflicting_relation_refs
     assert not group.compositions[0].unmet_premises
-
-
-def test_finding_is_consumed_by_exact_binding_and_cannot_create_network_relation():
-    observation, records = produce_config_material(SAMPLE_BGP_RAW, CASE, "obs:config", "CE")
-    ledger = InMemoryEvidenceLedger()
-    for row in records:
-        ledger.append_once(row)
-    relations = relations_from_observation_evidence(observation, records).relations
-    candidate = config_candidates(relations, ledger.get(relations[0].source_refs[0]))[0]
-    result = committed_scoping((candidate,))
-    claim = AtomicClaim.model_validate(
-        {
-            "predicate": "RELATION_EXISTS",
-            "subject": candidate.target_object,
-            "scope": {"device": "CE"},
-            "args": {
-                "relation_type": candidate.relation_type,
-                "policy": candidate.source_object.model_dump(mode="json"),
-            },
-        }
-    )
-    finding = VerificationFinding(
-        finding_id="finding:trusted",
-        claim_id="claim:fixture",
-        evaluation=EvaluationContext(
-            config_epoch=EPOCHS.config_epoch,
-            state_epoch=EPOCHS.state_epoch,
-            checker_model_version="frr-explicit-peer-policy-binding-v1",
-        ),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        evidence_refs=list(candidate.evidence_refs),
-        positive_evidence_refs=list(candidate.evidence_refs),
-        checker_version="1",
-        checker_id="core.route-map-bound-to-peer.v1",
-    )
-
-    def project(check):
-        projected = project_relations(
-            view=NetworkContextView(case_id=CASE),
-            results=(result,),
-            observations=(observation,),
-            spans=(),
-            ledger=ledger,
-            capabilities=containerlab_capabilities(),
-            epochs=EPOCHS,
-            findings=((claim, check),),
-        )
-        return detail(projected, "candidate:delegate:1:0").sources[0]
-
-    source = project(finding)
-    assert source.disposition == "CONFIRMED" and source.origin == "AGENT_PROPOSED"
-    assert source.required_premises[0].finding_refs == (finding.finding_id,)
-    assert (
-        project(
-            finding.model_copy(
-                update={
-                    "predicate_truth": TruthValue.INCONSISTENT,
-                }
-            )
-        )
-        .required_premises[0]
-        .status
-        == "UNKNOWN"
-    )
-    ledger.mark_invalid(candidate.evidence_refs[0], "superseded", kind=InvalidationKind.SUPERSEDED)
-    assert project(finding).disposition == "UNVERIFIED"
-
-
-def test_candidate_revision_preserves_record_and_old_source():
-    observation, records = produce_config_material(SAMPLE_BGP_RAW, CASE, "obs:config", "CE")
-    ledger = InMemoryEvidenceLedger()
-    for row in records:
-        ledger.append_once(row)
-    relations = relations_from_observation_evidence(observation, records).relations
-    correct, incorrect = config_candidates(relations, ledger.get(relations[0].source_refs[0]))
-    earlier = committed_scoping((incorrect,))
-    revised = correct.model_copy(update={"revises": "candidate:delegate:1:0"})
-    later = committed_scoping((revised,), index=2)
-    projection = project_relations(
-        view=NetworkContextView(case_id=CASE, relations=relations),
-        results=(earlier, later),
-        observations=(observation,),
-        spans=(),
-        ledger=ledger,
-        capabilities=containerlab_capabilities(),
-        epochs=EPOCHS,
-    )
-    prior = detail(projection, "candidate:delegate:1:0").sources[0]
-    current = detail(projection, "candidate:delegate:2:0").sources[0]
-    assert prior.applicability == "SUPERSEDED" and prior.candidate == incorrect
-    assert current.disposition == "CONFIRMED" and current.candidate is not None
-    assert current.candidate.revises == prior.record_ref
-    assert prior.evidence_refs == current.evidence_refs
 
 
 def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched():
@@ -451,9 +293,7 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
         return (
             project_relations(
                 view=view,
-                results=(),
                 observations=(a,),
-                spans=(),
                 ledger=ledger,
                 capabilities=capabilities,
                 inventories=(expiring,),
@@ -511,87 +351,6 @@ def test_p1c_same_name_without_attestation_never_joins():
     assert any(gap.reason == "IDENTITY_GAP" for gap in partial.gaps)
 
 
-def test_p1c_refuted_binding_is_reported_without_positive_traversal():
-    from anthill.contracts.paths import PathGoal, PathKind
-    from anthill.network.path_reconstruction import reconstruct_path
-
-    observation, records = produce_config_material(SAMPLE_BGP_RAW, CASE, "obs:config", "CE")
-    ledger = InMemoryEvidenceLedger()
-    for evidence in records:
-        ledger.append_once(evidence)
-    relations = relations_from_observation_evidence(observation, records).relations
-    _, incorrect = config_candidates(relations, ledger.get(relations[0].source_refs[0]))
-    result = committed_scoping((incorrect,))
-    projection = project_relations(
-        view=NetworkContextView(case_id=CASE, relations=relations),
-        results=(result,), observations=(observation,), spans=(), ledger=ledger,
-        capabilities=containerlab_capabilities(), epochs=EPOCHS,
-    )
-    path = reconstruct_path(PathGoal(
-        kind=PathKind.CONFIGURATION_DEPENDENCY, start=incorrect.target_object,
-        target=incorrect.source_object, policy_stage="bgp_import",
-    ), projection, ledger.get)
-    assert path.completeness == "PARTIAL"
-    assert not any(item.reaches_target for item in path.paths)
-    assert any("candidate:delegate:1:0" in gap.relation_refs and gap.reason == "CONFLICT_GAP"
-               for gap in path.gaps)
-
-
-@pytest.mark.parametrize("problem,expected", [
-    (None, "CURRENT"), ("epoch", "STALE"), ("archive", "INVALIDATED"),
-    ("wrong_operation", "INVALIDATED"), ("unreliable", "INVALIDATED"),
-    ("denied", None),
-])
-def test_raw_evidence_basis_preserves_scoping_candidate_authority(problem, expected):
-    from anthill.contracts.network import READ_CLI
-    from anthill.contracts.observations import RawOutputRef
-
-    request = ReadRequest(case_id=CASE, request_id="req:raw", device="CE",
-                          operation=READ_CLI, args={"command": "show ip bgp summary"})
-    root = ObservationRecord(
-        observation_id="obs:raw", case_id=CASE, request_id=request.request_id, device="CE",
-        operation=READ_CLI, request=request, status=ObservationStatus.SUCCEEDED,
-        collected_at=NOW, payload={"config_epoch": "C1", "state_epoch": "S1"},
-        raw_archive_status="AVAILABLE",
-        raw_output_refs=(RawOutputRef(stream="stdout", digest="a" * 64, captured_bytes=40,
-                                      capture_complete=True),),
-    )
-    capabilities = containerlab_capabilities()
-    [material] = ObservationInterpreter(capabilities).interpret_result(request, root).records
-    if problem == "archive":
-        root = root.model_copy(update={"raw_archive_status": "FAILED", "raw_output_refs": ()})
-    if problem == "wrong_operation":
-        material = material.model_copy(update={"fact": {**material.fact, "source_operation": "READ_OTHER"}})
-    ledger = InMemoryEvidenceLedger()
-    ledger.append_once(material)
-    if problem == "unreliable":
-        ledger.mark_invalid(material.evidence_id, "Capture failed integrity checks", kind=InvalidationKind.RELIABILITY)
-    candidate = StructuralCandidate.model_validate({
-        "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
-        "source_object": {"object_type": "ROUTING_POLICY", "identity": {"device": "CE", "policy_name": "P"}},
-        "target_object": {"object_type": "BGP_PEER", "identity": {"device": "CE", "peer": "192.0.2.6"}},
-        "interpretation": "Possible inbound attachment from the raw output.",
-        "conditions": ["The local output describes the relevant session."],
-        "evidence_refs": [material.evidence_id],
-    })
-    view = NetworkContextView(case_id=CASE)
-    projection = project_relations(
-        view=view, results=(committed_scoping((candidate,)),), observations=(root,), spans=(),
-        ledger=ledger, capabilities=capabilities, invalidations=ledger.invalidations,
-        epochs=EPOCHS.model_copy(update={"state_epoch": "S2"}) if problem == "epoch" else EPOCHS,
-        permits=lambda _: problem != "denied",
-    )
-    group = projection.detail("candidate:delegate:1:0")
-    if expected is None:
-        assert group is None
-    else:
-        source = group.sources[0]
-        assert source.applicability == expected
-        assert source.origin == "AGENT_PROPOSED"
-        assert source.disposition == "UNVERIFIED"
-        assert not any(row.trusted for group in projection.groups for row in group.rows)
-
-
 def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty():
     from anthill.contracts.paths import PathGoal, PathKind
     from anthill.network.path_reconstruction import reconstruct_path
@@ -632,45 +391,6 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
     )
     assert missing.completeness == "PARTIAL" and not missing.paths[0].reaches_target
     assert any(gap.reason == "RELATION_GAP" for gap in missing.gaps)
-
-
-def test_p1_candidate_only_path_stays_partial_and_unverified():
-    from anthill.contracts.paths import PathGoal
-    from anthill.network.path_reconstruction import reconstruct_path
-
-    a = lldp("A", "a1", "B", "b1")
-    capabilities = containerlab_capabilities()
-    records = ObservationInterpreter(capabilities).interpret_result(a.request, a).records
-    ledger = InMemoryEvidenceLedger()
-    for record in records:
-        ledger.append_once(record)
-    relation = relations_from_observation_evidence(a, records).relations[0]
-    candidate = StructuralCandidate(
-        source_object=relation.source_object,
-        target_object=relation.target_object,
-        relation_type="NEIGHBOR_REPORTED",
-        interpretation="Possible local neighbor.",
-        conditions=("Confirm the connection.",),
-        evidence_refs=(records[0].evidence_id,),
-    )
-    projection = project_relations(
-        view=NetworkContextView(case_id=CASE), results=(committed_scoping((candidate,)),),
-        observations=(a,), spans=(), ledger=ledger, capabilities=capabilities, epochs=EPOCHS,
-        inventories=(inventory((a, "B", "b1", "B")),),
-    )
-    goal = PathGoal.model_validate({
-        "kind": "TOPOLOGICAL",
-        "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
-        "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
-    })
-    result = reconstruct_path(goal, projection, ledger.get)
-    assert result.completeness == "PARTIAL" and result.paths[0].reaches_target
-    hop = result.paths[0].hops[0]
-    assert hop.origin == "AGENT_PROPOSED" and hop.candidate_disposition == "UNVERIFIED"
-    assert hop.candidate_conditions == ("Confirm the connection.",)
-    assert not any(row.trusted for group in projection.groups for row in group.rows)
-    assert result.operational_status == "UNVERIFIED"
-
 
 
 def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():

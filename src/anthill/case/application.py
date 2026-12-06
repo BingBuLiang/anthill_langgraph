@@ -7,14 +7,14 @@ StartDiagnosisCommand (question + 操作者请求)
   -> DraftInterpretation   u -> (ĝ?, π̂_u, ω̂, η̂)          # 确定性规则，允许无症状
   -> 连接已部署实验（Containerlab，只读）                  # 可信节点清单
   -> ResolvePolicy         π = f(π_host, π̂_u, C_t)       # 核定真实授权
-  -> [可选] ScopingAgent.interpret                        # 提议后重新核定授权
+  -> [有解释缺口] ScopingAgent.interpret -> ResolvePolicy
   -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
   -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
-  -> [可选] 一轮受控发现    规划 -> 准入 -> 至多 N 次只读 -> 证据 -> 关系 -> 需求评估
-  -> [可选] Supervisor -> verify_hypothesis 工具 -> Verification Agent
+  -> [有需求] 先从已知材料结算，有授权能力再规划受控发现
+  -> [模型诊断] Scoping 调查并交接 -> Supervisor -> Verification Agent
   -> [开发入口] 预置 Claim Plan -> Verification Agent
 ```
 
@@ -22,21 +22,11 @@ StartDiagnosisCommand (question + 操作者请求)
 
 自然语言 Question 不可能只靠确定性规则解释完。本模块先用
 `draft_interpretation()` 拿到规则能确定的部分，再用 `detect_gaps()` 判断还有哪些
-没处理（缺症状、对象绑定不上、格式缺字段、限制缺对象、没有协议域）。
-有缺口时调用注入的 `ScopingAgent` 补齐，然后**重新核定策略**：Agent 可能补充了
-用户限制，`π` 必须在新限制上重算。没有注入 Agent 时，只有“缺症状”是阻塞的，
-其余缺口写入 notes 后继续。
+没处理（症状、对象绑定、输出格式或用户限制）。有解释缺口时可调用 `ScopingAgent`，
+再按合并后的用户约束核定策略。未解释的限制需要澄清。协议未知可以在 Scoping 调查处理。
 
 Agent 的输出永远只是候选：`ScopingAgentProposal` 里没有授权字段，合并规则对
 禁止项取并集、对“只查”取交集，因此它既不能扩大权限，也不能撤销用户的排除。
-
-**与旧实现的关键差别**
-
-旧实现在 `_initial_scope()` 里读取预设 Claim Plan 的 `target` 反推调查范围：
-先知道“要验证什么”，再决定“应该调查哪里”。这只有在操作者已经写好验证计划时
-才能工作，而且会让系统逐渐偏离 Symptom-Driven RCA。现在初始范围只由
-$g,\eta,\pi$ 决定；Claim Plan 退化为 L3 的开发测试入口，用于单独测试
-Verifier / Registry / Checker，并且只在签发委派时用于收窄精确目标。
 
 **边界**
 
@@ -176,6 +166,7 @@ from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
     READ_BGP_PEER_STATUS,
+    READ_DEVICE_CONFIG,
     SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
 )
@@ -421,7 +412,7 @@ class VerificationCaseApplication:
                 },
             })
 
-        # 4-5. Host 按确定性用户约束核定授权，Scoping Agent 补齐调查线索。
+        # 4-5. 核定用户约束，只有解释缺口需要模型参与。
         policy, interpretation, notes, scope_prior = await self._interpret(
             command, draft=draft, session=session, capabilities=capabilities,
             model=model, trace=trace
@@ -515,9 +506,8 @@ class VerificationCaseApplication:
             return VerificationHost(
                 case=case, active_scope=tx.scope(case_id), diagnosis_revision=0,
                 assignments={}, budget=BudgetLedger({}),
-                permissions=ReadPermissionPolicy(
-                    set(case.task.allowed_operations) & (capabilities.operations | {READ_CLI}),
-                    set(case.task.denied_operations),
+                permissions=ReadPermissionPolicy.for_task(
+                    case.task, operations=case.task.allowed_operations & (capabilities.operations | {READ_CLI}),
                 ),
                 runtime=runtime, evaluation_for=_evaluation_for(base, predicates),
             )
@@ -560,15 +550,13 @@ class VerificationCaseApplication:
         ):
             raise ContractViolation(f"DISCOVERY_LAB_CHANGED: {case_id}")
         capabilities = self._capabilities
-        host_policy = self._host_policy or default_lab_host_policy(
-            deployed_devices=session.topology.devices,
-            registered_operations=capabilities.operations,
-        )
+        host_policy = self._policy_for(session, capabilities)
         if (
             not state.case.task.readable_devices
             <= host_policy.readable_devices - host_policy.denied_read_devices
             or not state.case.task.allowed_operations
             <= host_policy.allowed_operations - host_policy.denied_operations
+            or not state.case.task.allowed_config_sections <= host_policy.allowed_config_sections
         ):
             raise ContractViolation(f"DISCOVERY_POLICY_CHANGED: {case_id}")
         ledger = InMemoryEvidenceLedger()
@@ -651,12 +639,13 @@ class VerificationCaseApplication:
         )
         scope_prior: ScopePrior | None = operator_prior
         notes = list(draft.notes)
-        scoping_agent = ModelScopingAgent(model) if model is not None else self._scoping_agent
+        # An unknown protocol is a question for investigation, not incomplete user intent.
+        gaps = tuple(gap for gap in gaps if gap is not InterpretationGap.NO_PROTOCOL_DOMAIN)
+        scoping_agent = ModelScopingAgent(model) if model is not None and gaps else self._scoping_agent
         proposal = None
-        if scoping_agent is not None and (gaps or model is not None):
+        if scoping_agent is not None and gaps:
             request = ScopingAgentRequest(
                 case_id=command.case_id,
-                question=command.question,
                 draft=draft,
                 gaps=gaps,
                 known_devices=tuple(sorted(session.topology.devices)),
@@ -673,11 +662,6 @@ class VerificationCaseApplication:
                     for device, ops in session.topology.device_capabilities.items()
                     if device in policy.readable_devices
                 },
-                preliminary_task=(
-                    self._contract(
-                        command=command, interpretation=draft.require_goal(), policy=policy,
-                    ) if model is not None and draft.goal is not None else None
-                ),
             )
             try:
                 proposal = await scoping_agent.interpret(request)
@@ -709,7 +693,10 @@ class VerificationCaseApplication:
             raise ContractViolation(
                 "CONSTRAINT_SOURCE_UNVERIFIED: clarify the user restriction before proceeding"
             )
-        if InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps or unresolved_quotes:
+        if (
+            InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in gaps or unresolved_quotes
+            or (InterpretationGap.AMBIGUOUS_CONSTRAINT in gaps and not has_constraint_candidate)
+        ):
             raise ContractViolation(
                 "CONSTRAINT_UNRESOLVED: clarify the user restriction before proceeding"
             )
@@ -772,6 +759,7 @@ class VerificationCaseApplication:
             excluded_fault_targets=policy.excluded_fault_targets,
             allowed_operations=policy.allowed_operations,
             denied_operations=policy.denied_operations,
+            allowed_config_sections=policy.allowed_config_sections,
             output_spec=interpretation.output_spec,
             reported_context=interpretation.reported_context,
             scope_seeds=extract_seeds(
@@ -919,10 +907,7 @@ class VerificationCaseApplication:
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
                     case=active_case, capabilities=capabilities, observations=observations,
-                    permissions=ReadPermissionPolicy(
-                        set(active_case.task.allowed_operations),
-                        set(active_case.task.denied_operations),
-                    ),
+                    permissions=ReadPermissionPolicy.for_task(active_case.task),
                     initiator=initiator,
                 ),
                 assemble=lambda active, goal, targets, budget, operation, cli: self._assemble(
@@ -1231,9 +1216,7 @@ class VerificationCaseApplication:
         """
         if not case_context.open_needs:
             return None
-        permissions = ReadPermissionPolicy(
-            set(case.task.allowed_operations), set(case.task.denied_operations)
-        )
+        permissions = ReadPermissionPolicy.for_task(case.task)
         snapshot = session.snapshot
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
@@ -1284,6 +1267,17 @@ class VerificationCaseApplication:
             recovered_attempts=recovered_attempts,
         )
 
+    def _policy_for(self, session: DiagnosisSession, capabilities: CapabilityRegistry) -> HostPolicy:
+        # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.
+        return self._host_policy or default_lab_host_policy(
+            deployed_devices=session.topology.devices,
+            registered_operations=capabilities.operations,
+            config_sections=(
+                frozenset({"bgp"}) if isinstance(session, ContainerlabSession)
+                and READ_DEVICE_CONFIG in capabilities.operations else frozenset()
+            ),
+        )
+
     def _resolve_policy(
         self,
         *,
@@ -1295,11 +1289,7 @@ class VerificationCaseApplication:
         r"""在可信清单上按 Host 策略与显式用户限制核定 $\pi$。"""
         return resolve_policy(
             deployed_devices=session.topology.devices,
-            host_policy=self._host_policy
-            or default_lab_host_policy(
-                deployed_devices=session.topology.devices,
-                registered_operations=capabilities.operations,
-            ),
+            host_policy=self._policy_for(session, capabilities),
             user_constraints=constraints,
             cli_requested_devices=command.requested_read_devices,
             registered_operations=capabilities.operations,
@@ -1358,9 +1348,7 @@ class VerificationCaseApplication:
             scope_id=f"{assignment_ref}:grant",
             rationale="exact verification selectors reviewed against the active scope",
         )
-        permissions = ReadPermissionPolicy(
-            set(case.task.allowed_operations), set(case.task.denied_operations)
-        )
+        permissions = ReadPermissionPolicy.for_task(case.task)
         ledger = ledger if ledger is not None else InMemoryEvidenceLedger()
         findings = MemoryFindingStore()
         predicates = build_first_registry()

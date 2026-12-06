@@ -456,7 +456,7 @@ class TaskContract(StrictModel):
     excluded_fault_targets: frozenset[str] = frozenset()
     allowed_operations: frozenset[str] = frozenset()
     denied_operations: frozenset[str] = frozenset()
-    allowed_config_sections: frozenset[str] = frozenset({"bgp"})
+    allowed_config_sections: frozenset[str] = frozenset()
     denied_config_sections: frozenset[str] = frozenset()
 
     output_spec: OutputSpec | None = None

@@ -117,6 +117,7 @@ async def run_case(
                 {"READ_BGP_ROUTE", "READ_DEVICE_CONFIG", "READ_CLI", *extra_operations}
                 if operations is None else operations
             ),
+            allowed_config_sections=frozenset({"bgp"}),
         ),
         model_factory=model_factory, quotas={**FIXTURE_QUOTAS, **(quotas or {})},
     )

@@ -1248,7 +1248,7 @@ class TurnAdmissionService:
                 records, _ = self.projector.assessment_records(session.completed_assessments.values())
                 neutral_claim_refs = frozenset(records.keys() & session.delivered_claims)
                 neutral_claim_refs |= frozenset(
-                    row.ref for row in self.projector.structural_projection(()).discoveries
+                    row.ref for row in self.projector.structural_projection().discoveries
                     if row.ref in session.delivered_structure
                 )
             turn = _bind_hypothesis_updates(
@@ -1639,9 +1639,7 @@ class TurnAdmissionService:
                         hypothesis_refs=tuple(sorted(projected.hypothesis_refs))[:4],
                     )
                     goal = goal.model_copy(update={"path_goal": derive_path_goal(goal)})
-                    scoped_refs = self.projector.structural_projection(
-                        session.current_pairs()
-                    ).groups
+                    scoped_refs = self.projector.structural_projection().groups
                     visible_observations = {
                         row.observation_id
                         for row in session.committed_observations
@@ -2073,7 +2071,7 @@ class TurnAdmissionService:
             if not neutral:
                 raise ReferenceIssue("STRUCTURE", "NO_DIRECTIONAL_BASIS", field, ref)
             if ref not in session.delivered_structure or not any(
-                row.ref == ref for row in self.projector.structural_projection(()).discoveries
+                row.ref == ref for row in self.projector.structural_projection().discoveries
             ):
                 raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
             return
@@ -2245,7 +2243,11 @@ class TurnAdmissionService:
                     "relation_refs": [
                         row.relation_id for row in self.projector.general_scoping.relations
                     ],
-                    "candidate_refs": list(self.projector.general_scoping_candidates),
+                    "candidate_refs": [
+                        row["ref"] for row in network.get("discoveries", [])
+                        if row.get("kind") == "CANDIDATE"
+                        and row["ref"] in self.projector.general_scoping.discovery_refs
+                    ],
                     "discovery_refs": (wire.get("scoping_result") or {}).get("discovery_refs", []),
                     "observation_refs": list(self.projector.general_scoping.observation_refs),
                     "evidence_refs": list(self.projector.general_scoping.evidence_refs),

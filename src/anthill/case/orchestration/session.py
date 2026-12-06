@@ -320,14 +320,7 @@ class DiagnosisSession:
         if observation.request is None:
             return False
         try:
-            ReadPermissionPolicy(
-                set(self.case.task.allowed_operations),
-                allowed_config_sections=set(self.case.task.allowed_config_sections),
-                denied_config_sections=set(self.case.task.denied_config_sections),
-            ).check(
-                self.case.task,
-                observation.request,
-            )
+            ReadPermissionPolicy.for_task(self.case.task).check(self.case.task, observation.request)
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return False
         return True
@@ -494,6 +487,8 @@ class DiagnosisSession:
         )
 
     def start(self) -> None:
+        self.epistemic = EpistemicState(case_id=self.case.case_id)
+        self.committed_observations = list(self.discovery.observations) if self.discovery else []
         running = self.case.advance(CaseStatus.RUNNING)
         if self.store is not None:
             with self.store.transaction() as tx:
