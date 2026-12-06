@@ -117,26 +117,6 @@ class DiagnosisReadCoordinator:
         session.archive_failed = any(
             row.raw_archive_status == "FAILED" for row in session.committed_observations
         )
-        if session.discovery:
-            increments = {row.observation_id: row for row in session.discovery.increments}
-            for observation in session.discovery.observations:
-                increment = increments.get(observation.observation_id)
-                if (
-                    observation.request is not None
-                    and not observation.truncated
-                    and increment is not None
-                    and increment.evidence_status is EvidenceReadStatus.ACQUIRED
-                ):
-                    refs = tuple(
-                        row.evidence_id
-                        for row in session.ledger.active_for_case(session.case.case_id)
-                        if row.observation_id == observation.observation_id
-                        and row.fact.get("kind") != "raw_cli"
-                    )
-                    if refs:
-                        self.read_evidence[
-                            diagnosis_read_key(observation.request, session.epochs)
-                        ] = refs
 
     @staticmethod
     def read_identity(

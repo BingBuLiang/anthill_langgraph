@@ -31,7 +31,6 @@ import pytest
 from anthill.contracts.base import StrictModel
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -72,7 +71,6 @@ class _EchoCapability:
     operation: ClassVar[str] = _OPERATION
     response_model: ClassVar[type[StrictModel]] = _EchoPayload
     evidence_kind: ClassVar[str] = "echo"
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     # 回声不是任何 L1 协议观测，因此不声明协议域（空集 = 没有可见协议证据面）。
     protocol_domains: ClassVar[frozenset[str]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ("device",)

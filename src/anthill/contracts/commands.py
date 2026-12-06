@@ -10,7 +10,7 @@ r"""应用命令与运行结果（入口与 Case Application 之间的边界模�
   渲染，而不是 CLI 拼接模型字符串。
 
 一个 Scenario 可以启动多个 Case；`case_id` 只用于新建 Case，恢复必须走独立的
-``resume --case-id``，不能用 ``start`` 冒充恢复。
+``resume --diagnosis``，不能用 ``start`` 冒充恢复。
 """
 
 from pydantic import Field, JsonValue

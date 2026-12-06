@@ -14,13 +14,10 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
-from anthill.case.discovery_planning import plan_context_discovery
-from anthill.case.inventory import DeviceCapabilityApplicability, attested_inventory
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context import ContextNeed, ContextNeedKind, ContextNeedOrigin
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
@@ -34,7 +31,6 @@ from anthill.contracts.context_pack import (
     PackScope,
     PackTaskConstraints,
 )
-from anthill.contracts.discovery import DiscoveryPlanStatus
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -45,17 +41,13 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
+from anthill.contracts.scopes import ScopeReadiness
 from anthill.diagnosis.general_diagnosis.supervisor import (
     Hypothesis,
 )
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
-    READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
-    containerlab_capabilities,
 )
-from anthill.network.context import initial_network_context
 from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
@@ -246,78 +238,6 @@ def test_replay_struct_multihop_003_complementary_premises_same_observation() ->
     assert lineage[0].lineage.evidence_count == 2
 
 
-def test_replay_discovery_skips_attested_unsupported_client_not_by_name() -> None:
-    """Replay 5: Discovery skips BGP on unsupported device profile, never by hardcoded name."""
-    case_id = "case:disc-cap"
-    task = TaskContract(
-        question="BGP route 10.10.10.10/32 unreachable",
-        goal=DiagnosisGoal.single_symptom("Reachability failure"),
-        readable_devices={"CE", "CLIENT"},
-    )
-    scope = InvestigationScope(
-        scope_id="scope:disc",
-        case_id=case_id,
-        revision=0,
-        observation_targets=("CE", "CLIENT"),
-        protocol_domains=frozenset({"bgp"}),
-        readiness=ScopeReadiness.READY,
-    )
-    need_client = ContextNeed(
-        need_id="need:client",
-        case_id=case_id,
-        kind=ContextNeedKind.LOGICAL_RELATION,
-        origin=ContextNeedOrigin.INITIAL_SCOPE,
-        question="BGP peers on CLIENT",
-        purpose="Discover BGP peers on CLIENT.",
-        related_object_hints=("CLIENT",),
-        source_refs=("scope:disc",),
-    )
-    need_ce = ContextNeed(
-        need_id="need:ce",
-        case_id=case_id,
-        kind=ContextNeedKind.LOGICAL_RELATION,
-        origin=ContextNeedOrigin.INITIAL_SCOPE,
-        question="BGP peers on CE",
-        purpose="Discover BGP peers on CE.",
-        related_object_hints=("CE",),
-        source_refs=("scope:disc",),
-    )
-    inventory = attested_inventory(
-        lab_name="lab",
-        devices={"CE", "CLIENT"},
-        device_capabilities={
-            "CLIENT": {READ_BGP_PEER_STATUS: DeviceCapabilityApplicability.UNSUPPORTED},
-            "CE": {READ_BGP_PEER_STATUS: DeviceCapabilityApplicability.SUPPORTED},
-        },
-    )
-    caps = containerlab_capabilities()
-    ledger = InMemoryEvidenceLedger()
-    view = initial_network_context(case_id)
-
-    plan_client = plan_context_discovery(
-        need_client, network_view=view, ledger=ledger, scope=scope, task=task,
-        capabilities=caps, inventory=inventory,
-    )
-    assert plan_client.status is DiscoveryPlanStatus.NO_SUPPORTED_CAPABILITY
-    assert "CAPABILITY_APPLICABILITY" in plan_client.detail
-    assert "CLIENT" in plan_client.detail
-
-    plan_ce = plan_context_discovery(
-        need_ce, network_view=view, ledger=ledger, scope=scope, task=task,
-        capabilities=caps, inventory=inventory,
-    )
-    assert plan_ce.status is DiscoveryPlanStatus.OPTIONS_AVAILABLE
-    assert plan_ce.candidates[0].target_device == "CE"
-
-    # If a device named CLIENT has UNKNOWN applicability, probing is still permitted
-    unknown_inv = attested_inventory(lab_name="lab", devices={"CE", "CLIENT"})
-    plan_unknown = plan_context_discovery(
-        need_client, network_view=view, ledger=ledger, scope=scope, task=task,
-        capabilities=caps, inventory=unknown_inv,
-    )
-    assert plan_unknown.status is DiscoveryPlanStatus.OPTIONS_AVAILABLE
-
-
 async def test_vertical_ordinary_revision_uses_direct_observation(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
@@ -366,7 +286,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             return native_call("abstain", {"reason": "Upstream cause requires further evidence."})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
         allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(

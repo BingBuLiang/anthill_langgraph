@@ -450,7 +450,6 @@ async def test_p3_ospf_mtu_vertical_slice_and_candidate_rca(tmp_path: Path) -> N
             readable_devices=frozenset({"CE", "ISP"}),
             allowed_operations=frozenset({READ_CLI, READ_BGP_ROUTE, READ_DEVICE_CONFIG}),
         ),
-        discovery_reads=0,
         allow_model_raw_output=True,
         model_factory=lambda _trace: model,
         quotas={

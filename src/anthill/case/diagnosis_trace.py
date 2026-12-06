@@ -278,7 +278,7 @@ def recover_diagnosis_trace(
         findings = tx.findings(case_id)
         budgets: dict[str, JsonValue] = {}
         verification_budget = None
-        for stage in ("DISCOVERY", "VERIFICATION"):
+        for stage in ("INITIALIZATION", "VERIFICATION"):
             try:
                 revision, budget = tx.budget(case_id, stage)
             except KeyError:
@@ -383,12 +383,6 @@ def recover_diagnosis_trace(
             "events": list(events),
             "verification_obligations": list(obligations.values()),
             "verification_tasks": recover_verification_tasks(events, verification_budget, projection),
-            "discovery_rounds": [
-                item.model_dump(mode="json") for item in tx.discovery_rounds(case_id)
-            ],
-            "discovery_events": [
-                item.model_dump(mode="json") for item in tx.discovery_events(case_id)
-            ],
             "observations": [obs.model_dump(mode="json") for obs in tx.observations(case_id)],
             "evidence": [record.model_dump(mode="json") for record in evidence],
             "evidence_invalidations": [

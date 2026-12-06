@@ -349,7 +349,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             })
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, model_factory=lambda _: Model(),
         allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(

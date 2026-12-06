@@ -19,7 +19,6 @@ from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import Q1_COMMANDS, Q1_DEVICES
 from anthill.network.capabilities import CapabilityRegistry
 
-SOURCE = Path(__file__).resolve().parents[2] / ".anthill/ctbench/20261205-231333-Q1"
 HVA_QUOTAS = {
     **FIXTURE_QUOTAS,
     BudgetResource.MODEL_RAW_BYTES: 192 * 1024,
@@ -37,6 +36,7 @@ class Q1Capture:
 
 @dataclass(frozen=True)
 class Q1Inputs:
+    source: Path
     public: CTBenchCase
     domains: frozenset[str]
     assignment: VerificationAssignment
@@ -54,15 +54,15 @@ class Q1Inputs:
         }
 
 
-def load_q1_inputs():
-    public = CTBenchCase(**json.loads((SOURCE / "public_question.json").read_text("utf-8")))
-    source = SQLiteDomainStore(SOURCE / "state.sqlite3", read_only=True)
+def load_q1_inputs(directory: Path):
+    public = CTBenchCase(**json.loads((directory / "public_question.json").read_text("utf-8")))
+    source = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
     with source.transaction(write=False) as tx:
         [case_id] = tx.case_ids()
         case = tx.get(case_id)
         events = tx.diagnosis_events(case_id)
         scope = tx.scope(case_id)
-        binding = tx.discovery_binding(case_id)
+        [inventory] = tx.inventories(case_id)
         evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
     excluded = frozenset(item.upper() for item in public.excluded_fault_devices)
     started = next(row["payload"] for row in events if row["kind"] == "diagnosis_started")
@@ -72,8 +72,8 @@ def load_q1_inputs():
         or excluded != case.task.excluded_fault_targets
         or case.task.readable_devices != Q1_DEVICES
         or case.task.allowed_operations - case.task.denied_operations != {READ_CLI}
-        or binding is None or binding.lab_name != "ctbench-q1"
-        or not binding.config_epoch or not binding.state_epoch
+        or inventory.lab_name != "ctbench-q1" or inventory.devices != Q1_DEVICES
+        or not inventory.config_epoch
     ):
         raise ValueError("Archived Q1 public task or authorized scope has changed")
 
@@ -123,26 +123,30 @@ def load_q1_inputs():
         }],
     }
     captures = []
+    state_epoch = None
     for ref in issued.goal.evidence_refs:
         row = evidence[ref]
         observation, raw = source.authorized_raw_ref(case, row.observation_id, "stdout")
         command = observation.request.args["command"]
+        if state_epoch is None:
+            state_epoch = row.version.state_epoch
         if (
             observation.status.value != "SUCCEEDED" or observation.truncated
             or observation.payload.get("source") != "CTBENCH_STATIC_REPLAY"
             or row.fact.get("kind") != "raw_cli" or observation.device not in Q1_DEVICES
             or command not in Q1_COMMANDS or raw.capture_complete is not True
+            or not state_epoch
             or (row.version.config_epoch, row.version.state_epoch)
-            != (binding.config_epoch, binding.state_epoch)
-            or observation.payload.get("config_epoch") != binding.config_epoch
-            or observation.payload.get("state_epoch") != binding.state_epoch
+            != (inventory.config_epoch, state_epoch)
+            or observation.payload.get("config_epoch") != inventory.config_epoch
+            or observation.payload.get("state_epoch") != state_epoch
         ):
             raise ValueError("Archived Q1 evidence is not a complete authorized CLI capture")
         source.raw_outputs(case_id).read_capture(
             raw.digest, raw.captured_bytes, account=lambda _: None,
         )
         captures.append(Q1Capture(observation.device, command, raw.digest, raw.captured_bytes))
-    return Q1Inputs(public, scope.protocol_domains, issued, action, reasoning, tuple(captures), {
+    return Q1Inputs(directory, public, scope.protocol_domains, issued, action, reasoning, tuple(captures), {
         "reasoning": reasoning_at + 1, "goal": goal_at + 1, "assignment": assigned_at + 1,
     })
 
@@ -155,7 +159,7 @@ async def run_q1_hva(run_dir, monkeypatch, inputs, environment, model_factory):
         protocol_domains=inputs.domains,
     )
     app = VerificationCaseApplication(
-        environment=environment, capabilities=CapabilityRegistry(()), discovery_reads=0,
+        environment=environment, capabilities=CapabilityRegistry(()),
         host_policy=HostPolicy(
             readable_devices=Q1_DEVICES, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(

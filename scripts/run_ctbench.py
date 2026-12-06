@@ -237,7 +237,6 @@ async def _diagnose(
 
     app = VerificationCaseApplication(
         environment=environment, capabilities=CapabilityRegistry(()),
-        discovery_reads=0,
         host_policy=HostPolicy(
             readable_devices=readable_devices, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),

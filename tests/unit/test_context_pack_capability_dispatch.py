@@ -28,7 +28,6 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     BudgetResource,
     CoverageCompleteness,
@@ -73,7 +72,6 @@ class _FakeLinkCapability:
     operation: ClassVar[str] = "READ_LINK_MEMBERSHIP"
     response_model: ClassVar[type[StrictModel]] = _LinkState
     evidence_kind: ClassVar[str] = "link-membership"
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     protocol_domains: ClassVar[frozenset[str]] = frozenset({"l2"})
     required_parameters: ClassVar[tuple[str, ...]] = ("link",)
     parser_version = "fake-link/1"
@@ -161,7 +159,7 @@ def _materials(
         ledger=ledger,
         capabilities=capabilities,
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 4}),
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         epochs=_EPOCHS,
     )
 

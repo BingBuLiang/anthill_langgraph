@@ -7,7 +7,6 @@ from uuid import uuid4
 from anthill.case.assembly import AssembleDelegation
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.discovery import DiscoveryPass
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
@@ -112,7 +111,6 @@ async def run_diagnosis(
     ledger: InMemoryEvidenceLedger,
     model: StructuredModel,
     trace: DiagnosisTrace,
-    discovery: DiscoveryPass | None,
     budget: BudgetLedger,
     read_deadline: float,
     read_wall_time_seconds: int,
@@ -155,7 +153,6 @@ async def run_diagnosis(
         store=trace.store,
         budget=budget,
         inventory=inventory,
-        discovery=discovery,
         interpreter=ObservationInterpreter(capabilities),
         skill_state=skill_state,
         read_deadline=read_deadline,

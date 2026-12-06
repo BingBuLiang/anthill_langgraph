@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier
@@ -14,7 +15,7 @@ import pytest
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import activate_context_need
 from anthill.case.scoping import initialize_scope
-from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
+from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
@@ -59,23 +60,23 @@ def store(tmp_path: Path) -> SQLiteDomainStore:
         tx.create_scope(scope)
         tx.create_context(CaseContext(case_id=CASE_ID, revision=2, needs=needs))
         tx.create_network_view(CASE_ID)
-        tx.create_budget(CASE_ID, "DISCOVERY", BudgetLedger({READ: 3}))
+        tx.create_budget(CASE_ID, "VERIFICATION", BudgetLedger({READ: 3}))
     return store
 
 
-def test_migration_and_commits_are_visible_in_a_new_process(store: SQLiteDomainStore) -> None:
+def test_schema_and_commits_are_visible_in_a_new_process(store: SQLiteDomainStore) -> None:
     with store.transaction() as tx:
         case = tx.get(CASE_ID)
         tx.replace(case.model_copy(update={"status": CaseStatus.RUNNING, "revision": 1}), 0)
         scope = tx.scope(CASE_ID)
         tx.replace_scope(scope.model_copy(update={"revision": 1, "rationale": "revised"}), 0)
-        revision, budget = tx.budget(CASE_ID, "DISCOVERY")
+        revision, budget = tx.budget(CASE_ID, "VERIFICATION")
         budget.reserve("pending", {READ: 1})
         budget.reserve("charged", {READ: 1})
         budget.commit("charged", {READ: 1})
         budget.reserve("released", {READ: 1})
         budget.release("released")
-        tx.replace_budget(CASE_ID, "DISCOVERY", budget, expected_revision=revision)
+        tx.replace_budget(CASE_ID, "VERIFICATION", budget, expected_revision=revision)
 
     process = subprocess.run(
         [
@@ -89,7 +90,7 @@ from anthill.contracts.enums import BudgetResource
 
 with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
     case = tx.get(sys.argv[2])
-    revision, budget = tx.budget(case.case_id, "DISCOVERY")
+    revision, budget = tx.budget(case.case_id, "VERIFICATION")
     print(json.dumps({
         "status": case.status,
         "scope_revisions": [tx.scope(case.case_id, 0).revision, tx.scope(case.case_id).revision],
@@ -117,38 +118,68 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2, 3])
-def test_migrate_preserves_previously_saved_case(
-    tmp_path: Path, store: SQLiteDomainStore, legacy_version: int
-) -> None:
+@pytest.mark.parametrize("legacy_version", [0, 1, 8])
+@pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
+def test_refuses_legacy_schema_without_touching_database_or_archive(
+    tmp_path, legacy_version, journal_mode,
+):
     path = tmp_path / "legacy.sqlite3"
-    with store.transaction(write=False) as tx:
-        saved_case = tx.get(CASE_ID)
-        saved_context = tx.context(CASE_ID)
-        saved_scope = tx.scope(CASE_ID)
+    archive = tmp_path / "legacy.sqlite3.raw_outputs"
+    archive.mkdir()
+    (archive / "capture").write_bytes(b"original CLI capture")
     with sqlite3.connect(path) as db:
-        db.executescript("".join(MIGRATIONS[:legacy_version]))
+        db.execute("CREATE TABLE discovery_executions (result TEXT)")
+        db.execute("INSERT INTO discovery_executions VALUES ('historical')")
         db.execute(f"PRAGMA user_version = {legacy_version}")
-        db.execute("INSERT INTO cases VALUES (?, 0, ?)", (CASE_ID, saved_case.model_dump_json()))
-        db.execute("INSERT INTO scopes VALUES (?, 0, ?)", (CASE_ID, saved_scope.model_dump_json()))
-        db.execute("INSERT INTO case_contexts VALUES (?, ?)", (CASE_ID, saved_context.revision))
-        db.executemany(
-            "INSERT INTO context_needs VALUES (?, ?, ?, ?)",
-            (
-                (CASE_ID, need.need_id, need.revision, need.model_dump_json())
-                for need in saved_context.needs
-            ),
-        )
+    db.execute(f"PRAGMA journal_mode = {journal_mode}")
+    db.close()
+    snapshot = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    for read_only in (False, True):
+        with pytest.raises(ContractViolation, match="unsupported SQLite schema version"):
+            SQLiteDomainStore(path, read_only=read_only)
+        assert {
+            p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+        } == snapshot
 
-    with SQLiteDomainStore(path).transaction(write=False) as tx:
-        assert tx.get(CASE_ID) == saved_case
-        assert tx.scope(CASE_ID) == saved_scope
-        assert tx.context(CASE_ID) == saved_context
-        assert tx.discovery_events(CASE_ID) == ()
-        assert tx.discovery_attempts(CASE_ID) == ()
-        assert tx.discovery_binding(CASE_ID) is None
-    with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
+
+def test_new_schema_only_creates_current_tables(store):
+    forbidden = {
+        "discovery_executions", "discovery_rounds", "discovery_progress_events",
+        "discovery_actions", "discovery_attempts", "discovery_bindings",
+        "discovery_event_receipts", "discovery_one_in_flight",
+    }
+    with sqlite3.connect(store.path) as db:
+        objects = {name for (name,) in db.execute("SELECT name FROM sqlite_master")}
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert forbidden.isdisjoint(objects)
+    assert tables == {
+        "cases", "scopes", "case_contexts", "context_needs", "observations", "evidence",
+        "evidence_invalidations", "findings", "network_views", "network_relations",
+        "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
+        "repair_runs", "repair_events", "topology_discoveries",
+    }
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        assert tx.get(CASE_ID).status is CaseStatus.CREATED
+
+
+def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.db"
+
+    def unexpected(_):
+        pytest.fail("Incompatible files must be rejected before opening a write connection")
+
+    monkeypatch.setattr(SQLiteDomainStore, "_connect", unexpected)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
+        db.execute("CREATE TABLE discovery_executions (result TEXT)")
+        db.execute("PRAGMA user_version = 8")
+        before = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
+        for read_only in (False, True):
+            with pytest.raises(ContractViolation, match="unsupported SQLite schema version"):
+                SQLiteDomainStore(path, read_only=read_only)
+        assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == before
 
 
 def test_open_refuses_newer_schema(tmp_path: Path) -> None:

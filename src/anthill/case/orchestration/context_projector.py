@@ -971,14 +971,6 @@ class DiagnosisContextProjector:
                 state_skills.take_feedback() if goal is None or take_skill_feedback else None
             ),
             retained_spans=projection_access.spans() if projection_access else (),
-            discovery=(
-                session.discovery
-                if permitted is None and session.discovery is not None
-                and session.discovery.scope == session.scope
-                and session.discovery.context == session.case_context
-                and session.discovery.network_view == session.network_context
-                else None
-            ),
             hypotheses={
                 row.ref: (
                     *row.evidence_refs,
@@ -1060,7 +1052,7 @@ class DiagnosisContextProjector:
             )
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
             if READ_CLI in allowed:
-                summaries += (CapabilitySummary(operation=READ_CLI, discovery_intents=(),
+                summaries += (CapabilitySummary(operation=READ_CLI,
                                                 required_parameters=("command",)),)
             result = result.model_copy(update={
                 "available_capabilities": summaries,

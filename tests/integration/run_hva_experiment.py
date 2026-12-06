@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 import openai
 import pytest
-from ctbench_hva_fixture import HVA_QUOTAS, SOURCE, check_q1_assignment, load_q1_inputs, run_q1_hva
+from ctbench_hva_fixture import HVA_QUOTAS, check_q1_assignment, load_q1_inputs, run_q1_hva
 from run_ctbench import CTBenchModel, _replay_environment, _replay_guidance
 from test_runtime_p01 import events
 from test_runtime_p2a import verification_report
@@ -37,7 +37,7 @@ HVA_WORKING_SET_BYTES = 16 * 1024
 def experiment_plan(run_dir, definition, inputs, server):
     return {
         "scenario": "CTBench Q1",
-        "source": str(SOURCE),
+        "source": str(inputs.source),
         "source_events": inputs.source_events,
         "replay_endpoint": server,
         "readable_devices": sorted(Q1_DEVICES),
@@ -205,6 +205,10 @@ async def run_experiment(run_dir, model, api_key, inputs, environment, *, offlin
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source", type=Path, required=True,
+        help="CTBench Q1 capture directory from the current database schema",
+    )
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--dotenv", type=Path, default=Path(".env"))
     parser.add_argument("--server", default="http://127.0.0.1:8030")
@@ -217,7 +221,7 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     definition = AgentRoleRegistry.from_package().blueprint(ROLE)
-    inputs = load_q1_inputs()
+    inputs = load_q1_inputs(args.source.resolve())
     environment = _replay_environment(args, inputs.public)
     run_dir = args.run_dir.resolve()
     plan = experiment_plan(run_dir, definition, inputs, args.server)

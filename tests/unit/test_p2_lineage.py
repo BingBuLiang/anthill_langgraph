@@ -118,7 +118,7 @@ def _materials(records: list[EvidenceRecord]) -> dict:
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         epochs=_EPOCHS,
     )
 

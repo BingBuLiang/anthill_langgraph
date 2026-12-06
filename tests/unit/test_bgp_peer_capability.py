@@ -84,7 +84,6 @@ def test_capability_declares_itself_as_discovery_and_needs_no_parameters() -> No
     declared = capability()
 
     # 只有声明了可发现性的能力才会被规划层用来发现；空参数说明它枚举而不是检验。
-    assert declared.discovery_intents
     assert declared.required_parameters == ()
     assert declared.response_model.__name__ == "BgpPeerResponse"
 

@@ -9,7 +9,6 @@ from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.discovery import DiscoveryPass
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES
 from anthill.case.inventory import AttestedInventory
@@ -165,7 +164,6 @@ class DiagnosisSession:
     store: SQLiteDomainStore | None
     budget: BudgetLedger
     inventory: AttestedInventory
-    discovery: DiscoveryPass | None
     interpreter: ObservationInterpreter
     skill_state: SkillSessionState
     read_deadline: float
@@ -488,11 +486,15 @@ class DiagnosisSession:
 
     def start(self) -> None:
         self.epistemic = EpistemicState(case_id=self.case.case_id)
-        self.committed_observations = list(self.discovery.observations) if self.discovery else []
         running = self.case.advance(CaseStatus.RUNNING)
         if self.store is not None:
             with self.store.transaction() as tx:
+                try:
+                    revision, persisted_budget = tx.budget(self.case.case_id, "VERIFICATION")
+                except KeyError as exc:
+                    raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISSING") from exc
+                if revision != self.budget_revision or persisted_budget != self.budget:
+                    raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISMATCH")
                 tx.replace(running, self.case.revision)
-                tx.create_budget(self.case.case_id, "VERIFICATION", self.budget)
                 tx.append_inventory(self.case.case_id, self.inventory)
         self.case = running

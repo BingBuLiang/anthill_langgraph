@@ -23,17 +23,9 @@ from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context import resolve_context_need
-from anthill.case.discovery import DiscoveryExecution
-from anthill.case.discovery_records import DiscoveryProgressEvent, DiscoveryRoundRecord
-from anthill.case.discovery_state import (
-    DiscoveryAction,
-    DiscoveryAttemptRecord,
-    DiscoveryAttemptStatus,
-    DiscoveryBinding,
-)
 from anthill.case.inventory import AttestedInventory
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.sqlite_schema import MIGRATIONS, SCHEMA_VERSION
+from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
@@ -68,7 +60,7 @@ _NEED_LIFECYCLE_FIELDS = {
 
 
 class SQLiteDomainStore:
-    """Open or migrate a domain database, with one connection per transaction.
+    """Open or initialize a supported domain database, with one connection per transaction.
 
     Repository calls are synchronous like the existing CaseRepository port.
     Keep transaction blocks short and perform external calls outside them.
@@ -77,22 +69,25 @@ class SQLiteDomainStore:
     def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path).resolve()
         self.read_only = read_only
+        if read_only or self.path.is_file():
+            # Compatibility check without changing the journal mode or creating sidecars.
+            location = self.path.as_uri() + "?mode=ro&immutable=1"
+            # An older store can have its entire schema in an uncheckpointed WAL.
+            wal = self.path.with_name(f"{self.path.name}-wal")
+            with closing(connect(location, uri=True)) as db:
+                _schema_version(db, allow_empty=not read_only and not wal.exists())
         if read_only:
             return
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
-            _enable_wal(db)
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise ContractViolation(
-                        f"unsupported SQLite schema version {version}; maximum is {SCHEMA_VERSION}"
-                    )
-                for next_version, migration in enumerate(MIGRATIONS[version:], version + 1):
-                    for statement in migration.strip().rstrip(";").split(";"):
+                if _schema_version(db, allow_empty=True) == 0:
+                    for statement in SCHEMA.strip().rstrip(";").split(";"):
                         db.execute(statement)
-                    db.execute(f"PRAGMA user_version = {next_version}")
+                    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _enable_wal(db)
 
     def raw_outputs(self, case_id: str) -> RawOutputStore:
         return RawOutputStore(self.path.with_name(f"{self.path.name}.raw_outputs"), case_id)
@@ -887,140 +882,6 @@ class DomainTransaction:
             },
         })
 
-    def create_discovery_binding(self, case_id: str, binding: DiscoveryBinding) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_bindings VALUES (?, ?)", (case_id, binding.model_dump_json())
-        )
-
-    def discovery_binding(self, case_id: str) -> DiscoveryBinding | None:
-        row = self._db.execute(
-            "SELECT payload FROM discovery_bindings WHERE case_id = ?", (case_id,)
-        ).fetchone()
-        return None if row is None else DiscoveryBinding.model_validate_json(row["payload"])
-
-    def register_action(self, action: DiscoveryAction) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_actions VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (action.case_id, action.action_id, action.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_actions WHERE case_id = ? AND action_id = ?",
-            action.case_id,
-            action.action_id,
-        )
-        if DiscoveryAction.model_validate_json(row["payload"]) != action:
-            raise ContractViolation(f"DISCOVERY_ACTION_CONFLICT: {action.action_id}")
-
-    def create_discovery_attempt(self, attempt: DiscoveryAttemptRecord) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_attempts VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                attempt.case_id,
-                attempt.attempt_id,
-                attempt.action_id,
-                attempt.status,
-                attempt.lease_token,
-                attempt.model_dump_json(),
-            ),
-        )
-
-    def discovery_attempt(self, case_id: str, attempt_id: str) -> DiscoveryAttemptRecord | None:
-        row = self._db.execute(
-            "SELECT payload FROM discovery_attempts WHERE case_id = ? AND attempt_id = ?",
-            (case_id, attempt_id),
-        ).fetchone()
-        return None if row is None else DiscoveryAttemptRecord.model_validate_json(row["payload"])
-
-    def discovery_attempts(
-        self, case_id: str, *, in_flight: bool = False
-    ) -> tuple[DiscoveryAttemptRecord, ...]:
-        rows = self._db.execute(
-            """SELECT payload FROM discovery_attempts WHERE case_id = ? AND
-               (NOT ? OR status IN ('RESERVED', 'RUNNING')) ORDER BY rowid""",
-            (case_id, in_flight),
-        )
-        return tuple(DiscoveryAttemptRecord.model_validate_json(row["payload"]) for row in rows)
-
-    def transition_discovery_attempt(
-        self, attempt: DiscoveryAttemptRecord, status: DiscoveryAttemptStatus
-    ) -> None:
-        transitions = {
-            DiscoveryAttemptStatus.RESERVED: {
-                DiscoveryAttemptStatus.RUNNING,
-                DiscoveryAttemptStatus.RELEASED,
-            },
-            DiscoveryAttemptStatus.RUNNING: {
-                DiscoveryAttemptStatus.COMMITTED,
-                DiscoveryAttemptStatus.UNCERTAIN,
-            },
-        }
-        if status not in transitions.get(attempt.status, set()):
-            raise ContractViolation(f"ILLEGAL_DISCOVERY_ATTEMPT_TRANSITION: {attempt.attempt_id}")
-        updated = attempt.model_copy(update={"status": status})
-        result = self._db.execute(
-            """UPDATE discovery_attempts SET status = ?, payload = ?
-               WHERE case_id = ? AND attempt_id = ? AND status = ? AND lease_token = ?""",
-            (
-                status,
-                updated.model_dump_json(),
-                attempt.case_id,
-                attempt.attempt_id,
-                attempt.status,
-                attempt.lease_token,
-            ),
-        )
-        _check_cas(result.rowcount, "DISCOVERY_ATTEMPT", attempt.attempt_id)
-
-    def executions(self, case_id: str) -> tuple[DiscoveryExecution, ...]:
-        rows = self._db.execute(
-            """SELECT e.payload AS execution, o.payload AS observation
-               FROM discovery_executions e JOIN observations o USING (case_id, observation_id)
-               WHERE e.case_id = ? ORDER BY e.rowid""",
-            (case_id,),
-        )
-        return tuple(_discovery_execution(row) for row in rows)
-
-    def append_execution(self, execution: DiscoveryExecution) -> None:
-        request = execution.admission.request
-        observation = execution.observation
-        if request is None or observation is None or not observation.matches_request(request):
-            raise ContractViolation("a discovery execution must reference a matching observation")
-        existing = self.execution(request.case_id, request.request_id)
-        if existing is not None:
-            if existing != execution:
-                raise ContractViolation(f"conflicting discovery request ID: {request.request_id}")
-            return
-        row = self._one(
-            "SELECT payload FROM observations WHERE case_id = ? AND observation_id = ?",
-            observation.case_id,
-            observation.observation_id,
-        )
-        if ObservationRecord.model_validate_json(row["payload"]) != observation:
-            raise ContractViolation(f"conflicting observation ID: {observation.observation_id}")
-        try:
-            self._db.execute(
-                "INSERT INTO discovery_executions VALUES (?, ?, ?, ?)",
-                (
-                    request.case_id,
-                    request.request_id,
-                    observation.observation_id,
-                    execution.model_dump_json(exclude={"observation"}),
-                ),
-            )
-        except IntegrityError as exc:
-            raise ContractViolation(
-                f"observation already linked to an execution: {observation.observation_id}"
-            ) from exc
-
-    def execution(self, case_id: str, request_id: str) -> DiscoveryExecution | None:
-        row = self._db.execute(
-            """SELECT e.payload AS execution, o.payload AS observation
-               FROM discovery_executions e JOIN observations o USING (case_id, observation_id)
-               WHERE e.case_id = ? AND e.request_id = ?""",
-            (case_id, request_id),
-        ).fetchone()
-        return None if row is None else _discovery_execution(row)
-
     def inventory(self, case_id: str, source_ref: str) -> AttestedInventory | None:
         row = self._db.execute(
             "SELECT payload FROM case_inventories WHERE case_id = ? AND source_ref = ?",
@@ -1043,73 +904,15 @@ class DomainTransaction:
         if self.inventory(case_id, inventory.source_ref) != inventory:
             raise ContractViolation(f"conflicting inventory source: {inventory.source_ref}")
 
-    def append_discovery_event(self, case_id: str, event: DiscoveryProgressEvent) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_progress_events VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, event.request_id, event.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_progress_events WHERE case_id = ? AND request_id = ?",
-            case_id,
-            event.request_id,
-        )
-        if DiscoveryProgressEvent.model_validate_json(row["payload"]) != event:
-            raise ContractViolation(f"conflicting discovery progress event: {event.request_id}")
-
-    def discovery_events(self, case_id: str) -> tuple[DiscoveryProgressEvent, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM discovery_progress_events WHERE case_id = ? ORDER BY rowid",
-            (case_id,),
-        )
-        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
-
-    def pending_discovery_events(
-        self, case_id: str, consumer_id: str, *, limit: int
-    ) -> tuple[DiscoveryProgressEvent, ...]:
-        rows = self._db.execute(
-            """SELECT e.payload FROM discovery_progress_events AS e
-               WHERE e.case_id = ? AND NOT EXISTS (
-                   SELECT 1 FROM discovery_event_receipts AS r
-                   WHERE r.case_id = e.case_id AND r.request_id = e.request_id AND r.consumer_id = ?
-               ) ORDER BY e.rowid LIMIT ?""",
-            (case_id, consumer_id, limit),
-        )
-        return tuple(DiscoveryProgressEvent.model_validate_json(row["payload"]) for row in rows)
-
-    def acknowledge_discovery_event(self, case_id: str, consumer_id: str, request_id: str) -> None:
-        self._db.execute(
-            """INSERT INTO discovery_event_receipts VALUES (?, ?, ?, ?)
-               ON CONFLICT (case_id, consumer_id, request_id) DO NOTHING""",
-            (case_id, consumer_id, request_id, datetime.now(UTC).isoformat()),
-        )
-
-    def append_discovery_round(self, case_id: str, record: DiscoveryRoundRecord) -> None:
-        self._db.execute(
-            "INSERT INTO discovery_rounds VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, record.round_number, record.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM discovery_rounds WHERE case_id = ? AND round_number = ?",
-            case_id,
-            record.round_number,
-        )
-        if DiscoveryRoundRecord.model_validate_json(row["payload"]) != record:
-            raise ContractViolation(f"conflicting discovery round: {record.round_number}")
-
-    def discovery_rounds(self, case_id: str) -> tuple[DiscoveryRoundRecord, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM discovery_rounds WHERE case_id = ? ORDER BY round_number",
-            (case_id,),
-        )
-        return tuple(DiscoveryRoundRecord.model_validate_json(row["payload"]) for row in rows)
-
-
-def _discovery_execution(row: Row) -> DiscoveryExecution:
-    return DiscoveryExecution.model_validate(
-        {
-            **loads(row["execution"]),
-            "observation": ObservationRecord.model_validate_json(row["observation"]),
-        }
+def _schema_version(db: Connection, *, allow_empty: bool) -> int:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == SCHEMA_VERSION:
+        return version
+    if allow_empty and version == 0 and db.execute("SELECT 1 FROM sqlite_schema").fetchone() is None:
+        return version
+    raise ContractViolation(
+        f"unsupported SQLite schema version {version}; expected {SCHEMA_VERSION}. "
+        "Open historical Cases with their original Anthill version or use a new database path."
     )
 
 

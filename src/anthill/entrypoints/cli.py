@@ -35,7 +35,6 @@ from uuid import uuid4
 
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.discovery_recovery import recover_discovery
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
@@ -167,12 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--case-id", required=True)
     resume.add_argument("--state-db", type=Path, required=True)
     resume.add_argument("--dotenv", type=Path, default=Path(".env"))
-    recovery = resume.add_mutually_exclusive_group()
+    recovery = resume.add_mutually_exclusive_group(required=True)
     recovery.add_argument(
         "--diagnosis", action="store_true", help="Export a diagnosis checkpoint and audit trace"
-    )
-    recovery.add_argument(
-        "--execute", action="store_true", help="Continue open needs against the original lab"
     )
     recovery.add_argument(
         "--project-diagnosis", action="store_true",
@@ -376,18 +372,9 @@ async def _resume(args: argparse.Namespace) -> int:
         )
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
         return 0
-    if args.diagnosis:
-        store = SQLiteDomainStore(args.state_db)
-        snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
-        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
-        return 0
-    if args.execute:
-        app = build_application(dotenv_path=args.dotenv, state_db=args.state_db)
-        result = await app.resume_discovery(args.case_id)
-    else:
-        store = SQLiteDomainStore(args.state_db)
-        result = await asyncio.to_thread(recover_discovery, store, args.case_id)
-    print(result.model_dump_json(indent=2))
+    store = SQLiteDomainStore(args.state_db, read_only=True)
+    snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
+    print(json.dumps(snapshot, ensure_ascii=False, indent=2))
     return 0
 
 

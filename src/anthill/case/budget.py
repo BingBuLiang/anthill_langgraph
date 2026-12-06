@@ -4,6 +4,11 @@ from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 
 
+def reservation_key(case_id: str, request_id: str) -> str:
+    """Identify a network-read reservation by its Case and request."""
+    return f"network-read:{case_id}:{request_id}"
+
+
 @dataclass
 class BudgetLedger:
     r"""按资源维度记录限额、预留与实际消耗的预算账本。

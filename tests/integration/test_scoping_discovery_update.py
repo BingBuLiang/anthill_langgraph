@@ -54,6 +54,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
     gda_windows = []
     evidence = {}
     long_source = None
+    open_question = "Which routing interface owns the reported endpoint?"
 
     def proposal(ref, object_type, **identity):
         return {"ref": ref, "object_type": object_type, "identity": identity,
@@ -70,7 +71,14 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
             return completion(content={
                 "goal": {"symptoms": [{"symptom_id": "s1", "description": "The local route is missing.",
                                        "object_hints": ["EDGE"]}]},
-                "scope_prior": {"observation_targets": ["EDGE"]},
+                "scope_prior": {
+                    "observation_targets": ["EDGE"],
+                    "context_need_proposals": [{
+                        "kind": "OBJECT_IDENTITY", "question": open_question,
+                        "purpose": "Locate the reported endpoint.",
+                        "related_object_hints": ["EDGE"], "related_symptom_indices": [0],
+                    }],
+                },
             })
         payload = json.loads(messages[-1]["content"])
         tools = {row["function"]["name"]: row for row in wire["tools"]}
@@ -86,6 +94,18 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         schema_bytes = len(json.dumps(tools["submit_discovery_update"], separators=(",", ":")).encode())
         assert 5000 <= schema_bytes <= 9000
         if scoping == 1:
+            assert not physical
+            pack = payload["context_pack"]
+            assert open_question in {need["question"] for need in pack["context_needs"]["open"]}
+            with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(
+                write=False
+            ) as tx:
+                [need] = [need for need in tx.context("case:p01").open_needs
+                          if need.question == open_question]
+                assert need.status.value == "PENDING"
+                assert tx.observations("case:p01") == ()
+                revision, budget = tx.budget("case:p01", "VERIFICATION")
+                assert revision == 0 and budget.used == {BudgetResource.LLM_CALL: 1}
             return tools_reply("read_cli", read(short_command), ("read_cli", read(long_command)),
                                ("read_cli", read("display interface brief")))
         tool_results = {
@@ -178,6 +198,9 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
     assert handoff["model_calls"] == 3 and handoff["budget_used"]["MODEL_RAW_BYTES"] == 2530
     assert gda_windows and all(window["receipt_id"] != evidence["receipt_id"] for window in gda_windows)
     with store.transaction(write=False) as tx:
+        _, runtime_budget = tx.budget(result.case_id, "VERIFICATION")
+        assert runtime_budget.used[BudgetResource.NETWORK_READ] == 2
+        assert runtime_budget.reservations == {}
         view = tx.network_view(result.case_id)
         instances = {(row.objects[0].identity["vrid"], row.objects[0].identity["family"])
                      for row in view.discoveries if row.kind == "OBJECT"

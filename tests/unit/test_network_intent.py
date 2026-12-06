@@ -209,7 +209,7 @@ def test_context_pack_carries_intents_and_round_trips() -> None:
         evidence_summary=(),
         finding_summary=(),
         available_capabilities=(),
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         remaining_budget={},
     )
     restored = ContextPack.model_validate_json(packed.model_dump_json())

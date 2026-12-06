@@ -447,7 +447,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
     app = VerificationCaseApplication(
         environment=LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p4a1",
                                    docker_cli=str(_fake_docker(tmp_path))),
-        domain_store=store, discovery_reads=0, allow_model_raw_output=True,
+        domain_store=store, allow_model_raw_output=True,
         host_policy=HostPolicy(readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"}),
         model_factory=lambda trace: OpenAIStructuredModel(
             trace, api_key="controlled", base_url="https://fixture.invalid/v1", model="fixture",

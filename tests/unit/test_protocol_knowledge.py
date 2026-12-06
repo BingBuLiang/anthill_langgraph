@@ -210,9 +210,8 @@ def test_context_pack_does_not_inject_knowledge_for_established_domains() -> Non
         ledger=ledger,
         budget=budget,
         epochs=ContextEpochs(config_epoch="cfg-1", state_epoch="state-1"),
-        discovery=None,
         capabilities=CapabilityRegistry(()),
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
     )
     assert pack.investigation_scope.protocol_domains == ("bgp",)
     assert pack.protocol_knowledge == ()
@@ -226,7 +225,6 @@ class _ProtocolTypoCapability:
     operation: str = "READ_BOGUS"
     response_model = StrictModel
     evidence_kind: str = "bogus"
-    discovery_intents = frozenset()
     protocol_domains = frozenset({"bogus-bgp"})
     required_parameters: tuple[str, ...] = ("device",)
     parser_version = "bogus/1"

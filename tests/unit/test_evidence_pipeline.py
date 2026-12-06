@@ -7,7 +7,6 @@ import pytest
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
@@ -404,7 +403,6 @@ class _StaticCapability:
     response_model: ClassVar[type[StrictModel]] = _StaticResponse
     evidence_kind: ClassVar[str] = "static-value"
     # 固定的静态读取不能用于发现：它既枚举不出对象，也没有可补齐的参数。
-    discovery_intents: ClassVar[frozenset[DiscoveryIntent]] = frozenset()
     # 也不声明协议域：它不描述任何具体协议。
     protocol_domains: ClassVar[frozenset[str]] = frozenset()
     required_parameters: ClassVar[tuple[str, ...]] = ()

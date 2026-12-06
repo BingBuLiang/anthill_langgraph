@@ -161,7 +161,7 @@ def transparency_materials():
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         epochs=_EPOCHS,
     )
 

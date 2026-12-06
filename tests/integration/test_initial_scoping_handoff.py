@@ -1,6 +1,6 @@
 """Verify the first StructuredModel input through the Case Application."""
 
-from asyncio import sleep
+from asyncio import sleep, to_thread
 from collections import Counter
 from dataclasses import replace
 from inspect import isawaitable
@@ -15,14 +15,16 @@ from test_p4_a_2_vertical_slices import event_rows
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.policies.resolution import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-from anthill.network.containerlab import ContainerlabTopology
+from anthill.network.containerlab import ContainerlabTopology, DockerExecTransport
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER_STATUS
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -149,7 +151,6 @@ async def run(
     reads=8,
     call_limit=16,
     raw_allowed=True,
-    discovery_reads=2,
     probe=True,
     wall_seconds=600,
     expect_gda=True,
@@ -180,7 +181,6 @@ async def run(
         ),
         probe_capabilities=probe,
         initial_scoping=limits,
-        discovery_reads=discovery_reads,
         wall_time_seconds=wall_seconds,
         allow_model_raw_output=raw_allowed,
         quotas={BudgetResource.NETWORK_READ: reads, BudgetResource.LLM_CALL: call_limit},
@@ -482,10 +482,6 @@ async def test_probe_runs_without_context_need_and_toggle(
 ):
     monkeypatch.setattr("anthill.case.scoping.seed_initial_scoping", lambda *a, **kw: None)
 
-    async def unexpected_discovery(**kwargs):
-        pytest.fail("There are no deterministic ContextNeeds.")
-
-    monkeypatch.setattr("anthill.case.application.run_context_discovery", unexpected_discovery)
     model = Model([{"return_result": {"summary": "No queried state", "unresolved": ["Runtime"]}}])
     _, _, result = await run(
         tmp_path,
@@ -493,7 +489,6 @@ async def test_probe_runs_without_context_need_and_toggle(
         fake_docker,
         model,
         limits=InitialScopingLimits() if enabled else None,
-        discovery_reads=0,
         question="A baseline observation on CE has changed.",
     )
     assert not event_rows(result, "scoping_approved")[0]["context_need_seeds"]
@@ -524,7 +519,7 @@ async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypat
     model = Model([], [request_skill, check_skill], interpret_domains=("bgp",))
     _, store, _ = await run(
         tmp_path, monkeypatch, fake_docker, model,
-        limits=None, discovery_reads=0, probe=False,
+        limits=None, probe=False,
     )
     assert not any("exec" in call for call in fake_docker.calls())
     with store.transaction(write=False) as tx:
@@ -552,6 +547,51 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
     with store.transaction(write=False) as tx:
         assert not tx.evidence(result.case_id)
         assert len(tx.observations(result.case_id)) == 1
+
+
+@pytest.mark.parametrize("archive_failure", [False, True])
+async def test_scoping_timeout_and_archive_failure_settle_the_dispatched_read(
+    tmp_path, monkeypatch, fake_docker, archive_failure,
+):
+    command = {"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}
+    model = Model([command, {"return_result": {"unresolved": ["Adjacency"]}}])
+    if archive_failure:
+        def fail_archive(*args):
+            raise RawOutputError("RAW_OUTPUT_WRITE_FAILED")
+
+        monkeypatch.setattr(RawOutputStore, "put", fail_archive)
+    else:
+        exec_read_only = DockerExecTransport.exec_read_only
+
+        async def time_out_read(transport, container_id, command, **kwargs):
+            previous_timeout = transport.timeout
+            transport.timeout = 0.5
+            try:
+                return await exec_read_only(transport, container_id, command, **kwargs)
+            finally:
+                transport.timeout = previous_timeout
+
+        monkeypatch.setattr(DockerExecTransport, "exec_read_only", time_out_read)
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, protocol="ospf", probe=False,
+        exec_responses={"stdout": RAW} if archive_failure else {"delay": 2},
+    )
+    [read] = event_rows(result, "scoping_read")
+    assert read["physical_reads"] == 1
+    with store.transaction(write=False) as tx:
+        case = tx.get(result.case_id)
+        [observation] = tx.observations(result.case_id)
+        assert not tx.evidence(result.case_id) and case.diagnosis_result is None
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 1 and not budget.reservations
+        if archive_failure:
+            assert observation.raw_archive_status == "FAILED"
+            assert not observation.raw_output_refs
+            [terminal] = event_rows(result, "diagnosis_stopped")
+            assert terminal["stop_code"] == "RAW_OUTPUT_ARCHIVE_FAILED"
+        else:
+            assert observation.status.value == "TIMED_OUT"
+            assert observation.error_code == "COMMAND_TIMEOUT"
 
 
 async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_docker):
@@ -678,29 +718,158 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
     assert model.roles == ["diagnosis.scoping"]
 
 
-async def test_deterministic_discovery_cost_and_material_carry_forward(
-    tmp_path,
-    monkeypatch,
-    fake_docker,
+@pytest.mark.parametrize("probe", [False, True])
+async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
+    tmp_path, monkeypatch, fake_docker, probe,
 ):
-    def finish(payload):
-        assert payload["admission_feedback"] is None
-        assert payload["context_pack"]["evidence_summary"]
-        return {"return_result": {"summary": "Use current peer evidence.", "unresolved": ["RIB"]}}
+    from anthill.case.diagnosis_trace import recover_diagnosis_trace
 
-    model = Model([{"read_network": BGP_READ}, finish], interpret_domains=("bgp",),
-                  context_needs=({
-                      "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
-                      "question": "Which BGP peers does CE report?", "purpose": "Identify peer leads.",
-                      "related_object_hints": ["CE"], "related_symptom_indices": [0],
-                  },))
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
+    def read(payload):
+        pack = payload["context_pack"]
+        [need] = [
+            item for item in pack["context_needs"]["open"] if item["question"] == question
+        ]
+        assert not pack.get("observation_summary") and not pack["evidence_summary"]
+        assert not pack["context_needs"].get("resolved")
+        assert sum("exec" in call for call in fake_docker.calls()) == int(probe)
+        with SQLiteDomainStore(tmp_path / "case.db", read_only=True).transaction(write=False) as tx:
+            revision, budget = tx.budget("case:initial", "VERIFICATION")
+            assert revision == 0
+            assert budget.used.get(BudgetResource.NETWORK_READ, 0) == int(probe)
+            assert budget.used[BudgetResource.LLM_CALL] == 1  # Task interpretation.
+            assert budget.reservations == {}
+            assert tx.get("case:initial").status is CaseStatus.RUNNING
+            assert tx.context("case:initial").need(need["need_id"]).status.value == "PENDING"
+            assert len(tx.inventories("case:initial")) == 1
+        return {"read_network": BGP_READ}
+
+    def commit(payload):
+        pack = payload["context_pack"]
+        [evidence] = pack["evidence_summary"]
+        return {
+            "submit_discovery_update": {"objects": [{
+                "object_type": "DEVICE", "identity": {"device": "CE"},
+                "basis_refs": [evidence["evidence_id"]],
+            }]},
+            "return_result": {"summary": "CE reports a BGP peer.", "unresolved": ["RIB"]},
+        }
+
+    question = "Which BGP peers does CE report?"
+    model = Model([read, commit], interpret_domains=("bgp",), context_needs=({
+        "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
+        "question": question, "purpose": "Identify peer leads.",
+        "related_object_hints": ["CE"], "related_symptom_indices": [0],
+    },))
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=probe)
+    [dispatch] = event_rows(result, "scoping_read")
+    [update] = event_rows(result, "scoping_discovery_committed")
+    assert dispatch["physical_reads"] == 1
+    assert dispatch["remaining_network_reads"] == 7 - int(probe)
+    assert len(event_rows(result, "capability_probe_dispatched")) == int(probe)
+    assert sum("exec" in call for call in fake_docker.calls()) == 1 + int(probe)
     pack = model.first_gda["context_pack"]
-    assert pack["discovery_feedback"]
-    assert pack["remaining_budget"]["NETWORK_READ"] == 6
-    assert pack["scoping_result"]["physical_reads"] == 0
-    assert not event_rows(result, "scoping_read")
-    assert sum("exec" in call for call in fake_docker.calls()) == 2
+    assert pack["scoping_result"]["discovery_refs"] == update["committed_refs"]
+    assert pack["remaining_budget"]["NETWORK_READ"] == 7 - int(probe)
+    assert "discovery_feedback" not in pack
+    reopened = SQLiteDomainStore(store.path, read_only=True)
+    with reopened.transaction(write=False) as tx:
+        case = tx.get(result.case_id)
+        [observation] = tx.observations(result.case_id)
+        assert observation.observation_id == dispatch["observation_id"]
+        [discovery] = tx.network_view(result.case_id).discoveries
+        assert discovery.ref in update["committed_refs"]
+        assert tx.evidence(result.case_id)
+        assert tx.scoping_results(result.case_id)
+    assert "192.0.2.2" in reopened.read_raw_output(
+        case, observation.observation_id, "stdout", line=1,
+    ).text
+    checkpoint = recover_diagnosis_trace(reopened, result.case_id)
+    [stage] = checkpoint["budgets"]
+    assert stage == "VERIFICATION"
+    assert checkpoint["budgets"][stage]["used"]["NETWORK_READ"] == 1 + int(probe)
+    assert checkpoint["budgets"][stage]["pending_leases"] == {}
+    assert "discovery_rounds" not in checkpoint and "discovery_events" not in checkpoint
+
+
+async def test_diagnosis_checkpoint_modes_read_scoping_records_locally(
+    tmp_path, monkeypatch, fake_docker, capsys,
+):
+    from json import loads
+
+    from anthill.entrypoints.cli import main
+
+    model = Model([{"read_network": BGP_READ}, {"return_result": {"unresolved": ["RIB"]}}])
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=False)
+    previous_calls = fake_docker.calls()
+    base = ["resume", "--case-id", result.case_id, "--state-db", str(store.path)]
+    for mode in ("--diagnosis", "--project-diagnosis"):
+        assert await to_thread(main, [*base, mode, "--dotenv", str(tmp_path / ".env")]) == 0
+        data = loads(capsys.readouterr().out)
+        assert any(event["kind"] == "scoping_result" for event in data["events"])
+        assert data["observations"] and data["evidence"]
+        assert data["budgets"]["VERIFICATION"]["used"]["NETWORK_READ"] == 1
+    assert fake_docker.calls() == previous_calls
+
+
+async def test_session_start_rejects_budget_revised_after_initialization(
+    tmp_path, monkeypatch, fake_docker,
+):
+    from anthill.case.diagnosis_trace import DiagnosisTrace
+
+    record = DiagnosisTrace.record
+
+    def revise_budget(trace, kind, payload):
+        if kind == "scoping_approved":
+            assert trace.store is not None
+            with trace.store.transaction() as tx:
+                revision, budget = tx.budget(trace.case_id, "VERIFICATION")
+                budget.reserve("concurrent-reservation", {BudgetResource.NETWORK_READ: 1})
+                tx.replace_budget(
+                    trace.case_id, "VERIFICATION", budget, expected_revision=revision,
+                )
+        record(trace, kind, payload)
+
+    monkeypatch.setattr(DiagnosisTrace, "record", revise_budget)
+    with pytest.raises(ContractViolation, match="DIAGNOSIS_INITIAL_BUDGET_MISMATCH"):
+        await run(tmp_path, monkeypatch, fake_docker, Model([]), probe=False)
+    assert not any("exec" in call for call in fake_docker.calls())
+    store = SQLiteDomainStore(tmp_path / "case.db", read_only=True)
+    with store.transaction(write=False) as tx:
+        assert tx.get("case:initial").status is CaseStatus.CREATED
+        assert not tx.observations("case:initial") and not tx.inventories("case:initial")
+        revision, budget = tx.budget("case:initial", "VERIFICATION")
+        assert revision == 1
+        assert budget.reservations == {"concurrent-reservation": {BudgetResource.NETWORK_READ: 1}}
+
+
+async def test_scoping_read_commit_rolls_back_material_after_journal_failure(
+    tmp_path, monkeypatch, fake_docker,
+):
+    append_event = DomainTransaction.append_diagnosis_event
+
+    def fail_after_journaling(tx, case_id, sequence, event):
+        append_event(tx, case_id, sequence, event)
+        if event["kind"] == "scoping_read":
+            raise ContractViolation("injected Scoping read journal failure")
+
+    monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_after_journaling)
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, Model([{"read_network": BGP_READ}]),
+        probe=False, expect_gda=False, expected_status=CaseStatus.FAILED,
+    )
+    [failure] = event_rows(result, "diagnosis_failed")
+    assert failure["read_commit"] == "ROLLED_BACK" and failure["physical_reads"] == 1
+    assert sum("exec" in call for call in fake_docker.calls()) == 1
+    with store.transaction(write=False) as tx:
+        case = tx.get(result.case_id)
+        assert case.status is CaseStatus.FAILED and case.diagnosis_result is None
+        assert not tx.observations(result.case_id) and not tx.evidence(result.case_id)
+        assert not tx.network_view(result.case_id).relations
+        assert all(event["kind"] != "scoping_read" for event in tx.diagnosis_events(result.case_id))
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 1 and not budget.reservations
+    assert store.orphan_raw_digests(result.case_id) == store.raw_outputs(result.case_id).digests()
+    assert store.orphan_raw_digests(result.case_id)
 
 
 @pytest.mark.parametrize("device", ["ORIGIN", "ISP"])
@@ -1031,15 +1200,18 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
             "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
         }
 
-    model = Model([submit_invalid, submit_corrected], interpret_domains=("bgp",), context_needs=({
+    model = Model([{"read_network": BGP_READ}, submit_invalid, submit_corrected], interpret_domains=("bgp",), context_needs=({
         "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
         "question": "Which BGP peers does CE report?", "purpose": "Identify peer leads.",
         "related_object_hints": ["CE"], "related_symptom_indices": [0],
     },))
-    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=4)
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, reads=4, probe=False,
+        limits=InitialScopingLimits(max_reads=1),
+    )
     [committed] = event_rows(result, "scoping_discovery_committed")
     [handoff] = event_rows(result, "scoping_result")
-    assert handoff["physical_reads"] == 0
+    assert handoff["physical_reads"] == 1
     assert handoff["discovery_refs"] == committed["committed_refs"]
     assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "CE investigation handoff."
     with store.transaction(write=False) as tx:

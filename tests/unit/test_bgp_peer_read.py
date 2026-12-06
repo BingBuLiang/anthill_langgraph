@@ -200,7 +200,6 @@ def test_capability_is_a_verification_read_not_a_discovery_tool() -> None:
     assert declared.operation == READ_BGP_PEER
     assert declared.required_parameters == ("peer",)
     # 必须先知道 Peer 才能读：允许它参与发现会让规划层以为可以靠它枚举邻居。
-    assert declared.discovery_intents == frozenset()
     # 单对象读取不能证明对象不存在，这一条不接受配置。
     assert declared.negative_proof is NegativeProofStatus.OPEN_WORLD
     assert declared.response_model.__name__ == "BgpPeerDetailResponse"

@@ -23,7 +23,6 @@ from ipaddress import ip_address
 from pydantic import JsonValue
 
 from anthill.case.coordination import ContextRevisions, open_context_gaps
-from anthill.case.discovery import DiscoveryPass
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
@@ -58,7 +57,6 @@ def render_task_initialization(
     case_context: CaseContext | None = None,
     network_context: NetworkContextView | None = None,
     network_gaps: Sequence[DerivationGap] = (),
-    discovery: DiscoveryPass | None = None,
     capabilities: CapabilityRegistry | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
@@ -78,7 +76,6 @@ def render_task_initialization(
             展示的每条关系都带来源，且明确标注“不是已验证拓扑”。
         network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
             避免“视图里没有”被读成“网络里没有”。
-        discovery: 一轮受控发现的结果；给出时展示每次读取的观测引用与被跳过的原因。
         capabilities: 能力注册表；给出时展示能力透明投影（模型可表达 / 适配器
             可读 / 策略允许 / 案例已观察到），缺省时不展示该投影。
 
@@ -156,8 +153,6 @@ def render_task_initialization(
         )
     if network_context is not None:
         lines.extend(_network_context_lines(network_context, network_gaps))
-    if discovery is not None:
-        lines.extend(_discovery_lines(discovery))
 
     if context:
         lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
@@ -418,122 +413,6 @@ def _capability_transparency_lines(
     lines.append(
         "  note: model-expressible ≠ adapter-readable ≠ policy-allowed ≠ case-observed; "
         "empty observed lists mean not yet observed, not absent from the network"
-    )
-    return lines
-
-
-def _discovery_lines(passed: DiscoveryPass) -> list[str]:
-    r"""渲染一轮受控发现及其真正提交的上下文增量。
-
-    四件事分开显示，避免把“读到了”读成“回答了”：
-
-    \[
-    \text{observation}\ \neq\ \text{evidence}\ \neq\ \text{relation}\ \neq\ \text{resolved need}.
-    \]
-
-    失败观测（超时、权限拒绝、回显不可识别）同样列出并标注错误码，因为它们是
-    “这次没读到”，不是“网络里没有”。关系派生缺口也单独列出：缺口不是
-    “这条关系不存在”的证明。
-    """
-    evidence_count = sum(len(increment.evidence_refs) for increment in passed.increments)
-    added_relations = sum(
-        len(increment.added_relation_refs) for increment in passed.increments
-    )
-    lines = [
-        "context-discovery (read-only pass; "
-        f"{passed.reads} read(s), {evidence_count} evidence record(s), "
-        f"{added_relations} relation(s) added, "
-        f"{len(passed.resolutions)} need(s) resolved):"
-    ]
-    increments = {increment.need_id: increment for increment in passed.increments}
-    for execution in passed.executions:
-        request = execution.admission.request
-        observation = execution.observation
-        if request is None or observation is None:  # 由 DiscoveryExecution 不变量保证
-            continue
-        lines.append(
-            f"  - {execution.need_id} [ADMITTED] {request.operation} @ {request.device} "
-            f"({request.scope.vrf}/{request.scope.afi_safi}) -> "
-            f"{observation.observation_id} {observation.status.value}"
-        )
-        if observation.error_code:
-            lines.append(f"    error: {observation.error_code}")
-        lines.append(
-            "    charge: "
-            + ", ".join(
-                f"{resource.value}={amount}"
-                for resource, amount in sorted(
-                    execution.committed.items(), key=lambda item: item[0].value
-                )
-            )
-        )
-        increment = increments.get(execution.need_id)
-        if increment is None:  # 由 DiscoveryPass 不变量保证
-            continue
-        if increment.processing_error is not None:
-            lines.append(f"    interpretation: ERROR ({increment.processing_error})")
-        if increment.evidence_refs:
-            lines.append(
-                f"    evidence: {increment.evidence_status.value} "
-                + ", ".join(increment.evidence_refs)
-            )
-        else:
-            lines.append(f"    evidence: {increment.evidence_status.value} (none)")
-        if increment.relation_refs:
-            lines.append(
-                f"    relations: {len(increment.added_relation_refs)} added / "
-                f"{len(increment.relation_refs)} derived ("
-                + ", ".join(increment.relation_refs)
-                + ")"
-            )
-        else:
-            lines.append("    relations: (none)")
-        for gap in increment.derivation_gaps:
-            lines.append(f"    relation-gap: {gap.reason.value} ({gap.detail})")
-        if increment.assessment is not None:
-            lines.append(
-                "    assessment: "
-                f"{increment.assessment.coverage.value} "
-                f"({increment.assessment.reason.value})"
-            )
-            if increment.assessment.supporting_refs:
-                lines.append(
-                    "      supporting: "
-                    + ", ".join(increment.assessment.supporting_refs)
-                )
-    for skip in passed.skips:
-        reason = (
-            skip.admission_status.value
-            if skip.admission_status is not None
-            else skip.plan_status.value
-        )
-        lines.append(f"  - {skip.need_id} [{reason}] {skip.detail}")
-    if passed.deferred:
-        lines.append(
-            "  deferred (pass read budget spent, not blocked): " + ", ".join(passed.deferred)
-        )
-    if passed.resolutions:
-        lines.append("  resolved:")
-        for resolution in passed.resolutions:
-            source = resolution.cause.value
-            if resolution.observation_id is not None:
-                source += f" via {resolution.observation_id}"
-            lines.append(
-                f"  - {resolution.need_id} [{source}] refs: "
-                + ", ".join(resolution.resolution_refs)
-            )
-    progress = passed.progress
-    lines.append(
-        f"  progress: {len(progress.new_evidence_refs)} new evidence fact(s), "
-        f"{len(progress.new_relation_refs)} new relation(s), "
-        f"{len(progress.changed_need_ids)} need change(s), "
-        f"scope changed={str(progress.scope_changed).lower()}"
-    )
-    if not (passed.executions or passed.skips or passed.deferred or passed.resolutions):
-        lines.append("  (no open context need)")
-    lines.append(
-        "  note: 观测、证据、关系与需求回答是四次独立提交；读取成功不等于需求已回答，"
-        "读取失败也不等于对象不存在。"
     )
     return lines
 

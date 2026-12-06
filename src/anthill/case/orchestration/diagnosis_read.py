@@ -4,7 +4,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 
-from anthill.case.admission import reservation_key
+from anthill.case.budget import reservation_key
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.contracts.case import CaseRecord

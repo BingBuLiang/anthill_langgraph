@@ -341,7 +341,6 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
             readable_devices=frozenset({"CE", "ISP"}),
             allowed_operations=frozenset({READ_CLI, READ_BGP_ROUTE, READ_DEVICE_CONFIG}),
         ),
-        discovery_reads=0,
         allow_model_raw_output=True,
         model_factory=lambda _trace: model,
         quotas={

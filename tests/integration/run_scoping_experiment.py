@@ -109,8 +109,6 @@ async def run(args, public, environment, config, *, capture_mock_gda=False):
                 "evidence": [row.model_dump(mode="json") for row in tx.evidence(case_id, include_invalid=True)],
                 "spans": [row.model_dump(mode="json") for row in tx.spans(case_id, limit=-1)],
                 "scoping_results": [row.model_dump(mode="json") for row in tx.scoping_results(case_id)],
-                "discovery_attempts": [row.model_dump(mode="json") for row in tx.discovery_attempts(case_id)],
-                "discovery_rounds": [row.model_dump(mode="json") for row in tx.discovery_rounds(case_id)],
                 "budget": {"revision": revision, "limits": budget.limits, "used": budget.used,
                            "reservations": budget.reservations},
             }

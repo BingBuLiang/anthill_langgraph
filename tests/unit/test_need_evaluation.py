@@ -1,14 +1,13 @@
 r"""P2-C2 / P3-A：Context Need 的回答条件、充分性判断与提交边界。
 
-这些测试固定六件事：
+这些测试固定五件事：
 
 1. **评估不改状态**：`evaluate_context_need()` 只返回结论，`CaseContext` 版本不动；
 2. **相关不等于充分**：报告连接、端点不完整、类型不对，都停在 `PARTIAL`；
 3. **回答条件先于材料**：没有确定性条件的类型（协议上下文、设计意图）一律不判充分；
 4. **对象身份可以由设备目录回答**：但只限设备级身份，且必须带来源、版本不冲突；
 5. **证据不是关系 ID**：`supporting_refs` 只包含 Ledger 中真实存在的 `evidence_id`，
-   或在目录作答时包含目录的来源引用；
-6. **提交是单独动作**：只有 `SUFFICIENT` 才会 `RESOLVED`，且引用即评估给出的材料。
+   或在目录作答时包含目录的来源引用。
 """
 
 from __future__ import annotations
@@ -20,12 +19,10 @@ import pytest
 from anthill.case.inventory import AttestedInventory, attested_inventory
 from anthill.case.need_evaluation import (
     AssessmentReason,
-    ContextNeedAssessment,
     NeedCoverage,
     NeedEvaluationContext,
     evaluate_context_need,
     resolve_answer_requirement,
-    resolve_need_if_sufficient,
 )
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind
@@ -213,7 +210,8 @@ def test_reported_connection_is_partial_and_never_resolves_the_need() -> None:
     assert assessment.reason is AssessmentReason.SOURCE_NOT_EVIDENCE
     assert assessment.supporting_refs == ()
     # PARTIAL 不提交：需求状态与 Case Context 版本都不动。
-    assert resolve_need_if_sufficient(context, assessment) is context
+    assert not assessment.sufficient
+    assert context.revision == 0
     record = context.need("need:1")
     assert record is not None
     assert record.status.value == "PENDING"
@@ -317,21 +315,6 @@ def test_object_identity_is_answered_by_the_attested_inventory() -> None:
     # 回答引用是目录工件，不是任何关系记录身份。
     assert assessment.supporting_refs == ("inventory:clab:anthill-lab",)
     assert assessment.considered_relation_ids == ()
-
-
-def test_inventory_answer_survives_the_commit_step() -> None:
-    need = _need(ContextNeedKind.OBJECT_IDENTITY, hints=("CE",))
-    context = _context(need)
-    assessment = evaluate_context_need(
-        need, network_view=_view(), ledger=_ledger(), inventory=_inventory()
-    )
-
-    resolved = resolve_need_if_sufficient(context, assessment)
-
-    record = resolved.need("need:1")
-    assert record is not None
-    assert record.status.value == "RESOLVED"
-    assert record.resolution_refs == ("inventory:clab:anthill-lab",)
 
 
 def test_inventory_does_not_answer_a_finer_object_identity() -> None:
@@ -443,53 +426,6 @@ def test_stale_evidence_does_not_support_a_current_answer() -> None:
     assert assessment.supporting_refs == ()
 
 
-# -------------------------------------------------------------------- commit
-
-
-def test_sufficient_assessment_resolves_the_need_with_its_evidence() -> None:
-    need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
-    context = _context(need)
-    assessment = evaluate_context_need(
-        need, network_view=_view(_link()), ledger=_ledger(_evidence())
-    )
-
-    resolved = resolve_need_if_sufficient(context, assessment)
-
-    assert resolved is not context
-    assert resolved.revision == context.revision + 1
-    record = resolved.need("need:1")
-    assert record is not None
-    assert record.status.value == "RESOLVED"
-    # 保存的正是评估给出的可信材料，不是关系 ID。
-    assert record.resolution_refs == ("evidence:lldp:1",)
-
-
-def test_assessment_cannot_be_committed_to_another_need() -> None:
-    need = _need(ContextNeedKind.PHYSICAL_ADJACENCY)
-    other = ContextNeed(
-        need_id="need:2",
-        case_id=_CASE,
-        kind=ContextNeedKind.PROTOCOL_CONTEXT,
-        question="Which protocol instance owns this address?",
-        purpose="identify the protocol context",
-        related_object_hints=("CE", "ISP"),
-    )
-    context = _context(need, other)
-    assessment = evaluate_context_need(
-        need, network_view=_view(_link()), ledger=_ledger(_evidence())
-    )
-    mismatched = ContextNeedAssessment(
-        need_id=assessment.need_id,
-        kind=other.kind,
-        coverage=assessment.coverage,
-        reason=assessment.reason,
-        supporting_refs=assessment.supporting_refs,
-    )
-
-    with pytest.raises(ContractViolation, match="CONTEXT_NEED_ASSESSMENT_MISMATCH"):
-        resolve_need_if_sufficient(context, mismatched)
-
-
 def test_need_and_view_must_belong_to_the_same_case() -> None:
     foreign_link = _link().model_copy(update={"case_id": "case:other"})
     foreign_view = NetworkContextView(
@@ -577,6 +513,26 @@ def test_bgp_peer_lead_accepts_one_entry_from_a_partial_listing() -> None:
 
     assert assessment.coverage is NeedCoverage.SUFFICIENT
     assert assessment.supporting_refs == ("evidence:bgp:1",)
+
+
+@pytest.mark.parametrize(
+    ("peer", "expected_coverage", "expected_refs"),
+    [
+        ("192.0.2.2", NeedCoverage.SUFFICIENT, ("evidence:bgp:1",)),
+        ("192.0.2.6", NeedCoverage.PARTIAL, ()),
+    ],
+)
+def test_partial_bgp_listing_only_answers_a_matching_named_peer(
+    peer, expected_coverage, expected_refs,
+) -> None:
+    need = _bgp_lead_need(None).model_copy(update={"related_object_hints": ("CE", peer)})
+    assessment = evaluate_context_need(
+        need,
+        network_view=_view(_bgp_relation()),
+        ledger=_ledger(_bgp_evidence(completeness=CoverageCompleteness.PARTIAL)),
+    )
+    assert assessment.coverage is expected_coverage
+    assert assessment.supporting_refs == expected_refs
 
 
 def test_the_same_listing_does_not_answer_an_enumeration_need() -> None:

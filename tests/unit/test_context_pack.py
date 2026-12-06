@@ -4,7 +4,6 @@ import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
-from anthill.case.discovery import DiscoveryPass
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind, ContextNeedStatus
@@ -179,7 +178,7 @@ def materials():
         ledger=ledger,
         capabilities=capabilities,
         budget=budget,
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         epochs=_EPOCHS,
     )
 
@@ -224,6 +223,10 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
     assert evidence["ev:current"].fact["peer_count"] == 2
     assert "private command transcript" not in pack.model_dump_json()
     assert ContextPack.model_validate_json(pack.model_dump_json()) == pack
+    assert "discovery_feedback" not in ContextPack.model_fields
+    assert "discoveries" in type(pack.network_context).model_fields
+    assert all("discovery_intents" not in type(item).model_fields
+               for item in pack.available_capabilities)
 
     endpoint = relations["relation:ev:current"].relation.source_object
     endpoint.identity["device"] = "CHANGED"
@@ -253,18 +256,6 @@ def test_context_pack_rejects_a_foreign_case_state(materials) -> None:
 
     with pytest.raises(ContractViolation, match="CASE_MISMATCH"):
         build_context_pack(**materials)
-
-
-def test_pack_cannot_pair_a_discovery_delta_with_newer_case_state(materials) -> None:
-    previous = DiscoveryPass(
-        case_id=_CASE,
-        context=materials["context"],
-        network_view=materials["network_view"],
-    )
-    materials["context"] = CaseContext(case_id=_CASE, revision=3)
-
-    with pytest.raises(ContractViolation, match="DISCOVERY_SNAPSHOT_MISMATCH"):
-        build_context_pack(**materials, discovery=previous)
 
 
 def test_pack_exposes_all_default_capability_parameter_contracts(materials) -> None:

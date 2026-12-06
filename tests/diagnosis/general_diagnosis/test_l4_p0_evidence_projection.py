@@ -455,7 +455,7 @@ def _materials(records: tuple[EvidenceRecord, ...]) -> dict[str, Any]:
             ]
         ),
         budget=BudgetLedger({BudgetResource.NETWORK_READ: 4}),
-        budget_stage="DISCOVERY",
+        budget_stage="INITIALIZATION",
         epochs=ContextEpochs(config_epoch="config:1", state_epoch="state:1"),
     )
 

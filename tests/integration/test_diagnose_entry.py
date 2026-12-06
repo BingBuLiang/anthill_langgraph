@@ -13,14 +13,7 @@ r"""诊断入口（CLI -> Case Application -> Verification Agent）的端到端�
 from __future__ import annotations
 
 import json
-import os
-import signal
-import subprocess
-import sys
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic, sleep
 
 import pytest
 from gda_fixtures import validate_scripted_turn
@@ -29,15 +22,12 @@ from pydantic import BaseModel
 
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource, CaseStatus, TruthValue
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.goals import VerificationGoal
-from anthill.contracts.scopes import InvestigationScope
 from anthill.entrypoints.cli import main
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
@@ -540,10 +530,12 @@ def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
     (need,) = pack["context_needs"]["open"]
     assert need["kind"] == "PROTOCOL_CONTEXT"
     assert not pack["context_needs"]["blocked"]
-    assert pack["discovery_feedback"]["reads"] == 0
+    assert pack["remaining_budget"]["NETWORK_READ"] == 0
+    assert "devices=CE" in result["rendered_answer"]
+    assert pack["available_capabilities"]
 
 
-# ------------------------------------------------- P3-B 端到端接线（发现真的会跑）
+# ----------------------------------------- P1 初始化与显式恢复模式
 
 
 _DISCOVERY_AGENT_MODULE = '''\
@@ -566,8 +558,6 @@ class PeerNeedAgent:
             scope_prior=ScopePrior(
                 observation_targets=("CE",),
                 fault_search_targets=("CE",),
-                # 需求问的是 BGP 邻居；能力选择要求范围已确立该协议域，
-                # 所以这里必须由提议方声明，而不是让规划层从问句里猜。
                 protocol_domains=("bgp",),
                 context_need_proposals=(
                     ContextNeedProposal(
@@ -586,45 +576,6 @@ class PeerNeedAgent:
 def build():
     return PeerNeedAgent()
 '''
-
-_UNSCOPED_NEED_AGENT_MODULE = '''\
-"""Test double: the same need, but the proposal never names a protocol domain."""
-
-from anthill.case.interpretation import UserTaskConstraints
-from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, ScopePrior
-from anthill.diagnosis.scoping import ScopingAgentProposal
-
-
-class UnscopedNeedAgent:
-    async def interpret(self, request):
-        return ScopingAgentProposal(
-            goal=DiagnosisGoal.single_symptom(
-                "traffic from the client to 10.10.10.0/24 never arrives",
-                object_hints=("CE",),
-            ),
-            requested_constraints=UserTaskConstraints(),
-            scope_prior=ScopePrior(
-                observation_targets=("CE",),
-                fault_search_targets=("CE",),
-                context_need_proposals=(
-                    ContextNeedProposal(
-                        kind=ContextNeedKind.LOGICAL_RELATION,
-                        question="Which BGP peers are configured on CE?",
-                        purpose="find the logical BGP adjacencies to investigate",
-                        related_object_hints=("CE",),
-                        related_symptom_indices=(0,),
-                    ),
-                ),
-                rationale="the operator wording points at CE peering",
-            ),
-        )
-
-
-def build():
-    return UnscopedNeedAgent()
-'''
-
 
 def _need_of_kind(needs, kind: str):
     """按类型取需求摘要；快照有两条来源后，条数不再恒为 1。"""
@@ -652,7 +603,7 @@ def _assert_only_model_expressible(term: str, answer: str) -> None:
 
 
 def _peer_summary(total_peers: int = 1) -> str:
-    r"""READ_BGP_PEER_STATUS 的合法回显；让发现读取能 SUCCEEDED。"""
+    r"""READ_BGP_PEER_STATUS 的合法回显；用于成功的邻居摘要读取。"""
     return json.dumps(
         {
             "vrfId": 0,
@@ -666,7 +617,7 @@ def _peer_summary(total_peers: int = 1) -> str:
     )
 
 
-def test_without_an_answerable_need_discovery_reads_nothing(
+def test_initialization_without_open_needs_reads_nothing(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
     r"""没有 BGP 提示时不产生协议级需求，也不读设备：方向不能靠猜。"""
@@ -688,23 +639,16 @@ def test_without_an_answerable_need_discovery_reads_nothing(
     assert not pack["context_needs"]["open"]
 
 
-def test_a_need_without_an_established_protocol_domain_reads_nothing(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    r"""P3 的“不可读场景”：意图相同不等于同一个问题，没有协议域就不读。
 
-    这里的需求问句同样写着 “BGP peers”，提议却没有声明 `protocol_domains`，
-    任务原文也只说“流量到不了”。此时 `READ_BGP_PEER_STATUS` 虽然提供了
-    `LOGICAL_BINDING_LISTING`，但它无法证明与当前已确立的协议域相关：派发一次
-    邻居枚举等于把“某处不通”偷偷换成“去看看 BGP”。合法结果是结构化阻塞，
-    读取数为 0，也不产生任何伪证据。
-    """
+def test_initialization_preserves_an_answerable_need_without_reading(
+    tmp_path, capsys, fake_docker, monkeypatch,
+) -> None:
     scenario_data = scenario(present=False)
     scenario_data["exec"] = {"stdout": _peer_summary()}
     fake_docker.configure(scenario_data)
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    (tmp_path / "unscoped_discovery_agent.py").write_text(
-        _UNSCOPED_NEED_AGENT_MODULE, encoding="utf-8"
+    (tmp_path / "scoped_need_agent.py").write_text(
+        _DISCOVERY_AGENT_MODULE, encoding="utf-8"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
@@ -712,409 +656,56 @@ def test_a_need_without_an_established_protocol_domain_reads_nothing(
         diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
         + [
             "--scoping-agent",
-            "unscoped_discovery_agent:build",
+            "scoped_need_agent:build",
             "--state-db",
-            str(tmp_path / "unscoped.sqlite3"),
+            str(tmp_path / "initialized.sqlite3"),
         ]
     )
 
     assert code == 0, capsys.readouterr().err
     result = json.loads(capsys.readouterr().out)
     pack = result["context_pack"]
-    assert pack["investigation_scope"]["protocol_domains"] == []
-    feedback = pack["discovery_feedback"]
-    assert feedback["reads"] == 0
-    assert feedback["new_evidence_refs"] == feedback["new_relation_refs"] == []
-    needs = pack["context_needs"]
-    logical = _need_of_kind([*needs["open"], *needs["blocked"]], "LOGICAL_RELATION")
-    gap = next(
-        item for item in feedback["remaining_gaps"] if item["need_id"] == logical["need_id"]
-    )
-    assert gap["code"] == "NO_SUPPORTED_CAPABILITY"
-    assert "established by the task (none)" in gap["detail"]
-    assert "READ_BGP_PEER_STATUS(bgp)" in gap["detail"]
+    assert result["status"] == "CREATED"
+    assert result["diagnosis_ref"] is None and result["diagnosis_result"] is None
+    assert pack["investigation_scope"]["protocol_domains"] == ["bgp"]
+    assert pack["budget_stage"] == "INITIALIZATION"
+    assert pack["remaining_budget"]["NETWORK_READ"] == 0
+    logical = _need_of_kind(pack["context_needs"]["open"], "LOGICAL_RELATION")
     assert logical["status"] == "PENDING"
-    assert "block_code" not in logical or logical["block_code"] is None
-    assert "context-discovery (read-only pass; 0 read(s)" in result["rendered_answer"]
+    assert not pack["context_needs"]["resolved"]
+    assert "discovery_feedback" not in pack
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
-    with SQLiteDomainStore(tmp_path / "unscoped.sqlite3").transaction(write=False) as tx:
+    with SQLiteDomainStore(tmp_path / "initialized.sqlite3").transaction(write=False) as tx:
         assert tx.evidence(result["case_id"]) == ()
         assert tx.observations(result["case_id"]) == ()
         assert tx.network_view(result["case_id"]).relations == ()
+        assert tx.get(result["case_id"]).status is CaseStatus.CREATED
+        assert tx.context(result["case_id"]).need(logical["need_id"]).status.value == "PENDING"
+        assert tx.budget(result["case_id"], "INITIALIZATION")[1].limits == {
+            BudgetResource.NETWORK_READ: 0,
+        }
+        with pytest.raises(KeyError):
+            tx.budget(result["case_id"], "VERIFICATION")
 
 
-def test_resume_releases_undelivered_attempt_then_continues_original_case(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    scenario_data = scenario(present=False)
-    scenario_data["exec"] = {"stdout": _peer_summary()}
-    fake_docker.configure(scenario_data)
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    (tmp_path / "demo_discovery_agent.py").write_text(_DISCOVERY_AGENT_MODULE, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    database = tmp_path / "state.sqlite3"
+@pytest.mark.parametrize("options", [[], ["--execute"], ["--diagnosis", "--export-graphs"]])
+def test_resume_rejects_invalid_mode_before_opening_database(
+    tmp_path, capsys, monkeypatch, options,
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("An invalid recovery mode must fail in argument parsing")
 
-    def lose_process_before_dispatch(self, attempt):
-        assert attempt.lease_expires_at <= datetime.now(UTC)
-        raise ContractViolation("interrupted after reserve")
-
-    # Use an expired clock for the initial worker, without touching SQLite rows by hand.
-    original_init = SQLiteDiscoveryPersistence.__init__
-
-    def init_with_past_clock(self, *args, **kwargs):
-        original_init(self, *args, **kwargs, now=lambda: datetime.now(UTC) - timedelta(minutes=5))
-
-    with monkeypatch.context() as crash:
-        crash.setattr(SQLiteDiscoveryPersistence, "__init__", init_with_past_clock)
-        crash.setattr(SQLiteDiscoveryPersistence, "_start_attempt", lose_process_before_dispatch)
-        code = main(
-            diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
-            + ["--scoping-agent", "demo_discovery_agent:build", "--state-db", str(database)]
-        )
-    assert code == 2
-    assert "interrupted after reserve" in capsys.readouterr().err
-    calls_before_resume = fake_docker.calls()
-    assert all("exec" not in call for call in calls_before_resume)
-
-    resume = ["resume", "--case-id", "case:entry-test", "--state-db", str(database)]
-    assert main(resume) == 0
-    offline = json.loads(capsys.readouterr().out)
-    (released,) = offline["attempts"]
-    assert released["status"] == "RELEASED"
-    assert not offline["budget"]["used"]
-    assert not offline["events"]
-    assert fake_docker.calls() == calls_before_resume
-
-    assert main(resume + ["--execute", "--dotenv", str(dotenv)]) == 0
-    continued = json.loads(capsys.readouterr().out)
-    old, committed = continued["attempts"]
-    assert old["status"] == "RELEASED"
-    assert committed["status"] == "COMMITTED"
-    assert committed["action_id"] == released["action_id"]
-    assert committed["attempt_id"] != released["attempt_id"]
-    assert continued["budget"]["used"] == {"NETWORK_READ": 1}
-    assert any(
-        need["kind"] == "LOGICAL_RELATION" and need["status"] == "RESOLVED"
-        for need in continued["context"]["needs"]
-    )
-    assert len(continued["events"]) == 1
-    calls_after_commit = fake_docker.calls()
-    assert len([call for call in calls_after_commit if "exec" in call]) == 1
-
-    assert main(resume + ["--execute", "--dotenv", str(dotenv)]) == 0
-    resumed = json.loads(capsys.readouterr().out)
-    for key in ("attempts", "budget", "evidence", "events", "executions"):
-        assert resumed[key] == continued[key]
-    assert not any("exec" in call for call in fake_docker.calls()[len(calls_after_commit):])
-
-
-_CRASH_WORKER = """
-import sys
-from pathlib import Path
-from threading import Event
-
-from anthill.case.discovery_persistence import SQLiteDiscoveryPersistence
-from anthill.case.discovery_state import DiscoveryAttemptStatus
-from anthill.case.sqlite_store import DomainTransaction
-from anthill.entrypoints.cli import main
-from anthill.network.adapters.containerlab import ContainerlabReadGateway
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteResponse
-from anthill.network.environment import LabEnvironment
-
-phase, marker, *arguments = sys.argv[1:]
-
-
-def pause():
-    Path(marker).touch()
-    Event().wait()
-
-
-if phase == "before_reserve":
-    SQLiteDiscoveryPersistence._reserve_attempt = lambda *args: pause()
-elif phase == "after_reserve":
-    SQLiteDiscoveryPersistence._start_attempt = lambda *args: pause()
-elif phase == "after_gateway":
-    SQLiteDiscoveryPersistence._commit_attempt = lambda *args: pause()
-elif phase == "scope_conflict":
-    commit = SQLiteDiscoveryPersistence._commit_attempt
-
-    def wait_and_commit(self, *args):
-        checkpoint = Path(marker)
-        checkpoint.touch()
-        while not checkpoint.with_suffix(".continue").exists():
-            Event().wait(0.02)
-        return commit(self, *args)
-
-    SQLiteDiscoveryPersistence._commit_attempt = wait_and_commit
-elif phase == "inside_commit":
-    advance = DomainTransaction.transition_discovery_attempt
-
-    def transition(tx, attempt, status):
-        advance(tx, attempt, status)
-        if status is DiscoveryAttemptStatus.COMMITTED:
-            pause()
-
-    DomainTransaction.transition_discovery_attempt = transition
-elif phase == "after_commit":
-    commit = SQLiteDiscoveryPersistence.commit_attempt
-
-    async def commit_and_pause(self, *args, **kwargs):
-        await commit(self, *args, **kwargs)
-        pause()
-
-    SQLiteDiscoveryPersistence.commit_attempt = commit_and_pause
-
-raise SystemExit(main(arguments))
-"""
-
-_RESUME_AFTER_EXPIRY = """
-import sys
-from datetime import UTC, datetime, timedelta
-from anthill.entrypoints import cli
-
-recover = cli.recover_discovery
-cli.recover_discovery = lambda store, case: recover(
-    store, case, now=datetime.now(UTC) + timedelta(minutes=10)
-)
-raise SystemExit(cli.main(sys.argv[1:]))
-"""
-
-_CONSUMER_WORKER = """
-import json
-import sys
-from pathlib import Path
-from threading import Event
-
-from anthill.case.discovery_events import consume_discovery_events
-from anthill.case.sqlite_store import SQLiteDomainStore
-
-database, case_id, consumer, mode, marker, start = sys.argv[1:]
-store = SQLiteDomainStore(database)
-if mode == "compete":
-    Path(marker).touch()
-    while not Path(start).exists():
-        Event().wait(0.02)
-
-def apply(tx, event):
-    case = tx.get(case_id)
-    tx.replace(case.model_copy(update={"revision": case.revision + 1}), case.revision)
-    if mode == "interrupt":
-        Path(marker).touch()
-        Event().wait()
-
-print(json.dumps(consume_discovery_events(store, case_id, consumer, apply)))
-"""
-
-
-@contextmanager
-def _child_process(source: str, *arguments: str):
-    with subprocess.Popen(
-        [sys.executable, "-c", source, *arguments],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    ) as proc:
-        try:
-            yield proc
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.communicate(timeout=10)
-
-
-def _wait_for_marker(proc: subprocess.Popen[str], marker: Path) -> None:
-    deadline = monotonic() + 10
-    while not marker.exists():
-        if proc.poll() is not None:
-            out, err = proc.communicate(timeout=5)
-            pytest.fail(f"worker exited before its checkpoint\n{out}\n{err}")
-        if monotonic() >= deadline:
-            pytest.fail(f"worker did not reach {marker.name}")
-        sleep(0.02)
-
-
-def _run_child(arguments: list[str]):
-    return subprocess.run(
-        [sys.executable, *arguments],
-        text=True,
-        capture_output=True,
-        timeout=15,
-    )
-
-
-def _crash_case(tmp_path, fake_docker, monkeypatch):
-    scenario_data = scenario(present=False)
-    scenario_data["exec"] = {"stdout": _peer_summary()}
-    fake_docker.configure(scenario_data)
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    (tmp_path / "crash_discovery_agent.py").write_text(_DISCOVERY_AGENT_MODULE, encoding="utf-8")
-    pythonpath = os.environ.get("PYTHONPATH")
-    pythonpath = os.pathsep.join(part for part in (str(tmp_path), pythonpath) if part)
-    monkeypatch.setenv("PYTHONPATH", pythonpath)
-    path = tmp_path / "case.sqlite3"
-    args = diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION) + [
-        "--scoping-agent", "crash_discovery_agent:build", "--state-db", str(path),
-    ]
-    resume = ["resume", "--case-id", "case:entry-test", "--state-db", str(path)]
-    return path, args, resume
-
-
-@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
-@pytest.mark.parametrize(
-    ("phase", "status", "reads", "charged"),
-    [
-        ("before_reserve", None, 0, 0),
-        ("after_reserve", "RELEASED", 0, 0),
-        ("after_gateway", "UNCERTAIN", 1, 1),
-        ("inside_commit", "UNCERTAIN", 1, 1),
-        ("after_commit", "COMMITTED", 1, 1),
-    ],
-)
-def test_discovery_recovers_after_sigkill(
-    tmp_path, fake_docker, monkeypatch, phase, status, reads, charged
-) -> None:
-    path, diagnose, resume = _crash_case(tmp_path, fake_docker, monkeypatch)
-    marker = tmp_path / "checkpoint"
-    with _child_process(_CRASH_WORKER, phase, str(marker), *diagnose) as proc:
-        _wait_for_marker(proc, marker)
-        if phase == "after_gateway":
-            # Another process can inspect the lease but cannot start another query.
-            blocked = _run_child(
-                ["-m", "anthill", *resume, "--execute", "--dotenv", str(tmp_path / ".env")]
-            )
-            assert blocked.returncode == 2
-            assert "DISCOVERY_LEASE_ACTIVE" in blocked.stderr
-        proc.kill()
-        out, err = proc.communicate(timeout=10)
-        assert proc.returncode == -signal.SIGKILL, (out, err)
-        assert not out
-
-    calls_after_kill = fake_docker.calls()
-    assert sum("exec" in call for call in calls_after_kill) == reads
-    restored = _run_child(["-c", _RESUME_AFTER_EXPIRY, *resume])
-    assert restored.returncode == 0, restored.stderr
-    state = json.loads(restored.stdout)
-    assert fake_docker.calls() == calls_after_kill
-    assert [item["status"] for item in state["attempts"]] == ([] if status is None else [status])
-    assert state["budget"]["used"] == ({"NETWORK_READ": charged} if charged else {})
-    assert state["budget"]["reservations"] == {}
-
-    case_id = state["case"]["case_id"]
-    with SQLiteDomainStore(path).transaction(write=False) as tx:
-        budget_revision, _ = tx.budget(case_id, "DISCOVERY")
-        assert tx.discovery_rounds(case_id) == ()
-        assert len(tx.observations(case_id)) == int(status == "COMMITTED")
-    rebuilt = state["context_pack"]
-    assert rebuilt["investigation_scope"]["revision"] == 0
-    assert rebuilt["remaining_budget"] == {"NETWORK_READ": 2 - charged}
-    if status == "COMMITTED":
-        (observation_result,) = state["executions"]
-        (event,) = state["events"]
-        (observation,) = rebuilt["observation_summary"]
-        assert state["attempts"][0]["attempt_id"] == event["request_id"]
-        assert observation_result["observation"]["observation_id"] == observation["observation_id"]
-        assert observation["normalization_status"] == "READY"
-        assert observation["raw_output_refs"]
-        assert rebuilt["network_context"]["revision"] == 1
-        assert any(
-            need["kind"] == "LOGICAL_RELATION"
-            for need in rebuilt["context_needs"]["resolved"]
-        )
-    else:
-        assert state["evidence"] == state["executions"] == state["events"] == []
-        assert rebuilt["context_needs"]["open"][0]["status"] == "PENDING"
-        assert rebuilt["network_context"]["revision"] == 0
-        assert rebuilt["discovery_feedback"] is None
-
-    repeated = _run_child(["-m", "anthill", *resume])
-    assert repeated.returncode == 0, repeated.stderr
-    again = json.loads(repeated.stdout)
-    # JSON arrays representing sets can be ordered differently in separate Python processes.
-    assert CaseRecord.model_validate(again.pop("case")) == CaseRecord.model_validate(
-        state.pop("case")
-    )
-    assert InvestigationScope.model_validate(again.pop("scope")) == (
-        InvestigationScope.model_validate(state.pop("scope"))
-    )
-    assert again == state
-    with SQLiteDomainStore(path).transaction(write=False) as tx:
-        assert tx.budget(case_id, "DISCOVERY")[0] == budget_revision
-
-
-@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
-def test_progress_consumption_survives_crash_and_competing_processes(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    path, diagnose, _ = _crash_case(tmp_path, fake_docker, monkeypatch)
-    completed = _run_child(["-m", "anthill", *diagnose])
-    assert completed.returncode == 0, completed.stderr
-    case_id = "case:entry-test"
-    consumer_id = "diagnosis"
-    common = (str(path), case_id, consumer_id)
-    marker = tmp_path / "consumer-checkpoint"
-    start = tmp_path / "start-consumers"
-
-    with _child_process(_CONSUMER_WORKER, *common, "interrupt", str(marker), str(start)) as proc:
-        _wait_for_marker(proc, marker)
-        proc.kill()
-        proc.communicate(timeout=10)
-        assert proc.returncode == -signal.SIGKILL
-
-    store = SQLiteDomainStore(path)
-    with store.transaction(write=False) as tx:
-        assert tx.get(case_id).revision == 0
-        (pending,) = tx.pending_discovery_events(case_id, consumer_id, limit=10)
-
-    first, second = tmp_path / "consumer-1-ready", tmp_path / "consumer-2-ready"
-    with (
-        _child_process(_CONSUMER_WORKER, *common, "compete", str(first), str(start)) as proc_a,
-        _child_process(_CONSUMER_WORKER, *common, "compete", str(second), str(start)) as proc_b,
-    ):
-        _wait_for_marker(proc_a, first)
-        _wait_for_marker(proc_b, second)
-        start.touch()
-        delivered = []
-        for proc in (proc_a, proc_b):
-            out, err = proc.communicate(timeout=10)
-            assert proc.returncode == 0, err
-            delivered.extend(json.loads(out))
-    assert delivered == [pending.request_id]
-
-    with SQLiteDomainStore(path).transaction(write=False) as tx:
-        assert tx.get(case_id).revision == 1
-        assert tx.discovery_events(case_id) == (pending,)
-        assert tx.pending_discovery_events(case_id, consumer_id, limit=10) == ()
-        assert tx.pending_discovery_events(case_id, "another-consumer", limit=10) == (pending,)
-        assert tx.budget(case_id, "DISCOVERY")[1].used == {BudgetResource.NETWORK_READ: 1}
-
-
-def test_stale_discovery_worker_cannot_commit_after_another_scope_update(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    path, diagnose, resume = _crash_case(tmp_path, fake_docker, monkeypatch)
-    case_id = "case:entry-test"
-    marker = tmp_path / "checkpoint"
-    with _child_process(_CRASH_WORKER, "scope_conflict", str(marker), *diagnose) as proc:
-        _wait_for_marker(proc, marker)
-        with SQLiteDomainStore(path).transaction() as tx:
-            scope = tx.scope(case_id)
-            revised = scope.model_copy(update={"revision": 1, "rationale": "updated by Host"})
-            tx.replace_scope(revised, expected_revision=scope.revision)
-        marker.with_suffix(".continue").touch()
-        _, err = proc.communicate(timeout=10)
-        assert proc.returncode == 2, err
-        assert "SCOPE_REVISION_CONFLICT" in err
-
-    restored = _run_child(["-c", _RESUME_AFTER_EXPIRY, *resume])
-    assert restored.returncode == 0, restored.stderr
-    state = json.loads(restored.stdout)
-    assert state["scope"]["revision"] == 1
-    assert state["scope"]["rationale"] == "updated by Host"
-    assert state["context_pack"]["network_context"]["revision"] == 0
-    assert state["executions"] == state["events"] == state["evidence"] == []
-    assert state["attempts"][0]["status"] == "UNCERTAIN"
-    assert state["budget"]["used"] == {"NETWORK_READ": 1}
+    monkeypatch.setattr("anthill.entrypoints.cli.SQLiteDomainStore", unexpected)
+    monkeypatch.setattr("anthill.entrypoints.cli.build_application", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        main(["resume", "--case-id", "case:entry-test", "--state-db",
+              str(tmp_path / "state.db"), *options])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "usage: anthill resume" in error
+    for mode in ("--diagnosis", "--project-diagnosis", "--export-graphs"):
+        assert mode in error
 
 
 @pytest.mark.parametrize(
@@ -2089,7 +1680,7 @@ async def test_p0a_direct_read_guards_and_feedback(
         quotas[BudgetResource.NETWORK_READ] = 0
     app = VerificationCaseApplication(
         environment=environment, domain_store=store, model_factory=lambda _: Model(),
-        discovery_reads=0, quotas=quotas, host_policy=policy,
+        quotas=quotas, host_policy=policy,
         gate_gda_reads_until_first_handoff=mode not in {
             "question-invalid-hypothesis", "invalidated-resample",
         },
@@ -2242,7 +1833,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store if mode != "ephemeral" else None,
-        model_factory=lambda _: Model(), discovery_reads=0,
+        model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0b",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -2382,7 +1973,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
             })
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0,
+        environment=environment, domain_store=store,
         allow_model_raw_output=True, model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 2},
     ).start(StartDiagnosisCommand(
@@ -2595,7 +2186,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0,
+        environment=environment, domain_store=store,
         allow_model_raw_output=mode == "foreign-span", model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {
             BudgetResource.NETWORK_READ: int(mode != "raw-disabled"),
@@ -2752,7 +2343,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The structural premise remains open."}})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0, allow_model_raw_output=True,
+        environment=environment, domain_store=store, allow_model_raw_output=True,
         model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
         gate_gda_reads_until_first_handoff=False,
@@ -2795,7 +2386,7 @@ async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, f
             })
 
     outcome = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0,
+        environment=environment, domain_store=store,
         model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scenario:span-rejection",
@@ -2855,7 +2446,7 @@ async def test_gda_gate_rejects_read_in_same_turn_as_first_hypothesis(
             })
 
     outcome = await VerificationCaseApplication(
-        environment=environment, domain_store=store, discovery_reads=0,
+        environment=environment, domain_store=store,
         model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=f"case:gate-{kind}", scenario_id="gate",

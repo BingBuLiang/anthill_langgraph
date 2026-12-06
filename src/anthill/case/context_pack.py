@@ -1,33 +1,24 @@
-"""从已提交的 Case 材料构造 General Diagnosis 所需的上下文与发现反馈。"""
+"""从已提交的 Case 材料构造 General Diagnosis 所需的上下文。"""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.discovery import (
-    DiscoveryExecution,
-    DiscoveryIncrement,
-    DiscoveryPass,
-    DiscoverySkip,
-)
-from anthill.case.discovery_progress import DiscoveryProgress
 from anthill.case.intent import derive_network_intents
 from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim, ObjectRef
-from anthill.contracts.context import CaseContext, ContextBlockReason, ContextNeed, ContextNeedStatus
+from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextEpochs,
     ContextPack,
     ContextPackFocus,
-    DiscoveryFeedback,
     EpochMatch,
     EvidenceLineage,
     EvidenceSourceGroup,
@@ -38,7 +29,6 @@ from anthill.contracts.context_pack import (
     ObservationSummary,
     PackCapabilityTransparency,
     PackContextNeeds,
-    PackGap,
     PackNetworkContext,
     PackScope,
     PackTaskConstraints,
@@ -47,7 +37,7 @@ from anthill.contracts.context_pack import (
     SkillCatalogEntry,
     SkillLoadFeedback,
 )
-from anthill.contracts.enums import ObservationStatus, TruthValue
+from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
@@ -76,24 +66,6 @@ class ContextPackEvidence(Protocol):
     def get(self, evidence_id: str) -> EvidenceRecord | None: ...
 
 
-@dataclass(frozen=True, slots=True)
-class RecoveredDiscoveryFeedback:
-    """Projection inputs available even when the discovery round did not finish."""
-
-    case_id: str
-    round_number: int
-    progress: DiscoveryProgress
-    executions: tuple[DiscoveryExecution, ...]
-    increments: tuple[DiscoveryIncrement, ...]
-    skips: tuple[DiscoverySkip, ...]
-    deferred: tuple[str, ...]
-    resolved_need_ids: tuple[str, ...]
-
-    @property
-    def reads(self) -> int:
-        return len(self.executions)
-
-
 def build_context_pack(
     *,
     case: CaseRecord,
@@ -103,10 +75,9 @@ def build_context_pack(
     ledger: ContextPackEvidence,
     capabilities: CapabilityRegistry,
     budget: BudgetLedger,
-    budget_stage: Literal["DISCOVERY", "VERIFICATION"],
+    budget_stage: Literal["INITIALIZATION", "VERIFICATION"],
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None = None,
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
@@ -137,19 +108,10 @@ def build_context_pack(
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
     if read_feedback is not None and read_feedback.request.case_id != case.case_id:
         raise ContractViolation("READ_FEEDBACK_CASE_MISMATCH")
-    if discovery is not None and discovery.case_id != case.case_id:
-        raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback belongs to another Case")
-    if isinstance(discovery, DiscoveryPass) and (
-        discovery.context != context
-        or discovery.network_view != network_view
-        or (discovery.scope is not None and discovery.scope != scope)
-    ):
-        raise ContractViolation("DISCOVERY_SNAPSHOT_MISMATCH: feedback needs its committed state")
-
     target = epochs or ContextEpochs()
     selection = focus or ContextPackFocus()
     limit = selection.max_items
-    selected_needs, hints = _select_needs(case, scope, context, selection, discovery)
+    selected_needs, hints = _select_needs(case, scope, context, selection)
     needs = selected_needs[:limit]
     context_needs = PackContextNeeds(
         revision=context.revision,
@@ -176,7 +138,6 @@ def build_context_pack(
         raise ContractViolation(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
-    new_relations = set(() if discovery is None else discovery.progress.new_relation_refs)
     requested_relations = set(selection.relation_refs)
     recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
     projection = relation_projection or project_relations(
@@ -185,7 +146,7 @@ def build_context_pack(
         invalidations=getattr(ledger, "invalidations", None),
     )
     selected_groups = _select_relation_groups(
-        projection, hints, requested_relations, recent_read_refs, new_relations,
+        projection, hints, requested_relations, recent_read_refs,
     )
     visible_groups = selected_groups[:limit]
     relation_summaries: list[RelationSummary] = []
@@ -196,7 +157,6 @@ def build_context_pack(
             row.source.record_ref not in requested_relations,
             row.source.applicability is not RelationApplicability.CURRENT,
             not recent_read_refs.intersection(row.source.evidence_refs),
-            row.source.record_ref not in new_relations,
         ))
         visible = [
             row for row in records if row.record is not None and (
@@ -258,7 +218,6 @@ def build_context_pack(
             )
         }
     )
-    new_evidence = set(() if discovery is None else discovery.progress.new_evidence_refs)
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
     # Give the new read a bounded window in the same evidence projection. Within
     # that window prefer subject matches and the capability's related fact tokens.
@@ -279,7 +238,6 @@ def build_context_pack(
             record.evidence_id not in relevant_read_refs,
             record.evidence_id not in source_refs,
             record.evidence_id not in read_refs,
-            record.evidence_id not in new_evidence,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
         )
@@ -338,31 +296,15 @@ def build_context_pack(
             sorted({record.capability for record in active.values() if record.capability})
         ),
     )
-    feedback = (
-        None
-        if discovery is None or not (
-            discovery.reads or discovery.skips or discovery.deferred
-            or discovery.progress.changed_need_ids or discovery.progress.scope_changed
-        )
-        else _discovery_feedback(
-            discovery,
-            needs,
-            relations,
-            visible_evidence,
-        )
-    )
     # Group material cited by each hypothesis by its physical observation source.
     hypothesis_lineage = (
         aggregate_hypothesis_lineage(hypotheses, finding_summaries, tuple(active.values()))
         if hypotheses
         else ()
     )
-    committed_observations = observations or (
-        discovery.observations if isinstance(discovery, DiscoveryPass) else ()
-    )
     visible_observations = tuple(
         row
-        for row in reversed(committed_observations)
+        for row in reversed(observations)
         if row.case_id == case.case_id and task.can_read(row.device)
         and row.operation in task.allowed_operations - task.denied_operations
     )
@@ -450,7 +392,6 @@ def build_context_pack(
         available_capabilities=tuple(
             CapabilitySummary(
                 operation=capability.operation,
-                discovery_intents=tuple(sorted(capability.discovery_intents)),
                 required_parameters=capability.required_parameters,
                 parameters=capability_parameters(capability),
             )
@@ -461,7 +402,6 @@ def build_context_pack(
         remaining_budget={
             resource: budget.available(resource) for resource in sorted(budget.limits)
         } if scoped_operations is None else {},
-        discovery_feedback=feedback,
         read_feedback=read_feedback,
         observation_summary=summaries,
         omitted_observations=len(visible_observations) - len(summaries),
@@ -501,7 +441,7 @@ def _selection_tokens(endpoint: ObjectRef) -> set[str]:
 
 def _select_relation_groups(
     projection: RelationProjection, hints: set[str], requested: set[str],
-    recent: set[str], new: set[str],
+    recent: set[str],
 ) -> list[ProjectedGroup]:
     direct, nearby = [], []
     neighborhood = set()
@@ -537,7 +477,6 @@ def _select_relation_groups(
         not any(row.source.record_ref in requested for row in group.rows),
         not _has_relation_conflict(group),
         not any(composition.unmet_premises for composition in group.summary.compositions),
-        not any(row.source.record_ref in new for row in group.rows),
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
         not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
     ))
@@ -548,7 +487,6 @@ def _select_needs(
     scope: InvestigationScope,
     context: CaseContext,
     focus: ContextPackFocus,
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback | None,
 ) -> tuple[list[ContextNeed], set[str]]:
     current = [need for need in context.needs if need.status is not ContextNeedStatus.SUPERSEDED]
     explicit = set(focus.need_ids)
@@ -584,11 +522,9 @@ def _select_needs(
         )
         for need in current:
             hints.update(_normalized(need.related_object_hints))
-    changed = set(() if discovery is None else discovery.progress.changed_need_ids)
     current.sort(
         key=lambda need: (
             need.need_id not in explicit,
-            need.need_id not in changed,
             need.status is ContextNeedStatus.RESOLVED,
         )
     )
@@ -829,76 +765,4 @@ def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
         known_shared_sources=groups,
         independence_unknown=source_count > 1,
         deduplication_note=note,
-    )
-
-
-def _discovery_feedback(
-    discovery: DiscoveryPass | RecoveredDiscoveryFeedback,
-    needs: Sequence[ContextNeed],
-    relations: Sequence[RelationSummary],
-    evidence: Sequence[EvidenceSummary],
-) -> DiscoveryFeedback:
-    visible_needs = {need.need_id for need in needs}
-    visible_relations = {item.relation.relation_id for item in relations}
-    visible_evidence = {item.evidence_id for item in evidence}
-    remaining = set(discovery.progress.remaining_need_ids)
-    skips = {skip.need_id: skip for skip in discovery.skips}
-    executions = {item.need_id: item for item in discovery.executions}
-    increments = {item.need_id: item for item in discovery.increments}
-    gaps: list[PackGap] = []
-    unavailable_capabilities: set[str] = set()
-    for need in needs:
-        if need.need_id not in remaining:
-            continue
-        execution = executions.get(need.need_id)
-        observation = None if execution is None else execution.observation
-        increment = increments.get(need.need_id)
-        skip = skips.get(need.need_id)
-        source = None if observation is None else observation.observation_id
-        if need.status is ContextNeedStatus.BLOCKED:
-            code = need.status.value if need.block_code is None else need.block_code.value
-            detail = need.blocked_reason
-        elif need.need_id in discovery.deferred:
-            code, detail = "DEFERRED", "discovery read limit reached for this round"
-        elif skip is not None:
-            code, detail = (skip.admission_status or skip.plan_status).value, skip.detail
-        elif observation is not None and observation.status is not ObservationStatus.SUCCEEDED:
-            code = observation.status.value
-            detail = (
-                observation.error_code or "device read did not produce a successful observation"
-            )
-        elif increment is not None and increment.processing_error is not None:
-            code, detail = "INTERPRETATION_ERROR", increment.processing_error
-        elif increment is not None and increment.derivation_gaps:
-            gap = increment.derivation_gaps[0]
-            code, detail = gap.reason.value, gap.detail
-        elif increment is not None and increment.assessment is not None:
-            code, detail = increment.assessment.reason.value, increment.assessment.detail
-        else:
-            code, detail = need.status.value, need.question
-        if code == ContextBlockReason.NO_SUPPORTED_CAPABILITY.value:
-            if need.block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY or detail in unavailable_capabilities:
-                continue
-            unavailable_capabilities.add(detail)
-        gaps.append(PackGap(need_id=need.need_id, code=code, detail=detail, source_ref=source))
-    resolved = (
-        tuple(item.need_id for item in discovery.resolutions)
-        if isinstance(discovery, DiscoveryPass)
-        else discovery.resolved_need_ids
-    )
-    return DiscoveryFeedback(
-        round_number=discovery.round_number,
-        reads=discovery.reads,
-        scope_changed=discovery.progress.scope_changed,
-        new_evidence_refs=tuple(
-            ref for ref in discovery.progress.new_evidence_refs if ref in visible_evidence
-        ),
-        new_relation_refs=tuple(
-            ref for ref in discovery.progress.new_relation_refs if ref in visible_relations
-        ),
-        changed_need_ids=tuple(
-            ref for ref in discovery.progress.changed_need_ids if ref in visible_needs
-        ),
-        resolved_need_ids=tuple(need_id for need_id in resolved if need_id in visible_needs),
-        remaining_gaps=tuple(gaps),
     )

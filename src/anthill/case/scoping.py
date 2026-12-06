@@ -275,20 +275,6 @@ def initialize_scope(
     )
 
 
-def block_discovery_scope(scope: InvestigationScope, *, detail: str) -> InvestigationScope:
-    """提交空范围已经穷尽当前发现路径的就绪状态修订。"""
-    if scope.readiness is not ScopeReadiness.DISCOVERY_REQUIRED or scope.observation_targets:
-        return scope
-    return InvestigationScope.model_validate(
-        {
-            **scope.model_dump(),
-            "revision": scope.revision + 1,
-            "readiness": ScopeReadiness.BLOCKED,
-            "readiness_detail": detail,
-        }
-    )
-
-
 def grant_exact_targets(
     active_scope: InvestigationScope,
     targets: Sequence[InvestigationTarget],

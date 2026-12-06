@@ -22,7 +22,6 @@ anthill 从故障症状出发，确定调查范围，通过只读查询收集证
     │   └── bootstrap.py                  # 装配实验环境、Case Application、模型和 SQLite
     ├── case/
     │   ├── application.py                # Case 初始化、范围核定及诊断路径装配
-    │   ├── discovery*.py                 # 上下文发现、执行租约、持久化和恢复
     │   ├── orchestration/                # Host 准入、验证委派授权、预算和状态提交
     │   ├── policies/                     # 读权限及故障归因范围策略
     │   ├── context_pack.py               # 将可信上下文、Finding 和预算汇总给 Agent
@@ -107,7 +106,7 @@ uv run anthill resume --diagnosis \
 `--live-agents` 需要 `--state-db`，与 `--plan` 互斥。重复运行时使用新的 `--case-id`。
 可通过 `--dotenv` 换用其他配置文件。每个 `--request-device` 都是一次设备读取范围请求，
 由 Host 核定。导出命令离线读取假设状态、验证报告、证据、Finding、预算和停止原因。
-`resume --execute` 用于继续未决的上下文发现需求。
+`resume` 需要显式指定 `--diagnosis`、`--project-diagnosis` 或 `--export-graphs`。
 
 Supervisor 直接调用 Verifier。Host 审查目标、约束读取并提交结果，Checker 裁决原子命题。
 当前 L4 实时验证覆盖精确 BGP Loc-RIB 前缀和已知邻居会话状态。遇到通告、策略绑定或
@@ -154,7 +153,7 @@ uv run python -m anthill.network.lab_smoke --device CE --route 10.10.10.0/24
 启动时先读取仓库根目录 `.env`，再由进程环境变量覆盖同名键；不需要 `--env-file`。
 解析交给 `python-dotenv`（支持 `export`、引号、`${VAR}` 展开）。
 
-### Case 初始化与上下文发现
+### Case 初始化与 Scoping 调查
 
 入口只做“解析 → 校验 → 调用应用 → 展示”，不判断 RCA 语义、不读设备、不拼最终答案。
 
@@ -314,114 +313,26 @@ INTENT_CLARIFICATION -> 无确定性条件（需要设计意图）
 接入时固定的设备清单，带 `source_ref`，因此“哪台设备是 CE”不必先产生一条关系；
 但它只覆盖设备级身份，线索里带接口名（`{CE, eth1}`）时不会作答。
 
-**需求到发现方向的匹配只认能力声明**（P3-A：`src/anthill/case/discovery_planning.py`）。
-`plan_context_discovery()` 先问“是否已被回答”，再按 `ReadCapability.discovery_intents`
-匹配能力，最后用足迹与可读授权过滤：
+**Scoping 调查与证据交付。** 模型诊断把初始范围、已知关系和未解需求交给 Scoping。
+Scoping 通过原生 Function Calling 请求只读操作。Host 校验范围、权限、参数和预算，
+通过 Gateway 执行读取并归档原始回显。解释器保留覆盖声明和证据来源。Scoping 可引用
+已交付的材料提交结构记录，后续诊断仍可按需访问原始证据。启用的能力探测与诊断读取
+共享 Case 预算，诊断轨迹分别记录两类操作。
 
-```text
-已能回答            -> ALREADY_ANSWERED
-没有这种观测能力    -> NO_SUPPORTED_CAPABILITY（需要注册能力，重试无用）
-没有确定性条件      -> NO_DETERMINISTIC_NEED
-设备身份不明        -> MISSING_OBJECT_IDENTITY
-除设备外参数缺失    -> MISSING_PARAMETERS（不猜 peer / prefix）
-目标不在足迹        -> OUT_OF_SCOPE_TARGET（先扩域）
-目标不可读          -> UNAUTHORIZED_TARGET（需要改任务契约）
-```
+**上下文包与持久化。** `context_pack` 提供目标、授权、调查范围、关系、需求状态、
+证据摘要、可用能力与剩余预算。初始化模式保留开放需求并返回 `CREATED`。
+`--plan` 运行显式开发验证，并投影其已提交的 Finding。模型诊断使用 `--live-agents`。
+`--scoping-agent module:factory` 可为确定性任务解释补充候选。
 
-`READ_BGP_ROUTE` 的 `discovery_intents` 是空集合：它需要精确前缀，是检验工具而不是
-发现工具，因此永远不会被用来回答“CE 上有哪些邻居”。规划只读：不构造
-`ReadRequest`、不预留预算、不改需求状态，也不把 `BLOCKED` 自动判定提前到这里。
-
-**第一项真实发现能力：BGP 邻居枚举**（P3-B1：`src/anthill/network/capabilities.py`）。
-`READ_BGP_PEER_STATUS` 读的是邻居摘要（全部邻居），不需要 `peer` 参数，因此能用于
-*发现*；它声明 `LOGICAL_BINDING_LISTING` 与 `PROTOCOL_STATE_LISTING` 两种观测，
-`required_parameters` 为空。它的作用域 `BgpPeerScope`（设备 / VRF / AFI）刻意
-**不带 `table`**：邻居视图不按 RIB/Loc-RIB 划分，硬塞一个不存在的维度会把同一份
-邻居证据拆成互不相认的域。回显的 VRF 与 AFI-SAFI 必须与请求一致，状态取值封闭在
-`BgpPeerState`；空邻居表只有在计数一致（`COMPLETE`）且闭域声明成立时，才由
-`can_prove_absence` 允许解释为"没有邻居"。注册这项能力**不等于**应当调查 BGP——
-查不查仍由 Case Context 里的需求决定。
-
-**准入只保证合法且付得起，不替规划决定查什么**（P3-B2：`src/anthill/case/admission.py`）。
-`admit_discovery()` 把可执行候选变成一次合法 `ReadRequest`，按"显式拒绝 → 查询作用域 →
-设备足迹 → 可读授权 → Schema → 幂等键 → 预算"的顺序判定，先授权后付费，被拒绝的准入不
-预留任何额度。两条边界分开记录："足迹外"由 Host 扩域即可解决，"未授权"必须改任务契约；
-缺 `ReadScope` 报 `MISSING_QUERY_SCOPE` 而不去猜设备默认值。预算按**尝试**预留：超时、
-权限拒绝、回显不可识别都算一次真实网络动作，失败重试不免费；重复的请求身份被翻译成
-`ALREADY_REQUESTED`，避免重复扣费。
-
-**一次受准入的只读，和一轮有上限的发现**（P3-B3：`src/anthill/case/discovery.py`）。
-`run_context_discovery()` 逐条规划未终态需求，在 `max_reads` 上限内准入并执行。
-需要设备读取但超过上限的需求记为 `deferred`，被规划或准入拦下的需求记在
-`skips` 并附带原因。已有可信上下文足以回答的需求可以零读取提交。
-
-**观测提交与需求评估**（P3-C）。网关记录观测后提交本次读取费用。解释器按能力
-契约校验回显并将证据追加到本轮账本。每个已列出的 BGP 邻居可以派生一条指向
-宿主设备的 `BGP_PEER_ON_DEVICE` 关系，关系引用证据 ID 和版本锚点。Host 用
-更新后的视图和账本评估需求，只在结果为 `SUFFICIENT` 时提交 `RESOLVED` 和
-来源引用。关系视图和 Case Context 分别维护修订号，调查范围由 Host 单独修订。
-
-部分回显仍能证明已列出的具体邻居存在。只给出设备等作用域线索的枚举需求需要
-完整覆盖，覆盖不足时保留 `PENDING` 或 `ACTIVE`。覆盖仅适用于本次查询的设备、
-VRF 和地址族。超时、无有效回显和缺少闭域证据的空列表都会保留上下文缺口。
-
-`CaseApplication.start()` 使用运行时设备目录和读模板中的查询作用域。
-`context-discovery` 输出记录观测引用、计费、证据、派生关系、评估和需求处理结果。
-
-**阻塞与发现进展**（P3-D）。Host 为当前无法推进的需求记录阻塞码，例如
-`NO_SUPPORTED_CAPABILITY`、`MISSING_OBJECT_IDENTITY`、`BUDGET_EXHAUSTED`
-或 `NO_PROGRESS`。单轮读取上限只会延后需求；临时读取失败仍保留重试或替代查询的
-机会。等价查询在同轮只执行一次。续轮沿用上一轮结果时，Host 会优先尝试新候选，
-并在同一查询重复返回相同结果且没有新材料时停止该路径。若缺目标设备身份，
-发现运行时会登记一条引用原需求的身份确认需求。
-
-`DiscoveryPass.progress` 记录新证据事实、新关系、需求变化、范围变化与剩余缺口。
-同一版本的重复采集保留来源记录。对于空足迹的调查范围，Host 在确认当前需求
-均已阻塞，且缺少可读的候选目标、可用上下文和扩域路径时，才提交
-`ScopeReadiness.BLOCKED`。仍可调查的范围保持 `READY`。
-
-**诊断上下文包与发现反馈**（P3-E）。`diagnose --execute` 的 `context_pack` 提供
-目标、任务约束、调查范围、候选机制领域、相关关系、需求状态、证据与 Finding 摘要，
-以及当前阶段的可用能力和剩余预算。关系保留来源、端点和 Epoch，证据保留覆盖情况
-与归一化事实。历史来源可以继续追溯，过期或无法确认的 Epoch 会单独标注。
-Host 的 `build_context_pack()` 可按需求身份或对象线索进一步收窄，条目达到上限
-时会报告省略数。
-
-`discovery_feedback` 把本轮的新关系、新证据、已解决需求及剩余关键缺口关联到
-上述摘要。使用开发用 `--plan` 时，包中会给出已提交 Finding 对应的规范化命题与
-证据。CLI 预览继续只输出启动请求和确定性解释。
-
-**发现结果持久化**（P3-F1/F2）。给诊断执行命令加上
-`--state-db .anthill/state.sqlite3` 可启用 SQLite。每次设备读取结束后，Host 在一个事务中
-写入观测、证据、关系、Need 变更、预算结算和发现进展事件。设备读取在事务之外执行。
-如果本次写入失败，本次领域变更整体回滚，已经提交的发现结果仍可读回。
-轮末提交其余的上下文变化、范围修订和整轮摘要。
-
-**发现恢复**（P3-F3）。Host 在派发前保存预算预留和执行租约。同一逻辑行动可有多次
-读取尝试，每次尝试使用独立的请求身份。重放已提交尝试时，可以读回原执行结果及
-进展事件。过期的 `RESERVED` 释放额度，过期的 `RUNNING` 转为 `UNCERTAIN`，
-按原预留额结算一笔可能已发生的读取费用，并保留结果未知的状态。
+使用 `--state-db` 持久化 Case。查询历史时显式指定模式。
 
 ```bash
-uv run python -m anthill resume --case-id 'case:example' --state-db .anthill/state.sqlite3
+uv run anthill resume --diagnosis --case-id case:example --state-db .anthill/state.sqlite3
+uv run anthill resume --project-diagnosis --case-id case:example --state-db .anthill/state.sqlite3
+uv run anthill resume --export-graphs --case-id case:example --state-db .anthill/state.sqlite3
 ```
 
-该命令仅访问 SQLite。加 `--execute` 后，Host 会核对原实验和当前权限，并用剩余预算
-继续处理未决需求。有未过期的租约时，继续执行会被拒绝。F1/F2 旧库也可以离线读取；
-继续派发需要 F3 创建 Case 时保存的实验绑定。
-
-**恢复后的 Context Pack 与事件消费**（P3-F4）。`resume` 会从 SQLite 重建
-`context_pack`。最近一轮尚未结束时，反馈来自该轮已提交的读取。恢复结果保留
-Need、关系、证据和观测的引用，已失效的证据仍可沿来源链查阅。Epoch 匹配以最后
-持久化的会话标记为基准；缺少标记时显示 `UNKNOWN`。
-
-领域消费者可用 `consume_discovery_events()` 按 Case 和消费者身份处理读取事件。
-处理函数使用传入的 SQLite 事务更新领域状态，消费确认随状态一起提交。进程中断时，
-未提交的处理可以重试；同一消费者的已确认事件仍可审计，并从待处理列表中移除。
-
-常规初始化遇到未决需求时，最多执行 `discovery_reads` 次受控只读（默认 1）并提交可信
-上下文增量。开发时可用 `--scoping-agent module:factory` 注入返回 `ScopingAgent` 的工厂，
-为确定性解释补充候选。模型驱动的完整流程使用 `--live-agents`。
+请用新路径创建新版 Case。历史 SQLite 及其原始回显使用创建它们的 Anthill 版本查阅。
 
 预览输出里 `effective_policy` 固定是 `PENDING_HOST_RESOLUTION`：$\pi$ 只能在连接实验、
 取得可信节点清单后核定，预览阶段不会假装已经授权。`interpretation_state` 固定是

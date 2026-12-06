@@ -7,9 +7,6 @@ ContextNeed + NetworkContextView + Evidence Ledger + 目标版本
         │  evaluate_context_need()      # 只读，不改任何记录
         ▼
 ContextNeedAssessment (SUFFICIENT / PARTIAL / INSUFFICIENT)
-        │  resolve_need_if_sufficient() # Host 决定是否提交
-        ▼
-CaseContext (RESOLVED + resolution_refs)
 ```
 
 评估本身**不**调用 `resolve_context_need()`，也不改 `ContextNeed.status`。三个结果
@@ -127,10 +124,9 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from anthill.case.context import resolve_context_need
 from anthill.case.inventory import AttestedInventory
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind
+from anthill.contracts.context import ContextNeed, ContextNeedKind
 from anthill.contracts.enums import CoverageCompleteness
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
@@ -219,8 +215,7 @@ class ContextNeedAssessment:
 
     **它不是需求状态**
 
-    评估结果可以被丢弃、重算或对同一需求产生多次；需求状态只在 Host 调用
-    `resolve_need_if_sufficient()` 时前进一次。
+    同一需求可多次评估。需求状态只在 Host 提交时前进。
 
     Attributes:
         need_id: 被评估的需求身份。
@@ -556,41 +551,6 @@ def evaluate_context_need(
     )
 
 
-def resolve_need_if_sufficient(
-    context: CaseContext, assessment: ContextNeedAssessment
-) -> CaseContext:
-    r"""只有评估为 `SUFFICIENT` 时才提交 `RESOLVED`；否则原样返回。
-
-    这是评估与生命周期之间**唯一**的连接点：`evaluate_context_need()` 不写状态，
-    本函数才可能写。提交前核对需求身份与类型，避免把一条需求的评估结果应用到
-    另一条需求上。
-
-    Args:
-        context: 当前 Case Context。
-        assessment: 针对某条需求的评估结果。
-
-    Returns:
-        新版本 Case Context；不足以回答时返回输入本身（版本不变）。
-
-    Raises:
-        ContractViolation: 需求未知或类型与评估不一致
-            （`CONTEXT_NEED_ASSESSMENT_MISMATCH`）；证据引用与既有答案冲突时由
-            `resolve_context_need()` 抛出 `CONTEXT_NEED_ANSWER_CONFLICT`。
-    """
-    if not assessment.sufficient:
-        return context
-    need = context.need(assessment.need_id)
-    if need is None or need.kind is not assessment.kind:
-        raise ContractViolation(
-            f"CONTEXT_NEED_ASSESSMENT_MISMATCH: {assessment.need_id} is "
-            f"{need.kind.value if need is not None else 'unknown'}, "
-            f"assessment is {assessment.kind.value}"
-        )
-    return resolve_context_need(
-        context, assessment.need_id, resolution_refs=assessment.supporting_refs
-    )
-
-
 # ------------------------------------------------------------------ internals
 
 
@@ -842,5 +802,4 @@ __all__ = [
     "NeedEvaluationContext",
     "evaluate_context_need",
     "resolve_answer_requirement",
-    "resolve_need_if_sufficient",
 ]

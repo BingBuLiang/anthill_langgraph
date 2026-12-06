@@ -10,7 +10,6 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import ContextNeed
-from anthill.contracts.discovery import DiscoveryIntent
 from anthill.contracts.enums import (
     BudgetResource,
     EvidenceOrigin,
@@ -214,29 +213,8 @@ class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
     operation: str
-    discovery_intents: tuple[DiscoveryIntent, ...]
     required_parameters: tuple[str, ...]
     parameters: dict[str, JsonValue] | None = None
-
-
-class PackGap(StrictModel):
-    need_id: str
-    code: str
-    detail: str
-    source_ref: str | None = None
-
-
-class DiscoveryFeedback(StrictModel):
-    """本轮变化；引用指向同一份 Pack 中的关系、证据或需求摘要。"""
-
-    round_number: int
-    reads: int
-    scope_changed: bool
-    new_evidence_refs: tuple[str, ...] = ()
-    new_relation_refs: tuple[str, ...] = ()
-    changed_need_ids: tuple[str, ...] = ()
-    resolved_need_ids: tuple[str, ...] = ()
-    remaining_gaps: tuple[PackGap, ...] = ()
 
 
 class PackForensicLead(StrictModel):
@@ -555,9 +533,8 @@ class ContextPack(StrictModel):
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
-    budget_stage: Literal["DISCOVERY", "VERIFICATION"]
+    budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int]
-    discovery_feedback: DiscoveryFeedback | None = None
     read_feedback: ReadFeedback | None = None
     question_result: QuestionInvestigationResult | None = None
     authorized_investigation: dict[str, JsonValue] = {}

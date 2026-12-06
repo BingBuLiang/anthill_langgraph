@@ -19,6 +19,7 @@ from anthill.contracts.explanation import (
     ExplanationGraphSummary,
     ExplanationNode,
 )
+from anthill.entrypoints.cli import main
 
 CASE = "case:visualization"
 SELECTED = ("H1", "H2")
@@ -352,7 +353,8 @@ def test_offline_export_reads_terminal_sqlite_and_keeps_other_view_on_error(
         tx.replace(running.advance(CaseStatus.ABSTAINED), running.revision)
         tx.append_diagnosis_event(CASE, 1, event)
     original_database = database.read_bytes()
-    assert exporter.export_graphs(database, CASE, tmp_path) == {}
+    assert main(["resume", "--export-graphs", "--case-id", CASE, "--state-db", str(database),
+                 "--graph-dir", str(tmp_path)]) == 0
     original_renderer = exporter.render_svg
 
     def fail_reasoning(view):

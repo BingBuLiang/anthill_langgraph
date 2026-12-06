@@ -89,7 +89,9 @@ def build_application(
         model_factory=model_factory if live_agents else None,
         scoping_agent=scoping_agent,
         allow_model_raw_output=config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1",
-        domain_store=SQLiteDomainStore(state_db) if state_db is not None else None,
+        domain_store=(
+            SQLiteDomainStore(state_db, read_only=recovery_only) if state_db is not None else None
+        ),
         probe_capabilities=live_agents,
         initial_scoping=(
             InitialScopingLimits(seconds=scoping_seconds)

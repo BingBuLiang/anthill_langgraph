@@ -109,7 +109,7 @@ async def run_case(
                                        peer_view=peer_view, peer_stderr=peer_stderr,
                                        bgp_route=bgp_route)),
         ),
-        domain_store=store, discovery_reads=0, allow_model_raw_output=True,
+        domain_store=store, allow_model_raw_output=True,
         initial_scoping=initial_scoping,
         first_action_batch=first_action_batch,
         host_policy=HostPolicy(

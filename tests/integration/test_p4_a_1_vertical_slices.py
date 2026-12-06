@@ -108,7 +108,7 @@ def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, valid
             readable_devices=frozenset({"CE", "ISP"}),
             allowed_operations=frozenset({READ_BGP_ROUTE, READ_CLI}),
         ),
-        discovery_reads=0, allow_model_raw_output=True, model_factory=lambda _trace: model,
+        allow_model_raw_output=True, model_factory=lambda _trace: model,
         validate_conclusion=validate_conclusion,
         quotas={
             BudgetResource.VERIFY_STEP: 4, BudgetResource.NETWORK_READ: 6,
