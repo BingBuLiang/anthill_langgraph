@@ -100,8 +100,10 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
     assert "submit_topology_update" in instructions
-    assert "incident-level attribution" in instructions
-    assert "VLAN membership, physical adjacency and end-to-end forwarding" in instructions
+    assert "Leave incident-level causation to diagnosis" in instructions
+    assert "Configured membership, physical adjacency and actual forwarding" in instructions
+    assert all(field in instructions for field in ("summary", "unresolved", "limitations"))
+    assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
         "two peers",
         "peer's real interface address",

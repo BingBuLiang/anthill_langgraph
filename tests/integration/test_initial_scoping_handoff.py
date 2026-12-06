@@ -11,8 +11,10 @@ from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
+from anthill.case import application as case_application
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.orchestration.scoping_runner import _ScopingPass
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -370,29 +372,24 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
             }
         }
 
-    def finish(payload):
+    stable_source = {}
+
+    def save_interface(payload):
         [window] = payload["evidence_working_set"]
         source = f"receipt:{window['receipt_id']}"
-        return {
-            "submit_topology_update": {
-                "objects": [{
-                    "ref": "interface",
-                    "object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"},
-                    "basis_refs": [source],
-                }],
-                "leads": [{
-                    "statement": "CE's OSPF peer may depend on the local eth0 segment. Confirm the peer's identity independently.",
-                    "object_refs": ["interface"], "basis_refs": [source],
-                }, {
-                    "statement": "Check the peer-side OSPF state.",
-                    "object_refs": ["interface"], "basis_refs": [source],
-                }],
-            },
-            "return_result": {
-                "summary": "CE reports OSPF peer 10.0.0.2 in Init/DROther on eth0.",
-                "unresolved": ["Peer-side state and intended parameters."],
-            },
-        }
+        stable_source["source"] = source
+        return {"submit_topology_update": {"objects": [{
+            "ref": "interface", "object_type": "INTERFACE",
+            "identity": {"device": "CE", "name": "eth0"}, "basis_refs": [source],
+        }]}}
+
+    def finish(payload):
+        [interface] = payload["context_pack"]["topology"]["nodes"]
+        assert interface["object"]["identity"]["name"] == "eth0"
+        return {"return_result": {
+            "summary": "CE reports OSPF peer 10.0.0.2 in Init/DROther on eth0. Check the peer-side state.",
+            "unresolved": ["Peer-side state and intended parameters."],
+        }}
 
     def load_adjacency(payload):
         pack = payload["context_pack"]
@@ -417,11 +414,11 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "The other side is unobserved."}}
 
     model = Model(
-        [load_adjacency, read_cli, inspect, finish],
+        [load_adjacency, read_cli, inspect, save_interface, finish],
         [inspect_handoff, finish_diagnosis],
     )
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
-    assert model.roles == ["diagnosis.scoping"] * 5 + ["diagnosis.general"] * 2
+    assert model.roles == ["diagnosis.scoping"] * 6 + ["diagnosis.general"] * 2
     pack = model.first_gda["context_pack"]
     [window] = delivered
     assert pack["evidence_summary"]
@@ -432,17 +429,15 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         for row in pack["skill_catalog"]
     )
     assert not pack.get("topology", {}).get("edges")
-    [candidate, peer_lead] = pack["leads"]
-    assert candidate["statement"].startswith("CE's OSPF peer may depend")
-    assert peer_lead["statement"] == "Check the peer-side OSPF state."
+    assert not pack.get("leads")
     assert pack["scoping_result"]["unresolved"]
     assert pack["scoping_result"]["outcome"] == "PARTIAL"
     assert pack["scoping_result"]["summary"].startswith("CE reports OSPF peer")
     with SQLiteDomainStore(tmp_path / "case.db").transaction(write=False) as tx:
         [returned] = tx.scoping_results(result.case_id)
-        assert candidate["id"] in returned.lead_refs
-        [stored_candidate, _] = tx.context(result.case_id).leads
-        [source] = stored_candidate.basis_refs
+        assert not returned.lead_refs and not tx.context(result.case_id).leads
+        [node] = tx.topology(result.case_id).nodes.values()
+        [source] = node.sources[0].refs
         assert source.startswith("receipt:")
         assert any(row["receipt_id"] == source.removeprefix("receipt:")
                    and row["observation_id"] in returned.observation_refs
@@ -663,7 +658,7 @@ async def test_physical_budget_and_model_turn_limits(
     else:
         scoping = event_rows(result, "scoping_result")[0]
         assert scoping["stop_reason"] == expected
-        assert model.native_tools[0] == {"return_result", "submit_topology_update"}
+        assert model.native_tools[0] == {"return_result"}
         assert scoping["physical_reads"] == 0
         assert model.first_gda["remaining_llm_calls"] == 14
     assert model.first_gda["context_pack"]["remaining_budget"]["NETWORK_READ"] >= 2
@@ -713,6 +708,15 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
     assert model.roles == ["diagnosis.scoping"]
 
 
+def seed_initial_needs(monkeypatch, *proposals):
+    from anthill.contracts.scopes import ContextNeedProposal, ScopePrior
+
+    monkeypatch.setattr(case_application, "operator_scope_prior", lambda domains, **kwargs: ScopePrior(
+        protocol_domains=domains,
+        context_need_proposals=tuple(ContextNeedProposal.model_validate(need) for need in proposals),
+    ))
+
+
 async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
     tmp_path, monkeypatch, fake_docker,
 ):
@@ -754,11 +758,11 @@ async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
         "question": question, "purpose": "Identify peer leads.",
         "related_object_hints": ["CE"], "related_symptom_indices": [0],
     }
-    model = Model([{"submit_topology_update": {"context_need_updates": [need]}},
-                   read, commit], interpret_domains=("bgp",), context_needs=(need,))
+    seed_initial_needs(monkeypatch, need)
+    model = Model([read, commit], interpret_domains=("bgp",), context_needs=(need,))
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     [dispatch] = event_rows(result, "scoping_read")
-    [_, update] = event_rows(result, "scoping_topology_committed")
+    [update] = event_rows(result, "scoping_topology_committed")
     assert dispatch["physical_reads"] == 1
     assert dispatch["remaining_network_reads"] == 7 - 0
     assert len(event_rows(result, "capability_probe_dispatched")) == 0
@@ -916,13 +920,37 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
         assert tx.scope(result.case_id).fault_search_targets == {"CE"}
 
 
-@pytest.mark.parametrize("raw", ["", RAW])
+@pytest.mark.parametrize(("material", "outcome"), [
+    ("empty", "BLOCKED"), ("archive_only", "BLOCKED"), ("raw_denied", "BLOCKED"),
+    ("stale", "BLOCKED"), ("revoked", "BLOCKED"), ("current", "PARTIAL"),
+])
 async def test_raw_only_fallback_respects_output_and_access_policy(
     tmp_path,
     monkeypatch,
     fake_docker,
-    raw,
+    material, outcome,
 ):
+    raw = "" if material == "empty" else RAW
+    raw_enabled = material != "raw_denied"
+    if material in {"stale", "revoked"}:
+        qualify = _ScopingPass.delivered_material_observation
+
+        def recheck(self):
+            access = self.child_access
+            assert any(access.confirmed_stdout_receipt(ref) for ref in access.receipts)
+            with monkeypatch.context() as changed:
+                if material == "stale":
+                    session = self.runner.session
+                    epochs = session.epochs.model_copy(update={"state_epoch": "stale"})
+                    changed.setattr(session, "epochs", epochs)
+                    changed.setattr(access, "epochs", epochs)
+                else:
+                    changed.setattr(self, "permits_observation", lambda _: False)
+                    changed.setattr(access, "permits_observation", self.permits_observation)
+                return qualify(self)
+
+        monkeypatch.setattr(_ScopingPass, "delivered_material_observation", recheck)
+
     def inspect_raw(payload):
         pack = payload["context_pack"]
         assert "evidence_access_feedback" not in pack
@@ -939,8 +967,9 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
 
     model = Model(
         [{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
-         {"return_result": {}}],
-        [inspect_raw, after_read] if raw else None,
+         {"return_result": {"summary": "Review the local OSPF adjacency state.",
+                            "unresolved": ["Peer-side state is unknown."], "sufficiency": "PARTIAL"}}],
+        [inspect_raw, after_read] if raw and raw_enabled else None,
     )
     _, store, result = await run(
         tmp_path,
@@ -948,21 +977,29 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         fake_docker,
         model,
         protocol="ospf",
-        limits=ScopingLimits(max_calls=2, case_reserve=()),
+        limits=ScopingLimits(max_calls=3, max_raw_bytes=0 if material == "archive_only" else 64 * 1024,
+                             case_reserve=()),
         exec_responses={"stdout": raw},
+        raw_allowed=raw_enabled,
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
     assert pack["evidence_summary"] and not pack["finding_summary"]
-    if raw:
-        assert pack["scoping_result"]["outcome"] == "BLOCKED"
+    assert pack["scoping_result"]["outcome"] == outcome
+    if raw and raw_enabled:
         receipts = event_rows(result, "evidence_window_delivered")
-        assert {row["actor"].split(":")[0] for row in receipts} == {"diagnosis.scoping", "diagnosis.general"}
-        assert len({row["receipt_id"] for row in receipts}) == len(receipts) == 2
+        assert {row["actor"].split(":")[0] for row in receipts} == (
+            {"diagnosis.general"} if material == "archive_only" else {"diagnosis.scoping", "diagnosis.general"}
+        )
+        assert len({row["receipt_id"] for row in receipts}) == len(receipts)
     else:
-        assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
+        if not raw:
+            assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
         assert not event_rows(result, "evidence_window_delivered")
     with store.transaction(write=False) as tx:
+        [stored] = tx.scoping_results(result.case_id)
+        assert stored.outcome == outcome and not stored.topology_refs and not stored.lead_refs
+        assert not tx.topology(result.case_id).nodes and not tx.context(result.case_id).open_needs
         assert len(tx.observations(result.case_id)) == 1
         assert not tx.spans(result.case_id)
 

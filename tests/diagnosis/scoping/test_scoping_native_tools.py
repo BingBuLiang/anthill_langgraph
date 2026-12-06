@@ -100,8 +100,22 @@ def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
     assert "VRRP_INSTANCE_ON_INTERFACE: VRRP_INSTANCE -> INTERFACE" in relation
     assert "PHYSICAL_LINK: INTERFACE <-> INTERFACE" in relation
     assert set(definitions["NetworkRelationType"]["enum"]) == {kind.value for kind in RELATION_SPECS}
-    assert definitions["CaseLeadProposal"]["required"] == ["statement"]
+    assert "CaseLeadProposal" not in definitions and "TopologyNeedProposal" not in definitions
+    assert {"close_leads", "context_need_updates"} <= schema["properties"].keys()
     assert "EvidenceQuote" not in definitions
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    ("record_lead", {"statement": "Check the neighbor.", "basis_refs": ["ev:fixture"]}),
+    ("record_unknown", {"kind": "PHYSICAL_ADJACENCY", "question": "Which interface connects it?"}),
+])
+def test_independent_knowledge_writes_require_a_delegated_scope(name, args):
+    initial = ScopingToolAvailability({})
+    delegated = ScopingToolAvailability({}, delegated=True)
+    assert name not in names(initial) and name in names(delegated)
+    with pytest.raises(ValueError, match="unavailable"):
+        scoping_native_action(name, args, initial)
+    assert scoping_native_action(name, args, delegated).kind == "SUBMIT_TOPOLOGY_UPDATE"
 
 
 def test_topology_follows_view_and_budget_availability():

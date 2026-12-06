@@ -83,53 +83,65 @@ async def exercise(tmp_path, monkeypatch, provider, *, raw_bytes=8000, max_calls
     return result
 
 
-async def test_delivered_structure_supports_lead_and_need_without_raw_delivery(tmp_path, monkeypatch):
-    """T03/T07/T08/T09/T11. Use both full, actually projected E3 configuration address facts."""
+async def test_initial_returns_parser_knowledge_to_formal_gda_without_writes(tmp_path, monkeypatch):
     physical = replay(monkeypatch)
-    rounds = 0
+    requests = {"scoping": [], "general": []}
+    summary = "The two local captures report the same configured address."
+    unresolved = ["The intended addressing and interconnect are unknown."]
+    limitations = ["The local captures do not show advertisement delivery."]
 
     def provider(request):
-        nonlocal rounds
         payload = view(request)
         if payload is None:
             return completion(content={
-                "goal": {"symptoms": [{"symptom_id": "s1", "description": "VRRP dual-master on Vlanif120.",
+                "goal": {"symptoms": [{"symptom_id": "s1", "description": "Reported redundant gateway issue.",
                                        "object_hints": [*DEVICES, "Vlanif120"]}]},
                 "seed_hints": list(DEVICES),
             })
-        rounds += 1
-        pack = payload["context_pack"]
-        assert not payload.get("evidence_working_set", [])
-        if rounds == 1:
-            return tools_reply("read_cli", read(DEVICES[0], SCOPED_CONFIG), ("read_cli", read(DEVICES[1], SCOPED_CONFIG)))
-        if rounds == 2:
-            ids = configured_address_ids(pack)
-            assert set(ids) == set(DEVICES)
-            return tools_reply("submit_topology_update", {
-                "leads": [{"statement": "Both captures report the same configured interface address.",
-                           "objects": list(map(endpoint, DEVICES)), "basis_refs": list(ids.values())}],
-            })
-        if rounds == 3:
-            assert len(pack["leads"]) == 1
-            return tools_reply("submit_topology_update", {
-                "context_need_updates": [{"question": "Is there evidence of advertisement delivery?",
-                                          "kind": "PHYSICAL_ADJACENCY"}],
-            })
-        assert rounds == 4 and pack["context_needs"]["open"]
-        return tools_reply("return_result", {"sufficiency": "PARTIAL", "unresolved": ["Advertisement delivery is unknown."]})
+        wire = json.loads(request.content)
+        role = "scoping" if wire["messages"][0]["content"].startswith("# Scoping Agent") else "general"
+        requests[role].append(payload)
+        if role == "general":
+            if len(requests[role]) == 1:
+                return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
+            return tools_reply("abstain", {"reason": "The intended addressing needs further investigation."})
+        if len(requests[role]) == 1:
+            return tools_reply("read_cli", read(DEVICES[0], SCOPED_CONFIG),
+                               ("read_cli", read(DEVICES[1], SCOPED_CONFIG)))
+        return tools_reply("return_result", {
+            "sufficiency": "PARTIAL", "summary": summary,
+            "unresolved": unresolved, "limitations": limitations,
+        })
 
-    (result, store) = await exercise(tmp_path, monkeypatch, provider, raw_bytes=0)
-    assert rounds == 4 and physical == [(device, CONFIG_CAPTURE) for device in DEVICES]
-    final = result.context_pack
-    assert final.leads and final.topology.nodes and final.context_needs.open
-    assert final.scoping_result.stop_reason == "RETURN_RESULT"
-    assert final.scoping_result.lead_refs and final.scoping_result.unresolved_need_refs
-    assert not events(result, "evidence_window_delivered")
-    assert len(events(result, "scoping_topology_committed")) == 2
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, devices=DEVICES, operations={READ_CLI},
+        question="Investigate the reported redundant gateway issue involving CORE_SW_01 and CORE_SW_02.",
+        scoping_limits=ScopingLimits(max_calls=4, max_reads=2, case_reserve=()),
+    )
+    assert physical == [(device, CONFIG_CAPTURE) for device in DEVICES]
+    assert len(requests["scoping"]) == len(requests["general"]) == 2
+    assert set(configured_address_ids(requests["scoping"][-1]["context_pack"])) == set(DEVICES)
+    assert not events(result, "scoping_topology_committed")
+    for payload in requests["general"]:
+        pack = payload["context_pack"]
+        handoff = pack["scoping_result"]
+        assert handoff["summary"] == summary and handoff["unresolved"] == unresolved
+        assert all(limit in handoff["limitations"] for limit in limitations)
+        assert handoff["outcome"] == "PARTIAL"
+        assert handoff["topology_refs"] and handoff["evidence_refs"] and handoff["observation_refs"]
+        assert pack["topology"]["nodes"] and pack["topology"]["edges"] and pack["evidence_summary"]
+        assert not pack.get("leads") and not pack.get("context_needs", {}).get("open")
+    scoping_receipts, gda_receipts = (
+        {row["receipt_id"] for row in events(result, "evidence_window_delivered")
+         if row["actor"].startswith(f"diagnosis.{role}:")} for role in ("scoping", "general")
+    )
+    assert len(scoping_receipts) == len(gda_receipts) == 2 and not (scoping_receipts & gda_receipts)
     with store.transaction(write=False) as tx:
-        assert tx.context(result.case_id).leads[0].basis_refs == final.leads[0].basis_refs
-        assert tx.context(result.case_id).open_needs
-        assert not tx.spans(result.case_id)
+        [handoff] = tx.scoping_results(result.case_id)
+        assert handoff.summary == summary and handoff.unresolved == tuple(unresolved)
+        assert set(limitations) <= set(handoff.limitations)
+        assert handoff.stop_reason == "RETURN_RESULT"
+        assert not tx.context(result.case_id).leads and not tx.context(result.case_id).open_needs
 
 
 @pytest.mark.parametrize("partial_source", [False, True])
@@ -165,9 +177,10 @@ async def test_graph_provenance_does_not_confirm_missing_fact(tmp_path, monkeypa
         if rounds == 2:
             node = next(n for n in payload["context_pack"]["topology"]["nodes"] if n["object"] == endpoint(DEVICES[0]))
             provenance = node["attribute_sources"]["configured_ip_prefixes"][0]["refs"][0]
-            return tools_reply("submit_topology_update", {
-                "leads": [{"statement": "Check address assignment.", "basis_refs": [provenance]}],
-            })
+            return tools_reply("submit_topology_update", {"objects": [{
+                "node_ref": node["id"], "attributes": {"uncommitted_field": "value"},
+                "attribute_basis": {"uncommitted_field": [provenance]},
+            }]})
         return tools_reply("return_result", {"sufficiency": "PARTIAL"})
 
     (result, store) = await exercise(tmp_path, monkeypatch, provider, raw_bytes=0)
@@ -234,7 +247,9 @@ async def test_default_selection_bare_receipt_and_partial_handoff(tmp_path, monk
     assert {row.get("code") for row in events(result, "scoping_tool_result")} >= {
         "TOPOLOGY_SOURCE_SCOPE_MISMATCH", "TOPOLOGY_SOURCE_UNAVAILABLE",
     }
-    assert result.context_pack.scoping_result.stop_reason == "RETURN_RESULT"
+    assert result.context_pack.scoping_result.stop_reason == (
+        "RETURN_RESULT_ASSISTED" if unsafe_return else "RETURN_RESULT"
+    )
     if unsafe_return:
         assert any(row.get("code") == "TOPOLOGY_CORRECTION_REQUIRED" for row in events(result, "scoping_tool_result"))
     else:
@@ -245,7 +260,7 @@ async def test_default_selection_bare_receipt_and_partial_handoff(tmp_path, monk
         assert node.attribute_sources["dhcp_mode"][0].refs == ("receipt:" + saved[DEVICES[0]],)
 
 
-async def test_need_only_can_be_handed_off_without_any_reads(tmp_path, monkeypatch):
+async def test_initial_free_text_alone_cannot_supply_material(tmp_path, monkeypatch):
     physical = replay(monkeypatch)
     rounds = 0
 
@@ -261,17 +276,15 @@ async def test_need_only_can_be_handed_off_without_any_reads(tmp_path, monkeypat
                 "seed_hints": list(DEVICES),
             })
         rounds += 1
-        if rounds == 1:
-            return tools_reply("submit_topology_update", {
-                "context_need_updates": [{"question": "Which peer interface is physically attached?",
-                                          "kind": "PHYSICAL_ADJACENCY"}],
-            })
-        return tools_reply("return_result", {"sufficiency": "PARTIAL"})
+        return tools_reply("return_result", {
+            "summary": "Unverified background knowledge.",
+            "unresolved": ["Which interface is physically attached?"], "sufficiency": "PARTIAL",
+        })
 
     result, store = await exercise(tmp_path, monkeypatch, provider, raw_bytes=0)
-    assert rounds == 2 and not physical
+    assert rounds == 1 and not physical
     pack = result.context_pack
-    assert pack.scoping_result.outcome == "PARTIAL"
-    assert pack.scoping_result.unresolved_need_refs and pack.context_needs.open and not pack.topology.nodes
+    assert pack.scoping_result.outcome == "BLOCKED" and not pack.topology.nodes
+    assert pack.scoping_result.unresolved == ("Which interface is physically attached?",)
     with store.transaction(write=False) as tx:
-        assert tx.context(result.case_id).open_needs
+        assert not tx.context(result.case_id).open_needs and not tx.evidence(result.case_id)

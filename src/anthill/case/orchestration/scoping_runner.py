@@ -11,6 +11,7 @@ from time import monotonic
 
 from pydantic import JsonValue
 
+from anthill.case.context_pack import _epoch_match
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
@@ -320,7 +321,7 @@ class _ScopingPass:
                 returned, stop_reason, calls = None, block, 0
             else:
                 returned, stop_reason, calls = await investigate_structure(
-                    agent=ModelScopingAgent(self.runner.model),
+                    agent=ModelScopingAgent(self.runner.model, delegated=not self.initial),
                     delegation_id=self.delegation_id,
                     goal=self.goal,
                     pack=self.prepare_model_pack,
@@ -361,6 +362,11 @@ class _ScopingPass:
             row.observation_id for ref in self.delivered_evidence
             if (row := session.ledger.get(ref)) is not None
         )
+        delivered_material = (
+            self.delivered_material_observation() if self.initial and returned is not None else None
+        )
+        if delivered_material is not None:
+            observation_ids.add(delivered_material)
         rows = tuple(
             row for row in session.committed_observations
             if row.observation_id in observation_ids and self.permits_observation(row)
@@ -432,6 +438,7 @@ class _ScopingPass:
             read_limitations=tuple(self.read_limitations),
             unresolved_need_refs=unresolved_needs,
             saved_unresolved_need=any(ref not in self.initial_needs for ref in unresolved_needs),
+            delivered_material=delivered_material is not None,
         )
 
         if self.child_access is not None:
@@ -519,6 +526,11 @@ class _ScopingPass:
                 "task_type": "DISCOVER",
                 "role": SCOPING_ROLE,
                 "remaining_llm_calls": remaining,
+                "handoff_mode": (
+                    "HOST_ASSISTED_RETURN" if stop_reason == "RETURN_RESULT_ASSISTED"
+                    else "AUTONOMOUS_RETURN" if returned is not None
+                    else "HOST_FORCED_STOP"
+                ),
                 "task_revision": session.case.task.revision,
                 "epochs": session.epochs.model_dump(mode="json"),
             },
@@ -606,9 +618,10 @@ class _ScopingPass:
         return (
             {key: row.attributes for key, row in session.network_context.nodes.items()},
             {key: row.attributes for key, row in session.network_context.edges.items()},
-            {row.need_id: row.status for row in session.case_context.needs if row.terminal},
+            {(row.kind, row.question.strip().casefold()): row.status if row.terminal else None
+             for row in session.case_context.needs},
             {
-                (tuple(obj.model_dump_json() for obj in row.objects), row.status,
+                (row.statement.strip().casefold(), tuple(obj.model_dump_json() for obj in row.objects), row.status,
                  frozenset(self.material_identity(ref) for ref in row.basis_refs))
                 for row in session.case_context.leads if row.objects or row.basis_refs
             },
@@ -625,6 +638,50 @@ class _ScopingPass:
         }
         spans = {row.span_id for row in self.child_access.spans(limit=None)} if self.child_access else set()
         return frozenset(permitted | evidence | spans)
+
+    def delivered_material_observation(self) -> str | None:
+        """Find current, useful material actually received by this Scoping invocation."""
+        session = self.runner.session
+        epochs = session.epochs.model_dump()
+        current = {
+            row.observation_id for row in session.committed_observations
+            if row.case_id == session.case.case_id and row.status is ObservationStatus.SUCCEEDED
+            and row.error_code is None and self.permits_observation(row)
+            and all(value is not None and row.payload.get(key) == value
+                    for key, value in epochs.items())
+        }
+        access = self.child_access
+        verify_archive = access.topology_sources() if access is not None else None
+        for record in session.ledger.active_for_case(session.case.case_id):
+            if (
+                record.evidence_id not in self.delivered_evidence
+                or record.observation_id not in current
+                or not record.fact or record.fact.get("kind") == "raw_cli"
+                or _epoch_match(record.version, session.epochs) is not EpochMatch.MATCH
+            ):
+                continue
+            if record.fact.get("stdout_digest") is not None and (
+                verify_archive is None
+                or verify_archive(record.evidence_id) != record.observation_id
+            ):
+                continue
+            if (digest := record.fact.get("archive_digest")) is not None and (
+                access is None or not isinstance(digest, str)
+                or not access.projection_is_current(record)
+                or not access.permits_topology_window(record.observation_id, digest)
+            ):
+                continue
+            return record.observation_id
+        if access is not None and verify_archive is not None:
+            # Inspecting a Span delivers a stdout window through the same per-role Receipt path.
+            for identity in reversed(access.receipts):
+                if (
+                    (receipt := access.confirmed_stdout_receipt(identity)) is not None
+                    and receipt.observation_id in current
+                    and verify_archive(f"receipt:{identity}") == receipt.observation_id
+                ):
+                    return receipt.observation_id
+        return None
 
     def unresolved_needs(self) -> tuple[str, ...]:
         session = self.runner.session

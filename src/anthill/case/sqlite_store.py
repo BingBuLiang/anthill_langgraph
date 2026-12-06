@@ -757,7 +757,7 @@ class DomainTransaction:
                 key: value for key, value in result.items()
                 if key not in {
                     "parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs",
-                    "primitive", "task_type",
+                    "primitive", "task_type", "handoff_mode",
                 }
             }))
         return tuple(results)

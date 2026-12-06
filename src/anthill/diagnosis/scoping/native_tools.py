@@ -11,7 +11,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import Field
+
+from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObjectType
+from anthill.contracts.goals import ProposalText
+from anthill.contracts.scopes import ContextNeedKind, NeedAnswerTarget
 from anthill.contracts.evidence_access import InspectMaterialAction
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
@@ -22,6 +27,15 @@ from anthill.contracts.scoping import (
     ScopingReadCli,
     ScopingReadNetwork,
     ScopingReturnResult,
+)
+from anthill.contracts.topology_update import (
+    CaseLeadProposal,
+    MaterialRefs,
+    TopologyNeedAnswer,
+    TopologyNeedProposal,
+    TopologyObjectUpdate,
+    TopologyRelationUpdate,
+    TopologyRemoval,
 )
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
@@ -51,6 +65,7 @@ class ScopingToolAvailability:
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
     topology_update_available: bool = True
+    delegated: bool = False
 
 
 type ScopingAction = (
@@ -58,21 +73,55 @@ type ScopingAction = (
     | ScopingReturnResult | ScopingTopologyUpdate
 )
 
-_TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
+class _GraphUpdate(StrictModel):
+    basis_refs: MaterialRefs = ()
+    objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
+    relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
+    removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
+    close_leads: MaterialRefs = ()
+    context_need_updates: tuple[TopologyNeedAnswer, ...] = Field(default=(), max_length=8)
+
+
+class _RecordLead(StrictModel):
+    statement: ProposalText = Field(max_length=600)
+    basis_refs: MaterialRefs = Field(min_length=1)
+    object_refs: MaterialRefs = ()
+
+
+class _RecordUnknown(StrictModel):
+    kind: ContextNeedKind
+    question: ProposalText
+    object_refs: MaterialRefs = ()
+    related_symptom_indices: tuple[int, ...] = ()
+    answer_target: NeedAnswerTarget | None = None
+
+
+SCOPING_WRITE_TOOLS = frozenset({"submit_topology_update", "record_lead", "record_unknown"})
+
+_TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
     "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
     "submit_topology_update": (
         "SUBMIT_TOPOLOGY_UPDATE",
-        ScopingTopologyUpdate,
-        "Save one sourced addition, Lead, or environmental question. Reuse existing structure. "
-        "Cite a delivered fact ID or source_ref; graph provenance alone is not a delivered fact.",
+        _GraphUpdate,
+        "Update graph objects or relations atomically, close existing Leads, or answer existing Needs. "
+        "Use topology IDs in Need answers, and delivered fact IDs or source_ref values as evidence bases.",
+    ),
+    "record_lead": (
+        "SUBMIT_TOPOLOGY_UPDATE", _RecordLead,
+        "Record one sourced investigation lead. Cite delivered fact IDs or source_ref values, not graph provenance.",
+    ),
+    "record_unknown": (
+        "SUBMIT_TOPOLOGY_UPDATE", _RecordUnknown,
+        "Record one open environmental question. Optionally anchor it to existing topology nodes.",
     ),
     "return_result": (
         "RETURN_RESULT",
         ScopingReturnResult,
-        "Hand off saved knowledge and remaining gaps. If a paired update fails, "
-        "a PARTIAL return with use_committed_only=true and no summary can still hand off.",
+        "Hand off observations and investigation leads in summary, open questions in unresolved, "
+        "and investigation limits in limitations. A graph update is optional. If a paired update "
+        "fails, a PARTIAL return with use_committed_only=true and no summary can still hand off.",
     ),
 }
 
@@ -81,6 +130,8 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     names = {"return_result"}
     if availability.topology_update_available:
         names.add("submit_topology_update")
+        if availability.delegated:
+            names.update(SCOPING_WRITE_TOOLS)
     if availability.network_reads_available and availability.device_operations:
         if any(availability.device_operations.values()):
             names.add("read_network")
@@ -97,7 +148,7 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
 
 def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
     definitions = schema["$defs"]
-    for name in ("ContextNeedKind", "NeedAnswerTarget", "NetworkRelationType", "ObjectRef", "ObjectType"):
+    for name in ("NetworkRelationType", "ObjectType"):
         definitions[name].pop("description", None)
     catalog = ObjectSchemaRegistry()
     definitions["TopologyObjectUpdate"]["description"] = (
@@ -124,7 +175,8 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        schema = function_tool(name, model, description, "kind")["function"]["parameters"]
+        bound_fields = () if name in SCOPING_WRITE_TOOLS else ("kind",)
+        schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]
         if name == "read_cli":
             devices = availability.device_operations
             if availability.cli_devices is not None:
@@ -177,7 +229,7 @@ def scoping_native_action(
     """
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
-    if "kind" in arguments:
+    if name != "record_unknown" and "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "query_topology":
         return ScopingInspectEvidence(
@@ -191,8 +243,21 @@ def scoping_native_action(
         if isinstance(action.request.root, InspectMaterialAction) and action.request.root.ref.startswith("assess:"):
             raise ValueError("Inspect authorized network evidence")
         return action
-    kind = _TOOLS[name][0]
-    action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
+    kind, model, _ = _TOOLS[name]
+    if name == "record_lead":
+        lead = _RecordLead.model_validate(arguments)
+        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", leads=(
+            CaseLeadProposal(**lead.model_dump(exclude_unset=True)),
+        ))
+    if name == "record_unknown":
+        need = _RecordUnknown.model_validate(arguments)
+        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", context_need_updates=(
+            TopologyNeedProposal(**need.model_dump(exclude_unset=True)),
+        ))
+    if name == "submit_topology_update":
+        update = _GraphUpdate.model_validate(arguments)
+        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", **update.model_dump(exclude_unset=True))
+    action = model.model_validate({**arguments, "kind": kind})
     if isinstance(action, ScopingLoadSkill):
         base_native_request(name, dict(arguments))
     if isinstance(action, (ScopingReadNetwork, ScopingReadCli)):

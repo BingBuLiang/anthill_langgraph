@@ -462,11 +462,22 @@ class SkillSessionState:
 
     def slices(
         self, *, active_hypotheses: Collection[str] | None = None,
+        applicable_domains: Collection[str] | None = None,
     ) -> tuple[tuple[KnowledgeSlice, ...], int]:
         ordered = []
         for key in self._lru_order:
             s = self._active_slices.get(key)
             if s is not None:
+                if applicable_domains is not None:
+                    doc = self.registry.get(s.skill_id)
+                    if doc is None or doc.metadata.version != s.skill_version:
+                        continue
+                    status, _ = evaluate_applicability(
+                        doc.metadata, platforms=self.platforms, platform_versions=self.platform_versions,
+                        protocol_domains=applicable_domains,
+                    )
+                    if status in {"PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED"}:
+                        continue
                 refs = self._hypothesis_refs_by_key.get(key, set())
                 if active_hypotheses is not None:
                     refs = refs.intersection(active_hypotheses)

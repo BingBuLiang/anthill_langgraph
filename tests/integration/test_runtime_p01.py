@@ -740,19 +740,12 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             ending = {"unresolved": ["No applicable neighborhood report."]}
             if collect:
                 payload = json.loads(messages[-1]["content"])
-                peer_list = next(row for row in payload["context_pack"]["evidence_summary"]
-                                 if row["fact"].get("peers"))
-                return tools_reply("submit_topology_update", {
-                    "objects": [{
-                        "ref": "peer", "basis_refs": [peer_list["evidence_id"]],
-                        "object_type": "BGP_PEER", "identity": {
-                            "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
-                        },
-                    }],
-                    "leads": [{
-                        "statement": "The observed peer may be an upstream dependency.",
-                        "object_refs": ["peer"], "basis_refs": [peer_list["evidence_id"]],
-                    }],
+                pack = payload["context_pack"]
+                peer_list = next(row for row in pack["evidence_summary"] if row["fact"].get("peers"))
+                peer = next(row for row in pack["topology"]["nodes"] if row["object"]["object_type"] == "BGP_PEER")
+                return tools_reply("record_lead", {
+                    "statement": "The observed peer may be an upstream dependency.",
+                    "object_refs": [peer["id"]], "basis_refs": [peer_list["evidence_id"]],
                 }, ("return_result", ending))
             return tools_reply("return_result", ending)
         if instructions.startswith("# Hypothesis Verification Agent"):
@@ -1001,8 +994,12 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     "args": {"section": "bgp"}, "purpose": "Identify configured neighbor bindings.",
                 })
             [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
-            feedback = tool["evidence_access_feedback"]
             window = next(row for row in payload["evidence_working_set"] if "neighbor" in row["text"])
+            if scoping == 4:
+                return tools_reply("record_lead", {
+                    "statement": "A neighbor declaration is present in the BGP configuration.",
+                    "object_refs": [tool["refs"]["peer"]], "basis_refs": [window["observation_id"]],
+                }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
             if scoping == 2:
                 return tools_reply("inspect_evidence", {"request": {
                     "operation": "read", "observation_ids": [window["observation_id"]],
@@ -1017,11 +1014,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     },
                     "basis_refs": [source],
                 }],
-                "leads": [{
-                    "statement": "A neighbor declaration is present in the BGP configuration.",
-                    "object_refs": ["peer"], "basis_refs": [source],
-                }],
-            }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
+            })
         general += 1
         if general in {1, 3}:
             return tools_reply("query_topology", {"mode": "GET_RELATIONS"})
@@ -1043,7 +1036,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status == CaseStatus.ABSTAINED, json.dumps(received) if received else result.diagnosis_trace[-11:]
-    assert (general, scoping) == (4, 3), result.diagnosis_trace[-11:]
+    assert (general, scoping) == (4, 4), result.diagnosis_trace[-11:]
     assert len(events(result, "topology_delivered")) == 2
     [report] = [row for row in events(result, "scoping_result") if row["parent_action_id"]]
     assert report["primitive"] == "REPORT" and report["task_type"] == "DISCOVER"

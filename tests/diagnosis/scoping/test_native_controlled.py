@@ -542,7 +542,7 @@ async def test_native_messages_keep_one_projected_snapshot():
         available=lambda r: max(0, 4 - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
         audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
     )
-    assert stop == "RETURN_RESULT" and calls == 4 and returned.unresolved == ("Peer",)
+    assert stop == "RETURN_RESULT_ASSISTED" and calls == 4 and returned.unresolved == ("Peer",)
 
 
 async def test_long_summary_is_preserved():

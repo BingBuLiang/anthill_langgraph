@@ -94,7 +94,8 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
                 assert {row["id"] for row in context["topology"]["edges"]} == {
                     refs["upstream"], refs["downstream"],
                 }
-                assert report["lead_refs"]
+                assert "NEARBY-SW4 is an unconfirmed label" in report["summary"]
+                assert not report.get("lead_refs")
                 return runtime.tools_reply("inspect_evidence", {"request": {
                     "operation": "inspect", "ref": windows["SW1"]["observation_id"],
                 }})
@@ -129,11 +130,6 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
             assert "SW2" in windows["SW1"]["text"]
             return runtime.tools_reply("submit_topology_update", {
                 "objects": [iface("SW1", "Gi0/1")],
-                "leads": [{
-                    "statement": "SW1 reports SW2 on Gi0/1. Check the reciprocal report.",
-                    "object_refs": ["SW1-Gi0_1"],
-                    "basis_refs": [windows["SW1"]["observation_id"]],
-                }],
             })
         if step == 3:
             [committed] = results
@@ -158,8 +154,6 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
                         link("upstream", ("SW1", "Gi0/1"), ("SW2", "Gi0/1")),
                         link("downstream", ("SW2", "Gi0/2"), ("SW3", "Gi0/1")),
                     ],
-                    "leads": [{"statement": "Unconfirmed LLDP label NEARBY-SW4 at SW3 Gi0/2.",
-                               "basis_refs": [windows["SW3"]["observation_id"]]}],
                 }),
             )
         if step == 6:
@@ -186,7 +180,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
             assert (path.completeness, path.operational_status) == ("COMPLETE", "UNVERIFIED")
             assert path.paths[0].hops[0].edge_refs == (refs["upstream"],)
             return runtime.tools_reply("return_result", {
-                "summary": "Reciprocal LLDP reports corroborate the observed local chain.",
+                "summary": "Reciprocal LLDP reports corroborate the local chain. NEARBY-SW4 is an unconfirmed label.",
                 "sufficiency": "SUFFICIENT",
             })
         raise AssertionError(f"Unexpected Scoping turn {step}")

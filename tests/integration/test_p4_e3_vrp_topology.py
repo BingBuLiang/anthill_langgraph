@@ -132,12 +132,24 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         node = next(row for row in pack["topology"]["nodes"] if row["object"]["identity"].get("vrid") == "6")
         assert node["attributes"]["state"] == "Master"
         assert any(row["relation_type"] == "VRRP_INSTANCE_ON_INTERFACE" for row in pack["topology"]["edges"])
-        return tools_reply("submit_topology_update", {
-            "objects": [{"node_ref": node["id"], "attributes": {"state": "Master"},
-                         "attribute_basis": {"state": [material["observation_id"]]}}],
-            "leads": [{"statement": "Confirm whether peer traffic reaches the bound interface.",
-                       "objects": [node["object"]], "basis_refs": [material["observation_id"]]}],
-        }, ("return_result", {}))
+        if rounds == 2:
+            return tools_reply("submit_topology_update", {
+                "objects": [{"node_ref": node["id"], "attributes": {"state": "Master"},
+                             "attribute_basis": {"state": [material["observation_id"]]}}],
+            })
+        if rounds == 3:
+            return tools_reply("submit_topology_update", {"objects": [{
+                "node_ref": node["id"], "attributes": {"uncommitted_field": "value"},
+                "attribute_basis": {"uncommitted_field": ["ev:undelivered"]},
+            }]})
+        [feedback] = [json.loads(row["content"]) for row in wire["messages"] if row["role"] == "tool"]
+        assert feedback["knowledge_committed"] is False
+        assert feedback["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
+        assert any(source["origin"] == "AGENT_PROPOSED" for source in node["attribute_sources"]["state"])
+        assert "uncommitted_field" not in node["attributes"]
+        return tools_reply("return_result", {
+            "unresolved": ["Whether peer traffic reaches the bound interface."],
+        })
 
     fixture_errors = []
 
@@ -151,14 +163,14 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
     result, store = await run_case(
         tmp_path, monkeypatch, checked_provider, devices=(device,), operations={READ_CLI},
         question=f"Investigate the VRRP dual-master symptom on {device} Vlanif120.",
-        scoping_limits=ScopingLimits(max_calls=4, max_reads=2, case_reserve=()), scoping_only=scoping_only,
+        scoping_limits=ScopingLimits(max_calls=5, max_reads=2, case_reserve=()), scoping_only=scoping_only,
     )
     if fixture_errors:
         raise fixture_errors[0]
-    assert physical == [command] and rounds == 2, events(result, "scoping_turn")
+    assert physical == [command] and rounds == 4, events(result, "scoping_turn")
     pack = result.context_pack.model_dump(mode="json") if scoping_only else receiver[0]
-    assert pack["topology"]["nodes"] and pack["topology"]["edges"] and len(pack["leads"]) == 1
-    assert pack["scoping_result"]["topology_refs"] and pack["scoping_result"]["lead_refs"]
+    assert pack["topology"]["nodes"] and pack["topology"]["edges"] and not pack.get("leads")
+    assert pack["scoping_result"]["topology_refs"] and pack["scoping_result"].get("unresolved")
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         case = tx.get(result.case_id)

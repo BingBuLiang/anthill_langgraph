@@ -39,6 +39,7 @@ from anthill.diagnosis.agents.native_tools import (
 from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
+    SCOPING_WRITE_TOOLS,
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,
@@ -192,11 +193,61 @@ def validate_scoping_goal(
 
 
 _FINAL_INTERACTION = (
-    "This is your final interaction. Investigation has ended. Network and evidence reads are unavailable. "
-    "Prioritize return_result using committed knowledge and name the remaining gaps. Only pair it with a small, "
-    "sourced update. To hand off even if that update fails, set sufficiency to PARTIAL, use_committed_only to true, "
-    "and describe gaps in unresolved or limitations. Omit summary for this fallback."
+    "Investigation has ended. Call return_result once using committed, currently visible knowledge. "
+    "Report gaps and limitations. No changes can be saved on this interaction."
 )
+_RECORDED_ACTIONS = SCOPING_WRITE_TOOLS | {
+    "read_network", "read_cli", "inspect_evidence", "query_topology", "load_skill", "return_result",
+}
+_RECORDED_ERRORS = {
+    "TOPOLOGY_SOURCE_SCOPE_MISMATCH", "TOPOLOGY_SOURCE_UNAVAILABLE", "TOPOLOGY_SOURCE_REQUIRED",
+    "TOPOLOGY_REF_UNAVAILABLE", "TOPOLOGY_ENDPOINT_INVALID", "INVALID_TOOL_ARGUMENTS", "SCOPING_BATCH_CONFLICT",
+}
+
+
+def _summarize_exchange(exchange: list[dict]) -> list[dict]:
+    if not exchange:
+        return []
+    names = {
+        call["id"]: call["function"]["name"] for call in exchange[0].get("tool_calls", ())
+        if call["function"]["name"] in _RECORDED_ACTIONS
+    }
+    summary = []
+    for message in exchange[1:]:
+        if message["role"] != "tool" or (name := names.get(message["tool_call_id"])) is None:
+            continue
+        content = loads(message["content"])
+        status = str(content.get("status")).upper()
+        if status not in {"COMMITTED", "NO_CHANGE", "EXECUTED", "REJECTED", "SKIPPED"}:
+            continue
+        code = content.get("code") or _issue_code(content.get("feedback"))
+        summary.append({
+            "tool": name, "status": status,
+            **({"code": code} if isinstance(code, str) and code in _RECORDED_ERRORS else {}),
+            **({"knowledge_committed": status == "COMMITTED"} if name in SCOPING_WRITE_TOOLS else {}),
+        })
+    return summary if len(dumps(summary).encode()) <= 2048 else []
+
+
+def _write_rejected(feedback: dict, tool: str, *, delegated: bool) -> None:
+    prefix = {"record_lead": "leads[0]", "record_unknown": "context_need_updates[0]"}.get(tool)
+    path = feedback.get("field_path")
+    if prefix and isinstance(path, str) and (path == prefix or path.startswith(f"{prefix}.")):
+        visible_path = path.removeprefix(prefix).removeprefix(".") or "$"
+        feedback["field_path"] = visible_path
+        if isinstance(reason := feedback.get("reason"), str):
+            feedback["reason"] = reason.replace(f" at {path}", f" at {visible_path}", 1)
+    next_actions = "Correct this item if useful, or continue with committed knowledge."
+    if tool == "submit_topology_update":
+        next_actions = "Correct the sources for one needed graph change. "
+        if delegated:
+            next_actions += ("Use record_lead for an independent sourced comparison, "
+                             "record_unknown for an open question, or return_result with "
+                             "committed knowledge.")
+        else:
+            next_actions += ("Use return_result to hand off comparisons in summary, open questions "
+                             "in unresolved, and coverage limits in limitations.")
+    feedback.update(status="REJECTED", knowledge_committed=False, next_actions=next_actions)
 
 
 async def investigate_structure(
@@ -225,6 +276,7 @@ async def investigate_structure(
     material_identity: Callable[[str], object] = lambda ref: ref,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
+    delegated = goal.mode != "INITIAL_SCOPE"
     no_progress = calls = 0
     messages: list[dict] = []
     retrieved: set[str] = set()
@@ -235,6 +287,8 @@ async def investigate_structure(
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
+    earlier_actions = []
+    committed_knowledge = False
 
     def remaining_resources() -> dict:
         return {
@@ -257,7 +311,9 @@ async def investigate_structure(
         remaining = available(BudgetResource.LLM_CALL)
         if remaining <= 0:
             return None, "SCOPING_MODEL_BUDGET", calls
-        if no_progress >= MAX_NO_PROGRESS and not (pending_tool_deliveries or confirmed_material or confirmed_coverage):
+        if no_progress >= MAX_NO_PROGRESS and not (
+            pending_tool_deliveries or confirmed_material or confirmed_coverage or committed_knowledge
+        ):
             return None, "SCOPING_NO_PROGRESS", calls
         terminal = remaining == 1 or no_progress >= MAX_NO_PROGRESS
         try:
@@ -299,6 +355,8 @@ async def investigate_structure(
                 }
                 if terminal:
                     payload["final_instruction"] = _FINAL_INTERACTION
+                if earlier_actions:
+                    payload["earlier_actions"] = earlier_actions
                 knowledge_refs = {
                     (item.skill_id, item.section_id, item.content_digest):
                     SkillSessionState.canonical_ref(item)
@@ -306,11 +364,6 @@ async def investigate_structure(
                 }
                 projected_context = payload["context_pack"]
                 if projected_context.get("knowledge_slices"):
-                    projected_context["knowledge_slices"] = [
-                        item for item in projected_context["knowledge_slices"]
-                        if knowledge_refs[item["skill_id"], item["section_id"], item["content_digest"]]
-                        not in confirmed_knowledge
-                    ]
                     for item in projected_context["knowledge_slices"]:
                         item.pop("referenced_by_hypotheses", None)
                 if correction is not None:
@@ -323,6 +376,7 @@ async def investigate_structure(
                 }
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
+                    delegated=delegated,
                     network_reads_available=True,
                     topology_update_available=submit is not None,
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
@@ -334,7 +388,7 @@ async def investigate_structure(
                     skills_available=True,
                 )
                 terminal_availability = replace(
-                    availability, network_reads_available=False,
+                    availability, network_reads_available=False, topology_update_available=False,
                     evidence_available=False, skills_available=False, relations_available=False,
                 )
                 # Preserve the complete latest tool exchange, including parallel calls.
@@ -344,13 +398,12 @@ async def investigate_structure(
                     None,
                 )
                 messages = messages[last_assistant:] if last_assistant is not None else []
+                earlier_actions = _summarize_exchange(messages)
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 invocation = f"{delegation_id}:{calls}"
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
                     assert isinstance(wire, list)
-                    if access is None:
-                        return wire
                     try:
                         check_retry()
                     except ContractViolation as exc:
@@ -361,7 +414,11 @@ async def investigate_structure(
                     entries = []
 
                     for tool_id, state in pending_tool_deliveries:
-                        checked = access.revalidate_detached(state, f"{delivery.invocation}:{tool_id}")[0]
+                        checked = (
+                            {"status": "NOT_DELIVERED_AT_HANDOFF"}
+                            if terminal and state[0].get("operation") != "query_topology" else
+                            access.revalidate_detached(state, f"{delivery.invocation}:{tool_id}")[0]
+                        )
                         if checked.get("windows"):
                             checked = {**checked, "windows": [
                                 {**window, "tool_call_id": tool_id} for window in checked["windows"]
@@ -373,9 +430,10 @@ async def investigate_structure(
                     for message, observation_id in pending_hints:
                         sent = by_call[message["tool_call_id"]]
                         content = loads(sent["content"])
-                        hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
+                        hint = None if terminal else access.archived_stdout_hint(observation_id, include_incomplete=True)
                         content["evidence_access_feedback"] = (
                             {**content["evidence_access_feedback"], "archive": hint} if hint else
+                            {"status": "NOT_DELIVERED_AT_HANDOFF"} if terminal else
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
@@ -395,13 +453,26 @@ async def investigate_structure(
                         projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                         return projected
 
+                    if not fits(encode([])):
+                        current.pop("earlier_actions", None)
+                    if not fits(encode([])):
+                        slices = current["context_pack"].get("knowledge_slices", [])
+                        while slices and not fits(encode([])):
+                            slices.pop(0)  # Skill sessions project in LRU order.
+                    if access is None:
+                        return encode([])
                     windows = access.select_working_set(
                         [result for _, _, result in entries],
-                        fits=lambda windows: fits(encode(windows)),
+                        fits=lambda windows: fits(encode(windows)), terminal=terminal,
                     )
                     return encode(windows)
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
+                    if terminal:
+                        audit("scoping_return_only_dispatched", {
+                            "invocation": invocation, "round": calls,
+                            "trigger": "MODEL_BUDGET" if no_progress < MAX_NO_PROGRESS else "NO_PROGRESS",
+                        })
                     if access:
                         access.dispatch_working_set(
                             invocation, current.get("evidence_working_set", []),
@@ -477,11 +548,12 @@ async def investigate_structure(
                         if (key := (item["skill_id"], item["section_id"], item["content_digest"]))
                         in knowledge_refs
                     }
-                    if sent_knowledge:
-                        confirmed_knowledge.update(sent_knowledge)
+                    new_knowledge = sent_knowledge - confirmed_knowledge
+                    if new_knowledge:
+                        confirmed_knowledge.update(new_knowledge)
                         audit("scoping_knowledge_delivered", {
                             "invocation": invocation,
-                            "knowledge_refs": sorted(sent_knowledge),
+                            "knowledge_refs": sorted(new_knowledge),
                         })
 
                 def retry(wire: object, attempt: int) -> object:
@@ -497,7 +569,7 @@ async def investigate_structure(
                     if any(getattr(latest, field) != getattr(context, field) for field in (
                         "task_constraints", "investigation_scope", "target_epochs",
                         "authorized_investigation", "observation_summary", "evidence_summary",
-                        "retained_spans", "topology",
+                        "retained_spans", "topology", "knowledge_slices",
                     )):
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED")
                     assert isinstance(wire, list)
@@ -532,19 +604,26 @@ async def investigate_structure(
                 try:
                     names = tuple(call["function"]["name"] for call in calls_in_response)
                     endings = names.count("return_result")
-                    updates = names.count("submit_topology_update")
+                    updates = sum(name in SCOPING_WRITE_TOOLS for name in names)
                     actions = len(names) - updates - endings
+                    if terminal and names != ("return_result",):
+                        raise tool_failure(
+                            "SCOPING_RETURN_ONLY", "tool_calls",
+                            "Call return_result once with committed knowledge and remaining gaps.",
+                        )
                     if updates > 1 or endings > 1 or actions > 4:
                         raise tool_failure(
                             "SCOPING_BATCH_CONFLICT", "tool_calls",
-                            "Use one discovery update and up to four independent actions, "
-                            "or one end decision with an optional update.",
+                            "Use one knowledge write and up to four independent actions, "
+                            "or one end decision with an optional knowledge write.",
                         )
                 except ModelCallFailed as exc:
                     messages[-1:] = rejected_exchange(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
                     batch_issue = error_result(exc)
+                    if any(name in SCOPING_WRITE_TOOLS for name in names):
+                        batch_issue["knowledge_committed"] = False
                     audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
                     for call in calls_in_response:
                         audit("scoping_tool_result", {
@@ -587,9 +666,10 @@ async def investigate_structure(
         # Validate each action once against current authority. Updates precede the
         # end decision, while evidence reads are bound to the pre-response snapshot.
         for tool_call in sorted(
-            calls_in_response, key=lambda call: {
-                "submit_topology_update": 0, "return_result": 2,
-            }.get(call["function"]["name"], 1),
+            calls_in_response, key=lambda call: (
+                0 if call["function"]["name"] in SCOPING_WRITE_TOOLS
+                else 2 if call["function"]["name"] == "return_result" else 1
+            ),
         ):
             name = tool_call["function"]["name"]
             tool_id = tool_call["id"]
@@ -601,7 +681,7 @@ async def investigate_structure(
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
             if hard_stop or (
-                ending and name not in {"submit_topology_update", "return_result"}
+                ending and name not in SCOPING_WRITE_TOOLS | {"return_result"}
             ):
                 code = hard_stop or "SCOPING_RETURN_BATCH_ACTION_REJECTED"
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
@@ -619,6 +699,7 @@ async def investigate_structure(
             availability = ScopingToolAvailability(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
+                delegated=delegated,
                 network_reads_available=True,
                 topology_update_available=submit is not None,
                 cli_available=any("READ_CLI" in ops for ops in operations.values()),
@@ -669,7 +750,8 @@ async def investigate_structure(
                                       stage="HOST_ADMISSION")
                 )
                 feedback = error_result(failure, tool=name)
-                if name == "submit_topology_update":
+                if name in SCOPING_WRITE_TOOLS:
+                    _write_rejected(feedback, name, delegated=delegated)
                     update_issue = feedback
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
                     # Retain the provider's call ID without replaying the rejected oversized arguments.
@@ -700,6 +782,7 @@ async def investigate_structure(
                     receipt = submit(turn, retrieved)
                 except ReferenceIssue as exc:
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
+                    _write_rejected(feedback, name, delegated=delegated)
                     update_issue = feedback
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
                     reason = (
@@ -718,10 +801,12 @@ async def investigate_structure(
                         resource = _EVIDENCE_BUDGET_ERRORS.get(code)
                         if resource is not None and access is not None:
                             feedback.update(resource=resource.value, available=access.available(resource))
+                    _write_rejected(feedback, name, delegated=delegated)
                     update_issue = feedback
                     if isinstance(exc, SQLiteError):
                         hard_stop = "TOPOLOGY_COMMIT_REJECTED"
                 else:
+                    committed_knowledge |= receipt["status"] == "COMMITTED"
                     messages.append(tool_result(tool_id, receipt))
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
@@ -753,9 +838,10 @@ async def investigate_structure(
                 audit("scoping_turn", {
                     "round": calls, "action": action, "status": "ACCEPTED",
                     "committed_only": turn.use_committed_only,
+                    "handoff_mode": "HOST_ASSISTED_RETURN" if terminal else "AUTONOMOUS_RETURN",
                     **({"rejected_update": update_issue["code"]} if update_issue is not None else {}),
                 })
-                return turn, "RETURN_RESULT", calls
+                return turn, "RETURN_RESULT_ASSISTED" if terminal else "RETURN_RESULT", calls
             elif isinstance(turn, ScopingInspectEvidence):
                 if access is None:
                     feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
@@ -836,6 +922,7 @@ async def investigate_structure(
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
                                   "feedback": feedback,
+                                  **({"knowledge_committed": False} if name in SCOPING_WRITE_TOOLS and feedback else {}),
                                   **({"observation_id": observation_id} if observation_id else {}),
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),
@@ -891,12 +978,16 @@ def build_scoping_result(
     unresolved_need_refs: tuple[str, ...] = (),
     relevant_topology: bool = False,
     saved_unresolved_need: bool = False,
+    delivered_material: bool = False,
 ) -> ScopingResult:
     references = tuple(dict.fromkeys(topology_refs))
     spans = tuple(dict.fromkeys(new_spans))
     evidence = tuple(dict.fromkeys(new_evidence))
     observations = tuple(observation_operations)
-    material = bool(relevant_topology or references or lead_refs or saved_unresolved_need)
+    material = bool(
+        relevant_topology or references or lead_refs or saved_unresolved_need
+        or (goal.mode == "INITIAL_SCOPE" and returned is not None and delivered_material)
+    )
     answered = (
         returned is not None and returned.sufficiency == "SUFFICIENT"
         and relevant_topology

@@ -903,6 +903,7 @@ class DiagnosisContextProjector:
         )
         knowledge_slices, omitted_knowledge_slices = state_skills.slices(
             active_hypotheses=() if goal else session.known_hypotheses,
+            applicable_domains=session.scope.protocol_domains if goal else None,
         )
         projection_access = role_access if goal else session.access
         scoped_observations = {
@@ -1235,6 +1236,8 @@ class DiagnosisContextProjector:
                 "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
             },
         )
+        if (feedback := view.get("skill_feedback")) and feedback.get("status") in {"REUSED", "LOADED"}:
+            feedback["message"] = feedback["message"].partition("\n")[0]
         if limits := scoping_task_limits(context.question):
             view["user_constraints"] = list(limits)
         for operation in view.get("available_capabilities", []):

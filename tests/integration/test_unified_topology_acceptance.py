@@ -190,46 +190,36 @@ async def test_p2_t01_path_and_neighbor_use_same_persisted_edge(tmp_path, monkey
     }, indent=2))
 
 
-async def test_p2_t05_unconfirmed_selector_is_a_lead_without_an_edge(tmp_path, monkeypatch):
+async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_path, monkeypatch):
     command = "display interface brief"
     calls = mock_network(monkeypatch, {
         ("CE", command): "eth0 description: possibly an ISP-facing cable. No neighbor identity confirmed.",
     })
     rounds = 0
-    lead = {}
+    summary = "Verify the description against an actual neighboring device."
 
     def provide(role, payload, prior):
         nonlocal rounds
         if role == "diagnosis":
-            [visible] = payload["context_pack"]["leads"]
-            assert visible["id"] == lead["candidate"]
-            assert visible["objects"] == [obj("INTERFACE", "CE")]
-            assert visible["basis_refs"][0].startswith("receipt:")
+            pack = payload["context_pack"]
+            assert not pack.get("leads") and pack["scoping_result"]["summary"] == summary
             return "abstain", {"reason": "The remote endpoint is unknown."}
         rounds += 1
         if rounds == 1:
             return read("CE", command)
         if rounds == 2:
-            [window] = payload["evidence_working_set"]
-            return "submit_topology_update", {"leads": [{
-                "ref": "candidate", "statement": "Verify the description against an actual neighboring device.",
-                "objects": [obj("INTERFACE", "CE")],
-                "basis_refs": [window["observation_id"]],
-            }]}
-        if rounds == 3:
-            lead.update(prior[-1]["refs"])
             return "query_topology", path_action()
         found = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert found.completeness == "UNKNOWN" and not found.paths
         assert any(gap.reason == "RELATION_GAP" for gap in found.gaps)
-        return "return_result", {"unresolved": ["Remote endpoint"]}
+        return "return_result", {"summary": summary, "unresolved": ["Remote endpoint"]}
 
     result, store, _ = await diagnose(tmp_path, monkeypatch, provide)
     assert calls == [("CE", command)]
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert not graph.nodes and not graph.edges
-        assert tx.context(result.case_id).leads[0].id == lead["candidate"]
+        assert not tx.context(result.case_id).leads
 
 
 async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path, monkeypatch):
@@ -285,10 +275,9 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
                 "attribute_basis": {"oper_status": [raw[new]]},
             }]}
         if step == 6:
-            return "submit_topology_update", submit_node("UP", old)
+            return ("submit_topology_update", submit_node("UP", old),
+                    ("query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}))
         if step == 7:
-            return "query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}
-        if step == 8:
             node = prior[-1]["evidence_access_feedback"]["node"]
             assert node["attributes"] == {"oper_status": "DOWN", "description": "uplink"}
             assert node["attribute_sources"]["oper_status"] != node["attribute_sources"]["description"]
@@ -296,7 +285,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
                 "ref": "other", "source": "ce", "target": ids["isp1"], "relation_type": "PHYSICAL_LINK",
                 "basis_refs": [raw[new]],
             }]}
-        if step == 9:
+        if step == 8:
             assert len(prior[-1]["lead_refs"]) == 2
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])

@@ -8,9 +8,10 @@ from anthill.diagnosis.agents.structured import StructuredModel
 class ModelScopingAgent:
     """Ask the Scoping role to select investigation tools."""
 
-    def __init__(self, model: StructuredModel) -> None:
+    def __init__(self, model: StructuredModel, *, delegated: bool = False) -> None:
         self._model = model
         self._role = AgentRoleRegistry.from_package().get("diagnosis.scoping")
+        self._delegated = delegated
 
     @property
     def max_investigation_turns(self) -> int:
@@ -28,4 +29,9 @@ class ModelScopingAgent:
         method = getattr(self._model, "propose_tools", None)
         if method is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
-        return await method("diagnosis.scoping", self._role.instructions, messages, tools)
+        instructions = self._role.instructions
+        if self._delegated:
+            instructions += ("\n\nFor a delegated investigation, use `record_lead` to persist one sourced "
+                             "candidate or comparison and `record_unknown` to persist one open question "
+                             "when it helps the assignment.")
+        return await method("diagnosis.scoping", instructions, messages, tools)

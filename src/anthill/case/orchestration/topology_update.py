@@ -184,8 +184,8 @@ def commit_topology_update(
             expected = ", ".join(sorted(owners & devices))
             detail = f": basis_refs must match device(s) {expected}" if expected else ""
             if local and expected and roots and roots <= devices:
-                detail += (". Cite this device for local attributes. For a cross-device comparison, "
-                           "submit a Lead citing both devices.")
+                detail += (". Cite this device for local attributes. Keep cross-device comparisons "
+                           "separate and cite both devices.")
             raise PermissionDenied(f"TOPOLOGY_SOURCE_SCOPE_MISMATCH at {field}{detail}")
 
     def put_lead(statement: str, objects: tuple[ObjectRef, ...], refs: tuple[str, ...]) -> str:
